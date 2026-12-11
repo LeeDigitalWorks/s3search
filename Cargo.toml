@@ -31,7 +31,7 @@ resolver = "3"
 [dependencies]
 base64 = "=0.22.1"
 aws-sdk-kms = { version = "=1.123.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
+aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 zeroize = "=1.9.1"
 zstd = "=0.13.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
