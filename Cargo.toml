@@ -36,7 +36,7 @@ zeroize = "=1.9.1"
 zstd = "=0.13.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 hmac = "0.12"
-hkdf = "=0.12.4"
+hkdf = "=0.13.0"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "service", "server-auto", "http1", "http2"] }
 time = "0.3"
