@@ -10,7 +10,7 @@ async-trait = "0.1"
 bytes = "1"
 fs2 = "=0.4.3"
 futures = "0.3"
-lru = "=0.16.4"
+lru = "=0.19.2"
 object_store = { version = "=0.14.2", features = ["aws"] }
 s3v-format = { path = "../s3v-format" }
 s3v-proto = { path = "../s3v-proto" }
