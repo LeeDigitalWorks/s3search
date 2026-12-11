@@ -2511,7 +2511,7 @@ dependencies = [
  "async-trait",
  "aws-sdk-kms",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "hkdf",
@@ -2602,7 +2602,7 @@ dependencies = [
 name = "s3v-format"
 version = "1.0.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "object_store",
  "s3v-filter",

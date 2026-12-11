@@ -29,7 +29,7 @@ default-members = ["."]
 resolver = "3"
 
 [dependencies]
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 aws-sdk-kms = { version = "=1.123.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
 zeroize = "=1.9.1"
