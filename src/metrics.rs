@@ -1,0 +1,1827 @@
+//! Process-local fixed-cardinality metrics; scraping performs no storage I/O.
+use crate::{Error, Result};
+use prometheus::{
+    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry, TextEncoder,
+};
+use s3v_commit::ReaderPinOperation;
+use s3v_objstore::{ConditionalOperationBudget, ImmutableIoBudget};
+use s3v_query::snapshot::{SharedAnnQueryWorkspaceBudget, SharedDecodedValueBudget};
+use std::{
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+
+mod collectors;
+mod filtered_queries;
+mod guards;
+mod server;
+#[cfg(test)]
+mod tests;
+
+use collectors::{
+    AnnQueryWorkspaceCollector, ConditionalOperationCollector, DecodedValueCollector,
+    ImmutableIoCollector, READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE,
+    RegisteredImmutableIoCollector, reader_pin_operation_label,
+};
+use filtered_queries::{FilteredQueryMetrics, FilteredQueryObservation};
+pub use filtered_queries::{
+    FilteredQueryObserver, FilteredQueryOutcome, FilteredQueryReport, FilteredQueryRoute,
+};
+pub(crate) use guards::capacity_resource;
+pub use guards::{
+    ApiGuard, Operation, OperationGuard, PolicyRpcGuard, PolicyRpcOperation, PolicyRpcOutcome,
+};
+pub use server::MetricsServer;
+pub(crate) use server::Readiness;
+#[cfg(test)]
+pub(crate) use tests::parser_tests;
+
+const READER_PIN_OPERATIONS: [ReaderPinOperation; 3] = [
+    ReaderPinOperation::Acquire,
+    ReaderPinOperation::Renew,
+    ReaderPinOperation::Release,
+];
+const OUTCOMES: [&str; 17] = [
+    "ok",
+    "invalid",
+    "not_found",
+    "already_exists",
+    "unauthorized",
+    "fenced",
+    "lease_expired",
+    "generation_conflict",
+    "idempotency_conflict",
+    "capacity",
+    "quota_exhausted",
+    "policy_denied",
+    "recovery_protected",
+    "corrupt",
+    "dependency",
+    "unknown_outcome",
+    "cancelled",
+];
+
+#[derive(Clone)]
+pub struct Metrics {
+    registry: Registry,
+    filtered_queries: FilteredQueryMetrics,
+    completed: IntCounterVec,
+    duration: HistogramVec,
+    inflight: IntGaugeVec,
+    indexing_lag: Histogram,
+    job_backlog: HistogramVec,
+    pins: Histogram,
+    gc_candidates: Histogram,
+    deleted_objects: IntCounter,
+    checkpoint_uploaded_objects: IntCounter,
+    checkpoint_uploaded_bytes: IntCounter,
+    checkpoint_storage_reads: IntCounterVec,
+    checkpoint_storage_read_bytes: IntCounterVec,
+    checkpoint_disk_cache_events: IntCounterVec,
+    checkpoint_disk_cache_state: IntGaugeVec,
+    immutable_hedges: IntCounterVec,
+    build_page_reservations: IntCounterVec,
+    build_page_state: IntGaugeVec,
+    build_training_reservations: IntCounterVec,
+    build_training_state: IntGaugeVec,
+    wal_commit_rejections: IntCounterVec,
+    api_write_unavailable: IntCounterVec,
+    index_write_rejections: IntCounterVec,
+    commit_wait: Histogram,
+    queue_publication: Histogram,
+    put_groups: IntCounterVec,
+    write_conditional_puts: IntCounter,
+    peak_retained_wal: Arc<AtomicI64>,
+    peak_retained_wal_metric: IntGauge,
+    pending_tickets: IntGauge,
+    compaction_watermarks: IntGaugeVec,
+    compaction_polls: IntCounter,
+    reader_pin_phase_duration: HistogramVec,
+    compaction_blockers: IntGaugeVec,
+    compaction_blocker_lease_ms: IntGaugeVec,
+    centroid_page_lookups: IntCounterVec,
+    decoded_centroid_page_events: IntCounterVec,
+    decoded_centroid_page_state: IntGaugeVec,
+    centroid_page_scratch_events: IntCounterVec,
+    centroid_page_scratch_state: IntGaugeVec,
+    decoded_wal_batch_reservations: IntCounterVec,
+    decoded_wal_batch_state: IntGaugeVec,
+    ann_query_workspace_budget: Arc<RwLock<Option<Arc<SharedAnnQueryWorkspaceBudget>>>>,
+    decoded_value_budget: Arc<RwLock<Option<Arc<SharedDecodedValueBudget>>>>,
+    compact_workspace_reservations: IntCounterVec,
+    compact_workspace_state: IntGaugeVec,
+    centroid_query_routes: IntCounterVec,
+    conditional_operation_rejections: IntCounterVec,
+    search_capacity_rejections: IntCounterVec,
+    search_phase_duration: HistogramVec,
+    checkpoint_loads: IntCounterVec,
+    centroid_page_read_bytes: IntCounter,
+    compact_page_reads: IntCounterVec,
+    filtered_page_lookups: IntCounterVec,
+    api_completed: IntCounterVec,
+    api_duration: Histogram,
+    api_inflight: IntGauge,
+    admission_decisions: IntCounterVec,
+    admission_duration: Histogram,
+    policy_refresh: IntCounterVec,
+    policy_rpc: IntCounterVec,
+    admission_cache: IntGaugeVec,
+    maintenance_passes: IntCounterVec,
+    maintenance_pages: IntCounterVec,
+    maintenance_items: IntCounterVec,
+    maintenance_duration: HistogramVec,
+    maintenance_last_progress_ms: IntGaugeVec,
+    metering_emitted_events: IntCounter,
+    metering_dropped_events: IntCounter,
+    metering_flush_errors: IntCounter,
+    observability_emitted_events: IntCounter,
+    observability_dropped_events: IntCounter,
+    observability_flush_errors: IntCounter,
+}
+impl Default for Metrics {
+    fn default() -> Self {
+        let registry = Registry::new();
+        let filtered_queries = FilteredQueryMetrics::new(&registry);
+        let checkpoint_loads = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_loads_total",
+                "Canonical checkpoint loads and overlapping cache misses.",
+            ),
+            &["event"],
+        )
+        .expect("static metric descriptor");
+        for event in [
+            "fetch",
+            "overlap",
+            "packed_manifest_fetch",
+            "packed_manifest_overlap",
+            "packed_page_fetch",
+            "packed_page_overlap",
+        ] {
+            checkpoint_loads.with_label_values(&[event]);
+        }
+        registry
+            .register(Box::new(checkpoint_loads.clone()))
+            .expect("unique metric");
+        let reader_pin_phase_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_reader_pin_phase_duration_seconds",
+                "Publication lock wait and Root update durations for completed native reader-pin operations. Root updates include storage access and contention retries.",
+            )
+            .buckets(vec![
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5,
+                0.75, 1., 1.5, 2., 5., 10.,
+            ]),
+            &["operation", "phase"],
+        )
+        .expect("static metric descriptor");
+        for operation in READER_PIN_OPERATIONS {
+            for phase in [READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE] {
+                reader_pin_phase_duration
+                    .with_label_values(&[reader_pin_operation_label(operation), phase]);
+            }
+        }
+        registry
+            .register(Box::new(reader_pin_phase_duration.clone()))
+            .expect("unique metric");
+        let checkpoint_uploaded_objects = IntCounter::new(
+            "s3search_checkpoint_uploaded_objects_total",
+            "Successful new checkpoint object PUT calls at the storage adapter.",
+        )
+        .expect("static metric descriptor");
+        let checkpoint_uploaded_bytes = IntCounter::new(
+            "s3search_checkpoint_uploaded_bytes_total",
+            "Encoded bytes in successful new checkpoint object PUT calls, excluding transport retries.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(checkpoint_uploaded_objects.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(checkpoint_uploaded_bytes.clone()))
+            .expect("unique metric");
+        let checkpoint_storage_reads = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_storage_reads_total",
+                "Checksum-verified protected checkpoint reads by storage tier.",
+            ),
+            &["source"],
+        )
+        .expect("static metric descriptor");
+        let checkpoint_storage_read_bytes = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_storage_read_bytes_total",
+                "Encoded bytes in checksum-verified protected checkpoint reads by storage tier.",
+            ),
+            &["source"],
+        )
+        .expect("static metric descriptor");
+        for source in ["object", "disk"] {
+            checkpoint_storage_reads.with_label_values(&[source]);
+            checkpoint_storage_read_bytes.with_label_values(&[source]);
+        }
+        registry
+            .register(Box::new(checkpoint_storage_reads.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(checkpoint_storage_read_bytes.clone()))
+            .expect("unique metric");
+        let checkpoint_disk_cache_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_disk_cache_events_total",
+                "Ciphertext disk-cache read, write and eviction outcomes; fallback remains authoritative.",
+            ),
+            &["operation", "outcome"],
+        )
+        .expect("static metric descriptor");
+        for (operation, outcomes) in [
+            (
+                "read",
+                vec![
+                    "hit", "miss", "missing", "busy", "corrupt", "timeout", "error",
+                ],
+            ),
+            (
+                "write",
+                vec![
+                    "stored",
+                    "rejected",
+                    "oversized",
+                    "over_capacity",
+                    "busy",
+                    "reserve",
+                    "space_error",
+                    "error",
+                ],
+            ),
+            ("eviction", vec!["capacity", "replacement"]),
+        ] {
+            for outcome in outcomes {
+                checkpoint_disk_cache_events.with_label_values(&[operation, outcome]);
+            }
+        }
+        registry
+            .register(Box::new(checkpoint_disk_cache_events.clone()))
+            .expect("unique metric");
+        let checkpoint_disk_cache_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_checkpoint_disk_cache",
+                "Configured or logical ciphertext disk-cache state; not actual filesystem allocation.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in [
+            "entries",
+            "charged_bytes",
+            "capacity_bytes",
+            "reserve_bytes",
+        ] {
+            checkpoint_disk_cache_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(checkpoint_disk_cache_state.clone()))
+            .expect("unique metric");
+        let build_page_reservations = IntCounterVec::new(
+            Opts::new(
+                "s3search_build_page_reservations_total",
+                "Logical canonical-page reservation decisions during checkpoint builds.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in ["admitted", "rejected"] {
+            build_page_reservations.with_label_values(&[outcome]);
+        }
+        registry
+            .register(Box::new(build_page_reservations.clone()))
+            .expect("unique metric");
+        let build_page_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_build_page_bytes",
+                "Configured capacity and completed canonical pages retained across checkpoint uploads.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            build_page_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(build_page_state.clone()))
+            .expect("unique metric");
+        let build_training_reservations = IntCounterVec::new(
+            Opts::new(
+                "s3search_build_centroid_training_reservations_total",
+                "Logical checkpoint centroid-training array reservation decisions.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in ["admitted", "rejected"] {
+            build_training_reservations.with_label_values(&[outcome]);
+        }
+        registry
+            .register(Box::new(build_training_reservations.clone()))
+            .expect("unique metric");
+        let build_training_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_build_centroid_training_bytes",
+                "Logical checkpoint centroid-training array allowance during planning workers.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            build_training_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(build_training_state.clone()))
+            .expect("unique metric");
+        let wal_commit_rejections = IntCounterVec::new(
+            Opts::new(
+                "s3search_wal_commit_rejections_total",
+                "Mutation requests rejected by the retained WAL limit.",
+            ),
+            &["limit"],
+        )
+        .expect("static metric descriptor");
+        for limit in ["batches", "bytes"] {
+            wal_commit_rejections.with_label_values(&[limit]);
+        }
+        registry
+            .register(Box::new(wal_commit_rejections.clone()))
+            .expect("unique metric");
+        let commit_wait = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_put_commit_wait_seconds",
+                "Time from write admission entry to physical put submission.",
+            )
+            .buckets(vec![
+                0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0,
+            ]),
+        )
+        .expect("static metric");
+        let queue_publication = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_queue_publication_seconds",
+                "Elapsed writer claim and apply time for a submitted FIFO group or singleton, including failed attempts.",
+            ).buckets(vec![0.0064, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 15.0]),
+        ).expect("static metric");
+        registry
+            .register(Box::new(queue_publication.clone()))
+            .expect("unique metric");
+        let put_groups = IntCounterVec::new(
+            Opts::new(
+                "s3search_put_groups_total",
+                "Physical put submissions by logical member count.",
+            ),
+            &["members"],
+        )
+        .expect("static metric");
+        let write_conditional_puts = IntCounter::new("s3search_write_conditional_puts_total", "Create or update put_opts calls through tenant storage during foreground writer claim and apply.").expect("static metric");
+        registry
+            .register(Box::new(commit_wait.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(put_groups.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(write_conditional_puts.clone()))
+            .expect("unique metric");
+        let index_write_rejections = IntCounterVec::new(
+            Opts::new(
+                "s3search_api_index_write_rejections_total",
+                "Foreground mutations throttled before acquiring an engine operation permit.",
+            ),
+            &["reason"],
+        )
+        .expect("static metric descriptor");
+        for reason in [
+            "queue_full",
+            "wait_timeout",
+            "pod_queue_full",
+            "handoff_wait_full",
+        ] {
+            index_write_rejections.with_label_values(&[reason]);
+        }
+        registry
+            .register(Box::new(index_write_rejections.clone()))
+            .expect("unique metric");
+        let api_write_unavailable = IntCounterVec::new(
+            Opts::new(
+                "s3search_api_write_unavailable_total",
+                "Vector mutation API 503 responses during catalog lookup, writer claim or apply.",
+            ),
+            &["stage", "cause"],
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(api_write_unavailable.clone()))
+            .expect("unique metric");
+        let peak_retained_wal_metric = IntGauge::new(
+            "s3search_query_peak_retained_wal_batches",
+            "Largest retained WAL batch count observed by a query since process start.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(peak_retained_wal_metric.clone()))
+            .expect("unique metric");
+        let pending_tickets = IntGauge::new(
+            "s3search_worker_pending_tickets",
+            "Pending physical deletion tickets in the latest worker poll.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(pending_tickets.clone()))
+            .expect("unique metric");
+        let compaction_watermarks = IntGaugeVec::new(
+            Opts::new(
+                "s3search_compaction_watermark",
+                "Sequence watermarks from the latest compaction planning view.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let compaction_polls = IntCounter::new(
+            "s3search_compaction_polls_total",
+            "Completed compaction planning observations since process start.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(compaction_polls.clone()))
+            .expect("unique metric");
+        let compaction_blockers = IntGaugeVec::new(
+            Opts::new(
+                "s3search_compaction_blockers",
+                "Live roots at the observed compaction floor, below the published checkpoint.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let compaction_blocker_lease_ms = IntGaugeVec::new(
+            Opts::new(
+                "s3search_compaction_blocker_lease_remaining_ms",
+                "Shortest remaining lease at the compaction floor. Minus one means no lease.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["retained_floor", "eligible_floor", "checkpoint", "cursor"] {
+            compaction_watermarks.with_label_values(&[kind]);
+        }
+        for kind in ["reader", "checkpoint_pin", "queued_job", "running_job"] {
+            compaction_blockers.with_label_values(&[kind]);
+            compaction_blocker_lease_ms
+                .with_label_values(&[kind])
+                .set(-1);
+        }
+        registry
+            .register(Box::new(compaction_watermarks.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(compaction_blockers.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(compaction_blocker_lease_ms.clone()))
+            .expect("unique metric");
+        let completed = IntCounterVec::new(
+            Opts::new(
+                "s3search_operations_total",
+                "Completed engine operations by fixed operation and outcome.",
+            ),
+            &["operation", "outcome"],
+        )
+        .expect("static metric descriptor");
+        let duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_operation_duration_seconds",
+                "Engine operation elapsed seconds including failures and cancellation.",
+            )
+            .buckets(vec![
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60.,
+            ]),
+            &["operation"],
+        )
+        .expect("static metric descriptor");
+        let inflight = IntGaugeVec::new(
+            Opts::new(
+                "s3search_operations_inflight",
+                "Engine operation futures currently being observed.",
+            ),
+            &["operation"],
+        )
+        .expect("static metric descriptor");
+        // Histograms record validated per-index observations, not current fleet
+        // totals. No resource identity is retained or emitted as a label.
+        let indexing_lag = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_indexing_lag_mutations",
+                "Observed per-index committed cursor minus indexed watermark; sampled, not a current fleet gauge.",
+            )
+            .buckets(vec![0., 1., 4., 16., 64., 256., 1024., 4096., 16384., 65536.]),
+        )
+        .expect("static metric descriptor");
+        let count_buckets = vec![0., 1., 2., 4., 8., 16., 32., 64., 128., 256.];
+        let job_backlog = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_job_backlog",
+                "Observed per-index job counts by state; sampled, not current fleet totals.",
+            )
+            .buckets(count_buckets.clone()),
+            &["state"],
+        )
+        .expect("static metric descriptor");
+        let pins = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_snapshot_pins",
+                "Observed per-index occupied protective snapshot pin count; sampled, not a current fleet gauge.",
+            )
+            .buckets(count_buckets.clone()),
+        )
+        .expect("static metric descriptor");
+        let gc_candidates = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_gc_plan_candidates",
+                "Observed per-index report-only GC candidate count; never a deletion count.",
+            )
+            .buckets(count_buckets),
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(indexing_lag.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(job_backlog.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(pins.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(gc_candidates.clone()))
+            .expect("unique static metric name");
+        let deleted_objects = IntCounter::new(
+            "s3search_object_deletions_total",
+            "Confirmed successful object cleanup adapter calls; absent-object retries may count again.",
+        ).expect("static metric descriptor");
+        registry
+            .register(Box::new(deleted_objects.clone()))
+            .expect("unique static metric name");
+        let centroid_page_lookups = IntCounterVec::new(
+            Opts::new(
+                "s3search_centroid_page_lookups_total",
+                "Centroid page requests by whether a storage adapter read was needed.",
+            ),
+            &["source"],
+        )
+        .expect("static metric descriptor");
+        for source in ["cache", "storage"] {
+            centroid_page_lookups.with_label_values(&[source]);
+        }
+        registry
+            .register(Box::new(centroid_page_lookups.clone()))
+            .expect("unique static metric name");
+        let centroid_query_routes = IntCounterVec::new(
+            Opts::new(
+                "s3search_centroid_query_routes_total",
+                "Centroid query routing decisions, before the final snapshot check.",
+            ),
+            &["route"],
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(centroid_query_routes.clone()))
+            .expect("unique static metric name");
+        let decoded_centroid_page_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_decoded_centroid_page_reservations_total",
+                "Logical decoded centroid-page reservation decisions.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in ["admitted", "rejected"] {
+            decoded_centroid_page_events.with_label_values(&[outcome]);
+        }
+        registry
+            .register(Box::new(decoded_centroid_page_events.clone()))
+            .expect("unique static metric name");
+        let decoded_centroid_page_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_decoded_centroid_page_bytes",
+                "Logical charge of live decoded centroid-page values; excludes allocator overhead and RSS.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            decoded_centroid_page_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(decoded_centroid_page_state.clone()))
+            .expect("unique static metric name");
+        let centroid_page_scratch_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_centroid_page_scratch_reservations_total",
+                "Estimated reservations for centroid-page scoring and posting identity checks.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in ["admitted", "rejected"] {
+            centroid_page_scratch_events.with_label_values(&[outcome]);
+        }
+        registry
+            .register(Box::new(centroid_page_scratch_events.clone()))
+            .expect("unique static metric name");
+        let centroid_page_scratch_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_centroid_page_scratch_bytes",
+                "Estimated scratch for centroid-page scoring and posting identity checks.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            centroid_page_scratch_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(centroid_page_scratch_state.clone()))
+            .expect("unique static metric name");
+        let decoded_wal_batch_reservations = IntCounterVec::new(
+            Opts::new(
+                "s3search_decoded_wal_batch_reservations_total",
+                "Logical live decoded WAL-batch reservation decisions.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in ["admitted", "rejected"] {
+            decoded_wal_batch_reservations.with_label_values(&[outcome]);
+        }
+        registry
+            .register(Box::new(decoded_wal_batch_reservations.clone()))
+            .expect("unique static metric name");
+        let decoded_wal_batch_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_decoded_wal_batch_bytes",
+                "Logical bytes of live decoded WAL-batch values, across cache and query clones.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            decoded_wal_batch_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(decoded_wal_batch_state.clone()))
+            .expect("unique static metric name");
+        let compact_workspace_reservations = IntCounterVec::new(
+            Opts::new(
+                "s3search_compact_workspace_reservations_total",
+                "Logical compact ANN candidate and selected-rerank workspace decisions.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in ["admitted", "rejected"] {
+            compact_workspace_reservations.with_label_values(&[outcome]);
+        }
+        registry
+            .register(Box::new(compact_workspace_reservations.clone()))
+            .expect("unique static metric name");
+        let compact_workspace_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_compact_workspace_bytes",
+                "Logical compact ANN candidate and selected-rerank workspace bytes.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            compact_workspace_state.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(compact_workspace_state.clone()))
+            .expect("unique static metric name");
+        let search_capacity_rejections = IntCounterVec::new(
+            Opts::new(
+                "s3search_search_capacity_rejections_total",
+                "Search capacity errors by bounded resource label.",
+            ),
+            &["resource"],
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(search_capacity_rejections.clone()))
+            .expect("unique static metric name");
+        let search_phase_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_search_phase_duration_seconds",
+                "Successful engine vector query phase durations.",
+            )
+            .buckets(vec![
+                0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.75, 1., 1.5,
+                2., 5., 10., 30.,
+            ]),
+            &["phase"],
+        )
+        .expect("static metric descriptor");
+        for phase in ["selection", "execution", "finalization"] {
+            search_phase_duration.with_label_values(&[phase]);
+        }
+        registry
+            .register(Box::new(search_phase_duration.clone()))
+            .expect("unique static metric name");
+        let centroid_page_read_bytes = IntCounter::new(
+            "s3search_centroid_page_read_bytes_total",
+            "Encoded plaintext bytes from successful verified centroid page reads.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(centroid_page_read_bytes.clone()))
+            .expect("unique static metric name");
+        let compact_page_reads = IntCounterVec::new(
+            Opts::new(
+                "s3search_compact_page_reads_total",
+                "Successful compact ANN page reads by kind.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        for kind in ["candidate", "rerank"] {
+            compact_page_reads.with_label_values(&[kind]);
+        }
+        registry
+            .register(Box::new(compact_page_reads.clone()))
+            .expect("unique static metric name");
+        let filtered_page_lookups = IntCounterVec::new(
+            Opts::new(
+                "s3search_filtered_page_lookups_total",
+                "Filtered canonical page lookups by whether a storage read was needed.",
+            ),
+            &["source"],
+        )
+        .expect("static metric descriptor");
+        for source in ["cache", "storage"] {
+            filtered_page_lookups.with_label_values(&[source]);
+        }
+        registry
+            .register(Box::new(filtered_page_lookups.clone()))
+            .expect("unique static metric name");
+        for state in ["queued", "running"] {
+            job_backlog.with_label_values(&[state]);
+        }
+        registry
+            .register(Box::new(completed.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(duration.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(inflight.clone()))
+            .expect("unique static metric name");
+        for op in Operation::ALL {
+            let label = op.label();
+            inflight.with_label_values(&[label]).set(0);
+            duration.with_label_values(&[label]);
+            for outcome in OUTCOMES {
+                completed.with_label_values(&[label, outcome]);
+            }
+        }
+        let api_completed = IntCounterVec::new(Opts::new("s3search_api_requests_total", "HTTP API requests by fixed response category; excludes requests rejected by the HTTP parser."), &["outcome"]).expect("static metric descriptor");
+        let api_duration = Histogram::with_opts(HistogramOpts::new(
+            "s3search_api_request_duration_seconds",
+            "HTTP API handling elapsed time including authentication and body buffering.",
+        ))
+        .expect("static metric descriptor");
+        let api_inflight = IntGauge::new(
+            "s3search_api_requests_inflight",
+            "HTTP API handling futures currently active.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(api_completed.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(api_duration.clone()))
+            .expect("unique static metric name");
+        registry
+            .register(Box::new(api_inflight.clone()))
+            .expect("unique static metric name");
+        for outcome in [
+            "ok",
+            "invalid",
+            "unauthorized",
+            "not_found",
+            "conflict",
+            "capacity",
+            "timeout",
+            "dependency",
+            "internal",
+            "cancelled",
+        ] {
+            api_completed.with_label_values(&[outcome]);
+        }
+        let admission_decisions = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_decisions_total",
+                "Local admission decisions by fixed outcome.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric");
+        let admission_duration = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_admission_duration_seconds",
+                "Local admission decision time; excludes background refresh.",
+            )
+            .buckets(vec![
+                0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.001, 0.01,
+            ]),
+        )
+        .expect("static metric");
+        let policy_refresh = IntCounterVec::new(
+            Opts::new(
+                "s3search_policy_refresh_total",
+                "Background allocation refresh results, including policy lookup failures.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric");
+        registry
+            .register(Box::new(admission_decisions.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(admission_duration.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(policy_refresh.clone()))
+            .expect("unique metric");
+        for outcome in [
+            "allow",
+            "unknown_tenant",
+            "unavailable",
+            "expired",
+            "budget_exhausted",
+            "rate_limited",
+            "blocked",
+            "revoked",
+            "concurrency",
+            "invalid",
+        ] {
+            admission_decisions.with_label_values(&[outcome]);
+        }
+        for outcome in ["ok", "failed"] {
+            policy_refresh.with_label_values(&[outcome]);
+        }
+        let policy_rpc = IntCounterVec::new(Opts::new("s3search_policy_rpc_attempts_total", "Policy RPC connection attempts after local capacity/input validation; not packets or server executions."), &["operation", "outcome"]).expect("static metric");
+        let admission_cache = IntGaugeVec::new(Opts::new("s3search_admission_cache_observed", "Latest complete local cache observation; unexpired allocations can be stale or blocked; not fleet authority."), &["kind"]).expect("static metric");
+        registry
+            .register(Box::new(policy_rpc.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(admission_cache.clone()))
+            .expect("unique metric");
+        for operation in ["get_policy", "grant", "other"] {
+            for outcome in ["ok", "rejected", "unavailable", "invalid", "cancelled"] {
+                policy_rpc.with_label_values(&[operation, outcome]);
+            }
+        }
+        for kind in [
+            "known_tenants",
+            "unexpired_allocations",
+            "active_requests",
+            "refreshes",
+        ] {
+            admission_cache.with_label_values(&[kind]);
+        }
+        let maintenance_passes = IntCounterVec::new(
+            Opts::new(
+                "s3search_maintenance_passes_total",
+                "Finished maintenance slices by fixed catalog work kind and scheduler outcome.",
+            ),
+            &["kind", "outcome"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_pages = IntCounterVec::new(
+            Opts::new(
+                "s3search_maintenance_catalog_pages_total",
+                "Catalog pages actually read during bounded maintenance slices, including failed pages.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_items = IntCounterVec::new(
+            Opts::new(
+                "s3search_maintenance_item_observations_total",
+                "Per-item maintenance outcomes. An empty-bucket advance is not an engine operation receipt.",
+            ),
+            &["kind", "outcome"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_maintenance_pass_duration_seconds",
+                "Wall-clock time inside a catalog-maintenance slice, including blocked and failed items.",
+            )
+            .buckets(vec![0.001, 0.01, 0.1, 1., 5., 15., 30., 60., 90.]),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_last_progress_ms = IntGaugeVec::new(
+            Opts::new(
+                "s3search_maintenance_last_successful_item_unix_ms",
+                "Latest scheduler-observed successful item-operation completion. Zero means none observed since process start; a timeout is not progress.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        maintenance_passes.with_label_values(&[
+            "indexing",
+            crate::maintenance::MaintenanceOutcome::StorageBackoff.label(),
+        ]);
+        for kind in [
+            crate::maintenance::MaintenanceKind::Indexing,
+            crate::maintenance::MaintenanceKind::Cleanup,
+            crate::maintenance::MaintenanceKind::Retirement,
+        ] {
+            maintenance_pages.with_label_values(&[kind.label()]);
+            maintenance_last_progress_ms.with_label_values(&[kind.label()]);
+            for outcome in [
+                crate::maintenance::MaintenanceOutcome::EndOfCatalog,
+                crate::maintenance::MaintenanceOutcome::WorkLimit,
+                crate::maintenance::MaintenanceOutcome::TimeLimit,
+                crate::maintenance::MaintenanceOutcome::Stopped,
+                crate::maintenance::MaintenanceOutcome::CatalogError,
+            ] {
+                maintenance_passes.with_label_values(&[kind.label(), outcome.label()]);
+            }
+            for outcome in ["succeeded", "failed", "timeout", "empty_bucket"] {
+                maintenance_items.with_label_values(&[kind.label(), outcome]);
+            }
+        }
+        registry
+            .register(Box::new(maintenance_passes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_pages.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_items.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_duration.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_last_progress_ms.clone()))
+            .expect("unique metric");
+        let ann_query_workspace_budget = Arc::new(RwLock::new(None));
+        registry
+            .register(Box::new(AnnQueryWorkspaceCollector::new(
+                ann_query_workspace_budget.clone(),
+            )))
+            .expect("unique metric");
+        let decoded_value_budget = Arc::new(RwLock::new(None));
+        registry
+            .register(Box::new(DecodedValueCollector::new(
+                decoded_value_budget.clone(),
+            )))
+            .expect("unique metric");
+        // This vector is published only through explicit observable-budget
+        // registration. Raw Arc registration stays gauge-only.
+        let conditional_operation_rejections = IntCounterVec::new(
+            Opts::new(
+                "s3search_conditional_operation_admission_rejections_total",
+                "Nonblocking conditional-operation admission failures from the exact observed owner, by operation and capacity or closed-semaphore reason; excludes provider throttling and wait time.",
+            ),
+            &["operation", "reason"],
+        )
+        .expect("static conditional-operation rejection descriptor");
+        for operation in ["read", "write"] {
+            for reason in ["capacity", "closed"] {
+                conditional_operation_rejections.with_label_values(&[operation, reason]);
+            }
+        }
+        let immutable_hedges = IntCounterVec::new(
+            Opts::new(
+                "s3search_immutable_hedges_total",
+                "Bounded immutable foreground GET hedge outcomes (won, lost, suppressed).",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        for outcome in [
+            s3v_objstore::HedgeOutcome::Won,
+            s3v_objstore::HedgeOutcome::Lost,
+            s3v_objstore::HedgeOutcome::SuppressedBudget,
+            s3v_objstore::HedgeOutcome::SuppressedSlowdown,
+            s3v_objstore::HedgeOutcome::SuppressedPermit,
+        ] {
+            immutable_hedges.with_label_values(&[outcome.label()]);
+        }
+        registry
+            .register(Box::new(immutable_hedges.clone()))
+            .expect("unique metric");
+        let metering_emitted_events = IntCounter::new(
+            "s3search_metering_emitted_events_total",
+            "Usage events successfully delivered to the configured metering sink.",
+        )
+        .expect("static metric descriptor");
+        let metering_dropped_events = IntCounter::new(
+            "s3search_metering_dropped_events_total",
+            "Usage events dropped due to bounded metering queue backpressure or shutdown.",
+        )
+        .expect("static metric descriptor");
+        let metering_flush_errors = IntCounter::new(
+            "s3search_metering_flush_errors_total",
+            "Background metering batch flush failures after sink retries.",
+        )
+        .expect("static metric descriptor");
+        let observability_emitted_events = IntCounter::new(
+            "s3search_observability_emitted_events_total",
+            "Structured observability events successfully exported to configured sinks.",
+        )
+        .expect("static metric descriptor");
+        let observability_dropped_events = IntCounter::new(
+            "s3search_observability_dropped_events_total",
+            "Structured observability events dropped due to bounded queue saturation.",
+        )
+        .expect("static metric descriptor");
+        let observability_flush_errors = IntCounter::new(
+            "s3search_observability_flush_errors_total",
+            "Background observability batch export failures after sink retries.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(metering_emitted_events.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(metering_dropped_events.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(metering_flush_errors.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(observability_emitted_events.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(observability_dropped_events.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(observability_flush_errors.clone()))
+            .expect("unique metric");
+        Self {
+            registry,
+            filtered_queries,
+            completed,
+            duration,
+            inflight,
+            indexing_lag,
+            job_backlog,
+            pins,
+            gc_candidates,
+            deleted_objects,
+            checkpoint_uploaded_objects,
+            checkpoint_uploaded_bytes,
+            checkpoint_storage_reads,
+            checkpoint_storage_read_bytes,
+            checkpoint_disk_cache_events,
+            checkpoint_disk_cache_state,
+            immutable_hedges,
+            build_page_reservations,
+            build_page_state,
+            build_training_reservations,
+            build_training_state,
+            wal_commit_rejections,
+            api_write_unavailable,
+            index_write_rejections,
+            commit_wait,
+            queue_publication,
+            put_groups,
+            write_conditional_puts,
+            peak_retained_wal: Arc::new(AtomicI64::new(0)),
+            peak_retained_wal_metric,
+            pending_tickets,
+            compaction_watermarks,
+            compaction_polls,
+            reader_pin_phase_duration,
+            compaction_blockers,
+            compaction_blocker_lease_ms,
+            centroid_page_lookups,
+            decoded_centroid_page_events,
+            decoded_centroid_page_state,
+            centroid_page_scratch_events,
+            centroid_page_scratch_state,
+            decoded_wal_batch_reservations,
+            decoded_wal_batch_state,
+            ann_query_workspace_budget,
+            decoded_value_budget,
+            compact_workspace_reservations,
+            compact_workspace_state,
+            centroid_query_routes,
+            conditional_operation_rejections,
+            search_capacity_rejections,
+            search_phase_duration,
+            checkpoint_loads,
+            centroid_page_read_bytes,
+            compact_page_reads,
+            filtered_page_lookups,
+            api_completed,
+            api_duration,
+            api_inflight,
+            admission_decisions,
+            admission_duration,
+            policy_refresh,
+            policy_rpc,
+            admission_cache,
+            maintenance_passes,
+            maintenance_pages,
+            maintenance_items,
+            maintenance_duration,
+            maintenance_last_progress_ms,
+            metering_emitted_events,
+            metering_dropped_events,
+            metering_flush_errors,
+            observability_emitted_events,
+            observability_dropped_events,
+            observability_flush_errors,
+        }
+    }
+}
+
+impl Metrics {
+    pub(crate) fn filtered_query(&self, filtered: bool) -> Option<FilteredQueryObservation<'_>> {
+        self.filtered_queries.start(filtered)
+    }
+
+    /// Capture per-query route details in a controlled benchmark.
+    #[doc(hidden)]
+    pub fn set_filtered_query_observer(&self, observer: Option<FilteredQueryObserver>) {
+        self.filtered_queries.set_observer(observer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_conditional_operation_budget(
+        &self,
+        operations: &Arc<Semaphore>,
+        capacity: usize,
+    ) -> Result<()> {
+        if capacity == 0 {
+            return Err(Error::Invalid(
+                "conditional operation capacity must be positive".into(),
+            ));
+        }
+        self.registry
+            .register(Box::new(ConditionalOperationCollector::new(
+                operations, capacity,
+            )))
+            .map_err(|_| Error::Invalid("conditional operation metrics registration failed".into()))
+    }
+
+    /// Register one complete conditional owner and its weak observation. Raw
+    /// semaphore registration above remains gauge-only. Attach only after the
+    /// registry accepts the full collector so a failed duplicate cannot replace
+    /// a working observer or reset the already-owned monotonic counters.
+    pub(crate) fn register_observed_conditional_operation_budget(
+        self: &Arc<Self>,
+        budget: &ConditionalOperationBudget,
+        capacity: usize,
+    ) -> Result<()> {
+        if capacity == 0 {
+            return Err(Error::Invalid(
+                "conditional operation capacity must be positive".into(),
+            ));
+        }
+        let collector = ConditionalOperationCollector::from_budget(
+            budget,
+            capacity,
+            Some(self.conditional_operation_rejections.clone()),
+        );
+        self.registry.register(Box::new(collector)).map_err(|_| {
+            Error::Invalid("conditional operation metrics registration failed".into())
+        })?;
+        budget.attach_observer(self);
+        Ok(())
+    }
+
+    pub(crate) fn set_ann_query_workspace_budget(
+        &self,
+        budget: Arc<SharedAnnQueryWorkspaceBudget>,
+    ) {
+        if let Ok(mut attached) = self.ann_query_workspace_budget.write() {
+            *attached = Some(budget);
+        }
+    }
+
+    pub(crate) fn set_decoded_value_budget(&self, budget: Arc<SharedDecodedValueBudget>) {
+        if let Ok(mut attached) = self.decoded_value_budget.write() {
+            *attached = Some(budget);
+        }
+    }
+
+    pub(crate) fn register_immutable_io_budget(&self, budget: &ImmutableIoBudget) -> Result<()> {
+        let collector = Arc::new(ImmutableIoCollector::new(budget));
+        self.registry
+            .register(Box::new(RegisteredImmutableIoCollector(collector.clone())))
+            .map_err(|_| {
+                Error::Invalid("immutable object-I/O metrics registration failed".into())
+            })?;
+        budget.attach_io_wait_observer(&collector);
+        Ok(())
+    }
+
+    /// Replace one complete local cache observation; this is not fleet authority.
+    pub fn observe_admission_snapshot(&self, snapshot: &crate::admission::AdmissionSnapshot) {
+        for (kind, value) in [
+            ("known_tenants", snapshot.known_tenants as u64),
+            ("unexpired_allocations", snapshot.active_leases as u64),
+            ("active_requests", snapshot.active_requests),
+            ("refreshes", snapshot.refreshes as u64),
+        ] {
+            self.admission_cache
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+    pub fn start_policy_rpc(&self, operation: PolicyRpcOperation) -> PolicyRpcGuard {
+        PolicyRpcGuard::new(self.clone(), operation)
+    }
+    pub fn observe_policy_refresh(&self, success: bool) {
+        self.policy_refresh
+            .with_label_values(&[if success { "ok" } else { "failed" }])
+            .inc();
+    }
+    pub fn observe_admission<T>(
+        &self,
+        result: &crate::admission::AdmissionResult<T>,
+        elapsed: Duration,
+    ) {
+        use crate::admission::AdmissionError as A;
+        let outcome = match result {
+            Ok(_) => "allow",
+            Err(A::UnknownTenant) => "unknown_tenant",
+            Err(A::PolicyUnavailable) => "unavailable",
+            Err(A::LeaseExpired) => "expired",
+            Err(A::BudgetExhausted) => "budget_exhausted",
+            Err(A::RateLimited { .. }) => "rate_limited",
+            Err(A::Blocked) => "blocked",
+            Err(A::CredentialRevoked) => "revoked",
+            Err(A::TenantConcurrency) => "concurrency",
+            Err(_) => "invalid",
+        };
+        self.admission_decisions.with_label_values(&[outcome]).inc();
+        self.admission_duration.observe(elapsed.as_secs_f64());
+    }
+    pub(crate) fn observe_maintenance_item_success(
+        &self,
+        kind: crate::maintenance::MaintenanceKind,
+    ) {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.record_maintenance_item_success_at(kind, timestamp);
+    }
+
+    fn record_maintenance_item_success_at(
+        &self,
+        kind: crate::maintenance::MaintenanceKind,
+        timestamp: i64,
+    ) {
+        self.maintenance_last_progress_ms
+            .with_label_values(&[kind.label()])
+            .set(timestamp);
+    }
+
+    pub(crate) fn observe_maintenance_pass(
+        &self,
+        kind: crate::maintenance::MaintenanceKind,
+        outcome: crate::maintenance::MaintenanceOutcome,
+        report: &crate::maintenance::MaintenanceReport,
+    ) {
+        let kind = kind.label();
+        self.maintenance_passes
+            .with_label_values(&[kind, outcome.label()])
+            .inc();
+        self.maintenance_pages
+            .with_label_values(&[kind])
+            .inc_by(report.list_pages as u64);
+        for (outcome, count) in [
+            ("succeeded", report.succeeded),
+            ("failed", report.failed),
+            ("timeout", report.timed_out),
+            ("empty_bucket", report.empty_buckets),
+        ] {
+            self.maintenance_items
+                .with_label_values(&[kind, outcome])
+                .inc_by(count as u64);
+        }
+        self.maintenance_duration
+            .with_label_values(&[kind])
+            .observe(report.elapsed.as_secs_f64());
+    }
+
+    /// Count confirmed successful delete adapter calls, never planned objects.
+    /// This is not a count of unique objects or reclaimed bytes.
+    pub fn observe_deleted_objects(&self, count: u64) {
+        self.deleted_objects.inc_by(count);
+    }
+
+    pub(crate) fn observe_checkpoint_upload(&self, bytes: u64) {
+        self.checkpoint_uploaded_objects.inc();
+        self.checkpoint_uploaded_bytes.inc_by(bytes);
+    }
+
+    pub(crate) fn observe_checkpoint_storage_read(&self, source: &'static str, bytes: u64) {
+        self.checkpoint_storage_reads
+            .with_label_values(&[source])
+            .inc();
+        self.checkpoint_storage_read_bytes
+            .with_label_values(&[source])
+            .inc_by(bytes);
+    }
+
+    pub(crate) fn observe_immutable_hedge(&self, outcome: s3v_objstore::HedgeOutcome) {
+        self.immutable_hedges
+            .with_label_values(&[outcome.label()])
+            .inc();
+    }
+
+    pub(crate) fn observe_checkpoint_disk_cache(
+        &self,
+        operation: &'static str,
+        outcome: &'static str,
+    ) {
+        if matches!(
+            (operation, outcome),
+            (
+                "read",
+                "hit" | "miss" | "missing" | "busy" | "corrupt" | "timeout" | "error"
+            ) | (
+                "write",
+                "stored"
+                    | "rejected"
+                    | "oversized"
+                    | "over_capacity"
+                    | "busy"
+                    | "reserve"
+                    | "space_error"
+                    | "error"
+            ) | ("eviction", "capacity" | "replacement")
+        ) {
+            self.checkpoint_disk_cache_events
+                .with_label_values(&[operation, outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn set_checkpoint_disk_cache_gauge(&self, kind: &'static str, value: u64) {
+        if matches!(
+            kind,
+            "entries" | "charged_bytes" | "capacity_bytes" | "reserve_bytes"
+        ) {
+            self.checkpoint_disk_cache_state
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn build_page_gauge(&self, kind: &'static str) -> Option<IntGauge> {
+        matches!(kind, "capacity_bytes" | "reserved_bytes")
+            .then(|| self.build_page_state.with_label_values(&[kind]))
+    }
+
+    pub(crate) fn observe_build_page_reservation(&self, outcome: &'static str) {
+        if matches!(outcome, "admitted" | "rejected") {
+            self.build_page_reservations
+                .with_label_values(&[outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn set_build_page_budget_gauge(&self, kind: &'static str, value: u64) {
+        if let Some(gauge) = self.build_page_gauge(kind) {
+            gauge.set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn set_build_training_gauge(&self, kind: &'static str, value: u64) {
+        if matches!(kind, "capacity_bytes" | "reserved_bytes") {
+            self.build_training_state
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn adjust_build_training_reserved(&self, delta: i64) {
+        self.build_training_state
+            .with_label_values(&["reserved_bytes"])
+            .add(delta);
+    }
+
+    pub(crate) fn observe_build_training_reservation(&self, outcome: &'static str) {
+        if matches!(outcome, "admitted" | "rejected") {
+            self.build_training_reservations
+                .with_label_values(&[outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn observe_query_wal_batches(&self, batches: usize) {
+        let batches = batches as i64;
+        if batches > self.peak_retained_wal.load(Ordering::Relaxed) {
+            let previous = self.peak_retained_wal.fetch_max(batches, Ordering::Relaxed);
+            if batches > previous {
+                self.peak_retained_wal_metric.add(batches - previous);
+            }
+        }
+    }
+
+    pub(crate) fn observe_pending_tickets(&self, count: usize) {
+        self.pending_tickets.set(count as i64);
+    }
+
+    pub(crate) fn observe_compaction(
+        &self,
+        view: &crate::model::LifecycleView,
+        checkpoint: u64,
+        floor: u64,
+    ) {
+        use crate::metadata::{Clock, SystemClock};
+        use crate::model::{JobPhase, PinKind};
+        for (kind, sequence) in [
+            ("retained_floor", view.current.wal_floor),
+            ("eligible_floor", floor),
+            ("checkpoint", checkpoint),
+            ("cursor", view.current.cursor),
+        ] {
+            self.compaction_watermarks
+                .with_label_values(&[kind])
+                .set(sequence as i64);
+        }
+        let now = SystemClock.now_ms().ok();
+        let pins = view.pins.iter().filter_map(|pin| {
+            let base = pin
+                .snapshot
+                .manifest
+                .as_ref()
+                .map_or(0, |m| m.indexed_through);
+            (floor < checkpoint && base == floor).then_some((
+                match pin.token.kind {
+                    PinKind::Reader => "reader",
+                    PinKind::Checkpoint => "checkpoint_pin",
+                },
+                Some(pin.token.expires_at_ms),
+            ))
+        });
+        let jobs = view.jobs.iter().filter_map(|job| {
+            let base = job
+                .record
+                .base
+                .manifest
+                .as_ref()
+                .map_or(0, |m| m.indexed_through);
+            if floor >= checkpoint || base != floor {
+                return None;
+            }
+            let kind = match job.record.phase {
+                JobPhase::Queued => "queued_job",
+                JobPhase::Running => "running_job",
+                JobPhase::Completed | JobPhase::Failed => return None,
+            };
+            Some((
+                kind,
+                job.record.claim.as_ref().map(|claim| claim.expires_at_ms),
+            ))
+        });
+        let roots: Vec<_> = pins.chain(jobs).collect();
+        for kind in ["reader", "checkpoint_pin", "queued_job", "running_job"] {
+            let matching = || roots.iter().filter(|(label, _)| *label == kind);
+            self.compaction_blockers
+                .with_label_values(&[kind])
+                .set(matching().count() as i64);
+            let remaining = now.and_then(|now| {
+                matching()
+                    .filter_map(|(_, expires)| *expires)
+                    .min()
+                    .map(|expires| expires.saturating_sub(now))
+            });
+            self.compaction_blocker_lease_ms
+                .with_label_values(&[kind])
+                .set(remaining.map_or(-1, |ms| i64::try_from(ms).unwrap_or(i64::MAX)));
+        }
+        self.compaction_polls.inc();
+    }
+
+    pub(crate) fn observe_centroid_page_lookup(&self, from_cache: bool) {
+        let source = if from_cache { "cache" } else { "storage" };
+        self.centroid_page_lookups
+            .with_label_values(&[source])
+            .inc();
+    }
+
+    pub(crate) fn observe_decoded_centroid_page(&self, outcome: &'static str) {
+        if matches!(outcome, "admitted" | "rejected") {
+            self.decoded_centroid_page_events
+                .with_label_values(&[outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn set_decoded_centroid_page_gauge(&self, kind: &'static str, value: usize) {
+        if matches!(kind, "capacity_bytes" | "reserved_bytes") {
+            self.decoded_centroid_page_state
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn adjust_decoded_centroid_page_reserved(&self, delta: i64) {
+        self.decoded_centroid_page_state
+            .with_label_values(&["reserved_bytes"])
+            .add(delta);
+    }
+
+    pub(crate) fn observe_centroid_page_scratch(&self, outcome: &'static str) {
+        if matches!(outcome, "admitted" | "rejected") {
+            self.centroid_page_scratch_events
+                .with_label_values(&[outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn set_centroid_page_scratch_gauge(&self, kind: &'static str, value: usize) {
+        if matches!(kind, "capacity_bytes" | "reserved_bytes") {
+            self.centroid_page_scratch_state
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn adjust_centroid_page_scratch_reserved(&self, delta: i64) {
+        self.centroid_page_scratch_state
+            .with_label_values(&["reserved_bytes"])
+            .add(delta);
+    }
+
+    pub(crate) fn set_decoded_wal_batch_gauge(&self, kind: &'static str, value: usize) {
+        if matches!(kind, "capacity_bytes" | "reserved_bytes") {
+            self.decoded_wal_batch_state
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn adjust_decoded_wal_batch_reserved(&self, delta: i64) {
+        self.decoded_wal_batch_state
+            .with_label_values(&["reserved_bytes"])
+            .add(delta);
+    }
+
+    pub(crate) fn observe_decoded_wal_batch(&self, outcome: &'static str) {
+        if matches!(outcome, "admitted" | "rejected") {
+            self.decoded_wal_batch_reservations
+                .with_label_values(&[outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn set_compact_workspace_gauge(&self, kind: &'static str, value: usize) {
+        if matches!(kind, "capacity_bytes" | "reserved_bytes") {
+            self.compact_workspace_state
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn adjust_compact_workspace_reserved(&self, delta: i64) {
+        self.compact_workspace_state
+            .with_label_values(&["reserved_bytes"])
+            .add(delta);
+    }
+
+    pub(crate) fn observe_compact_workspace(&self, outcome: &'static str) {
+        if matches!(outcome, "admitted" | "rejected") {
+            self.compact_workspace_reservations
+                .with_label_values(&[outcome])
+                .inc();
+        }
+    }
+
+    pub(crate) fn observe_centroid_query_route(&self, route: &'static str) {
+        self.centroid_query_routes.with_label_values(&[route]).inc();
+    }
+
+    pub(crate) fn observe_checkpoint_load(&self, event: &'static str) {
+        self.checkpoint_loads.with_label_values(&[event]).inc();
+    }
+
+    pub(crate) fn observe_compact_page_read(&self, kind: &'static str) {
+        self.compact_page_reads.with_label_values(&[kind]).inc();
+    }
+
+    pub(crate) fn observe_centroid_page_read(&self, bytes: usize) {
+        self.centroid_page_read_bytes.inc_by(bytes as u64);
+    }
+
+    pub(crate) fn observe_filtered_page_lookup(&self, from_cache: bool) {
+        self.filtered_page_lookups
+            .with_label_values(&[if from_cache { "cache" } else { "storage" }])
+            .inc();
+    }
+    /// Record counts from one validated lifecycle inspection. Repeated views
+    /// contribute repeated samples, including a complete empty view as zero.
+    /// The caller must derive lag with checked cursor/watermark subtraction.
+    pub fn observe_lifecycle(
+        &self,
+        lag: u64,
+        queued: usize,
+        running: usize,
+        pins: usize,
+        gc_candidates: usize,
+    ) {
+        self.observe_worker_state(lag, queued, running, pins);
+        self.gc_candidates.observe(gc_candidates as f64);
+    }
+
+    /// Observe validated worker coordination state without inventing a GC sample.
+    pub fn observe_worker_state(&self, lag: u64, queued: usize, running: usize, pins: usize) {
+        self.indexing_lag.observe(lag as f64);
+        self.job_backlog
+            .with_label_values(&["queued"])
+            .observe(queued as f64);
+        self.job_backlog
+            .with_label_values(&["running"])
+            .observe(running as f64);
+        self.pins.observe(pins as f64);
+    }
+
+    pub(crate) fn observe_commit_wait(&self, wait: std::time::Duration) {
+        self.commit_wait.observe(wait.as_secs_f64());
+    }
+    pub(crate) fn observe_queue_publication(&self, elapsed: std::time::Duration) {
+        self.queue_publication.observe(elapsed.as_secs_f64());
+    }
+    pub(crate) fn observe_put_group(&self, members: usize) {
+        let bucket = match members {
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            4 => "4",
+            5 => "5",
+            6 => "6",
+            7 => "7",
+            8 => "8",
+            9..=16 => "9-16",
+            17..=32 => "17-32",
+            33..=64 => "33-64",
+            65..=128 => "65-128",
+            129..=256 => "129-256",
+            _ => "other",
+        };
+        self.put_groups.with_label_values(&[bucket]).inc();
+    }
+    pub(crate) fn observe_write_conditional_put(&self) {
+        self.write_conditional_puts.inc();
+    }
+    pub(crate) fn observe_index_write_rejection(&self, reason: &'static str) {
+        self.index_write_rejections
+            .with_label_values(&[reason])
+            .inc();
+    }
+
+    pub(crate) fn observe_api_write_unavailable(&self, stage: &'static str, error: Option<&Error>) {
+        let cause = match error {
+            Some(Error::Capacity(reason)) => match reason.as_str() {
+                "concurrent operations" => "engine_operations",
+                "CPU operations" => "engine_cpu",
+                "object coordination operations" => "conditional_operations",
+                "object coordination size" => "conditional_size",
+                "storage pending operation limit" => "storage_pending",
+                "encryption operations" => "encrypt_operations",
+                "decryption operations" => "decrypt_operations",
+                "encryption CPU tasks" => "encrypt_cpu",
+                "decryption CPU tasks" => "decrypt_cpu",
+                "slot request contention" => "slot_request_contention",
+                s3v_commit::CUT_MEMBER_CAPACITY => "cut_members",
+                s3v_commit::SLOT_CONTROL_CONTENTION => "slot_control_contention",
+                s3v_commit::PENDING_RETIREMENT_CAPACITY => "pending_retirement_tickets",
+                crate::metadata::WAL_BATCH_CAPACITY => "wal_batches",
+                crate::metadata::WAL_BYTE_CAPACITY => "wal_bytes",
+                _ => "other_capacity",
+            },
+            Some(Error::LeaseExpired) => "lease_expired",
+            _ => "dependency",
+        };
+        self.api_write_unavailable
+            .with_label_values(&[stage, cause])
+            .inc();
+    }
+
+    pub fn start_api(&self) -> ApiGuard {
+        self.api_inflight.inc();
+        ApiGuard::new(self.clone())
+    }
+    fn observe_api(&self, outcome: &str, elapsed: f64) {
+        self.api_completed.with_label_values(&[outcome]).inc();
+        self.api_duration.observe(elapsed);
+        self.api_inflight.dec();
+    }
+    pub fn start(&self, operation: Operation) -> OperationGuard {
+        self.inflight.with_label_values(&[operation.label()]).inc();
+        OperationGuard::new(self.clone(), operation)
+    }
+    pub(crate) fn observe_search_phases(
+        &self,
+        selection: Duration,
+        execution: Duration,
+        finalization: Duration,
+    ) {
+        for (phase, elapsed) in [
+            ("selection", selection),
+            ("execution", execution),
+            ("finalization", finalization),
+        ] {
+            self.search_phase_duration
+                .with_label_values(&[phase])
+                .observe(elapsed.as_secs_f64());
+        }
+    }
+
+    fn observe(&self, operation: Operation, outcome: &str, elapsed: f64) {
+        self.completed
+            .with_label_values(&[operation.label(), outcome])
+            .inc();
+        self.duration
+            .with_label_values(&[operation.label()])
+            .observe(elapsed);
+        self.inflight.with_label_values(&[operation.label()]).dec();
+    }
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        TextEncoder::new()
+            .encode(&self.registry.gather(), &mut bytes)
+            .map_err(|_| Error::Dependency("metrics encoding failed".into()))?;
+        Ok(bytes)
+    }
+
+    pub fn observe_metering_emitted(&self, count: u64) {
+        self.metering_emitted_events.inc_by(count);
+    }
+
+    pub fn observe_metering_dropped(&self) {
+        self.metering_dropped_events.inc();
+    }
+
+    pub fn observe_metering_flush_error(&self) {
+        self.metering_flush_errors.inc();
+    }
+
+    pub fn record_observability_emitted(&self, count: u64) {
+        self.observability_emitted_events.inc_by(count);
+    }
+
+    pub fn record_observability_dropped(&self, count: u64) {
+        self.observability_dropped_events.inc_by(count);
+    }
+
+    pub fn record_observability_flush_error(&self) {
+        self.observability_flush_errors.inc();
+    }
+
+    pub fn observability_emitted_events(&self) -> u64 {
+        self.observability_emitted_events.get()
+    }
+
+    pub fn observability_dropped_events(&self) -> u64 {
+        self.observability_dropped_events.get()
+    }
+
+    pub fn observability_flush_errors(&self) -> u64 {
+        self.observability_flush_errors.get()
+    }
+
+    pub fn metering_emitted_events(&self) -> u64 {
+        self.metering_emitted_events.get()
+    }
+
+    pub fn metering_dropped_events(&self) -> u64 {
+        self.metering_dropped_events.get()
+    }
+
+    pub fn metering_flush_errors(&self) -> u64 {
+        self.metering_flush_errors.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_for_test(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+}

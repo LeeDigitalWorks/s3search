@@ -1,0 +1,27 @@
+[package]
+name = "s3v-catalog"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+getrandom = "=0.2.17"
+hmac = "0.12"
+object_store = { version = "=0.14.2", default-features = false }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+sha2 = "=0.10.9"
+s3v-commit = { path = "../s3v-commit" }
+s3v-format = { path = "../s3v-format" }
+s3v-objstore = { path = "../s3v-objstore" }
+s3v-proto = { path = "../s3v-proto" }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "=1.9.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

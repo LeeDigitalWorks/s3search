@@ -1,0 +1,438 @@
+//! Narrow trusted ports between protected query execution and root storage/checkpoint adapters.
+//!
+//! A view certifies already decoded and validated checkpoint metadata, not
+//! retention, publication, upload, deletion, authentication or admission
+//! authority. The caller owns those concerns and lends object access per call.
+
+use super::{
+    SharedCompactWorkspaceBudget, SharedDecodedCentroidPageBudget,
+    compact_workspace::CompactWorkspaceReservation,
+    decoded_centroid_page::DecodedCentroidPageReservation,
+};
+pub use crate::Result;
+use crate::{QueryError, corrupt};
+use async_trait::async_trait;
+use bytes::Bytes;
+use s3v_index::{Encoding, centroid_blocks::Cluster};
+use s3v_proto::{IndexId, IndexSchema, ManifestRef, Metric, ObjectRef, VersionedDocument};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+pub type Records = BTreeMap<String, VersionedDocument>;
+
+/// One lazily fetched L1 partition directory belonging to a Format 16 hierarchical IVF checkpoint.
+#[derive(Clone)]
+pub struct HierarchicalL1Partition {
+    pub l0: usize,
+    pub clusters: Vec<Cluster>,
+    pub compact_encoding: Option<Encoding>,
+    pub local_rerank: bool,
+}
+
+/// A private canonical or local-rerank page whose reservation encloses its
+/// owned document/map payload, including the Root page-to-map key copies.
+#[doc(hidden)]
+pub struct CompactPageRecords {
+    records: Records,
+    _reservation: CompactWorkspaceReservation,
+}
+
+impl CompactPageRecords {
+    #[doc(hidden)]
+    pub fn new(records: Records, reservation: CompactWorkspaceReservation) -> Self {
+        Self {
+            records,
+            _reservation: reservation,
+        }
+    }
+
+    /// Move one selected record out, or reject a canonical sequence disagreement.
+    #[doc(hidden)]
+    pub fn select_record(&mut self, key: &str, sequence: u64) -> Option<VersionedDocument> {
+        self.records
+            .remove(key)
+            .filter(|record| record.sequence == sequence)
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+}
+
+#[async_trait]
+pub trait SnapshotRead: Send + Sync {
+    /// Read validated plaintext from the existing root BlobStore boundary.
+    async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
+
+    /// Optional work observation owned by the current protected query.
+    fn route_work(&self) -> Option<&super::QueryRouteWork> {
+        None
+    }
+}
+
+pub type SnapshotReadRef<'a> = &'a (dyn SnapshotRead + 'a);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextFileData {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextArchiveData {
+    pub format_version: u32,
+    pub files: Vec<TextFileData>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CanonicalPageIdentity<'a> {
+    pub object: &'a ObjectRef,
+    pub watermark: u64,
+    pub first: &'a str,
+    pub last: &'a str,
+    pub bytes: u64,
+    pub summary: Option<[u64; 4]>,
+}
+
+pub struct CentroidPageData {
+    pub records: Vec<VersionedDocument>,
+    pub encoded_bytes: usize,
+    pub(crate) scratch_charge: usize,
+    prevalidated: Option<(IndexSchema, Option<Vec<f64>>)>,
+    // The value must be destroyed before its decoded-page reservation.
+    _reservation: Option<DecodedCentroidPageReservation>,
+}
+
+impl CentroidPageData {
+    #[doc(hidden)]
+    pub fn from_records(records: Vec<VersionedDocument>, encoded_bytes: usize) -> Self {
+        let scratch_charge = super::centroid_page_scratch_charge(&records);
+        Self {
+            records,
+            encoded_bytes,
+            scratch_charge,
+            prevalidated: None,
+            _reservation: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn from_reserved_records(
+        records: Vec<VersionedDocument>,
+        encoded_bytes: usize,
+        reservation: DecodedCentroidPageReservation,
+    ) -> Self {
+        let scratch_charge = super::centroid_page_scratch_charge(&records);
+        Self {
+            records,
+            encoded_bytes,
+            scratch_charge,
+            prevalidated: None,
+            _reservation: Some(reservation),
+        }
+    }
+
+    pub(crate) fn prevalidate_for(&mut self, schema: &IndexSchema) {
+        if self
+            .records
+            .iter()
+            .any(|record| crate::validate_document(schema, &record.document).is_err())
+        {
+            self.prevalidated = None;
+            return;
+        }
+        let norms = (schema.metric == Metric::Cosine).then(|| {
+            self.records
+                .iter()
+                .map(|record| crate::vector_l2_norm(&record.document.vector))
+                .collect()
+        });
+        self.prevalidated = Some((schema.clone(), norms));
+    }
+
+    pub(crate) fn precomputed_norms(&self, schema: &IndexSchema) -> Option<Option<&[f64]>> {
+        self.prevalidated
+            .as_ref()
+            .filter(|(validated, _)| validated == schema)
+            .map(|(_, norms)| norms.as_deref())
+    }
+}
+
+/// Opaque framed compact plaintext borrowed from a trusted candidate batch.
+/// Its bytes are never exposed for unchecked independent parsing. The shared
+/// index codec validates approximate rows before canonical full-precision
+/// records are selected and scored by the query engine.
+pub struct CandidateFrame<'a> {
+    payload: &'a [u8],
+    encoding: Encoding,
+}
+
+impl<'a> CandidateFrame<'a> {
+    #[doc(hidden)]
+    pub fn from_plaintext(payload: &'a [u8], encoding: Encoding) -> Self {
+        Self { payload, encoding }
+    }
+
+    pub(crate) fn score(
+        &self,
+        center: &[f64],
+        metric: Metric,
+        vector: &[f32],
+        page_count: usize,
+        cursor: u64,
+        visit: impl FnMut(u32, u64, &str, f64),
+    ) -> Result<()> {
+        let page =
+            s3v_index::compact_candidates::decode(self.payload, self.encoding, vector.len())?;
+        if page.rows().any(|(ordinal, sequence, _)| {
+            ordinal as usize >= page_count || sequence == 0 || sequence > cursor
+        }) {
+            return Err(corrupt("invalid compact candidate address"));
+        }
+        page.score_with_metric(center, metric, vector, visit)?;
+        Ok(())
+    }
+}
+
+/// Framed and bounded candidate data split from one immutable object by a
+/// trusted root checkpoint adapter. The query side retains candidate ranking,
+/// changed-key handling, member selection and canonical disagreement checks.
+pub trait ProtectedCandidateBatch: Send + Sync {
+    fn frames(&self, single_member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>>;
+}
+
+#[async_trait]
+pub trait ProtectedCheckpointView: Send + Sync {
+    fn packed(&self) -> bool;
+    fn page_count(&self) -> usize;
+    fn page_may_match(&self, ordinal: usize, filter: &s3v_filter::Filter) -> bool;
+    fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_>;
+    /// This view's rankable clusters, with center coordinates present.
+    fn clusters(&self) -> Option<&[Cluster]>;
+    /// Validated posting references and filter summaries. External coordinates
+    /// may be absent until an ANN reader needs them.
+    fn posting_metadata(&self) -> Option<&[Cluster]> {
+        self.clusters()
+    }
+    /// Return an ANN-capable view of this same manifest when the canonical
+    /// view omitted external coordinates. None means no hydration is needed.
+    async fn with_centroid_coordinates(
+        &self,
+        _store: SnapshotReadRef<'_>,
+    ) -> Result<Option<ProtectedView>> {
+        Ok(None)
+    }
+    /// Centroid coordinates retained outside the decoded manifest.
+    fn external_centroid_bytes(&self) -> usize {
+        0
+    }
+    fn scaled_flat(&self) -> bool {
+        false
+    }
+    fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+        None
+    }
+    fn hierarchical_l0_count(&self) -> usize {
+        0
+    }
+    async fn load_hierarchical_l1_partition(
+        &self,
+        _store: SnapshotReadRef<'_>,
+        _l0: usize,
+    ) -> Result<Arc<HierarchicalL1Partition>> {
+        Err(corrupt("checkpoint lacks hierarchical L1 partitions"))
+    }
+    /// Optional L1 delta overlay (`(deleted_keys, upserted_records)`) layered
+    /// above the L2 base checkpoint and strictly beneath the live L0 WAL tail.
+    async fn load_delta_overlay(
+        &self,
+        _store: SnapshotReadRef<'_>,
+    ) -> Result<(BTreeSet<String>, Records)> {
+        Ok((BTreeSet::new(), BTreeMap::new()))
+    }
+    fn full_precision_posting_byte_limit(&self) -> u64 {
+        use s3v_format::layout::{
+            MAX_CENTROID_BYTES, MAX_PACKED_CENTROID_BYTES, MAX_SCALED_FLAT_BYTES,
+            MAX_TREE_CANONICAL_BYTES,
+        };
+        if self.hierarchical_l0_centers().is_some() {
+            MAX_TREE_CANONICAL_BYTES
+        } else if self.scaled_flat() {
+            MAX_SCALED_FLAT_BYTES
+        } else if self.packed() {
+            MAX_PACKED_CENTROID_BYTES
+        } else {
+            MAX_CENTROID_BYTES
+        }
+    }
+    fn compact_encoding(&self) -> Option<Encoding>;
+
+    /// Return one validated, full-precision canonical page.
+    async fn read_page(&self, store: SnapshotReadRef<'_>, ordinal: usize) -> Result<Records>;
+    async fn read_centroid_page(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+    ) -> Result<CentroidPageData>;
+
+    /// Inspect framing and admit a fresh decoded value before page decode.
+    /// The returned value carries ownership through every shared page `Arc`.
+    /// Query caching deliberately has no unbudgeted fallback on this path.
+    async fn read_centroid_page_with_budget(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        budget: &SharedDecodedCentroidPageBudget,
+    ) -> Result<CentroidPageData>;
+    async fn read_rerank_page(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+    ) -> Result<Vec<VersionedDocument>>;
+
+    /// Fresh compact canonical pages must authenticate and validate framing,
+    /// then admit document/map payload before materializing owned records.
+    /// There is deliberately no legacy/unbudgeted default implementation.
+    async fn read_page_with_workspace(
+        &self,
+        store: SnapshotReadRef<'_>,
+        ordinal: usize,
+        workspace: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords>;
+
+    /// Fresh local-rerank materialization, including its later map-key copies.
+    async fn read_rerank_page_with_workspace(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        workspace: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords>;
+    async fn read_selected_rerank_page_with_workspace(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        _selected_keys: &BTreeSet<&str>,
+        workspace: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        self.read_rerank_page_with_workspace(store, reference, workspace)
+            .await
+    }
+    async fn read_candidate_batch(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        encoding: Encoding,
+    ) -> Result<Arc<dyn ProtectedCandidateBatch>>;
+}
+
+pub type ProtectedView = Arc<dyn ProtectedCheckpointView>;
+
+/// Root-owned trusted checkpoint readers. Every view returned by `open_view`
+/// must own a fully decoded and aggregate-validated manifest. Methods returning
+/// records use the existing canonical validation and page ordering checks.
+#[async_trait]
+pub trait ProtectedCheckpointFactory: Send + Sync {
+    async fn original(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) -> Result<(Records, Option<TextArchiveData>)>;
+
+    async fn records(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) -> Result<(Records, u64)>;
+
+    async fn keys(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+        keys: &BTreeSet<&str>,
+    ) -> Result<Records>;
+
+    // Keep Root pagination parameters explicit at the trusted reader boundary.
+    #[allow(clippy::too_many_arguments)]
+    async fn page(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+        after: &str,
+        limit: usize,
+        changed: &BTreeSet<&str>,
+    ) -> Result<Records>;
+
+    async fn open_view(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) -> Result<Arc<dyn ProtectedCheckpointView>>;
+
+    /// Authenticate and validate the same manifest as an ANN view. Any
+    /// external coordinates can be loaded later from that validated view.
+    async fn open_canonical_view(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) -> Result<ProtectedView> {
+        self.open_view(store, id, schema, manifest).await
+    }
+}
+
+/// The existing process-local metrics sink, with no registry or transport in
+/// this crate. All labels passed by snapshot execution are fixed internal
+/// strings identical to the legacy call sites.
+pub trait SnapshotObserver: Send + Sync {
+    fn observe_checkpoint_load(&self, kind: &'static str);
+    fn observe_centroid_page_lookup(&self, cache_hit: bool);
+    fn observe_centroid_page_read(&self, encoded_bytes: usize);
+    fn observe_compact_page_read(&self, kind: &'static str);
+    fn observe_filtered_page_lookup(&self, cache_hit: bool);
+    fn observe_centroid_query_route(&self, route: &'static str);
+    fn observe_decoded_centroid_page(&self, _outcome: &'static str) {}
+    fn set_decoded_centroid_page_gauge(&self, _kind: &'static str, _value: usize) {}
+    fn adjust_decoded_centroid_page_reserved(&self, _delta: i64) {}
+    fn observe_centroid_page_scratch(&self, _outcome: &'static str) {}
+    fn set_centroid_page_scratch_gauge(&self, _kind: &'static str, _value: usize) {}
+    fn set_decoded_wal_batch_gauge(&self, _kind: &'static str, _value: usize) {}
+    fn adjust_decoded_wal_batch_reserved(&self, _delta: i64) {}
+    fn observe_decoded_wal_batch(&self, _outcome: &'static str) {}
+    fn set_compact_workspace_gauge(&self, _kind: &'static str, _value: usize) {}
+    fn adjust_compact_workspace_reserved(&self, _delta: i64) {}
+    fn observe_compact_workspace(&self, _outcome: &'static str) {}
+    fn adjust_centroid_page_scratch_reserved(&self, _delta: i64) {}
+}
+
+#[cfg(test)]
+pub(crate) struct UnitObserver;
+
+#[cfg(test)]
+impl SnapshotObserver for UnitObserver {
+    fn observe_checkpoint_load(&self, _: &'static str) {}
+    fn observe_centroid_page_lookup(&self, _: bool) {}
+    fn observe_centroid_page_read(&self, _: usize) {}
+    fn observe_compact_page_read(&self, _: &'static str) {}
+    fn observe_filtered_page_lookup(&self, _: bool) {}
+    fn observe_centroid_query_route(&self, _: &'static str) {}
+}
+
+impl QueryError {
+    /// Retain a concrete root/backend error as a downcastable typed source.
+    pub fn backend(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Backend(Box::new(source))
+    }
+}

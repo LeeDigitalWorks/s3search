@@ -1,0 +1,81 @@
+apiVersion: v1
+kind: Service
+metadata: {name: s3search-headless}
+spec:
+  clusterIP: None
+  selector: {app: s3search}
+  ports: [{name: signed-http, port: 8081, targetPort: signed-http}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: s3search}
+spec:
+  selector: {app: s3search}
+  ports: [{name: http, port: 80, targetPort: signed-http}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: s3search}
+spec:
+  parentRefs: [{name: s3search, sectionName: https}]
+  hostnames: [search.example.invalid]
+  rules:
+  - backendRefs: [{name: s3search, port: 80}]
+    timeouts:
+      request: 45s
+    filters:
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        remove:
+        - x-s3search-writer-hop
+        - x-envoy-retry-on
+        - x-envoy-retry-grpc-on
+        - x-envoy-max-retries
+        - x-envoy-hedge-on-per-try-timeout
+        - x-envoy-external-address
+        - x-envoy-original-path
+        - x-forwarded-host
+        - forwarded
+    - type: ResponseHeaderModifier
+      responseHeaderModifier:
+        remove:
+        - server
+        - x-envoy-upstream-service-time
+        - x-powered-by
+        - via
+        - x-s3search-writer-hop
+        - x-s3search-shard-hint
+        set:
+        - name: strict-transport-security
+          value: "max-age=31536000; includeSubDomains"
+        - name: x-content-type-options
+          value: nosniff
+        - name: cache-control
+          value: no-store
+        - name: referrer-policy
+          value: no-referrer
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata: {name: s3search}
+spec:
+  targetRefs: [{group: gateway.networking.k8s.io, kind: HTTPRoute, name: s3search}]
+  retry:
+    numRetries: 0
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: s3search-ingress}
+spec:
+  podSelector: {matchLabels: {app: s3search}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: envoy-gateway-system}}
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: envoy
+          gateway.envoyproxy.io/owning-gateway-name: s3search
+          # The overlays replace this with the Gateway's rendered namespace.
+          gateway.envoyproxy.io/owning-gateway-namespace: default
+    ports: [{protocol: TCP, port: 8081}]

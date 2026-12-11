@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  S3SEARCH_SPACES_TESTS: "0"
+
+jobs:
+  rust:
+    name: Rust fmt, check, clippy, and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace targets
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Lint with Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --locked --workspace
+
+      - name: Verify pure-vector build (no tantivy)
+        run: cargo build --locked --workspace --no-default-features --lib --bins
+
+  local-s3-provider:
+    name: Local S3 provider qualification (VersityGW)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start local S3 backend (VersityGW)
+        run: sh scripts/local-s3.sh up
+
+      - name: Run local S3 provider qualification suite
+        run: eval "$(sh scripts/local-s3.sh env)" && S3SEARCH_LOCAL_S3_TESTS=1 cargo test --locked --test local_s3_provider -- --ignored --nocapture
+
+      - name: Stop local S3 backend
+        if: always()
+        run: sh scripts/local-s3.sh down
+
+  tooling-and-replay:
+    name: Script tooling and replay contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - uses: azure/setup-kubectl@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify script tooling, OpenAPI, and Kubernetes kustomize
+        run: |
+          if [ -f scripts/check_tooling.sh ]; then
+            bash scripts/check_tooling.sh
+          else
+            uv run --with pyyaml python3 scripts/test_openapi_native_v1.py
+            kubectl kustomize kubernetes/single-worker > /dev/null
+            kubectl kustomize kubernetes/overlays/observability > /dev/null
+          fi
+
+      - name: Verify MCP server integration
+        run: cd integrations/s3search-mcp && npm install && npm run typecheck && npm test
+
+      - name: Run replay playground contract tests (private monorepo)
+        run: |
+          if [ -f services/replay-playground/contract.test.mjs ]; then
+            node --test services/replay-playground/contract.test.mjs
+          fi

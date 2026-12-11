@@ -1,0 +1,1702 @@
+#[cfg(feature = "lexical-search")]
+use super::TextSearchResult;
+#[cfg(feature = "lexical-search")]
+use super::text_cache::{BaseTextIndexCacheKey, TextIndexCache};
+#[cfg(feature = "lexical-search")]
+use super::text_search;
+use super::{
+    Engine, FilteredQueryRoute, FlatCutTrainingOptions, Principal, ReadConsistency, ReadResult,
+    checkpoint, prewarm::PrewarmTracker, validate_read_consistency,
+};
+#[cfg(feature = "lexical-search")]
+use crate::query::Filter;
+#[cfg(feature = "lexical-search")]
+use crate::text;
+use crate::{
+    Error, Result,
+    model::{IndexId, IndexSchema, ManifestRef, Snapshot},
+    query,
+    storage::BlobStore,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+#[cfg(feature = "lexical-search")]
+use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, watch};
+
+pub(super) type EventualSnapshotFlights =
+    std::sync::Mutex<HashMap<IndexId, Weak<OnceCell<(std::time::Instant, Snapshot)>>>>;
+
+struct PendingWave<T> {
+    start_tx: watch::Sender<bool>,
+    start_rx: watch::Receiver<bool>,
+    waiters: AtomicUsize,
+    released: AtomicBool,
+    cell: OnceCell<T>,
+}
+
+impl<T> PendingWave<T> {
+    fn new() -> Self {
+        let (start_tx, start_rx) = watch::channel(false);
+        Self {
+            start_tx,
+            start_rx,
+            waiters: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
+            cell: OnceCell::new(),
+        }
+    }
+}
+
+struct CoalesceState<T> {
+    active: bool,
+    active_wave: Option<Arc<PendingWave<T>>>,
+    pending: Option<Arc<PendingWave<T>>>,
+}
+
+impl<T> Default for CoalesceState<T> {
+    fn default() -> Self {
+        Self {
+            active: false,
+            active_wave: None,
+            pending: None,
+        }
+    }
+}
+
+/// Strictly linearizable, cancellation-safe per-index flight coalescer.
+///
+/// A request arriving at `t_call` never joins an upstream `fetch()` that started
+/// before `t_call`: if a flight is currently active, the caller waits in the
+/// next pending wave and runs (or shares) a fresh `fetch()` started only after
+/// the active wave completes or is cancelled.
+pub(super) struct LinearizableCoalescer<T> {
+    flights: Arc<std::sync::Mutex<HashMap<IndexId, CoalesceState<T>>>>,
+}
+
+impl<T> Default for LinearizableCoalescer<T> {
+    fn default() -> Self {
+        Self {
+            flights: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+struct ActiveGuard<T> {
+    id: IndexId,
+    flights: Arc<std::sync::Mutex<HashMap<IndexId, CoalesceState<T>>>>,
+}
+
+impl<T> Drop for ActiveGuard<T> {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock().expect("coalescer flights lock");
+        advance_or_clear_locked(&mut flights, &self.id);
+    }
+}
+
+struct WaiterGuard<T> {
+    id: IndexId,
+    wave: Arc<PendingWave<T>>,
+    flights: Arc<std::sync::Mutex<HashMap<IndexId, CoalesceState<T>>>>,
+}
+
+impl<T> Drop for WaiterGuard<T> {
+    fn drop(&mut self) {
+        if self.wave.released.load(Ordering::Acquire) {
+            return;
+        }
+        let mut flights = self.flights.lock().expect("coalescer flights lock");
+        let remaining = self.wave.waiters.fetch_sub(1, Ordering::AcqRel) - 1;
+        let is_active_wave = flights
+            .get(&self.id)
+            .and_then(|s| s.active_wave.as_ref())
+            .is_some_and(|w| Arc::ptr_eq(w, &self.wave));
+        if is_active_wave {
+            if self.wave.cell.get().is_some() || remaining == 0 {
+                self.wave.released.store(true, Ordering::Release);
+                advance_or_clear_locked(&mut flights, &self.id);
+            }
+        } else if remaining == 0
+            && let Some(state) = flights.get_mut(&self.id)
+            && state
+                .pending
+                .as_ref()
+                .is_some_and(|w| Arc::ptr_eq(w, &self.wave))
+        {
+            state.pending = None;
+        }
+    }
+}
+
+enum FlightEntry<T> {
+    Leader(ActiveGuard<T>),
+    Waiter {
+        wave: Arc<PendingWave<T>>,
+        rx: watch::Receiver<bool>,
+        _guard: WaiterGuard<T>,
+    },
+}
+
+fn advance_or_clear_locked<T>(flights: &mut HashMap<IndexId, CoalesceState<T>>, id: &IndexId) {
+    let Some(state) = flights.get_mut(id) else {
+        return;
+    };
+    if let Some(next) = state.pending.take()
+        && next.waiters.load(Ordering::Acquire) > 0
+    {
+        state.active = true;
+        state.active_wave = Some(Arc::clone(&next));
+        let _ = next.start_tx.send(true);
+    } else {
+        flights.remove(id);
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> LinearizableCoalescer<T> {
+    pub(super) async fn coalesce<F, Fut>(&self, id: &IndexId, mut fetch: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let entry = {
+            let mut flights = self.flights.lock().expect("coalescer flights lock");
+            let state = flights.entry(id.clone()).or_default();
+            if !state.active {
+                state.active = true;
+                state.active_wave = None;
+                FlightEntry::Leader(ActiveGuard {
+                    id: id.clone(),
+                    flights: Arc::clone(&self.flights),
+                })
+            } else {
+                let wave = state
+                    .pending
+                    .get_or_insert_with(|| Arc::new(PendingWave::new()))
+                    .clone();
+                wave.waiters.fetch_add(1, Ordering::AcqRel);
+                let rx = wave.start_rx.clone();
+                FlightEntry::Waiter {
+                    _guard: WaiterGuard {
+                        id: id.clone(),
+                        wave: Arc::clone(&wave),
+                        flights: Arc::clone(&self.flights),
+                    },
+                    wave,
+                    rx,
+                }
+            }
+        };
+
+        match entry {
+            FlightEntry::Leader(_guard) => fetch().await,
+            FlightEntry::Waiter {
+                wave,
+                mut rx,
+                _guard,
+            } => {
+                let _ = rx.wait_for(|&started| started).await;
+                let value = wave.cell.get_or_try_init(fetch).await?;
+                Ok(value.clone())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_waiters(&self, id: &IndexId) -> usize {
+        self.flights
+            .lock()
+            .expect("coalescer flights lock")
+            .get(id)
+            .and_then(|s| s.pending.as_ref())
+            .map_or(0, |w| w.waiters.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_active(&self, id: &IndexId) -> bool {
+        self.flights
+            .lock()
+            .expect("coalescer flights lock")
+            .contains_key(id)
+    }
+}
+
+impl Engine {
+    /// Reuse verified checkpoint records across vector reads for this engine.
+    /// Use only with storage configurations that allow reads of cached plaintext.
+    pub fn with_checkpoint_cache(self, bytes: usize) -> Self {
+        self.with_checkpoint_cache_policy(bytes, false)
+    }
+
+    pub fn with_checkpoint_cache_policy(mut self, bytes: usize, reuse_replay: bool) -> Self {
+        if bytes != 0 {
+            let mut cache = query::snapshot::SnapshotCache::new_with_replay_cache(
+                bytes,
+                self.metrics.clone(),
+                reuse_replay,
+            );
+            self.propagate_shared_decoded_value_budget(&mut cache);
+            self.propagate_centroid_page_scratch_budget(&mut cache);
+            if let Some(per_tenant) = self.per_tenant_cache_budget {
+                cache.set_per_tenant_budget(per_tenant);
+            }
+            self.checkpoint_cache = Some(cache);
+            self.ram_cache_enabled = true;
+            #[cfg(feature = "lexical-search")]
+            {
+                let text_budget = (bytes / 4).clamp(32 * 1024 * 1024, 1024 * 1024 * 1024);
+                self.text_index_cache.set_max_bytes(text_budget);
+                self.base_text_index_cache.set_max_bytes(text_budget);
+            }
+        } else {
+            self.prewarm_tracker.invalidate_all();
+            self.checkpoint_cache = None;
+            self.eventual_snapshot_cache
+                .lock()
+                .expect("eventual snapshot cache lock")
+                .clear();
+            self.ram_cache_enabled = false;
+            #[cfg(feature = "lexical-search")]
+            {
+                self.text_index_cache.clear();
+                self.base_text_index_cache.clear();
+            }
+        }
+        self
+    }
+
+    /// Enable or disable bounded background prewarming of centroid directories
+    /// and lexical checkpoint packs after `checkpoint` commits a manifest.
+    pub fn with_prewarm_on_publish(mut self, enabled: bool) -> Self {
+        if !enabled {
+            self.prewarm_tracker.invalidate_all();
+        }
+        self.prewarm_on_publish = enabled;
+        self
+    }
+
+    pub fn with_per_tenant_cache_budget(mut self, bytes: usize) -> Self {
+        self.per_tenant_cache_budget = Some(bytes);
+        if let Some(cache) = &mut self.checkpoint_cache {
+            cache.set_per_tenant_budget(bytes);
+        }
+        self
+    }
+
+    pub fn evict_tenant_cache(&self, tenant: &str) -> usize {
+        self.eviction_epochs.bump_tenant(tenant);
+        self.prewarm_tracker.invalidate_tenant(tenant);
+        {
+            let mut flights = self
+                .eventual_snapshot_flights
+                .lock()
+                .expect("eventual snapshot flights lock");
+            flights.retain(|id, _| id.tenant != tenant);
+        }
+        let mut evicted = self
+            .checkpoint_cache
+            .as_ref()
+            .map_or(0, |cache| cache.evict_tenant(tenant));
+        {
+            let mut eventual = self
+                .eventual_snapshot_cache
+                .lock()
+                .expect("eventual snapshot cache lock");
+            let keys: Vec<IndexId> = eventual
+                .iter()
+                .filter(|(id, _)| id.tenant == tenant)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for key in keys {
+                if eventual.pop(&key).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        if let Some(dir) = &self.lexical_cache_dir {
+            crate::text::purge_tenant_lexical_cache(dir, tenant);
+        }
+        #[cfg(feature = "lexical-search")]
+        {
+            evicted
+                + self.text_index_cache.evict_tenant(tenant)
+                + self.base_text_index_cache.evict_tenant(tenant)
+        }
+        #[cfg(not(feature = "lexical-search"))]
+        {
+            evicted
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tenant_eviction_epoch(&self, tenant: &str) -> u64 {
+        self.eviction_epochs.epoch_of(tenant)
+    }
+
+    pub fn evict_index_cache(&self, id: &IndexId) -> usize {
+        self.eviction_epochs.bump_tenant(&id.tenant);
+        self.prewarm_tracker.invalidate_index(id);
+        {
+            let mut flights = self
+                .eventual_snapshot_flights
+                .lock()
+                .expect("eventual snapshot flights lock");
+            flights.remove(id);
+        }
+        let mut evicted = self
+            .checkpoint_cache
+            .as_ref()
+            .map_or(0, |cache| cache.evict_index(id));
+        if self
+            .eventual_snapshot_cache
+            .lock()
+            .expect("eventual snapshot cache lock")
+            .pop(id)
+            .is_some()
+        {
+            evicted += 1;
+        }
+        #[cfg(feature = "lexical-search")]
+        {
+            evicted
+                + self.text_index_cache.evict_index(id)
+                + self.base_text_index_cache.evict_index(id)
+        }
+        #[cfg(not(feature = "lexical-search"))]
+        {
+            evicted
+        }
+    }
+
+    /// Replace the full-precision query scratch budget after enabling centroid reads.
+    pub fn with_centroid_page_scratch_budget(mut self, bytes: usize) -> Result<Self> {
+        if self.ann_query_workspace_is_shared() {
+            return Err(Error::Invalid(
+                "shared ANN query workspace budgets must replace compact workspace and centroid-page scratch owners together".into(),
+            ));
+        }
+        let Some(cache) = self.checkpoint_cache.as_mut() else {
+            return Ok(self);
+        };
+        cache.set_centroid_page_scratch_budget(bytes, self.metrics.clone())?;
+        self.centroid_page_scratch_budget = Some(cache.centroid_page_scratch_budget().clone());
+        Ok(self)
+    }
+
+    pub(super) fn propagate_centroid_page_scratch_budget(
+        &self,
+        cache: &mut query::snapshot::SnapshotCache,
+    ) {
+        if let Some(owner) = &self.centroid_page_scratch_budget {
+            cache
+                .set_centroid_page_scratch_owner(owner.clone())
+                .expect("fresh checkpoint cache must accept the retained scratch owner");
+        }
+    }
+
+    pub(crate) fn with_decoded_centroid_page_budget(mut self, bytes: usize) -> Result<Self> {
+        if self.decoded_value_budget.is_some() {
+            return Err(Error::Invalid(
+                "shared decoded budgets must replace WAL and centroid-page owners together".into(),
+            ));
+        }
+        if let Some(cache) = &mut self.checkpoint_cache {
+            cache.set_decoded_centroid_page_budget(bytes, self.metrics.clone())?;
+        }
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_centroid_page_budget(
+        &self,
+    ) -> Option<&query::snapshot::SharedDecodedCentroidPageBudget> {
+        self.checkpoint_cache
+            .as_ref()
+            .map(|cache| cache.decoded_centroid_page_budget())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn centroid_page_scratch_budget(
+        &self,
+    ) -> Option<&query::snapshot::SharedCentroidPageScratchBudget> {
+        self.checkpoint_cache
+            .as_ref()
+            .map(|cache| cache.centroid_page_scratch_budget())
+    }
+
+    pub fn with_shared_checkpoint_loads(mut self, cache_pages: bool) -> Self {
+        if let Some(cache) = &mut self.checkpoint_cache {
+            cache.share_checkpoint_loads(cache_pages);
+        }
+        self
+    }
+    pub fn with_centroid_blocks(mut self, enabled: bool) -> Self {
+        self.build_centroid_blocks = enabled;
+        self
+    }
+
+    /// Enable the scaled full-precision recipe for vector-only checkpoint builds.
+    pub fn with_scaled_flat_centroids(mut self, options: FlatCutTrainingOptions) -> Result<Self> {
+        options.validate()?;
+        self.vector_only_checkpoints = true;
+        self.build_centroid_blocks = true;
+        self.scaled_flat_centroids = Some(options);
+        Ok(self)
+    }
+
+    /// Experimentally preserve scaled centroid assignments across small WAL tails.
+    pub fn with_scaled_posting_reuse(mut self, enabled: bool) -> Self {
+        self.scaled_posting_reuse = enabled;
+        self
+    }
+
+    pub(crate) fn with_compact_candidates(
+        mut self,
+        encoding: Option<checkpoint::CompactEncoding>,
+        rerank: Option<usize>,
+        local_rerank: bool,
+        candidate_bundle_profile: Option<checkpoint::BundleProfile>,
+    ) -> Self {
+        self.compact_encoding = encoding;
+        self.centroid_local_rerank = local_rerank;
+        self.candidate_bundle_profile = candidate_bundle_profile;
+        self.compact_rerank = rerank;
+        self
+    }
+
+    pub fn with_reusable_checkpoint_pages(mut self, enabled: bool) -> Self {
+        self.reuse_checkpoint_pages = enabled;
+        self
+    }
+
+    pub(crate) fn with_delegated_maintenance(
+        mut self,
+        ids: std::collections::BTreeSet<IndexId>,
+    ) -> Self {
+        self.delegated_maintenance = ids;
+        self
+    }
+
+    pub fn with_compaction_worker_claims(mut self, enabled: bool) -> Self {
+        self.compaction_worker_claims = enabled;
+        self
+    }
+
+    /// Group background checkpoint retirements and preserve the last ticket for covered WAL.
+    pub fn with_wal_ticket_priority(mut self, enabled: bool) -> Self {
+        self.wal_ticket_priority = enabled;
+        self
+    }
+
+    /// Share bounded admission for scheduled retirement and preserve an unchanged compacted base.
+    pub fn with_bounded_wal_retirement(mut self, enabled: bool) -> Self {
+        self.bounded_wal_retirement = enabled;
+        self
+    }
+
+    pub fn with_vector_only_checkpoints(mut self, enabled: bool) -> Self {
+        self.vector_only_checkpoints = enabled;
+        self
+    }
+
+    pub(crate) fn observe_maintenance_item_success(
+        &self,
+        kind: crate::maintenance::MaintenanceKind,
+    ) {
+        self.metrics.observe_maintenance_item_success(kind);
+    }
+
+    pub(crate) fn observe_maintenance_pass(
+        &self,
+        kind: crate::maintenance::MaintenanceKind,
+        outcome: crate::maintenance::MaintenanceOutcome,
+        report: &crate::maintenance::MaintenanceReport,
+    ) {
+        self.metrics.observe_maintenance_pass(kind, outcome, report);
+    }
+
+    pub fn with_centroid_probes(mut self, probes: usize) -> Self {
+        self.centroid_probes = probes;
+        self
+    }
+
+    pub fn with_filtered_query_route(mut self, route: FilteredQueryRoute) -> Self {
+        self.filtered_query_route = route;
+        self
+    }
+
+    /// Set the reader's ceiling when it opens a scaled flat manifest.
+    pub fn with_scaled_centroid_probe_cap(mut self, cap: usize) -> Result<Self> {
+        if !(s3v_index::MAX_CLUSTERS..=s3v_format::layout::MAX_SCALED_FLAT_CLUSTERS).contains(&cap)
+        {
+            return Err(Error::Invalid(
+                "scaled centroid probe cap must be 64..=2048".into(),
+            ));
+        }
+        self.scaled_centroid_probe_cap = cap;
+        Ok(self)
+    }
+
+    pub fn with_protected_posting_cpu_wait(mut self, wait: Duration) -> Result<Self> {
+        self.checkpoint_cache
+            .as_mut()
+            .ok_or_else(|| {
+                Error::Invalid("posting scoring requires a configured snapshot cache".into())
+            })?
+            .set_posting_cpu_wait_budget(wait);
+        Ok(self)
+    }
+
+    pub fn with_centroid_scoring_cpu_wait(mut self, wait: Duration) -> Result<Self> {
+        let cache = self.checkpoint_cache.as_mut().ok_or_else(|| {
+            Error::Invalid("centroid CPU admission requires a configured snapshot cache".into())
+        })?;
+        cache.set_centroid_scoring_cpu_wait(wait);
+        Ok(self)
+    }
+
+    /// Reuse fully verified, still-live WAL batches within the existing reader cache budget.
+    pub fn with_verified_wal_decode_reuse(mut self) -> Result<Self> {
+        let cache = self.checkpoint_cache.as_mut().ok_or_else(|| {
+            Error::Invalid("verified WAL reuse requires a configured snapshot cache".into())
+        })?;
+        cache.enable_verified_wal_decode_reuse();
+        Ok(self)
+    }
+
+    /// Share exact, verified WAL groups among overlapping protected ANN reads.
+    pub fn with_protected_ann_wal_sharing(self) -> Result<Self> {
+        self.with_protected_ann_wal_group_slots(s3v_query::snapshot::DEFAULT_ANN_WAL_GROUP_SLOTS)
+    }
+
+    /// Set how many consecutive slot ordinals a protected ANN group can span.
+    pub fn with_protected_ann_wal_group_slots(mut self, slots: u64) -> Result<Self> {
+        self.checkpoint_cache
+            .as_mut()
+            .ok_or_else(|| {
+                Error::Invalid("ANN WAL sharing requires a protected snapshot cache".into())
+            })?
+            .enable_protected_ann_wal_group_slots(self.decoded_wal_batch_budget.clone(), slots)?;
+        Ok(self)
+    }
+
+    /// Limit concurrent immutable GETs issued by an elected protected ANN group loader.
+    pub fn with_ann_wal_loader_width(mut self, width: usize) -> Result<Self> {
+        self.checkpoint_cache
+            .as_mut()
+            .ok_or_else(|| {
+                Error::Invalid("ANN loader width requires a protected snapshot cache".into())
+            })?
+            .set_ann_wal_loader_width(width)?;
+        Ok(self)
+    }
+
+    /// Coalesce concurrent misses for the exact same WAL reference on this reader.
+    pub fn with_wal_read_sharing(mut self) -> Result<Self> {
+        let cache = self.checkpoint_cache.as_mut().ok_or_else(|| {
+            Error::Invalid(
+                "WAL sharing requires a snapshot cache, which may have zero capacity".into(),
+            )
+        })?;
+        cache.enable_wal_read_sharing();
+        Ok(self)
+    }
+
+    pub fn enable_append_replay(&mut self) {
+        self.checkpoint_cache
+            .as_mut()
+            .expect("snapshot cache required")
+            .enable_append_replay();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_wal_key_summaries(&mut self) {
+        self.checkpoint_cache
+            .as_mut()
+            .expect("snapshot cache required")
+            .enable_wal_key_summaries();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protected_same_cut_replay_usage(&self) -> (usize, usize, usize, usize) {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or((0, 0, 0, 0), |cache| {
+                cache.protected_same_cut_replay_usage()
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_protected_same_cut_replay(&mut self) -> Result<()> {
+        self.checkpoint_cache
+            .as_mut()
+            .expect("snapshot cache required")
+            .enable_protected_same_cut_replay(self.decoded_wal_batch_budget.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_verified_wal_decode_flights(&mut self) -> Result<()> {
+        self.checkpoint_cache
+            .as_mut()
+            .expect("snapshot cache required")
+            .enable_verified_wal_decode_flights(self.decoded_wal_batch_budget.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified_wal_decode_directory_usage(&self) -> (usize, usize, usize) {
+        self.checkpoint_cache.as_ref().map_or((0, 0, 0), |cache| {
+            cache.verified_wal_decode_directory_usage()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_key_summary_usage(&self) -> (usize, usize) {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or((0, 0), |cache| cache.wal_key_summary_usage())
+    }
+
+    pub fn enable_newest_first_keys(&mut self) {
+        self.checkpoint_cache
+            .as_mut()
+            .expect("snapshot cache required")
+            .enable_newest_first_keys();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_shared_wal_fetches(&mut self, slots: std::num::NonZeroUsize) -> Result<()> {
+        self.checkpoint_cache
+            .as_mut()
+            .ok_or_else(|| Error::Invalid("snapshot cache required".into()))?
+            .bound_shared_wal_fetches(slots)?;
+        Ok(())
+    }
+
+    /// Enable centroid reads with a bounded read window and no retained checkpoint cache.
+    pub fn with_uncached_centroid_reads(self, probes: usize, read_window: usize) -> Self {
+        self.with_uncached_reader(probes, read_window, 0)
+    }
+
+    pub fn with_retirement_delete_batch(mut self, batch: usize) -> Self {
+        self.retirement_delete_batch = batch.max(1);
+        self
+    }
+
+    pub fn with_retirement_delete_concurrency(mut self, concurrency: usize) -> Self {
+        self.retirement_delete_concurrency = concurrency.max(1);
+        self
+    }
+
+    pub(crate) fn with_uncached_reader(
+        mut self,
+        probes: usize,
+        read_window: usize,
+        live_wal_budget: usize,
+    ) -> Self {
+        let mut cache = query::snapshot::SnapshotCache::new_uncached_with_verified_wal_reuse(
+            live_wal_budget,
+            self.metrics.clone(),
+        )
+        .with_centroid_read_window(read_window);
+        self.propagate_shared_decoded_value_budget(&mut cache);
+        self.propagate_centroid_page_scratch_budget(&mut cache);
+        if let Some(per_tenant) = self.per_tenant_cache_budget {
+            cache.set_per_tenant_budget(per_tenant);
+        }
+        self.eviction_epochs.bump_all();
+        self.eventual_snapshot_flights
+            .lock()
+            .expect("eventual snapshot flights lock")
+            .clear();
+        self.checkpoint_cache = Some(cache);
+        self.eventual_snapshot_cache
+            .lock()
+            .expect("eventual snapshot cache lock")
+            .clear();
+        self.ram_cache_enabled = false;
+        #[cfg(feature = "lexical-search")]
+        {
+            self.text_index_cache.clear();
+            self.base_text_index_cache.clear();
+        }
+        self.with_centroid_probes(probes)
+    }
+
+    pub(super) fn background_prewarm_read_context(&self) -> crate::storage::query::ReadContext {
+        crate::storage::query::ReadContext {
+            deadline: None,
+            io: s3v_objstore::IoContext {
+                owner: Some(s3v_objstore::IoOwner::IndexingVisit),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub(super) fn maybe_prewarm_published(
+        &self,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) {
+        if !self.prewarm_on_publish || !self.ram_cache_enabled {
+            return;
+        }
+        let Some(prewarmer) = self
+            .checkpoint_cache
+            .as_ref()
+            .and_then(|cache| cache.prewarmer())
+        else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Ok(permit) = self.background.clone().try_acquire_owned() else {
+            return;
+        };
+        let Some((epoch, guard)) = self.prewarm_tracker.begin(id, manifest.generation) else {
+            return;
+        };
+        let blobs = Arc::clone(&self.blobs);
+        let tracker = Arc::clone(&self.prewarm_tracker);
+        let index = id.clone();
+        let schema = schema.clone();
+        let manifest = manifest.clone();
+        let bg_ctx = self.background_prewarm_read_context();
+        #[cfg(feature = "lexical-search")]
+        let cpu = Arc::clone(&self.background_cpu);
+        #[cfg(feature = "lexical-search")]
+        let base_text_index_cache = self.base_text_index_cache.clone();
+        #[cfg(feature = "lexical-search")]
+        let lexical_cache_dir = self
+            .active_lexical_cache_dir()
+            .map(std::path::Path::to_path_buf);
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = guard;
+            let _ = bg_ctx
+                .scope(run_prewarm_for_manifest(
+                    &prewarmer,
+                    blobs.as_ref(),
+                    tracker.as_ref(),
+                    PrewarmTarget {
+                        index: &index,
+                        epoch,
+                        schema: &schema,
+                        manifest: &manifest,
+                    },
+                    #[cfg(feature = "lexical-search")]
+                    (&cpu, &base_text_index_cache, lexical_cache_dir.as_deref()),
+                ))
+                .await;
+        });
+        self.prewarm_tracker
+            .attach_abort(id, epoch, handle.abort_handle());
+    }
+
+    /// Best-effort startup warm path loading an index's published centroid directory
+    /// and base lexical pack into local caches from object storage.
+    pub async fn prewarm_index_from_storage(&self, id: &IndexId) -> bool {
+        if !self.ram_cache_enabled {
+            return false;
+        }
+        let Some(prewarmer) = self
+            .checkpoint_cache
+            .as_ref()
+            .and_then(|cache| cache.prewarmer())
+        else {
+            return false;
+        };
+        let Ok(Ok(snapshot)) =
+            tokio::time::timeout(Duration::from_secs(5), self.metadata.snapshot(id)).await
+        else {
+            return false;
+        };
+        let Some(manifest) = snapshot.manifest else {
+            return false;
+        };
+        let Some((epoch, guard)) = self.prewarm_tracker.begin(id, manifest.generation) else {
+            return false;
+        };
+        let _guard = guard;
+        let bg_ctx = self.background_prewarm_read_context();
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                bg_ctx.scope(run_prewarm_for_manifest(
+                    &prewarmer,
+                    self.blobs.as_ref(),
+                    self.prewarm_tracker.as_ref(),
+                    PrewarmTarget {
+                        index: id,
+                        epoch,
+                        schema: &snapshot.schema,
+                        manifest: &manifest,
+                    },
+                    #[cfg(feature = "lexical-search")]
+                    (
+                        &self.background_cpu,
+                        &self.base_text_index_cache,
+                        self.active_lexical_cache_dir(),
+                    ),
+                )),
+            )
+            .await,
+            Ok(true)
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_prewarm_for_test(&self, id: &IndexId) {
+        while let Some(mut rx) = self.prewarm_tracker.flight_done(id) {
+            let _ = rx.wait_for(|done| *done).await;
+        }
+    }
+
+    pub(super) async fn validate_recovery_capture(
+        &self,
+        principal: &Principal,
+        capture: &crate::recovery::RecoveryCapture,
+    ) -> Result<()> {
+        let id = &capture.hold.index;
+        principal.authorize(id)?;
+        capture.validate(id, &capture.hold.point_id)?;
+        if capture.hold.released || capture.hold.resource_retired {
+            return Err(Error::NotFound);
+        }
+        // The permanent hold, rather than a newly acquired reader pin, owns
+        // every captured root. Final validation rejects concurrent hold release.
+        if self
+            .metadata
+            .validate_recovery_hold(id, &capture.hold.point_id)
+            .await?
+            != capture.hold
+        {
+            return Err(Error::GenerationConflict);
+        }
+        if self.metadata.resource_retirement(id).await?.is_some() {
+            return Err(Error::NotFound);
+        }
+        if serde_json::to_vec(
+            &self
+                .metadata
+                .read_recovery_capture(id, &capture.hold.point_id)
+                .await?,
+        )? != serde_json::to_vec(capture)?
+        {
+            return Err(Error::GenerationConflict);
+        }
+        Ok(())
+    }
+    /// Read a durable recovery capture without changing pins, revision or receipts.
+    pub async fn read_recovery_capture(
+        &self,
+        principal: &Principal,
+        capture: &crate::recovery::RecoveryCapture,
+    ) -> Result<ReadResult> {
+        principal.authorize(&capture.hold.index)?;
+        let _permit = self.admit()?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            self.validate_recovery_capture(principal, capture).await?;
+            let read = self
+                .load_snapshot(&capture.hold.index, capture.snapshot.current.clone())
+                .await?;
+            self.validate_recovery_capture(principal, capture).await?;
+            Ok(read)
+        })
+        .await
+        .map_err(|_| Error::Dependency("recovery read deadline exceeded".into()))?
+    }
+    /// Rank the same hold-owned snapshot using ordinary lexical materialization.
+    #[cfg(feature = "lexical-search")]
+    pub async fn lexical_recovery_capture(
+        &self,
+        principal: &Principal,
+        capture: &crate::recovery::RecoveryCapture,
+        text_query: &str,
+        top_k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<TextSearchResult> {
+        principal.authorize(&capture.hold.index)?;
+        text::validate_query(text_query, top_k, filter)?;
+        let _permit = self.admit()?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            self.validate_recovery_capture(principal, capture).await?;
+            let read = self
+                .lexical_snapshot(
+                    &capture.hold.index,
+                    capture.snapshot.current.clone(),
+                    text_query,
+                    top_k,
+                    filter,
+                )
+                .await?;
+            self.validate_recovery_capture(principal, capture).await?;
+            Ok(read)
+        })
+        .await
+        .map_err(|_| Error::Dependency("recovery lexical deadline exceeded".into()))?
+    }
+    pub(super) async fn with_snapshot<T, F, Fut>(&self, id: &IndexId, operation: F) -> Result<T>
+    where
+        F: FnOnce(Snapshot) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.with_snapshot_wait(id, Duration::ZERO, Duration::ZERO, operation)
+            .await
+    }
+
+    pub(super) async fn with_vector_snapshot<T, F, Fut>(
+        &self,
+        id: &IndexId,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Snapshot) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.with_snapshot_wait(
+            id,
+            self.snapshot_pending_wait,
+            self.materialized_read_cpu_wait,
+            operation,
+        )
+        .await
+    }
+
+    pub(super) async fn with_snapshot_wait<T, F, Fut>(
+        &self,
+        id: &IndexId,
+        wait: Duration,
+        cpu_wait: Duration,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Snapshot) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let selection = crate::read_trace::phase("bounded_snapshot_select");
+        let snapshot =
+            s3v_objstore::with_snapshot_pending_wait(wait, self.metadata.snapshot(id)).await?;
+        drop(selection);
+        s3v_query::snapshot::with_materialized_read_cpu_wait(cpu_wait, operation(snapshot)).await
+    }
+
+    pub(crate) async fn select_query_snapshot(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        consistency: ReadConsistency,
+    ) -> Result<(Snapshot, u64)> {
+        principal.authorize(id)?;
+        validate_read_consistency(consistency)?;
+        let _permit = self.admit()?;
+        self.select_query_snapshot_admitted(principal, id, consistency)
+            .await
+    }
+
+    pub(crate) async fn select_query_snapshot_admitted(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        consistency: ReadConsistency,
+    ) -> Result<(Snapshot, u64)> {
+        principal.authorize(id)?;
+        validate_read_consistency(consistency)?;
+        match consistency {
+            ReadConsistency::Strong => {
+                let selection = crate::read_trace::phase("bounded_snapshot_select");
+                let snapshot = self
+                    .strong_snapshot_coalescer
+                    .coalesce(id, || {
+                        s3v_objstore::with_snapshot_pending_wait(
+                            self.snapshot_pending_wait,
+                            self.metadata.snapshot(id),
+                        )
+                    })
+                    .await?;
+                drop(selection);
+                Ok((snapshot, 0))
+            }
+            ReadConsistency::Eventual { max_staleness_ms } => {
+                if self.ram_cache_enabled {
+                    let max_age = Duration::from_millis(max_staleness_ms);
+                    let mut cache = self
+                        .eventual_snapshot_cache
+                        .lock()
+                        .expect("eventual snapshot cache lock");
+                    if let Some((fetched_at, snapshot)) = cache.get(id) {
+                        let elapsed = fetched_at.elapsed();
+                        if elapsed <= max_age {
+                            return Ok((snapshot.clone(), elapsed.as_millis() as u64));
+                        }
+                    }
+                }
+                let flight = {
+                    let mut flights = self
+                        .eventual_snapshot_flights
+                        .lock()
+                        .expect("eventual snapshot flights lock");
+                    flights.retain(|_, weak| weak.strong_count() != 0);
+                    let entry = flights.entry(id.clone()).or_default();
+                    if let Some(flight) = entry.upgrade() {
+                        flight
+                    } else {
+                        let flight = Arc::new(OnceCell::new());
+                        *entry = Arc::downgrade(&flight);
+                        flight
+                    }
+                };
+                let (fetched_at, snapshot) = flight
+                    .get_or_try_init(|| async {
+                        let fill_epoch = self.eviction_epochs.epoch_of(&id.tenant);
+                        let selection = crate::read_trace::phase("bounded_snapshot_select");
+                        let snapshot = s3v_objstore::with_snapshot_pending_wait(
+                            self.snapshot_pending_wait,
+                            self.metadata.snapshot(id),
+                        )
+                        .await?;
+                        drop(selection);
+                        let fetched_at = std::time::Instant::now();
+                        if self.ram_cache_enabled {
+                            let mut cache = self
+                                .eventual_snapshot_cache
+                                .lock()
+                                .expect("eventual snapshot cache lock");
+                            let epoch_current =
+                                self.eviction_epochs.epoch_of(&id.tenant) == fill_epoch;
+                            let should_store = epoch_current
+                                && cache
+                                    .peek(id)
+                                    .is_none_or(|(_, existing)| snapshot.cursor >= existing.cursor);
+                            if should_store {
+                                cache.put(id.clone(), (fetched_at, snapshot.clone()));
+                            }
+                        }
+                        Ok::<_, Error>((fetched_at, snapshot))
+                    })
+                    .await?;
+                let age_ms = fetched_at.elapsed().as_millis() as u64;
+                Ok((snapshot.clone(), age_ms))
+            }
+        }
+    }
+
+    pub(super) fn observe_wal_debt_age(&self, id: &IndexId, indexed: u64, lag: u64) -> Duration {
+        let mut debt = self.wal_debt_first_seen.lock().expect("wal debt age lock");
+        if lag == 0 {
+            debt.pop(id);
+            return Duration::ZERO;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some((recorded_indexed, since)) = debt.get_mut(id) {
+            if *recorded_indexed == indexed {
+                return now.saturating_duration_since(*since);
+            }
+            *recorded_indexed = indexed;
+            *since = now;
+            return Duration::ZERO;
+        }
+        debt.put(id.clone(), (indexed, now));
+        Duration::ZERO
+    }
+
+    pub(crate) fn admit_operation(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.admit()
+    }
+
+    pub(crate) fn cpu_tasks(&self) -> usize {
+        self.cpu_tasks
+    }
+
+    #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+    pub(crate) async fn acquire_cpu_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let wait = self.materialized_read_cpu_wait;
+        if wait.is_zero() {
+            self.cpu
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Capacity("CPU operations".into()))
+        } else {
+            tokio::time::timeout(wait, self.cpu.clone().acquire_owned())
+                .await
+                .map_err(|_| Error::Capacity("CPU operations".into()))?
+                .map_err(|_| Error::Capacity("CPU operations".into()))
+        }
+    }
+
+    pub(crate) async fn check_index_open(&self, id: &IndexId) -> Result<()> {
+        let open = self
+            .strong_open_coalescer
+            .coalesce(id, || async {
+                Ok(self.metadata.resource_retirement(id).await?.is_none())
+            })
+            .await?;
+        if !open {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+}
+
+struct PrewarmTarget<'a> {
+    index: &'a IndexId,
+    epoch: u64,
+    schema: &'a IndexSchema,
+    manifest: &'a ManifestRef,
+}
+
+async fn run_prewarm_for_manifest(
+    prewarmer: &query::snapshot::SnapshotPrewarmer,
+    blobs: &dyn BlobStore,
+    tracker: &PrewarmTracker,
+    target: PrewarmTarget<'_>,
+    #[cfg(feature = "lexical-search")] lexical: (
+        &Arc<Semaphore>,
+        &TextIndexCache<BaseTextIndexCacheKey>,
+        Option<&std::path::Path>,
+    ),
+) -> bool {
+    let key = query::snapshot::CheckpointKey::new(
+        target.index.clone(),
+        target.schema.clone(),
+        target.manifest.clone(),
+    );
+    let store = crate::storage::query::RootQueryStore::new(blobs);
+    let centroid_warmed = prewarmer
+        .prewarm_centroid_directory_if(&store, &key, || {
+            tracker.is_current(target.index, target.epoch)
+        })
+        .await
+        .unwrap_or(false);
+    #[cfg(feature = "lexical-search")]
+    let lexical_warmed = if tracker.is_current(target.index, target.epoch) {
+        text_search::prewarm_base_text_index_pack(
+            blobs,
+            lexical.0,
+            lexical.1,
+            lexical.2,
+            text_search::BaseTextPackPrewarmTarget {
+                index: target.index,
+                schema: target.schema,
+                manifest: target.manifest,
+            },
+            || tracker.is_current(target.index, target.epoch),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    } else {
+        false
+    };
+    #[cfg(not(feature = "lexical-search"))]
+    let lexical_warmed = false;
+    centroid_warmed || lexical_warmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engine::EngineLimits,
+        metadata::memory::MemoryMetadata,
+        model::{FORMAT_VERSION, Metric},
+        storage::ObjectStoreBlob,
+    };
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn select_query_snapshot_admitted_completes_16_shards_under_single_operation_permit() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::with_limits(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 1,
+                cpu_tasks: 1,
+                background_operations: 1,
+            },
+        )
+        .unwrap();
+        let principal = Principal::local("tenant-snap".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let ids: Vec<IndexId> = (0..16)
+            .map(|i| IndexId {
+                tenant: "tenant-snap".into(),
+                index: format!("shard-{i:02}"),
+            })
+            .collect();
+        for id in &ids {
+            engine.create_index(&principal, id, &schema).await.unwrap();
+        }
+
+        // Hold the lone `operations = 1` permit and verify `select_query_snapshot` rejects
+        // while `select_query_snapshot_admitted` completes across all 16 concurrent shards.
+        let _permit = engine.admit_operation().unwrap();
+        assert!(matches!(
+            engine
+                .select_query_snapshot(&principal, &ids[0], ReadConsistency::Strong)
+                .await,
+            Err(Error::Capacity(_))
+        ));
+
+        let strong = futures::future::try_join_all(ids.iter().map(|id| {
+            engine.select_query_snapshot_admitted(&principal, id, ReadConsistency::Strong)
+        }))
+        .await
+        .unwrap();
+        assert_eq!(strong.len(), 16);
+
+        let eventual = futures::future::try_join_all(ids.iter().map(|id| {
+            engine.select_query_snapshot_admitted(
+                &principal,
+                id,
+                ReadConsistency::Eventual {
+                    max_staleness_ms: 5_000,
+                },
+            )
+        }))
+        .await
+        .unwrap();
+        assert_eq!(eventual.len(), 16);
+    }
+
+    #[cfg(feature = "lexical-search")]
+    #[test]
+    fn with_checkpoint_cache_policy_scales_text_caches_proportionally() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::new(metadata, blobs).with_checkpoint_cache(2 * 1024 * 1024 * 1024);
+        assert_eq!(engine.text_index_cache.max_bytes(), 512 * 1024 * 1024);
+        assert_eq!(engine.base_text_index_cache.max_bytes(), 512 * 1024 * 1024);
+
+        let clamped_low = engine.with_checkpoint_cache(8 * 1024 * 1024);
+        assert_eq!(clamped_low.text_index_cache.max_bytes(), 32 * 1024 * 1024);
+
+        let clamped_high = clamped_low.with_checkpoint_cache(8 * 1024 * 1024 * 1024);
+        assert_eq!(
+            clamped_high.text_index_cache.max_bytes(),
+            1024 * 1024 * 1024
+        );
+    }
+
+    struct BarrierMetadata {
+        inner: Arc<MemoryMetadata>,
+        snapshot_calls: AtomicUsize,
+        snapshot_gate_call: usize,
+        snapshot_entered: tokio::sync::Notify,
+        snapshot_release: tokio::sync::Notify,
+        retirement_calls: AtomicUsize,
+        retirement_gate_call: usize,
+        retirement_entered: tokio::sync::Notify,
+        retirement_release: tokio::sync::Notify,
+    }
+
+    impl BarrierMetadata {
+        fn new(snapshot_gate_call: usize, retirement_gate_call: usize) -> Self {
+            Self {
+                inner: Arc::new(MemoryMetadata::default()),
+                snapshot_calls: AtomicUsize::new(0),
+                snapshot_gate_call,
+                snapshot_entered: tokio::sync::Notify::new(),
+                snapshot_release: tokio::sync::Notify::new(),
+                retirement_calls: AtomicUsize::new(0),
+                retirement_gate_call,
+                retirement_entered: tokio::sync::Notify::new(),
+                retirement_release: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::metadata::Metadata for BarrierMetadata {
+        async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
+            self.inner.create_index(id, schema).await
+        }
+        async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
+            self.inner.schema(id).await
+        }
+        async fn claim_writer(
+            &self,
+            id: &IndexId,
+            owner: &str,
+        ) -> Result<crate::model::WriterToken> {
+            self.inner.claim_writer(id, owner).await
+        }
+        async fn lookup_request(
+            &self,
+            id: &IndexId,
+            request_id: &str,
+            digest: &str,
+        ) -> Result<Option<crate::model::CommitToken>> {
+            self.inner.lookup_request(id, request_id, digest).await
+        }
+        async fn commit(
+            &self,
+            request: crate::metadata::CommitRequest<'_>,
+        ) -> Result<crate::model::CommitToken> {
+            self.inner.commit(request).await
+        }
+        async fn retire_resource(&self, id: &IndexId) -> Result<crate::model::ResourceRetirement> {
+            self.inner.retire_resource(id).await
+        }
+        async fn resource_retirement(
+            &self,
+            id: &IndexId,
+        ) -> Result<Option<crate::model::ResourceRetirement>> {
+            let call = self.retirement_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = self.inner.resource_retirement(id).await;
+            if call == self.retirement_gate_call {
+                let released = self.retirement_release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                self.retirement_entered.notify_one();
+                released.await;
+            }
+            res
+        }
+        async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+            let call = self.snapshot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let snap = self.inner.snapshot(id).await;
+            if call == self.snapshot_gate_call {
+                let released = self.snapshot_release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                self.snapshot_entered.notify_one();
+                released.await;
+            }
+            snap
+        }
+    }
+
+    async fn wait_for_pending_waiters<T: Clone + Send + Sync + 'static>(
+        coalescer: &LinearizableCoalescer<T>,
+        id: &IndexId,
+        expected: usize,
+    ) {
+        for _ in 0..1_000 {
+            if coalescer.pending_waiters(id) == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "timed out waiting for pending_waiters == {expected} (got {})",
+            coalescer.pending_waiters(id)
+        );
+    }
+
+    async fn append_one_doc(
+        engine: &Engine,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &crate::model::WriterToken,
+        doc_id: &str,
+    ) {
+        engine
+            .apply(
+                principal,
+                id,
+                writer,
+                &format!("req-{doc_id}"),
+                vec![crate::model::Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: doc_id.to_string(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        metadata: std::collections::BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn strong_snapshot_coalescer_is_linearizable_across_waves() {
+        let metadata = Arc::new(BarrierMetadata::new(1, 0));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let principal = Principal::local("tenant-lin".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant-lin".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "lin-writer")
+            .await
+            .unwrap();
+        append_one_doc(&engine, &principal, &id, &writer, "doc-1").await;
+
+        let enter_wait = metadata.snapshot_entered.notified();
+        tokio::pin!(enter_wait);
+        enter_wait.as_mut().enable();
+
+        // Request 1 enters wave-1 fetch() and reads cursor 1 before the barrier.
+        let req1 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                engine
+                    .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+                    .await
+            }
+        });
+        enter_wait.await;
+
+        // Commit doc-2 while wave 1 is blocked -> cursor becomes 2.
+        append_one_doc(&engine, &principal, &id, &writer, "doc-2").await;
+
+        // Requests 2 & 3 arrive while Request 1 is still active -> queue in wave 2.
+        let req2 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                engine
+                    .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+                    .await
+            }
+        });
+        let req3 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                engine
+                    .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+                    .await
+            }
+        });
+        wait_for_pending_waiters(&engine.strong_snapshot_coalescer, &id, 2).await;
+
+        // Release wave 1: Request 1 sees cursor 1; Requests 2 & 3 coalesce into 1 wave-2 fetch
+        // and BOTH observe cursor 2 (total snapshot() calls == 2, never 1 or 3).
+        metadata.snapshot_release.notify_one();
+        let (snap1, age1) = req1.await.unwrap().unwrap();
+        let (snap2, age2) = req2.await.unwrap().unwrap();
+        let (snap3, age3) = req3.await.unwrap().unwrap();
+        assert_eq!(snap1.cursor, 1);
+        assert_eq!(snap2.cursor, 2);
+        assert_eq!(snap3.cursor, 2);
+        assert_eq!((age1, age2, age3), (0, 0, 0));
+        assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
+        assert!(!engine.strong_snapshot_coalescer.is_active(&id));
+    }
+
+    #[tokio::test]
+    async fn strong_snapshot_coalescer_cancellation_never_wedges() {
+        // (a) Cancel all wave-2 waiters BEFORE wave-1 promotes them.
+        let metadata = Arc::new(BarrierMetadata::new(1, 0));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let principal = Principal::local("tenant-cancel".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant-cancel".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+
+        let enter_wait = metadata.snapshot_entered.notified();
+        tokio::pin!(enter_wait);
+        enter_wait.as_mut().enable();
+
+        let req1 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                engine
+                    .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+                    .await
+            }
+        });
+        enter_wait.await;
+
+        let w2_a = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                engine
+                    .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+                    .await
+            }
+        });
+        let w2_b = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                engine
+                    .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+                    .await
+            }
+        });
+        wait_for_pending_waiters(&engine.strong_snapshot_coalescer, &id, 2).await;
+
+        w2_a.abort();
+        w2_b.abort();
+        assert!(w2_a.await.unwrap_err().is_cancelled());
+        assert!(w2_b.await.unwrap_err().is_cancelled());
+        wait_for_pending_waiters(&engine.strong_snapshot_coalescer, &id, 0).await;
+
+        metadata.snapshot_release.notify_one();
+        req1.await.unwrap().unwrap();
+        assert!(!engine.strong_snapshot_coalescer.is_active(&id));
+        assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 1);
+
+        // Next wave proceeds cleanly without wedging.
+        let (snap_after, _) = engine
+            .select_query_snapshot_admitted(&principal, &id, ReadConsistency::Strong)
+            .await
+            .unwrap();
+        assert_eq!(snap_after.cursor, 0);
+        assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
+
+        // (b) Cancel ALL wave-2 waiters AFTER wave-1 finishes and promotes wave-2.
+        let coalescer = Arc::new(LinearizableCoalescer::<u64>::default());
+        let b1_enter = Arc::new(tokio::sync::Notify::new());
+        let b1_release = Arc::new(tokio::sync::Notify::new());
+        let b2_enter = Arc::new(tokio::sync::Notify::new());
+        let b2_release = Arc::new(tokio::sync::Notify::new());
+
+        let spawn_barrier_waiter = |coalescer: &Arc<LinearizableCoalescer<u64>>,
+                                    id: &IndexId,
+                                    enter: &Arc<tokio::sync::Notify>,
+                                    release: &Arc<tokio::sync::Notify>,
+                                    val: u64| {
+            let coalescer = Arc::clone(coalescer);
+            let id = id.clone();
+            let enter = Arc::clone(enter);
+            let release = Arc::clone(release);
+            tokio::spawn(async move {
+                coalescer
+                    .coalesce(&id, || {
+                        let enter = Arc::clone(&enter);
+                        let release = Arc::clone(&release);
+                        async move {
+                            let released = release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            enter.notify_one();
+                            released.await;
+                            Ok(val)
+                        }
+                    })
+                    .await
+            })
+        };
+
+        let b1_enter_wait = b1_enter.notified();
+        tokio::pin!(b1_enter_wait);
+        b1_enter_wait.as_mut().enable();
+
+        let h1 = spawn_barrier_waiter(&coalescer, &id, &b1_enter, &b1_release, 1);
+        b1_enter_wait.await;
+
+        let b2_enter_wait = b2_enter.notified();
+        tokio::pin!(b2_enter_wait);
+        b2_enter_wait.as_mut().enable();
+
+        let h2_a = spawn_barrier_waiter(&coalescer, &id, &b2_enter, &b2_release, 2);
+        let h2_b = spawn_barrier_waiter(&coalescer, &id, &b2_enter, &b2_release, 2);
+        wait_for_pending_waiters(&coalescer, &id, 2).await;
+
+        // Release wave 1 -> wave 2 is promoted and its OnceCell leader enters fetch(),
+        // blocking on b2_release while its peer waits inside OnceCell.
+        b1_release.notify_one();
+        assert_eq!(h1.await.unwrap().unwrap(), 1);
+        b2_enter_wait.await;
+
+        // Abort both promoted wave-2 tasks and verify wave 3 runs immediately.
+        h2_a.abort();
+        h2_b.abort();
+        assert!(h2_a.await.unwrap_err().is_cancelled());
+        assert!(h2_b.await.unwrap_err().is_cancelled());
+        assert!(!coalescer.is_active(&id));
+
+        let v3 = coalescer.coalesce(&id, || async { Ok(3) }).await.unwrap();
+        assert_eq!(v3, 3);
+        assert!(!coalescer.is_active(&id));
+    }
+
+    #[tokio::test]
+    async fn strong_open_coalescer_coalesces_and_observes_retirement() {
+        let metadata = Arc::new(BarrierMetadata::new(0, 1));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let principal = Principal::local("tenant-open".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant-open".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+
+        let enter_wait = metadata.retirement_entered.notified();
+        tokio::pin!(enter_wait);
+        enter_wait.as_mut().enable();
+
+        let check1 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let id = id.clone();
+            async move { engine.check_index_open(&id).await }
+        });
+        enter_wait.await;
+
+        let check2 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let id = id.clone();
+            async move { engine.check_index_open(&id).await }
+        });
+        let check3 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let id = id.clone();
+            async move { engine.check_index_open(&id).await }
+        });
+        wait_for_pending_waiters(&engine.strong_open_coalescer, &id, 2).await;
+
+        metadata.retirement_release.notify_one();
+        check1.await.unwrap().unwrap();
+        check2.await.unwrap().unwrap();
+        check3.await.unwrap().unwrap();
+        assert_eq!(metadata.retirement_calls.load(Ordering::SeqCst), 2);
+        assert!(!engine.strong_open_coalescer.is_active(&id));
+
+        // Retire index -> subsequent concurrent wave observes Err(Error::NotFound).
+        use crate::metadata::Metadata as _;
+        metadata.retire_resource(&id).await.unwrap();
+        let (r1, r2) = tokio::join!(engine.check_index_open(&id), engine.check_index_open(&id));
+        assert!(matches!(r1, Err(Error::NotFound)));
+        assert!(matches!(r2, Err(Error::NotFound)));
+        assert!(!engine.strong_open_coalescer.is_active(&id));
+    }
+}

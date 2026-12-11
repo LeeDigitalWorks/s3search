@@ -1,0 +1,23 @@
+[package]
+name = "s3v-ingest"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+sha2 = "=0.10.9"
+s3v-filter = { path = "../s3v-filter" }
+s3v-format = { path = "../s3v-format" }
+s3v-commit = { path = "../s3v-commit" }
+s3v-proto = { path = "../s3v-proto" }
+thiserror = "=2.0.21"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+object_store = { version = "=0.14.2", default-features = false }
+s3v-objstore = { path = "../s3v-objstore" }
+tokio = { version = "1", features = ["full"] }

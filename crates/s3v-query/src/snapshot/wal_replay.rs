@@ -1,0 +1,1031 @@
+use super::{
+    CheckpointKey, Error, IndexId, IndexSchema, Mutation, ProtectedCheckpointFactory,
+    ReadCpuPermit, Records, Result, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotReadRef,
+    SnapshotRecords, TextArchiveData, VersionedDocument, WalFlightParticipant, WalKey, WalRef,
+    checkpoint_cpu_trace, read_cpu_trace, wal_batch_budget, wal_key_summary::WalKeySummary,
+};
+use futures::StreamExt;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+
+/// Per-materialization cache decisions. Byte values use the cache's admission charge.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct WalRetentionTiming {
+    pub same_cut_replay_hits: u64,
+    pub decoded_batches: usize,
+    pub live_decode_hits: usize,
+    pub live_hits_after_fetch: usize,
+    pub coalesced_decodes: usize,
+    pub inserted: usize,
+    pub bypassed: usize,
+    pub already_present: usize,
+    pub evicted_on_insert: usize,
+    pub maximum_charge: usize,
+    pub minimum_budget: Option<usize>,
+}
+
+/// Durations summed over completed replay workers for a single request.
+#[derive(Default)]
+pub struct ReplayWorkerTiming {
+    pub queue: Duration,
+    pub apply: Duration,
+    pub cleanup: Duration,
+    pub apply_cpu: Duration,
+    pub cleanup_cpu: Duration,
+}
+
+impl ReplayWorkerTiming {
+    fn add(&mut self, worker: Self) {
+        self.queue += worker.queue;
+        self.apply += worker.apply;
+        self.cleanup += worker.cleanup;
+        self.apply_cpu += worker.apply_cpu;
+        self.cleanup_cpu += worker.cleanup_cpu;
+    }
+}
+
+// The worker owns its decoded input through replay. Measure the release of that
+// input separately, on the same thread, while the CPU permit is still held.
+fn replay_worker<B, T>(
+    batches: B,
+    clock: Option<(Instant, fn() -> u64)>,
+    apply: impl FnOnce(&B) -> T,
+) -> (T, ReplayWorkerTiming) {
+    let Some((submitted, cpu_ns)) = clock else {
+        return (apply(&batches), ReplayWorkerTiming::default());
+    };
+    let start = Instant::now();
+    let start_cpu = cpu_ns();
+    let result = apply(&batches);
+    let applied = Instant::now();
+    let applied_cpu = cpu_ns();
+    drop(batches);
+    let end_cpu = cpu_ns();
+    (
+        result,
+        ReplayWorkerTiming {
+            queue: start - submitted,
+            apply: applied - start,
+            cleanup: applied.elapsed(),
+            apply_cpu: Duration::from_nanos(applied_cpu.saturating_sub(start_cpu)),
+            cleanup_cpu: Duration::from_nanos(end_cpu.saturating_sub(applied_cpu)),
+        },
+    )
+}
+
+#[derive(Default)]
+pub struct MaterializationTiming {
+    /// CPU admission site for an unsuccessful profiled read.
+    pub cpu_refusal: Option<&'static str>,
+    /// Sample the shared pool only for traced zero-wait posting scoring.
+    pub trace_posting_cpu_refusal: bool,
+    pub posting_cpu_refusal: Option<checkpoint_cpu_trace::Snapshot>,
+    pub read_cpu_wait: Duration,
+    pub read_cpu_waits: u32,
+    pub posting_cpu_waits: u32,
+    pub posting_cpu_wait: Duration,
+    pub posting_cpu_refusal_after_wait: bool,
+    pub overlay_cpu_waits: u32,
+    pub ann_replay_cache_hit: bool,
+    pub ann_prefix_batches: usize,
+    pub ann_shared_wal_batches: usize,
+    pub ann_wal_join_wait: Duration,
+    pub ann_replay_entry_bytes: usize,
+    pub checkpoint_load: Duration,
+    pub object_reads: Duration,
+    pub wal_decode: Duration,
+    pub replay: Duration,
+    /// Optional thread CPU clock installed by the point-read diagnostics.
+    pub replay_thread_cpu_ns: Option<fn() -> u64>,
+    pub replay_worker: ReplayWorkerTiming,
+    pub scoring: Duration,
+    /// Blob calls for selected WAL entries, including failed reads.
+    pub wal_blob_fetches: u64,
+    /// Selected entries obtained from the checkpoint cache without a Blob call.
+    pub wal_cache_hits: u64,
+    pub wal_retention: WalRetentionTiming,
+    /// Plaintext WAL input bytes after successful Blob reads, before batch decode.
+    /// These are logical bytes, not wire traffic or resident allocation.
+    pub wal_batch_bytes: u64,
+}
+
+tokio::task_local! {
+    pub(super) static MATERIALIZED_READ_CPU_WAIT: Duration;
+}
+
+/// Scope bounded CPU admission to the foreground vector read. All CPU work
+/// continues to use the caller's existing semaphore and request deadline.
+pub async fn with_materialized_read_cpu_wait<F: std::future::Future>(
+    wait: Duration,
+    read: F,
+) -> F::Output {
+    MATERIALIZED_READ_CPU_WAIT.scope(wait, read).await
+}
+
+pub async fn materialized_read_cpu_permit(
+    cpu: Arc<Semaphore>,
+    timing: Option<&mut MaterializationTiming>,
+    stage: &'static str,
+) -> Result<ReadCpuPermit> {
+    let wait = MATERIALIZED_READ_CPU_WAIT
+        .try_with(|wait| *wait)
+        .unwrap_or_default();
+    bounded_read_cpu_permit(cpu, timing, stage, wait, None).await
+}
+
+pub(super) async fn bounded_read_cpu_permit(
+    cpu: Arc<Semaphore>,
+    timing: Option<&mut MaterializationTiming>,
+    stage: &'static str,
+    wait: Duration,
+    remaining: Option<&mut Duration>,
+) -> Result<ReadCpuPermit> {
+    let attempt = read_cpu_trace::Attempt::current(&cpu, stage);
+    let result = raw_bounded_read_cpu_permit(cpu, timing, stage, wait, remaining).await;
+    read_cpu_trace::Attempt::finish(attempt, result, stage)
+}
+
+async fn raw_bounded_read_cpu_permit(
+    cpu: Arc<Semaphore>,
+    timing: Option<&mut MaterializationTiming>,
+    stage: &'static str,
+    wait: Duration,
+    remaining: Option<&mut Duration>,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    let wait = remaining.as_deref().copied().unwrap_or(wait);
+    if wait.is_zero() {
+        return raw_read_cpu_permit(cpu, timing, stage);
+    }
+    if let Ok(permit) = cpu.clone().try_acquire_owned() {
+        return Ok(permit);
+    }
+    let started = (timing.is_some() || remaining.is_some()).then(tokio::time::Instant::now);
+    let permit = tokio::time::timeout(
+        wait,
+        checkpoint_cpu_trace::acquire(cpu.clone(), stage, checkpoint_cpu_trace::read_owner),
+    )
+    .await;
+    let elapsed = started.map_or(Duration::ZERO, |t| t.elapsed());
+    if let Some(remaining) = remaining {
+        *remaining = remaining.saturating_sub(elapsed);
+    }
+    if let Some(timing) = timing {
+        timing.read_cpu_waits += 1;
+        match stage {
+            "posting_scoring" => {
+                timing.posting_cpu_waits += 1;
+                timing.posting_cpu_wait += elapsed;
+            }
+            "overlay_scoring" => timing.overlay_cpu_waits += 1,
+            _ => {}
+        }
+        timing.read_cpu_wait += elapsed;
+        if !matches!(permit, Ok(Ok(_))) {
+            timing.cpu_refusal = Some(stage);
+            if stage == "posting_scoring" && timing.trace_posting_cpu_refusal {
+                timing.posting_cpu_refusal = Some(checkpoint_cpu_trace::snapshot(&cpu));
+                timing.posting_cpu_refusal_after_wait = true;
+            }
+        }
+    }
+    if let Ok(Ok(permit)) = permit {
+        return Ok(permit);
+    }
+    Err(Error::Capacity("CPU operations".into()))
+}
+
+pub(super) fn read_cpu_permit(
+    cpu: Arc<Semaphore>,
+    timing: Option<&mut MaterializationTiming>,
+    stage: &'static str,
+) -> Result<ReadCpuPermit> {
+    let attempt = read_cpu_trace::Attempt::current(&cpu, stage);
+    read_cpu_trace::Attempt::finish(attempt, raw_read_cpu_permit(cpu, timing, stage), stage)
+}
+
+fn raw_read_cpu_permit(
+    cpu: Arc<Semaphore>,
+    mut timing: Option<&mut MaterializationTiming>,
+    stage: &'static str,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    if let Some(timing) = timing.as_deref_mut()
+        && stage == "posting_scoring"
+        && timing.trace_posting_cpu_refusal
+    {
+        return checkpoint_cpu_trace::try_posting_permit(cpu).map_err(|snapshot| {
+            timing.cpu_refusal = Some(stage);
+            timing.posting_cpu_refusal = Some(snapshot);
+            Error::Capacity("CPU operations".into())
+        });
+    }
+    cpu.try_acquire_owned().map_err(|_| {
+        if let Some(timing) = timing {
+            timing.cpu_refusal = Some(stage);
+        }
+        Error::Capacity("CPU operations".into())
+    })
+}
+
+// Sum elapsed wall time for a sequential phase only when request profiling is enabled.
+pub(super) struct PhaseTimer<'a>(Option<(&'a mut Duration, Instant)>);
+
+impl<'a> PhaseTimer<'a> {
+    pub(super) fn start(slot: Option<&'a mut Duration>) -> Self {
+        Self(slot.map(|duration| (duration, Instant::now())))
+    }
+}
+
+impl Drop for PhaseTimer<'_> {
+    fn drop(&mut self) {
+        if let Some((elapsed, started)) = self.0.take() {
+            *elapsed += started.elapsed();
+        }
+    }
+}
+
+pub async fn materialize_original_snapshot(
+    blobs: SnapshotReadRef<'_>,
+    factory: &dyn ProtectedCheckpointFactory,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cpu: Arc<Semaphore>,
+    budget: &SharedWalBatchBudget,
+) -> Result<(SnapshotRecords, Option<TextArchiveData>)> {
+    let (cursor, records, archive) = materialize_snapshot(
+        blobs,
+        factory,
+        id,
+        snapshot,
+        cpu,
+        Materialization::Original(None),
+        budget,
+        None,
+    )
+    .await?;
+    Ok((
+        SnapshotRecords {
+            cursor,
+            records: Arc::unwrap_or_clone(records),
+        },
+        archive,
+    ))
+}
+
+pub async fn materialize_checkpoint_input(
+    blobs: SnapshotReadRef<'_>,
+    factory: &dyn ProtectedCheckpointFactory,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cpu: Arc<Semaphore>,
+    changed: &mut BTreeSet<String>,
+    budget: &SharedWalBatchBudget,
+) -> Result<SnapshotRecords> {
+    let (cursor, records, _) = materialize_snapshot(
+        blobs,
+        factory,
+        id,
+        snapshot,
+        cpu,
+        Materialization::Original(Some(changed)),
+        budget,
+        None,
+    )
+    .await?;
+    Ok(SnapshotRecords {
+        cursor,
+        records: Arc::unwrap_or_clone(records),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn materialize_vector_snapshot(
+    blobs: SnapshotReadRef<'_>,
+    factory: &dyn ProtectedCheckpointFactory,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cpu: Arc<Semaphore>,
+    cache: Option<&SnapshotCache>,
+    budget: &SharedWalBatchBudget,
+    mut timing: Option<&mut MaterializationTiming>,
+) -> Result<(u64, Arc<Records>)> {
+    let participant = if let Some(replays) = cache.and_then(|c| c.same_cut_replays.as_ref()) {
+        // Every request independently selects and validates its own cut before lookup.
+        crate::validate_id(id)?;
+        crate::validate_snapshot_membership(&snapshot)?;
+        replays.join(id, &snapshot, budget, &cpu)
+    } else {
+        None
+    };
+    let cursor = snapshot.cursor;
+    let work = async {
+        materialize_snapshot(
+            blobs,
+            factory,
+            id,
+            snapshot,
+            cpu,
+            Materialization::Vectors(cache),
+            budget,
+            timing.as_deref_mut(),
+        )
+        .await
+        .map(|(_, records, _)| records)
+    };
+    let records = if let Some(participant) = participant {
+        let (records, hit) = participant.materialize(work).await?;
+        if hit && let Some(timing) = timing {
+            timing.wal_retention.same_cut_replay_hits += 1;
+        }
+        records
+    } else {
+        work.await?
+    };
+    Ok((cursor, records))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn materialize_vector_keys(
+    blobs: SnapshotReadRef<'_>,
+    factory: &dyn ProtectedCheckpointFactory,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cpu: Arc<Semaphore>,
+    keys: &[String],
+    cache: Option<&SnapshotCache>,
+    budget: &SharedWalBatchBudget,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<SnapshotRecords> {
+    let keys = keys.iter().map(String::as_str).collect();
+    let (cursor, records, _) = materialize_snapshot(
+        blobs,
+        factory,
+        id,
+        snapshot,
+        cpu,
+        Materialization::Keys(&keys, cache),
+        budget,
+        timing,
+    )
+    .await?;
+    let mut records = Arc::unwrap_or_clone(records);
+    records.retain(|key, _| keys.contains(key.as_str()));
+    Ok(SnapshotRecords { cursor, records })
+}
+
+enum Materialization<'a> {
+    Original(Option<&'a mut BTreeSet<String>>),
+    Vectors(Option<&'a SnapshotCache>),
+    Keys(&'a BTreeSet<&'a str>, Option<&'a SnapshotCache>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn materialize_snapshot(
+    blobs: SnapshotReadRef<'_>,
+    factory: &dyn ProtectedCheckpointFactory,
+    id: &IndexId,
+    mut snapshot: Snapshot,
+    cpu: Arc<Semaphore>,
+    mode: Materialization<'_>,
+    budget: &SharedWalBatchBudget,
+    mut timing: Option<&mut MaterializationTiming>,
+) -> Result<(u64, Arc<Records>, Option<TextArchiveData>)> {
+    crate::validate_id(id)?;
+    crate::validate_snapshot_membership(&snapshot)?;
+    let newest_keys = match &mode {
+        Materialization::Keys(keys, Some(cache))
+            if cache.newest_first_keys
+                && !keys.is_empty()
+                && snapshot.wal.iter().all(|r| r.slot.is_some()) =>
+        {
+            let mut previous_slot = 0;
+            for r in &snapshot.wal {
+                let ordinal = s3v_format::layout::slot_ordinal(id, &r.object.key)
+                    .map_err(|_| crate::corrupt("invalid point-read slot scope"))?;
+                if Some(ordinal) != r.slot || ordinal <= previous_slot {
+                    return Err(crate::corrupt("point-read slot ordinal mismatch"));
+                }
+                previous_slot = ordinal;
+            }
+            Some(*keys)
+        }
+        _ => None,
+    };
+    let (indexed_through, base, archive) = match &snapshot.manifest {
+        Some(manifest) => {
+            let started = timing.is_some().then(Instant::now);
+            let (records, archive) = match &mode {
+                Materialization::Original(_) => {
+                    let (records, archive) = factory
+                        .original(blobs, id, &snapshot.schema, manifest)
+                        .await?;
+                    (Arc::new(records), archive)
+                }
+                Materialization::Vectors(Some(cache)) => (
+                    cache
+                        .load(
+                            blobs,
+                            CheckpointKey {
+                                index: id.clone(),
+                                schema: snapshot.schema.clone(),
+                                manifest: manifest.clone(),
+                            },
+                        )
+                        .await?,
+                    None,
+                ),
+                Materialization::Keys(keys, cache) => {
+                    let key = CheckpointKey {
+                        index: id.clone(),
+                        schema: snapshot.schema.clone(),
+                        manifest: manifest.clone(),
+                    };
+                    let records =
+                        if let Some(base) = cache.and_then(|cache| cache.checkpoints.get(&key)) {
+                            keys.iter()
+                                .filter_map(|key| {
+                                    base.get(*key)
+                                        .map(|value| ((*key).to_owned(), value.clone()))
+                                })
+                                .collect()
+                        } else if let Some(cache) = cache {
+                            if let Some(view) =
+                                cache.packed_manifest(blobs, key.clone()).await?.as_ref()
+                                && view.packed()
+                            {
+                                let view = view.clone();
+                                let matching: Vec<usize> = (0..view.page_count())
+                                    .filter(|&ordinal| {
+                                        let identity = view.page_identity(ordinal);
+                                        keys.range(identity.first..=identity.last).next().is_some()
+                                    })
+                                    .collect();
+                                let mut records = Records::new();
+                                let mut pages =
+                                    futures::stream::iter(matching.into_iter().map(|ordinal| {
+                                        let view = view.clone();
+                                        let key = &key;
+                                        async move {
+                                            let page = cache
+                                                .packed_page(blobs, key, view.as_ref(), ordinal)
+                                                .await?;
+                                            Ok::<_, Error>((ordinal, page))
+                                        }
+                                    }))
+                                    .buffer_unordered(4);
+                                while let Some((ordinal, page)) =
+                                    futures::TryStreamExt::try_next(&mut pages).await?
+                                {
+                                    let identity = view.page_identity(ordinal);
+                                    for &requested in keys.range(identity.first..=identity.last) {
+                                        if let Some(record) = page.get(requested) {
+                                            records.insert(requested.to_owned(), record.clone());
+                                        }
+                                    }
+                                }
+                                let delta_overlay =
+                                    cache.delta_overlay(blobs, view.as_ref(), &key).await?;
+                                for &requested in keys.iter() {
+                                    if let Some(record) = delta_overlay.records.get(requested) {
+                                        records.insert(requested.to_owned(), record.clone());
+                                    } else if delta_overlay.changed.contains(requested) {
+                                        records.remove(requested);
+                                    }
+                                }
+                                records
+                            } else {
+                                factory
+                                    .keys(blobs, id, &snapshot.schema, manifest, keys)
+                                    .await?
+                            }
+                        } else {
+                            factory
+                                .keys(blobs, id, &snapshot.schema, manifest, keys)
+                                .await?
+                        };
+                    (Arc::new(records), None)
+                }
+                Materialization::Vectors(None) => {
+                    let (records, _) = factory
+                        .records(blobs, id, &snapshot.schema, manifest)
+                        .await?;
+                    (Arc::new(records), None)
+                }
+            };
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                timing.checkpoint_load = started.elapsed();
+            }
+            (manifest.indexed_through, records, archive)
+        }
+        None => (0, Arc::new(BTreeMap::new()), None),
+    };
+    snapshot
+        .wal
+        .retain(|wal| wal.token.last_sequence > indexed_through);
+    let has_tail = !snapshot.wal.is_empty();
+    // Checkpoint loading already validated records, order and sequences.
+    // Complete membership above ensures an empty tail ends at the cursor.
+    if !has_tail && matches!(mode, Materialization::Vectors(Some(_))) {
+        return Ok((snapshot.cursor, base, None));
+    }
+    let cache = match &mode {
+        Materialization::Vectors(cache) | Materialization::Keys(_, cache) => cache,
+        Materialization::Original(_) => &None,
+    };
+    if let Some(keys) = newest_keys
+        && has_tail
+    {
+        let mut unresolved: BTreeSet<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+        let mut records = Arc::unwrap_or_clone(base);
+        let mut checkpoint_schema = Some(snapshot.schema.clone());
+        let summaries = cache
+            .and_then(|c| c.wal_key_summaries.as_ref())
+            .map(|cache| {
+                let hashes = keys
+                    .iter()
+                    .map(|key| WalKeySummary::fingerprint(key))
+                    .collect::<Vec<_>>();
+                (cache, hashes)
+            });
+        // The base is already authenticated. Walk only the selected post-checkpoint
+        // slots. Once a key has a winning mutation, older values cannot supersede it.
+        for refs in snapshot.wal.rchunks(budget.fetch_width) {
+            if unresolved.is_empty() {
+                break;
+            }
+            let skip = summaries.as_ref().is_some_and(|(cache, hashes)| {
+                WalKeySummary::excludes_chunk(cache, id, &snapshot.schema, refs, hashes)
+            });
+            if skip && checkpoint_schema.is_none() {
+                continue;
+            }
+            let batches = if skip {
+                Vec::new()
+            } else {
+                load_wal_refs(
+                    blobs,
+                    id,
+                    &snapshot.schema,
+                    refs,
+                    *cache,
+                    budget,
+                    timing.as_deref_mut(),
+                )
+                .await?
+            };
+            let permit =
+                materialized_read_cpu_permit(cpu.clone(), timing.as_deref_mut(), "wal_replay")
+                    .await?;
+            let started = timing.is_some().then(Instant::now);
+            let mut sequence = refs
+                .last()
+                .expect("nonempty slot chunk")
+                .token
+                .last_sequence;
+            let validate_base = checkpoint_schema.take();
+            let clock = timing
+                .as_ref()
+                .and_then(|t| t.replay_thread_cpu_ns)
+                .map(|f| (Instant::now(), f));
+            let (result, worker) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                replay_worker(batches, clock, move |batches| {
+                    if let Some(schema) = validate_base {
+                        crate::validate_checkpoint_records(&schema, &records, indexed_through)?;
+                    }
+                    for batch in batches.iter().rev() {
+                        for mutation in batch.mutations.iter().rev() {
+                            match mutation {
+                                Mutation::Upsert { document }
+                                    if unresolved.remove(&document.key) =>
+                                {
+                                    records.insert(
+                                        document.key.clone(),
+                                        VersionedDocument {
+                                            sequence,
+                                            document: document.clone(),
+                                        },
+                                    );
+                                }
+                                Mutation::Delete { key } if unresolved.remove(key) => {
+                                    records.remove(key);
+                                }
+                                _ => {}
+                            }
+                            sequence -= 1;
+                        }
+                    }
+                    Ok::<_, Error>((unresolved, records))
+                })
+            })
+            .await
+            .map_err(|_| Error::Dependency("key replay worker failed".into()))?;
+            if let Some(t) = timing.as_deref_mut() {
+                t.replay_worker.add(worker);
+            }
+            (unresolved, records) = result?;
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                timing.replay += started.elapsed();
+            }
+        }
+        return Ok((snapshot.cursor, Arc::new(records), None));
+    }
+    let batches = load_wal(blobs, id, &snapshot, *cache, budget, timing.as_deref_mut()).await?;
+    if let Materialization::Original(Some(changed)) = mode {
+        changed.extend(
+            batches
+                .iter()
+                .flat_map(|batch| &batch.mutations)
+                .map(|mutation| match mutation {
+                    Mutation::Upsert { document } => document.key.clone(),
+                    Mutation::Delete { key } => key.clone(),
+                }),
+        );
+    }
+    let cursor = snapshot.cursor;
+    let started = timing.is_some().then(Instant::now);
+    let cpu = materialized_read_cpu_permit(cpu, timing.as_deref_mut(), "wal_replay").await?;
+    #[cfg(test)]
+    let replay_budget = budget.clone();
+    let clock = timing
+        .as_ref()
+        .and_then(|t| t.replay_thread_cpu_ns)
+        .map(|f| (Instant::now(), f));
+    let (result, worker) = tokio::task::spawn_blocking(move || {
+        let _permit = cpu;
+        let result = replay_worker(batches, clock, |batches| {
+            let result = crate::replay_borrowed(
+                &snapshot,
+                batches.iter().map(|batch| batch.batch()),
+                indexed_through,
+                Arc::unwrap_or_clone(base),
+            );
+            #[cfg(test)]
+            let result = replay_budget.complete_replay_for_test(result);
+            result
+        });
+        #[cfg(test)]
+        replay_budget.after_batch_drop_for_test();
+        result
+    })
+    .await
+    .map_err(|_| Error::Dependency("replay worker failed".into()))?;
+    if let Some(t) = timing.as_deref_mut() {
+        t.replay_worker.add(worker);
+    }
+    let records = result?;
+    if let (Some(timing), Some(started)) = (timing, started) {
+        timing.replay = started.elapsed();
+    }
+    Ok((
+        cursor,
+        Arc::new(records),
+        if has_tail { None } else { archive },
+    ))
+}
+
+enum WalRead {
+    Live(Arc<wal_batch_budget::BudgetedWalBatch>, Option<usize>),
+    Cached(Arc<wal_batch_budget::BudgetedWalBatch>),
+    Fetched(bytes::Bytes, Option<WalFlightParticipant>),
+}
+
+struct WalFetchTiming<'a> {
+    summary: &'a mut MaterializationTiming,
+    attempts: &'a AtomicU64,
+}
+
+impl Drop for WalFetchTiming<'_> {
+    fn drop(&mut self) {
+        self.summary.wal_blob_fetches += self.attempts.load(Relaxed);
+    }
+}
+
+async fn fetch_wal<'a>(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    schema: &IndexSchema,
+    reference: &'a WalRef,
+    cache: Option<&SnapshotCache>,
+    attempts: Option<&AtomicU64>,
+    budget: &SharedWalBatchBudget,
+) -> Result<(&'a WalRef, Option<WalKey>, WalRead)> {
+    let cache = cache.filter(|cache| {
+        cache
+            .wal_decode_flights
+            .as_ref()
+            .is_none_or(|(owner, _)| owner.shares_budget_with(budget))
+    });
+    let key = cache.map(|_| WalKey {
+        index: id.clone(),
+        schema: schema.clone(),
+        reference: reference.clone(),
+    });
+    let live = || cache?.live_wal.as_ref()?.verified(key.as_ref()?, budget);
+    let read = match cache
+        .zip(key.as_ref())
+        .and_then(|(cache, key)| cache.wal.get(key))
+    {
+        Some(batch) => WalRead::Cached(batch),
+        None => {
+            if let Some(batch) = live() {
+                return Ok((reference, key, WalRead::Live(batch, None)));
+            }
+            let fetch = async {
+                if let Some(attempts) = attempts {
+                    attempts.fetch_add(1, Relaxed);
+                }
+                blobs.get(&reference.object).await
+            };
+            let fetch_key = key.as_ref();
+            let fetch = || async move {
+                match cache
+                    .and_then(|cache| cache.wal_loads.as_ref())
+                    .zip(fetch_key)
+                {
+                    Some((loads, key)) => loads.read(key, fetch).await,
+                    None => fetch.await,
+                }
+            };
+            let participant = cache.and_then(|cache| {
+                let (_, slots) = cache.wal_decode_flights.as_ref()?;
+                cache.live_wal.as_ref()?.participate(key.as_ref()?, slots)
+            });
+            // Any waiter may initialize when the preceding initializer cancels.
+            // A participant holds no GET permit while waiting on either cell.
+            let bytes = match &participant {
+                Some(p) => p.flight.payload.get_or_try_init(fetch).await?.clone(),
+                None => fetch().await?,
+            };
+            if participant.is_some() {
+                WalRead::Fetched(bytes, participant)
+            } else {
+                match live() {
+                    Some(batch) => WalRead::Live(batch, Some(bytes.len())),
+                    None => WalRead::Fetched(bytes, None),
+                }
+            }
+        }
+    };
+    Ok((reference, key, read))
+}
+
+pub(super) async fn load_wal(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    snapshot: &Snapshot,
+    cache: Option<&SnapshotCache>,
+    budget: &SharedWalBatchBudget,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<Vec<Arc<wal_batch_budget::BudgetedWalBatch>>> {
+    load_wal_refs(
+        blobs,
+        id,
+        &snapshot.schema,
+        &snapshot.wal,
+        cache,
+        budget,
+        timing,
+    )
+    .await
+}
+
+pub(super) async fn load_wal_refs(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    schema: &IndexSchema,
+    refs: &[WalRef],
+    cache: Option<&SnapshotCache>,
+    budget: &SharedWalBatchBudget,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<Vec<Arc<wal_batch_budget::BudgetedWalBatch>>> {
+    let calls = AtomicU64::new(0);
+    let attempts = timing.is_some().then_some(&calls);
+    // Ordered prefetch can issue sibling GETs before the consumer sees the
+    // first result. Flush attempts on errors and caller cancellation as well.
+    let mut timing = timing.map(|summary| WalFetchTiming {
+        summary,
+        attempts: &calls,
+    });
+    let mut batches = Vec::with_capacity(refs.len());
+    let mut references = refs.iter();
+    let mut pending = futures::stream::FuturesOrdered::new();
+    loop {
+        let started = timing.is_some().then(Instant::now);
+        let next = if budget.fetch_width == 1 {
+            let Some(reference) = references.next() else {
+                break;
+            };
+            fetch_wal(blobs, id, schema, reference, cache, attempts, budget).await
+        } else {
+            while pending.len() < budget.fetch_width {
+                let Some(reference) = references.next() else {
+                    break;
+                };
+                pending.push_back(fetch_wal(
+                    blobs, id, schema, reference, cache, attempts, budget,
+                ));
+            }
+            let Some(next) = pending.next().await else {
+                break;
+            };
+            next
+        };
+        let (reference, key, read) = next?;
+        let received = timing.is_some().then(Instant::now);
+        let (payload, participant) = match read {
+            WalRead::Live(batch, fetched_bytes) => {
+                if let Some(t) = timing.as_mut() {
+                    t.summary.wal_retention.live_decode_hits += 1;
+                    if let Some(bytes) = fetched_bytes {
+                        t.summary.wal_retention.live_hits_after_fetch += 1;
+                        t.summary.wal_batch_bytes += bytes as u64;
+                        t.summary.object_reads += received.unwrap() - started.unwrap();
+                    } else {
+                        t.summary.wal_cache_hits += 1;
+                    }
+                }
+                batches.push(batch);
+                continue;
+            }
+            WalRead::Cached(batch) => {
+                if let Some((owner, identity)) = cache.zip(key.as_ref())
+                    && let Some(summaries) = &owner.wal_key_summaries
+                {
+                    WalKeySummary::remember(summaries, &owner.wal, identity, batch.batch());
+                }
+                if let Some(timing) = timing.as_mut() {
+                    timing.summary.wal_cache_hits += 1;
+                }
+                batches.push(batch);
+                continue;
+            }
+            WalRead::Fetched(payload, participant) => (payload, participant),
+        };
+        let mut initialized = false;
+        let decode = || -> Result<_> {
+            initialized = true;
+            if let Some(timing) = timing.as_mut() {
+                timing.summary.wal_batch_bytes += payload.len() as u64;
+                timing.summary.wal_retention.decoded_batches += 1;
+            }
+            let batch = crate::decode_wal_payload(id, schema, reference, &payload)?;
+            if let (Some(timing), Some(started), Some(received)) =
+                (timing.as_mut(), started, received)
+            {
+                timing.summary.object_reads += received - started;
+                timing.summary.wal_decode += received.elapsed();
+            }
+            let batch = if let Some((cache, key)) = cache.zip(key) {
+                if let Some(summaries) = &cache.wal_key_summaries {
+                    WalKeySummary::remember(summaries, &cache.wal, &key, &batch);
+                }
+                let batch = budget.retain(batch, reference.object.bytes)?;
+                let charge = 1024 + payload.len() * 4 + batch.mutations.len() * 512;
+                let retention = timing.as_mut().map(|t| &mut t.summary.wal_retention);
+                let live_key = cache.live_wal.as_ref().map(|_| key.clone());
+                let batch = if let Some(summaries) = &cache.wal_key_summaries {
+                    // Both insertion paths lock summaries before batches so a concurrent
+                    // reservation cannot spend the same free bytes.
+                    let _summaries_guard = summaries.evict_lock.lock().expect("WAL key summaries");
+                    cache.wal.remember_with_budget(
+                        key,
+                        batch,
+                        charge,
+                        cache.wal.budget.saturating_sub(summaries.bytes()),
+                        retention,
+                    )
+                } else {
+                    cache
+                        .wal
+                        .remember_with_budget(key, batch, charge, cache.wal.budget, retention)
+                };
+                if let Some((live, identity)) = cache.live_wal.as_ref().zip(live_key.as_ref()) {
+                    live.observe(identity, &batch);
+                }
+                batch
+            } else {
+                Arc::new(budget.retain(batch, reference.object.bytes)?)
+            };
+            Ok(batch)
+        };
+        let batch = match participant {
+            Some(p) => p
+                .flight
+                .batch
+                .get_or_try_init(|| std::future::ready(decode()))
+                .await?
+                .clone(),
+            None => decode()?,
+        };
+        if !initialized && let Some(t) = timing.as_mut() {
+            t.summary.wal_cache_hits += 1;
+            t.summary.wal_retention.coalesced_decodes += 1;
+        }
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
+pub async fn checkpoint_tail(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    mut snapshot: Snapshot,
+    budget: &SharedWalBatchBudget,
+) -> Result<(BTreeSet<String>, Records)> {
+    crate::validate_snapshot_membership(&snapshot)?;
+    let watermark = snapshot
+        .manifest
+        .as_ref()
+        .map_or(0, |manifest| manifest.indexed_through);
+    snapshot
+        .wal
+        .retain(|wal| wal.token.last_sequence > watermark);
+    let batches = load_wal(blobs, id, &snapshot, None, budget, None).await?;
+    let records = crate::replay_borrowed(
+        &snapshot,
+        batches.iter().map(|batch| batch.batch()),
+        watermark,
+        BTreeMap::new(),
+    )?;
+    let changed = batches
+        .iter()
+        .flat_map(|batch| &batch.mutations)
+        .map(|mutation| match mutation {
+            Mutation::Upsert { document } => document.key.clone(),
+            Mutation::Delete { key } => key.clone(),
+        })
+        .collect();
+    drop(batches);
+    Ok((changed, records))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn materialize_vector_page(
+    blobs: SnapshotReadRef<'_>,
+    factory: &dyn ProtectedCheckpointFactory,
+    id: &IndexId,
+    mut snapshot: Snapshot,
+    cache: Option<&SnapshotCache>,
+    budget: &SharedWalBatchBudget,
+    after: &str,
+    limit: usize,
+) -> Result<Vec<VersionedDocument>> {
+    crate::validate_id(id)?;
+    crate::validate_snapshot_membership(&snapshot)?;
+    let indexed_through = snapshot
+        .manifest
+        .as_ref()
+        .map_or(0, |manifest| manifest.indexed_through);
+    snapshot
+        .wal
+        .retain(|wal| wal.token.last_sequence > indexed_through);
+    let batches = load_wal(blobs, id, &snapshot, cache, budget, None).await?;
+    let overlay = crate::replay_borrowed(
+        &snapshot,
+        batches.iter().map(|batch| batch.batch()),
+        indexed_through,
+        BTreeMap::new(),
+    )?;
+    let changed = batches
+        .iter()
+        .flat_map(|batch| batch.mutations.iter())
+        .map(|mutation| match mutation {
+            Mutation::Upsert { document } => document.key.as_str(),
+            Mutation::Delete { key } => key.as_str(),
+        })
+        .collect();
+    let mut records = match &snapshot.manifest {
+        Some(manifest) => {
+            factory
+                .page(
+                    blobs,
+                    id,
+                    &snapshot.schema,
+                    manifest,
+                    after,
+                    limit,
+                    &changed,
+                )
+                .await?
+        }
+        None => BTreeMap::new(),
+    };
+    // The factory returns owned records before page selection finishes, so
+    // borrowed changed keys and their source batches need no longer be held.
+    drop(changed);
+    drop(batches);
+    records.extend(
+        overlay
+            .into_iter()
+            .filter(|(key, _)| key.as_str() > after)
+            .take(limit),
+    );
+    Ok(records.into_values().take(limit).collect())
+}

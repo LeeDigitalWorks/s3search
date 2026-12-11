@@ -1,0 +1,1845 @@
+use super::*;
+
+pub(super) struct NoopFactory;
+#[async_trait::async_trait]
+impl ProtectedCheckpointFactory for NoopFactory {
+    async fn original(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<(Records, Option<TextArchiveData>)> {
+        unreachable!()
+    }
+    async fn records(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<(Records, u64)> {
+        unreachable!()
+    }
+    async fn keys(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+        _: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        unreachable!()
+    }
+    async fn page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+        _: &str,
+        _: usize,
+        _: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        unreachable!()
+    }
+    async fn open_view(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<ProtectedView> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn zero_budget_never_retains_plaintext() {
+    let cache = ReadCache::new(0);
+    assert_eq!(*cache.remember("page", "decoded", 0), "decoded");
+    assert!(cache.get(&"page").is_none());
+}
+
+fn wal_key(index: &IndexId, schema: &IndexSchema, sequence: u64) -> WalKey {
+    WalKey {
+        index: index.clone(),
+        schema: schema.clone(),
+        reference: WalRef {
+            object: ObjectRef {
+                key: format!("wal/{sequence}"),
+                sha256: "0".repeat(64),
+                bytes: 64,
+            },
+            token: CommitToken {
+                first_sequence: sequence,
+                last_sequence: sequence,
+            },
+            request_id: sequence.to_string(),
+            digest: "0".repeat(64),
+            slot: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn wal_sharing_bounds_participants_and_recovers_from_failed_or_cancelled_reads() {
+    use bytes::Bytes;
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "index".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    let key = wal_key(&id, &schema, 1);
+    let loads = WalLoads {
+        participants: Semaphore::new(3),
+        fetch_slots: None,
+        loads: Mutex::default(),
+    };
+    for finish in ["success", "failure", "cancel"] {
+        let (release, started) = tokio::sync::oneshot::channel();
+        let mut leader = Box::pin(loads.read(&key, async {
+            started.await.unwrap();
+            if finish == "failure" {
+                Err(Error::Dependency("injected".into()))
+            } else {
+                Ok(Bytes::from_static(b"payload"))
+            }
+        }));
+        assert!(futures::poll!(&mut leader).is_pending());
+        let mut other_object = key.clone();
+        other_object.reference.object.sha256 = "1".repeat(64);
+        let mut other_tenant = key.clone();
+        other_tenant.index.tenant = "other".into();
+        let mut other_schema = key.clone();
+        other_schema.schema.dimension += 1;
+        for distinct in [other_object, other_tenant, other_schema] {
+            let mut read =
+                Box::pin(loads.read(&distinct, async { Ok(Bytes::from_static(b"distinct")) }));
+            assert!(
+                matches!(futures::poll!(&mut read), std::task::Poll::Ready(Ok(value)) if value == b"distinct"[..])
+            );
+        }
+        let calls = AtomicU64::default();
+        let retry = || async {
+            calls.fetch_add(1, Relaxed);
+            Ok(Bytes::from_static(b"payload"))
+        };
+        let mut follower = Box::pin(loads.read(&key, retry()));
+        let mut cancelled = Box::pin(loads.read(&key, retry()));
+        assert!(futures::poll!(&mut follower).is_pending());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(loads.participants.available_permits(), 0);
+        loads.read(&key, retry()).await.unwrap(); // overflow uses ordinary admission
+        drop(cancelled);
+        assert_eq!(loads.participants.available_permits(), 1);
+        if finish == "cancel" {
+            drop(leader);
+        } else {
+            release.send(()).unwrap();
+            assert_eq!(leader.await.is_ok(), finish == "success");
+        }
+        assert_eq!(follower.await.unwrap(), &b"payload"[..]);
+        assert_eq!(calls.load(Relaxed), if finish == "success" { 1 } else { 2 });
+        assert_eq!(loads.participants.available_permits(), 3);
+        // A later request must fetch again even after a successful flight.
+        loads.read(&key, retry()).await.unwrap();
+        assert_eq!(calls.load(Relaxed), if finish == "success" { 2 } else { 3 });
+    }
+}
+
+#[test]
+fn wal_cache_fits_one_full_tail_without_entry_churn() {
+    let cache = SnapshotCache::new(
+        128 * 1024 * 1024,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+    );
+    let index = IndexId {
+        tenant: "synthetic".into(),
+        index: "wal".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    let key = |sequence| wal_key(&index, &schema, sequence);
+    let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+    for sequence in 1..=MAX_WAL_BATCHES as u64 {
+        cache.wal.remember(
+            key(sequence),
+            budget
+                .retain(
+                    WalBatch {
+                        format_version: 1,
+                        index: index.clone(),
+                        schema_version: 1,
+                        request_id: sequence.to_string(),
+                        mutations: vec![],
+                    },
+                    64,
+                )
+                .unwrap(),
+            1024,
+        );
+    }
+    for sequence in 1..=MAX_WAL_BATCHES as u64 {
+        assert!(
+            cache.wal.get(&key(sequence)).is_some(),
+            "missing batch {sequence}"
+        );
+    }
+}
+
+#[test]
+fn summary_growth_reclaims_only_required_decoded_lru_entries() {
+    let mut cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "index".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+    let batch = WalBatch {
+        format_version: 1,
+        index: id.clone(),
+        schema_version: 1,
+        request_id: "example".into(),
+        mutations: vec![],
+    };
+    for seq in 1..=8 {
+        cache.wal.remember(
+            wal_key(&id, &schema, seq),
+            budget.retain(batch.clone(), 64).unwrap(),
+            1024,
+        );
+    }
+    cache.enable_wal_key_summaries();
+    assert_eq!(cache.wal.bytes(), 8192);
+    // Touch the first decoded batch so growing summaries must evict the second.
+    assert!(cache.wal.get(&wal_key(&id, &schema, 1)).is_some());
+    let mut key = wal_key(&id, &schema, 9);
+    key.reference.slot = Some(9);
+    let summaries = cache.wal_key_summaries.as_ref().unwrap();
+    WalKeySummary::remember(summaries, &cache.wal, &key, &batch);
+    assert_eq!(cache.wal_key_summary_usage().0, 1);
+    assert_eq!(cache.wal.bytes(), 7168);
+    assert!(cache.wal.get(&wal_key(&id, &schema, 2)).is_none());
+    assert!(cache.wal.get(&wal_key(&id, &schema, 1)).is_some());
+    // A duplicate reservation cannot evict another batch.
+    WalKeySummary::remember(summaries, &cache.wal, &key, &batch);
+    assert_eq!(cache.wal.bytes(), 7168);
+}
+
+#[test]
+fn byte_and_entry_limits_evict_least_recently_used_entries() {
+    let cache = ReadCache::with_capacity(10, 2);
+    cache.remember("first", 1, 4);
+    cache.remember("second", 2, 4);
+    assert_eq!(cache.get(&"first").as_deref(), Some(&1));
+    cache.remember("third", 3, 4);
+    assert!(cache.get(&"second").is_none());
+    cache.remember("large", 4, 9);
+    assert!(cache.get(&"first").is_none());
+    assert!(cache.get(&"third").is_none());
+    assert_eq!(cache.get(&"large").as_deref(), Some(&4));
+    cache.remember("oversized", 5, 11);
+    assert!(cache.get(&"oversized").is_none());
+    assert_eq!(cache.get(&"large").as_deref(), Some(&4));
+}
+
+#[cfg(test)]
+mod wal_batch_lifetime {
+    use super::*;
+    use crate::snapshot::wal_batch_budget::{ReplayControl, ReplayEvent, ReplayGate};
+    use bytes::Bytes;
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct WalFixture {
+        id: IndexId,
+        snapshot: Snapshot,
+        payload: Bytes,
+    }
+
+    impl WalFixture {
+        fn new(name: &str) -> Self {
+            let id = IndexId {
+                tenant: "synthetic".into(),
+                index: "wal-lifetime".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            };
+            let batch = WalBatch {
+                format_version: FORMAT_VERSION,
+                index: id.clone(),
+                schema_version: schema.version,
+                request_id: format!("batch-{name}"),
+                mutations: vec![Mutation::Upsert {
+                    document: Document {
+                        key: format!("record-{name}"),
+                        vector: vec![1.0, 0.0],
+                        text: None,
+                        metadata: BTreeMap::new(),
+                    },
+                }],
+            };
+            let payload = Bytes::from(serde_json::to_vec(&batch).unwrap());
+            let digest = s3v_format::layout::checksum(&payload);
+            let object = ObjectRef {
+                key: format!("v1/tenants/synthetic/indexes/wal-lifetime/wal/{name}"),
+                sha256: digest.clone(),
+                bytes: payload.len() as u64,
+            };
+            let reference = WalRef {
+                object,
+                token: CommitToken {
+                    first_sequence: 1,
+                    last_sequence: 1,
+                },
+                request_id: batch.request_id,
+                digest,
+                slot: None,
+            };
+            Self {
+                id,
+                snapshot: Snapshot {
+                    schema,
+                    cursor: 1,
+                    wal_floor: 0,
+                    manifest: None,
+                    slot_cut: None,
+                    wal: vec![reference],
+                },
+                payload,
+            }
+        }
+
+        fn cost(&self) -> usize {
+            self.snapshot.wal[0].object.bytes as usize
+        }
+    }
+
+    type ObjectReadGate = Option<(
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>;
+
+    #[derive(Default)]
+    struct WalStore {
+        payloads: HashMap<String, Bytes>,
+        reads: AtomicUsize,
+        gate: tokio::sync::Mutex<ObjectReadGate>,
+    }
+
+    impl WalStore {
+        fn new(fixtures: &[&WalFixture]) -> Self {
+            Self {
+                payloads: fixtures
+                    .iter()
+                    .map(|fixture| {
+                        (
+                            fixture.snapshot.wal[0].object.key.clone(),
+                            fixture.payload.clone(),
+                        )
+                    })
+                    .collect(),
+                ..Self::default()
+            }
+        }
+
+        async fn gate_on(
+            &self,
+            key: String,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *self.gate.lock().await = Some((key, started_tx, release_rx));
+            (started_rx, release_tx)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for WalStore {
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let payload = self
+                .payloads
+                .get(&reference.key)
+                .expect("fixture contains the selected WAL object")
+                .clone();
+            let gated = self
+                .gate
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|(key, ..)| key == &reference.key);
+            if gated {
+                let (_, started, release) = self.gate.lock().await.take().unwrap();
+                started.send(()).unwrap();
+                release.await.unwrap();
+            }
+            Ok(payload)
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_wal_window_replays_in_order_and_releases_cancelled_reads() {
+        let mut first = WalFixture::new("one");
+        let second = WalFixture::new("two");
+        let third = WalFixture::new("three");
+        let store = WalStore::new(&[&first, &second, &third]);
+        for (fixture, sequence) in [(&second, 2), (&third, 3)] {
+            let mut reference = fixture.snapshot.wal[0].clone();
+            reference.token = CommitToken {
+                first_sequence: sequence,
+                last_sequence: sequence,
+            };
+            first.snapshot.wal.push(reference);
+        }
+        first.snapshot.cursor = 3;
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver))
+            .with_fetch_width(2)
+            .unwrap();
+        let key = first.snapshot.wal[0].object.key.clone();
+        let release = {
+            let (started, release) = store.gate_on(key.clone()).await;
+            let mut timing = MaterializationTiming::default();
+            let mut read = Box::pin(load_wal(
+                &store,
+                &first.id,
+                &first.snapshot,
+                None,
+                &budget,
+                Some(&mut timing),
+            ));
+            assert!(futures::poll!(&mut read).is_pending());
+            started.await.unwrap();
+            assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+            drop(read);
+            assert_eq!(timing.wal_blob_fetches, 2);
+            assert_eq!(timing.wal_batch_bytes, 0);
+            release
+        };
+        assert!(release.send(()).is_err());
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let (started, release) = store.gate_on(key).await;
+        let mut read = Box::pin(load_wal(
+            &store,
+            &first.id,
+            &first.snapshot,
+            None,
+            &budget,
+            None,
+        ));
+        assert!(futures::poll!(&mut read).is_pending());
+        started.await.unwrap();
+        assert_eq!(store.reads.load(Ordering::SeqCst), 4);
+        release.send(()).unwrap();
+        let batches = read.await.unwrap();
+        let records = crate::replay_borrowed(
+            &first.snapshot,
+            batches.iter().map(|batch| batch.batch()),
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(records["record-one"].sequence, 1);
+        assert_eq!(records["record-two"].sequence, 2);
+        assert_eq!(records["record-three"].sequence, 3);
+        assert_eq!(store.reads.load(Ordering::SeqCst), 5);
+        drop(batches);
+        first.snapshot.wal[1].digest = "0".repeat(64);
+        let result = load_wal(&store, &first.id, &first.snapshot, None, &budget, None).await;
+        assert!(matches!(result, Err(Error::Corrupt(_))));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    fn native_fixture(name: &str, slot: u64, sequence: u64) -> WalFixture {
+        let mut fixture = WalFixture::new(name);
+        let reference = &mut fixture.snapshot.wal[0];
+        reference.slot = Some(slot);
+        reference.token = CommitToken {
+            first_sequence: sequence,
+            last_sequence: sequence,
+        };
+        let batch = serde_json::from_slice(&fixture.payload).unwrap();
+        let record = SlotRecord::Data(SlotData {
+            plan: SlotPlan {
+                header: SlotHeader {
+                    slot_format_version: SLOT_FORMAT_VERSION,
+                    index: fixture.id.clone(),
+                    slot,
+                    kind: SlotKind::Data,
+                    epoch: 1,
+                    owner: "writer".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                },
+                schema_version: FORMAT_VERSION,
+                request_id: reference.request_id.clone(),
+                batch_digest: reference.digest.clone(),
+                token: reference.token.clone(),
+            },
+            batch,
+        });
+        fixture.payload =
+            s3v_format::slot::encode_slot(&record, &fixture.id, &fixture.snapshot.schema).unwrap();
+        reference.object = ObjectRef {
+            key: s3v_format::layout::slot_key(&fixture.id, slot).unwrap(),
+            bytes: fixture.payload.len() as u64,
+            sha256: s3v_format::layout::checksum(&fixture.payload),
+        };
+        fixture
+    }
+
+    #[tokio::test]
+    async fn protected_ann_wal_groups_share_live_batches_across_cuts_and_recover_after_cancel() {
+        for cancel in [false, true] {
+            let first = native_fixture("first", 2, 1);
+            let next = native_fixture("next", 17, 2);
+            let extended = [first.snapshot.wal[0].clone(), next.snapshot.wal[0].clone()];
+            let store = WalStore::new(&[&first, &next]);
+            let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+            let mut cache = SnapshotCache::new_uncached_with_verified_wal_reuse(
+                128 << 20,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            cache
+                .enable_protected_ann_wal_sharing(budget.clone())
+                .unwrap();
+            let (entered, release) = store
+                .gate_on(first.snapshot.wal[0].object.key.clone())
+                .await;
+            let mut leader = Box::pin(cache.load_ann_wal_refs(
+                &store,
+                &first.id,
+                &first.snapshot.schema,
+                &first.snapshot.wal,
+                &budget,
+                None,
+            ));
+            assert!(futures::poll!(&mut leader).is_pending());
+            entered.await.unwrap();
+            let mut timing = MaterializationTiming::default();
+            let mut follower = Box::pin(cache.load_ann_wal_refs(
+                &store,
+                &first.id,
+                &first.snapshot.schema,
+                &extended,
+                &budget,
+                Some(&mut timing),
+            ));
+            assert!(futures::poll!(&mut follower).is_pending());
+            assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+            let held = if cancel {
+                drop(leader);
+                assert!(release.send(()).is_err());
+                None
+            } else {
+                release.send(()).unwrap();
+                Some(leader.await.unwrap())
+            };
+            let result = follower.await.unwrap();
+            let records = crate::replay_selected_refs(
+                &first.snapshot.schema,
+                2,
+                &extended,
+                result.iter().map(|b| b.batch()),
+                0,
+                BTreeMap::new(),
+                crate::validate_wal_pair_identity,
+            )
+            .unwrap();
+            assert_eq!(records["record-first"].sequence, 1);
+            assert_eq!(records["record-next"].sequence, 2);
+            assert_eq!(timing.ann_shared_wal_batches, usize::from(!cancel));
+            assert_eq!(store.reads.load(Ordering::SeqCst), 2 + usize::from(cancel));
+            let mut altered = extended.clone();
+            altered[0].request_id.push('x');
+            let invalid = cache
+                .load_ann_wal_refs(
+                    &store,
+                    &first.id,
+                    &first.snapshot.schema,
+                    &altered,
+                    &budget,
+                    None,
+                )
+                .await;
+            assert!(matches!(invalid, Err(Error::Corrupt(_))));
+            drop((result, held));
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_ann_wal_smaller_groups_deliver_prefix_before_slow_get() {
+        // Two ANN readers share the first six slots of a growing cut. Pause the
+        // initializer on slot 7 and observe the prefix *before* releasing it.
+        let fixtures: Vec<_> = (2..=7)
+            .chain([17])
+            .enumerate()
+            .map(|(i, slot)| native_fixture(&format!("doc-{slot}"), slot, i as u64 + 1))
+            .collect();
+        let refs: Vec<_> = fixtures.iter().map(|f| f.snapshot.wal[0].clone()).collect();
+        let first = &fixtures[0];
+        let id = &first.id;
+        let schema = &first.snapshot.schema;
+        for slots in [16, 4] {
+            let store = WalStore::new(&fixtures.iter().collect::<Vec<_>>());
+            // Exactly one reservation for each distinct value; duplicate decoded
+            // ownership would exhaust this budget.
+            let capacity = fixtures.iter().map(WalFixture::cost).sum();
+            let budget =
+                SharedWalBatchBudget::with_capacity(capacity, Arc::new(UnitObserver)).unwrap();
+            let mut cache = SnapshotCache::new_uncached_with_verified_wal_reuse(
+                128 << 20,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            for invalid in [0, 17] {
+                assert!(
+                    cache
+                        .enable_protected_ann_wal_group_slots(budget.clone(), invalid)
+                        .is_err()
+                );
+            }
+            cache
+                .enable_protected_ann_wal_group_slots(budget.clone(), slots)
+                .unwrap();
+            let (entered, release) = store.gate_on(refs[5].object.key.clone()).await;
+            let mut leader =
+                Box::pin(cache.load_ann_wal_refs(&store, id, schema, &refs[..6], &budget, None));
+            assert!(futures::poll!(&mut leader).is_pending());
+            entered.await.unwrap();
+            let mut timing = MaterializationTiming::default();
+            let mut follower = Box::pin(cache.load_ann_wal_refs(
+                &store,
+                id,
+                schema,
+                &refs,
+                &budget,
+                Some(&mut timing),
+            ));
+            assert!(futures::poll!(&mut follower).is_pending());
+            assert_eq!(store.reads.load(Ordering::SeqCst), 6);
+
+            // A concurrent ordinary exact read can borrow the first verified batch
+            // in both modes. At width four the second ANN reader already owns it too.
+            let point = load_wal(&store, id, &first.snapshot, Some(&cache), &budget, None)
+                .await
+                .unwrap();
+            assert_eq!(point[0].request_id, refs[0].request_id);
+            assert_eq!(Arc::strong_count(&point[0]), if slots == 4 { 3 } else { 2 });
+            assert_eq!(store.reads.load(Ordering::SeqCst), 6);
+            drop(point);
+
+            release.send(()).unwrap();
+            let previous = leader.await.unwrap();
+            let current = follower.await.unwrap();
+            assert_eq!(timing.ann_shared_wal_batches, 6);
+            assert_eq!(timing.wal_blob_fetches, 1);
+            assert_eq!(store.reads.load(Ordering::SeqCst), 7);
+            assert_eq!(budget.reserved_bytes(), capacity);
+            let rows = crate::replay_selected_refs(
+                schema,
+                7,
+                &refs,
+                current.iter().map(|b| b.batch()),
+                0,
+                BTreeMap::new(),
+                crate::validate_wal_pair_identity,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 7);
+            assert_eq!(rows["record-doc-17"].sequence, 7);
+            drop((previous, current));
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_ann_loader_prefetch_is_ordered_and_releases_on_cancel() {
+        struct LimitedStore<'a> {
+            inner: &'a WalStore,
+            slots: Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl SnapshotRead for LimitedStore<'_> {
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                let _permit = self.slots.acquire().await.unwrap();
+                self.inner.get(reference).await
+            }
+        }
+
+        let first = native_fixture("first", 2, 1);
+        let second = native_fixture("second", 3, 2);
+        let refs = [
+            first.snapshot.wal[0].clone(),
+            second.snapshot.wal[0].clone(),
+        ];
+        for width in [1, 2] {
+            let raw = WalStore::new(&[&first, &second]);
+            let store = LimitedStore {
+                inner: &raw,
+                slots: Semaphore::new(2),
+            };
+            let budget = SharedWalBatchBudget::with_capacity(
+                first.cost() + second.cost(),
+                Arc::new(UnitObserver),
+            )
+            .unwrap();
+            let mut cache = SnapshotCache::new_uncached_with_verified_wal_reuse(
+                128 << 20,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            cache
+                .enable_protected_ann_wal_sharing(budget.clone())
+                .unwrap();
+            cache.set_ann_wal_loader_width(width).unwrap();
+            let (entered, release) = raw.gate_on(refs[0].object.key.clone()).await;
+            let read = || {
+                cache.load_ann_wal_refs(
+                    &store,
+                    &first.id,
+                    &first.snapshot.schema,
+                    &refs,
+                    &budget,
+                    None,
+                )
+            };
+            let mut leader = Box::pin(read());
+            assert!(futures::poll!(&mut leader).is_pending());
+            entered.await.unwrap();
+            // Width two already returned slot 3, even though slot 2 is held.
+            assert_eq!(raw.reads.load(Ordering::SeqCst), width);
+            assert_eq!(store.slots.available_permits(), 1);
+            let mut follower = Box::pin(read());
+            assert!(futures::poll!(&mut follower).is_pending());
+            drop(leader);
+            assert!(release.send(()).is_err());
+            assert_eq!(store.slots.available_permits(), 2);
+            assert_eq!(budget.reserved_bytes(), 0);
+            let rows = follower.await.unwrap();
+            assert_eq!(rows[0].request_id, refs[0].request_id);
+            assert_eq!(rows[1].request_id, refs[1].request_id);
+            assert_eq!(raw.reads.load(Ordering::SeqCst), width + 2);
+            assert_eq!(budget.reserved_bytes(), first.cost() + second.cost());
+            drop(rows);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(store.slots.available_permits(), 2);
+        }
+    }
+
+    #[test]
+    fn protected_same_cut_replay_metadata_fits_small_reader_budgets() {
+        for bytes in [0, 1024, 16 * 1024, 1024 * 1024, 128 * 1024 * 1024] {
+            let mut cache = SnapshotCache::new_uncached_with_verified_wal_reuse(
+                bytes,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            let weak_bytes = cache.verified_wal_decode_directory_usage().2;
+            assert_eq!(cache.protected_replay_key_limit, weak_bytes);
+            assert!(weak_bytes + cache.protected_replay_key_limit <= bytes / 8);
+            assert_eq!(
+                cache
+                    .enable_protected_same_cut_replay(SharedWalBatchBudget::new(Arc::new(
+                        UnitObserver
+                    )))
+                    .is_ok(),
+                weak_bytes > 0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_wal_decode_flights_share_get_and_reservation_and_survive_cancellation() {
+        for cancel_leader in [false, true] {
+            let fixture = WalFixture::new("large");
+            let store = WalStore::new(&[&fixture]);
+            let budget =
+                SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver))
+                    .unwrap();
+            let other = SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver))
+                .unwrap();
+            let mut cache =
+                SnapshotCache::new(24 << 10, Arc::new(NoopFactory), Arc::new(UnitObserver));
+            cache.enable_verified_wal_decode_reuse();
+            cache
+                .enable_verified_wal_decode_flights(budget.clone())
+                .unwrap();
+            let (entered, release) = store
+                .gate_on(fixture.snapshot.wal[0].object.key.clone())
+                .await;
+            let read = |owner| {
+                load_wal(
+                    &store,
+                    &fixture.id,
+                    &fixture.snapshot,
+                    Some(&cache),
+                    owner,
+                    None,
+                )
+            };
+            let mut leader = Box::pin(read(&budget));
+            assert!(futures::poll!(&mut leader).is_pending());
+            entered.await.unwrap();
+            let mut follower = Box::pin(read(&budget));
+            assert!(futures::poll!(&mut follower).is_pending());
+            assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+            // A different live owner must take its own GET and permit even on the identical reference.
+            let foreign = read(&other).await.unwrap();
+            assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(other.reserved_bytes(), fixture.cost());
+            drop(foreign);
+            let value = if cancel_leader {
+                drop(leader);
+                assert!(release.send(()).is_err());
+                let value = follower.await.unwrap();
+                assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+                value
+            } else {
+                release.send(()).unwrap();
+                let first = leader.await.unwrap();
+                let second = follower.await.unwrap();
+                assert!(Arc::ptr_eq(&first[0], &second[0]));
+                assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+                second
+            };
+            assert_eq!(budget.reserved_bytes(), fixture.cost());
+            drop(value);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(
+                cache
+                    .wal_decode_flights
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .available_permits(),
+                16
+            );
+            let mut wrong_receipt = fixture.snapshot.clone();
+            wrong_receipt.wal[0].digest = "0".repeat(64);
+            assert!(matches!(
+                load_wal(
+                    &store,
+                    &fixture.id,
+                    &wrong_receipt,
+                    Some(&cache),
+                    &budget,
+                    None
+                )
+                .await,
+                Err(Error::Corrupt(_))
+            ));
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert!(read(&budget).await.is_ok());
+        }
+        let owner = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let mut protected = SnapshotCache::new_uncached_with_verified_wal_reuse(
+            2 << 20,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        assert!(protected.enable_verified_wal_decode_flights(owner).is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_wal_decode_flights_bound_joiners_before_get_admission() {
+        let fixture = WalFixture::new("bounded");
+        let store = WalStore::new(&[&fixture]);
+        let budget =
+            SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
+        let mut cache = SnapshotCache::new(24 << 10, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        cache.enable_verified_wal_decode_reuse();
+        cache
+            .enable_verified_wal_decode_flights(budget.clone())
+            .unwrap();
+        let (entered, release) = store
+            .gate_on(fixture.snapshot.wal[0].object.key.clone())
+            .await;
+        let read = || {
+            load_wal(
+                &store,
+                &fixture.id,
+                &fixture.snapshot,
+                Some(&cache),
+                &budget,
+                None,
+            )
+        };
+        let mut joined = Vec::new();
+        for _ in 0..16 {
+            let mut participant = Box::pin(read());
+            assert!(futures::poll!(&mut participant).is_pending());
+            joined.push(participant);
+        }
+        entered.await.unwrap();
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        // Overflow still needs its own ordinary GET and live-value permit.
+        let overflow = read().await.unwrap();
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(budget.reserved_bytes(), fixture.cost());
+        drop(overflow);
+        drop(joined);
+        assert!(release.send(()).is_err());
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(
+            cache
+                .wal_decode_flights
+                .as_ref()
+                .unwrap()
+                .1
+                .available_permits(),
+            16
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_wal_reuse_retains_only_weak_identities() {
+        let fixture = WalFixture::new("protected");
+        let store = WalStore::new(&[&fixture]);
+        let owner =
+            SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
+        let mut cache = SnapshotCache::new_uncached_with_verified_wal_reuse(
+            2 << 20,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.enable_wal_key_summaries();
+        assert!(cache.wal_key_summaries.is_none());
+        assert_eq!(cache.wal.budget, 0);
+        assert_eq!(cache.checkpoints.budget, 0);
+        assert_eq!(cache.centroid_pages.budget, 0);
+        let read = || {
+            load_wal(
+                &store,
+                &fixture.id,
+                &fixture.snapshot,
+                Some(&cache),
+                &owner,
+                None,
+            )
+        };
+        let first = read().await.unwrap();
+        let second = read().await.unwrap();
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(owner.reserved_bytes(), fixture.cost());
+        drop((first, second));
+        assert_eq!(owner.reserved_bytes(), 0);
+        let (entries, bytes, capacity) = cache.verified_wal_decode_directory_usage();
+        assert_eq!((entries, capacity), (1, 128 << 10));
+        assert!((1..=capacity).contains(&bytes));
+        drop(read().await.unwrap());
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(owner.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn verified_wal_reuse_checks_identity_and_owner_and_expires_after_readers_release() {
+        let fixture = WalFixture::new("one");
+        let store = WalStore::new(&[&fixture]);
+        let owner =
+            SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
+        // The entry's ordinary decoded-cache charge is larger than its slice;
+        // this isolates the weak directory from all strong-cache hits.
+        let mut cache =
+            SnapshotCache::new(24 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        let allocation = cache.wal.budget;
+        cache.enable_wal_key_summaries();
+        let summary_budget = cache.wal_key_summaries.as_ref().unwrap().budget;
+        cache.enable_verified_wal_decode_reuse();
+        cache.enable_verified_wal_decode_reuse();
+        assert_eq!(
+            cache.wal.budget + cache.live_wal.as_ref().unwrap().budget,
+            allocation
+        );
+        assert_eq!(
+            cache.wal_key_summaries.as_ref().unwrap().budget,
+            summary_budget
+        );
+        let read = |budget| {
+            load_wal(
+                &store,
+                &fixture.id,
+                &fixture.snapshot,
+                Some(&cache),
+                budget,
+                None,
+            )
+        };
+
+        // One GET is already active when another reader publishes the verified
+        // value. Its completion and a subsequent lookup both avoid a second decode.
+        let (started, release) = store
+            .gate_on(fixture.snapshot.wal[0].object.key.clone())
+            .await;
+        let mut first_timing = MaterializationTiming::default();
+        let first = load_wal(
+            &store,
+            &fixture.id,
+            &fixture.snapshot,
+            Some(&cache),
+            &owner,
+            Some(&mut first_timing),
+        );
+        let mut first = Box::pin(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        started.await.unwrap();
+        let live = read(&owner).await.unwrap();
+        assert_eq!(cache.wal.bytes(), 0);
+        release.send(()).unwrap();
+        let completed = first.await.unwrap();
+        assert!(Arc::ptr_eq(&live[0], &completed[0]));
+        assert_eq!(first_timing.wal_retention.decoded_batches, 0);
+        assert_eq!(first_timing.wal_retention.live_hits_after_fetch, 1);
+        let mut timing = MaterializationTiming::default();
+        let early = load_wal(
+            &store,
+            &fixture.id,
+            &fixture.snapshot,
+            Some(&cache),
+            &owner,
+            Some(&mut timing),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&live[0], &early[0]));
+        assert_eq!(
+            (
+                timing.wal_blob_fetches,
+                timing.wal_retention.live_decode_hits
+            ),
+            (0, 1)
+        );
+        assert_eq!(owner.reserved_bytes(), fixture.cost());
+
+        // A changed digest, tenant or schema cannot borrow the live value.
+        let mut changed = fixture.snapshot.clone();
+        changed.wal[0].digest = "0".repeat(64);
+        assert!(
+            load_wal(&store, &fixture.id, &changed, Some(&cache), &owner, None)
+                .await
+                .is_err()
+        );
+        let foreign = IndexId {
+            tenant: "other".into(),
+            ..fixture.id.clone()
+        };
+        assert!(
+            load_wal(
+                &store,
+                &foreign,
+                &fixture.snapshot,
+                Some(&cache),
+                &owner,
+                None
+            )
+            .await
+            .is_err()
+        );
+        changed = fixture.snapshot.clone();
+        changed.schema.dimension += 1;
+        assert!(
+            load_wal(&store, &fixture.id, &changed, Some(&cache), &owner, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.reads.load(Ordering::SeqCst), 5);
+
+        let separate =
+            SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
+        let independent = read(&separate).await.unwrap();
+        assert!(!Arc::ptr_eq(&independent[0], &live[0]));
+        assert_eq!(separate.reserved_bytes(), fixture.cost());
+        drop((independent, live, completed, early));
+        assert_eq!((owner.reserved_bytes(), separate.reserved_bytes()), (0, 0));
+        let mut expired = MaterializationTiming::default();
+        load_wal(
+            &store,
+            &fixture.id,
+            &fixture.snapshot,
+            Some(&cache),
+            &owner,
+            Some(&mut expired),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                expired.wal_blob_fetches,
+                expired.wal_retention.decoded_batches
+            ),
+            (1, 1)
+        );
+        assert_eq!(owner.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn refused_wal_get_counts_an_attempt_without_plaintext() {
+        struct Refused;
+        #[async_trait::async_trait]
+        impl SnapshotRead for Refused {
+            async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+                Err(Error::Capacity("storage pending operation limit".into()))
+            }
+        }
+        let fixture = WalFixture::new("one");
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let mut timing = MaterializationTiming::default();
+        let result = load_wal(
+            &Refused,
+            &fixture.id,
+            &fixture.snapshot,
+            None,
+            &budget,
+            Some(&mut timing),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Capacity(_))));
+        assert_eq!(timing.wal_blob_fetches, 1);
+        assert_eq!(timing.wal_cache_hits, 0);
+        assert_eq!(timing.wal_batch_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cached_and_outstanding_batches_share_one_charge_until_last_release() {
+        let first = WalFixture::new("one");
+        let second = WalFixture::new("two");
+        let capacity = first.cost();
+        assert!(capacity > 0 && capacity == second.cost());
+        let store = WalStore::new(&[&first, &second]);
+        let budget = SharedWalBatchBudget::with_capacity(capacity, Arc::new(UnitObserver)).unwrap();
+        let cache = SnapshotCache::new(1024 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        let batches = load_wal(
+            &store,
+            &first.id,
+            &first.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        let second_load = load_wal(
+            &store,
+            &first.id,
+            &first.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&batches[0], &second_load[0]));
+        assert_eq!(budget.reserved_bytes(), capacity);
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        let replayed = crate::replay_borrowed(
+            &first.snapshot,
+            batches.iter().map(|batch| batch.batch()),
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(replayed["record-one"].sequence, 1);
+
+        // The outstanding query values outlive cache destruction. A different
+        // valid batch still performs its read/decode before immediate capacity
+        // rejection; object I/O and decode transients are separate ownership.
+        drop(cache);
+        assert_eq!(budget.reserved_bytes(), capacity);
+        let error = match load_wal(&store, &second.id, &second.snapshot, None, &budget, None).await
+        {
+            Err(error) => error,
+            Ok(batches) => panic!("unexpected pressure bypass: {} batches", batches.len()),
+        };
+        assert!(matches!(error, Error::Capacity(message) if message == "decoded WAL batch bytes"));
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+        drop(batches);
+        assert_eq!(budget.reserved_bytes(), capacity);
+        drop(second_load);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let recovered = load_wal(&store, &second.id, &second.snapshot, None, &budget, None)
+            .await
+            .unwrap();
+        assert_eq!(recovered[0].request_id, "batch-two");
+        assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+        drop(recovered);
+        assert_eq!(budget.reserved_bytes(), 0);
+        // Replayed records are independent clones, not budget-owned batch data.
+        assert_eq!(replayed["record-one"].document.vector, [1.0, 0.0]);
+    }
+
+    #[tokio::test]
+    async fn shared_owner_covers_wal_misses_hits_eviction_and_recovery() {
+        let first = WalFixture::new("one");
+        let second = WalFixture::new("two");
+        let third = WalFixture::new("tri");
+        let cost = first.cost();
+        assert_eq!(cost, second.cost());
+        assert_eq!(cost, third.cost());
+        let store = WalStore::new(&[&first, &second, &third]);
+        let owner = Arc::new(SharedDecodedValueBudget::with_capacity(cost * 2).unwrap());
+        let budget =
+            SharedWalBatchBudget::with_shared_budget(owner.clone(), Arc::new(UnitObserver));
+        let mut cache =
+            SnapshotCache::new(1024 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        cache.wal.budget = 1024 + first.payload.len() * 4 + 512;
+
+        let batches = load_wal(
+            &store,
+            &first.id,
+            &first.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        let hit = load_wal(
+            &store,
+            &first.id,
+            &first.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&batches[0], &hit[0]));
+        assert_eq!(owner.reserved_bytes(), cost);
+        assert!(budget.shares_decoded_value_budget(&owner));
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+
+        let second_batches = load_wal(
+            &store,
+            &second.id,
+            &second.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        let second_hit = load_wal(
+            &store,
+            &second.id,
+            &second.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&second_batches[0], &second_hit[0]));
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(owner.reserved_bytes(), cost * 2);
+        let first_key = WalKey {
+            index: first.id.clone(),
+            schema: first.snapshot.schema.clone(),
+            reference: first.snapshot.wal[0].clone(),
+        };
+        assert!(cache.wal.get(&first_key).is_none());
+
+        // A duplicate miss still authenticates and fully decodes before its
+        // per-type capacity error. The other value class shares this exact pool.
+        let error = match load_wal(
+            &store,
+            &third.id,
+            &third.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("two live WAL values must exhaust the shared owner"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, Error::Capacity(message) if message == "decoded WAL batch bytes"));
+        assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(owner.reserved_bytes(), cost * 2);
+        drop(second_hit);
+        drop(batches);
+        assert_eq!(owner.reserved_bytes(), cost * 2);
+        drop(hit);
+        assert_eq!(owner.reserved_bytes(), cost);
+
+        // Reloading the evicted value charges once again, even while the prior
+        // evicted value is outstanding in its reader. Dropping that reader and
+        // then the last cached Arc follows the exact lifetimes, not request IDs.
+        let recovered = load_wal(
+            &store,
+            &first.id,
+            &first.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.reads.load(Ordering::SeqCst), 4);
+        assert_eq!(owner.reserved_bytes(), cost * 2);
+        drop(second_batches);
+        assert_eq!(owner.reserved_bytes(), cost);
+        drop(recovered);
+        assert_eq!(owner.reserved_bytes(), cost);
+        drop(cache);
+        assert_eq!(owner.reserved_bytes(), 0);
+
+        let recovered = load_wal(&store, &third.id, &third.snapshot, None, &budget, None)
+            .await
+            .unwrap();
+        assert_eq!(recovered[0].request_id, "batch-tri");
+        assert_eq!(store.reads.load(Ordering::SeqCst), 5);
+        assert_eq!(owner.reserved_bytes(), cost);
+        drop(recovered);
+        assert_eq!(owner.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_uncached_partial_load_releases_and_can_retry() {
+        for shared in [false, true] {
+            let first = WalFixture::new("one");
+            let second = WalFixture::new("two");
+            let store = WalStore::new(&[&first, &second]);
+            let capacity = first.cost() + second.cost();
+            let budget = if shared {
+                SharedWalBatchBudget::with_shared_budget(
+                    Arc::new(SharedDecodedValueBudget::with_capacity(capacity).unwrap()),
+                    Arc::new(UnitObserver),
+                )
+            } else {
+                SharedWalBatchBudget::with_capacity(capacity, Arc::new(UnitObserver)).unwrap()
+            };
+            assert_eq!(budget.has_shared_budget(), shared);
+            let mut snapshot = first.snapshot.clone();
+            snapshot.cursor = 2;
+            let mut second_reference = second.snapshot.wal[0].clone();
+            second_reference.token.first_sequence = 2;
+            second_reference.token.last_sequence = 2;
+            snapshot.wal.push(second_reference);
+            let (started, release) = store
+                .gate_on(second.snapshot.wal[0].object.key.clone())
+                .await;
+            let mut work = Box::pin(load_wal(&store, &first.id, &snapshot, None, &budget, None));
+            tokio::select! {
+                _ = started => {}
+                result = &mut work => match result {
+                    Ok(batches) => panic!("load completed before the second read was released: {} batches", batches.len()),
+                    Err(error) => panic!("load failed before the intended read gate: {error:?}"),
+                },
+            }
+            assert_eq!(budget.reserved_bytes(), first.cost());
+            assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+            drop(work);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert!(release.send(()).is_err());
+
+            let batches = load_wal(&store, &first.id, &snapshot, None, &budget, None)
+                .await
+                .unwrap();
+            assert_eq!(batches.len(), 2);
+            assert_eq!(budget.reserved_bytes(), capacity);
+            let replayed = crate::replay_borrowed(
+                &snapshot,
+                batches.iter().map(|batch| batch.batch()),
+                0,
+                BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(replayed.len(), 2);
+            drop(batches);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    type ReplayFuture<'a> = futures::future::BoxFuture<'a, Result<(u64, Arc<Records>)>>;
+
+    async fn wait_for_replay(
+        control: ReplayControl,
+        expected: ReplayEvent,
+        work: Option<&mut ReplayFuture<'_>>,
+    ) -> ReplayControl {
+        let waiter = tokio::task::spawn_blocking(move || {
+            let actual = control
+                .events
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("replay must reach {expected:?}: {error}"));
+            assert_eq!(actual, expected);
+            control
+        });
+        match work {
+            Some(work) => {
+                tokio::select! {
+                    control = waiter => control.unwrap(),
+                    result = work => panic!("replay future must not finish while gated at {expected:?}: {result:?}"),
+                }
+            }
+            None => waiter.await.unwrap(),
+        }
+    }
+
+    async fn advance_replay(
+        control: ReplayControl,
+        expected: ReplayEvent,
+        work: Option<&mut ReplayFuture<'_>>,
+    ) -> ReplayControl {
+        control.release.send(()).unwrap();
+        wait_for_replay(control, expected, work).await
+    }
+
+    fn replay_work<'a>(
+        store: &'a WalStore,
+        factory: &'a NoopFactory,
+        fixture: &'a WalFixture,
+        cpu: Arc<Semaphore>,
+        budget: &'a SharedWalBatchBudget,
+    ) -> ReplayFuture<'a> {
+        Box::pin(materialize_vector_snapshot(
+            store,
+            factory,
+            &fixture.id,
+            fixture.snapshot.clone(),
+            cpu,
+            None,
+            budget,
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn replay_cpu_refusal_releases_decoded_wal() {
+        let fixture = WalFixture::new("one");
+        let store = WalStore::new(&[&fixture]);
+        let budget =
+            SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
+        let cpu = Arc::new(Semaphore::new(1));
+        let held = cpu.acquire().await.unwrap();
+        let mut timing = MaterializationTiming::default();
+        let result = materialize_vector_snapshot(
+            &store,
+            &NoopFactory,
+            &fixture.id,
+            fixture.snapshot.clone(),
+            cpu.clone(),
+            None,
+            &budget,
+            Some(&mut timing),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Capacity(reason)) if reason == "CPU operations"));
+        assert_eq!(timing.cpu_refusal, Some("wal_replay"));
+        assert!(timing.wal_blob_fetches > 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+        drop(held);
+        replay_work(&store, &NoopFactory, &fixture, cpu, &budget)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn materialized_read_wait_keeps_one_cpu_budget_and_releases_decoded_wal() {
+        let fixture = WalFixture::new("one");
+        let store = WalStore::new(&[&fixture]);
+        let budget =
+            SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
+        let cpu = Arc::new(Semaphore::new(1));
+        let held = cpu.acquire().await.unwrap();
+        // The in-memory WAL store is ready immediately. The charged decoded
+        // batch proves the read reached replay before we cancel or release.
+        let factory = NoopFactory;
+        let waiting = || {
+            Box::pin(with_materialized_read_cpu_wait(
+                Duration::from_millis(50),
+                replay_work(&store, &factory, &fixture, cpu.clone(), &budget),
+            ))
+        };
+        let mut cancelled = waiting();
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(budget.reserved_bytes(), fixture.cost());
+        drop(cancelled);
+        assert_eq!(budget.reserved_bytes(), 0);
+        let mut timing = MaterializationTiming::default();
+        let timeout = with_materialized_read_cpu_wait(
+            Duration::from_millis(1),
+            materialize_vector_snapshot(
+                &store,
+                &factory,
+                &fixture.id,
+                fixture.snapshot.clone(),
+                cpu.clone(),
+                None,
+                &budget,
+                Some(&mut timing),
+            ),
+        )
+        .await;
+        assert!(matches!(timeout, Err(Error::Capacity(_))));
+        assert_eq!(timing.read_cpu_waits, 1);
+        assert!(timing.read_cpu_wait >= Duration::from_millis(1));
+        assert_eq!(timing.cpu_refusal, Some("wal_replay"));
+        assert_eq!(budget.reserved_bytes(), 0);
+        let mut resumed = waiting();
+        assert!(futures::poll!(&mut resumed).is_pending());
+        assert_eq!(budget.reserved_bytes(), fixture.cost());
+        drop(held);
+        resumed.await.unwrap();
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(cpu.available_permits(), 1);
+    }
+
+    async fn check_cancelled_replay(fail: bool) {
+        let fixture = WalFixture::new("one");
+        let store = WalStore::new(&[&fixture]);
+        let factory = NoopFactory;
+        let capacity = fixture.cost();
+        let (gate, mut control) = ReplayGate::channel();
+        control.fail.store(fail, Ordering::SeqCst);
+        let mut budget =
+            SharedWalBatchBudget::with_capacity(capacity, Arc::new(UnitObserver)).unwrap();
+        budget.set_replay_gate(gate);
+        let cpu = Arc::new(Semaphore::new(1));
+        let mut work = replay_work(&store, &factory, &fixture, cpu.clone(), &budget);
+        control = wait_for_replay(control, ReplayEvent::Completed, Some(&mut work)).await;
+        assert_eq!(budget.reserved_bytes(), capacity);
+        assert_eq!(cpu.available_permits(), 0);
+        drop(work);
+        assert_eq!(budget.reserved_bytes(), capacity);
+        assert_eq!(cpu.available_permits(), 0);
+
+        control = advance_replay(control, ReplayEvent::BatchesReleased, None).await;
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(cpu.available_permits(), 0);
+        control.release.send(()).unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(5), cpu.clone().acquire_owned())
+            .await
+            .expect("detached replay must finish")
+            .unwrap();
+        drop(permit);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        if fail {
+            let mut work = replay_work(&store, &factory, &fixture, cpu.clone(), &budget);
+            control = wait_for_replay(control, ReplayEvent::Completed, Some(&mut work)).await;
+            control = advance_replay(control, ReplayEvent::BatchesReleased, Some(&mut work)).await;
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(cpu.available_permits(), 0);
+            control.release.send(()).unwrap();
+            let error = work.await.unwrap_err();
+            assert!(
+                matches!(error, Error::Dependency(message) if message == "injected WAL replay failure")
+            );
+        }
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(cpu.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_successful_replay_releases_batches_before_cpu() {
+        check_cancelled_replay(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_failing_replay_releases_batches_before_cpu() {
+        check_cancelled_replay(true).await;
+    }
+}
+
+#[tokio::test]
+async fn distinct_wal_admission_counts_initializers_and_releases_cancelled_slots() {
+    use bytes::Bytes;
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "index".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    let a = wal_key(&id, &schema, 1);
+    let b = wal_key(&id, &schema, 2);
+    let loads = WalLoads {
+        participants: Semaphore::new(3),
+        fetch_slots: Some(Semaphore::new(1)),
+        loads: Mutex::default(),
+    };
+    let mut leader = Box::pin(loads.read(&a, std::future::pending()));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut follower = Box::pin(loads.read(&a, async { Ok(Bytes::from_static(b"a")) }));
+    assert!(futures::poll!(&mut follower).is_pending());
+    let calls = AtomicU64::default();
+    let second = || async {
+        calls.fetch_add(1, Relaxed);
+        Ok(Bytes::from_static(b"b"))
+    };
+    let mut waiter = Box::pin(loads.read(&b, second()));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert!(matches!(
+        loads.read(&b, second()).await,
+        Err(Error::Capacity(_))
+    ));
+    assert!(matches!(waiter.await, Err(Error::Capacity(_))));
+    assert_eq!(calls.load(Relaxed), 0);
+    drop(leader);
+    assert_eq!(follower.await.unwrap(), b"a"[..]);
+    assert_eq!(loads.read(&b, second()).await.unwrap(), b"b"[..]);
+    assert_eq!(calls.load(Relaxed), 1);
+    assert_eq!(loads.participants.available_permits(), 3);
+}
+
+#[test]
+fn wal_retention_records_bypass_reuse_and_eviction() {
+    let cache = ReadCache::with_capacity(10, 2);
+    let mut trace = WalRetentionTiming::default();
+    for (key, charge, budget) in [(1, 6, 10), (1, 6, 10), (2, 8, 7), (2, 7, 7)] {
+        cache.remember_with_budget(key, (), charge, budget, Some(&mut trace));
+    }
+    assert_eq!(trace.inserted, 2);
+    assert_eq!(trace.already_present, 1);
+    assert_eq!(trace.bypassed, 1);
+    assert_eq!(trace.evicted_on_insert, 1);
+    assert_eq!(trace.maximum_charge, 8);
+    assert_eq!(trace.minimum_budget, Some(7));
+    assert!(cache.get(&1).is_none());
+    assert!(cache.get(&2).is_some());
+}
+
+#[tokio::test]
+async fn coalesced_checkpoint_loads_enforce_participant_cap_timeout_and_telemetry() {
+    use tokio::sync::Notify;
+
+    let loads = CoalescedLoads::<u64, u64>::new(3, Duration::from_millis(50));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let leader = {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        loads.get_or_init(42, || {}, async move {
+            entered.notify_waiters();
+            release.notified().await;
+            Ok(Arc::new(777))
+        })
+    };
+    let mut leader = Box::pin(leader);
+    assert!(futures::poll!(&mut leader).is_pending());
+
+    let mut follower1 = Box::pin(loads.get_or_init(42, || {}, async { unreachable!() }));
+    assert!(futures::poll!(&mut follower1).is_pending());
+    let mut follower2 = Box::pin(loads.get_or_init(42, || {}, async { unreachable!() }));
+    assert!(futures::poll!(&mut follower2).is_pending());
+
+    // 4th participant exceeds the 3-participant cap cleanly.
+    let overflow = loads.get_or_init(42, || {}, async { unreachable!() }).await;
+    assert!(matches!(overflow, Err(Error::Capacity(_))));
+
+    let snap = loads.telemetry();
+    assert_eq!(snap.overlaps, 2);
+    assert_eq!(snap.overflows, 1);
+    assert_eq!(snap.active_waiters, 2);
+    assert_eq!(snap.peak_waiters, 2);
+
+    // Waiters time out cleanly after waiter_timeout while leader is still blocked.
+    assert!(matches!(follower1.await, Err(Error::Dependency(_))));
+    assert!(matches!(follower2.await, Err(Error::Dependency(_))));
+    let after_timeout = loads.telemetry();
+    assert_eq!(after_timeout.timeouts, 2);
+    assert_eq!(after_timeout.active_waiters, 0);
+
+    release.notify_waiters();
+    assert_eq!(*leader.await.unwrap(), 777);
+    assert_eq!(loads.participants.available_permits(), 3);
+}
+
+#[tokio::test]
+async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_concurrency() {
+    use std::collections::HashSet;
+
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let mut cache = ReadCache::<ScopedKey, u64>::with_capacity(4_000, 32);
+    cache.set_per_tenant_budget(Some(2_000));
+
+    // Verify keys hash across multiple stripes rather than collapsing to one stripe.
+    let mut distinct_stripes = HashSet::new();
+    for seq in 0..64 {
+        let key = ScopedKey {
+            id: IndexId {
+                tenant: format!("t-{}", seq % 3),
+                index: "idx".into(),
+            },
+            seq,
+        };
+        distinct_stripes.insert(cache_stripe_index(&key));
+    }
+    assert!(
+        distinct_stripes.len() >= READ_CACHE_STRIPES / 2,
+        "expected keys to spread across stripes, got {}",
+        distinct_stripes.len()
+    );
+
+    // Concurrent writers/readers across multiple tasks must never exceed global or per-tenant caps.
+    let mut handles = Vec::new();
+    for worker in 0..8u64 {
+        let cache = cache.clone();
+        handles.push(tokio::spawn(async move {
+            let tenant = format!("tenant-{}", worker % 3);
+            let id = IndexId {
+                tenant,
+                index: "idx".into(),
+            };
+            for step in 0..200u64 {
+                let key = ScopedKey {
+                    id: id.clone(),
+                    seq: worker * 1_000 + step,
+                };
+                cache.remember(key.clone(), step, 125);
+                let _ = cache.get(&key);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    assert!(cache.bytes() <= 4_000);
+    assert!(cache.len() <= 32);
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.lock().unwrap().bytes).sum();
+    let stripe_entries: usize = cache
+        .stripes
+        .iter()
+        .map(|s| s.lock().unwrap().entries.len())
+        .sum();
+    assert_eq!(cache.bytes(), stripe_bytes);
+    assert_eq!(cache.len(), stripe_entries);
+    for t in ["tenant-0", "tenant-1", "tenant-2"] {
+        assert!(cache.tenant_bytes(t) <= 2_000);
+    }
+
+    // Repeated gets on a single hot key trigger tombstone compaction and keep O(1) eviction exact.
+    let mut compact_cache = ReadCache::<ScopedKey, u64>::with_capacity(500, 32);
+    compact_cache.set_per_tenant_budget(Some(250));
+    let hot_id = IndexId {
+        tenant: "noisy".into(),
+        index: "idx".into(),
+    };
+    let hot_key = ScopedKey {
+        id: hot_id.clone(),
+        seq: 1,
+    };
+    let cold_key = ScopedKey {
+        id: hot_id.clone(),
+        seq: 2,
+    };
+    compact_cache.remember(hot_key.clone(), 1, 100);
+    compact_cache.remember(cold_key.clone(), 2, 100);
+    for _ in 0..200 {
+        assert!(compact_cache.get(&hot_key).is_some());
+    }
+    compact_cache.remember(ScopedKey { id: hot_id, seq: 3 }, 3, 150);
+    assert!(compact_cache.get(&hot_key).is_some());
+    assert!(compact_cache.get(&cold_key).is_none());
+    assert_eq!(compact_cache.tenant_bytes("noisy"), 250);
+    let hot_stripe = &compact_cache.stripes[cache_stripe_index(&hot_key)];
+    let queue_len = hot_stripe
+        .lock()
+        .unwrap()
+        .tenant_order
+        .get("noisy")
+        .map_or(0, VecDeque::len);
+    assert!(
+        queue_len <= 64,
+        "expected tombstone compaction to bound tenant_order, got {queue_len}"
+    );
+}
+
+#[test]
+fn read_cache_concurrent_fast_path_and_eviction_inserts_converge_under_tight_budget() {
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let cache = Arc::new(ReadCache::<ScopedKey, u64>::with_capacity(600, 8));
+    let threads = 4usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    std::thread::scope(|scope| {
+        for tid in 0..threads {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for seq in 0..200u64 {
+                    let key = ScopedKey {
+                        id: IndexId {
+                            tenant: format!("tenant-{}", seq % 3),
+                            index: format!("idx-{tid}"),
+                        },
+                        seq: seq + (tid as u64) * 1_000,
+                    };
+                    let charge = 150 + ((seq as usize) % 3) * 75;
+                    let value = cache.remember(key, seq, charge);
+                    assert_eq!(*value, seq);
+                }
+            });
+        }
+    });
+    assert!(cache.bytes() <= 600);
+    assert!(cache.len() <= 8);
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.lock().unwrap().bytes).sum();
+    let stripe_entries: usize = cache
+        .stripes
+        .iter()
+        .map(|s| s.lock().unwrap().entries.len())
+        .sum();
+    assert_eq!(cache.bytes(), stripe_bytes);
+    assert_eq!(cache.len(), stripe_entries);
+}

@@ -1,0 +1,2343 @@
+//! A bounded tenant catalog published with conditional object writes.
+use super::*;
+use bytes::Bytes;
+use object_store::ObjectStore;
+use s3v_objstore::{ConditionalState, ObjectCipher, Versioned};
+use s3v_proto::IndexId;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+const KIND: &str = "catalog";
+const VERSION: u32 = 1;
+const CAS_ATTEMPTS: usize = 12;
+#[cfg(test)]
+const INITIALIZATION_RESUME_GRACE: Duration = Duration::from_secs(30);
+const ACTIVATE_SHARD_CONCURRENCY: usize = 8;
+// A maximum-length record, including its map key and retirement marker, is
+// under 512 bytes. The limit leaves room for every live record to retire
+// within the 1 MiB coordination payload.
+const MAX_TENANT_RESOURCES: usize = 1024;
+
+/// Forward the dynamic application cipher without changing key or mode binding.
+/// ConditionalState never requires inspection through this supplied instance.
+struct DynamicCipher(Arc<dyn ObjectCipher>);
+
+#[async_trait]
+impl ObjectCipher for DynamicCipher {
+    async fn encrypt(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        plaintext: &[u8],
+    ) -> s3v_objstore::Result<Bytes> {
+        self.0.encrypt(context, plaintext).await
+    }
+
+    async fn decrypt(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        encoded: Bytes,
+    ) -> s3v_objstore::Result<Bytes> {
+        self.0.decrypt(context, encoded).await
+    }
+
+    fn inspect(_encoded: &[u8]) -> s3v_objstore::Result<s3v_objstore::CipherIdentity> {
+        Err(s3v_objstore::Error::Invalid(
+            "dynamic cipher inspection unavailable".into(),
+        ))
+    }
+}
+
+fn serialize_token_key<S>(
+    key: &Zeroizing<[u8; 32]>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    <[u8; 32]>::serialize(&**key, serializer)
+}
+
+fn deserialize_token_key<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Zeroizing<[u8; 32]>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    <[u8; 32]>::deserialize(deserializer).map(Zeroizing::new)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogState {
+    version: u32,
+    tenant: String,
+    revision: u64,
+    #[serde(
+        serialize_with = "serialize_token_key",
+        deserialize_with = "deserialize_token_key"
+    )]
+    token_key: Zeroizing<[u8; 32]>,
+    buckets: BTreeMap<String, StoredBucket>,
+    deleted_buckets: BTreeMap<String, BucketRecord>,
+    deleted_indexes: BTreeMap<String, DeletedIndex>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBucket {
+    record: BucketRecord,
+    indexes: BTreeMap<String, CatalogIndex>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogIndex {
+    record: IndexRecord,
+    phase: IndexPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IndexPhase {
+    Initializing,
+    Active,
+    Retiring,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeletedIndex {
+    record: IndexRecord,
+    cleanup_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCatalogResource {
+    pub record: IndexRecord,
+    pub retired: bool,
+    pub cleanup_pending: bool,
+}
+
+/// All durable catalog resource observations from one authenticated state read.
+/// Pagination key material is deliberately absent from this recovery view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCatalogSnapshot {
+    pub resources: Vec<RecoveryCatalogResource>,
+    pub sha256: String,
+}
+
+impl CatalogState {
+    fn empty(tenant: &str) -> CatalogResult<Self> {
+        Ok(Self {
+            version: VERSION,
+            tenant: tenant.into(),
+            revision: 0,
+            token_key: generate_token_key()?,
+            buckets: BTreeMap::new(),
+            deleted_buckets: BTreeMap::new(),
+            deleted_indexes: BTreeMap::new(),
+        })
+    }
+
+    // Count active reservations and receipts against one budget, so retiring a
+    // name replaces its reservation with a receipt even at the resource limit.
+    fn resource_count(&self) -> usize {
+        self.buckets.len()
+            + self.deleted_buckets.len()
+            + self.deleted_indexes.len()
+            + self
+                .buckets
+                .values()
+                .map(|b| b.indexes.len())
+                .sum::<usize>()
+    }
+
+    fn require_capacity(&self) -> CatalogResult<()> {
+        if self.resource_count() >= MAX_TENANT_RESOURCES {
+            return Err(CatalogError::Capacity);
+        }
+        Ok(())
+    }
+
+    fn index(&self, bucket: &str, name: &str) -> CatalogResult<&CatalogIndex> {
+        self.buckets
+            .get(bucket)
+            .and_then(|b| b.indexes.get(name))
+            .ok_or(CatalogError::NotFound)
+    }
+
+    fn decode(tenant: &str, bytes: &[u8]) -> CatalogResult<Self> {
+        let state: Self = serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt)?;
+        if state.version != VERSION
+            || state.tenant != tenant
+            || state.revision == 0
+            || state.resource_count() > MAX_TENANT_RESOURCES
+            || state.buckets.len() > MAX_CATALOG_ITEMS
+        {
+            return Err(CatalogError::Corrupt);
+        }
+        let mut ids = BTreeSet::new();
+        for (name, bucket) in &state.buckets {
+            if bucket.record.name != *name
+                || validate_bucket_name(name).is_err()
+                || uuid_valid(&bucket.record.id).is_err()
+                || !ids.insert(&bucket.record.id)
+                || bucket.indexes.len() > MAX_CATALOG_ITEMS
+                || bucket
+                    .record
+                    .policy
+                    .as_deref()
+                    .is_some_and(|p| validate_bucket_policy(p).is_err())
+                || (!bucket.record.tags.is_empty() && validate_tags(&bucket.record.tags).is_err())
+            {
+                return Err(CatalogError::Corrupt);
+            }
+            for (index_name, index) in &bucket.indexes {
+                if index.record.bucket != *name
+                    || index.record.name != *index_name
+                    || !ids.insert(&index.record.id.index)
+                {
+                    return Err(CatalogError::Corrupt);
+                }
+                inventory_record(&index.record, tenant)?;
+                for shard in index.record.effective_shards().iter().skip(1) {
+                    if !ids.insert(&shard.index) {
+                        return Err(CatalogError::Corrupt);
+                    }
+                }
+            }
+        }
+        for (id, bucket) in &state.deleted_buckets {
+            if bucket.id != *id
+                || !ids.insert(id)
+                || uuid_valid(id).is_err()
+                || validate_bucket_name(&bucket.name).is_err()
+            {
+                return Err(CatalogError::Corrupt);
+            }
+        }
+        for (id, index) in &state.deleted_indexes {
+            if index.record.id.index != *id || !ids.insert(id) {
+                return Err(CatalogError::Corrupt);
+            }
+            inventory_record(&index.record, tenant)?;
+        }
+        Ok(state)
+    }
+
+    fn page<'a, T: Clone + 'a>(
+        &self,
+        items: impl Iterator<Item = (&'a str, &'a T)>,
+        request: ListRequest<'_>,
+        hash: &[u8; 32],
+        clock: &dyn s3v_commit::Clock,
+    ) -> CatalogResult<Page<T>> {
+        let now_ms = clock_now(clock)?;
+        let cursor = resume_expiring(
+            &self.token_key,
+            self.revision,
+            hash,
+            request.next_token,
+            now_ms,
+        )?;
+        // A continuation inherits this deadline. Failed or repeated reads
+        // cannot renew it, including after the catalog process reopens.
+        let expires_at_ms = match &cursor {
+            Some(cursor) => cursor.expires_at_ms,
+            None => now_ms
+                .checked_add(LISTING_TTL_MS)
+                .ok_or(CatalogError::Capacity)?,
+        };
+        let after = cursor.map(|cursor| cursor.after);
+        let mut rows: Vec<_> = items
+            .filter(|(name, _)| {
+                name.starts_with(request.prefix)
+                    && after.as_ref().is_none_or(|after| *name > after.as_str())
+            })
+            .take(request.max_results + 1)
+            .collect();
+        let next_token = if rows.len() > request.max_results {
+            rows.pop();
+            rows.last()
+                .map(|(name, _)| {
+                    token_at(&self.token_key, self.revision, hash, name, expires_at_ms)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Page {
+            items: rows.into_iter().map(|(_, value)| value.clone()).collect(),
+            next_token,
+        })
+    }
+}
+
+pub type TenantBucketPoolResolver = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+pub type PlacementObserver = Arc<dyn Fn(&IndexRecord) + Send + Sync>;
+
+pub struct ObjectCatalog {
+    state: ConditionalState,
+    metadata: Arc<dyn CatalogMetadata>,
+    namespace: String,
+    clock: Arc<dyn s3v_commit::Clock>,
+    bucket_pool: Vec<String>,
+    tenant_bucket_pools: Option<TenantBucketPoolResolver>,
+    placement_observer: Option<PlacementObserver>,
+}
+
+fn clock_now(clock: &dyn s3v_commit::Clock) -> CatalogResult<u64> {
+    clock
+        .now_ms()
+        .map_err(|error| metadata_error(Box::new(error)))
+}
+
+enum Change<T> {
+    Store(T),
+    Unchanged(T),
+}
+
+impl ObjectCatalog {
+    pub fn new(
+        backend: Arc<dyn ObjectStore>,
+        namespace: &str,
+        codec: Option<Arc<dyn ObjectCipher>>,
+        metadata: Arc<dyn CatalogMetadata>,
+    ) -> s3v_objstore::Result<Self> {
+        Ok(Self {
+            state: ConditionalState::new(
+                backend,
+                namespace,
+                codec.map(|codec| Arc::new(DynamicCipher(codec))),
+            )?,
+            metadata,
+            namespace: namespace.into(),
+            clock: Arc::new(s3v_commit::SystemClock),
+            bucket_pool: Vec::new(),
+            tenant_bucket_pools: None,
+            placement_observer: None,
+        })
+    }
+
+    /// Attach a static physical bucket pool used to pin shard placements on index creation.
+    pub fn with_bucket_pool(mut self, buckets: Vec<String>) -> Self {
+        self.bucket_pool = buckets;
+        self
+    }
+
+    /// Attach a per-tenant bucket-pool resolver overriding the static pool when non-empty.
+    pub fn with_tenant_bucket_pools(mut self, resolver: TenantBucketPoolResolver) -> Self {
+        self.tenant_bucket_pools = Some(resolver);
+        self
+    }
+
+    /// Register an observer notified whenever pinned `IndexRecord` placements are loaded or stored.
+    pub fn with_placement_observer(mut self, observer: PlacementObserver) -> Self {
+        self.placement_observer = Some(observer);
+        self
+    }
+
+    fn resolve_bucket_pool(&self, tenant: &str) -> Vec<String> {
+        if let Some(resolver) = &self.tenant_bucket_pools {
+            let pool = resolver(tenant);
+            if !pool.is_empty() {
+                return pool;
+            }
+        }
+        self.bucket_pool.clone()
+    }
+
+    fn observe_record(&self, record: &IndexRecord) {
+        if let Some(observer) = &self.placement_observer
+            && !record.shard_buckets.is_empty()
+        {
+            observer(record);
+        }
+    }
+
+    fn observe_state(&self, state: &CatalogState) {
+        let Some(observer) = &self.placement_observer else {
+            return;
+        };
+        for bucket in state.buckets.values() {
+            for index in bucket.indexes.values() {
+                if !index.record.shard_buckets.is_empty() {
+                    observer(&index.record);
+                }
+            }
+        }
+        for deleted in state.deleted_indexes.values() {
+            if !deleted.record.shard_buckets.is_empty() {
+                observer(&deleted.record);
+            }
+        }
+    }
+
+    pub fn with_shared_coordination_operations(
+        mut self,
+        operations: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.state = self.state.with_shared_operations(operations);
+        self
+    }
+
+    pub fn with_shared_conditional_budget(
+        mut self,
+        budget: &s3v_objstore::ConditionalOperationBudget,
+    ) -> Self {
+        self.state = self.state.with_shared_conditional_budget(budget);
+        self
+    }
+
+    pub fn coordination_operation_budget(&self) -> Arc<tokio::sync::Semaphore> {
+        self.state.shared_operation_budget()
+    }
+
+    pub fn conditional_budget(&self) -> s3v_objstore::ConditionalOperationBudget {
+        self.state.conditional_budget()
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn s3v_commit::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_spaces_etags(mut self, enabled: bool) -> Self {
+        self.state = self.state.with_spaces_etags(enabled);
+        self
+    }
+
+    /// Retry a bounded number of delete fences left by interrupted requests.
+    pub async fn resume_retirements(&self, tenant: &str, limit: usize) -> CatalogResult<usize> {
+        let state = self.read(tenant).await?;
+        let pending = state
+            .buckets
+            .values()
+            .flat_map(|bucket| bucket.indexes.values())
+            .filter(|index| index.phase == IndexPhase::Retiring)
+            .take(limit.min(MAX_PAGE_SIZE));
+        let mut resumed = 0;
+        let mut first_error = None;
+        for index in pending {
+            let record = &index.record;
+            match self
+                .guarded_delete_index(tenant, &record.bucket, &record.name, &record.id)
+                .await
+            {
+                Ok(()) => resumed += 1,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(resumed), Err)
+    }
+
+    /// Finish bounded reservations after a process exited during creation.
+    pub async fn resume_initializations(&self, tenant: &str, limit: usize) -> CatalogResult<usize> {
+        self.resume_initializations_with_grace(tenant, limit, Duration::ZERO)
+            .await
+    }
+
+    /// Finish bounded reservations that are at least `min_age` old, skipping fresh in-flight creates.
+    pub async fn resume_initializations_with_grace(
+        &self,
+        tenant: &str,
+        limit: usize,
+        min_age: Duration,
+    ) -> CatalogResult<usize> {
+        let min_age_ms = u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX);
+        let now_ms = if min_age_ms > 0 {
+            Some(clock_now(self.clock.as_ref())?)
+        } else {
+            None
+        };
+        let state = self.read(tenant).await?;
+        let pending = state
+            .buckets
+            .values()
+            .flat_map(|bucket| bucket.indexes.values())
+            .filter(|index| {
+                index.phase == IndexPhase::Initializing
+                    && now_ms.is_none_or(|now| {
+                        now.saturating_sub(index.record.created_at_ms) >= min_age_ms
+                    })
+            })
+            .take(limit.min(MAX_PAGE_SIZE));
+        let mut resumed = 0;
+        let mut first_error = None;
+        for index in pending {
+            // A concurrent create may activate this reservation, allowing an
+            // independent deletion before this worker next reads the head.
+            match self.activate_index(&index.record).await {
+                Ok(_) => resumed += 1,
+                Err(CatalogError::Conflict | CatalogError::NotFound) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(resumed), Err)
+    }
+
+    async fn activate_index(&self, record: &IndexRecord) -> CatalogResult<IndexRecord> {
+        self.observe_record(record);
+        let shards = record.effective_shards();
+        if shards.len() == 1 {
+            self.metadata
+                .create_index(&shards[0], &record.schema)
+                .await
+                .map_err(metadata_error)?;
+        } else {
+            let permits = Arc::new(tokio::sync::Semaphore::new(ACTIVATE_SHARD_CONCURRENCY));
+            let mut tasks = tokio::task::JoinSet::new();
+            for shard_id in shards {
+                let permit = Arc::clone(&permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| CatalogError::Conflict)?;
+                let metadata = Arc::clone(&self.metadata);
+                let shard_id = shard_id.clone();
+                let schema = record.schema.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    metadata.create_index(&shard_id, &schema).await
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok(result) => result.map_err(metadata_error)?,
+                    Err(_) => {
+                        tasks.abort_all();
+                        return Err(CatalogError::Conflict);
+                    }
+                }
+            }
+        }
+        self.change(&record.id.tenant, |state| {
+            let index = state
+                .buckets
+                .get_mut(&record.bucket)
+                .and_then(|b| b.indexes.get_mut(&record.name))
+                .ok_or(CatalogError::Conflict)?;
+            if index.record.id != record.id || index.phase == IndexPhase::Retiring {
+                return Err(CatalogError::Conflict);
+            }
+            if index.phase == IndexPhase::Active {
+                return Ok(Change::Unchanged(record.clone()));
+            }
+            index.phase = IndexPhase::Active;
+            Ok(Change::Store(record.clone()))
+        })
+        .await
+    }
+
+    fn key(tenant: &str) -> CatalogResult<IndexId> {
+        validate_tenant(tenant)?;
+        Ok(IndexId {
+            tenant: tenant.into(),
+            index: KIND.into(),
+        })
+    }
+
+    async fn load(&self, id: &IndexId) -> CatalogResult<(CatalogState, Option<Versioned>)> {
+        let prior = self
+            .state
+            .read(id, KIND)
+            .await
+            .map_err(|error| metadata_error(Box::new(error)))?;
+        let state = match &prior {
+            Some(entry) => CatalogState::decode(&id.tenant, &entry.bytes)?,
+            None => CatalogState::empty(&id.tenant)?,
+        };
+        self.observe_state(&state);
+        Ok((state, prior))
+    }
+
+    async fn read(&self, tenant: &str) -> CatalogResult<CatalogState> {
+        Ok(self.load(&Self::key(tenant)?).await?.0)
+    }
+
+    async fn create_index_with_shards(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+    ) -> CatalogResult<IndexRecord> {
+        validate_bucket_name(bucket)?;
+        validate_index_name(name)?;
+        schema_valid(schema)?;
+        validate_non_filterable_metadata_keys(&non_filterable_metadata_keys)?;
+        validate_shard_count(shard_count)?;
+        let effective_shards = shard_count.max(1);
+        let pool = self.resolve_bucket_pool(tenant);
+        let (record, phase) = self
+            .change(tenant, |state| {
+                let b = state.buckets.get(bucket).ok_or(CatalogError::NotFound)?;
+                if let Some(existing) = b.indexes.get(name) {
+                    if existing.phase == IndexPhase::Retiring
+                        || existing.record.schema != *schema
+                        || existing.record.non_filterable_metadata_keys
+                            != non_filterable_metadata_keys
+                        || existing.record.shard_count() != effective_shards
+                    {
+                        return Err(CatalogError::Conflict);
+                    }
+                    return Ok(Change::Unchanged((existing.record.clone(), existing.phase)));
+                }
+                if effective_shards == 1 {
+                    state.require_capacity()?;
+                } else if state.resource_count().saturating_add(effective_shards)
+                    > MAX_TENANT_RESOURCES
+                {
+                    return Err(CatalogError::Capacity);
+                }
+                let b = state.buckets.get_mut(bucket).ok_or(CatalogError::Corrupt)?;
+                if b.indexes.len() >= MAX_CATALOG_ITEMS {
+                    return Err(CatalogError::Capacity);
+                }
+                let (id, shard_ids) = if effective_shards == 1 {
+                    (
+                        IndexId {
+                            tenant: tenant.into(),
+                            index: uuid::Uuid::new_v4().simple().to_string(),
+                        },
+                        Vec::new(),
+                    )
+                } else {
+                    let ids = Self::balanced_shard_ids(tenant, effective_shards);
+                    (ids[0].clone(), ids)
+                };
+                let shard_buckets = if pool.len() > 1 {
+                    if shard_ids.is_empty() {
+                        vec![
+                            pool[s3v_format::bucket_index_for_index(&id.index, pool.len())].clone(),
+                        ]
+                    } else {
+                        shard_ids
+                            .iter()
+                            .map(|shard_id| {
+                                pool[s3v_format::bucket_index_for_index(
+                                    &shard_id.index,
+                                    pool.len(),
+                                )]
+                                .clone()
+                            })
+                            .collect()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let record = IndexRecord {
+                    bucket: bucket.into(),
+                    name: name.into(),
+                    id,
+                    shard_ids,
+                    shard_buckets,
+                    schema: schema.clone(),
+                    created_at_ms: clock_now(self.clock.as_ref())
+                        .map_err(|error| metadata_error(Box::new(error)))?,
+                    non_filterable_metadata_keys: non_filterable_metadata_keys.clone(),
+                    tags: BTreeMap::new(),
+                };
+                b.indexes.insert(
+                    name.into(),
+                    CatalogIndex {
+                        record: record.clone(),
+                        phase: IndexPhase::Initializing,
+                    },
+                );
+                Ok(Change::Store((record, IndexPhase::Initializing)))
+            })
+            .await?;
+        self.observe_record(&record);
+        if phase == IndexPhase::Active {
+            return Ok(record);
+        }
+        self.activate_index(&record).await
+    }
+
+    /// Deterministically balances generated shard IDs uniformly across power-of-2 bucket pools.
+    pub fn balanced_shard_ids(tenant: &str, count: usize) -> Vec<IndexId> {
+        let stride = count.max(1).next_power_of_two().min(64);
+        let mut ids = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
+        for shard_idx in 0..count {
+            let target = shard_idx % stride;
+            let index = loop {
+                let candidate = uuid::Uuid::new_v4().simple().to_string();
+                if s3v_format::bucket_index_for_index(&candidate, stride) == target
+                    && seen.insert(candidate.clone())
+                {
+                    break candidate;
+                }
+            };
+            ids.push(IndexId {
+                tenant: tenant.into(),
+                index,
+            });
+        }
+        ids
+    }
+
+    /// Read hidden reservations and completed retirement history without
+    /// invoking recovery, initialization, metadata retirement, or pagination.
+    pub async fn recovery_snapshot(&self, tenant: &str) -> CatalogResult<RecoveryCatalogSnapshot> {
+        let state = self.read(tenant).await?;
+        let mut resources = BTreeMap::new();
+        for bucket in state.buckets.values() {
+            for index in bucket.indexes.values() {
+                let (retired, cleanup_pending) = match index.phase {
+                    IndexPhase::Active => (false, false),
+                    IndexPhase::Retiring => (true, true),
+                    IndexPhase::Initializing => return Err(CatalogError::Conflict),
+                };
+                let resource = RecoveryCatalogResource {
+                    record: index.record.clone(),
+                    retired,
+                    cleanup_pending,
+                };
+                if resources
+                    .insert(resource.record.id.index.clone(), resource)
+                    .is_some()
+                {
+                    return Err(CatalogError::Corrupt);
+                }
+            }
+        }
+        for index in state.deleted_indexes.values() {
+            let resource = RecoveryCatalogResource {
+                record: index.record.clone(),
+                retired: true,
+                cleanup_pending: index.cleanup_pending,
+            };
+            if resources
+                .insert(resource.record.id.index.clone(), resource)
+                .is_some()
+            {
+                return Err(CatalogError::Corrupt);
+            }
+        }
+        // An absent tenant has only a transient pagination key, generated by
+        // `read`. Key material must not leak into the digest or destabilize an
+        // otherwise unchanged empty tenant across processes/reopens.
+        let digest = Sha256::digest(
+            serde_json::to_vec(&serde_json::json!({
+                "version": state.version,
+                "tenant": tenant,
+                "revision": state.revision,
+                "buckets": &state.buckets,
+                "deleted_buckets": &state.deleted_buckets,
+                "deleted_indexes": &state.deleted_indexes,
+            }))
+            .map_err(|_| CatalogError::Corrupt)?,
+        );
+        Ok(RecoveryCatalogSnapshot {
+            resources: resources.into_values().collect(),
+            sha256: format!("{digest:x}"),
+        })
+    }
+
+    /// The closure changes catalog data only. Any engine operation takes place
+    /// after the resulting reservation is durable and before a separate CAS.
+    async fn change<T>(
+        &self,
+        tenant: &str,
+        mut update: impl FnMut(&mut CatalogState) -> CatalogResult<Change<T>> + Send,
+    ) -> CatalogResult<T>
+    where
+        T: Send,
+    {
+        let id = Self::key(tenant)?;
+        for attempt in 0..CAS_ATTEMPTS {
+            let (mut state, prior) = self.load(&id).await?;
+            let result = match update(&mut state)? {
+                Change::Store(result) => result,
+                Change::Unchanged(result) => return Ok(result),
+            };
+            state.revision = next_revision(state.revision)?;
+            let data = Bytes::from(serde_json::to_vec(&state).map_err(|_| CatalogError::Corrupt)?);
+            if self
+                .state
+                .write(&id, KIND, prior.as_ref(), data)
+                .await
+                .map_err(|error| metadata_error(Box::new(error)))?
+            {
+                self.observe_state(&state);
+                return Ok(result);
+            }
+            tokio::time::sleep(Duration::from_millis(1 << attempt.min(5))).await;
+        }
+        // No attempt published and the request may be retried.
+        Err(CatalogError::Dependency(Box::new(CommitError::Dependency(
+            "catalog write contention".into(),
+        ))))
+    }
+}
+
+#[async_trait]
+impl Catalog for ObjectCatalog {
+    async fn create_bucket(&self, tenant: &str, name: &str) -> CatalogResult<BucketRecord> {
+        validate_bucket_name(name)?;
+        self.change(tenant, |state| {
+            if let Some(prior) = state.buckets.get(name) {
+                return Ok(Change::Unchanged(prior.record.clone()));
+            }
+            state.require_capacity()?;
+            if state.buckets.len() >= MAX_CATALOG_ITEMS {
+                return Err(CatalogError::Capacity);
+            }
+            let record = BucketRecord {
+                name: name.into(),
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                created_at_ms: clock_now(self.clock.as_ref())
+                    .map_err(|error| metadata_error(Box::new(error)))?,
+                policy: None,
+                tags: BTreeMap::new(),
+            };
+            state.buckets.insert(
+                name.into(),
+                StoredBucket {
+                    record: record.clone(),
+                    indexes: BTreeMap::new(),
+                },
+            );
+            Ok(Change::Store(record))
+        })
+        .await
+    }
+
+    async fn get_bucket(&self, tenant: &str, name: &str) -> CatalogResult<BucketRecord> {
+        validate_bucket_name(name)?;
+        self.read(tenant)
+            .await?
+            .buckets
+            .remove(name)
+            .map(|bucket| bucket.record)
+            .ok_or(CatalogError::NotFound)
+    }
+
+    async fn list_buckets(
+        &self,
+        tenant: &str,
+        request: ListRequest<'_>,
+    ) -> CatalogResult<Page<BucketRecord>> {
+        list_valid(request, false)?;
+        let state = self.read(tenant).await?;
+        state.page(
+            state
+                .buckets
+                .iter()
+                .map(|(name, b)| (name.as_str(), &b.record)),
+            request,
+            &scope(&self.namespace, tenant, None, request.prefix),
+            self.clock.as_ref(),
+        )
+    }
+
+    async fn create_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+    ) -> CatalogResult<IndexRecord> {
+        self.create_index_with_metadata_config(tenant, bucket, name, schema, Vec::new())
+            .await
+    }
+
+    async fn create_index_with_metadata_config(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+    ) -> CatalogResult<IndexRecord> {
+        self.create_index_with_shards(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            1,
+        )
+        .await
+    }
+
+    async fn create_sharded_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+    ) -> CatalogResult<IndexRecord> {
+        self.create_index_with_shards(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+        )
+        .await
+    }
+
+    async fn get_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> CatalogResult<IndexRecord> {
+        validate_bucket_name(bucket)?;
+        validate_index_name(name)?;
+        let state = self.read(tenant).await?;
+        let index = state.index(bucket, name)?;
+        if index.phase != IndexPhase::Active {
+            return Err(CatalogError::NotFound);
+        }
+        Ok(index.record.clone())
+    }
+
+    async fn get_index_for_delete(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> CatalogResult<IndexRecord> {
+        validate_bucket_name(bucket)?;
+        validate_index_name(name)?;
+        let state = self.read(tenant).await?;
+        let index = state.index(bucket, name)?;
+        if index.phase == IndexPhase::Initializing {
+            return Err(CatalogError::NotFound);
+        }
+        Ok(index.record.clone())
+    }
+
+    async fn list_indexes(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        request: ListRequest<'_>,
+    ) -> CatalogResult<Page<IndexRecord>> {
+        validate_bucket_name(bucket)?;
+        list_valid(request, true)?;
+        let state = self.read(tenant).await?;
+        let b = state.buckets.get(bucket).ok_or(CatalogError::NotFound)?;
+        state.page(
+            b.indexes
+                .iter()
+                .filter(|(_, index)| index.phase == IndexPhase::Active)
+                .map(|(name, index)| (name.as_str(), &index.record)),
+            request,
+            &scope(&self.namespace, tenant, Some(bucket), request.prefix),
+            self.clock.as_ref(),
+        )
+    }
+
+    async fn put_bucket_policy(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        policy: String,
+    ) -> CatalogResult<()> {
+        validate_bucket_name(bucket)?;
+        validate_bucket_policy(&policy)?;
+        self.change(tenant, |state| {
+            let stored = state
+                .buckets
+                .get_mut(bucket)
+                .ok_or(CatalogError::NotFound)?;
+            if stored.record.policy.as_deref() == Some(policy.as_str()) {
+                return Ok(Change::Unchanged(()));
+            }
+            stored.record.policy = Some(policy.clone());
+            Ok(Change::Store(()))
+        })
+        .await
+    }
+
+    async fn get_bucket_policy(&self, tenant: &str, bucket: &str) -> CatalogResult<Option<String>> {
+        validate_bucket_name(bucket)?;
+        let state = self.read(tenant).await?;
+        let stored = state.buckets.get(bucket).ok_or(CatalogError::NotFound)?;
+        Ok(stored.record.policy.clone())
+    }
+
+    async fn delete_bucket_policy(&self, tenant: &str, bucket: &str) -> CatalogResult<()> {
+        validate_bucket_name(bucket)?;
+        self.change(tenant, |state| {
+            let stored = state
+                .buckets
+                .get_mut(bucket)
+                .ok_or(CatalogError::NotFound)?;
+            if stored.record.policy.is_none() {
+                return Ok(Change::Unchanged(()));
+            }
+            stored.record.policy = None;
+            Ok(Change::Store(()))
+        })
+        .await
+    }
+
+    async fn tag_resource(
+        &self,
+        tenant: &str,
+        target: TagTarget<'_>,
+        tags: BTreeMap<String, String>,
+    ) -> CatalogResult<()> {
+        validate_tag_target(target)?;
+        validate_tags(&tags)?;
+        self.change(tenant, |state| {
+            let changed = match target {
+                TagTarget::Bucket(bucket) => {
+                    let stored = state
+                        .buckets
+                        .get_mut(bucket)
+                        .ok_or(CatalogError::NotFound)?;
+                    apply_tags(&mut stored.record.tags, &tags)?
+                }
+                TagTarget::Index { bucket, index } => {
+                    let stored = state
+                        .buckets
+                        .get_mut(bucket)
+                        .and_then(|b| b.indexes.get_mut(index))
+                        .filter(|idx| idx.phase == IndexPhase::Active)
+                        .ok_or(CatalogError::NotFound)?;
+                    apply_tags(&mut stored.record.tags, &tags)?
+                }
+            };
+            if changed {
+                Ok(Change::Store(()))
+            } else {
+                Ok(Change::Unchanged(()))
+            }
+        })
+        .await
+    }
+
+    async fn untag_resource(
+        &self,
+        tenant: &str,
+        target: TagTarget<'_>,
+        tag_keys: &[String],
+    ) -> CatalogResult<()> {
+        validate_tag_target(target)?;
+        validate_tag_keys(tag_keys)?;
+        self.change(tenant, |state| {
+            let changed = match target {
+                TagTarget::Bucket(bucket) => {
+                    let stored = state
+                        .buckets
+                        .get_mut(bucket)
+                        .ok_or(CatalogError::NotFound)?;
+                    remove_tags(&mut stored.record.tags, tag_keys)
+                }
+                TagTarget::Index { bucket, index } => {
+                    let stored = state
+                        .buckets
+                        .get_mut(bucket)
+                        .and_then(|b| b.indexes.get_mut(index))
+                        .filter(|idx| idx.phase == IndexPhase::Active)
+                        .ok_or(CatalogError::NotFound)?;
+                    remove_tags(&mut stored.record.tags, tag_keys)
+                }
+            };
+            if changed {
+                Ok(Change::Store(()))
+            } else {
+                Ok(Change::Unchanged(()))
+            }
+        })
+        .await
+    }
+
+    async fn list_tags_for_resource(
+        &self,
+        tenant: &str,
+        target: TagTarget<'_>,
+    ) -> CatalogResult<BTreeMap<String, String>> {
+        validate_tag_target(target)?;
+        let state = self.read(tenant).await?;
+        match target {
+            TagTarget::Bucket(bucket) => state
+                .buckets
+                .get(bucket)
+                .map(|b| b.record.tags.clone())
+                .ok_or(CatalogError::NotFound),
+            TagTarget::Index { bucket, index } => state
+                .index(bucket, index)
+                .ok()
+                .filter(|idx| idx.phase == IndexPhase::Active)
+                .map(|idx| idx.record.tags.clone())
+                .ok_or(CatalogError::NotFound),
+        }
+    }
+
+    async fn guarded_delete_bucket(
+        &self,
+        tenant: &str,
+        name: &str,
+        expected: &str,
+    ) -> CatalogResult<()> {
+        validate_bucket_name(name)?;
+        uuid_valid(expected)?;
+        self.change(tenant, |state| {
+            if let Some(prior) = state.deleted_buckets.get(expected) {
+                return if prior.name == name {
+                    Ok(Change::Unchanged(()))
+                } else {
+                    Err(CatalogError::Conflict)
+                };
+            }
+            let bucket = state.buckets.get(name).ok_or(CatalogError::NotFound)?;
+            if bucket.record.id != expected || !bucket.indexes.is_empty() {
+                return Err(CatalogError::Conflict);
+            }
+            let bucket = state.buckets.remove(name).ok_or(CatalogError::Corrupt)?;
+            state.deleted_buckets.insert(expected.into(), bucket.record);
+            Ok(Change::Store(()))
+        })
+        .await
+    }
+
+    async fn guarded_delete_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        expected: &IndexId,
+    ) -> CatalogResult<()> {
+        validate_bucket_name(bucket)?;
+        validate_index_name(name)?;
+        expected_id(tenant, expected)?;
+        let shards = self
+            .change(tenant, |state| {
+                if let Some(prior) = state.deleted_indexes.get(&expected.index) {
+                    return if prior.record.id == *expected
+                        && prior.record.bucket == bucket
+                        && prior.record.name == name
+                    {
+                        Ok(Change::Unchanged(None))
+                    } else {
+                        Err(CatalogError::Conflict)
+                    };
+                }
+                let index = state
+                    .buckets
+                    .get_mut(bucket)
+                    .and_then(|b| b.indexes.get_mut(name))
+                    .ok_or(CatalogError::NotFound)?;
+                if index.record.id != *expected || index.phase == IndexPhase::Initializing {
+                    return Err(CatalogError::Conflict);
+                }
+                let shards = index.record.effective_shards().to_vec();
+                if index.phase == IndexPhase::Retiring {
+                    return Ok(Change::Unchanged(Some(shards)));
+                }
+                index.phase = IndexPhase::Retiring;
+                Ok(Change::Store(Some(shards)))
+            })
+            .await?;
+        let Some(shards) = shards else {
+            return Ok(());
+        };
+
+        for shard_id in &shards {
+            self.metadata
+                .retire_resource(shard_id)
+                .await
+                .map_err(metadata_error)?;
+        }
+
+        self.change(tenant, |state| {
+            if state.deleted_indexes.contains_key(&expected.index) {
+                return Ok(Change::Unchanged(()));
+            }
+            let b = state.buckets.get_mut(bucket).ok_or(CatalogError::Corrupt)?;
+            let index = b.indexes.get(name).ok_or(CatalogError::Corrupt)?;
+            if index.record.id != *expected || index.phase != IndexPhase::Retiring {
+                return Err(CatalogError::Conflict);
+            }
+            let index = b.indexes.remove(name).ok_or(CatalogError::Corrupt)?;
+            for (shard_pos, shard_id) in index.record.effective_shards().iter().enumerate() {
+                let mut shard_record = index.record.clone();
+                shard_record.id = shard_id.clone();
+                shard_record.shard_ids.clear();
+                if let Some(bucket_name) = index.record.shard_buckets.get(shard_pos) {
+                    shard_record.shard_buckets = vec![bucket_name.clone()];
+                } else {
+                    shard_record.shard_buckets.clear();
+                }
+                state.deleted_indexes.insert(
+                    shard_id.index.clone(),
+                    DeletedIndex {
+                        record: shard_record,
+                        cleanup_pending: true,
+                    },
+                );
+            }
+            Ok(Change::Store(()))
+        })
+        .await
+    }
+
+    async fn list_retired_indexes(
+        &self,
+        tenant: &str,
+        request: ListRequest<'_>,
+    ) -> CatalogResult<Page<IndexRecord>> {
+        list_valid(request, false)?;
+        let state = self.read(tenant).await?;
+        state.page(
+            state
+                .deleted_indexes
+                .iter()
+                .filter(|(_, index)| index.cleanup_pending)
+                .map(|(id, index)| (id.as_str(), &index.record)),
+            request,
+            &retired_scope(&self.namespace, tenant, request.prefix),
+            self.clock.as_ref(),
+        )
+    }
+
+    async fn complete_index_retirement(
+        &self,
+        tenant: &str,
+        expected: &IndexId,
+    ) -> CatalogResult<()> {
+        expected_id(tenant, expected)?;
+        let state = self.read(tenant).await?;
+        let deleted = state
+            .deleted_indexes
+            .get(&expected.index)
+            .ok_or(CatalogError::NotFound)?;
+        if !deleted.cleanup_pending {
+            return Ok(());
+        }
+        let view = self
+            .metadata
+            .retired_lifecycle_view(expected)
+            .await
+            .map_err(metadata_error)?;
+        check_drained(&view)?;
+        self.change(tenant, |state| {
+            let deleted = state
+                .deleted_indexes
+                .get_mut(&expected.index)
+                .ok_or(CatalogError::Corrupt)?;
+            if !deleted.cleanup_pending {
+                return Ok(Change::Unchanged(()));
+            }
+            deleted.cleanup_pending = false;
+            Ok(Change::Store(()))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+    use s3v_proto::{FORMAT_VERSION, Metric};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestClock(AtomicU64);
+    impl s3v_commit::Clock for TestClock {
+        fn now_ms(&self) -> std::result::Result<u64, CommitError> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_catalog_creates_agree_and_preserve_name_reuse() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let first =
+            Arc::new(ObjectCatalog::new(backend.clone(), "test", None, metadata.clone()).unwrap());
+        let second = ObjectCatalog::new(backend, "test", None, metadata.clone()).unwrap();
+        let tenant = "tenant";
+        let bucket = first.create_bucket(tenant, "bucket").await.unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let concurrent = tokio::spawn({
+            let first = first.clone();
+            let start = start.clone();
+            let schema = schema.clone();
+            async move {
+                start.wait().await;
+                first.create_index(tenant, "bucket", "index", &schema).await
+            }
+        });
+        start.wait().await;
+        let index = second
+            .create_index(tenant, "bucket", "index", &schema)
+            .await
+            .unwrap();
+        assert_eq!(index, concurrent.await.unwrap().unwrap());
+        assert_eq!(metadata.schema(&index.id).await.unwrap(), schema);
+        assert!(matches!(
+            second
+                .guarded_delete_bucket(tenant, "bucket", &bucket.id)
+                .await,
+            Err(CatalogError::Conflict)
+        ));
+
+        // Model cancellation after the reservation was hidden but before the
+        // retirement fence was applied. Readers still see the open engine head
+        // only if they had acquired the old incarnation before it was hidden.
+        first
+            .change(tenant, |state| {
+                state
+                    .buckets
+                    .get_mut("bucket")
+                    .unwrap()
+                    .indexes
+                    .get_mut("index")
+                    .unwrap()
+                    .phase = IndexPhase::Retiring;
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            second.get_index(tenant, "bucket", "index").await,
+            Err(CatalogError::NotFound)
+        ));
+        assert_eq!(
+            second
+                .get_index_for_delete(tenant, "bucket", "index")
+                .await
+                .unwrap(),
+            index
+        );
+        assert!(matches!(
+            first.create_index(tenant, "bucket", "index", &schema).await,
+            Err(CatalogError::Conflict)
+        ));
+        let pending_recovery = first.recovery_snapshot(tenant).await.unwrap();
+        assert_eq!(pending_recovery.resources.len(), 1);
+        assert!(pending_recovery.resources[0].retired);
+        assert!(pending_recovery.resources[0].cleanup_pending);
+        assert_eq!(second.resume_retirements(tenant, 10).await.unwrap(), 1);
+        assert!(
+            metadata
+                .resource_retirement(&index.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let replacement = first
+            .create_index(tenant, "bucket", "index", &schema)
+            .await
+            .unwrap();
+        assert_ne!(replacement.id, index.id);
+        second
+            .guarded_delete_index(tenant, "bucket", "index", &index.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.get_index(tenant, "bucket", "index").await.unwrap(),
+            replacement
+        );
+        assert_eq!(
+            second
+                .list_retired_indexes(tenant, ListRequest::default())
+                .await
+                .unwrap()
+                .items,
+            vec![index.clone()]
+        );
+        second
+            .complete_index_retirement(tenant, &index.id)
+            .await
+            .unwrap();
+        assert!(
+            first
+                .list_retired_indexes(tenant, ListRequest::default())
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let completed_recovery = second.recovery_snapshot(tenant).await.unwrap();
+        assert_eq!(completed_recovery.resources.len(), 2);
+        assert!(
+            completed_recovery
+                .resources
+                .iter()
+                .any(|r| { r.record.id == index.id && r.retired && !r.cleanup_pending })
+        );
+        assert!(
+            completed_recovery
+                .resources
+                .iter()
+                .any(|r| { r.record.id == replacement.id && !r.retired && !r.cleanup_pending })
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_initialization_keeps_name_reserved_until_head_is_durable() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let catalog = ObjectCatalog::new(backend, "test", None, metadata.clone()).unwrap();
+        let bucket = catalog.create_bucket("tenant", "bucket").await.unwrap();
+        let record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "index".into(),
+            id: IndexId {
+                tenant: "tenant".into(),
+                index: uuid::Uuid::new_v4().simple().to_string(),
+            },
+            shard_ids: Vec::new(),
+            shard_buckets: Vec::new(),
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+        catalog
+            .change("tenant", |state| {
+                state.buckets.get_mut("bucket").unwrap().indexes.insert(
+                    record.name.clone(),
+                    CatalogIndex {
+                        record: record.clone(),
+                        phase: IndexPhase::Initializing,
+                    },
+                );
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog.get_index("tenant", "bucket", "index").await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(matches!(
+            catalog.recovery_snapshot("tenant").await,
+            Err(CatalogError::Conflict)
+        ));
+        assert!(matches!(
+            catalog
+                .guarded_delete_bucket("tenant", "bucket", &bucket.id)
+                .await,
+            Err(CatalogError::Conflict)
+        ));
+        assert_eq!(
+            catalog.resume_initializations("tenant", 1).await.unwrap(),
+            1
+        );
+        assert_eq!(metadata.schema(&record.id).await.unwrap(), record.schema);
+        assert_eq!(
+            catalog
+                .get_index("tenant", "bucket", "index")
+                .await
+                .unwrap(),
+            record
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_survives_reopen_and_detects_catalog_changes() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let first = ObjectCatalog::new(backend.clone(), "test", None, metadata.clone()).unwrap();
+        first.create_bucket("tenant", "first").await.unwrap();
+        first.create_bucket("tenant", "second").await.unwrap();
+        let next_token = first
+            .list_buckets(
+                "tenant",
+                ListRequest {
+                    max_results: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .next_token
+            .unwrap();
+        let reopened = ObjectCatalog::new(backend, "test", None, metadata).unwrap();
+        let next = ListRequest {
+            next_token: Some(&next_token),
+            ..Default::default()
+        };
+        let page = reopened.list_buckets("tenant", next).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].name, "second");
+        reopened.create_bucket("tenant", "third").await.unwrap();
+        assert!(matches!(
+            first.list_buckets("tenant", next).await,
+            Err(CatalogError::StalePage)
+        ));
+    }
+
+    #[tokio::test]
+    async fn object_pages_share_one_expiring_deadline_across_restart() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let start = 1_000_000;
+        let clock = Arc::new(TestClock(AtomicU64::new(start)));
+        let first = ObjectCatalog::new(backend.clone(), "test", None, metadata.clone())
+            .unwrap()
+            .with_clock(clock.clone());
+        for name in ["first", "second", "third"] {
+            first.create_bucket("tenant", name).await.unwrap();
+        }
+        let first_page = first
+            .list_buckets(
+                "tenant",
+                ListRequest {
+                    max_results: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_page.items[0].name, "first");
+        let first_token = first_page.next_token.unwrap();
+        let state = first.read("tenant").await.unwrap();
+        let hash = scope("test", "tenant", None, "");
+        let expected_deadline = start + LISTING_TTL_MS;
+        let continuation = resume_expiring(
+            &state.token_key,
+            state.revision,
+            &hash,
+            Some(&first_token),
+            start,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(continuation.after, "first");
+        assert_eq!(continuation.expires_at_ms, expected_deadline);
+
+        clock.0.store(expected_deadline - 1, Ordering::SeqCst);
+        let reopened = ObjectCatalog::new(backend, "test", None, metadata)
+            .unwrap()
+            .with_clock(clock.clone());
+        let second_page = reopened
+            .list_buckets(
+                "tenant",
+                ListRequest {
+                    max_results: 1,
+                    next_token: Some(&first_token),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_page.items[0].name, "second");
+        let second_token = second_page.next_token.unwrap();
+        let next = resume_expiring(
+            &state.token_key,
+            state.revision,
+            &hash,
+            Some(&second_token),
+            expected_deadline - 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(next.after, "second");
+        assert_eq!(next.expires_at_ms, expected_deadline);
+        assert!(matches!(
+            resume(&state.token_key, state.revision, &hash, Some(&second_token)),
+            Err(CatalogError::Invalid(_))
+        ));
+
+        // Rolling back rejects the newer token rather than continuing with a
+        // partially understood scope. A legacy token cannot acquire a deadline.
+        let legacy = token(&state.token_key, state.revision, &hash, "first");
+        assert!(matches!(
+            reopened
+                .list_buckets(
+                    "tenant",
+                    ListRequest {
+                        max_results: 1,
+                        next_token: Some(&legacy),
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(CatalogError::StalePage)
+        ));
+        clock.0.store(expected_deadline, Ordering::SeqCst);
+        for expired in [first_token, second_token] {
+            assert!(matches!(
+                reopened
+                    .list_buckets(
+                        "tenant",
+                        ListRequest {
+                            max_results: 1,
+                            next_token: Some(&expired),
+                            ..Default::default()
+                        }
+                    )
+                    .await,
+                Err(CatalogError::StalePage)
+            ));
+        }
+        clock.0.store(u64::MAX, Ordering::SeqCst);
+        assert!(matches!(
+            reopened
+                .list_buckets(
+                    "tenant",
+                    ListRequest {
+                        max_results: 1,
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(CatalogError::Capacity)
+        ));
+    }
+
+    #[tokio::test]
+    async fn object_catalog_persists_non_filterable_keys_policies_and_tags_across_reload() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let catalog = ObjectCatalog::new(backend.clone(), "test", None, metadata.clone()).unwrap();
+        let tenant = "tenant";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let keys = vec!["raw_text".to_string(), "blob_id".to_string()];
+        let created = catalog
+            .create_index_with_metadata_config(tenant, "bucket", "index", &schema, keys.clone())
+            .await
+            .unwrap();
+        assert_eq!(created.non_filterable_metadata_keys, keys);
+        assert!(matches!(
+            catalog
+                .create_index_with_metadata_config(
+                    tenant,
+                    "bucket",
+                    "index",
+                    &schema,
+                    vec!["other".into()]
+                )
+                .await,
+            Err(CatalogError::Conflict)
+        ));
+        assert!(matches!(
+            catalog
+                .create_index_with_metadata_config(
+                    tenant,
+                    "bucket",
+                    "bad",
+                    &schema,
+                    (0..=MAX_NON_FILTERABLE_METADATA_KEYS)
+                        .map(|i| format!("k_{i}"))
+                        .collect()
+                )
+                .await,
+            Err(CatalogError::Invalid(_))
+        ));
+
+        assert_eq!(
+            catalog.get_bucket_policy(tenant, "bucket").await.unwrap(),
+            None
+        );
+        catalog
+            .delete_bucket_policy(tenant, "bucket")
+            .await
+            .unwrap();
+        let policy = r#"{"Version":"2012-10-17","Statement":[]}"#.to_string();
+        catalog
+            .put_bucket_policy(tenant, "bucket", policy.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .put_bucket_policy(tenant, "bucket", "[]".into())
+                .await,
+            Err(CatalogError::Invalid(_))
+        ));
+
+        catalog
+            .tag_resource(
+                tenant,
+                TagTarget::Bucket("bucket"),
+                BTreeMap::from([
+                    ("env".into(), "prod".into()),
+                    ("team".into(), "core".into()),
+                ]),
+            )
+            .await
+            .unwrap();
+        catalog
+            .tag_resource(
+                tenant,
+                TagTarget::Index {
+                    bucket: "bucket",
+                    index: "index",
+                },
+                BTreeMap::from([("tier".into(), "hot".into())]),
+            )
+            .await
+            .unwrap();
+        catalog
+            .untag_resource(tenant, TagTarget::Bucket("bucket"), &["team".into()])
+            .await
+            .unwrap();
+
+        let reopened = ObjectCatalog::new(backend, "test", None, metadata).unwrap();
+        assert_eq!(
+            reopened.get_bucket_policy(tenant, "bucket").await.unwrap(),
+            Some(policy)
+        );
+        assert_eq!(
+            reopened
+                .list_tags_for_resource(tenant, TagTarget::Bucket("bucket"))
+                .await
+                .unwrap(),
+            BTreeMap::from([("env".into(), "prod".into())])
+        );
+        let loaded_index = reopened.get_index(tenant, "bucket", "index").await.unwrap();
+        assert_eq!(loaded_index.non_filterable_metadata_keys, keys);
+        assert_eq!(
+            reopened
+                .list_tags_for_resource(
+                    tenant,
+                    TagTarget::Index {
+                        bucket: "bucket",
+                        index: "index"
+                    }
+                )
+                .await
+                .unwrap(),
+            BTreeMap::from([("tier".into(), "hot".into())])
+        );
+        reopened
+            .delete_bucket_policy(tenant, "bucket")
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.get_bucket_policy(tenant, "bucket").await.unwrap(),
+            None
+        );
+        assert!(matches!(
+            reopened
+                .list_tags_for_resource(tenant, TagTarget::Bucket("missing"))
+                .await,
+            Err(CatalogError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn catalog_state_zeroizing_token_key_preserves_json_array_wire_format() {
+        let mut state = CatalogState::empty("tenant").unwrap();
+        state.revision = 1;
+        let json_value = serde_json::to_value(&state).unwrap();
+        assert_eq!(json_value["token_key"].as_array().unwrap().len(), 32);
+        let decoded = CatalogState::decode("tenant", &serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(&*decoded.token_key, &*state.token_key);
+    }
+
+    #[tokio::test]
+    async fn sharded_index_persists_across_reopen_retires_all_shards_and_allows_bucket_delete() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let catalog = ObjectCatalog::new(backend.clone(), "test", None, metadata.clone()).unwrap();
+        let reopened = ObjectCatalog::new(backend, "test", None, metadata.clone()).unwrap();
+        let tenant = "tenant";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+
+        // Single-shard call keeps shard_ids empty for JSON backwards compatibility.
+        let unsharded = catalog
+            .create_sharded_index(tenant, "bucket", "single", &schema, Vec::new(), 1)
+            .await
+            .unwrap();
+        assert_eq!(unsharded.shard_count(), 1);
+        assert!(!unsharded.is_sharded());
+        assert!(unsharded.shard_ids.is_empty());
+        assert_eq!(
+            unsharded.effective_shards(),
+            std::slice::from_ref(&unsharded.id)
+        );
+        assert!(
+            !serde_json::to_string(&unsharded)
+                .unwrap()
+                .contains("shard_ids")
+        );
+        catalog
+            .delete_index(tenant, "bucket", "single")
+            .await
+            .unwrap();
+
+        // Out-of-range shard_count fails fast.
+        assert!(matches!(
+            catalog
+                .create_sharded_index(
+                    tenant,
+                    "bucket",
+                    "too-many",
+                    &schema,
+                    Vec::new(),
+                    s3v_format::MAX_LOGICAL_SHARDS + 1
+                )
+                .await,
+            Err(CatalogError::Invalid(_))
+        ));
+
+        let created = catalog
+            .create_sharded_index(tenant, "bucket", "sharded-idx", &schema, Vec::new(), 8)
+            .await
+            .unwrap();
+        assert_eq!(created.shard_count(), 8);
+        assert!(created.is_sharded());
+        assert_eq!(created.shard_ids.len(), 8);
+        assert_eq!(created.id, created.shard_ids[0]);
+        assert_eq!(created.effective_shards(), created.shard_ids.as_slice());
+
+        // Idempotent repeat agrees; mismatched shard count conflicts.
+        let retry = catalog
+            .create_sharded_index(tenant, "bucket", "sharded-idx", &schema, Vec::new(), 8)
+            .await
+            .unwrap();
+        assert_eq!(retry, created);
+        assert!(matches!(
+            catalog
+                .create_sharded_index(tenant, "bucket", "sharded-idx", &schema, Vec::new(), 4)
+                .await,
+            Err(CatalogError::Conflict)
+        ));
+
+        let fetched = reopened
+            .get_index(tenant, "bucket", "sharded-idx")
+            .await
+            .unwrap();
+        assert_eq!(fetched, created);
+        let listed = reopened
+            .list_indexes(tenant, "bucket", ListRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.items, vec![created.clone()]);
+
+        for shard_id in created.effective_shards() {
+            assert!(
+                metadata.create_index(shard_id, &schema).await.is_ok(),
+                "expected physical shard {} metadata to be initialized",
+                shard_id.index
+            );
+            assert!(
+                metadata.retired_lifecycle_view(shard_id).await.is_err(),
+                "active shard {} must not be retired yet",
+                shard_id.index
+            );
+        }
+
+        reopened
+            .delete_index(tenant, "bucket", "sharded-idx")
+            .await
+            .unwrap();
+        // Idempotent delete retry succeeds cleanly.
+        reopened
+            .guarded_delete_index(tenant, "bucket", "sharded-idx", &created.id)
+            .await
+            .unwrap();
+
+        let retired = reopened
+            .list_retired_indexes(tenant, ListRequest::default())
+            .await
+            .unwrap();
+        // 1 unsharded + 8 shards from sharded-idx = 9 physical retired entries.
+        assert_eq!(retired.items.len(), 9);
+        for shard_id in created.effective_shards() {
+            assert!(
+                retired.items.iter().any(|r| r.id == *shard_id),
+                "missing retired shard {} in list_retired_indexes",
+                shard_id.index
+            );
+            assert!(metadata.retired_lifecycle_view(shard_id).await.is_ok());
+            reopened
+                .complete_index_retirement(tenant, shard_id)
+                .await
+                .unwrap();
+        }
+
+        reopened.delete_bucket(tenant, "bucket").await.unwrap();
+        assert!(matches!(
+            reopened.get_bucket(tenant, "bucket").await,
+            Err(CatalogError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn resume_initializations_honors_grace_period_and_activates_stale_reservations() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let clock = Arc::new(TestClock(AtomicU64::new(100_000)));
+        let catalog = ObjectCatalog::new(backend, "test", None, metadata.clone())
+            .unwrap()
+            .with_clock(clock.clone());
+        let tenant = "tenant";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+        let fresh_record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "fresh-index".into(),
+            id: IndexId {
+                tenant: tenant.into(),
+                index: uuid::Uuid::new_v4().simple().to_string(),
+            },
+            shard_ids: Vec::new(),
+            shard_buckets: Vec::new(),
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            },
+            created_at_ms: 90_000,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+        catalog
+            .change(tenant, |state| {
+                state.buckets.get_mut("bucket").unwrap().indexes.insert(
+                    fresh_record.name.clone(),
+                    CatalogIndex {
+                        record: fresh_record.clone(),
+                        phase: IndexPhase::Initializing,
+                    },
+                );
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+
+        // Within the 30s grace window, maintenance does not race the active creator.
+        assert_eq!(
+            catalog
+                .resume_initializations_with_grace(tenant, 10, INITIALIZATION_RESUME_GRACE)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            catalog.get_index(tenant, "bucket", "fresh-index").await,
+            Err(CatalogError::NotFound)
+        ));
+
+        // Once the grace period elapses, maintenance completes initialization cleanly.
+        clock.0.store(120_000, Ordering::SeqCst);
+        assert_eq!(
+            catalog
+                .resume_initializations_with_grace(tenant, 10, INITIALIZATION_RESUME_GRACE)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            catalog
+                .get_index(tenant, "bucket", "fresh-index")
+                .await
+                .unwrap(),
+            fresh_record
+        );
+
+        // Zero-grace `resume_initializations` still activates an explicit reservation immediately.
+        let immediate_record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "immediate-index".into(),
+            id: IndexId {
+                tenant: tenant.into(),
+                index: uuid::Uuid::new_v4().simple().to_string(),
+            },
+            shard_ids: Vec::new(),
+            shard_buckets: Vec::new(),
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            },
+            created_at_ms: 120_000,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+        catalog
+            .change(tenant, |state| {
+                state.buckets.get_mut("bucket").unwrap().indexes.insert(
+                    immediate_record.name.clone(),
+                    CatalogIndex {
+                        record: immediate_record.clone(),
+                        phase: IndexPhase::Initializing,
+                    },
+                );
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.resume_initializations(tenant, 10).await.unwrap(), 1);
+        assert_eq!(
+            catalog
+                .get_index(tenant, "bucket", "immediate-index")
+                .await
+                .unwrap(),
+            immediate_record
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_16_shard_create_and_resume_yields_all_16_claimable_shards() {
+        let backend = Arc::new(InMemory::new());
+        let meta_create =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let meta_resume =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let clock = Arc::new(TestClock(AtomicU64::new(100_000)));
+
+        let catalog_create = Arc::new(
+            ObjectCatalog::new(backend.clone(), "test", None, meta_create)
+                .unwrap()
+                .with_clock(clock.clone()),
+        );
+        let catalog_resume = Arc::new(
+            ObjectCatalog::new(backend.clone(), "test", None, meta_resume)
+                .unwrap()
+                .with_clock(clock),
+        );
+
+        let tenant = "tenant";
+        catalog_create
+            .create_bucket(tenant, "bucket")
+            .await
+            .unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+
+        let mut join = tokio::task::JoinSet::new();
+        {
+            let catalog_create = catalog_create.clone();
+            let schema = schema.clone();
+            join.spawn(async move {
+                catalog_create
+                    .create_sharded_index(tenant, "bucket", "idx-16", &schema, Vec::new(), 16)
+                    .await
+                    .map(Some)
+            });
+        }
+        {
+            let catalog_resume = catalog_resume.clone();
+            join.spawn(async move {
+                catalog_resume
+                    .resume_initializations(tenant, 16)
+                    .await
+                    .map(|_| None)
+            });
+        }
+
+        let mut created = None;
+        while let Some(res) = join.join_next().await {
+            if let Some(record) = res.unwrap().unwrap() {
+                created = Some(record);
+            }
+        }
+        let created = created.expect("create_sharded_index succeeded");
+        assert_eq!(created.shard_count(), 16);
+
+        let writer = s3v_commit::ObjectMetadata::new(backend, "test", None).unwrap();
+        for (idx, shard_id) in created.effective_shards().iter().enumerate() {
+            let token = writer
+                .claim_writer(shard_id, "api-writer")
+                .await
+                .unwrap_or_else(|e| panic!("shard {idx} claim failed: {e:?}"));
+            assert_eq!(token.owner, "api-writer");
+        }
+    }
+
+    #[test]
+    fn balanced_shard_ids_distribute_uniformly_across_power_of_two_bucket_pools() {
+        let count_buckets = |shards: &[IndexId], bucket_count: usize| -> Vec<usize> {
+            let mut counts = vec![0usize; bucket_count];
+            for id in shards {
+                counts[s3v_format::bucket_index_for_index(&id.index, bucket_count)] += 1;
+            }
+            counts
+        };
+
+        let s16 = ObjectCatalog::balanced_shard_ids("tenant", 16);
+        assert_eq!(s16.len(), 16);
+        assert_eq!(count_buckets(&s16, 4), vec![4; 4]);
+        assert_eq!(count_buckets(&s16, 8), vec![2; 8]);
+        assert_eq!(count_buckets(&s16, 16), vec![1; 16]);
+
+        let s64 = ObjectCatalog::balanced_shard_ids("tenant", 64);
+        assert_eq!(s64.len(), 64);
+        assert_eq!(count_buckets(&s64, 64), vec![1; 64]);
+        assert_eq!(count_buckets(&s64, 16), vec![4; 16]);
+    }
+
+    #[test]
+    fn legacy_index_record_json_without_shard_buckets_deserializes_cleanly() {
+        let legacy_json = serde_json::json!({
+            "bucket": "bucket-a",
+            "name": "legacy-idx",
+            "id": { "tenant": "tenant", "index": "abc123" },
+            "schema": { "version": FORMAT_VERSION, "dimension": 4, "metric": "cosine" },
+            "created_at_ms": 42
+        });
+        let record: IndexRecord = serde_json::from_value(legacy_json).unwrap();
+        assert!(record.shard_buckets.is_empty());
+        assert!(record.shard_bucket_assignments().is_empty());
+        let encoded = serde_json::to_value(&record).unwrap();
+        assert!(encoded.get("shard_buckets").is_none());
+    }
+
+    #[tokio::test]
+    async fn shard_buckets_pinned_across_pool_expansion_and_preserved_in_deleted_indexes() {
+        use std::sync::Mutex;
+
+        struct RecordingMetadata {
+            inner: Arc<s3v_commit::ObjectMetadata>,
+            created_shards: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl CatalogMetadata for RecordingMetadata {
+            async fn create_index(
+                &self,
+                id: &IndexId,
+                schema: &IndexSchema,
+            ) -> std::result::Result<(), MetadataError> {
+                self.created_shards.lock().unwrap().push(id.index.clone());
+                self.inner
+                    .create_index(id, schema)
+                    .await
+                    .map_err(|e| Box::new(e) as MetadataError)
+            }
+
+            async fn retire_resource(
+                &self,
+                id: &IndexId,
+            ) -> std::result::Result<s3v_proto::ResourceRetirement, MetadataError> {
+                self.inner
+                    .retire_resource(id)
+                    .await
+                    .map_err(|e| Box::new(e) as MetadataError)
+            }
+
+            async fn retired_lifecycle_view(
+                &self,
+                id: &IndexId,
+            ) -> std::result::Result<s3v_proto::LifecycleView, MetadataError> {
+                self.inner
+                    .retired_lifecycle_view(id)
+                    .await
+                    .map_err(|e| Box::new(e) as MetadataError)
+            }
+        }
+
+        let backend = Arc::new(InMemory::new());
+        let inner_meta =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let created_shards = Arc::new(Mutex::new(Vec::new()));
+        let recording_meta = Arc::new(RecordingMetadata {
+            inner: inner_meta.clone(),
+            created_shards: created_shards.clone(),
+        });
+
+        let pool_4: Vec<String> = (0..4).map(|i| format!("b-{i}")).collect();
+        let pool_8: Vec<String> = (0..8).map(|i| format!("b-{i}")).collect();
+        let tenant_pool: Vec<String> = (0..8).map(|i| format!("tb-{i}")).collect();
+
+        let observer_ref = observed.clone();
+        let created_ref = created_shards.clone();
+        let catalog_4 = ObjectCatalog::new(backend.clone(), "test", None, recording_meta)
+            .unwrap()
+            .with_bucket_pool(pool_4.clone())
+            .with_placement_observer(Arc::new(move |record: &IndexRecord| {
+                // Initial creation must notify observer BEFORE metadata.create_index runs.
+                if created_ref.lock().unwrap().is_empty() {
+                    let pairs: Vec<(String, String)> = record
+                        .shard_bucket_assignments()
+                        .into_iter()
+                        .map(|(id, b)| (id.index.clone(), b.to_string()))
+                        .collect();
+                    observer_ref
+                        .lock()
+                        .unwrap()
+                        .push((record.name.clone(), pairs));
+                }
+            }));
+
+        catalog_4.create_bucket("tenant-a", "bucket").await.unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+
+        // Single-shard index gets len == 1 pinned bucket.
+        let single = catalog_4
+            .create_index("tenant-a", "bucket", "single", &schema)
+            .await
+            .unwrap();
+        assert_eq!(single.shard_buckets.len(), 1);
+        assert_eq!(single.shard_bucket_assignments().len(), 1);
+        assert!(pool_4.contains(&single.shard_buckets[0]));
+        assert!(
+            !observed.lock().unwrap().is_empty(),
+            "observer must fire before metadata.create_index"
+        );
+
+        // 16-shard index gets len == 16 pinned buckets across b-0..b-3.
+        let sharded_old = catalog_4
+            .create_sharded_index("tenant-a", "bucket", "old-16", &schema, Vec::new(), 16)
+            .await
+            .unwrap();
+        assert_eq!(sharded_old.shard_buckets.len(), 16);
+        for (shard_id, bucket_name) in sharded_old.shard_bucket_assignments() {
+            assert_eq!(
+                bucket_name,
+                pool_4[s3v_format::bucket_index_for_index(&shard_id.index, 4)]
+            );
+        }
+
+        // Reopen with expanded 8-bucket pool + fresh observer: load preserves old 4-bucket pins,
+        // and new 16-shard index pins across all 8 buckets (falling back to bucket_pool when tenant resolver returns empty).
+        let reloaded_seen = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let reloaded_seen_ref = reloaded_seen.clone();
+        let tenant_pool_clone = tenant_pool.clone();
+        let catalog_8 = ObjectCatalog::new(backend.clone(), "test", None, inner_meta.clone())
+            .unwrap()
+            .with_bucket_pool(pool_8.clone())
+            .with_tenant_bucket_pools(Arc::new(move |t| {
+                if t == "tenant-custom" {
+                    tenant_pool_clone.clone()
+                } else {
+                    Vec::new()
+                }
+            }))
+            .with_placement_observer(Arc::new(move |record: &IndexRecord| {
+                for (shard_id, bucket_name) in record.shard_bucket_assignments() {
+                    reloaded_seen_ref
+                        .lock()
+                        .unwrap()
+                        .insert(shard_id.index.clone(), bucket_name.to_string());
+                }
+            }));
+
+        let loaded_old = catalog_8
+            .get_index("tenant-a", "bucket", "old-16")
+            .await
+            .unwrap();
+        assert_eq!(loaded_old.shard_buckets, sharded_old.shard_buckets);
+        {
+            let seen = reloaded_seen.lock().unwrap();
+            for (shard_id, bucket_name) in sharded_old.shard_bucket_assignments() {
+                assert_eq!(
+                    seen.get(&shard_id.index).map(String::as_str),
+                    Some(bucket_name)
+                );
+            }
+        }
+
+        let sharded_new = catalog_8
+            .create_sharded_index("tenant-a", "bucket", "new-16", &schema, Vec::new(), 16)
+            .await
+            .unwrap();
+        let mut counts_8 = BTreeMap::<String, usize>::new();
+        for (shard_id, bucket_name) in sharded_new.shard_bucket_assignments() {
+            assert_eq!(
+                bucket_name,
+                pool_8[s3v_format::bucket_index_for_index(&shard_id.index, 8)]
+            );
+            *counts_8.entry(bucket_name.to_string()).or_default() += 1;
+        }
+        assert_eq!(counts_8.len(), 8);
+        assert!(counts_8.values().all(|&c| c == 2));
+
+        // Tenant-specific bucket pool override applies when non-empty.
+        catalog_8
+            .create_bucket("tenant-custom", "bucket")
+            .await
+            .unwrap();
+        let custom = catalog_8
+            .create_sharded_index(
+                "tenant-custom",
+                "bucket",
+                "custom-16",
+                &schema,
+                Vec::new(),
+                16,
+            )
+            .await
+            .unwrap();
+        assert!(custom.shard_buckets.iter().all(|b| b.starts_with("tb-")));
+
+        // Deleting old-16 under expanded catalog preserves each shard's original b-0..b-3 bucket in deleted_indexes.
+        catalog_8
+            .delete_index("tenant-a", "bucket", "old-16")
+            .await
+            .unwrap();
+        reloaded_seen.lock().unwrap().clear();
+        let retired = catalog_8
+            .list_retired_indexes(
+                "tenant-a",
+                ListRequest {
+                    prefix: "",
+                    max_results: 100,
+                    next_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retired.items.len(), 16);
+        let expected_old: BTreeMap<String, String> = sharded_old
+            .shard_bucket_assignments()
+            .into_iter()
+            .map(|(id, b)| (id.index.clone(), b.to_string()))
+            .collect();
+        for retired_shard in &retired.items {
+            assert_eq!(retired_shard.shard_buckets.len(), 1);
+            assert_eq!(
+                Some(&retired_shard.shard_buckets[0]),
+                expected_old.get(&retired_shard.id.index)
+            );
+            assert_eq!(
+                reloaded_seen.lock().unwrap().get(&retired_shard.id.index),
+                expected_old.get(&retired_shard.id.index)
+            );
+        }
+    }
+}

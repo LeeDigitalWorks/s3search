@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../single-worker
+- service-metrics.yaml
+- service-monitor.yaml
+- prometheus-alerts.yaml
+- configmap-observability.yaml
+configMapGenerator:
+- name: s3search-grafana-dashboard
+  files:
+  - grafana-dashboard.json
+  options:
+    disableNameSuffixHash: true
+    labels:
+      app: s3search
+      grafana_dashboard: "1"
+patches:
+- target: {kind: StatefulSet, name: s3search}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/ports/-
+      value: {name: metrics, containerPort: 9108}
+    - op: add
+      path: /spec/template/spec/containers/0/envFrom/-
+      value: {configMapRef: {name: s3search-observability}}
+    - op: replace
+      path: /spec/template/spec/containers/0/readinessProbe/exec/command
+      value: ["/bin/busybox", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:9108/healthz"]

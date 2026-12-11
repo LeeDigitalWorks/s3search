@@ -1,0 +1,1073 @@
+//! Write admission, immutable WAL publication, and exact-object reconciliation.
+use super::{Engine, Principal};
+use crate::{
+    Error, Result,
+    metadata::CommitRequest,
+    model::{CommitToken, IndexId, IndexSchema, Mutation, ObjectRef, WriterToken},
+    query,
+    storage::BlobStore,
+};
+use bytes::Bytes;
+use s3v_objstore::provider_timing::{PublicationStage, publication_phase};
+use std::{sync::Arc, time::Duration};
+
+struct RootBackend<'a> {
+    schema: Option<&'a IndexSchema>,
+    metadata: &'a Arc<dyn crate::metadata::Metadata>,
+    blobs: &'a Arc<dyn BlobStore>,
+}
+
+fn backend_error(error: Error) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(error)
+}
+
+fn root_changes(changes: &[s3v_commit::RecordChange]) -> Vec<crate::quota::RecordChange> {
+    changes
+        .iter()
+        .map(|change| crate::quota::RecordChange {
+            key: change.key.clone(),
+            bytes: change.bytes,
+        })
+        .collect()
+}
+
+#[async_trait::async_trait]
+impl s3v_ingest::DurableBackend for RootBackend<'_> {
+    type Upload = crate::quota::ReservedBlobStore;
+
+    async fn schema(&self, id: &IndexId) -> s3v_ingest::BackendResult<IndexSchema> {
+        if let Some(schema) = self.schema {
+            return Ok(schema.clone());
+        }
+        publication_phase(PublicationStage::SchemaRead, self.metadata.schema(id))
+            .await
+            .map_err(backend_error)
+    }
+
+    async fn lookup_request(
+        &self,
+        id: &IndexId,
+        request_id: &str,
+        digest: &str,
+    ) -> s3v_ingest::BackendResult<Option<CommitToken>> {
+        publication_phase(
+            PublicationStage::ReceiptLookup,
+            self.metadata.lookup_before_append(id, request_id, digest),
+        )
+        .await
+        .map_err(backend_error)
+    }
+
+    async fn preflight_write_quota(
+        &self,
+        id: &IndexId,
+        changes: &[s3v_commit::RecordChange],
+    ) -> s3v_ingest::BackendResult<()> {
+        publication_phase(
+            PublicationStage::QuotaPreflight,
+            self.metadata
+                .preflight_write_quota(id, &root_changes(changes)),
+        )
+        .await
+        .map_err(backend_error)
+    }
+
+    fn checks_idempotency_in_commit_slot(&self) -> bool {
+        self.metadata.slot_commit_accounting() != crate::metadata::SlotCommitAccounting::Unavailable
+    }
+
+    fn is_quota_exceeded_error(
+        &self,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> bool {
+        error
+            .downcast_ref::<Error>()
+            .is_some_and(|error| matches!(error, Error::QuotaExceeded(_)))
+    }
+
+    async fn commit_slot(
+        &self,
+        id: &IndexId,
+        writer: &WriterToken,
+        batch: &crate::model::WalBatch,
+        digest: &str,
+        changes: &[s3v_commit::RecordChange],
+    ) -> s3v_ingest::BackendResult<Option<CommitToken>> {
+        if self.metadata.slot_commit_accounting()
+            == crate::metadata::SlotCommitAccounting::Unavailable
+        {
+            return Ok(None);
+        }
+        self.metadata
+            .commit_slot(id, writer, batch, digest, &root_changes(changes))
+            .await
+            .map_err(backend_error)
+    }
+
+    async fn commit_slot_fresh(
+        &self,
+        id: &IndexId,
+        writer: &WriterToken,
+        batch: &crate::model::WalBatch,
+        digest: &str,
+        changes: &[s3v_commit::RecordChange],
+    ) -> s3v_ingest::BackendResult<Option<CommitToken>> {
+        if self.metadata.slot_commit_accounting()
+            == crate::metadata::SlotCommitAccounting::Unavailable
+        {
+            return Ok(None);
+        }
+        self.metadata
+            .commit_slot_fresh(id, writer, batch, digest, &root_changes(changes))
+            .await
+            .map_err(backend_error)
+    }
+
+    async fn commit_grouped_manifest_slot(
+        &self,
+        id: &IndexId,
+        writer: &WriterToken,
+        batch: &crate::model::WalBatch,
+        digest: &str,
+        changes: &[s3v_commit::RecordChange],
+        members: &[(&str, usize)],
+    ) -> s3v_ingest::BackendResult<Option<CommitToken>> {
+        if self.metadata.slot_commit_accounting()
+            == crate::metadata::SlotCommitAccounting::Unavailable
+        {
+            return Err(backend_error(Error::Invalid(
+                "grouped manifest slot commits require object metadata".into(),
+            )));
+        }
+        self.metadata
+            .commit_grouped_manifest_slot(
+                id,
+                writer,
+                batch,
+                digest,
+                &root_changes(changes),
+                members,
+            )
+            .await
+            .map_err(backend_error)
+    }
+
+    async fn commit_grouped_manifest_slot_fresh_members(
+        &self,
+        id: &IndexId,
+        writer: &WriterToken,
+        batch: &crate::model::WalBatch,
+        digest: &str,
+        changes: &[s3v_commit::RecordChange],
+        members: &[(&str, usize)],
+    ) -> s3v_ingest::BackendResult<Option<CommitToken>> {
+        if self.metadata.slot_commit_accounting()
+            == crate::metadata::SlotCommitAccounting::Unavailable
+        {
+            return Err(backend_error(Error::Invalid(
+                "grouped manifest slot commits require object metadata".into(),
+            )));
+        }
+        self.metadata
+            .commit_grouped_manifest_slot_fresh_members(
+                id,
+                writer,
+                batch,
+                digest,
+                &root_changes(changes),
+                members,
+            )
+            .await
+            .map_err(backend_error)
+    }
+
+    fn reserved_upload(&self, id: &IndexId, class: s3v_ingest::UploadClass) -> Self::Upload {
+        let class = class.into();
+        crate::quota::ReservedBlobStore::new(
+            self.blobs.clone(),
+            self.metadata.clone(),
+            id.clone(),
+            class,
+        )
+    }
+
+    async fn commit_accounted(
+        &self,
+        request: CommitRequest<'_>,
+        proof: &s3v_commit::AccountedCommitProof<'_>,
+    ) -> s3v_ingest::BackendResult<CommitToken> {
+        self.metadata
+            .commit_accounted(request, &root_changes(proof.changes))
+            .await
+            .map_err(backend_error)
+    }
+}
+
+#[async_trait::async_trait]
+impl s3v_ingest::ReservedUpload for crate::quota::ReservedBlobStore {
+    type Prepared = crate::storage::PreparedBlob;
+
+    async fn prepare_put(
+        &self,
+        key: &str,
+        payload: Bytes,
+    ) -> s3v_ingest::BackendResult<Self::Prepared> {
+        self.prepare_upload(key, payload)
+            .await
+            .map_err(backend_error)
+    }
+
+    fn prepared_reference(prepared: &Self::Prepared) -> &ObjectRef {
+        prepared.reference()
+    }
+
+    async fn reserve_upload(&self, object: &ObjectRef) -> s3v_ingest::BackendResult<()> {
+        self.reserve_prepared(object).await.map_err(backend_error)
+    }
+
+    async fn put_prepared(
+        &self,
+        prepared: Self::Prepared,
+        expected: &ObjectRef,
+    ) -> s3v_ingest::BackendResult<ObjectRef> {
+        self.publish_prepared(prepared, expected)
+            .await
+            .map_err(backend_error)
+    }
+}
+
+/// The schema belongs to this engine, index and resolved writer for one publication.
+pub(crate) struct PublicationWriter<'a> {
+    engine: &'a Engine,
+    id: &'a IndexId,
+    writer: WriterToken,
+    schema: Option<IndexSchema>,
+}
+
+impl PublicationWriter<'_> {
+    pub(crate) async fn apply(
+        self,
+        principal: &Principal,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+    ) -> Result<CommitToken> {
+        self.engine
+            .apply_with_writer_schema(
+                principal,
+                self.id,
+                &self.writer,
+                request_id,
+                mutations,
+                self.schema.as_ref(),
+            )
+            .await
+    }
+
+    pub(crate) async fn apply_fresh(
+        &self,
+        principal: &Principal,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        fresh_request: bool,
+    ) -> Result<CommitToken> {
+        self.engine
+            .apply_with_writer_schema_fresh(
+                principal,
+                self.id,
+                &self.writer,
+                request_id,
+                mutations,
+                self.schema.as_ref(),
+                fresh_request,
+            )
+            .await
+    }
+
+    pub(crate) async fn apply_grouped(
+        self,
+        principal: &Principal,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        members: &[(&str, usize)],
+    ) -> Result<CommitToken> {
+        self.engine
+            .apply_grouped_with_writer_schema(
+                principal,
+                self.id,
+                &self.writer,
+                request_id,
+                mutations,
+                self.schema.as_ref(),
+                members,
+                false,
+            )
+            .await
+    }
+
+    pub(crate) async fn apply_grouped_fresh(
+        &self,
+        principal: &Principal,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        members: &[(&str, usize)],
+        fresh_members: bool,
+    ) -> Result<CommitToken> {
+        self.engine
+            .apply_grouped_with_writer_schema(
+                principal,
+                self.id,
+                &self.writer,
+                request_id,
+                mutations,
+                self.schema.as_ref(),
+                members,
+                fresh_members,
+            )
+            .await
+    }
+}
+
+impl Engine {
+    pub(crate) fn supports_grouped_manifest_slots(&self) -> bool {
+        self.metadata.slot_commit_accounting() != crate::metadata::SlotCommitAccounting::Unavailable
+    }
+
+    pub(crate) async fn resolve_publication_writer<'a>(
+        &'a self,
+        principal: &Principal,
+        id: &'a IndexId,
+        owner: &str,
+        predecessor: Option<&WriterToken>,
+    ) -> Result<PublicationWriter<'a>> {
+        principal.authorize(id)?;
+        query::validate_request_id(owner)?;
+        let observation = self.metrics.start(crate::metrics::Operation::ClaimWriter);
+        let result = async {
+            let _permit = self.admit()?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                if self.reuse_writer_schema
+                    && let Some((writer, schema)) = self
+                        .metadata
+                        .publication_writer_schema(id, owner, predecessor)
+                        .await?
+                {
+                    return Ok(PublicationWriter {
+                        engine: self,
+                        id,
+                        writer,
+                        schema: Some(schema),
+                    });
+                }
+                let writer = match predecessor {
+                    Some(prior) => self.metadata.assigned_api_writer(id, prior, owner).await?,
+                    None => self.metadata.ensure_api_writer(id, owner).await?,
+                };
+                Ok(PublicationWriter {
+                    engine: self,
+                    id,
+                    writer,
+                    schema: None,
+                })
+            })
+            .await
+            .map_err(|_| Error::UnknownOutcome)?
+        }
+        .await;
+        observation.finish(&result);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply_with_writer_schema_fresh(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        schema: Option<&IndexSchema>,
+        fresh_request: bool,
+    ) -> Result<CommitToken> {
+        let observation = self.metrics.start(crate::metrics::Operation::Apply);
+        let result = self
+            .apply_inner(
+                principal,
+                id,
+                writer,
+                request_id,
+                mutations,
+                schema,
+                ApplyMode::Solo { fresh_request },
+            )
+            .await;
+        observation.finish(&result);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply_grouped_with_writer_schema(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        schema: Option<&IndexSchema>,
+        members: &[(&str, usize)],
+        fresh_members: bool,
+    ) -> Result<CommitToken> {
+        let observation = self.metrics.start(crate::metrics::Operation::Apply);
+        let result = self
+            .apply_inner(
+                principal,
+                id,
+                writer,
+                request_id,
+                mutations,
+                schema,
+                ApplyMode::Grouped {
+                    members,
+                    fresh_members,
+                },
+            )
+            .await;
+        observation.finish(&result);
+        result
+    }
+
+    pub(super) async fn apply_observed_inner(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        schema: Option<&IndexSchema>,
+    ) -> Result<CommitToken> {
+        self.apply_inner(
+            principal,
+            id,
+            writer,
+            request_id,
+            mutations,
+            schema,
+            ApplyMode::Solo {
+                fresh_request: false,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_inner(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        schema: Option<&IndexSchema>,
+        mode: ApplyMode<'_>,
+    ) -> Result<CommitToken> {
+        principal.authorize(id)?;
+        s3v_format::layout::validate_write_id(request_id)?;
+        query::validate_request_id(&writer.owner)?;
+        if writer.epoch == 0 {
+            return Err(Error::Invalid("writer epoch must be positive".into()));
+        }
+        let _permit = self.admit()?;
+        let backend = RootBackend {
+            schema,
+            metadata: &self.metadata,
+            blobs: &self.blobs,
+        };
+        // Timeout/cancellation cannot establish whether a metadata commit happened.
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(async {
+                match mode {
+                    ApplyMode::Grouped {
+                        members,
+                        fresh_members: true,
+                    } => {
+                        s3v_ingest::apply_grouped_fresh_members(
+                            &backend, id, writer, request_id, mutations, members,
+                        )
+                        .await
+                    }
+                    ApplyMode::Grouped {
+                        members,
+                        fresh_members: false,
+                    } => {
+                        s3v_ingest::apply_grouped(
+                            &backend, id, writer, request_id, mutations, members,
+                        )
+                        .await
+                    }
+                    ApplyMode::Solo { fresh_request } => {
+                        s3v_ingest::apply_fresh(
+                            &backend,
+                            id,
+                            writer,
+                            request_id,
+                            mutations,
+                            fresh_request,
+                        )
+                        .await
+                    }
+                }
+            }),
+        )
+        .await
+        .map_err(|_| Error::UnknownOutcome)?
+        .map_err(Into::into)
+    }
+}
+
+enum ApplyMode<'a> {
+    Solo {
+        fresh_request: bool,
+    },
+    Grouped {
+        members: &'a [(&'a str, usize)],
+        fresh_members: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RootBackend;
+    use crate::{
+        Result,
+        metadata::{CommitRequest, Metadata, object::ObjectMetadata},
+        model::{CommitToken, IndexId, IndexSchema, Snapshot, WalBatch, WriterToken},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct UnaccountedSlotMetadata {
+        inner: Arc<ObjectMetadata>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Metadata for UnaccountedSlotMetadata {
+        async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
+            self.inner.create_index(id, schema).await
+        }
+
+        async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
+            self.inner.schema(id).await
+        }
+
+        async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
+            self.inner.claim_writer(id, owner).await
+        }
+
+        async fn lookup_request(
+            &self,
+            id: &IndexId,
+            request_id: &str,
+            digest: &str,
+        ) -> Result<Option<CommitToken>> {
+            self.inner.lookup_request(id, request_id, digest).await
+        }
+
+        async fn commit(&self, request: CommitRequest<'_>) -> Result<CommitToken> {
+            self.inner.commit(request).await
+        }
+
+        async fn commit_slot(
+            &self,
+            _: &IndexId,
+            _: &WriterToken,
+            _: &WalBatch,
+            _: &str,
+            _: &[crate::quota::RecordChange],
+        ) -> Result<Option<CommitToken>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // The method deliberately omits its slot-accounting capability.
+            // Root must retain UUID-WAL accounting rather than trust this token.
+            Ok(Some(CommitToken {
+                first_sequence: 1,
+                last_sequence: 1,
+            }))
+        }
+
+        async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+            self.inner.snapshot(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_publication_base_rechecks_control_before_append() {
+        use crate::{
+            engine::{Engine, Principal},
+            model::{Document, Mutation},
+            object_coordinator::{Fixture, schema},
+        };
+        let mut get_counts = Vec::new();
+        for (reuse, overlap) in [(false, false), (true, false), (true, true)] {
+            let f = Fixture::new("append_base").await;
+            let metadata = Arc::new(
+                crate::metadata::object::ObjectMetadata::new(f.store.clone(), &f.namespace, None)
+                    .unwrap()
+                    .with_overlapping_append_reads(overlap),
+            );
+            let id = &f.id;
+            metadata.create_index(id, &schema()).await.unwrap();
+            let principal = Principal::local(id.tenant.clone()).unwrap();
+            let writer = metadata.claim_writer(id, "original").await.unwrap();
+            let engine = Engine::new(
+                metadata.clone(),
+                Arc::new(crate::storage::ObjectStoreBlob::new(f.store.clone())),
+            )
+            .with_publication_writer_schema(true)
+            .with_vector_only_checkpoints(true);
+            let resolve = || engine.resolve_publication_writer(&principal, id, "original", None);
+            let row = |key: &str| {
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: key.into(),
+                        vector: vec![0., 1.],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }]
+            };
+            f.store.reset_stats();
+            let put = async {
+                resolve()
+                    .await
+                    .unwrap()
+                    .apply(&principal, "first", row("first"))
+                    .await
+                    .unwrap()
+            };
+            let first = if reuse {
+                s3v_commit::with_publication_base_reuse(put).await
+            } else {
+                put.await
+            };
+            get_counts.push(f.store.stats().get_calls);
+            // A second physical publication changes control while the first caller holds its base.
+            let last = s3v_commit::with_publication_base_reuse(async {
+                let captured = resolve().await.unwrap();
+                let other = s3v_commit::with_publication_base_reuse(async {
+                    resolve()
+                        .await
+                        .unwrap()
+                        .apply(&principal, "second", row("second"))
+                        .await
+                        .unwrap()
+                })
+                .await;
+                assert_eq!(other.first_sequence, first.last_sequence + 1);
+                let third = captured
+                    .apply(&principal, "third", row("third"))
+                    .await
+                    .unwrap();
+                assert_eq!(third.first_sequence, other.last_sequence + 1);
+                third
+            })
+            .await;
+            // The original runtime still knows its old private attempt after a different pod takes over.
+            s3v_commit::with_publication_base_reuse(async {
+                let captured = resolve().await.unwrap();
+                f.slots()
+                    .assigned_api_writer(id, &writer, "replacement")
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    captured.apply(&principal, "stale", row("stale")).await,
+                    Err(crate::Error::Fenced)
+                ));
+            })
+            .await;
+            let state = engine.read(&principal, id).await.unwrap();
+            assert_eq!(state.cursor, last.last_sequence);
+            assert_eq!(state.records.len(), 3);
+            assert_eq!(
+                metadata.audit_request_receipt(id, "first").await.unwrap(),
+                Some(first)
+            );
+            assert_eq!(
+                metadata.audit_request_receipt(id, "third").await.unwrap(),
+                Some(last)
+            );
+            assert!(
+                metadata
+                    .audit_request_receipt(id, "stale")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            get_counts[0],
+            get_counts[1] + 2,
+            "stable publication GET counts {get_counts:?}"
+        );
+        assert_eq!(get_counts[1], get_counts[2]);
+    }
+
+    #[tokio::test]
+    async fn publication_writer_schema_reuses_one_load_and_preserves_fencing() {
+        check_publication_writer_fencing(false).await;
+        for overlap in [false, true] {
+            s3v_commit::with_publication_base_reuse(check_publication_writer_fencing(overlap))
+                .await;
+        }
+    }
+
+    async fn check_publication_writer_fencing(overlap: bool) {
+        use crate::{
+            engine::{Engine, Principal},
+            model::{Document, Mutation},
+            object_coordinator::{Fixture, schema},
+        };
+        let f = Fixture::new("writer_schema").await;
+        let id = &f.id;
+        let metadata = Arc::new(
+            crate::metadata::object::ObjectMetadata::new(f.store.clone(), &f.namespace, None)
+                .unwrap()
+                .with_overlapping_writer_reads(overlap),
+        );
+        metadata.create_index(id, &schema()).await.unwrap();
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let writer = metadata.claim_writer(id, "original").await.unwrap();
+        let engine = Engine::new(
+            metadata.clone(),
+            Arc::new(crate::storage::ObjectStoreBlob::new(f.store.clone())),
+        )
+        .with_publication_writer_schema(true)
+        .with_vector_only_checkpoints(true);
+        let mutations = |values: &[f32]| {
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "row".into(),
+                    vector: values.into(),
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }]
+        };
+        f.store.reset_stats();
+        assert_eq!(
+            metadata.ensure_api_writer(id, "original").await.unwrap(),
+            writer
+        );
+        let first = f.store.stats().get_calls;
+        assert_eq!(metadata.schema(id).await.unwrap(), schema());
+        let separate = f.store.stats().get_calls;
+        f.store.reset_stats();
+        let resolve = || engine.resolve_publication_writer(&principal, id, "original", None);
+        let captured = resolve().await.unwrap();
+        assert_eq!(captured.schema.as_ref(), Some(&schema()));
+        let combined = f.store.stats().get_calls;
+        assert!(combined > 0);
+        assert_eq!(combined, first);
+        assert_eq!(separate, 2 * combined);
+        eprintln!("writer/schema physical GETs separate={separate} combined={combined}");
+        let ack = captured
+            .apply(&principal, "first", mutations(&[1., 0.]))
+            .await
+            .unwrap();
+        let invalid = resolve()
+            .await
+            .unwrap()
+            .apply(&principal, "invalid", mutations(&[1.]))
+            .await;
+        assert!(matches!(invalid, Err(crate::Error::Invalid(_))));
+        let through_checkpoint = resolve().await.unwrap();
+        let control = s3v_format::layout::coordination_context(
+            &f.namespace,
+            id,
+            s3v_format::layout::CoordinationKind::SlotControl,
+        )
+        .unwrap();
+        let held = f.store.hold_next_update(control.object_key.into());
+        let mut writing =
+            Box::pin(through_checkpoint.apply(&principal, "second", mutations(&[0., 1.])));
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = held.entered.notified() => (),
+                result = &mut writing => panic!("append bypassed held CAS: {result:?}"),
+            }
+            let before = f.store.stats().conditional_rejections;
+            let maint = Engine::new(
+                f.slots(),
+                Arc::new(crate::storage::ObjectStoreBlob::new(f.store.clone())),
+            )
+            .with_vector_only_checkpoints(true);
+            let manifest = maint.checkpoint(&principal, id, &writer, 0).await.unwrap();
+            assert_eq!(manifest.indexed_through, ack.last_sequence);
+            held.release();
+            let token = writing.await.unwrap();
+            assert!(f.store.stats().conditional_rejections > before);
+            token
+        })
+        .await
+        .expect("checkpoint/append overlap must finish");
+        assert_eq!(next.first_sequence, ack.last_sequence + 1);
+        let stale = resolve().await.unwrap();
+        let replay = resolve().await.unwrap();
+        let replacement = f.slots();
+        let successor = replacement
+            .assigned_api_writer(id, &writer, "replacement")
+            .await
+            .unwrap();
+        assert_eq!(successor.epoch, writer.epoch + 1);
+        assert!(
+            metadata
+                .publication_writer_schema(id, "original", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            metadata
+                .publication_writer_schema(id, "replacement", Some(&writer))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            replacement
+                .publication_writer_schema(id, "replacement", Some(&writer))
+                .await
+                .unwrap(),
+            Some((successor, schema()))
+        );
+        assert!(matches!(
+            stale.apply(&principal, "stale", mutations(&[1., 0.])).await,
+            Err(crate::Error::Fenced)
+        ));
+        assert_eq!(
+            replay
+                .apply(&principal, "first", mutations(&[1., 0.]))
+                .await
+                .unwrap(),
+            ack
+        );
+        let read = engine.read(&principal, id).await.unwrap();
+        assert_eq!(read.cursor, next.last_sequence);
+        assert_eq!(read.records["row"].document.vector, [0., 1.]);
+    }
+
+    #[tokio::test]
+    async fn unaccounted_slot_backend_is_not_allowed_to_bypass_uuid_accounting() {
+        let backend = Arc::new(object_store::memory::InMemory::new());
+        let unaccounted = Arc::new(UnaccountedSlotMetadata {
+            inner: Arc::new(
+                ObjectMetadata::new(backend.clone(), "slot_root_capability", None).unwrap(),
+            ),
+            calls: AtomicUsize::new(0),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(backend));
+        let metadata: Arc<dyn Metadata> = unaccounted.clone();
+        let blobs: Arc<dyn crate::storage::BlobStore> = blobs;
+        let backend = RootBackend {
+            schema: None,
+            metadata: &metadata,
+            blobs: &blobs,
+        };
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        let (batch, _, digest) = s3v_ingest::prepare_batch(
+            &id,
+            &schema,
+            "quota-capability",
+            vec![crate::model::Mutation::Upsert {
+                document: crate::model::Document {
+                    key: "near".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }],
+        )
+        .unwrap()
+        .into_parts();
+        let writer = WriterToken {
+            owner: "writer".into(),
+            epoch: 1,
+        };
+        let result =
+            s3v_ingest::DurableBackend::commit_slot(&backend, &id, &writer, &batch, &digest, &[])
+                .await
+                .unwrap();
+        assert!(result.is_none());
+        assert_eq!(unaccounted.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn in_quota_slot_commit_skips_pre_lookup_while_quota_exceeded_replays() {
+        use crate::{
+            Error,
+            engine::{Engine, Principal},
+            model::{Document, Mutation},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+        use std::sync::atomic::AtomicBool;
+
+        struct QuotaSpyMetadata {
+            inner: Arc<ObjectMetadata>,
+            reject_quota: AtomicBool,
+            lookup_before_append_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Metadata for QuotaSpyMetadata {
+            async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
+                self.inner.create_index(id, schema).await
+            }
+
+            async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
+                self.inner.schema(id).await
+            }
+
+            async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
+                self.inner.claim_writer(id, owner).await
+            }
+
+            async fn lookup_request(
+                &self,
+                id: &IndexId,
+                request_id: &str,
+                digest: &str,
+            ) -> Result<Option<CommitToken>> {
+                self.inner.lookup_request(id, request_id, digest).await
+            }
+
+            async fn lookup_before_append(
+                &self,
+                id: &IndexId,
+                request_id: &str,
+                digest: &str,
+            ) -> Result<Option<CommitToken>> {
+                self.lookup_before_append_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                self.inner
+                    .lookup_before_append(id, request_id, digest)
+                    .await
+            }
+
+            async fn commit(&self, request: CommitRequest<'_>) -> Result<CommitToken> {
+                self.inner.commit(request).await
+            }
+
+            fn slot_commit_accounting(&self) -> crate::metadata::SlotCommitAccounting {
+                self.inner.slot_commit_accounting()
+            }
+
+            async fn preflight_write_quota(
+                &self,
+                id: &IndexId,
+                changes: &[crate::quota::RecordChange],
+            ) -> Result<()> {
+                if self.reject_quota.load(Ordering::SeqCst) {
+                    return Err(Error::QuotaExceeded("index_records"));
+                }
+                self.inner.preflight_write_quota(id, changes).await
+            }
+
+            async fn commit_slot(
+                &self,
+                id: &IndexId,
+                writer: &WriterToken,
+                batch: &WalBatch,
+                digest: &str,
+                changes: &[crate::quota::RecordChange],
+            ) -> Result<Option<CommitToken>> {
+                self.inner
+                    .commit_slot(id, writer, batch, digest, changes)
+                    .await
+            }
+
+            async fn commit_grouped_manifest_slot(
+                &self,
+                id: &IndexId,
+                writer: &WriterToken,
+                batch: &WalBatch,
+                digest: &str,
+                changes: &[crate::quota::RecordChange],
+                members: &[(&str, usize)],
+            ) -> Result<Option<CommitToken>> {
+                self.inner
+                    .commit_grouped_manifest_slot(id, writer, batch, digest, changes, members)
+                    .await
+            }
+
+            async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+                self.inner.snapshot(id).await
+            }
+        }
+
+        let store = Arc::new(InMemory::new());
+        let inner = Arc::new(ObjectMetadata::new(store.clone(), "spy", None).unwrap());
+        let spy = Arc::new(QuotaSpyMetadata {
+            inner,
+            reject_quota: AtomicBool::new(false),
+            lookup_before_append_calls: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(spy.clone(), Arc::new(ObjectStoreBlob::new(store)));
+        let principal = Principal::local("tenant".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "writer")
+            .await
+            .unwrap();
+        let mutations = vec![Mutation::Upsert {
+            document: Document {
+                key: "k1".into(),
+                vector: vec![1.0, 0.0],
+                metadata: Default::default(),
+                text: None,
+            },
+        }];
+
+        // In-quota slot commit skips pre-commit_slot lookup_before_append.
+        let first = engine
+            .apply(&principal, &id, &writer, "req-1", mutations.clone())
+            .await
+            .unwrap();
+        assert_eq!(spy.lookup_before_append_calls.load(Ordering::SeqCst), 0);
+
+        // When preflight rejects with QuotaExceeded, an already-committed request still replays.
+        spy.reject_quota.store(true, Ordering::SeqCst);
+        let replayed = engine
+            .apply(&principal, &id, &writer, "req-1", mutations.clone())
+            .await
+            .unwrap();
+        assert_eq!(replayed, first);
+        assert_eq!(spy.lookup_before_append_calls.load(Ordering::SeqCst), 1);
+
+        // A brand-new request under QuotaExceeded surfaces QuotaExceeded after lookup miss.
+        let fresh_err = engine
+            .apply(&principal, &id, &writer, "req-2", mutations)
+            .await
+            .unwrap_err();
+        assert!(matches!(fresh_err, Error::QuotaExceeded("index_records")));
+        assert_eq!(spy.lookup_before_append_calls.load(Ordering::SeqCst), 2);
+    }
+}

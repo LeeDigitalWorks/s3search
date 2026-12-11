@@ -1,0 +1,23 @@
+{
+  "name": "s3search-mcp",
+  "version": "1.0.0",
+  "description": "Model Context Protocol (MCP) stdio server for s3search Native Hybrid Search and Agent Memory",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "s3search-mcp": "src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "node --experimental-strip-types src/index.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}

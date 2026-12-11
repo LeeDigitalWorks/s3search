@@ -1,0 +1,20 @@
+# Pinned local S3-compatible development backend (VersityGW v1.11.0 POSIX gateway).
+# Supports conditional CAS headers (If-None-Match: *, If-Match) and bulk DeleteObjects.
+# Start and bootstrap with: scripts/local-s3.sh up
+services:
+  local-s3:
+    image: versity/versitygw:v1.11.0
+    container_name: s3search-local-s3
+    ports:
+      - "127.0.0.1:4900:4900"
+    environment:
+      ROOT_ACCESS_KEY: ${S3SEARCH_LOCAL_ACCESS_KEY_ID:-GK000000000000000000000001}
+      ROOT_SECRET_KEY: ${S3SEARCH_LOCAL_SECRET_ACCESS_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      VGW_PORT: ":4900"
+      VGW_REGION: "us-east-1"
+    volumes:
+      - local-s3-data:/data
+    command: ["posix", "/data"]
+
+volumes:
+  local-s3-data:

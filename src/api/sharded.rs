@@ -1,0 +1,1304 @@
+//! Bounded `K`-shard fan-out and deterministic merge helpers for logical indexes.
+//!
+//! Single-shard indexes (`!record.is_sharded()`) never enter this module.
+use super::{
+    Api, ApiResult,
+    native::{
+        FacetBucket, NativeQueryHit, NativeQueryMode, NativeQueryRequest, NativeQueryResponse,
+        QueryMeterStats, compute_facets,
+    },
+    s3vectors::{chunk_request_id, key_in_segment, plan_mutation_chunks},
+};
+use crate::{
+    Error, Result,
+    catalog::IndexRecord,
+    engine::{Engine, Principal, ReadConsistency, VectorReadStage},
+    model::{IndexId, MAX_MUTATIONS, Mutation, Snapshot, VersionedDocument},
+    query::{Filter, SearchHit},
+};
+use futures::{StreamExt, TryStreamExt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+fn lookup_shard_doc<'a>(
+    maps: &'a [Arc<BTreeMap<String, VersionedDocument>>],
+    key: &str,
+) -> Option<&'a VersionedDocument> {
+    maps.iter()
+        .filter_map(|map| map.get(key))
+        .max_by_key(|doc| doc.sequence)
+}
+
+pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 16;
+
+fn shard_cpu_fanout(engine: &Engine) -> usize {
+    engine.cpu_tasks().clamp(1, SHARD_FANOUT_CONCURRENCY)
+}
+
+fn shard_op_fanout(engine: &Engine) -> usize {
+    engine
+        .max_operations()
+        .min(engine.cpu_tasks())
+        .clamp(1, SHARD_FANOUT_CONCURRENCY)
+}
+
+fn shard_target_indices(shard_count: usize, allowed_shards: Option<&[usize]>) -> Vec<usize> {
+    match allowed_shards {
+        None => (0..shard_count).collect(),
+        Some(allowed) => {
+            let mut seen = BTreeSet::new();
+            for &idx in allowed {
+                if idx < shard_count {
+                    seen.insert(idx);
+                }
+            }
+            seen.into_iter().collect()
+        }
+    }
+}
+
+fn mutation_key(mutation: &Mutation) -> &str {
+    match mutation {
+        Mutation::Upsert { document } => &document.key,
+        Mutation::Delete { key } => key,
+    }
+}
+
+/// Partition validated `mutations` by `shard_for_key`, plan chunk boundaries upfront
+/// before committing any shard, and submit non-empty shards with bounded concurrency.
+pub(super) async fn write_mutations_sharded(
+    api: &Api,
+    principal: &Principal,
+    record: &IndexRecord,
+    write_id: &str,
+    mutations: Vec<Mutation>,
+    fresh_server_id: bool,
+    upsert: bool,
+) -> ApiResult<(u64, u64)> {
+    let shards = record.effective_shards();
+    let shard_count = shards.len();
+    let mut per_shard: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
+    for mutation in mutations {
+        let idx = s3v_format::shard_for_key(mutation_key(&mutation), shard_count);
+        per_shard.entry(idx).or_default().push(mutation);
+    }
+
+    let mut plans = Vec::with_capacity(per_shard.len());
+    let mut total_bytes = 0u64;
+    let mut total_vectors = 0u64;
+    for (shard_idx, shard_mutations) in per_shard {
+        let shard_write_id = s3v_format::shard_idempotency_token(write_id, shard_idx);
+        let shard_id = shards[shard_idx].clone();
+        if upsert {
+            let chunks = plan_mutation_chunks(&record.schema, &shard_mutations)?;
+            let mut planned_chunks = Vec::with_capacity(chunks.len());
+            for (chunk_idx, (range, bytes)) in chunks.into_iter().enumerate() {
+                total_bytes = total_bytes.saturating_add(bytes as u64);
+                total_vectors = total_vectors.saturating_add(range.len() as u64);
+                planned_chunks.push((
+                    chunk_request_id(&shard_write_id, chunk_idx),
+                    shard_mutations[range].to_vec(),
+                    Some(bytes),
+                ));
+            }
+            plans.push((shard_id, planned_chunks));
+        } else {
+            let mut planned_chunks =
+                Vec::with_capacity(shard_mutations.len().div_ceil(MAX_MUTATIONS));
+            for (chunk_idx, chunk) in shard_mutations.chunks(MAX_MUTATIONS).enumerate() {
+                total_vectors = total_vectors.saturating_add(chunk.len() as u64);
+                planned_chunks.push((
+                    chunk_request_id(&shard_write_id, chunk_idx),
+                    chunk.to_vec(),
+                    None,
+                ));
+            }
+            plans.push((shard_id, planned_chunks));
+        }
+    }
+
+    let mut stream =
+        futures::stream::iter(plans.into_iter().map(|(shard_id, chunks)| async move {
+            for (chunk_write_id, chunk, bytes) in chunks {
+                api.write(
+                    principal,
+                    &shard_id,
+                    &chunk_write_id,
+                    chunk,
+                    bytes,
+                    fresh_server_id,
+                )
+                .await?;
+            }
+            Ok::<(), super::Failure>(())
+        }))
+        .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+    while stream.try_next().await?.is_some() {}
+    Ok((total_bytes, total_vectors))
+}
+
+/// Partition point-lookup `keys` via `shard_for_key`, fetch only matching shards in
+/// parallel (`<= 16`), and merge the resulting records.
+pub(super) async fn get_vectors_sharded(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    keys: &[String],
+    stage: &mut VectorReadStage,
+) -> Result<BTreeMap<String, VersionedDocument>> {
+    let shards = record.effective_shards();
+    let shard_count = shards.len();
+    let mut per_shard: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for key in keys {
+        let idx = s3v_format::shard_for_key(key, shard_count);
+        per_shard.entry(idx).or_default().push(key.clone());
+    }
+
+    let targets: Vec<(IndexId, Vec<String>)> = per_shard
+        .into_iter()
+        .map(|(idx, shard_keys)| (shards[idx].clone(), shard_keys))
+        .collect();
+    let mut stream = futures::stream::iter(targets.into_iter().map(
+        |(shard_id, shard_keys)| async move {
+            let mut local_stage = VectorReadStage::default();
+            let snapshot = engine
+                .read_vector_keys(principal, &shard_id, &shard_keys, &mut local_stage)
+                .await?;
+            Ok::<_, Error>((snapshot.records, local_stage))
+        },
+    ))
+    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+
+    let mut merged = BTreeMap::new();
+    while let Some((records, local_stage)) = stream.try_next().await? {
+        *stage = local_stage;
+        merged.extend(records);
+    }
+    Ok(merged)
+}
+
+fn remaining_shard_indices(shard_count: usize, probed: &[usize]) -> Vec<usize> {
+    let probed_set: BTreeSet<usize> = probed.iter().copied().collect();
+    (0..shard_count)
+        .filter(|idx| !probed_set.contains(idx))
+        .collect()
+}
+
+pub(super) async fn resolve_global_tree_routes(
+    api: &Api,
+    record: &IndexRecord,
+    vector: &[f32],
+) -> Result<Option<Vec<usize>>> {
+    let shards = record.effective_shards();
+    let max_probes = api.global_tree_shard_probes;
+    if shards.len() <= max_probes {
+        return Ok(None);
+    }
+    let Some(tree) = api
+        .load_cached_global_tree(&record.id.tenant, &record.id.index)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if tree.manifest.shard_count != shards.len()
+        || !tree.manifest.shard_ids.iter().eq(shards.iter())
+    {
+        return Ok(None);
+    }
+    let routed = shard_target_indices(
+        shards.len(),
+        Some(&tree.route_shards(record.schema.metric, vector, max_probes)),
+    );
+    if routed.is_empty() || routed.len() >= shards.len() {
+        return Ok(None);
+    }
+    Ok(Some(routed))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_vector_shards(
+    engine: &Engine,
+    principal: &Principal,
+    shards: &[IndexId],
+    indices: &[usize],
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&Filter>,
+    stage: &mut VectorReadStage,
+) -> Result<(
+    Vec<SearchHit>,
+    Vec<Arc<BTreeMap<String, VersionedDocument>>>,
+    u64,
+)> {
+    let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
+    let mut stream = futures::stream::iter(targets.into_iter().map(|shard_id| async move {
+        let mut local_stage = VectorReadStage::default();
+        let (result, records) = engine
+            .query_vector_documents(
+                principal,
+                &shard_id,
+                vector,
+                top_k,
+                filter,
+                &mut local_stage,
+            )
+            .await?;
+        Ok::<_, Error>((result.hits, records, local_stage))
+    }))
+    .buffer_unordered(shard_op_fanout(engine));
+
+    let mut all_hits = Vec::new();
+    let mut shard_maps = Vec::with_capacity(indices.len());
+    let mut scanned = 0u64;
+    while let Some((hits, records, local_stage)) = stream.try_next().await? {
+        *stage = local_stage;
+        scanned = scanned.saturating_add(records.len().max(hits.len()) as u64);
+        all_hits.extend(hits);
+        if !records.is_empty() {
+            shard_maps.push(records);
+        }
+    }
+    Ok((all_hits, shard_maps, scanned))
+}
+
+/// Scatter a vector `QueryVectors` / `search` request across `allowed_shards` (or Global Read
+/// Tree routed shards when `allowed_shards` is `None`), expanding to remaining shards if a
+/// metadata-filtered query returns fewer than `top_k` matches.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn query_vectors_sharded(
+    api: &Api,
+    principal: &Principal,
+    record: &IndexRecord,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&Filter>,
+    allowed_shards: Option<&[usize]>,
+    stage: &mut VectorReadStage,
+) -> Result<(Vec<SearchHit>, BTreeMap<String, VersionedDocument>, u64)> {
+    let engine = &api.engine;
+    let shards = record.effective_shards();
+    if shards.is_empty() || top_k == 0 {
+        return Ok((Vec::new(), BTreeMap::new(), 0));
+    }
+
+    let routed_indices = if allowed_shards.is_none() {
+        resolve_global_tree_routes(api, record, vector).await?
+    } else {
+        None
+    };
+    let initial_indices = match routed_indices.as_deref() {
+        Some(routed) => routed.to_vec(),
+        None => shard_target_indices(shards.len(), allowed_shards),
+    };
+    if initial_indices.is_empty() {
+        return Ok((Vec::new(), BTreeMap::new(), 0));
+    }
+
+    let (all_hits, mut shard_maps, mut scanned) = probe_vector_shards(
+        engine,
+        principal,
+        shards,
+        &initial_indices,
+        vector,
+        top_k,
+        filter,
+        stage,
+    )
+    .await?;
+    let mut merged_hits = merge_vector_hits(all_hits, top_k);
+
+    if filter.is_some()
+        && merged_hits.len() < top_k
+        && let Some(routed) = routed_indices.as_deref()
+    {
+        let remaining = remaining_shard_indices(shards.len(), routed);
+        if !remaining.is_empty() {
+            let (extra_hits, extra_maps, extra_scanned) = probe_vector_shards(
+                engine, principal, shards, &remaining, vector, top_k, filter, stage,
+            )
+            .await?;
+            scanned = scanned.saturating_add(extra_scanned);
+            shard_maps.extend(extra_maps);
+            merged_hits.extend(extra_hits);
+            merged_hits = merge_vector_hits(merged_hits, top_k);
+        }
+    }
+
+    let mut winning_records = BTreeMap::new();
+    for hit in &merged_hits {
+        if let Some(doc) = lookup_shard_doc(&shard_maps, &hit.key) {
+            winning_records.insert(hit.key.clone(), doc.clone());
+        }
+    }
+    Ok((merged_hits, winning_records, scanned))
+}
+
+fn merge_vector_hits(mut hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
+    if top_k == 0 || hits.is_empty() {
+        return Vec::new();
+    }
+    hits.sort_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let mut seen = BTreeSet::new();
+    hits.retain(|hit| seen.insert(hit.key.clone()));
+    hits.truncate(top_k);
+    hits
+}
+
+/// Stateless merged lexicographical pagination across all `K` shards using `after_key`.
+pub(super) async fn list_vectors_sharded(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    after_key: &str,
+    max_results: usize,
+    segment_count: Option<u32>,
+    segment_index: Option<u32>,
+) -> ApiResult<(Vec<VersionedDocument>, bool)> {
+    let shards = record.effective_shards().to_vec();
+    let mut stream = futures::stream::iter(shards.into_iter().map(|shard_id| async move {
+        let mut cut = engine.select_list_snapshot(principal, &shard_id).await?;
+        cut.slot_cut = None;
+        read_shard_list_page(
+            engine,
+            principal,
+            &shard_id,
+            &cut,
+            after_key,
+            max_results,
+            segment_count,
+            segment_index,
+        )
+        .await
+    }))
+    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+
+    let mut merged = Vec::new();
+    while let Some(page) = stream.try_next().await? {
+        merged.extend(page);
+    }
+    merged.sort_by(|a, b| a.document.key.cmp(&b.document.key));
+    merged.dedup_by(|a, b| a.document.key == b.document.key);
+    let has_more = merged.len() > max_results;
+    merged.truncate(max_results);
+    Ok((merged, has_more))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_shard_list_page(
+    engine: &Engine,
+    principal: &Principal,
+    id: &IndexId,
+    cut: &Snapshot,
+    cursor: &str,
+    max_results: usize,
+    segment_count: Option<u32>,
+    segment_index: Option<u32>,
+) -> ApiResult<Vec<VersionedDocument>> {
+    match (segment_count, segment_index) {
+        (None, None) => Ok(engine
+            .read_vector_page(principal, id, cut, cursor, max_results + 1)
+            .await?),
+        (Some(count), Some(index)) => {
+            let batch_limit = (max_results + 1)
+                .saturating_mul(count as usize)
+                .clamp(max_results + 1, 512);
+            let mut scan_cursor = cursor.to_owned();
+            let mut collected = Vec::with_capacity(max_results + 1);
+            loop {
+                let batch = engine
+                    .read_vector_page(principal, id, cut, &scan_cursor, batch_limit)
+                    .await?;
+                let batch_len = batch.len();
+                let next_cursor = batch.last().map(|r| r.document.key.clone());
+                for record in batch {
+                    if key_in_segment(&record.document.key, count, index) {
+                        collected.push(record);
+                        if collected.len() > max_results {
+                            break;
+                        }
+                    }
+                }
+                if collected.len() > max_results || batch_len < batch_limit {
+                    break;
+                }
+                let Some(next) = next_cursor else {
+                    break;
+                };
+                scan_cursor = next;
+            }
+            Ok(collected)
+        }
+        _ => Err(super::invalid(
+            "segmentCount and segmentIndex must both be specified together",
+        )),
+    }
+}
+
+pub(super) async fn select_sharded_query_snapshots_for(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    consistency: ReadConsistency,
+    allowed_shards: Option<&[usize]>,
+) -> Result<(BTreeMap<usize, Snapshot>, u64)> {
+    let shards = record.effective_shards();
+    let targets: Vec<(usize, IndexId)> = shard_target_indices(shards.len(), allowed_shards)
+        .into_iter()
+        .map(|idx| (idx, shards[idx].clone()))
+        .collect();
+    if targets.is_empty() {
+        return Ok((BTreeMap::new(), 0));
+    }
+    let _engine_permit = engine.admit_operation()?;
+    let mut stream = futures::stream::iter(targets.into_iter().map(|(idx, shard_id)| async move {
+        let (snapshot, age_ms) = engine
+            .select_query_snapshot_admitted(principal, &shard_id, consistency)
+            .await?;
+        Ok::<_, Error>((idx, snapshot, age_ms))
+    }))
+    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+
+    let mut selected = BTreeMap::new();
+    let mut max_age_ms = 0u64;
+    while let Some((idx, snapshot, age_ms)) = stream.try_next().await? {
+        selected.insert(idx, snapshot);
+        max_age_ms = max_age_ms.max(age_ms);
+    }
+    Ok((selected, max_age_ms))
+}
+
+pub(super) async fn select_sharded_query_snapshots(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    consistency: ReadConsistency,
+) -> Result<(Vec<Snapshot>, u64)> {
+    let shard_len = record.effective_shards().len();
+    let (selected, max_age_ms) =
+        select_sharded_query_snapshots_for(engine, principal, record, consistency, None).await?;
+    let snapshots = (0..shard_len)
+        .map(|idx| {
+            selected
+                .get(&idx)
+                .cloned()
+                .expect("every shard snapshot selected")
+        })
+        .collect();
+    Ok((snapshots, max_age_ms))
+}
+
+pub(super) async fn check_sharded_open_for(
+    engine: &Engine,
+    record: &IndexRecord,
+    allowed_shards: Option<&[usize]>,
+) -> Result<()> {
+    let shards = record.effective_shards();
+    let targets: Vec<IndexId> = shard_target_indices(shards.len(), allowed_shards)
+        .into_iter()
+        .map(|idx| shards[idx].clone())
+        .collect();
+    let mut stream = futures::stream::iter(
+        targets
+            .into_iter()
+            .map(|shard_id| async move { engine.check_index_open(&shard_id).await }),
+    )
+    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+    while stream.try_next().await?.is_some() {}
+    Ok(())
+}
+
+pub(super) async fn check_sharded_open(engine: &Engine, record: &IndexRecord) -> Result<()> {
+    check_sharded_open_for(engine, record, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_vector_snapshots(
+    engine: &Engine,
+    targets: Vec<(IndexId, Snapshot)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&Filter>,
+) -> Result<(
+    Vec<SearchHit>,
+    Vec<Arc<BTreeMap<String, VersionedDocument>>>,
+    u64,
+)> {
+    let target_len = targets.len();
+    let mut stream = futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| async move {
+        let mut stage = VectorReadStage::default();
+        let (result, records) = engine
+            .query_vector_documents_on_snapshot(&shard_id, cut, vector, top_k, filter, &mut stage)
+            .await?;
+        Ok::<_, Error>((result.hits, records))
+    }))
+    .buffer_unordered(shard_cpu_fanout(engine));
+
+    let mut all_hits = Vec::new();
+    let mut shard_maps = Vec::with_capacity(target_len);
+    let mut scanned_vectors = 0u64;
+    while let Some((shard_hits, records)) = stream.try_next().await? {
+        scanned_vectors =
+            scanned_vectors.saturating_add(records.len().max(shard_hits.len()) as u64);
+        all_hits.extend(shard_hits);
+        if !records.is_empty() {
+            shard_maps.push(records);
+        }
+    }
+    Ok((all_hits, shard_maps, scanned_vectors))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_native_vector_outcome(
+    merged_hits: Vec<SearchHit>,
+    shard_maps: &[Arc<BTreeMap<String, VersionedDocument>>],
+    scanned_vectors: u64,
+    vector_len: usize,
+    request: &NativeQueryRequest,
+    need_docs: bool,
+) -> Result<(Vec<NativeQueryHit>, QueryMeterStats)> {
+    let mut returned_bytes = 0u64;
+    let mut hits = Vec::with_capacity(merged_hits.len());
+    for (idx, hit) in merged_hits.into_iter().enumerate() {
+        if !hit.distance.is_finite() {
+            return Err(Error::Invalid("computed distance is non-finite".into()));
+        }
+        let doc = if need_docs || !shard_maps.is_empty() {
+            let found = lookup_shard_doc(shard_maps, &hit.key);
+            if let Some(entry) = found {
+                returned_bytes = returned_bytes
+                    .saturating_add(crate::quota::document_bytes(&entry.document).unwrap_or(0));
+            }
+            if need_docs {
+                Some(found.ok_or_else(|| Error::Corrupt("query member missing".into()))?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        hits.push(NativeQueryHit {
+            key: hit.key,
+            score: hit.distance,
+            distance: Some(hit.distance),
+            lexical_rank: None,
+            vector_rank: Some(idx + 1),
+            vector_score: Some(1.0 / (1.0 + hit.distance.max(0.0))),
+            lexical_score: None,
+            vector: doc
+                .filter(|_| request.include_vector)
+                .map(|d| d.document.vector.clone()),
+            metadata: doc
+                .filter(|_| request.include_metadata)
+                .map(|d| d.document.metadata.clone()),
+            text: doc
+                .filter(|_| request.include_text)
+                .and_then(|d| d.document.text.clone()),
+        });
+    }
+    Ok((
+        hits,
+        QueryMeterStats {
+            scanned_vectors,
+            lexical_docs_scored: 0,
+            queried_bytes: (vector_len as u64)
+                .saturating_mul(4)
+                .saturating_add(returned_bytes),
+        },
+    ))
+}
+
+/// Execute a single `NativeQueryMode::Vector` request over only the routed shard subset,
+/// expanding snapshot selection and probes to remaining shards only when filtered underfill
+/// occurs.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_native_vector_query_sharded(
+    api: &Api,
+    principal: &Principal,
+    record: &IndexRecord,
+    routed_indices: Option<Vec<usize>>,
+    initial_snapshots: BTreeMap<usize, Snapshot>,
+    consistency: ReadConsistency,
+    snapshot_age_ms: u64,
+    request: NativeQueryRequest,
+    facet_fields: Vec<String>,
+    max_facet_buckets_per_field: usize,
+) -> Result<(NativeQueryResponse, QueryMeterStats, Vec<usize>)> {
+    let engine = &api.engine;
+    let need_facets = !facet_fields.is_empty();
+    let need_docs =
+        request.include_vector || request.include_metadata || request.include_text || need_facets;
+    let vector = request
+        .vector
+        .as_deref()
+        .expect("validated vector query input");
+    let shards = record.effective_shards();
+    let mut probed_indices: Vec<usize> = initial_snapshots.keys().copied().collect();
+    let targets: Vec<(IndexId, Snapshot)> = initial_snapshots
+        .into_iter()
+        .map(|(idx, cut)| (shards[idx].clone(), cut))
+        .collect();
+    let (all_hits, mut shard_maps, mut scanned_vectors) = {
+        let _engine_permit = engine.admit_operation()?;
+        probe_vector_snapshots(
+            engine,
+            targets,
+            vector,
+            request.top_k,
+            request.filter.as_ref(),
+        )
+        .await?
+    };
+    let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
+
+    if request.filter.is_some()
+        && merged_hits.len() < request.top_k
+        && let Some(routed) = routed_indices.as_deref()
+    {
+        let remaining = remaining_shard_indices(shards.len(), routed);
+        if !remaining.is_empty() {
+            let (extra_snapshots, _) = select_sharded_query_snapshots_for(
+                engine,
+                principal,
+                record,
+                consistency,
+                Some(&remaining),
+            )
+            .await?;
+            probed_indices.extend(extra_snapshots.keys().copied());
+            let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
+                .into_iter()
+                .map(|(idx, cut)| (shards[idx].clone(), cut))
+                .collect();
+            let (extra_hits, extra_maps, extra_scanned) = {
+                let _engine_permit = engine.admit_operation()?;
+                probe_vector_snapshots(
+                    engine,
+                    extra_targets,
+                    vector,
+                    request.top_k,
+                    request.filter.as_ref(),
+                )
+                .await?
+            };
+            scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
+            shard_maps.extend(extra_maps);
+            merged_hits.extend(extra_hits);
+            merged_hits = merge_vector_hits(merged_hits, request.top_k);
+        }
+    }
+
+    let (hits, stats) = build_native_vector_outcome(
+        merged_hits,
+        &shard_maps,
+        scanned_vectors,
+        vector.len(),
+        &request,
+        need_docs,
+    )?;
+    let facets = compute_facets(&facet_fields, max_facet_buckets_per_field, &hits, |key| {
+        lookup_shard_doc(&shard_maps, key)
+    })?;
+
+    Ok((
+        NativeQueryResponse {
+            mode: request.mode,
+            metric: record.schema.metric,
+            consistency,
+            snapshot_age_ms,
+            hits,
+            facets,
+        },
+        stats,
+        probed_indices,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_native_query_sharded(
+    api: &Api,
+    record: &IndexRecord,
+    snapshots: &[Snapshot],
+    consistency: ReadConsistency,
+    snapshot_age_ms: u64,
+    request: NativeQueryRequest,
+    text_fields: Option<BTreeMap<String, f64>>,
+    facet_fields: Vec<String>,
+    max_facet_buckets_per_field: usize,
+) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+    let engine = &api.engine;
+    let need_facets = !facet_fields.is_empty();
+    let need_docs =
+        request.include_vector || request.include_metadata || request.include_text || need_facets;
+    let shard_cuts: Vec<(IndexId, Snapshot)> = record
+        .effective_shards()
+        .iter()
+        .cloned()
+        .zip(snapshots.iter().cloned())
+        .collect();
+    let shard_len = shard_cuts.len();
+    let (hits, shard_maps, stats) = match request.mode {
+        NativeQueryMode::Vector => {
+            let vector = request
+                .vector
+                .as_deref()
+                .expect("validated vector query input");
+            let routed_indices = resolve_global_tree_routes(api, record, vector).await?;
+            let initial_indices = shard_target_indices(shard_len, routed_indices.as_deref());
+            let targets: Vec<(IndexId, Snapshot)> = initial_indices
+                .into_iter()
+                .map(|idx| shard_cuts[idx].clone())
+                .collect();
+            let (all_hits, mut shard_maps, mut scanned_vectors) = probe_vector_snapshots(
+                engine,
+                targets,
+                vector,
+                request.top_k,
+                request.filter.as_ref(),
+            )
+            .await?;
+            let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
+
+            if request.filter.is_some()
+                && merged_hits.len() < request.top_k
+                && let Some(routed) = routed_indices.as_deref()
+            {
+                let remaining = remaining_shard_indices(shard_len, routed);
+                if !remaining.is_empty() {
+                    let extra_targets: Vec<(IndexId, Snapshot)> = remaining
+                        .into_iter()
+                        .map(|idx| shard_cuts[idx].clone())
+                        .collect();
+                    let (extra_hits, extra_maps, extra_scanned) = probe_vector_snapshots(
+                        engine,
+                        extra_targets,
+                        vector,
+                        request.top_k,
+                        request.filter.as_ref(),
+                    )
+                    .await?;
+                    scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
+                    shard_maps.extend(extra_maps);
+                    merged_hits.extend(extra_hits);
+                    merged_hits = merge_vector_hits(merged_hits, request.top_k);
+                }
+            }
+
+            let (hits, stats) = build_native_vector_outcome(
+                merged_hits,
+                &shard_maps,
+                scanned_vectors,
+                vector.len(),
+                &request,
+                need_docs,
+            )?;
+            (hits, shard_maps, stats)
+        }
+        NativeQueryMode::Lexical => {
+            #[cfg(not(feature = "lexical-search"))]
+            {
+                let _ = (
+                    shard_len,
+                    &shard_cuts,
+                    &text_fields,
+                    &facet_fields,
+                    need_docs,
+                );
+                return Err(Error::Unsupported(
+                    "lexical search is disabled in this build",
+                ));
+            }
+            #[cfg(feature = "lexical-search")]
+            {
+                let text_query = request
+                    .text_query
+                    .as_deref()
+                    .expect("validated lexical query input");
+                let text_fields_ref = text_fields.as_ref();
+                let mut stream =
+                    futures::stream::iter(shard_cuts.into_iter().map(|(shard_id, cut)| {
+                        let filter = request.filter.as_ref();
+                        async move {
+                            let cursor = cut.cursor;
+                            let (result, shard_docs) = engine
+                                .lexical_snapshot_observed(
+                                    &shard_id,
+                                    cut,
+                                    text_query,
+                                    request.top_k,
+                                    filter,
+                                    text_fields_ref,
+                                    need_docs,
+                                )
+                                .await?;
+                            Ok::<_, Error>((cursor, result.hits, shard_docs))
+                        }
+                    }))
+                    .buffer_unordered(shard_cpu_fanout(engine));
+
+                let mut per_shard = Vec::with_capacity(shard_len);
+                let mut shard_maps = Vec::with_capacity(shard_len);
+                while let Some((cursor, shard_hits, shard_docs)) = stream.try_next().await? {
+                    let stats = crate::text::ShardLexicalStats {
+                        doc_count: cursor.max(shard_hits.len() as u64),
+                        total_tokens: 0,
+                    };
+                    per_shard.push((stats, shard_hits));
+                    if !shard_docs.is_empty() {
+                        shard_maps.push(Arc::new(shard_docs));
+                    }
+                }
+
+                let merged_lexical =
+                    crate::text::merge_sharded_lexical_hits(per_shard, request.top_k);
+                let lexical_docs_scored = merged_lexical.len() as u64;
+                let mut doc_bytes = 0u64;
+                let hits = merged_lexical
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, hit)| {
+                        let doc = if need_docs {
+                            let found = lookup_shard_doc(&shard_maps, &hit.key);
+                            if let Some(entry) = found {
+                                doc_bytes = doc_bytes.saturating_add(
+                                    crate::quota::document_bytes(&entry.document).unwrap_or(0),
+                                );
+                            }
+                            found
+                        } else {
+                            None
+                        };
+                        NativeQueryHit {
+                            key: hit.key,
+                            score: hit.score,
+                            distance: None,
+                            lexical_rank: Some(idx + 1),
+                            vector_rank: None,
+                            vector_score: None,
+                            lexical_score: Some(hit.score),
+                            vector: doc
+                                .filter(|_| request.include_vector)
+                                .map(|d| d.document.vector.clone()),
+                            metadata: doc
+                                .filter(|_| request.include_metadata)
+                                .map(|d| d.document.metadata.clone()),
+                            text: doc
+                                .filter(|_| request.include_text)
+                                .and_then(|d| d.document.text.clone()),
+                        }
+                    })
+                    .collect();
+                (
+                    hits,
+                    shard_maps,
+                    QueryMeterStats {
+                        scanned_vectors: 0,
+                        lexical_docs_scored,
+                        queried_bytes: (text_query.len() as u64).saturating_add(doc_bytes),
+                    },
+                )
+            }
+        }
+        NativeQueryMode::Hybrid => {
+            #[cfg(not(feature = "lexical-search"))]
+            {
+                let _ = (
+                    shard_len,
+                    &shard_cuts,
+                    &text_fields,
+                    &facet_fields,
+                    need_docs,
+                );
+                return Err(Error::Unsupported(
+                    "hybrid search is disabled in this build",
+                ));
+            }
+            #[cfg(feature = "lexical-search")]
+            {
+                let vector = request
+                    .vector
+                    .as_deref()
+                    .expect("validated hybrid vector input");
+                let text_query = request
+                    .text_query
+                    .as_deref()
+                    .expect("validated hybrid text input");
+                let text_fields_ref = text_fields.as_ref();
+                let routed_indices = resolve_global_tree_routes(api, record, vector).await?;
+                let routed_set: Option<BTreeSet<usize>> = routed_indices
+                    .as_ref()
+                    .map(|indices| indices.iter().copied().collect());
+                let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
+                    let (shard_id, cut_lex) = shard_cuts[idx].clone();
+                    let cut_vec = cut_lex.clone();
+                    let shard_id_vec = shard_id.clone();
+                    let filter = request.filter.as_ref();
+                    let run_vec = routed_set.as_ref().is_none_or(|set| set.contains(&idx));
+                    async move {
+                        let cursor = cut_lex.cursor;
+                        let lex_fut = engine.lexical_snapshot_observed(
+                            &shard_id,
+                            cut_lex,
+                            text_query,
+                            request.top_k,
+                            filter,
+                            text_fields_ref,
+                            need_docs,
+                        );
+                        let vec_fut = async move {
+                            if !run_vec {
+                                return Ok((Vec::new(), None));
+                            }
+                            let mut stage = VectorReadStage::default();
+                            let (res, docs) = engine
+                                .query_vector_documents_on_snapshot(
+                                    &shard_id_vec,
+                                    cut_vec,
+                                    vector,
+                                    request.top_k,
+                                    filter,
+                                    &mut stage,
+                                )
+                                .await?;
+                            Ok::<_, Error>((res.hits, Some(docs)))
+                        };
+                        let ((lex_res, lex_docs), (vec_hits, vec_docs)) =
+                            tokio::try_join!(lex_fut, vec_fut)?;
+                        Ok::<_, Error>((cursor, lex_res.hits, lex_docs, vec_hits, vec_docs))
+                    }
+                }))
+                .buffer_unordered((engine.cpu_tasks() / 2).clamp(1, SHARD_FANOUT_CONCURRENCY));
+
+                let mut shard_lexical = Vec::with_capacity(shard_len);
+                let mut all_vector_hits = Vec::new();
+                let mut shard_maps = Vec::with_capacity(shard_len * 2);
+                while let Some((cursor, lex_hits, lex_docs, vec_hits, vec_docs)) =
+                    stream.try_next().await?
+                {
+                    let stats = crate::text::ShardLexicalStats {
+                        doc_count: cursor.max(lex_hits.len() as u64),
+                        total_tokens: 0,
+                    };
+                    shard_lexical.push((stats, lex_hits));
+                    all_vector_hits.extend(vec_hits);
+                    if !lex_docs.is_empty() {
+                        shard_maps.push(Arc::new(lex_docs));
+                    }
+                    if let Some(vec_docs) = vec_docs
+                        && !vec_docs.is_empty()
+                    {
+                        shard_maps.push(vec_docs);
+                    }
+                }
+
+                let merged_lexical =
+                    crate::text::merge_sharded_lexical_hits(shard_lexical, request.top_k);
+                let mut merged_vector = merge_vector_hits(all_vector_hits, request.top_k);
+                if request.filter.is_some()
+                    && merged_vector.len() < request.top_k
+                    && let Some(routed) = routed_indices.as_deref()
+                {
+                    let remaining = remaining_shard_indices(shard_len, routed);
+                    if !remaining.is_empty() {
+                        let extra_targets: Vec<(IndexId, Snapshot)> = remaining
+                            .into_iter()
+                            .map(|idx| shard_cuts[idx].clone())
+                            .collect();
+                        let (extra_hits, extra_maps, _) = probe_vector_snapshots(
+                            engine,
+                            extra_targets,
+                            vector,
+                            request.top_k,
+                            request.filter.as_ref(),
+                        )
+                        .await?;
+                        shard_maps.extend(extra_maps);
+                        merged_vector.extend(extra_hits);
+                        merged_vector = merge_vector_hits(merged_vector, request.top_k);
+                    }
+                }
+                let fused_hits = crate::text::fuse_with_strategy(
+                    &merged_lexical,
+                    &merged_vector,
+                    request.top_k,
+                    request.fusion,
+                )?;
+                let mut doc_bytes = 0u64;
+                let scanned_vectors = fused_hits
+                    .iter()
+                    .filter(|h| h.vector_rank.is_some())
+                    .count() as u64;
+                let lexical_docs_scored = fused_hits
+                    .iter()
+                    .filter(|h| h.lexical_rank.is_some())
+                    .count() as u64;
+                let hits = fused_hits
+                    .into_iter()
+                    .map(|hit| {
+                        let doc = if need_docs || !shard_maps.is_empty() {
+                            let found = lookup_shard_doc(&shard_maps, &hit.key);
+                            if let Some(entry) = found {
+                                doc_bytes = doc_bytes.saturating_add(
+                                    crate::quota::document_bytes(&entry.document).unwrap_or(0),
+                                );
+                            }
+                            if need_docs { found } else { None }
+                        } else {
+                            None
+                        };
+                        NativeQueryHit {
+                            key: hit.key,
+                            score: hit.score,
+                            distance: hit.vector_distance,
+                            lexical_rank: hit.lexical_rank,
+                            vector_rank: hit.vector_rank,
+                            vector_score: hit.vector_score,
+                            lexical_score: hit.lexical_score,
+                            vector: doc
+                                .filter(|_| request.include_vector)
+                                .map(|d| d.document.vector.clone()),
+                            metadata: doc
+                                .filter(|_| request.include_metadata)
+                                .map(|d| d.document.metadata.clone()),
+                            text: doc
+                                .filter(|_| request.include_text)
+                                .and_then(|d| d.document.text.clone()),
+                        }
+                    })
+                    .collect();
+                (
+                    hits,
+                    shard_maps,
+                    QueryMeterStats {
+                        scanned_vectors,
+                        lexical_docs_scored,
+                        queried_bytes: (vector.len() as u64)
+                            .saturating_mul(4)
+                            .saturating_add(text_query.len() as u64)
+                            .saturating_add(doc_bytes),
+                    },
+                )
+            }
+        }
+    };
+
+    let facets = compute_facets(&facet_fields, max_facet_buckets_per_field, &hits, |key| {
+        lookup_shard_doc(&shard_maps, key)
+    })?;
+
+    Ok((
+        NativeQueryResponse {
+            mode: request.mode,
+            metric: record.schema.metric,
+            consistency,
+            snapshot_age_ms,
+            hits,
+            facets,
+        },
+        stats,
+    ))
+}
+
+/// Merge per-shard facet bucket maps by summing bucket counts deterministically.
+#[allow(dead_code)]
+pub(super) fn merge_facet_buckets(
+    shard_facets: Vec<BTreeMap<String, Vec<FacetBucket>>>,
+    max_buckets_per_field: usize,
+) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
+    let mut combined: BTreeMap<String, BTreeMap<String, (serde_json::Value, u64)>> =
+        BTreeMap::new();
+    for map in shard_facets {
+        for (field, buckets) in map {
+            let field_counts = combined.entry(field).or_default();
+            for bucket in buckets {
+                let canonical = serde_json::to_string(&bucket.value)
+                    .map_err(|_| Error::Corrupt("failed to serialize facet value".into()))?;
+                field_counts
+                    .entry(canonical)
+                    .and_modify(|(_, total)| *total = total.saturating_add(bucket.count))
+                    .or_insert((bucket.value, bucket.count));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (field, counts) in combined {
+        let mut buckets: Vec<(String, FacetBucket)> = counts
+            .into_iter()
+            .map(|(canonical, (value, count))| (canonical, FacetBucket { value, count }))
+            .collect();
+        buckets.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+        buckets.truncate(max_buckets_per_field);
+        out.insert(field, buckets.into_iter().map(|(_, b)| b).collect());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shard_target_indices_filters_dedups_and_bounds() {
+        assert_eq!(shard_target_indices(4, None), vec![0, 1, 2, 3]);
+        assert_eq!(
+            shard_target_indices(4, Some(&[3, 1, 3, 9, 0])),
+            vec![0, 1, 3]
+        );
+        assert!(shard_target_indices(4, Some(&[8, 9])).is_empty());
+    }
+
+    #[test]
+    fn merge_vector_hits_orders_deterministically_dedups_and_truncates() {
+        let hits = vec![
+            SearchHit {
+                key: "k-b".into(),
+                distance: 0.25,
+                sequence: 1,
+            },
+            SearchHit {
+                key: "k-a".into(),
+                distance: 0.25,
+                sequence: 2,
+            },
+            SearchHit {
+                key: "k-c".into(),
+                distance: 0.1,
+                sequence: 3,
+            },
+            SearchHit {
+                key: "k-a".into(),
+                distance: 0.25,
+                sequence: 2,
+            },
+        ];
+        let merged = merge_vector_hits(hits, 2);
+        assert_eq!(
+            merged,
+            vec![
+                SearchHit {
+                    key: "k-c".into(),
+                    distance: 0.1,
+                    sequence: 3,
+                },
+                SearchHit {
+                    key: "k-a".into(),
+                    distance: 0.25,
+                    sequence: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_facet_buckets_sums_across_shards_deterministically() {
+        let s0 = BTreeMap::from([(
+            "tier".into(),
+            vec![
+                FacetBucket {
+                    value: json!("pro"),
+                    count: 3,
+                },
+                FacetBucket {
+                    value: json!("free"),
+                    count: 2,
+                },
+            ],
+        )]);
+        let s1 = BTreeMap::from([(
+            "tier".into(),
+            vec![
+                FacetBucket {
+                    value: json!("pro"),
+                    count: 4,
+                },
+                FacetBucket {
+                    value: json!("starter"),
+                    count: 7,
+                },
+            ],
+        )]);
+        let merged = merge_facet_buckets(vec![s0, s1], 2).unwrap();
+        assert_eq!(
+            merged["tier"],
+            vec![
+                FacetBucket {
+                    value: json!("pro"),
+                    count: 7,
+                },
+                FacetBucket {
+                    value: json!("starter"),
+                    count: 7,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn select_sharded_query_snapshots_for_handles_16_shards_with_single_operation_permit() {
+        use crate::{
+            engine::EngineLimits,
+            metadata::memory::MemoryMetadata,
+            model::{FORMAT_VERSION, IndexSchema, Metric},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::with_limits(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 1,
+                background_operations: 1,
+                ..EngineLimits::default()
+            },
+        )
+        .unwrap();
+        let principal = Principal::local("tenant-single-permit".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let mut shard_ids = Vec::with_capacity(16);
+        for i in 0..16 {
+            let shard_id = IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: format!("shard-{i:02}"),
+            };
+            engine
+                .create_index(&principal, &shard_id, &schema)
+                .await
+                .unwrap();
+            shard_ids.push(shard_id);
+        }
+        let record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "idx".into(),
+            id: shard_ids[0].clone(),
+            shard_ids,
+            shard_buckets: Vec::new(),
+            schema,
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+        let (selected, _) = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &record,
+            ReadConsistency::Strong,
+            None,
+        )
+        .await
+        .expect("16-shard snapshot selection must succeed with max_operations = 1");
+        assert_eq!(selected.len(), 16);
+    }
+}

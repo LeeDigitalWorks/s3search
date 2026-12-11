@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: s3search
+spec:
+  serviceName: s3search-headless
+  replicas: 1
+  selector:
+    matchLabels: {app: s3search}
+  template:
+    metadata:
+      labels: {app: s3search}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+      - name: stage-private-files
+        image: s3search-api
+        command:
+        - /bin/busybox
+        - sh
+        - -ec
+        - |
+          umask 077
+          for name in credentials encryption; do
+            /bin/busybox cp "/input/$name/file" "/private/$name.json"
+            /bin/busybox chmod 0600 "/private/$name.json"
+          done
+        securityContext: &restricted
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        resources:
+          requests: {cpu: 10m, memory: 8Mi, ephemeral-storage: 1Mi}
+          limits: {cpu: 100m, memory: 32Mi, ephemeral-storage: 4Mi}
+        volumeMounts:
+        - {name: credentials, mountPath: /input/credentials, readOnly: true}
+        - {name: encryption, mountPath: /input/encryption, readOnly: true}
+        - {name: private, mountPath: /private}
+      containers:
+      - name: api
+        image: s3search-api
+        securityContext: *restricted
+        ports: [{name: signed-http, containerPort: 8081}]
+        envFrom:
+        - configMapRef: {name: s3search-settings}
+        - configMapRef: {name: s3search-storage}
+        env:
+        - name: S3SEARCH_ACCESS_KEY_ID
+          valueFrom: {secretKeyRef: {name: s3search-backend, key: access-key-id}}
+        - name: S3SEARCH_SECRET_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: s3search-backend, key: secret-access-key}}
+        resources:
+          requests: {cpu: "1", memory: 1Gi, ephemeral-storage: 512Mi}
+          limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 1Gi}
+        volumeMounts:
+        - {name: private, mountPath: /private, readOnly: true}
+        - {name: cache, mountPath: /cache}
+        - {name: scratch, mountPath: /tmp}
+        lifecycle:
+          preStop:
+            sleep: {seconds: 5}
+        startupProbe:
+          exec: &live
+            command: [/bin/busybox, wget, -q, -T, "3", -O, /dev/null, "http://127.0.0.1:9108/livez"]
+          periodSeconds: 5
+          failureThreshold: 60
+          timeoutSeconds: 4
+        livenessProbe:
+          exec: *live
+          periodSeconds: 15
+          timeoutSeconds: 4
+        readinessProbe:
+          exec:
+            command: [/bin/busybox, wget, -q, -T, "3", -O, /dev/null, "http://127.0.0.1:9108/readyz"]
+          periodSeconds: 5
+          timeoutSeconds: 4
+          failureThreshold: 1
+      volumes:
+      - name: credentials
+        secret: {secretName: s3search-api-credentials, defaultMode: 0440}
+      - name: encryption
+        secret: {secretName: s3search-encryption, defaultMode: 0440}
+      - {name: private, emptyDir: {medium: Memory, sizeLimit: 4Mi}}
+      - {name: cache, emptyDir: {sizeLimit: 512Mi}}
+      - {name: scratch, emptyDir: {sizeLimit: 256Mi}}

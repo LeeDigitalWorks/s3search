@@ -1,0 +1,1242 @@
+//! Incremental canonical checkpoints for vector-only maintenance.
+use super::*;
+
+const RECORD_PAGE_COUNT_ERROR: &str = "packed canonical checkpoint page count";
+const RECORD_PAGE_UPLOAD_WIDTH: usize = 4;
+enum PlannedPage {
+    Reuse(ObjectRef, u64),
+    Write {
+        bytes: Bytes,
+        _reservation: super::page_budget::PageReservation,
+    },
+}
+
+fn encode_for_build_with_limit<'a>(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    records: impl IntoIterator<Item = &'a VersionedDocument>,
+    pages: &mut Vec<(RecordPageRange, PlannedPage)>,
+    budget: &BuildPageBudget,
+    max_pages: usize,
+) -> Result<()> {
+    packed_vectors::encode_pages_emitting(id, schema, cursor, records, |bytes, range| {
+        if pages.len() >= max_pages {
+            return Err(Error::Capacity(RECORD_PAGE_COUNT_ERROR.into()));
+        }
+        let reservation = budget.try_reserve(bytes.len())?;
+        pages.push((
+            range,
+            PlannedPage::Write {
+                bytes,
+                _reservation: reservation,
+            },
+        ));
+        Ok(())
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn encode_for_build<'a>(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    records: impl IntoIterator<Item = &'a VersionedDocument>,
+    pages: &mut Vec<(RecordPageRange, PlannedPage)>,
+    budget: &BuildPageBudget,
+) -> Result<()> {
+    encode_for_build_with_limit(
+        id,
+        schema,
+        cursor,
+        records,
+        pages,
+        budget,
+        MAX_PACKED_RECORD_PAGES,
+    )
+}
+
+pub(crate) struct CentroidBuild {
+    pub(crate) cpu: std::sync::Arc<tokio::sync::Semaphore>,
+    pub(crate) training_budget: BuildCentroidTrainingBudget,
+    pub(crate) encoding: Option<CompactEncoding>,
+    pub(crate) local_rerank: bool,
+    pub(crate) bundle_profile: Option<BundleProfile>,
+    pub(crate) scaled: Option<ScaledBuild>,
+    pub(crate) hierarchical_ivf: Option<HierarchicalBuildConfig>,
+}
+
+pub(crate) enum ScaledBuild {
+    Trained(scaled_flat::ScaledPostings),
+    Reused(scaled_flat::ReusablePostings),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn save_vector_checkpoint(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    snapshot: &crate::model::Snapshot,
+    changed: &BTreeSet<String>,
+    upserts: BTreeMap<String, VersionedDocument>,
+    budget: &BuildPageBudget,
+    centroids: Option<CentroidBuild>,
+) -> Result<Option<ObjectRef>> {
+    save_vector_checkpoint_with_options(
+        store, id, snapshot, changed, upserts, budget, centroids, false,
+    )
+    .await
+}
+
+fn hierarchical_options_match_base(
+    base_cp: &Checkpoint,
+    base_training: s3v_index::HierarchicalTrainingOptions,
+    configured: s3v_index::HierarchicalTrainingOptions,
+) -> bool {
+    if base_training == configured {
+        return true;
+    }
+    let Some(ranges) = base_cp.record_page_ranges.as_ref() else {
+        return false;
+    };
+    let total_bytes: u64 = ranges.iter().map(|r| r.plaintext_bytes()).sum();
+    configured.sized_for_bytes(total_bytes) == base_training
+}
+
+fn matching_hierarchical_l1_target(
+    base_cp: &Checkpoint,
+    base_dir: &hierarchical_ivf::HierarchicalIvfDirectory,
+    schema: &IndexSchema,
+    centroids: Option<&CentroidBuild>,
+) -> Option<usize> {
+    let CentroidBuild {
+        encoding,
+        local_rerank,
+        hierarchical_ivf: Some(h_config),
+        ..
+    } = centroids?
+    else {
+        return None;
+    };
+    if h_config.max_l1_delta_segments == 0
+        || !hierarchical_options_match_base(base_cp, base_dir.training, h_config.options)
+    {
+        return None;
+    }
+    let expected_encoding = (*encoding).filter(|e| {
+        matches!(e, CompactEncoding::Int8 | CompactEncoding::RaBitQ) && e.supported(schema)
+    });
+    let expected_local_rerank = expected_encoding.is_some() && *local_rerank;
+    (base_dir.compact_encoding == expected_encoding
+        && base_dir.local_rerank == expected_local_rerank)
+        .then_some(
+            h_config
+                .max_l1_delta_segments
+                .min(s3v_format::layout::MAX_L1_DELTA_SEGMENTS),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_vector_checkpoint_with_options(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    snapshot: &crate::model::Snapshot,
+    changed: &BTreeSet<String>,
+    mut upserts: BTreeMap<String, VersionedDocument>,
+    budget: &BuildPageBudget,
+    centroids: Option<CentroidBuild>,
+    tree_manifest: bool,
+) -> Result<Option<ObjectRef>> {
+    let schema = &snapshot.schema;
+    let cursor = snapshot.cursor;
+    let prefix = new_prefix(id);
+    let plan_time = crate::read_trace::phase("checkpoint_plan_pages");
+    let has_new_text = upserts.values().any(|doc| doc.document.text.is_some());
+    let base_checkpoint = match &snapshot.manifest {
+        Some(base) => {
+            Some(read_manifest(store, id, schema, base.indexed_through, &base.object).await?)
+        }
+        None => None,
+    };
+    let base_has_lexical_pack = base_checkpoint.as_ref().is_some_and(|checkpoint| {
+        checkpoint.lexical_pack.is_some()
+            || checkpoint
+                .lexical_packs
+                .as_ref()
+                .is_some_and(|packs| !packs.is_empty())
+    });
+
+    if !has_new_text
+        && !base_has_lexical_pack
+        && let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint)
+        && base_cp.format_version == TREE_MANIFEST_VERSION
+        && base.indexed_through < cursor
+        && base_cp.record_directory.is_some()
+        && let Some(base_dir) = &base_cp.hierarchical_ivf
+        && let Some(max_allowed) =
+            matching_hierarchical_l1_target(base_cp, base_dir, schema, centroids.as_ref())
+    {
+        let existing_deltas = base_cp.delta_segments.as_deref().unwrap_or(&[]);
+        if existing_deltas.len() < max_allowed
+            && let Some(new_seg) = super::delta_segments::build_and_upload_delta_segment(
+                store,
+                id,
+                schema,
+                &prefix,
+                existing_deltas.len(),
+                base.indexed_through,
+                cursor,
+                changed,
+                &upserts,
+                budget,
+            )
+            .await?
+        {
+            let mut next_deltas = existing_deltas.to_vec();
+            next_deltas.push(new_seg);
+            let mut delta_manifest = Checkpoint {
+                format_version: TREE_MANIFEST_VERSION,
+                index: id.clone(),
+                schema: schema.clone(),
+                indexed_through: cursor,
+                records_pages: vec![],
+                record_page_ranges: None,
+                page_watermarks: None,
+                text_files: vec![],
+                centroids: None,
+                scaled_flat: None,
+                lexical_pack: None,
+                record_directory: base_cp.record_directory.clone(),
+                centroid_directory: None,
+                lexical_packs: None,
+                hierarchical_ivf: Some(base_dir.clone()),
+                delta_segments: Some(next_deltas),
+                l0_centers_cache: None,
+            };
+            tree_manifest::validate_root_shape(&delta_manifest, id, schema, cursor, &prefix)?;
+            let bytes = encode_manifest_within_limit(&mut delta_manifest)?;
+            let key = format!("{prefix}/manifest");
+            let manifest = store.put(&key, Bytes::from(bytes)).await?;
+            checked_reference(&manifest, &key)?;
+            return Ok(Some(manifest));
+        }
+    }
+
+    let mut effective_changed: Option<BTreeSet<String>> = None;
+    if let Some(base_cp) = &base_checkpoint
+        && let Some(existing_deltas) = &base_cp.delta_segments
+    {
+        let (delta_tombstones, mut merged_upserts) =
+            super::delta_segments::load_delta_overlay(store, id, schema, existing_deltas).await?;
+        let mut combined_changed: BTreeSet<String> = changed.clone();
+        combined_changed.extend(delta_tombstones);
+        combined_changed.extend(merged_upserts.keys().cloned());
+        for key in changed {
+            if !upserts.contains_key(key) {
+                merged_upserts.remove(key);
+            }
+        }
+        merged_upserts.extend(upserts);
+        upserts = merged_upserts;
+        effective_changed = Some(combined_changed);
+    }
+    let changed = effective_changed.as_ref().unwrap_or(changed);
+
+    #[cfg(feature = "lexical-search")]
+    let track_lexical = has_new_text || base_has_lexical_pack;
+    #[cfg(feature = "lexical-search")]
+    let wal_upserts_snapshot: Option<BTreeMap<String, crate::text::LexicalDoc>> = track_lexical
+        .then(|| {
+            upserts
+                .iter()
+                .map(|(k, r)| {
+                    (
+                        k.clone(),
+                        crate::text::LexicalDoc {
+                            key: r.document.key.clone(),
+                            sequence: r.sequence,
+                            metadata: r.document.metadata.clone(),
+                            text: r.document.text.clone(),
+                        },
+                    )
+                })
+                .collect()
+        });
+    let mut any_reused_page = false;
+    #[cfg(feature = "lexical-search")]
+    let mut full_live_records: BTreeMap<String, VersionedDocument> = BTreeMap::new();
+    let mut pages = Vec::new();
+    if let (Some(base), Some(checkpoint)) = (&snapshot.manifest, &base_checkpoint) {
+        let Some(ranges) = &checkpoint.record_page_ranges else {
+            return Ok(None);
+        };
+        let mut keys = changed.iter().peekable();
+        for (ordinal, range) in ranges.iter().enumerate() {
+            // Use the same open-ended last interval as reusable checkpoints.
+            let end = (ordinal + 1 < ranges.len()).then_some(range.last());
+            let affected: Vec<_> = std::iter::from_fn(|| {
+                keys.next_if(|key| end.is_none_or(|end| key.as_str() <= end))
+            })
+            .filter(|key| {
+                upserts.contains_key(*key)
+                    || (range.first() <= key.as_str() && key.as_str() <= range.last())
+            })
+            .collect();
+            if affected.is_empty() {
+                any_reused_page = true;
+                #[cfg(feature = "lexical-search")]
+                full_live_records.clear();
+                let watermark = checkpoint
+                    .page_watermarks
+                    .as_ref()
+                    .map_or(base.indexed_through, |watermarks| watermarks[ordinal]);
+                pages.push((
+                    range.clone(),
+                    PlannedPage::Reuse(checkpoint.records_pages[ordinal].clone(), watermark),
+                ));
+                continue;
+            }
+            let (mut records, _) = read_record_pages(
+                store,
+                id,
+                schema,
+                base.indexed_through,
+                checkpoint,
+                RecordSelection::Ordinal(ordinal),
+            )
+            .await?;
+            for key in affected {
+                if let Some(record) = upserts.remove(key) {
+                    records.insert(key.clone(), record);
+                } else {
+                    records.remove(key);
+                }
+            }
+            #[cfg(feature = "lexical-search")]
+            if track_lexical && !any_reused_page {
+                for (key, record) in &records {
+                    full_live_records.insert(key.clone(), record.clone());
+                }
+            }
+            let previous_page_count = pages.len();
+            match encode_for_build_with_limit(
+                id,
+                schema,
+                cursor,
+                records.values(),
+                &mut pages,
+                budget,
+                s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES,
+            ) {
+                Ok(()) => {}
+                Err(error) if matches!(&error, Error::Capacity(message) if message == RECORD_PAGE_COUNT_ERROR) =>
+                {
+                    return Err(error);
+                }
+                Err(error) if BuildPageBudget::is_budget_error(&error) => return Err(error),
+                Err(Error::Capacity(_)) => {
+                    pages.truncate(previous_page_count);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    // No base pages means every live record comes from the committed tail.
+    if !upserts.is_empty() {
+        #[cfg(feature = "lexical-search")]
+        if track_lexical && !any_reused_page {
+            for (key, record) in &upserts {
+                full_live_records.insert(key.clone(), record.clone());
+            }
+        }
+        encode_for_build_with_limit(
+            id,
+            schema,
+            cursor,
+            upserts.values(),
+            &mut pages,
+            budget,
+            s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES,
+        )?;
+    }
+    if pages.len() > s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES {
+        return Err(Error::Capacity(RECORD_PAGE_COUNT_ERROR.into()));
+    }
+
+    drop(plan_time);
+    let page_writes = crate::read_trace::phase("checkpoint_write_pages");
+    let page_count = pages.len();
+    let mut records_pages = vec![None; page_count];
+    let mut record_page_ranges = Vec::with_capacity(page_count);
+    let mut page_watermarks = Vec::with_capacity(page_count);
+    let mut uploads = Vec::new();
+    for (ordinal, (range, page)) in pages.into_iter().enumerate() {
+        record_page_ranges.push(range);
+        match page {
+            PlannedPage::Reuse(reference, watermark) => {
+                records_pages[ordinal] = Some(reference);
+                page_watermarks.push(watermark);
+            }
+            PlannedPage::Write {
+                bytes,
+                _reservation,
+            } => {
+                page_watermarks.push(cursor);
+                uploads.push((ordinal, bytes, _reservation));
+            }
+        }
+    }
+    let uploaded: Vec<(usize, ObjectRef)> = {
+        use futures::{StreamExt, TryStreamExt};
+        futures::stream::iter(uploads)
+            .map(|(ordinal, bytes, _reservation)| {
+                let prefix = &prefix;
+                async move {
+                    // Keep the exact page charge through the borrowed upload future.
+                    let key = format!("{prefix}/packed-records/{ordinal}");
+                    let reference = store.put(&key, bytes).await?;
+                    checked_reference(&reference, &key)?;
+                    drop(_reservation);
+                    Ok::<_, Error>((ordinal, reference))
+                }
+            })
+            .buffered(RECORD_PAGE_UPLOAD_WIDTH)
+            .try_collect()
+            .await?
+    };
+    for (ordinal, reference) in uploaded {
+        records_pages[ordinal] = Some(reference);
+    }
+    let records_pages = records_pages
+        .into_iter()
+        .map(|entry| entry.expect("every record page is reused or uploaded"))
+        .collect();
+    let mut checkpoint = Checkpoint {
+        format_version: FILTERED_PACKED_MANIFEST_VERSION,
+        index: id.clone(),
+        schema: schema.clone(),
+        indexed_through: cursor,
+        records_pages,
+        record_page_ranges: Some(record_page_ranges),
+        page_watermarks: Some(page_watermarks),
+        text_files: vec![],
+        centroids: None,
+        scaled_flat: None,
+        lexical_pack: None,
+        record_directory: None,
+        centroid_directory: None,
+        lexical_packs: None,
+        hierarchical_ivf: None,
+        delta_segments: None,
+        l0_centers_cache: None,
+    };
+    drop(page_writes);
+    #[cfg(feature = "lexical-search")]
+    let mut centroid_records_for_lexical: Option<BTreeMap<String, VersionedDocument>> = None;
+    #[cfg(not(feature = "lexical-search"))]
+    let _ = (has_new_text, base_has_lexical_pack, any_reused_page);
+    if let Some(CentroidBuild {
+        cpu,
+        encoding,
+        local_rerank,
+        hierarchical_ivf: Some(config),
+        ..
+    }) = centroids
+    {
+        let _upload = crate::read_trace::phase("checkpoint_write_postings");
+        if let Some((directory, l0_centers)) = hierarchical_ivf::build_hierarchical_ivf(
+            store,
+            id,
+            schema,
+            cursor,
+            &prefix,
+            &checkpoint,
+            cpu,
+            encoding,
+            local_rerank,
+            config,
+        )
+        .await?
+        {
+            checkpoint.format_version = TREE_MANIFEST_VERSION;
+            checkpoint.hierarchical_ivf = Some(directory);
+            checkpoint.l0_centers_cache = Some(l0_centers);
+        }
+    } else if let Some(CentroidBuild {
+        encoding,
+        local_rerank,
+        scaled: Some(scaled),
+        ..
+    }) = centroids
+    {
+        let _upload = crate::read_trace::phase("checkpoint_write_postings");
+        let canonical_pages = checkpoint.records_pages.len();
+        let (clusters, directory) = match scaled {
+            ScaledBuild::Trained(postings) => match encoding {
+                Some(encoding @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) => {
+                    postings
+                        .upload_compact(
+                            store,
+                            id,
+                            schema,
+                            cursor,
+                            &prefix,
+                            canonical_pages,
+                            encoding,
+                            local_rerank,
+                            checkpoint.record_page_ranges.as_deref(),
+                        )
+                        .await?
+                }
+                _ => postings.upload(store, &prefix, canonical_pages).await?,
+            },
+            ScaledBuild::Reused(postings) => {
+                postings.upload(store, &prefix, canonical_pages).await?
+            }
+        };
+        checkpoint.format_version = if directory.has_reused_scopes() {
+            REUSED_SCALED_FLAT_MANIFEST_VERSION
+        } else {
+            SCALED_FLAT_MANIFEST_VERSION
+        };
+        checkpoint.centroids = Some(clusters);
+        checkpoint.scaled_flat = Some(directory);
+    } else if let Some(CentroidBuild {
+        cpu,
+        training_budget,
+        encoding: compact,
+        local_rerank,
+        bundle_profile,
+        scaled: None,
+        hierarchical_ivf: None,
+    }) = centroids
+        && (schema.dimension <= 256 || compact.is_some_and(|e| e.supported(schema)))
+    {
+        let (records, _) = crate::read_trace::time(
+            "checkpoint_centroid_source",
+            read_record_pages(store, id, schema, cursor, &checkpoint, RecordSelection::All),
+        )
+        .await?;
+        #[cfg(feature = "lexical-search")]
+        if track_lexical && any_reused_page {
+            centroid_records_for_lexical = Some(records.clone());
+        }
+        let centroid_plan = crate::read_trace::phase("checkpoint_plan_postings");
+        let permit = cpu
+            .try_acquire_owned()
+            .map_err(|_| Error::Capacity("CPU operations".into()))?;
+        let permit = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
+            permit,
+            "checkpoint_centroids",
+            || "checkpoint_build",
+        );
+        let (build_id, build_schema) = (id.clone(), schema.clone());
+        let encoding = compact.filter(|encoding| encoding.supported(schema));
+        let (returned, planned) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let is_eligible = encoding.map_or_else(
+                || centroid_blocks::eligible(&build_schema, records.len()),
+                |e| centroid_blocks::eligible_for_compact(&build_schema, records.len(), e),
+            );
+            let reservation = is_eligible
+                .then(|| training_budget.reserve_worker(records.len(), build_schema.dimension))
+                .transpose()?;
+            let planned = match encoding {
+                Some(encoding) => centroid_blocks::plan_compact(
+                    &checkpoint,
+                    encoding,
+                    local_rerank,
+                    bundle_profile.is_some(),
+                    &records,
+                ),
+                None => centroid_blocks::plan_packed(&build_id, &build_schema, cursor, &records),
+            };
+            #[cfg(test)]
+            let planned = training_budget.complete_worker_for_test(planned);
+            drop(reservation);
+            #[cfg(test)]
+            training_budget.after_reservation_for_test();
+            planned.map(|planned| (checkpoint, planned))
+        })
+        .await
+        .map_err(|_| Error::Dependency("packed centroid build failed".into()))??;
+        drop(centroid_plan);
+        checkpoint = returned;
+        if let Some(planned) = planned {
+            let _upload = crate::read_trace::phase("checkpoint_write_postings");
+            let kind = if encoding.is_some() {
+                checkpoint.format_version = if bundle_profile.is_some() {
+                    CANDIDATE_BUNDLE_MANIFEST_VERSION
+                } else if local_rerank {
+                    LOCAL_RERANK_MANIFEST_VERSION
+                } else {
+                    COMPACT_PACKED_MANIFEST_VERSION
+                };
+                "compact-centroids"
+            } else {
+                "packed-centroids"
+            };
+            let upload = centroid_blocks::upload(
+                store,
+                &prefix,
+                kind,
+                encoding,
+                bundle_profile.filter(|_| encoding.is_some()),
+                planned,
+            );
+            #[cfg(test)]
+            let upload = crate::read_trace::posting_uploads::measure(upload);
+            checkpoint.centroids = Some(upload.await?);
+        }
+    }
+    #[cfg(feature = "lexical-search")]
+    let mut built_lexical: Vec<BuiltLexicalShard> = Vec::new();
+    #[cfg(feature = "lexical-search")]
+    if track_lexical {
+        enum LexicalBuildSource {
+            Records(BTreeMap<String, VersionedDocument>),
+            BasePacks {
+                packs: Vec<(Vec<crate::text::LexicalMember>, u64, TextArchive)>,
+                changed: BTreeSet<String>,
+                upserts: BTreeMap<String, crate::text::LexicalDoc>,
+            },
+        }
+        let build_source = if !any_reused_page {
+            full_live_records
+                .values()
+                .any(|doc| doc.document.text.is_some())
+                .then_some(LexicalBuildSource::Records(full_live_records))
+        } else if let Some(records) = centroid_records_for_lexical {
+            records
+                .values()
+                .any(|doc| doc.document.text.is_some())
+                .then_some(LexicalBuildSource::Records(records))
+        } else if base_has_lexical_pack
+            && let Some(base) = &snapshot.manifest
+            && let Some(packs) =
+                load_lexical_checkpoint_packs(store, id, schema, base.indexed_through, &base.object)
+                    .await?
+        {
+            Some(LexicalBuildSource::BasePacks {
+                packs,
+                changed: changed.clone(),
+                upserts: wal_upserts_snapshot.unwrap_or_default(),
+            })
+        } else {
+            None
+        };
+
+        if let Some(source) = build_source {
+            let build_schema = schema.clone();
+            built_lexical = tokio::task::spawn_blocking(move || match source {
+                LexicalBuildSource::Records(records) => {
+                    let entries: Vec<_> = records.into_iter().collect();
+                    shard_and_build_lexical(
+                        &entries,
+                        |key, record| {
+                            key.len()
+                                + record.document.text.as_deref().map_or(0, str::len)
+                                + record.document.metadata.len() * 64
+                                + 128
+                        },
+                        &|shard| crate::text::TextIndex::build(&build_schema, shard),
+                    )
+                }
+                LexicalBuildSource::BasePacks {
+                    packs,
+                    changed,
+                    mut upserts,
+                } => {
+                    let mut docs = BTreeMap::new();
+                    for (members, total_tokens, archive) in packs {
+                        let base_index = crate::text::TextIndex::open_from_members(
+                            &build_schema,
+                            members,
+                            total_tokens,
+                            &archive,
+                        )?;
+                        docs.extend(base_index.export_lexical_docs()?);
+                    }
+                    for key in changed {
+                        if let Some(doc) = upserts.remove(&key) {
+                            docs.insert(key, doc);
+                        } else {
+                            docs.remove(&key);
+                        }
+                    }
+                    for (key, doc) in upserts {
+                        docs.insert(key, doc);
+                    }
+                    if !docs.values().any(|doc| doc.text.is_some()) {
+                        return Ok(Vec::new());
+                    }
+                    let entries: Vec<_> = docs.into_iter().collect();
+                    shard_and_build_lexical(
+                        &entries,
+                        |key, doc| {
+                            key.len()
+                                + doc.text.as_deref().map_or(0, str::len)
+                                + doc.metadata.len() * 64
+                                + 128
+                        },
+                        &|shard| {
+                            crate::text::TextIndex::build_from_lexical_docs(&build_schema, shard)
+                        },
+                    )
+                }
+            })
+            .await
+            .map_err(|_| Error::Dependency("lexical checkpoint pack build failed".into()))??;
+        }
+    }
+
+    let mut promote_to_tree = tree_manifest
+        || checkpoint.records_pages.len() > MAX_PACKED_RECORD_PAGES
+        || checkpoint.hierarchical_ivf.is_some();
+    #[cfg(feature = "lexical-search")]
+    if built_lexical.len() > 1 {
+        promote_to_tree = true;
+    }
+    if !promote_to_tree {
+        let mut probe = checkpoint.clone();
+        strip_optional_manifest_hints(&mut probe);
+        #[cfg(feature = "lexical-search")]
+        let lexical_reserve = built_lexical
+            .first()
+            .map_or(0, |shard| shard.archive.files.len() * 320 + 2048);
+        #[cfg(not(feature = "lexical-search"))]
+        let lexical_reserve = 0usize;
+        if serde_json::to_vec(&probe)?.len() + lexical_reserve > MAX_BATCH_BYTES {
+            promote_to_tree = true;
+        }
+    }
+
+    #[cfg(feature = "lexical-search")]
+    if !built_lexical.is_empty() {
+        if promote_to_tree {
+            let mut shard_packs = Vec::with_capacity(built_lexical.len());
+            for (shard_idx, built) in built_lexical.into_iter().enumerate() {
+                let pack = upload_lexical_shard(
+                    store,
+                    &prefix,
+                    &format!("lexical/packs/{shard_idx}"),
+                    built,
+                )
+                .await?;
+                shard_packs.push(tree_manifest::LexicalShardPack {
+                    shard: shard_idx,
+                    pack,
+                });
+            }
+            checkpoint.lexical_packs = Some(shard_packs);
+        } else {
+            let built = built_lexical
+                .into_iter()
+                .next()
+                .expect("single lexical shard");
+            checkpoint.lexical_pack =
+                Some(upload_lexical_shard(store, &prefix, "lexical", built).await?);
+        }
+    }
+
+    let _manifest = crate::read_trace::phase("checkpoint_write_manifest");
+    if promote_to_tree {
+        checkpoint.format_version = TREE_MANIFEST_VERSION;
+        validate_checkpoint(&checkpoint, id, schema, cursor, &prefix)?;
+        tree_manifest::emit_tree_directory_chunks(store, &prefix, &mut checkpoint).await?;
+        tree_manifest::validate_root_shape(&checkpoint, id, schema, cursor, &prefix)?;
+    } else {
+        validate_checkpoint(&checkpoint, id, schema, cursor, &prefix)?;
+    }
+    let bytes = encode_manifest_within_limit(&mut checkpoint)?;
+    let key = format!("{prefix}/manifest");
+    let manifest = store.put(&key, Bytes::from(bytes)).await?;
+    checked_reference(&manifest, &key)?;
+    Ok(Some(manifest))
+}
+
+#[cfg(feature = "lexical-search")]
+struct BuiltLexicalShard {
+    archive: TextArchive,
+    members_json: Vec<u8>,
+    doc_count: u64,
+    total_tokens: u64,
+}
+
+#[cfg(feature = "lexical-search")]
+const LEXICAL_SHARD_TARGET_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "lexical-search")]
+fn try_finalize_lexical_shard(
+    built: Result<crate::text::TextIndex>,
+) -> Result<Option<BuiltLexicalShard>> {
+    match built {
+        Ok(index) => {
+            let archive = match index.archive() {
+                Ok(archive) => archive,
+                Err(Error::Capacity(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let members_json = serde_json::to_vec(index.members())?;
+            if members_json.len() > crate::text::MAX_CORPUS_BYTES
+                || members_json.len().div_ceil(MAX_BATCH_BYTES) > MAX_TEXT_CHUNKS
+            {
+                return Ok(None);
+            }
+            Ok(Some(BuiltLexicalShard {
+                archive,
+                members_json,
+                doc_count: index.members().len() as u64,
+                total_tokens: index.total_tokens(),
+            }))
+        }
+        Err(Error::Capacity(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+fn shard_and_build_lexical<V: Clone>(
+    entries: &[(String, V)],
+    est_bytes: impl Fn(&str, &V) -> usize,
+    build_one: &impl Fn(&BTreeMap<String, V>) -> Result<crate::text::TextIndex>,
+) -> Result<Vec<BuiltLexicalShard>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    while start < entries.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < entries.len() && end - start < crate::text::MAX_CORPUS_RECORDS {
+            let item_bytes = est_bytes(&entries[end].0, &entries[end].1);
+            if end > start && bytes.saturating_add(item_bytes) > LEXICAL_SHARD_TARGET_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(item_bytes);
+            end += 1;
+        }
+        slices.push(&entries[start..end]);
+        start = end;
+    }
+
+    let mut shards = Vec::with_capacity(slices.len());
+    let mut pending: Vec<&[(String, V)]> = slices.into_iter().rev().collect();
+    while let Some(cur) = pending.pop() {
+        let map: BTreeMap<String, V> = cur.iter().cloned().collect();
+        if let Some(built) = try_finalize_lexical_shard(build_one(&map))? {
+            if shards.len() >= s3v_format::layout::MAX_LEXICAL_PACK_SHARDS {
+                return Ok(Vec::new());
+            }
+            shards.push(built);
+        } else if cur.len() <= 1 {
+            return Ok(Vec::new());
+        } else {
+            let mid = cur.len() / 2;
+            pending.push(&cur[mid..]);
+            pending.push(&cur[..mid]);
+        }
+    }
+    Ok(shards)
+}
+
+#[cfg(feature = "lexical-search")]
+async fn upload_lexical_shard(
+    store: &dyn BlobStore,
+    prefix: &str,
+    lexical_subdir: &str,
+    built: BuiltLexicalShard,
+) -> Result<LexicalCheckpointPack> {
+    enum UploadSlot {
+        Member(usize),
+        FileChunk(usize, usize),
+    }
+
+    let BuiltLexicalShard {
+        archive,
+        members_json,
+        doc_count,
+        total_tokens,
+    } = built;
+    let total_members_bytes = members_json.len() as u64;
+    let total_members_sha = checksum(&members_json);
+    let member_chunks_count = members_json.len().div_ceil(MAX_BATCH_BYTES);
+    let mut file_meta = Vec::with_capacity(archive.files.len());
+    let mut file_chunk_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(archive.files.len());
+    let mut upload_tasks = Vec::new();
+    for (chunk_idx, chunk) in members_json.chunks(MAX_BATCH_BYTES).enumerate() {
+        let key = if chunk_idx == 0 {
+            format!("{prefix}/{lexical_subdir}/members")
+        } else {
+            format!("{prefix}/{lexical_subdir}/members/{chunk_idx}")
+        };
+        upload_tasks.push((
+            UploadSlot::Member(chunk_idx),
+            key,
+            Bytes::copy_from_slice(chunk),
+        ));
+    }
+    for (file_number, file) in archive.files.into_iter().enumerate() {
+        let chunk_count = file.bytes.len().div_ceil(MAX_BATCH_BYTES).max(1);
+        file_chunk_slots.push(vec![None; chunk_count]);
+        let sha = checksum(&file.bytes);
+        let byte_len = file.bytes.len() as u64;
+        if file.bytes.is_empty() {
+            file_chunk_slots[file_number] = Vec::new();
+        } else {
+            for (chunk, payload) in file.bytes.chunks(MAX_BATCH_BYTES).enumerate() {
+                let key = format!("{prefix}/{lexical_subdir}/files/{file_number}/{chunk}");
+                upload_tasks.push((
+                    UploadSlot::FileChunk(file_number, chunk),
+                    key,
+                    Bytes::copy_from_slice(payload),
+                ));
+            }
+        }
+        file_meta.push((file.name, byte_len, sha));
+    }
+
+    let mut uploaded = Vec::with_capacity(upload_tasks.len());
+    let mut in_flight = FuturesUnordered::new();
+    for (slot, key, payload) in upload_tasks {
+        if in_flight.len() >= super::LEXICAL_UPLOAD_CONCURRENCY {
+            let done = in_flight
+                .next()
+                .await
+                .expect("bounded upload queue non-empty")?;
+            uploaded.push(done);
+        }
+        in_flight.push(async move {
+            let reference = store.put(&key, payload).await?;
+            checked_reference(&reference, &key)?;
+            Ok::<_, Error>((slot, reference))
+        });
+    }
+    while let Some(done) = in_flight.next().await {
+        uploaded.push(done?);
+    }
+
+    let mut member_slots: Vec<Option<ObjectRef>> = vec![None; member_chunks_count];
+    for (slot, reference) in uploaded {
+        match slot {
+            UploadSlot::Member(idx) => member_slots[idx] = Some(reference),
+            UploadSlot::FileChunk(fi, ci) => file_chunk_slots[fi][ci] = Some(reference),
+        }
+    }
+    let mut member_iter = member_slots
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| Error::Dependency("missing uploaded member chunk".into())));
+    let members_ref = member_iter
+        .next()
+        .transpose()?
+        .ok_or_else(|| Error::Dependency("missing primary lexical member chunk".into()))?;
+    let members_extra_chunks: Vec<ObjectRef> = member_iter.collect::<Result<_>>()?;
+    let (members_bytes, members_sha256) = if members_extra_chunks.is_empty() {
+        (None, None)
+    } else {
+        (Some(total_members_bytes), Some(total_members_sha))
+    };
+    let files = file_meta
+        .into_iter()
+        .zip(file_chunk_slots)
+        .map(|((name, bytes, sha256), chunks)| {
+            let chunks = chunks
+                .into_iter()
+                .map(|slot| {
+                    slot.ok_or_else(|| {
+                        Error::Dependency("missing uploaded lexical file chunk".into())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(FileRef {
+                name,
+                chunks,
+                bytes,
+                sha256,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(LexicalCheckpointPack {
+        files,
+        members: members_ref,
+        members_extra_chunks,
+        members_bytes,
+        members_sha256,
+        doc_count,
+        total_tokens,
+    })
+}
+
+#[cfg(test)]
+#[path = "vector_only/budget_tests.rs"]
+mod budget_tests;
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use crate::{
+        metrics::Metrics,
+        model::{Document, Metric, Snapshot},
+        storage::ObjectStoreBlob,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::sync::Barrier;
+
+    struct BarrierPageStore {
+        inner: ObjectStoreBlob,
+        barrier: Arc<Barrier>,
+        fail_key_suffix: Option<String>,
+        record_puts: AtomicUsize,
+        gated_once: AtomicBool,
+    }
+
+    impl BarrierPageStore {
+        fn new(barrier_parties: usize, fail_key_suffix: Option<&str>) -> Self {
+            Self {
+                inner: ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new())),
+                barrier: Arc::new(Barrier::new(barrier_parties)),
+                fail_key_suffix: fail_key_suffix.map(str::to_owned),
+                record_puts: AtomicUsize::new(0),
+                gated_once: AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for BarrierPageStore {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+            if key.contains("/packed-records/") {
+                let count = self.record_puts.fetch_add(1, Ordering::SeqCst);
+                if count < 2
+                    && !self.gated_once.load(Ordering::SeqCst)
+                    && self.barrier.wait().await.is_leader()
+                {
+                    self.gated_once.store(true, Ordering::SeqCst);
+                }
+                if self
+                    .fail_key_suffix
+                    .as_ref()
+                    .is_some_and(|suffix| key.ends_with(suffix))
+                {
+                    return Err(Error::Dependency("synthetic record upload failure".into()));
+                }
+            }
+            self.inner.put(key, bytes).await
+        }
+
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            self.inner.get(reference).await
+        }
+    }
+
+    fn multi_page_records(count: usize) -> BTreeMap<String, VersionedDocument> {
+        (0..count)
+            .map(|sequence| {
+                let key = format!("key_{sequence:03}");
+                (
+                    key.clone(),
+                    VersionedDocument {
+                        sequence: (sequence + 1) as u64,
+                        document: Document {
+                            key,
+                            vector: vec![1.0],
+                            text: Some("p".repeat(60 * 1024)),
+                            metadata: BTreeMap::new(),
+                        },
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn record_page_uploads_run_concurrently_and_preserve_manifest_order() {
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 1,
+            metric: Metric::Euclidean,
+        };
+        let records = multi_page_records(32);
+        let snapshot = Snapshot {
+            schema: schema.clone(),
+            cursor: records.len() as u64,
+            wal_floor: 0,
+            manifest: None,
+            slot_cut: None,
+            wal: vec![],
+        };
+        let budget =
+            BuildPageBudget::new(DEFAULT_PAGE_BUDGET_BYTES, Arc::new(Metrics::default())).unwrap();
+        let store = BarrierPageStore::new(2, None);
+
+        let manifest_ref = tokio::time::timeout(
+            Duration::from_secs(5),
+            save_vector_checkpoint(
+                &store,
+                &id,
+                &snapshot,
+                &BTreeSet::new(),
+                records,
+                &budget,
+                None,
+            ),
+        )
+        .await
+        .expect("two record page uploads must reach the barrier concurrently")
+        .unwrap()
+        .unwrap();
+
+        let manifest = read_manifest(&store, &id, &schema, snapshot.cursor, &manifest_ref)
+            .await
+            .unwrap();
+        assert!(manifest.records_pages.len() >= 2);
+        for (ordinal, page_ref) in manifest.records_pages.iter().enumerate() {
+            assert!(
+                page_ref
+                    .key
+                    .ends_with(&format!("/packed-records/{ordinal}")),
+                "manifest order mismatch at {ordinal}: {}",
+                page_ref.key
+            );
+        }
+        assert_eq!(budget.available_bytes() as u64, budget.capacity_bytes());
+    }
+
+    #[tokio::test]
+    async fn record_page_upload_error_propagates_and_releases_page_reservations() {
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 1,
+            metric: Metric::Euclidean,
+        };
+        let records = multi_page_records(32);
+        let snapshot = Snapshot {
+            schema,
+            cursor: records.len() as u64,
+            wal_floor: 0,
+            manifest: None,
+            slot_cut: None,
+            wal: vec![],
+        };
+        let budget =
+            BuildPageBudget::new(DEFAULT_PAGE_BUDGET_BYTES, Arc::new(Metrics::default())).unwrap();
+        let store = BarrierPageStore::new(2, Some("/packed-records/1"));
+
+        let err = save_vector_checkpoint(
+            &store,
+            &id,
+            &snapshot,
+            &BTreeSet::new(),
+            records,
+            &budget,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Dependency(ref msg) if msg == "synthetic record upload failure")
+        );
+        assert_eq!(budget.available_bytes() as u64, budget.capacity_bytes());
+    }
+
+    #[test]
+    fn strip_optional_manifest_hints_clears_both_filter_bits_and_cluster_filter_hints() {
+        use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
+
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 1,
+            metric: Metric::Euclidean,
+        };
+        let hints = ClusterFilterHints {
+            row_count: 2,
+            fields: BTreeMap::from([(
+                "k".repeat(256),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 2,
+                    min_number: Some(serde_json::Number::from(1)),
+                    max_number: Some(serde_json::Number::from(10)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let mut range = s3v_format::checkpoint::RecordPageRange::new("a".into(), "b".into(), 2);
+        let filter_doc = VersionedDocument {
+            sequence: 1,
+            document: crate::model::Document {
+                key: "a".into(),
+                vector: vec![0.0],
+                metadata: std::collections::BTreeMap::from([(
+                    "tag".into(),
+                    serde_json::json!("alpha"),
+                )]),
+                text: None,
+            },
+        };
+        range.set_filter_bits(Some(s3v_format::checkpoint::PageFilter::from_records([
+            &filter_doc,
+        ])));
+        assert!(range.filter_bits().is_some());
+        let mut checkpoint = Checkpoint {
+            format_version: FORMAT_VERSION,
+            index: id,
+            schema,
+            indexed_through: 2,
+            records_pages: vec![],
+            record_page_ranges: Some(vec![range]),
+            page_watermarks: None,
+            text_files: vec![],
+            centroids: Some(vec![centroid_blocks::Cluster {
+                center: vec![0.0],
+                pages: vec![],
+                encoding: None,
+                rerank_pages: vec![],
+                filter_terms: None,
+                filter_hints: Some(hints),
+            }]),
+            scaled_flat: None,
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        assert!(
+            serde_json::to_string(&checkpoint)
+                .unwrap()
+                .contains("filter_hints")
+        );
+        strip_optional_manifest_hints(&mut checkpoint);
+        assert!(
+            checkpoint.record_page_ranges.as_ref().unwrap()[0]
+                .filter_bits()
+                .is_none()
+        );
+        assert!(
+            checkpoint.centroids.as_ref().unwrap()[0]
+                .filter_hints
+                .is_none()
+        );
+        let json = serde_json::to_string(&checkpoint).unwrap();
+        assert!(!json.contains("filter_hints"));
+    }
+}

@@ -1,0 +1,954 @@
+//! Core storage-backed vector engine and snapshot orchestration.
+#[cfg(feature = "lexical-search")]
+use crate::text::{HybridHit, TextHit};
+use crate::{
+    Error, Result, checkpoint,
+    metadata::Metadata,
+    metrics::{Metrics, Operation},
+    model::*,
+    query::{self, Filter, SearchHit},
+    storage::BlobStore,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use snapshots::{EventualSnapshotFlights, LinearizableCoalescer};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+use text_cache::TenantEvictionEpochs;
+#[cfg(feature = "lexical-search")]
+use text_cache::{BaseTextIndexCacheKey, TextIndexCache, TextIndexCacheKey};
+use tokio::sync::Semaphore;
+
+mod flat_training;
+mod maintenance;
+mod prewarm;
+pub use flat_training::{FlatCutTrainingOptions, FlatPosting, FlatTrainingReport};
+use prewarm::PrewarmLifecycle;
+
+mod read;
+pub(crate) use read::VectorReadStage;
+mod snapshots;
+mod text_cache;
+
+pub const DEFAULT_EVENTUAL_MAX_STALENESS_MS: u64 = 2_000;
+pub const MIN_EVENTUAL_MAX_STALENESS_MS: u64 = 100;
+pub const MAX_EVENTUAL_MAX_STALENESS_MS: u64 = 30_000;
+const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadConsistency {
+    #[default]
+    Strong,
+    Eventual {
+        max_staleness_ms: u64,
+    },
+}
+
+pub fn validate_read_consistency(consistency: ReadConsistency) -> Result<()> {
+    if let ReadConsistency::Eventual { max_staleness_ms } = consistency
+        && !(MIN_EVENTUAL_MAX_STALENESS_MS..=MAX_EVENTUAL_MAX_STALENESS_MS)
+            .contains(&max_staleness_ms)
+    {
+        return Err(Error::Invalid(
+            "max_staleness_ms must be between 100 and 30000".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Server-side controls for qualifying vector query routes on the same cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilteredQueryRoute {
+    /// Keep the existing ANN-first dispatch and exact fallbacks.
+    #[default]
+    AnnFirst,
+    /// Require the packed exact reader.
+    Exact,
+    /// Require ANN with the configured probe setting.
+    Ann,
+    /// Compare packed and ANN work estimates for filtered requests.
+    Planner,
+}
+
+#[cfg(test)]
+mod ann_query_workspace_tests;
+#[cfg(test)]
+mod decoded_value_tests;
+
+#[cfg(feature = "lexical-search")]
+mod text_search;
+mod write;
+
+const PROACTIVE_COMPACTION_WAL_BATCHES: usize = 192;
+const PROACTIVE_WAL_DEBT_BYTES_PER_BATCH: u64 = 64 * 1024;
+const PROACTIVE_WAL_UNINDEXED_BYTES: u64 = MAX_TAIL_BYTES / 4;
+const PROACTIVE_WAL_AGE_DEBT_SECS: u64 = 15;
+
+/// Trusted application boundary. A network gateway must authenticate before constructing this.
+#[derive(Clone)]
+pub struct Principal {
+    tenant: String,
+}
+impl Principal {
+    pub fn local(tenant: String) -> Result<Self> {
+        query::validate_id(&IndexId {
+            tenant: tenant.clone(),
+            index: "validation".into(),
+        })?;
+        Ok(Self { tenant })
+    }
+    /// Authenticated tenant used by gateway catalog resolution.
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+    fn authorize(&self, id: &IndexId) -> Result<()> {
+        if self.tenant != id.tenant {
+            return Err(Error::Unauthorized);
+        }
+        query::validate_id(id)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReadResult {
+    pub cursor: u64,
+    pub records: BTreeMap<String, VersionedDocument>,
+}
+#[derive(Serialize)]
+pub struct SearchResult {
+    pub cursor: u64,
+    pub hits: Vec<SearchHit>,
+}
+
+#[cfg(feature = "lexical-search")]
+#[derive(Serialize)]
+pub struct TextSearchResult {
+    pub cursor: u64,
+    pub hits: Vec<TextHit>,
+}
+#[cfg(feature = "lexical-search")]
+#[derive(Serialize)]
+pub struct HybridSearchResult {
+    pub cursor: u64,
+    pub hits: Vec<HybridHit>,
+}
+
+#[derive(Default, Serialize)]
+pub struct WorkerTick {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<ResourceCleanup>,
+    pub job_id: Option<String>,
+    pub manifest: Option<ManifestRef>,
+    pub busy: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResourceCleanup {
+    pub completed: bool,
+    pub remaining_wal_batches: usize,
+    pub remaining_generations: usize,
+    pub pending_tickets: usize,
+    pub protected_pins: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EngineLimits {
+    pub operations: usize,
+    pub cpu_tasks: usize,
+    pub background_operations: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CheckpointCadence {
+    pub min_batches: usize,
+    pub flush: bool,
+}
+impl EngineLimits {
+    pub(crate) const MAX_OPERATIONS: usize = 1_024;
+}
+
+impl Default for EngineLimits {
+    fn default() -> Self {
+        Self {
+            operations: 16,
+            cpu_tasks: 16,
+            background_operations: 2,
+        }
+    }
+}
+
+type DeferredFailures = std::sync::Mutex<lru::LruCache<IndexId, (JobToken, JobFailure)>>;
+
+pub struct Engine {
+    deferred_failures: Option<DeferredFailures>,
+    reconcile_unconfirmed_jobs: bool,
+    pub(crate) reuse_publication_base: bool,
+    reuse_writer_schema: bool,
+    metadata: Arc<dyn Metadata>,
+    blobs: Arc<dyn BlobStore>,
+    operations: Semaphore,
+    max_operations: usize,
+    background: Arc<Semaphore>,
+    cpu: Arc<Semaphore>,
+    background_cpu: Arc<Semaphore>,
+    cpu_tasks: usize,
+    page_budget: checkpoint::BuildPageBudget,
+    centroid_training_budget: checkpoint::BuildCentroidTrainingBudget,
+    decoded_wal_batch_budget: query::snapshot::SharedWalBatchBudget,
+    #[cfg(test)]
+    query_wal_batch_budget: Option<query::snapshot::SharedWalBatchBudget>,
+    decoded_value_budget: Option<Arc<query::snapshot::SharedDecodedValueBudget>>,
+    ann_query_workspace_budget: Option<Arc<query::snapshot::SharedAnnQueryWorkspaceBudget>>,
+    compact_workspace_budget: query::snapshot::SharedCompactWorkspaceBudget,
+    centroid_page_scratch_budget: Option<query::snapshot::SharedCentroidPageScratchBudget>,
+    metrics: Arc<Metrics>,
+    compaction_worker_claims: bool,
+    wal_ticket_priority: bool,
+    bounded_wal_retirement: bool,
+    delegated_maintenance: std::collections::BTreeSet<IndexId>,
+    checkpoint_cache: Option<query::snapshot::SnapshotCache>,
+    eventual_snapshot_cache:
+        std::sync::Mutex<lru::LruCache<IndexId, (std::time::Instant, Snapshot)>>,
+    eventual_snapshot_flights: EventualSnapshotFlights,
+    strong_snapshot_coalescer: LinearizableCoalescer<Snapshot>,
+    strong_open_coalescer: LinearizableCoalescer<bool>,
+    wal_debt_first_seen: std::sync::Mutex<lru::LruCache<IndexId, (u64, tokio::time::Instant)>>,
+    ram_cache_enabled: bool,
+    prewarm_on_publish: bool,
+    prewarm_tracker: PrewarmLifecycle,
+    eviction_epochs: TenantEvictionEpochs,
+    #[cfg(feature = "lexical-search")]
+    text_index_cache: TextIndexCache<TextIndexCacheKey>,
+    #[cfg(feature = "lexical-search")]
+    base_text_index_cache: TextIndexCache<BaseTextIndexCacheKey>,
+    #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+    lexical_cache_dir: Option<std::path::PathBuf>,
+    per_tenant_cache_budget: Option<usize>,
+    centroid_probes: usize,
+    filtered_query_route: FilteredQueryRoute,
+    scaled_centroid_probe_cap: usize,
+    build_centroid_blocks: bool,
+    scaled_flat_centroids: Option<FlatCutTrainingOptions>,
+    scaled_posting_reuse: bool,
+    hierarchical_ivf: Option<s3v_index::HierarchicalTrainingOptions>,
+    hierarchical_l0_probes: usize,
+    max_l1_delta_segments: usize,
+    checkpoint_spill_dir: Option<std::path::PathBuf>,
+    compact_encoding: Option<checkpoint::CompactEncoding>,
+    centroid_local_rerank: bool,
+    candidate_bundle_profile: Option<checkpoint::BundleProfile>,
+    compact_rerank: Option<usize>,
+    reuse_checkpoint_pages: bool,
+    vector_only_checkpoints: bool,
+    tree_manifest: bool,
+    #[cfg(test)]
+    pub(crate) posting_pending_wait: Duration,
+    snapshot_pending_wait: Duration,
+    checkpoint_build_pending_wait: Duration,
+    materialized_read_cpu_wait: Duration,
+    retirement_delete_batch: usize,
+    retirement_delete_concurrency: usize,
+}
+impl Engine {
+    pub fn new(metadata: Arc<dyn Metadata>, blobs: Arc<dyn BlobStore>) -> Self {
+        Self::with_metrics(metadata, blobs, Arc::new(Metrics::default()))
+    }
+    pub fn with_metrics(
+        metadata: Arc<dyn Metadata>,
+        blobs: Arc<dyn BlobStore>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self::with_limits_and_metrics(metadata, blobs, EngineLimits::default(), metrics)
+            .expect("default engine limits are valid")
+    }
+    pub fn with_limits(
+        metadata: Arc<dyn Metadata>,
+        blobs: Arc<dyn BlobStore>,
+        limits: EngineLimits,
+    ) -> Result<Self> {
+        Self::with_limits_and_metrics(metadata, blobs, limits, Arc::new(Metrics::default()))
+    }
+    pub fn with_limits_and_metrics(
+        metadata: Arc<dyn Metadata>,
+        blobs: Arc<dyn BlobStore>,
+        limits: EngineLimits,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
+        if !(1..=EngineLimits::MAX_OPERATIONS).contains(&limits.operations)
+            || !(1..=256).contains(&limits.cpu_tasks)
+            || !(1..=256).contains(&limits.background_operations)
+            || limits.background_operations > limits.operations
+            || limits.background_operations > limits.cpu_tasks
+        {
+            return Err(Error::Invalid(
+                "engine limits out of bounds; background limit cannot exceed operation or CPU limits"
+                    .into(),
+            ));
+        }
+        let blobs = crate::storage::deletion_guard::with_guard(&metadata, blobs);
+        let cpu = Arc::new(Semaphore::new(limits.cpu_tasks));
+        let eviction_epochs = TenantEvictionEpochs::new();
+        Ok(Self {
+            metadata,
+            blobs,
+            operations: Semaphore::new(limits.operations),
+            max_operations: limits.operations,
+            deferred_failures: None,
+            reconcile_unconfirmed_jobs: false,
+            reuse_publication_base: false,
+            reuse_writer_schema: false,
+            background: Arc::new(Semaphore::new(limits.background_operations)),
+            background_cpu: cpu.clone(),
+            cpu,
+            cpu_tasks: limits.cpu_tasks,
+            page_budget: checkpoint::BuildPageBudget::new(
+                checkpoint::DEFAULT_PAGE_BUDGET_BYTES,
+                metrics.clone(),
+            )
+            .expect("default canonical page budget is valid"),
+            centroid_training_budget: checkpoint::BuildCentroidTrainingBudget::new(
+                checkpoint::DEFAULT_TRAINING_BUDGET_BYTES,
+                metrics.clone(),
+            )
+            .expect("default centroid training budget is valid"),
+            decoded_wal_batch_budget: query::snapshot::decoded_wal_batch_budget(
+                query::snapshot::DEFAULT_WAL_BATCH_BUDGET_BYTES as u64,
+                metrics.clone(),
+            )
+            .expect("default decoded WAL batch budget is valid"),
+            #[cfg(test)]
+            query_wal_batch_budget: None,
+            decoded_value_budget: None,
+            ann_query_workspace_budget: None,
+            compact_workspace_budget: query::snapshot::compact_workspace_budget(
+                query::snapshot::DEFAULT_COMPACT_WORKSPACE_BYTES as u64,
+                metrics.clone(),
+            )
+            .expect("default compact ANN workspace budget is valid"),
+            centroid_page_scratch_budget: None,
+            metrics,
+            compaction_worker_claims: false,
+            wal_ticket_priority: false,
+            bounded_wal_retirement: false,
+            delegated_maintenance: Default::default(),
+            checkpoint_cache: None,
+            eventual_snapshot_cache: std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
+                    .expect("eventual snapshot cache entry cap must be non-zero"),
+            )),
+            eventual_snapshot_flights: std::sync::Mutex::new(HashMap::new()),
+            strong_snapshot_coalescer: LinearizableCoalescer::default(),
+            strong_open_coalescer: LinearizableCoalescer::default(),
+            wal_debt_first_seen: std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
+                    .expect("wal debt cache entry cap must be non-zero"),
+            )),
+            ram_cache_enabled: false,
+            prewarm_on_publish: true,
+            prewarm_tracker: PrewarmLifecycle::default(),
+            #[cfg(feature = "lexical-search")]
+            text_index_cache: TextIndexCache::with_epochs(eviction_epochs.clone()),
+            #[cfg(feature = "lexical-search")]
+            base_text_index_cache: TextIndexCache::with_epochs(eviction_epochs.clone()),
+            eviction_epochs,
+            lexical_cache_dir: None,
+            per_tenant_cache_budget: None,
+            centroid_probes: 0,
+            filtered_query_route: FilteredQueryRoute::default(),
+            scaled_centroid_probe_cap: s3v_index::MAX_CLUSTERS,
+            build_centroid_blocks: false,
+            scaled_flat_centroids: None,
+            scaled_posting_reuse: false,
+            hierarchical_ivf: None,
+            hierarchical_l0_probes: s3v_query::snapshot::DEFAULT_HIERARCHICAL_L0_PROBES,
+            max_l1_delta_segments: 8,
+            checkpoint_spill_dir: None,
+            compact_encoding: None,
+            centroid_local_rerank: false,
+            candidate_bundle_profile: None,
+            compact_rerank: None,
+            reuse_checkpoint_pages: false,
+            vector_only_checkpoints: false,
+            tree_manifest: false,
+            #[cfg(test)]
+            posting_pending_wait: Duration::ZERO,
+            snapshot_pending_wait: Duration::ZERO,
+            checkpoint_build_pending_wait: Duration::ZERO,
+            materialized_read_cpu_wait: Duration::ZERO,
+            retirement_delete_batch: 16,
+            retirement_delete_concurrency: 1,
+        })
+    }
+    /// Use the process CPU owner supplied by composition rather than a
+    /// component-local pool. `EngineLimits::cpu_tasks` must describe that owner.
+    pub fn with_shared_cpu(mut self, cpu: Arc<Semaphore>) -> Self {
+        if Arc::ptr_eq(&self.background_cpu, &self.cpu) {
+            self.background_cpu = cpu.clone();
+        }
+        self.cpu = cpu;
+        self
+    }
+
+    /// Isolate background checkpoint CPU work (centroid training and lexical archive
+    /// builds) onto its own bounded semaphore so compaction never exhausts foreground permits.
+    pub fn with_background_cpu_budget(mut self, cpu: Arc<Semaphore>) -> Self {
+        self.background_cpu = cpu;
+        self
+    }
+
+    /// Stage and reuse unpacked content-addressed lexical packs on local disk via
+    /// read-only OS-page-cache `DiskDirectory`, falling back to `RamDirectory` when unset.
+    pub fn with_lexical_cache_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.lexical_cache_dir = Some(dir.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_owner(&self) -> &Arc<Semaphore> {
+        &self.cpu
+    }
+
+    pub fn with_publication_base_reuse(mut self) -> Self {
+        self.reuse_publication_base = true;
+        self.reuse_writer_schema = true;
+        self
+    }
+
+    pub fn with_publication_writer_schema(mut self, enabled: bool) -> Self {
+        self.reuse_writer_schema = enabled;
+        self
+    }
+
+    pub fn with_tree_manifest(mut self, enabled: bool) -> Self {
+        self.tree_manifest = enabled;
+        self
+    }
+
+    pub fn with_hierarchical_ivf(
+        mut self,
+        options: s3v_index::HierarchicalTrainingOptions,
+    ) -> Result<Self> {
+        options.validate()?;
+        if self.scaled_flat_centroids.is_some() {
+            return Err(Error::Invalid(
+                "hierarchical IVF cannot be combined with scaled flat centroids".into(),
+            ));
+        }
+        self.vector_only_checkpoints = true;
+        self.build_centroid_blocks = true;
+        self.tree_manifest = true;
+        self.hierarchical_ivf = Some(options);
+        Ok(self)
+    }
+
+    pub fn with_hierarchical_l0_probes(mut self, l0_probes: usize) -> Result<Self> {
+        if !(1..=64).contains(&l0_probes) {
+            return Err(Error::Invalid(
+                "hierarchical L0 probes must be between 1 and 64".into(),
+            ));
+        }
+        self.hierarchical_l0_probes = l0_probes;
+        Ok(self)
+    }
+
+    pub fn with_checkpoint_spill_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.checkpoint_spill_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_max_l1_delta_segments(mut self, max_segments: usize) -> Result<Self> {
+        if max_segments > s3v_format::layout::MAX_L1_DELTA_SEGMENTS {
+            return Err(Error::Invalid(format!(
+                "max_l1_delta_segments must be 0..={}",
+                s3v_format::layout::MAX_L1_DELTA_SEGMENTS
+            )));
+        }
+        self.max_l1_delta_segments = max_segments;
+        Ok(self)
+    }
+
+    pub fn with_rabitq_compact_candidates(self, rerank: Option<usize>, local_rerank: bool) -> Self {
+        self.with_compact_candidates(
+            Some(checkpoint::CompactEncoding::RaBitQ),
+            rerank,
+            local_rerank,
+            None,
+        )
+    }
+
+    pub(crate) fn with_checkpoint_page_budget(mut self, bytes: u64) -> Result<Self> {
+        if self.page_budget.available_bytes() as u64 != self.page_budget.capacity_bytes() {
+            return Err(Error::Invalid(
+                "canonical page budget replacement has live reservations".into(),
+            ));
+        }
+        self.page_budget = checkpoint::BuildPageBudget::new(bytes, self.metrics.clone())?;
+        Ok(self)
+    }
+
+    pub fn with_centroid_training_budget(mut self, bytes: u64) -> Result<Self> {
+        if self.centroid_training_budget.available_bytes() as u64
+            != self.centroid_training_budget.capacity_bytes()
+        {
+            return Err(Error::Invalid(
+                "centroid training budget replacement has live reservations".into(),
+            ));
+        }
+        self.centroid_training_budget =
+            checkpoint::BuildCentroidTrainingBudget::new(bytes, self.metrics.clone())?;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn centroid_training_budget(&self) -> &checkpoint::BuildCentroidTrainingBudget {
+        &self.centroid_training_budget
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_page_budget(&self) -> &checkpoint::BuildPageBudget {
+        &self.page_budget
+    }
+
+    pub(crate) fn with_compact_workspace_budget(mut self, bytes: u64) -> Result<Self> {
+        if self.ann_query_workspace_is_shared() {
+            return Err(Error::Invalid(
+                "shared ANN query workspace budgets must replace compact workspace and centroid-page scratch owners together".into(),
+            ));
+        }
+        if self.compact_workspace_budget.reserved_bytes() != 0 {
+            return Err(Error::Invalid(
+                "compact ANN workspace budget replacement has live reservations".into(),
+            ));
+        }
+        self.compact_workspace_budget =
+            query::snapshot::compact_workspace_budget(bytes, self.metrics.clone())?;
+        Ok(self)
+    }
+
+    /// Select one logical owner for compact ANN workspace and retained
+    /// centroid-page scratch. Both facades must be reattached only after all
+    /// actual reservations have drained. No outer operation permit is added.
+    pub(crate) fn blobs(&self) -> &dyn BlobStore {
+        self.blobs.as_ref()
+    }
+
+    pub(crate) fn max_operations(&self) -> usize {
+        self.max_operations
+    }
+
+    pub(crate) fn with_shared_ann_query_workspace_budget(mut self, bytes: usize) -> Result<Self> {
+        if self.ann_query_workspace_bytes_are_live() {
+            return Err(Error::Invalid(
+                "ANN query workspace budget replacement has live reservations".into(),
+            ));
+        }
+        let (owner, compact) =
+            query::snapshot::shared_ann_query_workspace_budget(bytes, self.metrics.clone())?;
+        let scratch = if let Some(cache) = &mut self.checkpoint_cache {
+            cache.set_shared_ann_query_workspace_budget(owner.clone(), self.metrics.clone())?;
+            cache.centroid_page_scratch_budget().clone()
+        } else {
+            query::snapshot::shared_ann_query_workspace_scratch_budget(
+                owner.clone(),
+                self.metrics.clone(),
+            )
+        };
+        self.compact_workspace_budget = compact;
+        // Retain the shared scratch facade even without a cache. A subsequent
+        // cache must not silently construct a new independent owner.
+        self.centroid_page_scratch_budget = Some(scratch);
+        self.ann_query_workspace_budget = Some(owner.clone());
+        self.metrics.set_ann_query_workspace_budget(owner);
+        Ok(self)
+    }
+
+    fn ann_query_workspace_is_shared(&self) -> bool {
+        self.ann_query_workspace_budget.is_some()
+            || self.compact_workspace_budget.has_shared_budget()
+            || self
+                .centroid_page_scratch_budget
+                .as_ref()
+                .is_some_and(query::snapshot::SharedCentroidPageScratchBudget::has_shared_budget)
+            || self
+                .checkpoint_cache
+                .as_ref()
+                .is_some_and(|cache| cache.centroid_page_scratch_budget().has_shared_budget())
+    }
+
+    fn ann_query_workspace_bytes_are_live(&self) -> bool {
+        if self
+            .ann_query_workspace_budget
+            .as_ref()
+            .is_some_and(|owner| owner.reserved_bytes() != 0)
+        {
+            return true;
+        }
+        self.compact_workspace_budget.reserved_bytes() != 0
+            || self
+                .centroid_page_scratch_budget
+                .as_ref()
+                .is_some_and(|budget| budget.reserved_bytes() != 0)
+            || self
+                .checkpoint_cache
+                .as_ref()
+                .is_some_and(|cache| cache.centroid_page_scratch_budget().reserved_bytes() != 0)
+    }
+
+    pub(crate) fn with_materialized_read_cpu_wait(mut self, wait: Duration) -> Self {
+        self.materialized_read_cpu_wait = wait;
+        self
+    }
+
+    pub(crate) fn with_snapshot_pending_wait(mut self, wait: Duration) -> Self {
+        self.snapshot_pending_wait = wait;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_checkpoint_build_pending_wait(mut self, wait: Duration) -> Self {
+        self.checkpoint_build_pending_wait = wait;
+        self
+    }
+
+    pub(crate) fn with_wal_fetch_width(mut self, width: usize) -> Result<Self> {
+        self.decoded_wal_batch_budget = self.decoded_wal_batch_budget.with_fetch_width(width)?;
+        Ok(self)
+    }
+
+    pub(crate) fn with_decoded_wal_batch_budget(mut self, bytes: u64) -> Result<Self> {
+        if self.decoded_wal_batch_budget.has_shared_budget() {
+            return Err(Error::Invalid(
+                "shared decoded budgets must replace WAL and centroid-page owners together".into(),
+            ));
+        }
+        if self.decoded_wal_batch_budget.reserved_bytes() != 0 {
+            return Err(Error::Invalid(
+                "decoded WAL batch budget replacement has live values".into(),
+            ));
+        }
+        self.decoded_wal_batch_budget =
+            query::snapshot::decoded_wal_batch_budget(bytes, self.metrics.clone())?;
+        Ok(self)
+    }
+
+    /// Select one logical owner for both fresh decoded value classes. Existing
+    /// values of either type must first drain, and both facades are replaced
+    /// during this consumed-Engine composition. No operation-level outer permit
+    /// is introduced, and no authority or cache identity is changed.
+    pub(crate) fn with_shared_decoded_value_budget(mut self, bytes: usize) -> Result<Self> {
+        if self.decoded_value_bytes_are_live() {
+            return Err(Error::Invalid(
+                "decoded value budget replacement has live values".into(),
+            ));
+        }
+        let (owner, wal) =
+            query::snapshot::shared_decoded_value_budget(bytes, self.metrics.clone())?;
+        if let Some(cache) = &mut self.checkpoint_cache {
+            cache.set_shared_decoded_value_budget(owner.clone(), self.metrics.clone())?;
+        }
+        self.decoded_wal_batch_budget = wal;
+        self.decoded_value_budget = Some(owner.clone());
+        self.metrics.set_decoded_value_budget(owner);
+        Ok(self)
+    }
+
+    fn decoded_value_bytes_are_live(&self) -> bool {
+        if let Some(owner) = &self.decoded_value_budget {
+            return owner.reserved_bytes() != 0;
+        }
+        self.decoded_wal_batch_budget.reserved_bytes() != 0
+            || self
+                .checkpoint_cache
+                .as_ref()
+                .is_some_and(|cache| cache.decoded_centroid_page_budget().reserved_bytes() != 0)
+    }
+
+    fn propagate_shared_decoded_value_budget(&self, cache: &mut query::snapshot::SnapshotCache) {
+        if let Some(owner) = &self.decoded_value_budget {
+            cache
+                .set_shared_decoded_value_budget(owner.clone(), self.metrics.clone())
+                .expect("fresh checkpoint cache must accept the shared decoded-value owner");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_decoded_value_budget(
+        &self,
+    ) -> Option<&Arc<query::snapshot::SharedDecodedValueBudget>> {
+        self.decoded_value_budget.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_wal_batch_budget(&self) -> &query::snapshot::SharedWalBatchBudget {
+        &self.decoded_wal_batch_budget
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compact_workspace_budget(
+        &self,
+    ) -> &query::snapshot::SharedCompactWorkspaceBudget {
+        &self.compact_workspace_budget
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ann_query_workspace_budget(
+        &self,
+    ) -> Option<&Arc<query::snapshot::SharedAnnQueryWorkspaceBudget>> {
+        self.ann_query_workspace_budget.as_ref()
+    }
+}
+
+impl Engine {
+    pub(super) async fn create_index_observed_inner(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        schema: &IndexSchema,
+    ) -> Result<()> {
+        principal.authorize(id)?;
+        query::validate_schema(schema)?;
+        let _permit = self.admit()?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.metadata.create_index(id, schema),
+        )
+        .await
+        .map_err(|_| Error::UnknownOutcome)?
+    }
+    pub(super) async fn claim_writer_observed_inner(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        owner: &str,
+    ) -> Result<WriterToken> {
+        principal.authorize(id)?;
+        query::validate_request_id(owner)?;
+        let _permit = self.admit()?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.metadata.claim_writer(id, owner),
+        )
+        .await
+        .map_err(|_| Error::UnknownOutcome)?
+    }
+}
+
+impl Engine {
+    pub async fn quota_usage(&self, principal: &Principal) -> Result<crate::quota::QuotaUsage> {
+        let _permit = self.admit()?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.metadata.quota_usage(principal.tenant()),
+        )
+        .await
+        .map_err(|_| Error::Dependency("quota inspection deadline exceeded".into()))?
+    }
+
+    pub async fn create_index(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        schema: &IndexSchema,
+    ) -> Result<()> {
+        let observation = self.metrics.start(Operation::CreateIndex);
+        let result = self
+            .create_index_observed_inner(principal, id, schema)
+            .await;
+        observation.finish(&result);
+        result
+    }
+    pub async fn claim_writer(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        owner: &str,
+    ) -> Result<WriterToken> {
+        let observation = self.metrics.start(Operation::ClaimWriter);
+        let result = self.claim_writer_observed_inner(principal, id, owner).await;
+        observation.finish(&result);
+        result
+    }
+    pub async fn assigned_api_writer(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        predecessor: &WriterToken,
+        owner: &str,
+    ) -> Result<WriterToken> {
+        principal.authorize(id)?;
+        let observation = self.metrics.start(Operation::ClaimWriter);
+        let result = async {
+            let _permit = self.admit()?;
+            self.metadata
+                .assigned_api_writer(id, predecessor, owner)
+                .await
+        }
+        .await;
+        observation.finish(&result);
+        result
+    }
+
+    /// Gateway replicas share an explicit owner without repeatedly taking over ingestion.
+    pub async fn ensure_api_writer(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        owner: &str,
+    ) -> Result<WriterToken> {
+        principal.authorize(id)?;
+        query::validate_request_id(owner)?;
+        let observation = self.metrics.start(Operation::ClaimWriter);
+        let result = async {
+            let _permit = self.admit()?;
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                self.metadata.ensure_api_writer(id, owner),
+            )
+            .await
+            .map_err(|_| Error::UnknownOutcome)?
+        }
+        .await;
+        observation.finish(&result);
+        result
+    }
+
+    pub async fn apply(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+    ) -> Result<CommitToken> {
+        self.apply_with_writer_schema(principal, id, writer, request_id, mutations, None)
+            .await
+    }
+
+    async fn apply_with_writer_schema(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        schema: Option<&IndexSchema>,
+    ) -> Result<CommitToken> {
+        let observation = self.metrics.start(Operation::Apply);
+        let result = self
+            .apply_observed_inner(principal, id, writer, request_id, mutations, schema)
+            .await;
+        observation.finish(&result);
+        result
+    }
+    pub async fn read(&self, principal: &Principal, id: &IndexId) -> Result<ReadResult> {
+        let observation = self.metrics.start(Operation::Read);
+        let result = self.read_observed_inner(principal, id).await;
+        observation.finish(&result);
+        result
+    }
+    pub async fn search(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<SearchResult> {
+        let observation = self.metrics.start(Operation::Search);
+        let result = self
+            .search_observed_inner(principal, id, vector, top_k, filter)
+            .await;
+        observation.finish(&result);
+        result
+    }
+    /// Metadata projection and distances come from the same pinned committed snapshot.
+    pub async fn search_documents(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<(SearchResult, BTreeMap<String, VersionedDocument>)> {
+        let (result, documents) = self
+            .search_ranked_documents(principal, id, vector, top_k, filter, None)
+            .await?;
+        Ok((result, Arc::unwrap_or_clone(documents)))
+    }
+
+    pub(crate) async fn query_vector_documents(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        stage: &mut VectorReadStage,
+    ) -> Result<(SearchResult, Arc<BTreeMap<String, VersionedDocument>>)> {
+        self.search_ranked_documents(
+            principal,
+            id,
+            vector,
+            top_k,
+            filter,
+            Some((
+                self.centroid_probes.min(self.scaled_centroid_probe_cap),
+                stage,
+            )),
+        )
+        .await
+    }
+
+    async fn search_ranked_documents(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        api: Option<(usize, &mut VectorReadStage)>,
+    ) -> Result<(SearchResult, Arc<BTreeMap<String, VersionedDocument>>)> {
+        let observation = self.metrics.start(Operation::Search);
+        let result = self
+            .search_documents_inner(principal, id, vector, top_k, filter, api)
+            .await;
+        observation.finish(&result);
+        result
+    }
+
+    pub async fn checkpoint(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        expected_generation: u64,
+    ) -> Result<ManifestRef> {
+        let observation = self.metrics.start(Operation::Checkpoint);
+        let result = self
+            .checkpoint_observed_inner(principal, id, writer, expected_generation)
+            .await;
+        observation.finish(&result);
+        result
+    }
+    pub(super) fn admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("concurrent operations".into()))
+    }
+}
+
+pub fn hex_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod wal_fetch_width_tests;
+
+#[cfg(test)]
+mod checkpoint_worker_tests;
+
+#[cfg(test)]
+mod isolation_and_prewarm_tests;

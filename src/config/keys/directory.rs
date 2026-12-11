@@ -1,0 +1,484 @@
+//! Private, provider-backed tenant profiles for a dynamic serving directory.
+use super::KeyProfile;
+use crate::{
+    Error, Result,
+    config::ProjectedSecretRoot,
+    crypto::{
+        DataKey, EnvelopeCodec, KeyContext, KeyManager, SecretKey, TenantChangeHook,
+        TenantKeyProvider, WrappedKey,
+    },
+};
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use tokio::{sync::Semaphore, time::Instant};
+
+const MAX_CACHED_PROFILES: usize = 32;
+const MAX_CACHED_PROFILE_BYTES: usize = 4 * super::MAX_PRIVATE_PROFILE_BYTES;
+const MAX_STALE_FINGERPRINTS: usize = MAX_CACHED_PROFILES * 4;
+const PROFILE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedProfile {
+    keys: Arc<dyn KeyManager>,
+    expires: Instant,
+    last_used: Instant,
+    profile_bytes: usize,
+    fingerprint: [u8; 32],
+}
+
+pub struct DirectoryKeys {
+    root: ProjectedSecretRoot,
+    cached: Mutex<BTreeMap<String, CachedProfile>>,
+    stale_fingerprints: Mutex<BTreeMap<String, [u8; 32]>>,
+    loading: Arc<Semaphore>,
+    on_tenant_change: OnceLock<TenantChangeHook>,
+}
+
+impl DirectoryKeys {
+    pub fn open(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: ProjectedSecretRoot::open(root)?,
+            cached: Mutex::new(BTreeMap::new()),
+            stale_fingerprints: Mutex::new(BTreeMap::new()),
+            loading: Arc::new(Semaphore::new(1)),
+            on_tenant_change: OnceLock::new(),
+        })
+    }
+
+    pub fn set_eviction_hook(&self, hook: TenantChangeHook) {
+        let _ = self.on_tenant_change.set(hook);
+    }
+
+    fn notify_tenant_change(&self, tenant: &str) {
+        if let Some(hook) = self.on_tenant_change.get() {
+            hook(tenant);
+        }
+    }
+
+    fn retain_active_profiles(
+        cached: &mut BTreeMap<String, CachedProfile>,
+        stale: &mut BTreeMap<String, [u8; 32]>,
+        now: Instant,
+    ) {
+        let expired: Vec<String> = cached
+            .iter()
+            .filter(|(_, profile)| profile.expires <= now)
+            .map(|(tenant, _)| tenant.clone())
+            .collect();
+        for tenant in expired {
+            if let Some(profile) = cached.remove(&tenant) {
+                while stale.len() >= MAX_STALE_FINGERPRINTS {
+                    let _ = stale.pop_first();
+                }
+                stale.insert(tenant, profile.fingerprint);
+            }
+        }
+    }
+
+    fn cached(&self, tenant: &str) -> Result<Option<Arc<dyn KeyManager>>> {
+        let now = Instant::now();
+        let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
+        let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
+        Self::retain_active_profiles(&mut cached, &mut stale, now);
+        Ok(cached.get_mut(tenant).map(|profile| {
+            profile.last_used = now;
+            profile.keys.clone()
+        }))
+    }
+
+    fn take_stale_fingerprint(&self, tenant: &str) -> Option<[u8; 32]> {
+        self.stale_fingerprints
+            .lock()
+            .ok()
+            .and_then(|mut stale| stale.remove(tenant))
+    }
+
+    pub async fn manager(&self, tenant: &str) -> Result<Arc<dyn KeyManager>> {
+        crate::query::validate_request_id(tenant).map_err(|_| Error::Unauthorized)?;
+        if let Some(profile) = self.cached(tenant)? {
+            return Ok(profile);
+        }
+
+        // Coalesce concurrent profile loads. Cached profiles never wait for a cold read.
+        let _permit = self
+            .loading
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| cache_failed())?;
+        if let Some(profile) = self.cached(tenant)? {
+            return Ok(profile);
+        }
+        let loaded_at = Instant::now();
+        let bytes = match self
+            .root
+            .read(&format!("{tenant}.json"), super::MAX_PRIVATE_PROFILE_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if self.take_stale_fingerprint(tenant).is_some() {
+                    self.notify_tenant_change(tenant);
+                }
+                return Err(err);
+            }
+        };
+        let profile_bytes = bytes.len();
+        let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
+        let mut scoped = match KeyProfile::from_key_file(&bytes, Some(tenant)).await {
+            Ok(scoped) => scoped,
+            Err(err) => {
+                if self.take_stale_fingerprint(tenant).is_some() {
+                    self.notify_tenant_change(tenant);
+                }
+                return Err(err);
+            }
+        };
+        let Some(manager) = scoped.tenants.remove(tenant) else {
+            if self.take_stale_fingerprint(tenant).is_some() {
+                self.notify_tenant_change(tenant);
+            }
+            return Err(Error::Unauthorized);
+        };
+        let expires = loaded_at + PROFILE_TTL;
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        let prev_fingerprint;
+        {
+            let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
+            let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
+            Self::retain_active_profiles(&mut cached, &mut stale, now);
+            prev_fingerprint = stale
+                .remove(tenant)
+                .or_else(|| cached.get(tenant).map(|profile| profile.fingerprint));
+            let mut used: usize = cached.values().map(|profile| profile.profile_bytes).sum();
+            while cached.len() >= MAX_CACHED_PROFILES
+                || used + profile_bytes > MAX_CACHED_PROFILE_BYTES
+            {
+                let victim = cached
+                    .iter()
+                    .min_by_key(|(_, profile)| profile.last_used)
+                    .map(|(tenant, _)| tenant.clone())
+                    .ok_or_else(cache_failed)?;
+                used -= cached
+                    .remove(&victim)
+                    .ok_or_else(cache_failed)?
+                    .profile_bytes;
+                stale.remove(&victim);
+                evicted.push(victim);
+            }
+            cached.insert(
+                tenant.to_owned(),
+                CachedProfile {
+                    keys: manager.clone(),
+                    expires,
+                    last_used: now,
+                    profile_bytes,
+                    fingerprint,
+                },
+            );
+        }
+        if prev_fingerprint.is_some_and(|prev| prev != fingerprint) {
+            self.notify_tenant_change(tenant);
+        }
+        for victim in evicted {
+            self.notify_tenant_change(&victim);
+        }
+        Ok(manager)
+    }
+}
+
+fn cache_failed() -> Error {
+    Error::Dependency("encryption profile cache unavailable".into())
+}
+
+#[async_trait]
+impl KeyManager for DirectoryKeys {
+    async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+        self.manager(&context.index.tenant)
+            .await?
+            .generate_data_key(context)
+            .await
+    }
+
+    async fn unwrap_data_key(
+        &self,
+        context: &KeyContext,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        self.manager(&context.index.tenant)
+            .await?
+            .unwrap_data_key(context, wrapped)
+            .await
+    }
+}
+
+#[async_trait]
+impl TenantKeyProvider for DirectoryKeys {
+    async fn manager(&self, tenant: &str) -> Result<Arc<dyn KeyManager>> {
+        DirectoryKeys::manager(self, tenant).await
+    }
+
+    fn set_eviction_hook(&self, hook: TenantChangeHook) {
+        DirectoryKeys::set_eviction_hook(self, hook);
+    }
+}
+
+pub(super) fn codec(
+    root: &Path,
+    cpu: Option<Arc<Semaphore>>,
+    encryption_cpu_wait: Duration,
+    operations: usize,
+) -> Result<(Arc<EnvelopeCodec>, Arc<DirectoryKeys>)> {
+    let manager = Arc::new(DirectoryKeys::open(root)?);
+    let codec = KeyProfile::codec_for_cpu(manager.clone(), cpu, encryption_cpu_wait, operations);
+    Ok((codec, manager))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::model::IndexId;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn profile(provider: &str, tenant: &str, current: &str) -> Vec<u8> {
+        let mut profile = json!({
+            "provider": provider,
+            "format_version": 1,
+            "tenants": [{
+                "tenant": tenant,
+                "current_key_id": current,
+                "keys": [
+                    {"key_id": "key1", "key_hex": "12".repeat(32)},
+                    {"key_id": "key2", "key_hex": "34".repeat(32)},
+                ],
+            }],
+        });
+        if provider == "development" {
+            profile["allow_development_keys"] = json!(true);
+        }
+        serde_json::to_vec(&profile).unwrap()
+    }
+
+    fn write(root: &Path, tenant: &str, bytes: Vec<u8>) {
+        let temporary = root.join("new-profile");
+        fs::write(&temporary, bytes).unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(temporary, root.join(format!("{tenant}.json"))).unwrap();
+    }
+
+    fn context(tenant: &str) -> KeyContext {
+        KeyContext {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: "index".into(),
+            },
+            object_key: format!(
+                "v1/tenants/{tenant}/indexes/index/wal/11111111-1111-4111-8111-111111111111"
+            ),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovers_rotates_and_expires_exact_tenant_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = DirectoryKeys::open(root.path()).unwrap();
+        let a = context("tenant-a");
+        let b = context("tenant-b");
+        assert!(manager.generate_data_key(&a).await.is_err());
+
+        write(
+            root.path(),
+            "tenant-a",
+            profile("development", "tenant-a", "key1"),
+        );
+        assert!(manager.generate_data_key(&a).await.is_err());
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-b", "key1"),
+        );
+        assert!(manager.generate_data_key(&a).await.is_err());
+
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-a", "key1"),
+        );
+        let original = manager.generate_data_key(&a).await.unwrap();
+        assert_eq!(original.wrapped.key_id, "key1");
+        assert!(
+            manager
+                .unwrap_data_key(&b, &original.wrapped)
+                .await
+                .is_err()
+        );
+
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-a", "key2"),
+        );
+        let cached = manager.generate_data_key(&a).await.unwrap();
+        assert_eq!(cached.wrapped.key_id, "key1");
+        tokio::time::advance(PROFILE_TTL).await;
+        let rotated = manager.generate_data_key(&a).await.unwrap();
+        assert_eq!(rotated.wrapped.key_id, "key2");
+        let unwrapped = manager
+            .unwrap_data_key(&a, &original.wrapped)
+            .await
+            .unwrap();
+        assert_eq!(unwrapped.as_bytes(), original.plaintext.as_bytes());
+
+        fs::remove_file(root.path().join("tenant-a.json")).unwrap();
+        tokio::time::advance(PROFILE_TTL).await;
+        assert!(
+            manager
+                .unwrap_data_key(&a, &original.wrapped)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn retains_only_bounded_number_and_bytes_of_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = DirectoryKeys::open(root.path()).unwrap();
+        for n in 0..MAX_CACHED_PROFILES + 1 {
+            let tenant = format!("tenant-{n}");
+            write(
+                root.path(),
+                &tenant,
+                profile("self_managed", &tenant, "key1"),
+            );
+            manager.manager(&tenant).await.unwrap();
+        }
+        assert_eq!(manager.cached.lock().unwrap().len(), MAX_CACHED_PROFILES);
+        assert!(manager.cached("tenant-0").unwrap().is_none());
+        for n in 0..5 {
+            let tenant = format!("large-{n}");
+            let mut bytes = profile("self_managed", &tenant, "key1");
+            bytes.resize(super::super::MAX_PRIVATE_PROFILE_BYTES, b' ');
+            write(root.path(), &tenant, bytes);
+            manager.manager(&tenant).await.unwrap();
+        }
+        let cache = manager.cached.lock().unwrap();
+        assert_eq!(cache.len(), 4);
+        assert_eq!(
+            cache
+                .values()
+                .map(|profile| profile.profile_bytes)
+                .sum::<usize>(),
+            MAX_CACHED_PROFILE_BYTES,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eviction_hook_fires_on_kek_rotation_file_deletion_and_capacity_eviction() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = DirectoryKeys::open(root.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&events);
+        manager.set_eviction_hook(Arc::new(move |tenant| {
+            recorded.lock().unwrap().push(tenant.to_owned());
+        }));
+
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-a", "key1"),
+        );
+        manager.manager("tenant-a").await.unwrap();
+        assert!(events.lock().unwrap().is_empty());
+
+        // Expire without changing bytes -> no eviction event.
+        tokio::time::advance(PROFILE_TTL).await;
+        manager.manager("tenant-a").await.unwrap();
+        assert!(events.lock().unwrap().is_empty());
+
+        // Rotate key -> reload after expiry fires hook.
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-a", "key2"),
+        );
+        tokio::time::advance(PROFILE_TTL).await;
+        manager.manager("tenant-a").await.unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["tenant-a".to_string()]);
+        events.lock().unwrap().clear();
+
+        // Delete tenant profile -> expired reload failure fires hook.
+        fs::remove_file(root.path().join("tenant-a.json")).unwrap();
+        tokio::time::advance(PROFILE_TTL).await;
+        assert!(manager.manager("tenant-a").await.is_err());
+        assert_eq!(*events.lock().unwrap(), vec!["tenant-a".to_string()]);
+        events.lock().unwrap().clear();
+
+        // Capacity eviction fires hook for victim tenant.
+        for n in 0..=MAX_CACHED_PROFILES {
+            let tenant = format!("cap-{n}");
+            write(
+                root.path(),
+                &tenant,
+                profile("self_managed", &tenant, "key1"),
+            );
+            manager.manager(&tenant).await.unwrap();
+        }
+        assert_eq!(*events.lock().unwrap(), vec!["cap-0".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_implements_tenant_key_provider_and_codec_for_provider() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-a", "key1"),
+        );
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let provider: Arc<dyn TenantKeyProvider> = concrete.clone();
+
+        let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&evicted);
+        provider.set_eviction_hook(Arc::new(move |tenant| {
+            recorded.lock().unwrap().push(tenant.to_owned());
+        }));
+
+        let codec = KeyProfile::codec_for_provider(
+            provider.clone(),
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+        let ctx_a = context("tenant-a");
+        let sealed = codec
+            .encrypt(&ctx_a, b"directory-provider-ok")
+            .await
+            .unwrap();
+        assert_eq!(
+            codec.decrypt(&ctx_a, &sealed).await.unwrap().as_ref(),
+            b"directory-provider-ok"
+        );
+        assert!(provider.manager("tenant-a").await.is_ok());
+        assert!(codec.decrypt(&context("tenant-b"), &sealed).await.is_err());
+
+        write(
+            root.path(),
+            "tenant-a",
+            profile("self_managed", "tenant-a", "key2"),
+        );
+        tokio::time::advance(PROFILE_TTL).await;
+        let sealed_v2 = codec.encrypt(&ctx_a, b"rotated-v2").await.unwrap();
+        assert_eq!(
+            codec.decrypt(&ctx_a, &sealed_v2).await.unwrap().as_ref(),
+            b"rotated-v2"
+        );
+        assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
+    }
+}

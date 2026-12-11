@@ -1,0 +1,3599 @@
+//! End-to-end integration tests for the separate Native Namespace + Hybrid / Text Search HTTP API.
+//!
+//! Covers `/v1/namespaces/...` CRUD, 500-document (> 1 MiB) batches + `Idempotency-Key`,
+//! `non_filterable_metadata_keys`, `vector` / `lexical` / `hybrid` (`rrf` & `linear`) query modes,
+//! `--no-default-features` `501 NotImplementedException` fail-closed behavior, `read_only` mode,
+//! STS `x-amz-security-token`, and negative SigV4/protocol checks.
+
+use hmac::{Hmac, Mac};
+use object_store::memory::InMemory;
+use s3search::{
+    api::{Api, ApiConfig, native_http::NativeApiServer},
+    auth::{BearerCredential, LocalCredential, SessionCredential, SigV4Verifier},
+    catalog::ObjectCatalog,
+    engine::Engine,
+    metadata::object::ObjectMetadata,
+    storage::ObjectStoreBlob,
+};
+
+#[path = "support/object_coordinator.rs"]
+#[allow(dead_code)]
+mod object_coordinator;
+use object_coordinator::TestStore;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+
+const REGION: &str = "us-east-1";
+const ACCOUNT_ID: &str = "123456789012";
+const ACCESS_KEY: &str = "SYNTHETICNATIVEKEY1";
+const SECRET_KEY: &str = "synthetic-native-secret-0001";
+const STS_ACCESS_KEY: &str = "SYNTHETICNATIVESTS1";
+const STS_SECRET_KEY: &str = "synthetic-native-sts-secret-0001";
+const STS_TOKEN: &str = "synthetic-native-sts-token-v1==";
+
+#[derive(Clone, Copy)]
+struct Creds<'a> {
+    access_key: &'a str,
+    secret_key: &'a str,
+    session_token: Option<&'a str>,
+    service: &'a str,
+}
+
+fn static_creds(service: &'static str) -> Creds<'static> {
+    Creds {
+        access_key: ACCESS_KEY,
+        secret_key: SECRET_KEY,
+        session_token: None,
+        service,
+    }
+}
+
+fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut m = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    m.update(data);
+    m.finalize().into_bytes().to_vec()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_percent(input: &str) -> String {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hi = char::from(raw[i + 1]).to_digit(16).unwrap() as u8;
+            let lo = char::from(raw[i + 2]).to_digit(16).unwrap() as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn uri_encode(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn canonical_uri_and_query(target: &str) -> (String, String) {
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let canonical_uri = if raw_path == "/" {
+        "/".to_owned()
+    } else {
+        let mut encoded = String::new();
+        for seg in raw_path.strip_prefix('/').unwrap_or(raw_path).split('/') {
+            encoded.push('/');
+            encoded.push_str(&uri_encode(&decode_percent(seg)));
+        }
+        encoded
+    };
+    let canonical_query = match raw_query {
+        None => String::new(),
+        Some(q) => {
+            let mut pairs: Vec<(String, String)> = q
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| {
+                    (
+                        uri_encode(&decode_percent(k)),
+                        uri_encode(&decode_percent(v)),
+                    )
+                })
+                .collect();
+            pairs.sort();
+            pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        }
+    };
+    (canonical_uri, canonical_query)
+}
+
+async fn send_signed(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    creds: Creds<'_>,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    idempotency_key: Option<&str>,
+) -> (u16, Option<String>, Value) {
+    let body_bytes = body.unwrap_or(b"");
+    let now = time::OffsetDateTime::now_utc();
+    let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
+    let stamp = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let (canonical_uri, canonical_query) = canonical_uri_and_query(target);
+    let host = addr.to_string();
+    let payload_hash = hex(&Sha256::digest(body_bytes));
+
+    let mut header_map = BTreeMap::from([
+        ("host".to_owned(), host.clone()),
+        ("x-amz-content-sha256".to_owned(), payload_hash.clone()),
+        ("x-amz-date".to_owned(), stamp.clone()),
+    ]);
+    if body.is_some() {
+        header_map.insert("content-type".to_owned(), "application/json".to_owned());
+    }
+    if let Some(key) = idempotency_key {
+        header_map.insert("idempotency-key".to_owned(), key.to_owned());
+    }
+    if let Some(token) = creds.session_token {
+        header_map.insert("x-amz-security-token".to_owned(), token.to_owned());
+    }
+    let signed_headers = header_map.keys().cloned().collect::<Vec<_>>().join(";");
+    let mut canonical = format!("{method}\n{canonical_uri}\n{canonical_query}\n");
+    for (name, value) in &header_map {
+        canonical.push_str(name);
+        canonical.push(':');
+        canonical.push_str(value);
+        canonical.push('\n');
+    }
+    canonical.push('\n');
+    canonical.push_str(&signed_headers);
+    canonical.push('\n');
+    canonical.push_str(&payload_hash);
+
+    let scope = format!("{date}/{REGION}/{}/aws4_request", creds.service);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
+        hex(&Sha256::digest(canonical.as_bytes()))
+    );
+    let k_date = mac(
+        format!("AWS4{}", creds.secret_key).as_bytes(),
+        date.as_bytes(),
+    );
+    let k_region = mac(&k_date, REGION.as_bytes());
+    let k_service = mac(&k_region, creds.service.as_bytes());
+    let k_signing = mac(&k_service, b"aws4_request");
+    let sig = hex(&mac(&k_signing, to_sign.as_bytes()));
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
+        creds.access_key
+    );
+
+    let url = format!("http://{addr}{target}");
+    let mut req = client.request(method.parse().unwrap(), url);
+    for (name, value) in &header_map {
+        req = req.header(name.as_str(), value.as_str());
+    }
+    req = req.header("authorization", auth);
+    if body.is_some() {
+        req = req.body(body_bytes.to_vec());
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    let err_type = resp
+        .headers()
+        .get("x-amzn-errortype")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = resp.bytes().await.unwrap();
+    let json = if bytes.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, err_type, json)
+}
+
+async fn setup_api(tenant: &str) -> (Arc<Api>, Arc<SigV4Verifier>) {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let metadata = Arc::new(
+        ObjectMetadata::new(store.clone(), "native-http-test", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(store.clone(), "native-http-test", None, metadata.clone()).unwrap(),
+    );
+    let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+    let engine = Arc::new(Engine::new(metadata, blobs));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: REGION.into(),
+                account_id: ACCOUNT_ID.into(),
+                writer_owner: "native-http-writer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let verifier = Arc::new(
+        SigV4Verifier::new_with_sessions(
+            REGION.into(),
+            vec![LocalCredential {
+                access_key: ACCESS_KEY.into(),
+                secret_key: SECRET_KEY.into(),
+                tenant: tenant.into(),
+            }],
+            vec![SessionCredential {
+                access_key: STS_ACCESS_KEY.into(),
+                secret_key: STS_SECRET_KEY.into(),
+                session_token: STS_TOKEN.into(),
+                tenant: tenant.into(),
+            }],
+        )
+        .unwrap(),
+    );
+    (api, verifier)
+}
+
+#[tokio::test]
+async fn native_http_crud_filters_chunked_500_batches_and_query_modes() {
+    let (api, verifier) = setup_api("native-http-tenant").await;
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+    let creds = static_creds("s3search");
+
+    // 1. Namespace CRUD + pagination + duplicate 409 + delete 404.
+    for (ns, dim) in [("docs-alpha", 4), ("docs-beta", 4), ("other-ns", 4)] {
+        let body = serde_json::to_vec(&json!({
+            "vector": { "dimension": dim, "metric": "cosine" },
+            "non_filterable_metadata_keys": ["internal_note"]
+        }))
+        .unwrap();
+        let (status, err, resp) = send_signed(
+            &client,
+            addr,
+            creds,
+            "PUT",
+            &format!("/v1/namespaces/{ns}"),
+            Some(&body),
+            None,
+        )
+        .await;
+        assert_eq!(status, 201, "create {ns}: {err:?} {resp}");
+        assert_eq!(resp["namespace"], ns);
+        assert_eq!(resp["dimension"], dim);
+        assert_eq!(resp["metric"], "cosine");
+        assert_eq!(
+            resp["non_filterable_metadata_keys"],
+            json!(["internal_note"])
+        );
+        assert_eq!(
+            resp["lexical_search_enabled"],
+            json!(cfg!(feature = "lexical-search"))
+        );
+    }
+
+    // Duplicate create -> 409 ConflictException.
+    let dup_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 4, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "PUT",
+        "/v1/namespaces/docs-alpha",
+        Some(&dup_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(err.as_deref(), Some("ConflictException"));
+
+    // GET namespace using s3vectors SigV4 service + STS session token.
+    let sts_creds = Creds {
+        access_key: STS_ACCESS_KEY,
+        secret_key: STS_SECRET_KEY,
+        session_token: Some(STS_TOKEN),
+        service: "s3vectors",
+    };
+    let (status, err, got) = send_signed(
+        &client,
+        addr,
+        sts_creds,
+        "GET",
+        "/v1/namespaces/docs-alpha",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "sts get: {err:?} {got}");
+    assert_eq!(got["namespace"], "docs-alpha");
+
+    // Paginated GET /v1/namespaces?prefix=docs-&max_results=1.
+    let mut listed = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let target = match &token {
+            Some(tok) => format!("/v1/namespaces?prefix=docs-&max_results=1&next_token={tok}"),
+            None => "/v1/namespaces?prefix=docs-&max_results=1".to_owned(),
+        };
+        let (status, err, page) =
+            send_signed(&client, addr, creds, "GET", &target, None, None).await;
+        assert_eq!(status, 200, "list page: {err:?} {page}");
+        for item in page["namespaces"].as_array().unwrap() {
+            listed.push(item["namespace"].as_str().unwrap().to_owned());
+        }
+        match page["next_token"].as_str() {
+            Some(next) => token = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(listed, vec!["docs-alpha", "docs-beta"]);
+
+    // DELETE other-ns -> 200 {}, then GET -> 404.
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "DELETE",
+        "/v1/namespaces/other-ns",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "GET",
+        "/v1/namespaces/other-ns",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(err.as_deref(), Some("NotFoundException"));
+
+    // 2. Upsert docs with vector + metadata + text; check :fetch include_* toggles.
+    let upsert_body = serde_json::to_vec(&json!({
+        "documents": [
+            {
+                "key": "d1",
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "metadata": { "tier": "pro", "rank": 10, "internal_note": "secret-a" },
+                "text": "rust distributed object storage vector index"
+            },
+            {
+                "key": "d2",
+                "vector": [0.8, 0.6, 0.0, 0.0],
+                "metadata": { "tier": "pro", "rank": 20, "internal_note": "secret-b" },
+                "text": "hybrid bm25 lexical ranking with cosine similarity"
+            },
+            {
+                "key": "d3",
+                "vector": [0.0, 1.0, 0.0, 0.0],
+                "metadata": { "tier": "free", "rank": 30, "internal_note": "secret-c" },
+                "text": "archival cold snapshot log"
+            }
+        ]
+    }))
+    .unwrap();
+    let (status, err, upsert_resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/docs-alpha/documents",
+        Some(&upsert_body),
+        Some("idem-upsert-3"),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert: {err:?} {upsert_resp}");
+    assert_eq!(upsert_resp["upserted"], 3);
+
+    // Fetch with include_vector=false, include_metadata=false, include_text=true.
+    let fetch_text_only = serde_json::to_vec(&json!({
+        "keys": ["d1", "d2"],
+        "include_vector": false,
+        "include_metadata": false,
+        "include_text": true
+    }))
+    .unwrap();
+    let (status, err, fetched) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/docs-alpha/documents:fetch",
+        Some(&fetch_text_only),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "fetch: {err:?} {fetched}");
+    let docs = fetched["documents"].as_array().unwrap();
+    assert_eq!(docs.len(), 2);
+    assert!(docs[0].get("vector").is_none());
+    assert!(docs[0].get("metadata").is_none());
+    assert_eq!(
+        docs[0]["text"],
+        "rust distributed object storage vector index"
+    );
+
+    // Fetch with default flags (include_vector=true, include_metadata=true, include_text=false).
+    let fetch_default = serde_json::to_vec(&json!({ "keys": ["d1"] })).unwrap();
+    let (status, _, fetched_default) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/docs-alpha/documents:fetch",
+        Some(&fetch_default),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let doc0 = &fetched_default["documents"][0];
+    assert_eq!(doc0["vector"], json!([1.0, 0.0, 0.0, 0.0]));
+    assert_eq!(doc0["metadata"]["internal_note"], "secret-a");
+    assert!(doc0.get("text").is_none());
+
+    // 4. Vector query + s3v-filter + non_filterable_metadata_keys rejection.
+    let vec_query = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0, 0.0, 0.0],
+        "top_k": 5,
+        "filter": {
+            "$and": [
+                { "tier": { "$eq": "pro" } },
+                { "rank": { "$gte": 15 } }
+            ]
+        },
+        "include_metadata": true,
+        "include_text": true
+    }))
+    .unwrap();
+    let (status, err, vresp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/docs-alpha/query",
+        Some(&vec_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "vector query: {err:?} {vresp}");
+    assert_eq!(vresp["mode"], "vector");
+    assert_eq!(vresp["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(vresp["hits"][0]["key"], "d2");
+    assert_eq!(vresp["hits"][0]["metadata"]["internal_note"], "secret-b");
+    assert_eq!(
+        vresp["hits"][0]["text"],
+        "hybrid bm25 lexical ranking with cosine similarity"
+    );
+
+    // Filter on non_filterable key -> 400 ValidationException.
+    let bad_filter_query = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0, 0.0, 0.0],
+        "top_k": 5,
+        "filter": { "internal_note": { "$eq": "secret-a" } }
+    }))
+    .unwrap();
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/docs-alpha/query",
+        Some(&bad_filter_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(err.as_deref(), Some("ValidationException"));
+
+    // 5 / 6. Feature-gated lexical & hybrid query contract + post-ACK strong reads.
+    let lexical_req = serde_json::to_vec(&json!({
+        "mode": "lexical",
+        "text_query": "bm25 lexical",
+        "top_k": 5,
+        "filter": { "tier": { "$eq": "pro" } },
+        "include_metadata": true,
+        "include_text": true
+    }))
+    .unwrap();
+    let hybrid_rrf_req = serde_json::to_vec(&json!({
+        "mode": "hybrid",
+        "vector": [1.0, 0.0, 0.0, 0.0],
+        "text_query": "bm25 cosine",
+        "top_k": 5,
+        "fusion": { "type": "rrf", "k": 60 },
+        "include_text": true
+    }))
+    .unwrap();
+
+    #[cfg(feature = "lexical-search")]
+    {
+        let (status, err, lex_resp) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/docs-alpha/query",
+            Some(&lexical_req),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "lexical query: {err:?} {lex_resp}");
+        assert_eq!(lex_resp["mode"], "lexical");
+        assert_eq!(lex_resp["hits"][0]["key"], "d2");
+        assert_eq!(lex_resp["hits"][0]["lexical_rank"], 1);
+        assert!(lex_resp["hits"][0]["lexical_score"].as_f64().is_some());
+        assert_eq!(
+            lex_resp["hits"][0]["text"],
+            "hybrid bm25 lexical ranking with cosine similarity"
+        );
+
+        // Lexical non-filterable key -> 400 ValidationException.
+        let bad_lex_filter = serde_json::to_vec(&json!({
+            "mode": "lexical",
+            "text_query": "bm25",
+            "top_k": 5,
+            "filter": { "internal_note": { "$eq": "secret-b" } }
+        }))
+        .unwrap();
+        let (status, err, _) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/docs-alpha/query",
+            Some(&bad_lex_filter),
+            None,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(err.as_deref(), Some("ValidationException"));
+
+        let (status, err, rrf_resp) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/docs-alpha/query",
+            Some(&hybrid_rrf_req),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "hybrid rrf: {err:?} {rrf_resp}");
+        assert_eq!(rrf_resp["mode"], "hybrid");
+        assert!(!rrf_resp["hits"].as_array().unwrap().is_empty());
+        assert_eq!(rrf_resp["hits"][0]["key"], "d2");
+        assert!(rrf_resp["hits"][0].get("lexical_rank").is_some());
+        assert!(rrf_resp["hits"][0].get("vector_rank").is_some());
+
+        let hybrid_linear_req = serde_json::to_vec(&json!({
+            "mode": "hybrid",
+            "vector": [1.0, 0.0, 0.0, 0.0],
+            "text_query": "rust storage",
+            "top_k": 5,
+            "fusion": { "type": "linear", "alpha": 0.5 },
+            "include_vector": true,
+            "include_text": true
+        }))
+        .unwrap();
+        let (status, err, lin_resp) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/docs-alpha/query",
+            Some(&hybrid_linear_req),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "hybrid linear: {err:?} {lin_resp}");
+        assert_eq!(lin_resp["hits"][0]["key"], "d1");
+        assert_eq!(lin_resp["hits"][0]["vector"], json!([1.0, 0.0, 0.0, 0.0]));
+
+        // Post-ACK strong read consistency: upsert and query immediately across all 3 modes.
+        let strong_doc = serde_json::to_vec(&json!({
+            "documents": [{
+                "key": "d4-strong",
+                "vector": [0.0, 0.0, 1.0, 0.0],
+                "metadata": { "tier": "pro", "rank": 99 },
+                "text": "quasarflux99 immediate strong read consistency token"
+            }]
+        }))
+        .unwrap();
+        let (status, _, _) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/docs-alpha/documents",
+            Some(&strong_doc),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        for payload in [
+            json!({"mode": "vector", "vector": [0.0, 0.0, 1.0, 0.0], "top_k": 1}),
+            json!({"mode": "lexical", "text_query": "quasarflux99", "top_k": 1}),
+            json!({"mode": "hybrid", "vector": [0.0, 0.0, 1.0, 0.0], "text_query": "quasarflux99", "top_k": 1}),
+        ] {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            let (status, err, r) = send_signed(
+                &client,
+                addr,
+                creds,
+                "POST",
+                "/v1/namespaces/docs-alpha/query",
+                Some(&bytes),
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "strong read {payload}: {err:?} {r}");
+            assert_eq!(r["hits"][0]["key"], "d4-strong");
+        }
+    }
+
+    #[cfg(not(feature = "lexical-search"))]
+    {
+        for payload in [lexical_req.as_slice(), hybrid_rrf_req.as_slice()] {
+            let (status, err, _) = send_signed(
+                &client,
+                addr,
+                creds,
+                "POST",
+                "/v1/namespaces/docs-alpha/query",
+                Some(payload),
+                None,
+            )
+            .await;
+            assert_eq!(status, 501);
+            assert_eq!(err.as_deref(), Some("NotImplementedException"));
+        }
+    }
+
+    // 3. Upsert 500 docs (> 1 MiB batch) + Idempotency-Key replay (200) & conflict (409) + 500-key delete.
+    let create_big_ns = serde_json::to_vec(&json!({
+        "vector": { "dimension": 768, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "PUT",
+        "/v1/namespaces/big-batch-ns",
+        Some(&create_big_ns),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let mut base_vec = vec![0.125f32; 768];
+    base_vec[0] = 1.0;
+    let docs_500: Vec<Value> = (0..500)
+        .map(|i| {
+            let mut v = base_vec.clone();
+            v[1] = (i as f32) * 0.001;
+            json!({
+                "key": format!("big-{i:04}"),
+                "vector": v,
+                "metadata": { "idx": i }
+            })
+        })
+        .collect();
+    let big_body = serde_json::to_vec(&json!({ "documents": docs_500 })).unwrap();
+    assert!(
+        big_body.len() > 1024 * 1024,
+        "expected > 1 MiB batch body, got {}",
+        big_body.len()
+    );
+    let (status, err, up500) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/big-batch-ns/documents",
+        Some(&big_body),
+        Some("batch-500-idem-v1"),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert 500: {err:?} {up500}");
+    assert_eq!(up500["upserted"], 500);
+
+    // Replay identical 500-doc batch -> 200.
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/big-batch-ns/documents",
+        Some(&big_body),
+        Some("batch-500-idem-v1"),
+    )
+    .await;
+    assert_eq!(status, 200, "replay 500: {err:?}");
+
+    // Conflict with same Idempotency-Key -> 409 IdempotencyConflictException.
+    let conflict_body = serde_json::to_vec(&json!({
+        "documents": [{
+            "key": "big-conflict",
+            "vector": base_vec,
+        }]
+    }))
+    .unwrap();
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/big-batch-ns/documents",
+        Some(&conflict_body),
+        Some("batch-500-idem-v1"),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(err.as_deref(), Some("IdempotencyConflictException"));
+
+    let fetch_sample = serde_json::to_vec(&json!({
+        "keys": ["big-0000", "big-0255", "big-0256", "big-0499"],
+        "include_vector": false,
+        "include_metadata": true
+    }))
+    .unwrap();
+    let (status, _, sample_resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/big-batch-ns/documents:fetch",
+        Some(&fetch_sample),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(sample_resp["documents"].as_array().unwrap().len(), 4);
+
+    let keys_500: Vec<String> = (0..500).map(|i| format!("big-{i:04}")).collect();
+    let del_500 = serde_json::to_vec(&json!({ "keys": keys_500 })).unwrap();
+    let (status, err, del_resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/big-batch-ns/documents:delete",
+        Some(&del_500),
+        Some("delete-500-idem-v1"),
+    )
+    .await;
+    assert_eq!(status, 200, "delete 500: {err:?} {del_resp}");
+    assert_eq!(del_resp["deleted"], 500);
+
+    let (status, _, after_del) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/big-batch-ns/documents:fetch",
+        Some(&fetch_sample),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(after_del["documents"].as_array().unwrap().is_empty());
+
+    // 8. Negative auth / protocol / oversized non-document checks.
+    // Missing Authorization header -> 401 UnauthorizedException + WWW-Authenticate: Bearer.
+    let unsigned_resp = client
+        .get(format!("http://{addr}/v1/namespaces"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned_resp.status().as_u16(), 401);
+    assert_eq!(
+        unsigned_resp
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    assert_eq!(
+        unsigned_resp
+            .headers()
+            .get("x-amzn-errortype")
+            .and_then(|v| v.to_str().ok()),
+        Some("UnauthorizedException")
+    );
+
+    // S3 Vectors /PutVectors path on NativeApiServer -> 403 AccessDeniedException.
+    let s3v_creds = static_creds("s3vectors");
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        s3v_creds,
+        "POST",
+        "/PutVectors",
+        Some(b"{}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // > 1 MiB body on /query -> 413 PayloadTooLargeException.
+    let oversized_query = vec![b' '; 1024 * 1024 + 64];
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/docs-alpha/query",
+        Some(&oversized_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 413);
+    assert_eq!(err.as_deref(), Some("PayloadTooLargeException"));
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_read_only_mode_allows_reads_and_blocks_mutations() {
+    let (api, verifier) = setup_api("native-ro-tenant").await;
+    let creds = static_creds("s3search");
+    let client = reqwest::Client::new();
+
+    // Pre-seed one namespace & document through a read-write server, then restart read-only.
+    let rw_server = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        api.clone(),
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let rw_addr = rw_server.local_addr();
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        rw_addr,
+        creds,
+        "PUT",
+        "/v1/namespaces/ro-ns",
+        Some(&ns_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let doc_body = serde_json::to_vec(&json!({
+        "documents": [{ "key": "ro-doc", "vector": [1.0, 0.0], "metadata": { "ok": true } }]
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        rw_addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ro-ns/documents",
+        Some(&doc_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    rw_server.shutdown().await.unwrap();
+
+    let ro_server =
+        NativeApiServer::bind_read_only("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+            .await
+            .unwrap();
+    let ro_addr = ro_server.local_addr();
+
+    // Allowed reads -> 200.
+    let (status, _, _) =
+        send_signed(&client, ro_addr, creds, "GET", "/v1/namespaces", None, None).await;
+    assert_eq!(status, 200);
+    let (status, _, _) = send_signed(
+        &client,
+        ro_addr,
+        creds,
+        "GET",
+        "/v1/namespaces/ro-ns",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let fetch_body = serde_json::to_vec(&json!({ "keys": ["ro-doc"] })).unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        ro_addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ro-ns/documents:fetch",
+        Some(&fetch_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let query_body = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 5
+    }))
+    .unwrap();
+    let (status, _, query_resp) = send_signed(
+        &client,
+        ro_addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ro-ns/query",
+        Some(&query_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(query_resp["hits"][0]["key"], "ro-doc");
+
+    // Blocked mutations -> 403 AccessDeniedException.
+    for (method, target, body) in [
+        ("PUT", "/v1/namespaces/ro-blocked", Some(ns_body.as_slice())),
+        ("DELETE", "/v1/namespaces/ro-ns", None),
+        (
+            "POST",
+            "/v1/namespaces/ro-ns/documents",
+            Some(doc_body.as_slice()),
+        ),
+        (
+            "POST",
+            "/v1/namespaces/ro-ns/documents:delete",
+            Some(br#"{"keys":["ro-doc"]}"#.as_slice()),
+        ),
+    ] {
+        let (status, err, _) =
+            send_signed(&client, ro_addr, creds, method, target, body, None).await;
+        assert_eq!(status, 403, "{method} {target}");
+        assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    }
+
+    ro_server.shutdown().await.unwrap();
+}
+
+async fn send_bearer(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+) -> (u16, Option<String>, Value) {
+    let url = format!("http://{addr}{target}");
+    let mut req = client
+        .request(method.parse().unwrap(), url)
+        .header("authorization", format!("Bearer {token}"));
+    if let Some(payload) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(payload.to_vec());
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    let err_type = resp
+        .headers()
+        .get("x-amzn-errortype")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = resp.bytes().await.unwrap();
+    let json = if bytes.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, err_type, json)
+}
+
+#[cfg(feature = "lexical-search")]
+#[tokio::test]
+async fn lexical_pack_cold_open_skips_canonical_pages_protects_gc_and_skips_pure_vector() {
+    use s3search::{
+        checkpoint::checkpoint_references,
+        engine::Principal,
+        metadata::Metadata,
+        model::{Document, IndexId, IndexSchema, Metric, Mutation},
+        storage::BlobStore,
+    };
+
+    let shared_store = Arc::new(TestStore::wrapping(Arc::new(InMemory::new())));
+    let open_engine = |store: Arc<TestStore>| {
+        let metadata = Arc::new(
+            ObjectMetadata::new(store.clone(), "lexical-pack-test", None)
+                .unwrap()
+                .with_collapsed_direct_wal(true),
+        );
+        let blobs: Arc<dyn BlobStore> =
+            Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let engine = Engine::new(metadata.clone(), blobs.clone())
+            .with_checkpoint_cache(32 * 1024 * 1024)
+            .with_vector_only_checkpoints(true)
+            .with_centroid_blocks(true)
+            .with_centroid_probes(4);
+        (metadata, blobs, engine)
+    };
+
+    // 1. Pure-vector index produces lexical_pack = None (zero /lexical/ uploads).
+    let (metadata, blobs, engine) = open_engine(shared_store.clone());
+    let p = Principal::local("tenant-pack".into()).unwrap();
+    let vec_id = IndexId {
+        tenant: "tenant-pack".into(),
+        index: "pure-vec".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    engine.create_index(&p, &vec_id, &schema).await.unwrap();
+    let writer = engine.claim_writer(&p, &vec_id, "writer").await.unwrap();
+    engine
+        .apply(
+            &p,
+            &vec_id,
+            &writer,
+            "pure-vec-1",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "pv-1".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    let pure_manifest = engine.checkpoint(&p, &vec_id, &writer, 0).await.unwrap();
+    let pure_refs = checkpoint_references(
+        blobs.as_ref(),
+        &vec_id,
+        &schema,
+        pure_manifest.indexed_through,
+        &pure_manifest.object,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !pure_refs.iter().any(|r| r.key.contains("/lexical/")),
+        "pure vector checkpoint unexpectedly emitted lexical references: {pure_refs:?}"
+    );
+
+    // 2. Text index persists lexical_pack in checkpoint_references and cold-opens with 0 canonical page GETs.
+    let text_id = IndexId {
+        tenant: "tenant-pack".into(),
+        index: "with-text".into(),
+    };
+    engine.create_index(&p, &text_id, &schema).await.unwrap();
+    let writer = engine.claim_writer(&p, &text_id, "writer").await.unwrap();
+    engine
+        .apply(
+            &p,
+            &text_id,
+            &writer,
+            "text-seed-1",
+            vec![
+                Mutation::Upsert {
+                    document: Document {
+                        key: "doc-1".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::from([("title".into(), json!("rust engine"))]),
+                        text: Some("direct wal object storage architecture".into()),
+                    },
+                },
+                Mutation::Upsert {
+                    document: Document {
+                        key: "doc-2".into(),
+                        vector: vec![0.0, 1.0],
+                        metadata: BTreeMap::from([("title".into(), json!("python cli"))]),
+                        text: Some("cold archival snapshot helper".into()),
+                    },
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let text_manifest = engine.checkpoint(&p, &text_id, &writer, 0).await.unwrap();
+    let text_refs = checkpoint_references(
+        blobs.as_ref(),
+        &text_id,
+        &schema,
+        text_manifest.indexed_through,
+        &text_manifest.object,
+    )
+    .await
+    .unwrap();
+    assert!(
+        text_refs
+            .iter()
+            .any(|r| r.key.ends_with("/lexical/members"))
+    );
+    assert!(text_refs.iter().any(|r| r.key.contains("/lexical/files/")));
+    assert!(metadata.snapshot(&text_id).await.is_ok());
+
+    // Brand-new cold engine with empty caches: forbid any canonical float32 page reads!
+    let (_cold_meta, _cold_blobs, cold_engine) = open_engine(shared_store.clone());
+    shared_store.fail_next_get_at("/packed-records/");
+    shared_store.fail_next_get_at("/records/");
+    shared_store.reset_stats();
+    let cold_lex = cold_engine
+        .lexical_search(&p, &text_id, "architecture", 2, None)
+        .await
+        .unwrap();
+    assert_eq!(cold_lex.hits.len(), 1);
+    assert_eq!(cold_lex.hits[0].key, "doc-1");
+    shared_store.clear_read_faults();
+
+    // 3. Clearing all text clears lexical_pack on the next checkpoint.
+    engine
+        .apply(
+            &p,
+            &text_id,
+            &writer,
+            "text-clear-2",
+            vec![
+                Mutation::Upsert {
+                    document: Document {
+                        key: "doc-1".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+                Mutation::Delete {
+                    key: "doc-2".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let cleared_manifest = engine.checkpoint(&p, &text_id, &writer, 1).await.unwrap();
+    let cleared_refs = checkpoint_references(
+        blobs.as_ref(),
+        &text_id,
+        &schema,
+        cleared_manifest.indexed_through,
+        &cleared_manifest.object,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !cleared_refs.iter().any(|r| r.key.contains("/lexical/")),
+        "cleared text checkpoint retained lexical refs: {cleared_refs:?}"
+    );
+}
+
+#[cfg(feature = "lexical-search")]
+#[tokio::test]
+async fn lexical_pack_chunks_members_over_1mib_and_cold_opens_with_zero_canonical_reads() {
+    use s3search::{
+        checkpoint::checkpoint_references,
+        engine::Principal,
+        model::{Document, IndexId, IndexSchema, Metric, Mutation},
+        query::Filter,
+        storage::BlobStore,
+    };
+
+    let shared_store = Arc::new(TestStore::wrapping(Arc::new(InMemory::new())));
+    let open_engine = |store: Arc<TestStore>| {
+        let metadata = Arc::new(
+            ObjectMetadata::new(store.clone(), "lexical-chunk-test", None)
+                .unwrap()
+                .with_collapsed_direct_wal(true),
+        );
+        let blobs: Arc<dyn BlobStore> =
+            Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let engine = Engine::new(metadata.clone(), blobs.clone())
+            .with_checkpoint_cache(32 * 1024 * 1024)
+            .with_vector_only_checkpoints(true)
+            .with_centroid_blocks(true)
+            .with_centroid_probes(4);
+        (metadata, blobs, engine)
+    };
+
+    let (_metadata, blobs, engine) = open_engine(shared_store.clone());
+    let p = Principal::local("tenant-chunk".into()).unwrap();
+    let id = IndexId {
+        tenant: "tenant-chunk".into(),
+        index: "rich-metadata".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+    engine.create_index(&p, &id, &schema).await.unwrap();
+    let writer = engine.claim_writer(&p, &id, "writer").await.unwrap();
+
+    // 160 docs * ~8.2 KiB metadata (> 1.3 MiB serialized LexicalMember array -> multiple chunks).
+    let pad = json!("m".repeat(8192));
+    let mutations: Vec<Mutation> = (0..160usize)
+        .map(|i| Mutation::Upsert {
+            document: Document {
+                key: format!("mem-{i:04}"),
+                vector: if i == 42 {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                },
+                metadata: BTreeMap::from([
+                    ("agent_id".into(), json!(format!("agent-{}", i % 8))),
+                    ("pad".into(), pad.clone()),
+                ]),
+                text: Some(if i == 42 {
+                    "quasar checkpointed agent memory token".into()
+                } else {
+                    format!("background session turn {i}")
+                }),
+            },
+        })
+        .collect();
+    // Apply in two batches (< 1 MiB write limit each).
+    for (batch_idx, batch) in mutations.chunks(80).enumerate() {
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                &format!("chunk-seed-{batch_idx}"),
+                batch.to_vec(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let manifest = engine.checkpoint(&p, &id, &writer, 0).await.unwrap();
+    let refs = checkpoint_references(
+        blobs.as_ref(),
+        &id,
+        &schema,
+        manifest.indexed_through,
+        &manifest.object,
+    )
+    .await
+    .unwrap();
+    assert!(
+        refs.iter().any(|r| r.key.ends_with("/lexical/members")),
+        "missing primary lexical/members ref: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|r| r.key.ends_with("/lexical/members/1")),
+        "missing secondary lexical/members/1 chunk for >1 MiB members: {refs:?}"
+    );
+
+    // Live GC plan protects all chunked lexical/members objects.
+    let live_gc = engine.gc_plan(&p, &id).await.unwrap();
+    assert!(
+        live_gc
+            .protected
+            .iter()
+            .any(|r| r.key.ends_with("/lexical/members/1")),
+        "gc_plan must protect chunked lexical/members/1"
+    );
+    assert!(
+        !live_gc
+            .candidates
+            .iter()
+            .any(|r| r.key.contains("/lexical/members")),
+        "live lexical member chunks must not be GC candidates"
+    );
+
+    // Fresh cold engine opens lexical_pack with ZERO canonical float32 page reads and passes metadata filter!
+    let (_cold_meta, _cold_blobs, cold_engine) = open_engine(shared_store.clone());
+    shared_store.reset_stats();
+    shared_store.fail_next_get_at("/packed-records/");
+    shared_store.fail_next_get_at("/records/");
+    let filter = Filter::Eq {
+        field: "agent_id".into(),
+        value: json!(format!("agent-{}", 42 % 8)),
+    };
+    let lex_hits = cold_engine
+        .lexical_search(&p, &id, "quasar memory", 5, Some(&filter))
+        .await
+        .unwrap();
+    assert_eq!(lex_hits.hits.len(), 1);
+    assert_eq!(lex_hits.hits[0].key, "mem-0042");
+    let single_cold_bytes = shared_store.stats().get_response_bytes;
+    shared_store.clear_read_faults();
+
+    // Four concurrent cold callers sharing one cold Engine coalesce on BaseTextIndexCacheKey instead of
+    // bursting redundant lexical_pack downloads or tripping storage pending operation limits.
+    let delayed_store = Arc::new(
+        TestStore::wrapping(shared_store.clone())
+            .with_io_delay(std::time::Duration::from_millis(2)),
+    );
+    delayed_store.fail_next_get_at("/packed-records/");
+    delayed_store.fail_next_get_at("/records/");
+    delayed_store.reset_stats();
+    let (_concurrent_meta, _concurrent_blobs, cold_concurrent_engine) =
+        open_engine(delayed_store.clone());
+    let concurrent_results = futures::future::try_join_all((0..4).map(|_| {
+        cold_concurrent_engine.lexical_search(&p, &id, "quasar memory", 5, Some(&filter))
+    }))
+    .await
+    .unwrap();
+    for res in &concurrent_results {
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].key, "mem-0042");
+    }
+    let concurrent_cold_bytes = delayed_store.stats().get_response_bytes;
+    assert!(
+        concurrent_cold_bytes < single_cold_bytes * 2,
+        "expected singleflight coalescing on cold lexical_pack open (single={single_cold_bytes}, concurrent={concurrent_cold_bytes})"
+    );
+
+    // Clearing text on a follow-up checkpoint makes superseded chunked members eligible in gc_plan.
+    let clear_mutations: Vec<Mutation> = (0..160usize)
+        .map(|i| Mutation::Upsert {
+            document: Document {
+                key: format!("mem-{i:04}"),
+                vector: vec![0.0, 1.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        })
+        .collect();
+    for (batch_idx, batch) in clear_mutations.chunks(80).enumerate() {
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                &format!("chunk-clear-{batch_idx}"),
+                batch.to_vec(),
+            )
+            .await
+            .unwrap();
+    }
+    let _cleared = engine.checkpoint(&p, &id, &writer, 1).await.unwrap();
+    let post_gc = engine.gc_plan(&p, &id).await.unwrap();
+    assert!(
+        post_gc
+            .candidates
+            .iter()
+            .any(|r| r.key.ends_with("/lexical/members"))
+            && post_gc
+                .candidates
+                .iter()
+                .any(|r| r.key.ends_with("/lexical/members/1")),
+        "superseded chunked lexical members must surface in GC candidates"
+    );
+}
+
+#[cfg(feature = "lexical-search")]
+#[tokio::test]
+async fn hybrid_parallel_score_breakdowns_and_text_fields_boosting() {
+    let (api, verifier) = setup_api("hybrid-v2-tenant").await;
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+    let creds = static_creds("s3search");
+
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "PUT",
+        "/v1/namespaces/boost-ns",
+        Some(&ns_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let docs = serde_json::to_vec(&json!({
+        "documents": [
+            {
+                "key": "body-match",
+                "vector": [1.0, 0.0],
+                "metadata": { "title": "storage engine", "category": "core" },
+                "text": "quantum quantum quantum quantum architecture"
+            },
+            {
+                "key": "title-match",
+                "vector": [0.9, 0.435],
+                "metadata": { "title": "quantum", "category": "core" },
+                "text": "lightweight metadata wrapper"
+            }
+        ]
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/boost-ns/documents",
+        Some(&docs),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Unboosted lexical search matches body-match first.
+    let unboosted = serde_json::to_vec(&json!({
+        "mode": "lexical",
+        "text_query": "quantum",
+        "top_k": 5
+    }))
+    .unwrap();
+    let (status, err, resp_unboosted) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/boost-ns/query",
+        Some(&unboosted),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "unboosted: {err:?} {resp_unboosted}");
+    assert_eq!(resp_unboosted["hits"][0]["key"], "body-match");
+
+    // Multi-field title boost flips ranking to title-match deterministically with filter.
+    let boosted = serde_json::to_vec(&json!({
+        "mode": "lexical",
+        "text_query": "quantum",
+        "text_fields": { "title": 10.0, "text": 0.5 },
+        "filter": { "category": { "$eq": "core" } },
+        "top_k": 5
+    }))
+    .unwrap();
+    let (status, err, resp_boosted) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/boost-ns/query",
+        Some(&boosted),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "boosted: {err:?} {resp_boosted}");
+    assert_eq!(resp_boosted["hits"][0]["key"], "title-match");
+    assert_eq!(resp_boosted["hits"][1]["key"], "body-match");
+
+    // Hybrid query exposes vector_score, lexical_score, distance, vector_rank, lexical_rank.
+    for fusion in [
+        json!({ "type": "rrf", "k": 60 }),
+        json!({ "type": "linear", "alpha": 0.5 }),
+    ] {
+        let hyb_req = serde_json::to_vec(&json!({
+            "mode": "hybrid",
+            "vector": [1.0, 0.0],
+            "text_query": "quantum",
+            "text_fields": { "title": 10.0, "text": 0.5 },
+            "fusion": fusion,
+            "top_k": 5
+        }))
+        .unwrap();
+        let (status, err, hyb_resp) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/boost-ns/query",
+            Some(&hyb_req),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "hybrid breakdown: {err:?} {hyb_resp}");
+        let hit0 = &hyb_resp["hits"][0];
+        assert!(hit0["vector_score"].as_f64().is_some());
+        assert!(hit0["lexical_score"].as_f64().is_some());
+        assert!(hit0["distance"].as_f64().is_some());
+        assert!(hit0["vector_rank"].as_u64().is_some());
+        assert!(hit0["lexical_rank"].as_u64().is_some());
+    }
+
+    // Invalid text_fields weights or empty map -> 400 ValidationException.
+    for invalid_fields in [
+        json!({}),
+        json!({ "title": 0.0 }),
+        json!({ "title": 101.0 }),
+    ] {
+        let bad = serde_json::to_vec(&json!({
+            "mode": "lexical",
+            "text_query": "quantum",
+            "text_fields": invalid_fields,
+            "top_k": 5
+        }))
+        .unwrap();
+        let (status, err, _) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/boost-ns/query",
+            Some(&bad),
+            None,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(err.as_deref(), Some("ValidationException"));
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn eventual_consistency_bypasses_snapshot_reads_and_invalidates_on_delete() {
+    let store = Arc::new(TestStore::wrapping(Arc::new(InMemory::new())));
+    let metadata = Arc::new(
+        ObjectMetadata::new(store.clone(), "eventual-test", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(store.clone(), "eventual-test", None, metadata.clone()).unwrap(),
+    );
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+    let engine = Arc::new(Engine::new(metadata, blobs).with_checkpoint_cache(8 * 1024 * 1024));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: REGION.into(),
+                account_id: ACCOUNT_ID.into(),
+                writer_owner: "eventual-writer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let verifier = Arc::new(
+        SigV4Verifier::new(
+            REGION.into(),
+            vec![LocalCredential {
+                access_key: ACCESS_KEY.into(),
+                secret_key: SECRET_KEY.into(),
+                tenant: "eventual-tenant".into(),
+            }],
+        )
+        .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+    let creds = static_creds("s3search");
+
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "PUT",
+        "/v1/namespaces/ev-ns",
+        Some(&ns_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let first_doc = serde_json::to_vec(&json!({
+        "documents": [{ "key": "d-initial", "vector": [1.0, 0.0] }]
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ev-ns/documents",
+        Some(&first_doc),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Warm eventual snapshot cache.
+    let ev_query = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 5,
+        "consistency": "eventual",
+        "max_staleness_ms": 5000
+    }))
+    .unwrap();
+    let (status, _, warm_resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ev-ns/query",
+        Some(&ev_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(warm_resp["consistency"], "eventual");
+    assert_eq!(warm_resp["hits"][0]["key"], "d-initial");
+
+    // Append d-fresh after eventual cache warmup.
+    let second_doc = serde_json::to_vec(&json!({
+        "documents": [{ "key": "d-fresh", "vector": [0.0, 1.0] }]
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ev-ns/documents",
+        Some(&second_doc),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Eventual read within max_staleness_ms performs 0 metadata Root/Slot GETs and sees cached cut.
+    store.reset_stats();
+    let (status, _, cached_resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ev-ns/query",
+        Some(&ev_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(cached_resp["consistency"], "eventual");
+    assert_eq!(cached_resp["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(cached_resp["hits"][0]["key"], "d-initial");
+    let stats = store.stats();
+    assert_eq!((stats.root_get_calls, stats.slot_get_calls), (0, 0));
+
+    // Strong read immediately sees d-fresh.
+    let strong_query = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [0.0, 1.0],
+        "top_k": 5
+    }))
+    .unwrap();
+    let (status, _, strong_resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ev-ns/query",
+        Some(&strong_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(strong_resp["consistency"], "strong");
+    assert_eq!(strong_resp["snapshot_age_ms"], 0);
+    assert_eq!(strong_resp["hits"][0]["key"], "d-fresh");
+
+    // Validation errors on invalid max_staleness_ms combinations.
+    for bad in [
+        json!({"mode":"vector","vector":[1.0,0.0],"top_k":1,"consistency":"strong","max_staleness_ms":1000}),
+        json!({"mode":"vector","vector":[1.0,0.0],"top_k":1,"consistency":"eventual","max_staleness_ms":50}),
+        json!({"mode":"vector","vector":[1.0,0.0],"top_k":1,"consistency":"eventual","max_staleness_ms":30_001}),
+    ] {
+        let payload = serde_json::to_vec(&bad).unwrap();
+        let (status, err, _) = send_signed(
+            &client,
+            addr,
+            creds,
+            "POST",
+            "/v1/namespaces/ev-ns/query",
+            Some(&payload),
+            None,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(err.as_deref(), Some("ValidationException"));
+    }
+
+    // Namespace deletion invalidates eventual snapshot cache immediately.
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "DELETE",
+        "/v1/namespaces/ev-ns",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, err, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/ev-ns/query",
+        Some(&ev_query),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(err.as_deref(), Some("NotFoundException"));
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_query_batch_and_bearer_auth_contracts() {
+    let bearer_token = "s3s_live_bearer-client-1_synthetic-secret-0001";
+    let (api, base_verifier) = setup_api("bearer-batch-tenant").await;
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "bearer-client-1".into(),
+                bearer_token.into(),
+                "bearer-batch-tenant".into(),
+            )])
+            .unwrap(),
+    );
+    let native_server = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        api.clone(),
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let s3v_server =
+        s3search::http::ApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+            .await
+            .unwrap();
+    let native_addr = native_server.local_addr();
+    let s3v_addr = s3v_server.local_addr();
+    let client = reqwest::Client::new();
+
+    // Valid Bearer creates namespace & upserts documents on NativeApiServer.
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        native_addr,
+        bearer_token,
+        "PUT",
+        "/v1/namespaces/batch-ns",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 201, "bearer create: {err:?}");
+
+    let docs = serde_json::to_vec(&json!({
+        "documents": [
+            { "key": "b1", "vector": [1.0, 0.0], "text": "alpha storage node" },
+            { "key": "b2", "vector": [0.0, 1.0], "text": "beta vector index" }
+        ]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        native_addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/batch-ns/documents",
+        Some(&docs),
+    )
+    .await;
+    assert_eq!(status, 200, "bearer upsert: {err:?}");
+
+    // Invalid Bearer token rejected with 401 UnauthorizedException on NativeApiServer.
+    let (status, err, _) = send_bearer(
+        &client,
+        native_addr,
+        "invalid-native-bearer-token-9999",
+        "GET",
+        "/v1/namespaces",
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert_eq!(err.as_deref(), Some("UnauthorizedException"));
+
+    // S3 Vectors server strictly rejects Bearer auth even with valid native token.
+    let (status, err, _) = send_bearer(
+        &client,
+        s3v_addr,
+        bearer_token,
+        "POST",
+        "/ListVectorBuckets",
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // Multi-query batch POST /v1/namespaces/batch-ns/queries.
+    #[cfg(feature = "lexical-search")]
+    {
+        let batch_body = serde_json::to_vec(&json!({
+            "consistency": "strong",
+            "queries": [
+                { "mode": "vector", "vector": [1.0, 0.0], "top_k": 2 },
+                { "mode": "lexical", "text_query": "beta", "top_k": 2 },
+                {
+                    "mode": "hybrid",
+                    "vector": [1.0, 0.0],
+                    "text_query": "alpha",
+                    "top_k": 2,
+                    "fusion": { "type": "linear", "alpha": 0.5 }
+                }
+            ]
+        }))
+        .unwrap();
+        let (status, err, resp) = send_bearer(
+            &client,
+            native_addr,
+            bearer_token,
+            "POST",
+            "/v1/namespaces/batch-ns/queries",
+            Some(&batch_body),
+        )
+        .await;
+        assert_eq!(status, 200, "query batch: {err:?} {resp}");
+        assert_eq!(resp["consistency"], "strong");
+        assert_eq!(resp["snapshot_age_ms"], 0);
+        let results = resp["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["hits"][0]["key"], "b1");
+        assert_eq!(results[1]["hits"][0]["key"], "b2");
+        assert_eq!(results[2]["hits"][0]["key"], "b1");
+        assert!(results[2]["hits"][0]["vector_score"].as_f64().is_some());
+        assert!(results[2]["hits"][0]["lexical_score"].as_f64().is_some());
+    }
+
+    #[cfg(not(feature = "lexical-search"))]
+    {
+        let mixed_batch = serde_json::to_vec(&json!({
+            "queries": [
+                { "mode": "vector", "vector": [1.0, 0.0], "top_k": 1 },
+                { "mode": "lexical", "text_query": "beta", "top_k": 1 }
+            ]
+        }))
+        .unwrap();
+        let (status, err, _) = send_bearer(
+            &client,
+            native_addr,
+            bearer_token,
+            "POST",
+            "/v1/namespaces/batch-ns/queries",
+            Some(&mixed_batch),
+        )
+        .await;
+        assert_eq!(status, 501);
+        assert_eq!(err.as_deref(), Some("NotImplementedException"));
+    }
+
+    // Pure-vector batch succeeds on both default and --no-default-features builds.
+    let vector_batch = serde_json::to_vec(&json!({
+        "consistency": "eventual",
+        "max_staleness_ms": 2000,
+        "queries": [
+            { "mode": "vector", "vector": [1.0, 0.0], "top_k": 1 },
+            { "mode": "vector", "vector": [0.0, 1.0], "top_k": 1 }
+        ]
+    }))
+    .unwrap();
+    let (status, err, resp) = send_bearer(
+        &client,
+        native_addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/batch-ns/queries",
+        Some(&vector_batch),
+    )
+    .await;
+    assert_eq!(status, 200, "vector batch: {err:?} {resp}");
+    assert_eq!(resp["consistency"], "eventual");
+    let results = resp["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["hits"][0]["key"], "b1");
+    assert_eq!(results[1]["hits"][0]["key"], "b2");
+
+    native_server.shutdown().await.unwrap();
+    s3v_server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn query_batch_bounds_concurrency_under_tight_cpu_budget() {
+    use s3search::{
+        api::native::{
+            NamespaceRef, NativeApi, NativeQueryBatchItem, NativeQueryMode, NativeQueryRequest,
+            NativeUpsertRequest,
+        },
+        engine::{EngineLimits, Principal, ReadConsistency},
+        model::{Document, IndexSchema, Metric},
+        text::FusionStrategy,
+    };
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let metadata = Arc::new(
+        ObjectMetadata::new(store.clone(), "tight-cpu-batch", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(store.clone(), "tight-cpu-batch", None, metadata.clone()).unwrap(),
+    );
+    let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+    let engine = Arc::new(
+        Engine::with_limits(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 32,
+                cpu_tasks: 4,
+                background_operations: 2,
+            },
+        )
+        .unwrap()
+        .with_checkpoint_cache(8 * 1024 * 1024),
+    );
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: REGION.into(),
+                account_id: ACCOUNT_ID.into(),
+                writer_owner: "tight-cpu-writer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let native = NativeApi::new(api);
+    let principal = Principal::local("tight-cpu-tenant".into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: "tight-batch".into(),
+        index: NativeApi::DEFAULT_INDEX_NAME.into(),
+    };
+    native
+        .create_namespace(
+            &principal,
+            &ns,
+            &IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: Metric::Cosine,
+            },
+        )
+        .await
+        .unwrap();
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![
+                    Document {
+                        key: "q-alpha".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: Some("alpha vector storage".into()),
+                    },
+                    Document {
+                        key: "q-beta".into(),
+                        vector: vec![0.0, 1.0],
+                        metadata: BTreeMap::new(),
+                        text: Some("beta lexical retrieval".into()),
+                    },
+                    Document {
+                        key: "q-gamma".into(),
+                        vector: vec![-1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: Some("gamma hybrid fusion".into()),
+                    },
+                ],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let vec_item = |vec_query: Vec<f32>| NativeQueryBatchItem {
+        request: NativeQueryRequest {
+            namespace: ns.clone(),
+            mode: NativeQueryMode::Vector,
+            vector: Some(vec_query),
+            text_query: None,
+            top_k: 1,
+            filter: None,
+            fusion: FusionStrategy::default(),
+            include_vector: false,
+            include_metadata: false,
+            include_text: false,
+        },
+        text_fields: None,
+        facets: Vec::new(),
+    };
+    #[cfg(not(feature = "lexical-search"))]
+    let items: Vec<NativeQueryBatchItem> = (0..12)
+        .map(|i| match i % 3 {
+            0 => vec_item(vec![1.0, 0.0]),
+            1 => vec_item(vec![0.0, 1.0]),
+            _ => vec_item(vec![-1.0, 0.0]),
+        })
+        .collect();
+    #[cfg(feature = "lexical-search")]
+    let items: Vec<NativeQueryBatchItem> = (0..12)
+        .map(|i| match i % 3 {
+            0 => vec_item(vec![1.0, 0.0]),
+            1 => NativeQueryBatchItem {
+                request: NativeQueryRequest {
+                    namespace: ns.clone(),
+                    mode: NativeQueryMode::Lexical,
+                    vector: None,
+                    text_query: Some("beta".into()),
+                    top_k: 1,
+                    filter: None,
+                    fusion: FusionStrategy::default(),
+                    include_vector: false,
+                    include_metadata: false,
+                    include_text: false,
+                },
+                text_fields: None,
+                facets: Vec::new(),
+            },
+            _ => NativeQueryBatchItem {
+                request: NativeQueryRequest {
+                    namespace: ns.clone(),
+                    mode: NativeQueryMode::Hybrid,
+                    vector: Some(vec![-1.0, 0.0]),
+                    text_query: Some("gamma".into()),
+                    top_k: 1,
+                    filter: None,
+                    fusion: FusionStrategy::default(),
+                    include_vector: false,
+                    include_metadata: false,
+                    include_text: false,
+                },
+                text_fields: None,
+                facets: Vec::new(),
+            },
+        })
+        .collect();
+
+    let resp = native
+        .query_batch(&principal, &ns, items, ReadConsistency::Strong)
+        .await
+        .unwrap();
+    assert_eq!(resp.results.len(), 12);
+    for (i, result) in resp.results.iter().enumerate() {
+        let expected = match i % 3 {
+            0 => "q-alpha",
+            1 => "q-beta",
+            _ => "q-gamma",
+        };
+        assert_eq!(result.hits[0].key, expected, "batch order mismatch at {i}");
+    }
+}
+
+#[tokio::test]
+async fn native_http_facets_vector_lexical_hybrid_and_validation_contracts() {
+    let bearer_token = "s3s_live_facet-client_synthetic-secret-0001";
+    let (api, base_verifier) = setup_api("facet-tenant").await;
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "facet-client".into(),
+                bearer_token.into(),
+                "facet-tenant".into(),
+            )])
+            .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" },
+        "non_filterable_metadata_keys": ["secret_note"]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        bearer_token,
+        "PUT",
+        "/v1/namespaces/facets-ns",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 201, "create namespace: {err:?}");
+
+    // 40 docs: top bucket "gamma" (4), tie "alpha" (2) and "beta" (2), plus 1 missing category
+    // and 40 unique `bucket_many` values to verify MAX_FACET_BUCKETS_PER_FIELD (32) truncation.
+    let mut docs = Vec::with_capacity(40);
+    for i in 0..40usize {
+        let angle = (i as f32) * 0.01;
+        let mut meta = serde_json::Map::new();
+        meta.insert("bucket_many".into(), json!(format!("val-{i:02}")));
+        meta.insert("secret_note".into(), json!("confidential"));
+        if i < 4 {
+            meta.insert("category".into(), json!("gamma"));
+        } else if i < 6 {
+            meta.insert("category".into(), json!("beta"));
+        } else if i < 8 {
+            meta.insert("category".into(), json!("alpha"));
+        } else if i == 8 {
+            meta.insert("tier".into(), json!(1));
+        } else {
+            meta.insert("category".into(), json!("tail"));
+        }
+        docs.push(json!({
+            "key": format!("doc-{i:02}"),
+            "vector": [angle.cos(), angle.sin()],
+            "metadata": meta,
+            "text": "shared facet benchmark token"
+        }));
+    }
+    let upsert_body = serde_json::to_vec(&json!({ "documents": docs })).unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/facets-ns/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert: {err:?}");
+
+    // 1. Vector facets on top 9 docs with include_metadata=false:
+    //    hits doc-00..doc-08 => gamma(4), alpha(2), beta(2); doc-08 lacks "category" (no null bucket!).
+    let vec_req = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 9,
+        "include_metadata": false,
+        "facets": ["category", "bucket_many", "missing_field"]
+    }))
+    .unwrap();
+    let (status, err, body) = send_bearer(
+        &client,
+        addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/facets-ns/query",
+        Some(&vec_req),
+    )
+    .await;
+    assert_eq!(status, 200, "vector facets: {err:?} {body}");
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 9);
+    for hit in hits {
+        assert!(
+            hit.get("metadata").is_none(),
+            "include_metadata=false must omit hit metadata"
+        );
+    }
+    assert_eq!(
+        body["facets"]["category"],
+        json!([
+            { "value": "gamma", "count": 4 },
+            { "value": "alpha", "count": 2 },
+            { "value": "beta", "count": 2 }
+        ])
+    );
+    assert_eq!(body["facets"]["missing_field"], json!([]));
+
+    // Truncation at MAX_FACET_BUCKETS_PER_FIELD (32) with all 40 hits.
+    let top40_req = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 40,
+        "include_metadata": false,
+        "facets": ["bucket_many"]
+    }))
+    .unwrap();
+    let (status, _, top40_body) = send_bearer(
+        &client,
+        addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/facets-ns/query",
+        Some(&top40_req),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        top40_body["facets"]["bucket_many"]
+            .as_array()
+            .unwrap()
+            .len(),
+        32
+    );
+
+    // 2. Filtered vector query facets + Batch /queries mixing faceted and non-faceted items.
+    let batch_req = serde_json::to_vec(&json!({
+        "queries": [
+            {
+                "mode": "vector",
+                "vector": [1.0, 0.0],
+                "top_k": 10,
+                "filter": { "category": { "$in": ["alpha", "gamma"] } },
+                "include_metadata": false,
+                "facets": ["category"]
+            },
+            {
+                "mode": "vector",
+                "vector": [1.0, 0.0],
+                "top_k": 2,
+                "include_metadata": false
+            }
+        ]
+    }))
+    .unwrap();
+    let (status, err, batch_body) = send_bearer(
+        &client,
+        addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/facets-ns/queries",
+        Some(&batch_req),
+    )
+    .await;
+    assert_eq!(status, 200, "batch facets: {err:?} {batch_body}");
+    assert_eq!(
+        batch_body["results"][0]["facets"]["category"],
+        json!([
+            { "value": "gamma", "count": 4 },
+            { "value": "alpha", "count": 2 }
+        ])
+    );
+    assert!(
+        batch_body["results"][1].get("facets").is_none(),
+        "empty facets must be omitted from JSON response"
+    );
+
+    // 3. Lexical and Hybrid facet parity (501 under --no-default-features).
+    for mode in ["lexical", "hybrid"] {
+        let mut req = json!({
+            "mode": mode,
+            "text_query": "shared facet",
+            "top_k": 9,
+            "filter": { "category": { "$in": ["alpha", "beta", "gamma"] } },
+            "include_metadata": false,
+            "facets": ["category"]
+        });
+        if mode == "hybrid" {
+            req["vector"] = json!([1.0, 0.0]);
+        }
+        let body_bytes = serde_json::to_vec(&req).unwrap();
+        let (status, err, resp_body) = send_bearer(
+            &client,
+            addr,
+            bearer_token,
+            "POST",
+            "/v1/namespaces/facets-ns/query",
+            Some(&body_bytes),
+        )
+        .await;
+        if cfg!(feature = "lexical-search") {
+            assert_eq!(status, 200, "{mode} facets failed: {err:?} {resp_body}");
+            assert_eq!(
+                resp_body["facets"]["category"],
+                json!([
+                    { "value": "gamma", "count": 4 },
+                    { "value": "alpha", "count": 2 },
+                    { "value": "beta", "count": 2 }
+                ])
+            );
+            for hit in resp_body["hits"].as_array().unwrap() {
+                assert!(hit.get("metadata").is_none());
+            }
+        } else {
+            assert_eq!(status, 501);
+            assert_eq!(err.as_deref(), Some("NotImplementedException"));
+        }
+    }
+
+    // 4. Negative validation (400 ValidationException): non-filterable, >8 fields, empty, duplicate, >128 bytes.
+    let long_field = "k".repeat(129);
+    let invalid_facet_lists = vec![
+        vec!["secret_note".to_string()],
+        (0..9).map(|i| format!("f{i}")).collect::<Vec<_>>(),
+        vec!["".to_string()],
+        vec!["category".to_string(), "category".to_string()],
+        vec![long_field],
+    ];
+    for bad_facets in invalid_facet_lists {
+        let bad_req = serde_json::to_vec(&json!({
+            "mode": "vector",
+            "vector": [1.0, 0.0],
+            "top_k": 5,
+            "facets": bad_facets
+        }))
+        .unwrap();
+        let (status, err, _) = send_bearer(
+            &client,
+            addr,
+            bearer_token,
+            "POST",
+            "/v1/namespaces/facets-ns/query",
+            Some(&bad_req),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(err.as_deref(), Some("ValidationException"));
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_scoped_bearer_roles_prefixes_and_expiry_contracts() {
+    use s3search::auth::BearerRole;
+
+    let tenant = "scoped-bearer-tenant";
+    let (api, base_verifier) = setup_api(tenant).await;
+    let admin_tok = "s3s_live_kadmin_secret_admin_0001";
+    let writer_tok = "s3s_live_kwrite_secret_write_0002";
+    let reader_tok = "s3s_live_kread_secret_read_0003";
+    let multi_prefix_tok = "s3s_test_kmulti_secret_multi_0004";
+    let expired_tok = "s3s_live_kexp_secret_expired_0005";
+
+    let mut writer_cred = BearerCredential::new("kwrite".into(), writer_tok.into(), tenant.into());
+    writer_cred.role = BearerRole::Write;
+    writer_cred.namespace_prefixes = vec!["prod-".into()];
+
+    let mut reader_cred = BearerCredential::new("kread".into(), reader_tok.into(), tenant.into());
+    reader_cred.role = BearerRole::Read;
+    reader_cred.namespace_prefixes = vec!["prod-".into()];
+
+    let mut multi_cred =
+        BearerCredential::new("kmulti".into(), multi_prefix_tok.into(), tenant.into());
+    multi_cred.role = BearerRole::Read;
+    multi_cred.namespace_prefixes = vec!["prod-".into(), "staging-".into()];
+
+    let mut expired_cred = BearerCredential::new("kexp".into(), expired_tok.into(), tenant.into());
+    expired_cred.expires_at_ms = Some(1);
+
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new("kadmin".into(), admin_tok.into(), tenant.into()),
+                writer_cred,
+                reader_cred,
+                multi_cred,
+                expired_cred,
+            ])
+            .unwrap(),
+    );
+
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    // Admin creates namespaces inside and outside writer/reader prefixes.
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    for ns in ["prod-alpha", "staging-beta"] {
+        let (status, err, _) = send_bearer(
+            &client,
+            addr,
+            admin_tok,
+            "PUT",
+            &format!("/v1/namespaces/{ns}"),
+            Some(&ns_body),
+        )
+        .await;
+        assert_eq!(status, 201, "admin create {ns}: {err:?}");
+    }
+
+    // Expired token rejected with 401 (RFC 6750 Bearer challenge).
+    let (status, err, _) =
+        send_bearer(&client, addr, expired_tok, "GET", "/v1/namespaces", None).await;
+    assert_eq!(status, 401);
+    assert_eq!(err.as_deref(), Some("UnauthorizedException"));
+
+    // Write role denied admin routes (PUT/DELETE namespace) and disallowed namespace prefix.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        writer_tok,
+        "PUT",
+        "/v1/namespaces/prod-gamma",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    let upsert_body = serde_json::to_vec(&json!({
+        "documents": [{
+            "key": "doc-1",
+            "vector": [1.0, 0.0],
+            "metadata": { "env": "prod" }
+        }]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        writer_tok,
+        "POST",
+        "/v1/namespaces/staging-beta/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // Write role succeeds on allowed `prod-alpha`.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        writer_tok,
+        "POST",
+        "/v1/namespaces/prod-alpha/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 200, "writer upsert failed: {err:?}");
+
+    // Read role denied writes, allowed queries on `prod-alpha`, denied `staging-beta`.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        reader_tok,
+        "POST",
+        "/v1/namespaces/prod-alpha/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    let query_body = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 5
+    }))
+    .unwrap();
+    let (status, err, qresp) = send_bearer(
+        &client,
+        addr,
+        reader_tok,
+        "POST",
+        "/v1/namespaces/prod-alpha/query",
+        Some(&query_body),
+    )
+    .await;
+    assert_eq!(status, 200, "reader query failed: {err:?}");
+    assert_eq!(qresp["hits"][0]["key"], "doc-1");
+
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        reader_tok,
+        "POST",
+        "/v1/namespaces/staging-beta/query",
+        Some(&query_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // Single-prefix reader auto-scopes ListNamespaces (`GET /v1/namespaces`) and rejects foreign ?prefix=.
+    let (status, err, list_resp) =
+        send_bearer(&client, addr, reader_tok, "GET", "/v1/namespaces", None).await;
+    assert_eq!(status, 200, "single-prefix list failed: {err:?}");
+    let listed: Vec<&str> = list_resp["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ns| ns["namespace"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["prod-alpha"]);
+
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        reader_tok,
+        "GET",
+        "/v1/namespaces?prefix=staging-",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // Multi-prefix reader must provide explicit allowed ?prefix=.
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        multi_prefix_tok,
+        "GET",
+        "/v1/namespaces",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, _, multi_list) = send_bearer(
+        &client,
+        addr,
+        multi_prefix_tok,
+        "GET",
+        "/v1/namespaces?prefix=staging-",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(multi_list["namespaces"].as_array().unwrap().len(), 1);
+    assert_eq!(multi_list["namespaces"][0]["namespace"], "staging-beta");
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_suspension_revocation_and_cache_eviction_contracts() {
+    use s3search::{
+        admission::{AdmissionClock, AdmissionConfig, LocalAdmission},
+        policy::{AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef},
+    };
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct ZeroClock;
+    impl AdmissionClock for ZeroClock {
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let tenant = "suspend-tenant";
+    let key_primary = "s3s_live_kprimary_secret_value_0001";
+    let key_backup = "s3s_live_kbackup_secret_value_0002";
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let metadata = Arc::new(ObjectMetadata::new(store.clone(), "suspend-test", None).unwrap());
+    let catalog = Arc::new(
+        ObjectCatalog::new(store.clone(), "suspend-test", None, metadata.clone()).unwrap(),
+    );
+    let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+    let engine = Arc::new(Engine::new(metadata, blobs).with_checkpoint_cache(16 * 1024 * 1024));
+
+    let admission = Arc::new(
+        LocalAdmission::new(
+            AdmissionConfig {
+                cell: "test-cell".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec![tenant.into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 2,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            Arc::new(ZeroClock),
+        )
+        .unwrap(),
+    );
+
+    let install_policy = |revision: u64, status: TenantStatus, revoked: Vec<String>| {
+        let mut limits = Limits::development();
+        limits.max_concurrency = 4;
+        let policy = EffectivePolicy {
+            tenant: tenant.into(),
+            revision,
+            tier: TierRef {
+                tenant: None,
+                id: "pro".into(),
+                version: 1,
+            },
+            status,
+            limits,
+            revoked_access_keys: revoked,
+            effective_by_ms: 30_000,
+        };
+        for class in [
+            BudgetClass::Maintenance,
+            BudgetClass::Query,
+            BudgetClass::Write,
+            BudgetClass::Admin,
+        ] {
+            if !policy.permits(class) {
+                continue;
+            }
+            let attempt = admission.begin_refresh(tenant, class).unwrap();
+            let concurrency = if class == BudgetClass::Maintenance {
+                1
+            } else {
+                4
+            };
+            let lease = AllocationLease {
+                allocation_id: attempt.allocation_id().into(),
+                tenant: tenant.into(),
+                cell: admission.cell().into(),
+                process: admission.process().into(),
+                budget: class,
+                epoch: revision,
+                policy_revision: revision,
+                issued_at_ms: 60_000,
+                expires_at_ms: 90_000,
+                window: 1,
+                units: 100,
+                concurrency,
+                policy: policy.clone(),
+            };
+            admission.install(&attempt, lease).unwrap();
+        }
+    };
+
+    install_policy(1, TenantStatus::Active, vec![]);
+
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: REGION.into(),
+                account_id: ACCOUNT_ID.into(),
+                writer_owner: "suspend-writer".into(),
+            },
+        )
+        .unwrap()
+        .with_admission(admission.clone()),
+    );
+
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory(REGION.into())
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new("kprimary".into(), key_primary.into(), tenant.into()),
+                BearerCredential::new("kbackup".into(), key_backup.into(), tenant.into()),
+            ])
+            .unwrap(),
+    );
+
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api.clone(), verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    // Active: create namespace, upsert, and populate eventual cache.
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "PUT",
+        "/v1/namespaces/app-main",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let doc_body = serde_json::to_vec(&json!({
+        "documents": [{ "key": "d1", "vector": [1.0, 0.0] }]
+    }))
+    .unwrap();
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/documents",
+        Some(&doc_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let eventual_query = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 5,
+        "consistency": "eventual",
+        "max_staleness_ms": 5000
+    }))
+    .unwrap();
+    let (status, _, resp) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(resp["hits"][0]["key"], "d1");
+
+    // Transition -> WriteBlocked: writes 403, admin 201, reads 200.
+    install_policy(2, TenantStatus::WriteBlocked, vec![]);
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/documents",
+        Some(&doc_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "PUT",
+        "/v1/namespaces/app-secondary",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Transition -> ReadOnly: queries 200, writes & admin 403.
+    install_policy(3, TenantStatus::ReadOnly, vec![]);
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "PUT",
+        "/v1/namespaces/app-blocked",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Transition -> Suspended: queries 403 AND resident eventual/RAM caches evicted!
+    install_policy(4, TenantStatus::Suspended, vec![]);
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    assert_eq!(
+        api.evict_tenant_cache(tenant),
+        0,
+        "suspended block must have evicted eventual_snapshot_cache and tenant RAM caches"
+    );
+
+    // Restore Active + repopulate cache, then revoke `kprimary` -> kprimary 403 + cache evicted, kbackup 200.
+    install_policy(5, TenantStatus::Active, vec![]);
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    install_policy(6, TenantStatus::Active, vec!["kprimary".into()]);
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        key_primary,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    assert_eq!(
+        api.evict_tenant_cache(tenant),
+        0,
+        "key revocation must have evicted tenant RAM caches"
+    );
+
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        key_backup,
+        "POST",
+        "/v1/namespaces/app-main/query",
+        Some(&eventual_query),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_agent_memory_prefix_stability_supersede_ttl_decay_and_rbac() {
+    use s3search::auth::BearerRole;
+
+    let tenant = "memory-api-tenant";
+    let (api, base_verifier) = setup_api(tenant).await;
+    let admin_tok = "s3s_live_memadm_secret_admin_0001";
+    let read_tok = "s3s_live_memread_secret_read_0002";
+
+    let mut read_cred = BearerCredential::new("memread".into(), read_tok.into(), tenant.into());
+    read_cred.role = BearerRole::Read;
+    read_cred.namespace_prefixes = vec!["mem-".into()];
+
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new("memadm".into(), admin_tok.into(), tenant.into()),
+                read_cred,
+            ])
+            .unwrap(),
+    );
+
+    let server = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        api.clone(),
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 4, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "PUT",
+        "/v1/namespaces/mem-ns",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 201, "create mem-ns: {err:?}");
+
+    // Reject reserved `_mem_*` custom metadata key with 400.
+    let bad_body = serde_json::to_vec(&json!({
+        "memories": [{
+            "id": "bad-mem",
+            "kind": "pinned",
+            "text": "invalid reserved key",
+            "vector": [1.0, 0.0, 0.0, 0.0],
+            "agent_id": "assistant",
+            "metadata": { "_mem_tamper": "x" }
+        }]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories",
+        Some(&bad_body),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(err.as_deref(), Some("ValidationException"));
+
+    // Read-scoped token is denied writes on memories routes (403).
+    let upsert_body = serde_json::to_vec(&json!({
+        "memories": [
+            {
+                "id": "pin-2",
+                "kind": "pinned",
+                "text": "User works out of San Francisco.",
+                "vector": [0.0, 1.0, 0.0, 0.0],
+                "agent_id": "assistant",
+                "user_id": "u-1",
+                "created_at_ms": 2000,
+                "valid_at_ms": 1000,
+                "metadata": { "tier": "core" }
+            },
+            {
+                "id": "pin-1",
+                "kind": "pinned",
+                "text": "User prefers concise Rust code snippets.",
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "agent_id": "assistant",
+                "user_id": "u-1",
+                "created_at_ms": 1000,
+                "valid_at_ms": 1000
+            },
+            {
+                "id": "ep-old",
+                "kind": "episodic",
+                "text": "Earlier chat about sfo3 deployment.",
+                "vector": [0.99, 0.05, 0.0, 0.0],
+                "agent_id": "assistant",
+                "user_id": "u-1",
+                "session_id": "sess-1",
+                "created_at_ms": 1000,
+                "valid_at_ms": 1000
+            },
+            {
+                "id": "ep-fresh",
+                "kind": "episodic",
+                "text": "Recent discussion about Canary rollback gates.",
+                "vector": [0.95, 0.1, 0.0, 0.0],
+                "agent_id": "assistant",
+                "user_id": "u-1",
+                "session_id": "sess-2",
+                "created_at_ms": 10000,
+                "valid_at_ms": 1000,
+                "importance": 2.0
+            },
+            {
+                "id": "ep-expired",
+                "kind": "episodic",
+                "text": "Expired OTP code hint.",
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "agent_id": "assistant",
+                "user_id": "u-1",
+                "created_at_ms": 1000,
+                "valid_at_ms": 1000,
+                "expires_at_ms": 5000
+            },
+            {
+                "id": "ep-future",
+                "kind": "episodic",
+                "text": "Future scheduled sprint note.",
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "agent_id": "assistant",
+                "user_id": "u-1",
+                "created_at_ms": 1000,
+                "valid_at_ms": 20000
+            }
+        ]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        read_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    let (status, err, upsert_resp) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert memories: {err:?}");
+    assert_eq!(upsert_resp["upserted"], 6);
+
+    // Two distinct queries keep stable_prefix_memories, prefix_digest, and routing_affinity_key identical.
+    let recall_a_body = serde_json::to_vec(&json!({
+        "agent_id": "assistant",
+        "user_id": "u-1",
+        "query_vector": [1.0, 0.0, 0.0, 0.0],
+        "top_k": 5,
+        "pinned_limit": 8,
+        "as_of_ms": 10000,
+        "half_life_ms": 2000.0
+    }))
+    .unwrap();
+    let (status, err, recall_a) = send_bearer(
+        &client,
+        addr,
+        read_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:recall",
+        Some(&recall_a_body),
+    )
+    .await;
+    assert_eq!(status, 200, "recall A: {err:?}");
+
+    let prefix_ids: Vec<&str> = recall_a["stable_prefix_memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(prefix_ids, vec!["pin-1", "pin-2"]);
+    assert_eq!(
+        recall_a["stable_prefix_memories"][1]["metadata"]["tier"],
+        "core"
+    );
+    let suffix_ids: Vec<&str> = recall_a["dynamic_suffix_memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(suffix_ids, vec!["ep-fresh", "ep-old"]);
+
+    let recall_b_body = serde_json::to_vec(&json!({
+        "agent_id": "assistant",
+        "user_id": "u-1",
+        "query_vector": [0.0, 1.0, 0.0, 0.0],
+        "top_k": 5,
+        "pinned_limit": 8,
+        "as_of_ms": 10000
+    }))
+    .unwrap();
+    let (status, _, recall_b) = send_bearer(
+        &client,
+        addr,
+        read_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:recall",
+        Some(&recall_b_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(recall_a["prefix_digest"], recall_b["prefix_digest"]);
+    assert_eq!(
+        recall_a["routing_affinity_key"],
+        recall_b["routing_affinity_key"]
+    );
+
+    // Supersede pin-2 -> pin-3 rotates prefix_digest & preserves audit record on memories:fetch.
+    let supersede_body = serde_json::to_vec(&json!({
+        "target_id": "pin-2",
+        "invalidated_at_ms": 11000,
+        "replacement": {
+            "id": "pin-3",
+            "kind": "pinned",
+            "text": "User works out of New York.",
+            "vector": [0.0, 1.0, 0.0, 0.0],
+            "agent_id": "assistant",
+            "user_id": "u-1",
+            "created_at_ms": 11000,
+            "valid_at_ms": 11000
+        }
+    }))
+    .unwrap();
+    let (status, err, sup_resp) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:supersede",
+        Some(&supersede_body),
+    )
+    .await;
+    assert_eq!(status, 200, "supersede: {err:?}");
+    assert_eq!(sup_resp["superseded_id"], "pin-2");
+    assert_eq!(sup_resp["replacement_id"], "pin-3");
+
+    let recall_after_body = serde_json::to_vec(&json!({
+        "agent_id": "assistant",
+        "user_id": "u-1",
+        "query_vector": [0.0, 1.0, 0.0, 0.0],
+        "top_k": 5,
+        "pinned_limit": 8,
+        "as_of_ms": 12000
+    }))
+    .unwrap();
+    let (status, _, recall_after) = send_bearer(
+        &client,
+        addr,
+        read_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:recall",
+        Some(&recall_after_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_ne!(recall_after["prefix_digest"], recall_a["prefix_digest"]);
+    let prefix_after_ids: Vec<&str> = recall_after["stable_prefix_memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(prefix_after_ids, vec!["pin-1", "pin-3"]);
+
+    let fetch_body = serde_json::to_vec(&json!({
+        "ids": ["pin-2", "pin-3"],
+        "include_vector": false,
+        "include_metadata": true
+    }))
+    .unwrap();
+    let (status, _, fetched) = send_bearer(
+        &client,
+        addr,
+        read_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:fetch",
+        Some(&fetch_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(fetched["memories"][0]["active"], false);
+    assert_eq!(fetched["memories"][0]["superseded_by"], "pin-3");
+    assert_eq!(fetched["memories"][1]["active"], true);
+
+    let del_body = serde_json::to_vec(&json!({ "ids": ["ep-future"] })).unwrap();
+    let (status, _, del_resp) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:delete",
+        Some(&del_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(del_resp["deleted"], 1);
+
+    server.shutdown().await.unwrap();
+
+    // Read-only listener permits recall/fetch (200) and blocks mutations (403).
+    let ro_server =
+        NativeApiServer::bind_read_only("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+            .await
+            .unwrap();
+    let ro_addr = ro_server.local_addr();
+    let (status, _, _) = send_bearer(
+        &client,
+        ro_addr,
+        read_tok,
+        "POST",
+        "/v1/namespaces/mem-ns/memories:recall",
+        Some(&recall_a_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    for path in ["memories", "memories:supersede", "memories:delete"] {
+        let body_bytes = match path {
+            "memories" => &upsert_body,
+            "memories:supersede" => &supersede_body,
+            _ => &del_body,
+        };
+        let (status, err, _) = send_bearer(
+            &client,
+            ro_addr,
+            admin_tok,
+            "POST",
+            &format!("/v1/namespaces/mem-ns/{path}"),
+            Some(body_bytes),
+        )
+        .await;
+        assert_eq!(status, 403, "read_only must reject {path}");
+        assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    }
+    ro_server.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "lexical-search")]
+#[tokio::test]
+async fn native_http_agent_memory_hybrid_recall_and_eventual_consistency() {
+    let tenant = "memory-hybrid-tenant";
+    let (api, verifier) = setup_api(tenant).await;
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+    let creds = static_creds("s3search");
+
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 4, "metric": "cosine" }
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "PUT",
+        "/v1/namespaces/mem-hybrid",
+        Some(&ns_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let upsert_body = serde_json::to_vec(&json!({
+        "memories": [
+            {
+                "id": "pin-style",
+                "kind": "pinned",
+                "text": "Always cite deployment file links.",
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "agent_id": "coder",
+                "user_id": "dev-1",
+                "created_at_ms": 100
+            },
+            {
+                "id": "ep-kw",
+                "kind": "episodic",
+                "text": "Configured Argocd Gateway API canary rollback slope threshold.",
+                "vector": [0.7, 0.7, 0.0, 0.0],
+                "agent_id": "coder",
+                "user_id": "dev-1",
+                "created_at_ms": 500,
+                "metadata": { "env": "prod" }
+            },
+            {
+                "id": "ep-vec",
+                "kind": "episodic",
+                "text": "Edited server configuration JSON template for staging.",
+                "vector": [0.99, 0.05, 0.0, 0.0],
+                "agent_id": "coder",
+                "user_id": "dev-1",
+                "created_at_ms": 500,
+                "metadata": { "env": "staging" }
+            }
+        ]
+    }))
+    .unwrap();
+    let (status, _, _) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/mem-hybrid/memories",
+        Some(&upsert_body),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let recall_hybrid = serde_json::to_vec(&json!({
+        "agent_id": "coder",
+        "user_id": "dev-1",
+        "mode": "hybrid",
+        "query_vector": [0.98, 0.1, 0.0, 0.0],
+        "text_query": "canary rollback gateway",
+        "top_k": 5,
+        "pinned_limit": 8,
+        "consistency": "eventual",
+        "max_staleness_ms": 5000,
+        "filter": { "env": { "$eq": "prod" } }
+    }))
+    .unwrap();
+    let (status, _, resp) = send_signed(
+        &client,
+        addr,
+        creds,
+        "POST",
+        "/v1/namespaces/mem-hybrid/memories:recall",
+        Some(&recall_hybrid),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "hybrid recall: {resp}");
+    assert_eq!(resp["mode"], "hybrid");
+    assert_eq!(resp["consistency"], "eventual");
+    assert_eq!(resp["stable_prefix_memories"][0]["id"], "pin-style");
+    let suffix = resp["dynamic_suffix_memories"].as_array().unwrap();
+    assert_eq!(suffix.len(), 1);
+    assert_eq!(suffix[0]["id"], "ep-kw");
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_returns_413_401_www_authenticate_and_serves_h2c_concurrently() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, Version},
+    };
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::net::TcpStream;
+
+    let bearer_token = "s3s_live_f4-bearer_synthetic-secret-0001";
+    let (api, base_verifier) = setup_api("f4-transport-tenant").await;
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "f4-bearer".into(),
+                bearer_token.into(),
+                "f4-transport-tenant".into(),
+            )])
+            .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let http1_client = reqwest::Client::new();
+
+    // 1. Missing Authorization and invalid/empty Bearer tokens -> 401 + WWW-Authenticate: Bearer.
+    for header in [None, Some("Bearer"), Some("Bearer wrong-bearer-token-0000")] {
+        let mut req = http1_client.get(format!("http://{addr}/v1/namespaces"));
+        if let Some(value) = header {
+            req = req.header("authorization", value);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "header={header:?}");
+        assert_eq!(
+            resp.headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer"),
+            "header={header:?}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-amzn-errortype")
+                .and_then(|v| v.to_str().ok()),
+            Some("UnauthorizedException")
+        );
+    }
+
+    // Invalid SigV4 signature stays 403 AccessDeniedException (no Bearer 401 prompt).
+    let bad_sigv4 = Creds {
+        secret_key: "wrong-secret-key",
+        ..static_creds("s3search")
+    };
+    let (status, err, _) = send_signed(
+        &http1_client,
+        addr,
+        bad_sigv4,
+        "GET",
+        "/v1/namespaces",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // 2. Oversized query (> 1 MiB) and oversized documents batch (> 20 MiB) -> 413 PayloadTooLargeException.
+    let oversized_query = vec![b' '; 1024 * 1024 + 1];
+    let (status, err, _) = send_bearer(
+        &http1_client,
+        addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/f4-ns/query",
+        Some(&oversized_query),
+    )
+    .await;
+    assert_eq!(status, 413);
+    assert_eq!(err.as_deref(), Some("PayloadTooLargeException"));
+
+    let oversized_docs = vec![b' '; s3search::api::MAX_PUT_VECTORS_BODY_BYTES + 1];
+    let (status, err, _) = send_bearer(
+        &http1_client,
+        addr,
+        bearer_token,
+        "POST",
+        "/v1/namespaces/f4-ns/documents",
+        Some(&oversized_docs),
+    )
+    .await;
+    assert_eq!(status, 413);
+    assert_eq!(err.as_deref(), Some("PayloadTooLargeException"));
+
+    // 3. Prior-knowledge HTTP/2 (h2c) works on the same listener alongside HTTP/1.1.
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut h2_sender, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    let h2_driver = tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    let create_req = Request::builder()
+        .method("PUT")
+        .uri(format!("http://{addr}/v1/namespaces/f4-h2c-ns"))
+        .version(Version::HTTP_2)
+        .header("host", addr.to_string())
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "vector": { "dimension": 2, "metric": "cosine" }
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    h2_sender.ready().await.unwrap();
+    let create_resp = h2_sender.send_request(create_req).await.unwrap();
+    assert_eq!(create_resp.version(), Version::HTTP_2);
+    assert_eq!(create_resp.status().as_u16(), 201);
+
+    let upsert_req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/v1/namespaces/f4-h2c-ns/documents"))
+        .version(Version::HTTP_2)
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "documents": [
+                    { "key": "h2c-1", "vector": [1.0, 0.0] },
+                    { "key": "h2c-2", "vector": [0.0, 1.0] }
+                ]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    h2_sender.ready().await.unwrap();
+    let upsert_resp = h2_sender.send_request(upsert_req).await.unwrap();
+    assert_eq!(upsert_resp.version(), Version::HTTP_2);
+    assert_eq!(upsert_resp.status().as_u16(), 200);
+
+    // Multiplex concurrent HTTP/2 queries over the same h2c TCP stream.
+    let mut query_futs = Vec::new();
+    for vec in [[1.0_f32, 0.0], [0.0, 1.0]] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://{addr}/v1/namespaces/f4-h2c-ns/query"))
+            .version(Version::HTTP_2)
+            .header("authorization", format!("Bearer {bearer_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "mode": "vector",
+                    "vector": vec,
+                    "top_k": 1
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        h2_sender.ready().await.unwrap();
+        query_futs.push(h2_sender.send_request(req));
+    }
+    let responses = futures::future::join_all(query_futs).await;
+    for (idx, resp) in responses.into_iter().enumerate() {
+        let resp = resp.unwrap();
+        assert_eq!(resp.version(), Version::HTTP_2);
+        assert_eq!(resp.status().as_u16(), 200);
+        let bytes = to_bytes(Body::new(resp.into_body()), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let expected_key = if idx == 0 { "h2c-1" } else { "h2c-2" };
+        assert_eq!(body["hits"][0]["key"], expected_key);
+    }
+
+    // Confirm HTTP/1.1 still works against the exact same auto::Builder listener.
+    let (status, err, resp) = send_bearer(
+        &http1_client,
+        addr,
+        bearer_token,
+        "GET",
+        "/v1/namespaces/f4-h2c-ns",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "http1 get after h2c: {err:?}");
+    assert_eq!(resp["namespace"], "f4-h2c-ns");
+
+    // Ordinary HTTP/2 clients send full `:scheme` + `:authority` URIs (often without `Host`),
+    // while mismatched `Host` and HTTP/1.1 absolute-URI requests must still be rejected as 403.
+    let authority_get = Request::builder()
+        .method("GET")
+        .uri(format!("http://{addr}/v1/namespaces/f4-h2c-ns"))
+        .version(Version::HTTP_2)
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .body(Body::empty())
+        .unwrap();
+    h2_sender.ready().await.unwrap();
+    let authority_resp = h2_sender.send_request(authority_get).await.unwrap();
+    assert_eq!(authority_resp.version(), Version::HTTP_2);
+    assert_eq!(authority_resp.status().as_u16(), 200);
+
+    let mismatched_host_req = Request::builder()
+        .method("GET")
+        .uri(format!("http://{addr}/v1/namespaces/f4-h2c-ns"))
+        .version(Version::HTTP_2)
+        .header("host", "mismatched.example.com")
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .body(Body::empty())
+        .unwrap();
+    h2_sender.ready().await.unwrap();
+    let mismatched_resp = h2_sender.send_request(mismatched_host_req).await.unwrap();
+    assert_eq!(mismatched_resp.status().as_u16(), 403);
+
+    drop(h2_sender);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h2_driver).await;
+    server.shutdown().await.unwrap();
+}

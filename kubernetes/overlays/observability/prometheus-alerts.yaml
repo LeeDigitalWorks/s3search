@@ -1,0 +1,111 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: s3search-alerts
+  labels:
+    app: s3search
+spec:
+  groups:
+  - name: s3search.slo.rules
+    rules:
+    - alert: S3SearchApiAvailabilitySLOBreach
+      expr: |
+        (
+          sum(rate(s3search_api_requests_total{outcome=~"internal|dependency|timeout"}[5m]))
+          /
+          clamp_min(sum(rate(s3search_api_requests_total[5m])), 0.001)
+        ) > 0.01
+        and
+        (
+          sum(rate(s3search_api_requests_total{outcome=~"internal|dependency|timeout"}[30m]))
+          /
+          clamp_min(sum(rate(s3search_api_requests_total[30m])), 0.001)
+        ) > 0.005
+      for: 5m
+      labels:
+        severity: critical
+        slo: availability
+      annotations:
+        summary: "s3search server error rate breaching 99.5% availability SLO"
+    - alert: S3SearchHighErrorRate
+      expr: |
+        (
+          sum(rate(s3search_api_requests_total{outcome=~"internal|dependency|timeout"}[5m]))
+          /
+          clamp_min(sum(rate(s3search_api_requests_total[5m])), 0.001)
+        ) > 0.02
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "s3search server failure rate (internal/dependency/timeout) above 2%"
+    - alert: S3SearchApiLatencyP99SLOBreach
+      expr: |
+        histogram_quantile(
+          0.99,
+          sum by (le) (rate(s3search_api_request_duration_seconds_bucket[5m]))
+        ) > 0.25
+      for: 10m
+      labels:
+        severity: warning
+        slo: latency
+      annotations:
+        summary: "s3search API p99 request latency sustained above 250ms"
+  - name: s3search.rules
+    rules:
+    - alert: S3SearchInflightSaturation
+      expr: sum(s3search_api_requests_inflight) > 48
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search inflight API requests sustained high"
+    - alert: S3SearchCapacityRejections
+      expr: sum(rate(s3search_search_capacity_rejections_total[5m])) > 0 or sum(rate(s3search_api_requests_total{outcome="capacity"}[5m])) > 0.5
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search shedding requests or searches due to local capacity limits"
+    - alert: S3SearchDiskCacheCorruption
+      expr: increase(s3search_checkpoint_disk_cache_events_total{operation="read",outcome="corrupt"}[5m]) > 0
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search ciphertext NVMe disk cache detected corrupt entries (authoritative S3 fallback active)"
+    - alert: S3SearchHedgeSlowdownSuppression
+      expr: increase(s3search_immutable_hedges_total{outcome="suppressed_slowdown"}[5m]) > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search suppressed immutable GET hedging due to object-store SlowDown throttling"
+    - alert: S3SearchIndexingLagHigh
+      expr: max(s3search_indexing_lag_mutations) > 50000
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search compaction lag exceeds 50k pending WAL mutations"
+    - alert: S3SearchObservabilityDroppedEvents
+      expr: increase(s3search_observability_dropped_events_total[5m]) > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search observability queue dropped events"
+    - alert: S3SearchObservabilityFlushErrors
+      expr: increase(s3search_observability_flush_errors_total[5m]) > 0
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search observability sink export failures"
+    - alert: S3SearchMeteringFlushErrors
+      expr: increase(s3search_metering_flush_errors_total[5m]) > 0
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "s3search metering webhook flush failures"

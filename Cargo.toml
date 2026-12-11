@@ -1,0 +1,77 @@
+[package]
+name = "s3search"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+default-run = "s3search-api"
+
+[features]
+default = ["lexical-search"]
+# Tantivy BM25 full-text & hybrid search (disable via --no-default-features for vector-only builds)
+lexical-search = ["dep:tantivy"]
+# Optional AWS KMS envelope key wrapping
+kms = ["dep:aws-sdk-kms"]
+
+[workspace]
+members = [
+    "crates/s3v-proto",
+    "crates/s3v-filter",
+    "crates/s3v-format",
+    "crates/s3v-ingest",
+    "crates/s3v-catalog",
+    "crates/s3v-commit",
+    "crates/s3v-index",
+    "crates/s3v-query",
+    "crates/s3v-objstore",
+]
+default-members = ["."]
+resolver = "3"
+
+[dependencies]
+base64 = "=0.22.1"
+aws-sdk-kms = { version = "=1.123.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
+zeroize = "=1.9.1"
+zstd = "=0.13.3"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+hmac = "0.12"
+hkdf = "=0.12.4"
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "server-auto", "http1", "http2"] }
+time = "0.3"
+async-trait = "0.1"
+libc = "0.2"
+lru = "=0.16.4"
+bytes = "1"
+futures = "0.3"
+object_store = { version = "=0.14.2", features = ["aws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+s3v-filter = { path = "crates/s3v-filter" }
+s3v-format = { path = "crates/s3v-format" }
+s3v-ingest = { path = "crates/s3v-ingest" }
+s3v-catalog = { path = "crates/s3v-catalog" }
+s3v-commit = { path = "crates/s3v-commit" }
+s3v-index = { path = "crates/s3v-index" }
+s3v-query = { path = "crates/s3v-query" }
+s3v-objstore = { path = "crates/s3v-objstore" }
+s3v-proto = { path = "crates/s3v-proto" }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+tantivy = { version = "=0.26.2", default-features = false, optional = true }
+tempfile = "3"
+prometheus = "=0.14.0"
+
+reqwest = { version = "=0.13.5", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+proptest = "1"
+tokio = { version = "1", features = ["test-util"] }

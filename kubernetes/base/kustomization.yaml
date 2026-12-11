@@ -1,0 +1,41 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [statefulset.yaml, network.yaml, gateway.yaml]
+configMapGenerator:
+- name: s3search-settings
+  envs: [settings.env]
+  literals:
+  - S3SEARCH_HTTP_MAX_CONNECTIONS=64
+  - S3SEARCH_HTTP_MAX_REQUESTS=16
+  - S3SEARCH_HTTP_RESERVED_VECTOR_READS=2
+  - S3SEARCH_HTTP_MAX_COLD_REQUESTS=8
+  - S3SEARCH_HTTP_MAX_WAITING_QUERIES=8
+  - S3SEARCH_MAX_OPERATIONS=16
+  - S3SEARCH_MAX_CPU_TASKS=2
+  # Zero disables the per-index publication queue.
+  # - S3SEARCH_GROUP_COMMIT_QUEUE_WAIT_MS=0
+  # With a positive queue wait, backlog batches pending puts without a fill timer.
+  # - S3SEARCH_GROUP_COMMIT_QUEUE_POLICY=backlog
+  # - S3SEARCH_GROUP_COMMIT_QUEUE_BYTES=262144
+  # - S3SEARCH_GROUP_COMMIT_QUEUE_MEMBERS=4
+  # Optional overrides for admitted internal waits (default 5000 ms, range 0..=30000, bounded by outer request deadlines; set 0 for fail-fast):
+  # - S3SEARCH_ENCRYPT_CPU_WAIT_MS=5000
+  # - S3SEARCH_MATERIALIZED_READ_CPU_WAIT_MS=5000
+  # - S3SEARCH_SNAPSHOT_PENDING_WAIT_MS=5000
+  - S3SEARCH_MAX_BACKGROUND_OPERATIONS=2
+  - S3SEARCH_MAX_IMMUTABLE_IO=8
+  # - S3SEARCH_RESERVE_CHECKPOINT_WAL_GET=1
+  - S3SEARCH_REUSE_PUBLICATION_WRITER_SCHEMA=1
+  - S3SEARCH_ASYNC_COLLAPSED_ROLLUP=1
+  - S3SEARCH_MAX_CONDITIONAL_OPERATIONS=64
+  - S3SEARCH_RAW_READS_WITH_IMMUTABLE_IO=0
+  # Default policy is s3-fifo; set lru to opt back into LRU eviction.
+  - S3SEARCH_CHECKPOINT_DISK_CACHE_POLICY=s3-fifo
+  - S3SEARCH_S3_POOL_MAX_IDLE_PER_HOST=16
+  # - S3SEARCH_S3_POOL_IDLE_TIMEOUT_MS=30000
+images:
+- name: s3search-api
+  newName: ghcr.io/s3search/s3search
+  newTag: "1.0.0"
+  # Pin an immutable image digest from your build or registry before deploying:
+  # digest: sha256:...

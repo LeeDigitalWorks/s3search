@@ -1,0 +1,45 @@
+# Single-node s3search container deployment against any BYO S3-compatible provider
+# (or local VersityGW started via docker-compose.local-s3.yml).
+services:
+  s3search:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${S3SEARCH_IMAGE:-ghcr.io/s3search/s3search:1.0.0}
+    entrypoint: ["${S3SEARCH_ENTRYPOINT:-/usr/local/bin/s3search-native-api}"]
+    command: ["--config", "/etc/s3search/profiles/small-2vcpu.json"]
+    read_only: true
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:8081:8081"
+    environment:
+      S3SEARCH_API_LISTEN: "0.0.0.0:8081"
+      S3SEARCH_API_POD_HTTP: "1"
+      # Loopback listener required when storage.readiness_object is enabled (e.g. small-2vcpu.json).
+      S3SEARCH_METRICS_LISTEN: "127.0.0.1:9108"
+      S3SEARCH_API_CREDENTIALS_FILE: /private/credentials.json
+      S3SEARCH_ENCRYPTION_CONFIG_FILE: /private/encryption.json
+      # Optional: mount mode-0600 bearer tokens and set S3SEARCH_NATIVE_BEARER_TOKENS_FILE=/private/bearer-tokens.json
+      S3SEARCH_CHECKPOINT_DISK_CACHE_DIR: /cache
+      S3SEARCH_ENDPOINT: ${S3SEARCH_ENDPOINT:?set S3SEARCH_ENDPOINT to an https:// S3 endpoint or loopback test URL}
+      S3SEARCH_REGION: ${S3SEARCH_REGION:-us-east-1}
+      S3SEARCH_BUCKET: ${S3SEARCH_BUCKET:?set S3SEARCH_BUCKET}
+      S3SEARCH_ACCESS_KEY_ID: ${S3SEARCH_ACCESS_KEY_ID:?set S3SEARCH_ACCESS_KEY_ID}
+      S3SEARCH_SECRET_ACCESS_KEY: ${S3SEARCH_SECRET_ACCESS_KEY:?set S3SEARCH_SECRET_ACCESS_KEY}
+      S3SEARCH_VIRTUAL_HOSTED: ${S3SEARCH_VIRTUAL_HOSTED:-1}
+      S3SEARCH_LOCAL_HTTP: ${S3SEARCH_LOCAL_HTTP:-0}
+      S3SEARCH_OBSERVABILITY_PROMETHEUS_ENABLED: ${S3SEARCH_OBSERVABILITY_PROMETHEUS_ENABLED:-1}
+      S3SEARCH_OBSERVABILITY_LOG_SINK: ${S3SEARCH_OBSERVABILITY_LOG_SINK:-stdout_json}
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:9108/readyz"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 15s
+    volumes:
+      - ${S3SEARCH_CREDENTIALS_FILE:?set S3SEARCH_CREDENTIALS_FILE to a mode-0600 credentials JSON file}:/private/credentials.json:ro
+      - ${S3SEARCH_ENCRYPTION_FILE:?set S3SEARCH_ENCRYPTION_FILE to a mode-0600 encryption JSON file}:/private/encryption.json:ro
+      - s3search-cache:/cache
+
+volumes:
+  s3search-cache:

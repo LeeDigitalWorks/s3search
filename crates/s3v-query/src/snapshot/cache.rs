@@ -1,0 +1,1058 @@
+#[cfg(test)]
+use super::CentroidScoringGate;
+use super::{
+    CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey, CoalescedLoads,
+    DEFAULT_ANN_WAL_GROUP_SLOTS, Error, FilteredPage, FilteredPageKey, HierarchicalL1Partition,
+    HierarchicalPartitionKey, IndexId, MAX_WAL_BATCHES, ObjectRef, ProtectedCheckpointFactory,
+    ProtectedCheckpointView, ProtectedView, ReadCache, Records, ResetEvictingFlag, Result,
+    SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget, SharedWalBatchBudget,
+    Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef, VersionedDocument, WalKey,
+    WalLoads, ann_wal_blocks, centroid_page_budget, replay_cache, same_cut_replay,
+};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+
+const FILTERED_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
+const MAX_FILTERED_CACHE_ENTRIES: usize = 16 * s3v_format::layout::MAX_PACKED_RECORD_PAGES;
+const FILTERED_PAGE_READS: usize = 8;
+
+fn centroid_directory_charge(key: &CheckpointKey, directory: &ProtectedView) -> usize {
+    1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes()
+}
+
+/// Non-blocking handle for prewarming a snapshot's centroid directory after commit.
+#[derive(Clone)]
+pub struct SnapshotPrewarmer {
+    factory: Arc<dyn ProtectedCheckpointFactory>,
+    centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
+}
+
+impl SnapshotPrewarmer {
+    /// Load and cache `key`'s centroid directory if it is not already cached and
+    /// `should_commit()` still holds when the read completes.
+    pub async fn prewarm_centroid_directory_if(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        should_commit: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        if self.centroid_directories.budget == 0 || self.centroid_directories.get(key).is_some() {
+            return Ok(false);
+        }
+        let directory = self
+            .factory
+            .open_view(store, &key.index, &key.schema, &key.manifest)
+            .await?;
+        let charge = centroid_directory_charge(key, &directory);
+        if !should_commit() {
+            return Ok(false);
+        }
+        self.centroid_directories
+            .remember(key.clone(), directory, charge);
+        Ok(true)
+    }
+}
+
+impl SnapshotCache {
+    /// Report packed manifest and WAL residency without warming the cache.
+    pub fn packed_residency(&self, index: &IndexId, snapshot: &Snapshot) -> (bool, Vec<bool>) {
+        let checkpoint = snapshot.manifest.as_ref().is_some_and(|manifest| {
+            let key = CheckpointKey::new(index.clone(), snapshot.schema.clone(), manifest.clone());
+            self.packed_manifests
+                .peek_with(&key, |manifest| manifest.is_some())
+                .unwrap_or(false)
+        });
+        let batches = snapshot
+            .wal
+            .iter()
+            .map(|reference| {
+                self.wal.peek(&WalKey {
+                    index: index.clone(),
+                    schema: snapshot.schema.clone(),
+                    reference: reference.clone(),
+                })
+            })
+            .collect();
+        (checkpoint, batches)
+    }
+
+    /// Inspect the same identity used by the packed query page cache.
+    pub fn packed_page_resident(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+        object: &ObjectRef,
+    ) -> bool {
+        let Some(manifest) = &snapshot.manifest else {
+            return false;
+        };
+        let key = CheckpointPageKey {
+            checkpoint: CheckpointKey::new(
+                index.clone(),
+                snapshot.schema.clone(),
+                manifest.clone(),
+            ),
+            object: object.clone(),
+        };
+        self.packed_pages.peek(&key)
+    }
+
+    pub fn new(
+        budget: usize,
+        factory: Arc<dyn ProtectedCheckpointFactory>,
+        metrics: Arc<dyn SnapshotObserver>,
+    ) -> Self {
+        Self::new_with_replay_cache(budget, factory, metrics, false)
+    }
+
+    /// Reserve a quarter of the cache budget for verified ANN replay results when enabled.
+    pub fn new_with_replay_cache(
+        budget: usize,
+        factory: Arc<dyn ProtectedCheckpointFactory>,
+        metrics: Arc<dyn SnapshotObserver>,
+        reuse_replay: bool,
+    ) -> Self {
+        let wal_budget = budget / 8;
+        let replay_budget = if reuse_replay { budget / 4 } else { 0 };
+        let filtered_budget = if reuse_replay { budget / 8 } else { budget / 4 };
+        let canonical_budget = budget - wal_budget - replay_budget - filtered_budget;
+        let filtered_entries =
+            (filtered_budget / FILTERED_CACHE_BYTES_PER_ENTRY).clamp(1, MAX_FILTERED_CACHE_ENTRIES);
+        let centroid_page_scratch = SharedCentroidPageScratchBudget::new(metrics.clone());
+        let decoded_centroid_pages = SharedDecodedCentroidPageBudget::new(metrics.clone());
+        Self {
+            factory,
+            metrics,
+            configured_budget: budget,
+            per_tenant_budget: None,
+            checkpoints: ReadCache::new(canonical_budget),
+            checkpoint_loads: CoalescedLoads::default(),
+            share_checkpoint_loads: false,
+            cache_packed_pages: false,
+            packed_manifests: ReadCache::new(canonical_budget / 16),
+            packed_manifest_loads: CoalescedLoads::default(),
+            packed_pages: ReadCache::new(canonical_budget * 7 / 16),
+            packed_page_loads: CoalescedLoads::default(),
+            // A sequential scan longer than the entry limit evicts the next
+            // entries it needs. Fit one full legal WAL within the byte budget.
+            wal_loads: None,
+            live_wal: None,
+            wal_decode_flights: None,
+            same_cut_replays: None,
+            ann_wal_blocks: None,
+            protected_replay_key_limit: 0,
+            newest_first_keys: false,
+            wal_key_summaries: None,
+            wal: ReadCache::with_capacity(wal_budget, MAX_WAL_BATCHES),
+            append_replay: false,
+            replayed: (replay_budget > 0).then(|| ReadCache::new(replay_budget)),
+            centroids: ReadCache::new(wal_budget / 16),
+            centroid_directories: ReadCache::new(wal_budget / 16),
+            centroid_pages: ReadCache::new(wal_budget - 2 * (wal_budget / 16)),
+            compact_candidates: ReadCache::with_capacity(canonical_budget / 4, 1024),
+            compact_candidate_loads: CoalescedLoads::default(),
+            compact_rerank_pages: ReadCache::with_capacity(canonical_budget / 2, 1024),
+            compact_rerank_loads: CoalescedLoads::default(),
+            hierarchical_l1_partitions: ReadCache::with_capacity(canonical_budget / 4, 1024),
+            hierarchical_l1_partition_loads: CoalescedLoads::default(),
+            delta_overlays: ReadCache::with_capacity(canonical_budget, 1024),
+            delta_overlay_loads: CoalescedLoads::default(),
+            centroid_page_scratch,
+            decoded_centroid_pages,
+            centroid_scoring_cpu_wait: Duration::ZERO,
+            posting_cpu_wait_budget: None,
+            centroid_reads: Semaphore::new(if budget == 0 { 4 } else { 8 }),
+            centroid_read_window: 4,
+            #[cfg(test)]
+            centroid_scoring_gate: None,
+            filtered_pages: ReadCache::with_capacity(filtered_budget, filtered_entries),
+            filtered_reads: Semaphore::new(FILTERED_PAGE_READS),
+        }
+    }
+
+    /// Maximum CPU admission wait per posting wave or overlay on this reader.
+    pub fn set_centroid_scoring_cpu_wait(&mut self, wait: Duration) {
+        self.centroid_scoring_cpu_wait = wait;
+    }
+
+    /// Cumulative time a single query may queue for posting-page scoring.
+    pub fn set_posting_cpu_wait_budget(&mut self, wait: Duration) {
+        self.posting_cpu_wait_budget = Some(wait);
+    }
+
+    pub fn with_centroid_read_window(mut self, window: usize) -> Self {
+        self.centroid_read_window = window.max(1);
+        self.centroid_reads = Semaphore::new(self.centroid_read_window);
+        self
+    }
+
+    pub fn set_centroid_page_scratch_budget(
+        &mut self,
+        budget: SharedCentroidPageScratchBudget,
+    ) -> Result<()> {
+        if self.centroid_page_scratch.shares_budget_with(&budget) {
+            return Ok(());
+        }
+        if self.centroid_page_scratch.reserved_bytes() != 0 {
+            return Err(Error::Invalid(
+                "centroid page scratch budget replacement has live reservations".into(),
+            ));
+        }
+        if self.centroid_page_scratch.has_shared_budget()
+            && !self.centroid_page_scratch.shares_budget_with(&budget)
+        {
+            return Err(Error::Invalid(
+                "shared ANN query workspace budgets must replace compact workspace and centroid-page scratch owners together".into(),
+            ));
+        }
+        self.centroid_page_scratch = budget;
+        // A cloned retained owner does not run its constructor. Replace the fresh
+        // cache's default independent capacity observation without resetting any
+        // live charge. In shared mode, the facade getter reports aggregate capacity.
+        let observed_capacity = if self.centroid_page_scratch.has_shared_budget() {
+            0
+        } else {
+            self.centroid_page_scratch.capacity_bytes()
+        };
+        self.metrics
+            .set_centroid_page_scratch_gauge("capacity_bytes", observed_capacity);
+        Ok(())
+    }
+
+    pub fn centroid_page_scratch_budget(&self) -> &SharedCentroidPageScratchBudget {
+        &self.centroid_page_scratch
+    }
+
+    /// Attach the scratch side during coordinated, both-classes-idle Engine
+    /// composition. The caller must attach this same core to the compact facade.
+    pub fn set_shared_ann_query_workspace_budget(
+        &mut self,
+        budget: SharedCentroidPageScratchBudget,
+    ) -> Result<()> {
+        if self.centroid_page_scratch.reserved_bytes() != 0 {
+            return Err(Error::Invalid(
+                "centroid page scratch budget replacement has live reservations".into(),
+            ));
+        }
+        if !budget.has_shared_budget() {
+            return Err(Error::Invalid(
+                "shared ANN query workspace budget required".into(),
+            ));
+        }
+        self.centroid_page_scratch = budget;
+        Ok(())
+    }
+
+    pub fn set_decoded_centroid_page_budget(
+        &mut self,
+        budget: SharedDecodedCentroidPageBudget,
+    ) -> Result<()> {
+        if self.decoded_centroid_pages.reserved_bytes() != 0 {
+            return Err(Error::Invalid(
+                "decoded centroid page budget replacement has live values".into(),
+            ));
+        }
+        if self.decoded_centroid_pages.has_shared_budget()
+            && !self.decoded_centroid_pages.shares_budget_with(&budget)
+        {
+            return Err(Error::Invalid(
+                "shared decoded budgets must replace WAL and centroid-page owners together".into(),
+            ));
+        }
+        self.decoded_centroid_pages = budget;
+        Ok(())
+    }
+
+    /// Replace the page side during coordinated, all-values-idle Engine composition.
+    /// The caller must attach this same aggregate owner to the Engine's WAL facade.
+    pub fn set_shared_decoded_value_budget(
+        &mut self,
+        budget: SharedDecodedCentroidPageBudget,
+    ) -> Result<()> {
+        if self.decoded_centroid_pages.reserved_bytes() != 0 {
+            return Err(Error::Invalid(
+                "decoded centroid page budget replacement has live values".into(),
+            ));
+        }
+        if !budget.has_shared_budget() {
+            return Err(Error::Invalid(
+                "shared decoded value budget required".into(),
+            ));
+        }
+        self.decoded_centroid_pages = budget;
+        Ok(())
+    }
+
+    pub fn decoded_centroid_page_budget(&self) -> &SharedDecodedCentroidPageBudget {
+        &self.decoded_centroid_pages
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_centroid_scoring_gate(&mut self, gate: CentroidScoringGate) {
+        self.centroid_scoring_gate = Some(gate);
+    }
+
+    /// Cap summaries at one quarter of the WAL allocation. Decoded batches may use all remaining bytes.
+    pub fn enable_wal_key_summaries(&mut self) {
+        let allocation = self.wal.budget + self.live_wal.as_ref().map_or(0, |cache| cache.budget);
+        if self.wal_key_summaries.is_none() && self.wal.budget != 0 && allocation >= 4 {
+            let bytes = allocation / 4;
+            self.wal_key_summaries = Some(ReadCache::with_capacity(
+                bytes,
+                (bytes / 512).clamp(1, MAX_WAL_BATCHES),
+            ));
+            self.newest_first_keys = true;
+            self.apply_per_tenant_budget();
+        }
+    }
+
+    pub fn wal_key_summary_usage(&self) -> (usize, usize) {
+        self.wal_key_summaries.as_ref().map_or((0, 0), |cache| {
+            let summary_bytes = cache.bytes();
+            debug_assert!(self.wal.bytes() <= self.wal.budget.saturating_sub(summary_bytes));
+            (cache.len(), summary_bytes)
+        })
+    }
+
+    pub fn enable_newest_first_keys(&mut self) {
+        self.newest_first_keys = true;
+    }
+
+    /// Index already-verified live batches using at most half the existing WAL
+    /// cache slice. The independent key-summary allowance is preserved.
+    pub fn enable_verified_wal_decode_reuse(&mut self) {
+        if self.live_wal.is_some() {
+            return;
+        }
+        let directory_bytes = (self.wal.budget / 2).min(256 * 1024);
+        if directory_bytes < 1024 {
+            return;
+        }
+        let summary_bytes = self
+            .wal_key_summaries
+            .as_ref()
+            .map_or(0, |summaries| summaries.bytes());
+        self.wal.budget -= directory_bytes;
+        {
+            let _evict = self.wal.evict_lock.lock().expect("WAL batches evict");
+            self.wal.evicting.store(true, SeqCst);
+            let _reset = ResetEvictingFlag(&self.wal.evicting);
+            self.wal.trim_to_locked(self.wal.budget - summary_bytes);
+        }
+        self.install_live_wal_directory(directory_bytes);
+    }
+
+    /// Use a metadata-only slice for encrypted reads. All decoded cache limits
+    /// remain zero; live values are retained only by active reads.
+    pub fn new_uncached_with_verified_wal_reuse(
+        reader_budget_bytes: usize,
+        factory: Arc<dyn ProtectedCheckpointFactory>,
+        metrics: Arc<dyn SnapshotObserver>,
+    ) -> Self {
+        let mut cache = Self::new(0, factory, metrics);
+        let bytes = (reader_budget_bytes / 16).min(128 * 1024);
+        if bytes >= 1024 {
+            cache.install_live_wal_directory(bytes);
+            // If activated, flight keys use a second bounded slice of the same configured
+            // budget. Together both metadata allocations use at most one eighth.
+            cache.protected_replay_key_limit = bytes.min(reader_budget_bytes - bytes);
+        }
+        cache
+    }
+
+    fn install_live_wal_directory(&mut self, bytes: usize) {
+        self.live_wal = Some(ReadCache::with_capacity(
+            bytes,
+            (bytes / 1024).min(MAX_WAL_BATCHES),
+        ));
+        self.apply_per_tenant_budget();
+    }
+
+    /// Directory entry count, charged metadata bytes and reserved cache slice.
+    pub fn verified_wal_decode_directory_usage(&self) -> (usize, usize, usize) {
+        self.live_wal.as_ref().map_or((0, 0, 0), |directory| {
+            (directory.len(), directory.bytes(), directory.budget)
+        })
+    }
+
+    /// Join exact foreground WAL reads before GET admission on a positive ordinary
+    /// cache. Bind the flights to the same decoded-value owner as the participating reads.
+    pub fn enable_verified_wal_decode_flights(
+        &mut self,
+        owner: SharedWalBatchBudget,
+    ) -> Result<()> {
+        if self.wal.budget == 0 || self.live_wal.is_none() {
+            return Err(Error::Invalid(
+                "WAL decode flights require ordinary verified WAL reuse".into(),
+            ));
+        }
+        self.wal_decode_flights = Some((owner, Arc::new(Semaphore::new(16))));
+        Ok(())
+    }
+
+    /// Join full-vector replay only in protected, weak-only readers with the same live-value budget.
+    pub fn enable_protected_same_cut_replay(&mut self, owner: SharedWalBatchBudget) -> Result<()> {
+        if self.protected_replay_key_limit == 0 {
+            return Err(Error::Invalid(
+                "same-cut replay requires a protected weak-only reader".into(),
+            ));
+        }
+        self.same_cut_replays = Some(same_cut_replay::SameCutReplays::new(
+            owner,
+            self.protected_replay_key_limit,
+        ));
+        Ok(())
+    }
+
+    /// Coalesce immutable WAL groups only while protected ANN readers own their values.
+    pub fn enable_protected_ann_wal_sharing(&mut self, owner: SharedWalBatchBudget) -> Result<()> {
+        self.enable_protected_ann_wal_group_slots(owner, DEFAULT_ANN_WAL_GROUP_SLOTS)
+    }
+
+    /// Publish each verified group to other active readers at this native-slot boundary.
+    /// A smaller group uses the same directory byte limit and participant permits.
+    pub fn enable_protected_ann_wal_group_slots(
+        &mut self,
+        owner: SharedWalBatchBudget,
+        slots: u64,
+    ) -> Result<()> {
+        if !(1..=DEFAULT_ANN_WAL_GROUP_SLOTS).contains(&slots) {
+            return Err(Error::Invalid(
+                "protected ANN WAL groups require 1 to 16 slots".into(),
+            ));
+        }
+        if self.protected_replay_key_limit == 0 {
+            return Err(Error::Invalid(
+                "ANN WAL sharing requires a protected weak-only reader".into(),
+            ));
+        }
+        self.ann_wal_blocks = Some(ann_wal_blocks::AnnWalBlocks::new(
+            owner,
+            self.protected_replay_key_limit,
+            slots,
+        ));
+        Ok(())
+    }
+
+    /// Prefetch inside an elected ANN loader only. Ordinary reads, group overflow
+    /// and the logical reservation owner retain their existing policies.
+    pub fn set_ann_wal_loader_width(&mut self, width: usize) -> Result<()> {
+        self.ann_wal_blocks
+            .as_mut()
+            .ok_or_else(|| {
+                Error::Invalid("ANN loader width requires protected WAL sharing".into())
+            })?
+            .set_loader_width(width)
+    }
+
+    /// Active participants, reachable shared maps, peak key charge and configured key limit.
+    pub fn protected_same_cut_replay_usage(&self) -> (usize, usize, usize, usize) {
+        self.same_cut_replays
+            .as_ref()
+            .map_or((0, 0, 0, 0), |replays| replays.usage())
+    }
+
+    /// Share only concurrent immutable WAL reads for this engine's storage context.
+    pub fn enable_wal_read_sharing(&mut self) {
+        self.wal_loads = Some(WalLoads {
+            participants: Semaphore::new(16),
+            fetch_slots: None,
+            loads: Mutex::default(),
+        });
+    }
+
+    /// Limit simultaneous foreground WAL initializers within this storage context.
+    pub fn bound_shared_wal_fetches(&mut self, slots: NonZeroUsize) -> Result<()> {
+        let loads = self
+            .wal_loads
+            .as_mut()
+            .ok_or_else(|| Error::Invalid("WAL read sharing required".into()))?;
+        if slots.get() > 16 {
+            return Err(Error::Invalid("WAL fetch slots must be in 1..=16".into()));
+        }
+        loads.fetch_slots = Some(Semaphore::new(slots.get()));
+        Ok(())
+    }
+
+    pub fn share_checkpoint_loads(&mut self, cache_pages: bool) {
+        let reserved = if cache_pages {
+            self.checkpoints.budget / 2
+        } else {
+            self.packed_manifests.budget
+        };
+        self.checkpoints = ReadCache::new(self.checkpoints.budget - reserved);
+        self.cache_packed_pages = cache_pages;
+        self.share_checkpoint_loads = true;
+        self.apply_per_tenant_budget();
+    }
+
+    /// Cap how many resident bytes any single tenant may occupy across this cache.
+    pub fn set_per_tenant_budget(&mut self, bytes: usize) {
+        self.per_tenant_budget = Some(bytes);
+        self.apply_per_tenant_budget();
+    }
+
+    fn apply_per_tenant_budget(&mut self) {
+        let Some(bytes) = self.per_tenant_budget else {
+            return;
+        };
+        let configured_budget = self.configured_budget;
+        let sub_cap = |sub_budget: usize| -> Option<usize> {
+            Some(if bytes == 0 || sub_budget == 0 {
+                0
+            } else if configured_budget == 0 {
+                bytes.min(sub_budget)
+            } else {
+                ((sub_budget as u128 * bytes as u128) / configured_budget as u128)
+                    .min(sub_budget as u128) as usize
+            })
+        };
+        let cap = sub_cap(self.checkpoints.budget);
+        self.checkpoints.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.packed_manifests.budget);
+        self.packed_manifests.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.packed_pages.budget);
+        self.packed_pages.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.centroids.budget);
+        self.centroids.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.centroid_directories.budget);
+        self.centroid_directories.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.centroid_pages.budget);
+        self.centroid_pages.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.compact_candidates.budget);
+        self.compact_candidates.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.compact_rerank_pages.budget);
+        self.compact_rerank_pages.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.hierarchical_l1_partitions.budget);
+        self.hierarchical_l1_partitions.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.delta_overlays.budget);
+        self.delta_overlays.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.filtered_pages.budget);
+        self.filtered_pages.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.wal.budget);
+        self.wal.set_per_tenant_budget(cap);
+        if let Some(summaries) = &mut self.wal_key_summaries {
+            let cap = sub_cap(summaries.budget);
+            summaries.set_per_tenant_budget(cap);
+        }
+        if let Some(live_wal) = &mut self.live_wal {
+            let cap = sub_cap(live_wal.budget);
+            live_wal.set_per_tenant_budget(cap);
+        }
+        if let Some(replayed) = &mut self.replayed {
+            let cap = sub_cap(replayed.budget);
+            replayed.set_per_tenant_budget(cap);
+        }
+    }
+
+    /// Evict all cached entries belonging to `tenant` across all resident caches.
+    pub fn evict_tenant(&self, tenant: &str) -> usize {
+        let mut evicted = 0;
+        evicted += self.checkpoints.evict_tenant(tenant);
+        evicted += self.packed_manifests.evict_tenant(tenant);
+        evicted += self.packed_pages.evict_tenant(tenant);
+        evicted += self.centroids.evict_tenant(tenant);
+        evicted += self.centroid_directories.evict_tenant(tenant);
+        evicted += self.centroid_pages.evict_tenant(tenant);
+        evicted += self.compact_candidates.evict_tenant(tenant);
+        evicted += self.compact_rerank_pages.evict_tenant(tenant);
+        evicted += self.hierarchical_l1_partitions.evict_tenant(tenant);
+        evicted += self.delta_overlays.evict_tenant(tenant);
+        evicted += self.filtered_pages.evict_tenant(tenant);
+        evicted += self.wal.evict_tenant(tenant);
+        if let Some(summaries) = &self.wal_key_summaries {
+            evicted += summaries.evict_tenant(tenant);
+        }
+        if let Some(live_wal) = &self.live_wal {
+            evicted += live_wal.evict_tenant(tenant);
+        }
+        if let Some(replayed) = &self.replayed {
+            evicted += replayed.evict_tenant(tenant);
+        }
+        evicted
+    }
+
+    /// Evict all cached entries belonging to index `id` across all resident caches.
+    pub fn evict_index(&self, id: &IndexId) -> usize {
+        let mut evicted = 0;
+        evicted += self.checkpoints.evict_index(id);
+        evicted += self.packed_manifests.evict_index(id);
+        evicted += self.packed_pages.evict_index(id);
+        evicted += self.centroids.evict_index(id);
+        evicted += self.centroid_directories.evict_index(id);
+        evicted += self.centroid_pages.evict_index(id);
+        evicted += self.compact_candidates.evict_index(id);
+        evicted += self.compact_rerank_pages.evict_index(id);
+        evicted += self.hierarchical_l1_partitions.evict_index(id);
+        evicted += self.delta_overlays.evict_index(id);
+        evicted += self.filtered_pages.evict_index(id);
+        evicted += self.wal.evict_index(id);
+        if let Some(summaries) = &self.wal_key_summaries {
+            evicted += summaries.evict_index(id);
+        }
+        if let Some(live_wal) = &self.live_wal {
+            evicted += live_wal.evict_index(id);
+        }
+        if let Some(replayed) = &self.replayed {
+            evicted += replayed.evict_index(id);
+        }
+        evicted
+    }
+
+    pub(super) async fn filtered_page(
+        &self,
+        store: SnapshotReadRef<'_>,
+        checkpoint_key: &CheckpointKey,
+        checkpoint: &dyn ProtectedCheckpointView,
+        ordinal: usize,
+        filter: &s3v_filter::Filter,
+        filter_key: &Arc<str>,
+    ) -> Result<Arc<FilteredPage>> {
+        let CanonicalPageIdentity {
+            object,
+            watermark,
+            first,
+            last,
+            bytes,
+            summary,
+        } = checkpoint.page_identity(ordinal);
+        let key = FilteredPageKey {
+            index: checkpoint_key.index.clone(),
+            object: object.clone(),
+            schema: checkpoint_key.schema.clone(),
+            watermark,
+            first: first.into(),
+            last: last.into(),
+            bytes,
+            summary,
+            filter: filter_key.clone(),
+        };
+        if let Some(page) = self.filtered_pages.get(&key) {
+            self.metrics.observe_filtered_page_lookup(true);
+            return Ok(page);
+        }
+        let _read = self
+            .filtered_reads
+            .acquire()
+            .await
+            .expect("cache owns semaphore");
+        if let Some(page) = self.filtered_pages.get(&key) {
+            self.metrics.observe_filtered_page_lookup(true);
+            return Ok(page);
+        }
+        self.metrics.observe_filtered_page_lookup(false);
+        let page = if self.cache_packed_pages {
+            self.packed_page(store, checkpoint_key, checkpoint, ordinal)
+                .await?
+        } else {
+            Arc::new(checkpoint.read_page(store, ordinal).await?)
+        };
+        let sequences: Vec<_> = page.values().map(|record| record.sequence).collect();
+        let records = match Arc::try_unwrap(page) {
+            Ok(mut records) => {
+                records.retain(|_, record| s3v_filter::matches(filter, &record.document.metadata));
+                records
+            }
+            Err(page) => page
+                .iter()
+                .filter(|(_, record)| s3v_filter::matches(filter, &record.document.metadata))
+                .map(|(key, record)| (key.clone(), record.clone()))
+                .collect(),
+        };
+        let charge = 1024
+            + key.index.tenant.capacity()
+            + key.index.index.capacity()
+            + key.object.key.capacity()
+            + key.first.capacity()
+            + key.last.capacity()
+            + filter_key.len()
+            + sequences.capacity() * size_of::<u64>()
+            + records.values().map(record_charge).sum::<usize>();
+        Ok(self.filtered_pages.remember(
+            key,
+            FilteredPage {
+                records: Arc::new(records),
+                sequences,
+            },
+            charge,
+        ))
+    }
+
+    pub async fn load(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<Arc<Records>> {
+        if let Some(records) = self.checkpoints.get(&key) {
+            return Ok(records);
+        }
+        if !self.share_checkpoint_loads {
+            return self.fetch_checkpoint(store, key).await;
+        }
+        self.checkpoint_loads
+            .get_or_init(
+                key.clone(),
+                || self.metrics.observe_checkpoint_load("overlap"),
+                self.fetch_checkpoint(store, key),
+            )
+            .await
+    }
+
+    async fn open_packed(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<Option<ProtectedView>> {
+        let view = self
+            .factory
+            .open_canonical_view(store, &key.index, &key.schema, &key.manifest)
+            .await?;
+        Ok(view.packed().then_some(view))
+    }
+
+    pub async fn packed_manifest(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<Arc<Option<ProtectedView>>> {
+        if let Some(manifest) = self.packed_manifests.get(&key) {
+            return Ok(manifest);
+        }
+        if !self.share_checkpoint_loads {
+            self.metrics
+                .observe_checkpoint_load("packed_manifest_fetch");
+            return self.open_packed(store, &key).await.map(Arc::new);
+        }
+        let fetch = async {
+            if let Some(manifest) = self.packed_manifests.get(&key) {
+                return Ok(manifest);
+            }
+            self.metrics
+                .observe_checkpoint_load("packed_manifest_fetch");
+            let result = self.open_packed(store, &key).await?;
+            let charge = 1024 + 4 * key.manifest.object.bytes as usize;
+            Ok(self.packed_manifests.remember(key.clone(), result, charge))
+        };
+        self.packed_manifest_loads
+            .get_or_init(
+                key.clone(),
+                || {
+                    self.metrics
+                        .observe_checkpoint_load("packed_manifest_overlap")
+                },
+                fetch,
+            )
+            .await
+    }
+
+    pub async fn packed_page(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        checkpoint: &dyn ProtectedCheckpointView,
+        ordinal: usize,
+    ) -> Result<Arc<Records>> {
+        let object = checkpoint.page_identity(ordinal).object;
+        let key = CheckpointPageKey {
+            checkpoint: key.clone(),
+            object: object.clone(),
+        };
+        if let Some(page) = self.packed_pages.get(&key) {
+            return Ok(page);
+        }
+        if !self.cache_packed_pages {
+            self.metrics.observe_checkpoint_load("packed_page_fetch");
+            let result = checkpoint.read_page(store, ordinal).await;
+            return result.map(Arc::new);
+        }
+        self.packed_page_loads
+            .get_or_init(
+                key.clone(),
+                || self.metrics.observe_checkpoint_load("packed_page_overlap"),
+                async {
+                    if let Some(page) = self.packed_pages.get(&key) {
+                        return Ok(page);
+                    }
+                    self.metrics.observe_checkpoint_load("packed_page_fetch");
+                    let records = checkpoint.read_page(store, ordinal).await?;
+                    let charge = 1024
+                        + object.bytes as usize
+                        + records.values().map(record_charge).sum::<usize>();
+                    Ok::<_, Error>(self.packed_pages.remember(key, records, charge))
+                },
+            )
+            .await
+    }
+
+    async fn fetch_checkpoint(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<Arc<Records>> {
+        if let Some(records) = self.checkpoints.get(&key) {
+            return Ok(records);
+        }
+        self.metrics.observe_checkpoint_load("fetch");
+        let (records, encoded_bytes) = self
+            .factory
+            .records(store, &key.index, &key.schema, &key.manifest)
+            .await?;
+        // Charge encoded bytes plus estimated decoded allocation overhead.
+        let charge = 1024 + encoded_bytes as usize * 4 + records.len() * 512;
+        Ok(self.checkpoints.remember(key, records, charge))
+    }
+
+    /// Prewarm handle sharing only the centroid directory cache.
+    pub fn prewarmer(&self) -> Option<SnapshotPrewarmer> {
+        (self.configured_budget > 0 && self.centroid_directories.budget > 0).then(|| {
+            SnapshotPrewarmer {
+                factory: Arc::clone(&self.factory),
+                centroid_directories: self.centroid_directories.clone(),
+            }
+        })
+    }
+
+    pub async fn centroid_directory(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<Arc<ProtectedView>> {
+        self.centroid_directory_from_view(store, key, None).await
+    }
+
+    pub(super) async fn centroid_directory_from_view(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        view: Option<ProtectedView>,
+    ) -> Result<Arc<ProtectedView>> {
+        if let Some(directory) = self.centroid_directories.get(key) {
+            return Ok(directory);
+        }
+        let directory = match view {
+            Some(view) => view.with_centroid_coordinates(store).await?.unwrap_or(view),
+            None => {
+                self.factory
+                    .open_view(store, &key.index, &key.schema, &key.manifest)
+                    .await?
+            }
+        };
+        let charge = centroid_directory_charge(key, &directory);
+        Ok(self
+            .centroid_directories
+            .remember(key.clone(), directory, charge))
+    }
+
+    pub(super) fn cached_centroid_page(
+        &self,
+        key: &CheckpointKey,
+        reference: &ObjectRef,
+    ) -> Option<Arc<CentroidPageData>> {
+        let cache_key = CheckpointPageKey {
+            checkpoint: key.clone(),
+            object: reference.clone(),
+        };
+        let page = self.centroid_pages.get(&cache_key);
+        if page.is_some() {
+            self.metrics.observe_centroid_page_lookup(true);
+        }
+        page
+    }
+
+    pub(super) async fn centroid_page(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+        reference: ObjectRef,
+    ) -> Result<Arc<CentroidPageData>> {
+        let cache_key = CheckpointPageKey {
+            checkpoint: key.clone(),
+            object: reference,
+        };
+        if let Some(page) = self.centroid_pages.get(&cache_key) {
+            self.metrics.observe_centroid_page_lookup(true);
+            return Ok(page);
+        }
+        let _read = self
+            .centroid_reads
+            .acquire()
+            .await
+            .expect("cache owns semaphore");
+        if let Some(page) = self.centroid_pages.get(&cache_key) {
+            self.metrics.observe_centroid_page_lookup(true);
+            return Ok(page);
+        }
+        self.metrics.observe_centroid_page_lookup(false);
+        let mut page = view
+            .read_centroid_page_with_budget(store, &cache_key.object, &self.decoded_centroid_pages)
+            .await?;
+        page.prevalidate_for(&key.schema);
+        self.metrics.observe_centroid_page_read(page.encoded_bytes);
+        let charge = 1024
+            + page
+                .scratch_charge
+                .saturating_sub(centroid_page_budget::CENTROID_PAGE_SCRATCH_OVERHEAD);
+        Ok(self.centroid_pages.remember(cache_key, page, charge))
+    }
+
+    pub(super) async fn hierarchical_l1_partition(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+        l0: usize,
+    ) -> Result<Arc<HierarchicalL1Partition>> {
+        let cache_key = HierarchicalPartitionKey {
+            checkpoint: key.clone(),
+            l0,
+        };
+        if let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key) {
+            return Ok(partition);
+        }
+        let cache_enabled = self.hierarchical_l1_partitions.budget > 0;
+        self.hierarchical_l1_partition_loads
+            .get_or_init(cache_key.clone(), || {}, async {
+                if cache_enabled
+                    && let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key)
+                {
+                    return Ok(partition);
+                }
+                let _read = self
+                    .centroid_reads
+                    .acquire()
+                    .await
+                    .expect("cache owns semaphore");
+                let partition = view.load_hierarchical_l1_partition(store, l0).await?;
+                if cache_enabled {
+                    let charge = hierarchical_partition_charge(&partition);
+                    let partition = match Arc::try_unwrap(partition) {
+                        Ok(owned) => owned,
+                        Err(shared) => (*shared).clone(),
+                    };
+                    Ok(self
+                        .hierarchical_l1_partitions
+                        .remember(cache_key, partition, charge))
+                } else {
+                    Ok(partition)
+                }
+            })
+            .await
+    }
+
+    pub(super) async fn delta_overlay(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+    ) -> Result<Arc<replay_cache::ReplayOverlay>> {
+        if let Some(overlay) = self.delta_overlays.get(key) {
+            return Ok(overlay);
+        }
+        let cache_enabled = self.delta_overlays.budget > 0;
+        self.delta_overlay_loads
+            .get_or_init(key.clone(), || {}, async {
+                if cache_enabled && let Some(overlay) = self.delta_overlays.get(key) {
+                    return Ok(overlay);
+                }
+                let _read = self
+                    .centroid_reads
+                    .acquire()
+                    .await
+                    .expect("cache owns semaphore");
+                let (delta_deleted, delta_records) = view.load_delta_overlay(store).await?;
+                let mut changed = delta_deleted;
+                for doc_key in delta_records.keys() {
+                    changed.insert(doc_key.clone());
+                }
+                let overlay = replay_cache::ReplayOverlay {
+                    changed,
+                    records: delta_records,
+                };
+                if cache_enabled {
+                    let charge = delta_overlay_charge(&overlay);
+                    Ok(self.delta_overlays.remember(key.clone(), overlay, charge))
+                } else {
+                    Ok(Arc::new(overlay))
+                }
+            })
+            .await
+    }
+}
+
+fn delta_overlay_charge(overlay: &replay_cache::ReplayOverlay) -> usize {
+    let tombstone_bytes = overlay
+        .changed
+        .len()
+        .saturating_sub(overlay.records.len())
+        .saturating_mul(128);
+    overlay.records.values().fold(
+        1024usize.saturating_add(tombstone_bytes),
+        |total, record| total.saturating_add(record_charge(record)),
+    )
+}
+
+fn hierarchical_partition_charge(partition: &HierarchicalL1Partition) -> usize {
+    let mut total = 1024usize;
+    for cluster in &partition.clusters {
+        total = total
+            .saturating_add(256)
+            .saturating_add(cluster.center.capacity() * size_of::<f64>())
+            .saturating_add(cluster.pages.len() * 192)
+            .saturating_add(cluster.rerank_pages.len() * 192);
+    }
+    total
+}
+
+pub(super) fn json_value_charge(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => {
+            let elems: usize = items.iter().map(json_value_charge).sum();
+            elems
+                .saturating_add(items.len().saturating_sub(1))
+                .saturating_add(2)
+        }
+        serde_json::Value::Object(map) => {
+            let entries: usize = map
+                .iter()
+                .map(|(k, v)| {
+                    k.len()
+                        .saturating_add(3)
+                        .saturating_add(json_value_charge(v))
+                })
+                .sum();
+            entries
+                .saturating_add(map.len().saturating_sub(1))
+                .saturating_add(2)
+        }
+    }
+}
+
+pub(super) fn centroid_page_scratch_charge(records: &[VersionedDocument]) -> usize {
+    records
+        .iter()
+        .try_fold(
+            centroid_page_budget::CENTROID_PAGE_SCRATCH_OVERHEAD,
+            |charge, record| charge.checked_add(record_charge(record)),
+        )
+        .unwrap_or(usize::MAX)
+}
+
+pub(super) fn record_charge(record: &VersionedDocument) -> usize {
+    let doc = &record.document;
+    128 + doc.vector.capacity() * size_of::<f32>()
+        + 2 * doc.key.capacity()
+        + doc.text.as_ref().map_or(0, String::capacity)
+        + doc
+            .metadata
+            .iter()
+            .map(|(field, value)| 256 + field.capacity() + 8 * json_value_charge(value))
+            .sum::<usize>()
+}
