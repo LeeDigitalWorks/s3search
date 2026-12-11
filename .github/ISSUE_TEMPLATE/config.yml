@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/LeeDigitalWorks/s3search/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories (see SECURITY.md) rather than opening a public issue.

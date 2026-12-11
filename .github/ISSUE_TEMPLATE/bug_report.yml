@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a reproducible bug in s3search
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. If this is a **security vulnerability**, please do **not** open a public issue — report it privately via **Security Advisories** as described in `SECURITY.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior vs. actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal config, API calls, or test case to reproduce the failure.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit SHA
+      placeholder: "e.g. v1.0.0 or main@abc1234"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and storage backend
+      description: OS, Rust toolchain version, deployment mode, and S3-compatible provider (with conditional PutMode support).
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Paste sanitized logs only — redact all credentials, keys, and tokens.
+      render: text
+    validations:
+      required: false
