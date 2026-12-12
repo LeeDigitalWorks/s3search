@@ -1,0 +1,27 @@
+[package]
+name = "s3v-query"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+lru = "=0.19.2"
+object_store = { version = "=0.14.2", features = ["aws"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+s3v-filter = { path = "../s3v-filter" }
+s3v-format = { path = "../s3v-format" }
+s3v-index = { path = "../s3v-index" }
+s3v-proto = { path = "../s3v-proto" }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

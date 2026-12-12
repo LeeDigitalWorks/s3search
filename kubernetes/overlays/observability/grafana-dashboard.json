@@ -1,0 +1,145 @@
+{
+  "title": "s3search Observability & SLO Overview",
+  "schemaVersion": 39,
+  "version": 2,
+  "tags": ["s3search", "prometheus", "vector-db", "slo"],
+  "timezone": "utc",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "API Request Rate by Outcome",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(s3search_api_requests_total[1m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API Request Latency Quantiles (s)",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(s3search_api_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(s3search_api_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(s3search_api_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Search Phase p99 Duration by Phase (s)",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, phase) (rate(s3search_search_phase_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{phase}} p99"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Inflight API Requests & Search Capacity Rejections",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "sum(s3search_api_requests_inflight)",
+          "legendFormat": "inflight"
+        },
+        {
+          "expr": "sum by (resource) (rate(s3search_search_capacity_rejections_total[5m]))",
+          "legendFormat": "rejected:{{resource}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Ciphertext NVMe Disk Cache Events & Storage Reads",
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "sum by (operation, outcome) (rate(s3search_checkpoint_disk_cache_events_total[5m]))",
+          "legendFormat": "{{operation}}:{{outcome}}"
+        },
+        {
+          "expr": "sum by (source) (rate(s3search_checkpoint_storage_reads_total[5m]))",
+          "legendFormat": "reads:{{source}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Ciphertext NVMe Cache Size & Hedged GET Outcomes",
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "sum by (kind) (s3search_checkpoint_disk_cache)",
+          "legendFormat": "disk_cache:{{kind}}"
+        },
+        {
+          "expr": "sum by (outcome) (rate(s3search_immutable_hedges_total[5m]))",
+          "legendFormat": "hedge:{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Checkpoint Uploads & Indexing Lag",
+      "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "rate(s3search_checkpoint_uploaded_objects_total[5m])",
+          "legendFormat": "objects/s"
+        },
+        {
+          "expr": "rate(s3search_checkpoint_uploaded_bytes_total[5m])",
+          "legendFormat": "bytes/s"
+        },
+        {
+          "expr": "max(s3search_indexing_lag_mutations)",
+          "legendFormat": "indexing_lag_mutations"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Observability & Metering Export Health",
+      "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "rate(s3search_observability_emitted_events_total[5m])",
+          "legendFormat": "emitted/s"
+        },
+        {
+          "expr": "rate(s3search_observability_dropped_events_total[5m])",
+          "legendFormat": "dropped/s"
+        },
+        {
+          "expr": "rate(s3search_observability_flush_errors_total[5m])",
+          "legendFormat": "obs_flush_errors/s"
+        },
+        {
+          "expr": "rate(s3search_metering_flush_errors_total[5m])",
+          "legendFormat": "metering_flush_errors/s"
+        }
+      ]
+    }
+  ]
+}

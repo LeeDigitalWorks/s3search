@@ -1,0 +1,110 @@
+{
+  "format_version": 1,
+  "server": {
+    "listen": "127.0.0.1:3000",
+    "metrics_listen": "127.0.0.1:9090",
+    "region": "us-east-1",
+    "writer_owner": "local-writer-1",
+    "read_only": false,
+    "policy_enforce": false
+  },
+  "storage": {
+    "endpoint": "http://127.0.0.1:7070",
+    "bucket": "s3search-local",
+    "region": "us-east-1",
+    "namespace": "local",
+    "virtual_hosted": false,
+    "local_http": true,
+    "pool_max_idle_per_host": 16,
+    "pool_idle_timeout_ms": 30000,
+    "directory_bucket": null,
+    "directory_prefix": null,
+    "readiness_object": "health/ready"
+  },
+  "http": {
+    "max_requests": 16,
+    "max_connections": 64,
+    "max_cold_requests": 8,
+    "max_waiting_queries": 8,
+    "reserved_vector_reads": 2
+  },
+  "engine": {
+    "max_operations": 16,
+    "max_cpu_tasks": 16,
+    "max_background_operations": 2,
+    "max_immutable_io": 8,
+    "max_conditional_operations": 64,
+    "max_crypto_operations": null
+  },
+  "memory": {
+    "ann_query_workspace_mib": null,
+    "decoded_value_mib": null,
+    "build_page_mib": 1024,
+    "build_centroid_training_mib": 8
+  },
+  "cache": {
+    "ram_enabled": true,
+    "checkpoint_mib": 128,
+    "per_tenant_mib": 0,
+    "share_checkpoint_loads": null,
+    "disk_dir": null,
+    "disk_mib": 256,
+    "disk_min_free_mib": 0,
+    "disk_policy": "s3-fifo",
+    "prewarm_on_publish": true
+  },
+  "wal": {
+    "collapsed_direct": true,
+    "rollup_interval": 16,
+    "async_rollup": true,
+    "member_locator_concurrency": 64,
+    "retirement_delete_batch": 16
+  },
+  "group_commit": {
+    "enabled": false,
+    "policy": null,
+    "max_members": 4,
+    "max_bytes": 262144,
+    "wait_ms": 0,
+    "idle_fill_ms": 0,
+    "max_index_waiters": 256,
+    "max_pod_writes": 256
+  },
+  "maintenance": {
+    "enabled": true,
+    "checkpoint_min_batches": 1,
+    "directory_index_interval_seconds": 5,
+    "directory_index_slice_items": 1,
+    "writer_lease_routing": null,
+    "writer_lease_ttl_ms": 0
+  },
+  "indexing": {
+    "vector_only_checkpoints": true,
+    "build_centroid_blocks": true,
+    "scaled_flat_centroids": false,
+    "scaled_posting_reuse": false,
+    "compact_candidates": "none",
+    "compact_rerank": null,
+    "centroid_probes": 22,
+    "scaled_centroid_probe_cap": 64,
+    "ann_replay_cache": null
+  },
+  "metering": {
+    "enabled": false,
+    "sink": "none",
+    "jsonl_path": null,
+    "webhook_url": null,
+    "flush_interval_ms": 1000,
+    "batch_size": 64,
+    "queue_capacity": 1024
+  },
+  "diagnostics": {
+    "checkpoint_cpu_owner_trace": false,
+    "read_cpu_owner_trace": false,
+    "vector_read_trace": false,
+    "root_cas_trace": false,
+    "fifo_put_trace": false,
+    "cpu_handoff_trace": false,
+    "query_phase_timing": false
+  }
+}

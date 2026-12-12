@@ -1,0 +1,24 @@
+#![forbid(unsafe_code)]
+//! Deterministic centroid indexing and derived candidate-page codecs.
+//!
+//! This crate owns no durable manifest, object store, or exact-query scoring.
+//! Checkpoint identity and aggregate record verification remain engine concerns.
+
+pub mod candidate_bundles;
+pub mod centroid_blocks;
+mod centroids;
+pub mod compact_candidates;
+mod error;
+pub mod rabitq;
+mod training;
+
+pub use candidate_bundles::{Bundle, BundleProfile, OVERHEAD as BUNDLE_OVERHEAD};
+pub use centroids::{Centroids, MIN_RECORDS, coordinates, squared_distance};
+pub use compact_candidates::{Encoding, Page as CompactPage};
+pub(crate) use error::corrupt;
+pub use error::{Error, Result};
+pub use s3v_format::layout::{MAX_CLUSTERS, MAX_PACKED_CENTROID_PAGES};
+pub use training::{
+    FlatCentroids, FlatSample, FlatTrainingOptions, FlatTrainingPlan, HierarchicalCentroids,
+    HierarchicalTrainingOptions, TrainingPass, rank_centers, training_charge,
+};

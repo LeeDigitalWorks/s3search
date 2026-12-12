@@ -1,0 +1,906 @@
+//! Format 16 two-level hierarchical IVF directory metadata and 3-pass streaming builder.
+use super::{
+    Checkpoint, CompactEncoding, MAX_BATCH_BYTES, RecordSelection, centroid_blocks,
+    checked_reference, compact_candidates, corrupt, decode, fetch_refs_bounded, packed_vectors,
+    read_record_pages, spill_builder::PartitionSpillWriter,
+};
+use crate::{
+    Error, Result,
+    model::{IndexId, IndexSchema, ObjectRef, VersionedDocument},
+    storage::BlobStore,
+};
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
+use s3v_format::{
+    checkpoint::RecordPageRange,
+    layout::{
+        MAX_HIERARCHICAL_L0_CENTER_OBJECTS, MAX_HIERARCHICAL_L0_CLUSTERS,
+        MAX_HIERARCHICAL_L1_CENTER_OBJECTS, MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER,
+        MAX_HIERARCHICAL_L1_PER_L0, MAX_HIERARCHICAL_TOTAL_PAGES,
+    },
+};
+use s3v_index::{HierarchicalCentroids, HierarchicalTrainingOptions};
+use s3v_query::snapshot::HierarchicalL1Partition;
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::Semaphore;
+
+pub(super) const RECIPE_F32: u32 = 1;
+pub(super) const RECIPE_COMPACT_INT8: u32 = 2;
+pub(super) const RECIPE_COMPACT_RABITQ: u32 = 3;
+const IO_CONCURRENCY: usize = 4;
+const RESERVE_PASSES_BOUND: u64 = 32;
+const MAX_SAMPLE_CAP: usize = 131_072;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HierarchicalBuildConfig {
+    pub options: HierarchicalTrainingOptions,
+    pub spill_dir: Option<PathBuf>,
+    pub max_l1_delta_segments: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HierarchicalIvfDirectory {
+    pub(super) recipe: u32,
+    pub(super) training: HierarchicalTrainingOptions,
+    pub(super) l0_centers: Vec<ObjectRef>,
+    pub(super) l0_count: usize,
+    pub(super) l1_partitions: Vec<ObjectRef>,
+    pub(super) center_f32: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) compact_encoding: Option<CompactEncoding>,
+    #[serde(default)]
+    pub(super) local_rerank: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct L1PartitionDir {
+    pub(super) l0: usize,
+    pub(super) l1_centers: Vec<ObjectRef>,
+    pub(super) clusters: Vec<centroid_blocks::Cluster>,
+}
+
+fn expected_center_object_counts(count: usize, dimension: usize) -> Result<Vec<usize>> {
+    let total = count
+        .checked_mul(dimension)
+        .ok_or_else(|| corrupt("hierarchical center element overflow"))?;
+    let values_per_object = MAX_BATCH_BYTES / size_of::<f32>();
+    Ok((0..total)
+        .step_by(values_per_object)
+        .map(|first| (total - first).min(values_per_object))
+        .collect())
+}
+
+fn encode_centers_f32(centers: &[Vec<f64>], dimension: usize) -> Result<Vec<u8>> {
+    let total_bytes = centers
+        .len()
+        .checked_mul(dimension)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| Error::Capacity("hierarchical center byte overflow".into()))?;
+    let mut encoded = Vec::with_capacity(total_bytes);
+    for center in centers {
+        if center.len() != dimension {
+            return Err(corrupt("hierarchical center dimension mismatch"));
+        }
+        for &coordinate in center {
+            let narrowed = coordinate as f32;
+            if !coordinate.is_finite() || !narrowed.is_finite() {
+                return Err(corrupt("invalid hierarchical center coordinate"));
+            }
+            encoded.extend_from_slice(&narrowed.to_le_bytes());
+        }
+    }
+    Ok(encoded)
+}
+
+async fn upload_center_objects(
+    store: &dyn BlobStore,
+    key_prefix: &str,
+    centers: &[Vec<f64>],
+    dimension: usize,
+) -> Result<Vec<ObjectRef>> {
+    let raw = Bytes::from(encode_centers_f32(centers, dimension)?);
+    let total = raw.len();
+    futures::stream::iter((0..total).step_by(MAX_BATCH_BYTES).enumerate().map(
+        |(ordinal, start)| {
+            let slice = raw.slice(start..(start + MAX_BATCH_BYTES).min(total));
+            (ordinal, slice)
+        },
+    ))
+    .map(|(ordinal, slice)| async move {
+        let key = format!("{key_prefix}/{ordinal}");
+        let reference = store.put(&key, slice).await?;
+        checked_reference(&reference, &key)?;
+        Ok::<_, Error>(reference)
+    })
+    .buffered(IO_CONCURRENCY)
+    .try_collect()
+    .await
+}
+
+async fn fetch_and_decode_centers(
+    store: &dyn BlobStore,
+    refs: &[ObjectRef],
+    count: usize,
+    dimension: usize,
+) -> Result<Vec<Vec<f64>>> {
+    let expected_counts = expected_center_object_counts(count, dimension)?;
+    if refs.len() != expected_counts.len() {
+        return Err(corrupt("hierarchical center object length"));
+    }
+    let tasks: Vec<(usize, usize, &ObjectRef)> = refs
+        .iter()
+        .enumerate()
+        .map(|(idx, reference)| (idx, 0, reference))
+        .collect();
+    let mut payloads: Vec<Option<Bytes>> = vec![None; refs.len()];
+    for (idx, _, payload) in fetch_refs_bounded(store, tasks).await? {
+        payloads[idx] = Some(payload);
+    }
+
+    let mut centers = vec![Vec::with_capacity(dimension); count];
+    let mut scalar_idx = 0usize;
+    for (maybe_payload, expected_scalars) in payloads.into_iter().zip(expected_counts) {
+        let payload = maybe_payload.ok_or_else(|| corrupt("missing hierarchical center chunk"))?;
+        if payload.len() != expected_scalars * size_of::<f32>() {
+            return Err(corrupt("hierarchical center payload length"));
+        }
+        for bytes in payload.chunks_exact(size_of::<f32>()) {
+            let value = f32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+            if !value.is_finite() {
+                return Err(corrupt("invalid hierarchical center coordinate"));
+            }
+            centers[scalar_idx / dimension].push(f64::from(value));
+            scalar_idx += 1;
+        }
+    }
+    Ok(centers)
+}
+
+impl HierarchicalIvfDirectory {
+    pub(super) fn validate(
+        &self,
+        id: &IndexId,
+        prefix: &str,
+        schema: &IndexSchema,
+        allow_reused_dir_prefix: bool,
+    ) -> Result<()> {
+        self.training
+            .validate()
+            .map_err(|_| corrupt("invalid hierarchical training options"))?;
+        if !self.center_f32 {
+            return Err(corrupt("hierarchical IVF centers must be float32"));
+        }
+        if self.l0_count == 0
+            || self.l0_count > MAX_HIERARCHICAL_L0_CLUSTERS
+            || self.l1_partitions.len() != self.l0_count
+        {
+            return Err(corrupt("hierarchical L0 partition bounds invalid"));
+        }
+        match self.recipe {
+            RECIPE_F32 => {
+                if self.compact_encoding.is_some() || self.local_rerank {
+                    return Err(corrupt("hierarchical f32 recipe mismatch"));
+                }
+            }
+            RECIPE_COMPACT_INT8 => {
+                if self.compact_encoding != Some(CompactEncoding::Int8)
+                    || !CompactEncoding::Int8.supported(schema)
+                {
+                    return Err(corrupt("hierarchical compact Int8 recipe unsupported"));
+                }
+            }
+            RECIPE_COMPACT_RABITQ => {
+                if self.compact_encoding != Some(CompactEncoding::RaBitQ)
+                    || !CompactEncoding::RaBitQ.supported(schema)
+                {
+                    return Err(corrupt("hierarchical compact RaBitQ recipe unsupported"));
+                }
+            }
+            _ => return Err(corrupt("unsupported hierarchical IVF recipe")),
+        }
+
+        let dir_prefix = checkpoint_prefix_from_dir(self)?;
+        let first_l1 = &self.l1_partitions[0];
+        let expected_tenant_prefix =
+            format!("v1/tenants/{}/indexes/{}/checkpoints/", id.tenant, id.index);
+        if !dir_prefix.starts_with(&expected_tenant_prefix)
+            || crate::storage::deletion_path(id, first_l1).is_err()
+            || (dir_prefix != prefix && !allow_reused_dir_prefix)
+        {
+            return Err(corrupt("hierarchical IVF directory prefix mismatch"));
+        }
+
+        let expected_l0_objs =
+            expected_center_object_counts(self.l0_count, schema.dimension)?.len();
+        if expected_l0_objs > MAX_HIERARCHICAL_L0_CENTER_OBJECTS
+            || self.l0_centers.len() != expected_l0_objs
+        {
+            return Err(corrupt("hierarchical L0 center object count mismatch"));
+        }
+        for (page, reference) in self.l0_centers.iter().enumerate() {
+            checked_reference(reference, &format!("{dir_prefix}/l0-centers/{page}"))?;
+        }
+        for (l0, reference) in self.l1_partitions.iter().enumerate() {
+            checked_reference(reference, &format!("{dir_prefix}/l1-dir/{l0}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn hydrate_l0_centers(
+        &self,
+        store: &dyn BlobStore,
+        dimension: usize,
+    ) -> Result<Vec<Vec<f64>>> {
+        fetch_and_decode_centers(store, &self.l0_centers, self.l0_count, dimension).await
+    }
+}
+
+pub(super) fn validate_l1_partition(
+    part: &L1PartitionDir,
+    prefix: &str,
+    schema: &IndexSchema,
+    dir: &HierarchicalIvfDirectory,
+    expected_l0: usize,
+) -> Result<()> {
+    if part.l0 != expected_l0
+        || part.clusters.is_empty()
+        || part.clusters.len() > MAX_HIERARCHICAL_L1_PER_L0
+    {
+        return Err(corrupt("hierarchical L1 partition bounds invalid"));
+    }
+    let expected_l1_objs =
+        expected_center_object_counts(part.clusters.len(), schema.dimension)?.len();
+    if expected_l1_objs > MAX_HIERARCHICAL_L1_CENTER_OBJECTS
+        || part.l1_centers.len() != expected_l1_objs
+    {
+        return Err(corrupt("hierarchical L1 center object count mismatch"));
+    }
+    for (page, reference) in part.l1_centers.iter().enumerate() {
+        checked_reference(
+            reference,
+            &format!("{prefix}/l1-centers/{expected_l0}/{page}"),
+        )?;
+    }
+
+    let expect_rerank =
+        matches!(dir.recipe, RECIPE_COMPACT_INT8 | RECIPE_COMPACT_RABITQ) && dir.local_rerank;
+    for (l1, cluster) in part.clusters.iter().enumerate() {
+        if !cluster.center.is_empty()
+            || cluster.encoding != dir.compact_encoding
+            || cluster.pages.is_empty()
+            || cluster.pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER
+        {
+            return Err(corrupt("hierarchical L1 cluster metadata invalid"));
+        }
+        for (page, reference) in cluster.pages.iter().enumerate() {
+            checked_reference(
+                reference,
+                &format!("{prefix}/l1-postings/{expected_l0}/{l1}/{page}"),
+            )?;
+        }
+        if expect_rerank {
+            if cluster.rerank_pages.is_empty()
+                || cluster.rerank_pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER
+            {
+                return Err(corrupt("hierarchical L1 rerank page bounds invalid"));
+            }
+            for (page, reference) in cluster.rerank_pages.iter().enumerate() {
+                checked_reference(
+                    reference,
+                    &format!("{prefix}/l1-rerank/{expected_l0}/{l1}/{page}"),
+                )?;
+            }
+        } else if !cluster.rerank_pages.is_empty() {
+            return Err(corrupt("unexpected hierarchical L1 rerank pages"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn checkpoint_prefix_from_dir(dir: &HierarchicalIvfDirectory) -> Result<&str> {
+    let first = dir
+        .l1_partitions
+        .first()
+        .ok_or_else(|| corrupt("hierarchical IVF directory has no partitions"))?;
+    first
+        .key
+        .rsplit_once("/l1-dir/")
+        .map(|(prefix, _)| prefix)
+        .ok_or_else(|| corrupt("hierarchical IVF partition key malformed"))
+}
+
+pub(super) async fn load_l1_partition(
+    store: &dyn BlobStore,
+    schema: &IndexSchema,
+    dir: &HierarchicalIvfDirectory,
+    l0: usize,
+) -> Result<HierarchicalL1Partition> {
+    let Some(dir_ref) = dir.l1_partitions.get(l0) else {
+        return Err(Error::Invalid(
+            "hierarchical L0 partition out of bounds".into(),
+        ));
+    };
+    let prefix = checkpoint_prefix_from_dir(dir)?;
+    let payload = store.get(dir_ref).await?;
+    let mut part: L1PartitionDir = decode(&payload)?;
+    validate_l1_partition(&part, prefix, schema, dir, l0)?;
+    let centers = fetch_and_decode_centers(
+        store,
+        &part.l1_centers,
+        part.clusters.len(),
+        schema.dimension,
+    )
+    .await?;
+    for (cluster, center) in part.clusters.iter_mut().zip(centers) {
+        cluster.center = center;
+    }
+    Ok(HierarchicalL1Partition {
+        l0,
+        clusters: part.clusters,
+        compact_encoding: dir.compact_encoding,
+        local_rerank: dir.local_rerank,
+    })
+}
+
+pub(super) async fn collect_all_references(
+    store: &dyn BlobStore,
+    _prefix: &str,
+    schema: &IndexSchema,
+    dir: &HierarchicalIvfDirectory,
+) -> Result<Vec<ObjectRef>> {
+    let dir_prefix = checkpoint_prefix_from_dir(dir)?;
+    let mut out = Vec::with_capacity(dir.l0_centers.len() + dir.l1_partitions.len() * 4);
+    out.extend(dir.l0_centers.iter().cloned());
+    out.extend(dir.l1_partitions.iter().cloned());
+
+    let tasks: Vec<(usize, usize, &ObjectRef)> = dir
+        .l1_partitions
+        .iter()
+        .enumerate()
+        .map(|(l0, reference)| (l0, 0, reference))
+        .collect();
+    let mut payloads: Vec<Option<Bytes>> = vec![None; dir.l1_partitions.len()];
+    for (l0, _, payload) in fetch_refs_bounded(store, tasks).await? {
+        payloads[l0] = Some(payload);
+    }
+
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for (l0, maybe_payload) in payloads.into_iter().enumerate() {
+        let payload = maybe_payload.ok_or_else(|| corrupt("missing hierarchical L1 partition"))?;
+        let part: L1PartitionDir = decode(&payload)?;
+        validate_l1_partition(&part, dir_prefix, schema, dir, l0)?;
+        for reference in part.l1_centers {
+            if seen_keys.insert(reference.key.clone()) {
+                out.push(reference);
+            }
+        }
+        for cluster in part.clusters {
+            for reference in cluster.pages.into_iter().chain(cluster.rerank_pages) {
+                if seen_keys.insert(reference.key.clone()) {
+                    out.push(reference);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        (self.next_u64() % (upper as u64)) as usize
+    }
+}
+
+fn sample_budget(options: HierarchicalTrainingOptions, dimension: usize) -> usize {
+    let k0 = options.l0_clusters.max(1) as u64;
+    let dim = dimension.max(1) as u64;
+    let work_cap = (options.max_distance_coordinates / (RESERVE_PASSES_BOUND * k0 * dim))
+        .max(k0)
+        .min(MAX_SAMPLE_CAP as u64) as usize;
+    let desired = options
+        .l0_clusters
+        .saturating_mul(options.l1_per_l0)
+        .saturating_mul(options.samples_per_centroid.min(32))
+        .max(
+            options
+                .l0_clusters
+                .saturating_mul(options.samples_per_centroid),
+        );
+    desired.min(work_cap).max(1)
+}
+
+struct PreparedL1Cluster {
+    filter_terms: Option<Vec<u64>>,
+    filter_hints: s3v_index::centroid_blocks::ClusterFilterHints,
+    posting_pages: Vec<Bytes>,
+    rerank_pages: Vec<Bytes>,
+}
+
+struct L1EncodeContext<'a> {
+    id: &'a IndexId,
+    schema: &'a IndexSchema,
+    cursor: u64,
+    encoding: Option<CompactEncoding>,
+    local_rerank: bool,
+    canonical_ranges: Option<&'a [RecordPageRange]>,
+}
+
+fn encode_l1_cluster_pages(
+    ctx: &L1EncodeContext<'_>,
+    center: &[f64],
+    mut bucket: Vec<VersionedDocument>,
+) -> Result<PreparedL1Cluster> {
+    let L1EncodeContext {
+        id,
+        schema,
+        cursor,
+        encoding,
+        local_rerank,
+        canonical_ranges,
+    } = *ctx;
+    bucket.sort_by(|a, b| a.document.key.cmp(&b.document.key));
+    let refs: Vec<&VersionedDocument> = bucket.iter().collect();
+    let filter_terms = centroid_blocks::summarize(refs.clone());
+    let filter_hints = centroid_blocks::summarize_hints(refs);
+
+    match encoding {
+        Some(enc @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) => {
+            if !enc.supported(schema) {
+                return Err(Error::Invalid(format!(
+                    "{enc:?} compact encoding unsupported for hierarchical IVF schema"
+                )));
+            }
+            let rerank_blocks = if local_rerank {
+                packed_vectors::encode_pages_with_limit(
+                    id,
+                    schema,
+                    cursor,
+                    bucket.iter(),
+                    centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
+                )?
+            } else {
+                Vec::new()
+            };
+            if rerank_blocks.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
+                return Err(Error::Capacity(
+                    "hierarchical L1 cluster rerank page count exceeds 1024".into(),
+                ));
+            }
+            let rows_per_page = enc.max_page_rows(schema.dimension).max(1);
+            let mut posting_pages = Vec::new();
+            for chunk in bucket.chunks(rows_per_page) {
+                let rows = chunk
+                    .iter()
+                    .map(|record| {
+                        let key = record.document.key.as_str();
+                        if local_rerank {
+                            let ordinal =
+                                rerank_blocks.partition_point(|(_, range)| range.last() < key);
+                            rerank_blocks
+                                .get(ordinal)
+                                .filter(|(_, range)| range.first() <= key)
+                                .map(|_| (ordinal as u32, record))
+                                .ok_or_else(|| corrupt("missing hierarchical L1 rerank block"))
+                        } else {
+                            let ranges = canonical_ranges.ok_or_else(|| {
+                                corrupt("missing canonical ranges for canonical-rerank L1 IVF")
+                            })?;
+                            let ordinal = ranges.partition_point(|range| range.last() < key);
+                            ranges
+                                .get(ordinal)
+                                .filter(|range| range.first() <= key)
+                                .map(|_| (ordinal as u32, record))
+                                .ok_or_else(|| corrupt("missing canonical range for L1 IVF row"))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                posting_pages.push(compact_candidates::encode_with_metric(
+                    enc,
+                    schema.metric,
+                    center,
+                    schema.dimension,
+                    rows,
+                )?);
+            }
+            if posting_pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
+                return Err(Error::Capacity(
+                    "hierarchical L1 cluster posting page count exceeds 1024".into(),
+                ));
+            }
+            Ok(PreparedL1Cluster {
+                filter_terms,
+                filter_hints,
+                posting_pages,
+                rerank_pages: rerank_blocks.into_iter().map(|(bytes, _)| bytes).collect(),
+            })
+        }
+        Some(other) => Err(Error::Invalid(format!(
+            "hierarchical IVF compact encoding {other:?} unsupported"
+        ))),
+        None => {
+            let pages = packed_vectors::encode_pages_with_limit(
+                id,
+                schema,
+                cursor,
+                bucket.iter(),
+                MAX_BATCH_BYTES,
+            )?;
+            if pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
+                return Err(Error::Capacity(
+                    "hierarchical L1 cluster f32 posting count exceeds 1024".into(),
+                ));
+            }
+            Ok(PreparedL1Cluster {
+                filter_terms,
+                filter_hints,
+                posting_pages: pages.into_iter().map(|(bytes, _)| bytes).collect(),
+                rerank_pages: Vec::new(),
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn build_hierarchical_ivf(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    prefix: &str,
+    checkpoint: &Checkpoint,
+    cpu: Arc<Semaphore>,
+    encoding: Option<CompactEncoding>,
+    local_rerank: bool,
+    config: HierarchicalBuildConfig,
+) -> Result<Option<(HierarchicalIvfDirectory, Vec<Vec<f64>>)>> {
+    config.options.validate()?;
+    if checkpoint.records_pages.is_empty() {
+        return Ok(None);
+    }
+    let compact_encoding = match encoding {
+        Some(enc @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) if enc.supported(schema) => {
+            Some(enc)
+        }
+        Some(CompactEncoding::Int8 | CompactEncoding::RaBitQ) => None,
+        Some(_) => {
+            return Err(Error::Invalid(
+                "hierarchical IVF supports only full-precision, Int8, or RaBitQ compact encoding"
+                    .into(),
+            ));
+        }
+        None => None,
+    };
+    let effective_local_rerank = compact_encoding.is_some() && local_rerank;
+    let recipe = match compact_encoding {
+        Some(CompactEncoding::Int8) => RECIPE_COMPACT_INT8,
+        Some(CompactEncoding::RaBitQ) => RECIPE_COMPACT_RABITQ,
+        _ => RECIPE_F32,
+    };
+
+    // Pass 1: stream canonical pages one by one for deterministic reservoir sampling.
+    let range_bytes: Option<u64> = checkpoint
+        .record_page_ranges
+        .as_ref()
+        .map(|ranges| ranges.iter().map(|r| r.plaintext_bytes()).sum());
+    let initial_options = range_bytes.map_or(config.options, |bytes| {
+        config.options.sized_for_bytes(bytes)
+    });
+    let cap = sample_budget(initial_options, schema.dimension);
+    let mut prng = SplitMix64(config.options.seed ^ 0x517c_c1b7_2722_0a95);
+    let mut samples: Vec<Vec<f32>> = Vec::with_capacity(cap.min(1024));
+    let mut seen = 0usize;
+    for ordinal in 0..checkpoint.records_pages.len() {
+        let (records, _) = read_record_pages(
+            store,
+            id,
+            schema,
+            cursor,
+            checkpoint,
+            RecordSelection::Ordinal(ordinal),
+        )
+        .await?;
+        for record in records.into_values() {
+            seen += 1;
+            if samples.len() < cap {
+                samples.push(record.document.vector);
+            } else {
+                let slot = prng.gen_range(seen);
+                if slot < cap {
+                    samples[slot] = record.document.vector;
+                }
+            }
+        }
+    }
+    if samples.is_empty() {
+        return Ok(None);
+    }
+
+    let total_canonical_bytes = range_bytes.unwrap_or_else(|| {
+        (seen as u64)
+            .saturating_mul(schema.dimension as u64)
+            .saturating_mul(4)
+    });
+    let train_schema = schema.clone();
+    let train_options = config.options.sized_for_bytes(total_canonical_bytes);
+    let train_permit = cpu
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+    let centroids = tokio::task::spawn_blocking(move || {
+        let _permit = train_permit;
+        HierarchicalCentroids::train(&train_schema, &samples, train_options)
+    })
+    .await
+    .map_err(|_| Error::Dependency("hierarchical centroid training failed".into()))??;
+    let centroids = Arc::new(centroids);
+
+    // Pass 2: stream canonical pages one by one into encrypted NVMe partition spill files.
+    let raw_l0_count = centroids.l0_centers().len();
+    let mut spill_writer = PartitionSpillWriter::new(config.spill_dir.as_deref(), raw_l0_count)?;
+    for ordinal in 0..checkpoint.records_pages.len() {
+        let (records, _) = read_record_pages(
+            store,
+            id,
+            schema,
+            cursor,
+            checkpoint,
+            RecordSelection::Ordinal(ordinal),
+        )
+        .await?;
+        let batch_centroids = Arc::clone(&centroids);
+        let assign_permit = cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+        let assigned = tokio::task::spawn_blocking(move || {
+            let _permit = assign_permit;
+            records
+                .into_values()
+                .map(|record| {
+                    let l0 = batch_centroids.assign_l0(&record.document.vector);
+                    let l1 = batch_centroids.assign_l1(l0, &record.document.vector);
+                    (l0, l1, record)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| Error::Dependency("hierarchical spill assignment failed".into()))?;
+        for (l0, l1, record) in assigned {
+            spill_writer.push(l0, l1, &record)?;
+        }
+    }
+    let mut spill_reader = spill_writer.finish_all()?;
+
+    // Pass 3: process exactly one L0 partition at a time, upload L1 children 4-wide, and drop.
+    let canonical_ranges = checkpoint.record_page_ranges.as_deref();
+    let mut active_l0_centers: Vec<Vec<f64>> = Vec::with_capacity(raw_l0_count);
+    let mut l1_partition_refs: Vec<ObjectRef> = Vec::with_capacity(raw_l0_count);
+    let mut total_leaf_pages: usize = 0;
+
+    for raw_l0 in 0..raw_l0_count {
+        let entries = spill_reader.take_partition(raw_l0)?;
+        if entries.is_empty() {
+            continue;
+        }
+        let l1_centers_all = centroids.l1_centers(raw_l0);
+        let mut buckets: Vec<Vec<VersionedDocument>> = vec![Vec::new(); l1_centers_all.len()];
+        for (l1, record) in entries {
+            let slot = buckets
+                .get_mut(l1)
+                .ok_or_else(|| corrupt("hierarchical spill L1 ordinal out of bounds"))?;
+            slot.push(record);
+        }
+
+        let packed_l0 = l1_partition_refs.len();
+        active_l0_centers.push(centroids.l0_centers()[raw_l0].clone());
+
+        let mut active_l1_centers = Vec::new();
+        let mut active_buckets = Vec::new();
+        for (center, bucket) in l1_centers_all.iter().zip(buckets) {
+            if !bucket.is_empty() {
+                active_l1_centers.push(center.clone());
+                active_buckets.push(bucket);
+            }
+        }
+        if active_buckets.len() > MAX_HIERARCHICAL_L1_PER_L0 {
+            return Err(Error::Capacity(
+                "hierarchical L1 cluster count exceeds 128".into(),
+            ));
+        }
+
+        let canonical_owned = canonical_ranges.map(|r| r.to_vec());
+        let enc_id = id.clone();
+        let enc_schema = schema.clone();
+        let enc_centers = active_l1_centers.clone();
+        let enc_permit = cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _permit = enc_permit;
+            let ctx = L1EncodeContext {
+                id: &enc_id,
+                schema: &enc_schema,
+                cursor,
+                encoding: compact_encoding,
+                local_rerank: effective_local_rerank,
+                canonical_ranges: canonical_owned.as_deref(),
+            };
+            active_buckets
+                .into_iter()
+                .zip(enc_centers)
+                .map(|(bucket, center)| encode_l1_cluster_pages(&ctx, &center, bucket))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|_| Error::Dependency("hierarchical L1 encoding failed".into()))??;
+
+        enum ChildSlot {
+            Posting(usize, usize),
+            Rerank(usize, usize),
+        }
+
+        let mut cluster_metas: Vec<(
+            usize,
+            usize,
+            Option<Vec<u64>>,
+            s3v_index::centroid_blocks::ClusterFilterHints,
+        )> = Vec::with_capacity(prepared.len());
+        let mut posting_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(prepared.len());
+        let mut rerank_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(prepared.len());
+        let mut upload_tasks = Vec::new();
+        for (packed_l1, item) in prepared.into_iter().enumerate() {
+            let page_count = item.posting_pages.len();
+            let rerank_count = item.rerank_pages.len();
+            total_leaf_pages = total_leaf_pages
+                .checked_add(page_count + rerank_count)
+                .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
+            if total_leaf_pages > MAX_HIERARCHICAL_TOTAL_PAGES {
+                return Err(Error::Capacity(
+                    "hierarchical total page count exceeds tree manifest limit".into(),
+                ));
+            }
+            for (ordinal, bytes) in item.posting_pages.into_iter().enumerate() {
+                upload_tasks.push((
+                    ChildSlot::Posting(packed_l1, ordinal),
+                    format!("{prefix}/l1-postings/{packed_l0}/{packed_l1}/{ordinal}"),
+                    bytes,
+                ));
+            }
+            for (ordinal, bytes) in item.rerank_pages.into_iter().enumerate() {
+                upload_tasks.push((
+                    ChildSlot::Rerank(packed_l1, ordinal),
+                    format!("{prefix}/l1-rerank/{packed_l0}/{packed_l1}/{ordinal}"),
+                    bytes,
+                ));
+            }
+            posting_slots.push(vec![None; page_count]);
+            rerank_slots.push(vec![None; rerank_count]);
+            cluster_metas.push((
+                page_count,
+                rerank_count,
+                item.filter_terms,
+                item.filter_hints,
+            ));
+        }
+
+        let mut in_flight = FuturesUnordered::new();
+        for (slot, key, payload) in upload_tasks {
+            if in_flight.len() >= IO_CONCURRENCY {
+                let (done_slot, reference) = in_flight
+                    .next()
+                    .await
+                    .expect("bounded L1 upload queue non-empty")?;
+                match done_slot {
+                    ChildSlot::Posting(l1, page) => posting_slots[l1][page] = Some(reference),
+                    ChildSlot::Rerank(l1, page) => rerank_slots[l1][page] = Some(reference),
+                }
+            }
+            in_flight.push(async move {
+                let reference = store.put(&key, payload).await?;
+                checked_reference(&reference, &key)?;
+                Ok::<_, Error>((slot, reference))
+            });
+        }
+        while let Some(done) = in_flight.next().await {
+            let (done_slot, reference) = done?;
+            match done_slot {
+                ChildSlot::Posting(l1, page) => posting_slots[l1][page] = Some(reference),
+                ChildSlot::Rerank(l1, page) => rerank_slots[l1][page] = Some(reference),
+            }
+        }
+        let clusters: Vec<centroid_blocks::Cluster> = cluster_metas
+            .into_iter()
+            .zip(posting_slots)
+            .zip(rerank_slots)
+            .map(|(((_, _, filter_terms, filter_hints), p_slots), r_slots)| {
+                let pages = p_slots
+                    .into_iter()
+                    .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
+                    .collect::<Result<Vec<_>>>()?;
+                let rerank_pages = r_slots
+                    .into_iter()
+                    .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(centroid_blocks::Cluster {
+                    center: Vec::new(),
+                    pages,
+                    encoding: compact_encoding,
+                    rerank_pages,
+                    filter_terms,
+                    filter_hints: Some(filter_hints),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let l1_centers = upload_center_objects(
+            store,
+            &format!("{prefix}/l1-centers/{packed_l0}"),
+            &active_l1_centers,
+            schema.dimension,
+        )
+        .await?;
+
+        let mut partition_dir = L1PartitionDir {
+            l0: packed_l0,
+            l1_centers,
+            clusters,
+        };
+        let mut dir_bytes = serde_json::to_vec(&partition_dir)?;
+        if dir_bytes.len() > MAX_BATCH_BYTES {
+            for cluster in &mut partition_dir.clusters {
+                cluster.filter_hints = None;
+            }
+            dir_bytes = serde_json::to_vec(&partition_dir)?;
+        }
+        if dir_bytes.len() > MAX_BATCH_BYTES {
+            return Err(Error::Capacity(
+                "hierarchical L1 partition directory exceeds 1 MiB".into(),
+            ));
+        }
+        let dir_key = format!("{prefix}/l1-dir/{packed_l0}");
+        let dir_ref = store.put(&dir_key, Bytes::from(dir_bytes)).await?;
+        checked_reference(&dir_ref, &dir_key)?;
+        l1_partition_refs.push(dir_ref);
+    }
+
+    if active_l0_centers.is_empty() {
+        return Ok(None);
+    }
+    let l0_centers = upload_center_objects(
+        store,
+        &format!("{prefix}/l0-centers"),
+        &active_l0_centers,
+        schema.dimension,
+    )
+    .await?;
+
+    let dir = HierarchicalIvfDirectory {
+        recipe,
+        training: train_options,
+        l0_centers,
+        l0_count: active_l0_centers.len(),
+        l1_partitions: l1_partition_refs,
+        center_f32: true,
+        compact_encoding,
+        local_rerank: effective_local_rerank,
+    };
+    dir.validate(id, prefix, schema, false)?;
+    Ok(Some((dir, active_l0_centers)))
+}

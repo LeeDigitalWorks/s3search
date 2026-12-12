@@ -1,0 +1,1614 @@
+openapi: 3.1.0
+info:
+  title: s3search Native Namespace & Hybrid Search API
+  version: 1.0.0
+  description: |
+    Versioned HTTP/JSON API served by `s3search-native-api` (`src/api/native_http.rs`)
+    over `/v1/namespaces...` on the Direct-WAL Pure Object Store core. Supports both
+    HTTP/1.1 and `h2c` prior-knowledge HTTP/2 on the API listener, plus unauthenticated
+    loopback `/healthz`, `/livez`, and `/readyz` probes on `server.metrics_listen`.
+    Kept strictly isolated from the AWS S3 Vectors compatibility adapter (`src/api/s3vectors.rs`).
+    Request/response bounds marked configurable below can be adjusted via `ServerConfig.native_api`
+    (and `S3SEARCH_NATIVE_*` environment overrides); shipped defaults match the baseline profiles.
+  x-s3search-native-api-limits:
+    max_query_batch:
+      default: 16
+      min: 1
+      max: 64
+      env: S3SEARCH_NATIVE_MAX_QUERY_BATCH
+    default_list_namespaces_limit:
+      default: 50
+      min: 1
+      max: 500
+    max_list_namespaces_limit:
+      default: 100
+      min: 1
+      max: 500
+    max_facet_fields:
+      default: 8
+      min: 1
+      max: 32
+    max_facet_buckets_per_field:
+      default: 32
+      min: 1
+      max: 256
+    max_memory_upsert:
+      default: 100
+      min: 1
+      max: 500
+    max_memory_text_bytes:
+      default: 65536
+      min: 1024
+      max: 1048576
+    max_pinned_limit:
+      default: 64
+      min: 1
+      max: 256
+    default_pinned_limit:
+      default: 16
+      min: 0
+      max: 256
+    default_episodic_top_k:
+      default: 10
+      min: 1
+      max: 100
+    default_eventual_max_staleness_ms:
+      default: 2000
+      min: 100
+      max: 30000
+      env: S3SEARCH_NATIVE_EVENTUAL_MAX_STALENESS_MS
+servers:
+  - url: https://{host}
+    description: TLS endpoint (Envoy Gateway or direct listener; plaintext non-loopback binds are rejected)
+    variables:
+      host:
+        default: 127.0.0.1:8401
+security:
+  - SigV4Auth: []
+  - BearerAuth: []
+tags:
+  - name: Namespaces
+    description: Tenant-scoped namespace creation, metadata lookup, pagination, and deletion.
+  - name: Documents
+    description: Batched document upserts, deletes, and point fetches (vector + metadata + optional text).
+  - name: Search
+    description: Single-cut vector, lexical (BM25), hybrid RRF/linear queries, facets, and multi-query batches.
+  - name: Memories
+    description: Agent memory lifecycle endpoints (`pinned` + `episodic` temporal recall, atomic supersession, fetch, and delete).
+  - name: Operations
+    description: Unauthenticated loopback liveness and readiness probes served on `server.metrics_listen`.
+paths:
+  /healthz:
+    servers:
+      - url: http://{metrics_host}
+        description: Loopback metrics and probe listener (`server.metrics_listen`, e.g. `127.0.0.1:9108`)
+        variables:
+          metrics_host:
+            default: 127.0.0.1:9108
+    get:
+      tags: [Operations]
+      operationId: healthCheck
+      summary: Process liveness alias served on `server.metrics_listen`
+      security: []
+      responses:
+        "200":
+          description: Process HTTP probe loop is alive
+          content:
+            text/plain; charset=utf-8:
+              schema:
+                type: string
+                example: "live\n"
+  /livez:
+    servers:
+      - url: http://{metrics_host}
+        description: Loopback metrics and probe listener (`server.metrics_listen`, e.g. `127.0.0.1:9108`)
+        variables:
+          metrics_host:
+            default: 127.0.0.1:9108
+    get:
+      tags: [Operations]
+      operationId: liveCheck
+      summary: Process liveness probe served on `server.metrics_listen`
+      security: []
+      responses:
+        "200":
+          description: Process HTTP probe loop is alive
+          content:
+            text/plain; charset=utf-8:
+              schema:
+                type: string
+                example: "live\n"
+  /readyz:
+    servers:
+      - url: http://{metrics_host}
+        description: Loopback metrics and probe listener (`server.metrics_listen`, e.g. `127.0.0.1:9108`)
+        variables:
+          metrics_host:
+            default: 127.0.0.1:9108
+    get:
+      tags: [Operations]
+      operationId: readyCheck
+      summary: Storage and drain-aware readiness probe served on `server.metrics_listen`
+      security: []
+      responses:
+        "200":
+          description: Storage readiness probe succeeded and server is not draining
+          content:
+            text/plain; charset=utf-8:
+              schema:
+                type: string
+                example: "ready\n"
+        "503":
+          description: Server is gracefully draining or storage readiness check failed/timed out
+          content:
+            text/plain; charset=utf-8:
+              schema:
+                type: string
+                example: "unready\n"
+  /v1/namespaces:
+    get:
+      tags: [Namespaces]
+      operationId: listNamespaces
+      summary: List namespaces for the authenticated tenant
+      parameters:
+        - name: prefix
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: max_results
+          in: query
+          required: false
+          description: Page size; default 50 (`native_api.default_list_namespaces_limit`) and default max 100 (`native_api.max_list_namespaces_limit`, configurable 1..=500).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: next_token
+          in: query
+          required: false
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Paginated list of tenant namespaces
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListNamespacesResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    put:
+      tags: [Namespaces]
+      operationId: createNamespace
+      summary: Create (or idempotently assert) a typed namespace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateNamespaceRequest"
+      responses:
+        "201":
+          description: Created or verified namespace descriptor
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NamespaceDescriptor"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+    get:
+      tags: [Namespaces]
+      operationId: getNamespace
+      summary: Fetch namespace schema and lexical capability status
+      responses:
+        "200":
+          description: Namespace descriptor
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NamespaceDescriptor"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+    delete:
+      tags: [Namespaces]
+      operationId: deleteNamespace
+      summary: Close and schedule reclamation for a namespace
+      responses:
+        "200":
+          description: Namespace deleted
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/documents:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Documents]
+      operationId: upsertDocuments
+      summary: Upsert 1..=500 documents (up to 20 MiB JSON body)
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertDocumentsRequest"
+      responses:
+        "200":
+          description: Durable upsert acknowledgment
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpsertDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/documents:delete:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Documents]
+      operationId: deleteDocuments
+      summary: Delete 1..=500 document keys
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteDocumentsRequest"
+      responses:
+        "200":
+          description: Durable delete acknowledgment
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/documents:fetch:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Documents]
+      operationId: fetchDocuments
+      summary: Point-fetch 1..=100 documents from a single strong snapshot cut
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FetchDocumentsRequest"
+      responses:
+        "200":
+          description: Fetched documents (up to 1 MiB response limit)
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FetchDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/query:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Search]
+      operationId: queryNamespace
+      summary: Execute a single vector, lexical (BM25), or hybrid query with optional facets
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueryRequest"
+      responses:
+        "200":
+          description: Ranked hits and optional metadata facets
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/queries:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Search]
+      operationId: queryBatchNamespace
+      summary: Execute 1..=max_query_batch (default 16, configurable 1..=64) mixed queries against one shared snapshot cut
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueryBatchRequest"
+      responses:
+        "200":
+          description: Ordered query results sharing the same snapshot cut and age
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryBatchResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/memories:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Memories]
+      operationId: upsertMemories
+      summary: Upsert 1..=max_memory_upsert (default 100, configurable 1..=500) typed agent memories (`pinned` or `episodic`) with temporal validity bounds
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertMemoriesRequest"
+      responses:
+        "200":
+          description: Number of upserted memories
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpsertDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/memories:recall:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Memories]
+      operationId: recallMemories
+      summary: Recall deterministic KV-prefix-stable pinned memories plus recency-decayed episodic memories on one snapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemoryRecallRequest"
+      responses:
+        "200":
+          description: Deterministic prefix memories (`prefix_digest`, `routing_affinity_key`) and ranked suffix memories
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemoryRecallResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/memories:supersede:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Memories]
+      operationId: supersedeMemory
+      summary: Atomically mark a prior memory inactive (`superseded_by`) and insert its replacement in one batch
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemorySupersedeRequest"
+      responses:
+        "200":
+          description: Supersession confirmation
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemorySupersedeResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/memories:fetch:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Memories]
+      operationId: fetchMemories
+      summary: Point-fetch 1..=100 memories (including inactive/superseded audit history)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FetchMemoriesRequest"
+      responses:
+        "200":
+          description: Fetched memory records
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FetchMemoriesResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/memories:delete:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Memories]
+      operationId: deleteMemories
+      summary: Delete 1..=500 memory records by ID
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteMemoriesRequest"
+      responses:
+        "200":
+          description: Deleted memory count
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+components:
+  securitySchemes:
+    SigV4Auth:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: >
+        AWS SigV4 (`AWS4-HMAC-SHA256`) using service `"s3search"` or `"s3vectors"`,
+        with `x-amz-date`, signed `Host`, and optional STS `x-amz-security-token`.
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: >
+        Scoped or static bearer token (`Authorization: Bearer <token>`) enabled only when
+        `S3SEARCH_NATIVE_BEARER_TOKENS_FILE` (`0600` JSON) is configured on `s3search-native-api`.
+        Supports structured prefix-indexed keys (`s3s_live_<id>_<secret>` / `s3s_test_<id>_<secret>`)
+        with `role` (`read`, `write`, `admin`), optional `namespace_prefixes`, and optional
+        `expires_at_ms`. Missing `Authorization` headers or invalid/expired/revoked Bearer tokens
+        fail with `401 Unauthorized` and `WWW-Authenticate: Bearer`; valid tokens denied by role,
+        namespace prefix, policy, or read-only listener constraints fail with `403 AccessDeniedException`.
+  parameters:
+    NamespacePath:
+      name: namespace
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 3
+        maxLength: 63
+        pattern: "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional caller idempotency token (1..=128 printable ASCII bytes) scoped by tenant, namespace, and operation.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  headers:
+    RequestId:
+      description: Unique attempt identifier echoed on every HTTP response.
+      schema:
+        type: string
+    ErrorType:
+      description: Sanitized exception classification code (`ValidationException`, `NotImplementedException`, etc.).
+      schema:
+        type: string
+    WwwAuthenticate:
+      description: HTTP Bearer challenge returned on `401 Unauthorized` responses.
+      schema:
+        type: string
+        example: Bearer
+  responses:
+    ValidationError:
+      description: ValidationException or ServiceQuotaExceededException (400; malformed JSON or invalid field constraints).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnauthorizedError:
+      description: "UnauthorizedException (401 — missing Authorization header or invalid/malformed/expired/revoked Bearer credential). Includes `WWW-Authenticate: Bearer`."
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WwwAuthenticate"
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    AccessDeniedError:
+      description: AccessDeniedException (403 — invalid SigV4 credential, Bearer role/namespace scope violation, tenant mismatch, policy denial, or write attempted on a read-only listener).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFoundError:
+      description: NotFoundException (404 — route or namespace not found).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    MethodNotAllowedError:
+      description: MethodNotAllowedException (405).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TimeoutError:
+      description: RequestTimeoutException (408 — deadline exceeded; for mutations, outcome may be unknown and callers must reconcile before retrying).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ConflictError:
+      description: ConflictException or IdempotencyConflictException (409).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLargeError:
+      description: PayloadTooLargeException (413 — request body exceeds the 1 MiB ceiling on standard JSON routes or the 20 MiB ceiling on `POST /v1/namespaces/{namespace}/documents`).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TooManyRequestsError:
+      description: TooManyRequestsException (429 — HTTP admission or cold-request queue exhausted).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InternalServerError:
+      description: InternalServerException (500 — committed state could not be verified).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotImplementedError:
+      description: NotImplementedException (501 — returned on `lexical` or `hybrid` queries when built with `--no-default-features`, i.e., `lexical_search_enabled == false`).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailableError:
+      description: ServiceUnavailableException (503 — dependency, engine capacity, or fenced writer state).
+      headers:
+        x-amzn-requestid:
+          $ref: "#/components/headers/RequestId"
+        x-amzn-errortype:
+          $ref: "#/components/headers/ErrorType"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    Metric:
+      type: string
+      enum: [cosine, euclidean]
+    QueryMode:
+      type: string
+      enum: [vector, lexical, hybrid]
+    ConsistencyMode:
+      type: string
+      enum: [strong, eventual]
+    VectorSchema:
+      type: object
+      additionalProperties: false
+      required: [dimension, metric]
+      properties:
+        dimension:
+          type: integer
+          minimum: 1
+          maximum: 4096
+        metric:
+          $ref: "#/components/schemas/Metric"
+    CreateNamespaceRequest:
+      type: object
+      additionalProperties: false
+      required: [vector]
+      properties:
+        vector:
+          $ref: "#/components/schemas/VectorSchema"
+        non_filterable_metadata_keys:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            minLength: 1
+          default: []
+        text_enabled:
+          type: boolean
+          default: true
+    NamespaceDescriptor:
+      type: object
+      additionalProperties: false
+      required:
+        - namespace
+        - dimension
+        - metric
+        - non_filterable_metadata_keys
+        - lexical_search_enabled
+      properties:
+        namespace:
+          type: string
+        dimension:
+          type: integer
+          minimum: 1
+          maximum: 4096
+        metric:
+          $ref: "#/components/schemas/Metric"
+        non_filterable_metadata_keys:
+          type: array
+          items:
+            type: string
+        lexical_search_enabled:
+          type: boolean
+    ListNamespacesResponse:
+      type: object
+      additionalProperties: false
+      required: [namespaces, next_token]
+      properties:
+        namespaces:
+          type: array
+          items:
+            $ref: "#/components/schemas/NamespaceDescriptor"
+        next_token:
+          type: [string, "null"]
+    DocumentInput:
+      type: object
+      additionalProperties: false
+      required: [key, vector]
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 256
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+        metadata:
+          type: object
+          additionalProperties: true
+        text:
+          type: [string, "null"]
+    UpsertDocumentsRequest:
+      type: object
+      additionalProperties: false
+      required: [documents]
+      properties:
+        documents:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/DocumentInput"
+    UpsertDocumentsResponse:
+      type: object
+      additionalProperties: false
+      required: [upserted]
+      properties:
+        upserted:
+          type: integer
+          minimum: 1
+    DeleteDocumentsRequest:
+      type: object
+      additionalProperties: false
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: string
+    DeleteDocumentsResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted]
+      properties:
+        deleted:
+          type: integer
+          minimum: 1
+    FetchDocumentsRequest:
+      type: object
+      additionalProperties: false
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+        include_vector:
+          type: boolean
+          default: true
+        include_metadata:
+          type: boolean
+          default: true
+        include_text:
+          type: boolean
+          default: false
+    FetchedDocument:
+      type: object
+      additionalProperties: false
+      required: [key]
+      properties:
+        key:
+          type: string
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+        metadata:
+          type: object
+          additionalProperties: true
+        text:
+          type: string
+    FetchDocumentsResponse:
+      type: object
+      additionalProperties: false
+      required: [documents]
+      properties:
+        documents:
+          type: array
+          items:
+            $ref: "#/components/schemas/FetchedDocument"
+    FusionStrategy:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type:
+              const: rrf
+            k:
+              type: integer
+              minimum: 1
+              default: 60
+        - type: object
+          additionalProperties: false
+          required: [type, alpha]
+          properties:
+            type:
+              const: linear
+            alpha:
+              type: number
+              format: double
+              minimum: 0.0
+              maximum: 1.0
+    QueryRequest:
+      type: object
+      additionalProperties: false
+      required: [top_k]
+      properties:
+        mode:
+          $ref: "#/components/schemas/QueryMode"
+          default: vector
+        vector:
+          type: [array, "null"]
+          items:
+            type: number
+            format: float
+        text_query:
+          type: [string, "null"]
+          maxLength: 4096
+        text_fields:
+          type: [object, "null"]
+          description: Optional per-field BM25 weights (1..=16 fields, each finite weight in 0.01..=100.0).
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            type: number
+            format: double
+            minimum: 0.01
+            maximum: 100.0
+        facets:
+          type: array
+          description: Optional filterable metadata fields to aggregate across matched hits (default max 8 via `native_api.max_facet_fields`, configurable 1..=32; non-filterable keys rejected with 400).
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          default: []
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 100
+        filter:
+          type: [object, "null"]
+          description: Shared S3 Vectors Filter AST (`$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`/`$in`/`$nin`/`$exists`/`$and`/`$or`, max 64 nodes, depth 8).
+        fusion:
+          $ref: "#/components/schemas/FusionStrategy"
+        consistency:
+          $ref: "#/components/schemas/ConsistencyMode"
+          default: strong
+        max_staleness_ms:
+          type: [integer, "null"]
+          description: Allowed cache staleness for `consistency=eventual` (100..=30000 ms; default 2000 configurable via `native_api.default_eventual_max_staleness_ms` / `S3SEARCH_NATIVE_EVENTUAL_MAX_STALENESS_MS`). Invalid when `consistency=strong`.
+          minimum: 100
+          maximum: 30000
+        include_vector:
+          type: boolean
+          default: false
+        include_metadata:
+          type: boolean
+          default: false
+        include_text:
+          type: boolean
+          default: false
+    QueryBatchRequest:
+      type: object
+      additionalProperties: false
+      required: [queries]
+      properties:
+        consistency:
+          $ref: "#/components/schemas/ConsistencyMode"
+          default: strong
+        max_staleness_ms:
+          type: [integer, "null"]
+          minimum: 100
+          maximum: 30000
+        queries:
+          type: array
+          minItems: 1
+          maxItems: 64
+          description: Mixed queries sharing one snapshot cut; default max 16 (`native_api.max_query_batch` / `S3SEARCH_NATIVE_MAX_QUERY_BATCH`, configurable 1..=64). Each batch item inherits top-level `consistency`/`max_staleness_ms` and must omit its own consistency fields.
+          items:
+            $ref: "#/components/schemas/QueryRequest"
+    FacetBucket:
+      type: object
+      additionalProperties: false
+      required: [value, count]
+      properties:
+        value:
+          description: Exact scalar/JSON metadata value observed in matched hits.
+        count:
+          type: integer
+          minimum: 1
+    QueryHit:
+      type: object
+      additionalProperties: false
+      required: [key, score]
+      properties:
+        key:
+          type: string
+        score:
+          type: number
+          format: double
+        distance:
+          type: number
+          format: double
+        lexical_rank:
+          type: integer
+          minimum: 0
+        vector_rank:
+          type: integer
+          minimum: 0
+        vector_score:
+          type: number
+          format: double
+        lexical_score:
+          type: number
+          format: double
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+        metadata:
+          type: object
+          additionalProperties: true
+        text:
+          type: string
+    QueryResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - metric
+        - consistency
+        - snapshot_age_ms
+        - hits
+      properties:
+        mode:
+          $ref: "#/components/schemas/QueryMode"
+        metric:
+          $ref: "#/components/schemas/Metric"
+        consistency:
+          $ref: "#/components/schemas/ConsistencyMode"
+        snapshot_age_ms:
+          type: integer
+          minimum: 0
+        hits:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryHit"
+        facets:
+          type: object
+          description: Per-field facet buckets ordered by `(count desc, canonical_json asc)`, truncated to `native_api.max_facet_buckets_per_field` (default 32, configurable 1..=256; omitted when empty).
+          additionalProperties:
+            type: array
+            maxItems: 256
+            items:
+              $ref: "#/components/schemas/FacetBucket"
+    QueryBatchResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - consistency
+        - snapshot_age_ms
+        - results
+      properties:
+        consistency:
+          $ref: "#/components/schemas/ConsistencyMode"
+        snapshot_age_ms:
+          type: integer
+          minimum: 0
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryResponse"
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          type: string
+    MemoryKind:
+      type: string
+      enum: [pinned, episodic]
+    MemoryInput:
+      type: object
+      additionalProperties: false
+      required: [id, text, vector, agent_id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        kind:
+          $ref: "#/components/schemas/MemoryKind"
+          default: episodic
+        text:
+          type: string
+          description: Memory text payload (default max 65536 bytes via `native_api.max_memory_text_bytes`, configurable 1024..=1048576).
+          minLength: 1
+          maxLength: 1048576
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+        agent_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        user_id:
+          type: [string, "null"]
+        session_id:
+          type: [string, "null"]
+        created_at_ms:
+          type: [integer, "null"]
+          minimum: 0
+        valid_at_ms:
+          type: [integer, "null"]
+          minimum: 0
+        expires_at_ms:
+          type: [integer, "null"]
+          minimum: 0
+        importance:
+          type: number
+          format: double
+          minimum: 0.01
+          maximum: 100.0
+          default: 1.0
+        metadata:
+          type: object
+          additionalProperties: true
+          description: User scalar metadata; keys prefixed with `_mem_` are reserved and rejected with 400.
+    UpsertMemoriesRequest:
+      type: object
+      additionalProperties: false
+      required: [memories]
+      properties:
+        memories:
+          type: array
+          description: Batch of memories to upsert (default max 100 via `native_api.max_memory_upsert`, configurable 1..=500).
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/MemoryInput"
+    MemoryRecallRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        agent_id:
+          type: [string, "null"]
+        user_id:
+          type: [string, "null"]
+        session_id:
+          type: [string, "null"]
+        mode:
+          $ref: "#/components/schemas/QueryMode"
+        query_vector:
+          type: [array, "null"]
+          description: Supplying `query_vector` (`vector` or `hybrid` mode) guarantees unfiltered retrieval of `stable_prefix_memories`.
+          items:
+            type: number
+            format: float
+        text_query:
+          type: [string, "null"]
+          maxLength: 4096
+        text_fields:
+          type: [object, "null"]
+          additionalProperties:
+            type: number
+            format: double
+        top_k:
+          type: integer
+          description: Episodic memories to return (default 10 via `native_api.default_episodic_top_k`, configurable 1..=100).
+          minimum: 1
+          maximum: 100
+          default: 10
+        pinned_limit:
+          type: integer
+          description: Pinned prefix memories to include (default 16 via `native_api.default_pinned_limit`, default cap 64 via `native_api.max_pinned_limit`, configurable 0..=256).
+          minimum: 0
+          maximum: 256
+          default: 16
+        as_of_ms:
+          type: [integer, "null"]
+          minimum: 0
+        half_life_ms:
+          type: [number, "null"]
+          format: double
+          exclusiveMinimum: 0
+        filter:
+          type: [object, "null"]
+        fusion:
+          $ref: "#/components/schemas/FusionStrategy"
+        consistency:
+          $ref: "#/components/schemas/ConsistencyMode"
+          default: strong
+        max_staleness_ms:
+          type: [integer, "null"]
+          description: Allowed cache staleness for `consistency=eventual` (100..=30000 ms; default 2000 configurable via `native_api.default_eventual_max_staleness_ms` / `S3SEARCH_NATIVE_EVENTUAL_MAX_STALENESS_MS`).
+          minimum: 100
+          maximum: 30000
+        include_vector:
+          type: boolean
+          default: false
+        include_metadata:
+          type: boolean
+          default: true
+    MemoryRecord:
+      type: object
+      additionalProperties: false
+      required: [id, kind, active, text, agent_id, created_at_ms, valid_at_ms, importance]
+      properties:
+        id:
+          type: string
+        kind:
+          $ref: "#/components/schemas/MemoryKind"
+        active:
+          type: boolean
+        text:
+          type: string
+        agent_id:
+          type: string
+        user_id:
+          type: string
+        session_id:
+          type: string
+        created_at_ms:
+          type: integer
+        valid_at_ms:
+          type: integer
+        expires_at_ms:
+          type: integer
+        superseded_by:
+          type: string
+        invalidated_at_ms:
+          type: integer
+        importance:
+          type: number
+          format: double
+        metadata:
+          type: object
+          additionalProperties: true
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+    MemoryRecallHit:
+      allOf:
+        - $ref: "#/components/schemas/MemoryRecord"
+        - type: object
+          required: [score, effective_score]
+          properties:
+            score:
+              type: number
+              format: double
+            distance:
+              type: number
+              format: double
+            effective_score:
+              type: number
+              format: double
+    MemoryRecallResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - metric
+        - consistency
+        - snapshot_age_ms
+        - as_of_ms
+        - prefix_digest
+        - routing_affinity_key
+        - stable_prefix_memories
+        - dynamic_suffix_memories
+      properties:
+        mode:
+          $ref: "#/components/schemas/QueryMode"
+        metric:
+          $ref: "#/components/schemas/Metric"
+        consistency:
+          $ref: "#/components/schemas/ConsistencyMode"
+        snapshot_age_ms:
+          type: integer
+          minimum: 0
+        as_of_ms:
+          type: integer
+        prefix_digest:
+          type: string
+        routing_affinity_key:
+          type: string
+        stable_prefix_memories:
+          type: array
+          description: Pinned memories ordered deterministically `(created_at_ms asc, id asc)` for KV-cache prefix stability.
+          items:
+            $ref: "#/components/schemas/MemoryRecallHit"
+        dynamic_suffix_memories:
+          type: array
+          items:
+            $ref: "#/components/schemas/MemoryRecallHit"
+    MemorySupersedeRequest:
+      type: object
+      additionalProperties: false
+      required: [target_id, replacement]
+      properties:
+        target_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        replacement:
+          $ref: "#/components/schemas/MemoryInput"
+        invalidated_at_ms:
+          type: [integer, "null"]
+          minimum: 0
+    MemorySupersedeResponse:
+      type: object
+      additionalProperties: false
+      required: [superseded_id, replacement_id, invalidated_at_ms]
+      properties:
+        superseded_id:
+          type: string
+        replacement_id:
+          type: string
+        invalidated_at_ms:
+          type: integer
+    FetchMemoriesRequest:
+      type: object
+      additionalProperties: false
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+        include_vector:
+          type: boolean
+          default: false
+        include_metadata:
+          type: boolean
+          default: true
+    FetchMemoriesResponse:
+      type: object
+      additionalProperties: false
+      required: [memories]
+      properties:
+        memories:
+          type: array
+          items:
+            $ref: "#/components/schemas/MemoryRecord"
+    DeleteMemoriesRequest:
+      type: object
+      additionalProperties: false
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: string

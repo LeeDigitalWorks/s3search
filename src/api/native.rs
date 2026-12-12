@@ -1,0 +1,2146 @@
+//! Typed Native Namespace / Search API boundary built over shared [`Api`] plumbing.
+//!
+//! Kept independent of AWS S3 Vectors HTTP/JSON wire shapes, ARN prefixes, and field names.
+use super::{Api, Failure, validate_idempotency_token, write_request_identity};
+use crate::{
+    Error, Result,
+    catalog::{
+        Catalog, CatalogError, IndexRecord, ListRequest, MAX_NON_FILTERABLE_METADATA_KEYS,
+        validate_bucket_name, validate_index_name,
+    },
+    engine::{Engine, Principal, ReadConsistency, VectorReadStage, validate_read_consistency},
+    metering::{
+        CONSISTENCY_EVENTUAL, CONSISTENCY_STRONG, SURFACE_NATIVE, UsageEvent,
+        deterministic_event_id,
+    },
+    model::{Document, IndexSchema, MAX_MUTATIONS, Metric, Mutation, Snapshot},
+    query::{self, Filter},
+    text::{FusionStrategy, validate_text_fields},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+pub const DEFAULT_INDEX_NAME: &str = "default";
+pub const MAX_QUERY_BATCH: usize = 16;
+pub const MAX_FACET_FIELDS: usize = 8;
+pub const MAX_FACET_BUCKETS_PER_FIELD: usize = 32;
+pub const DEFAULT_LIST_NAMESPACES_LIMIT: usize = 50;
+pub const MAX_LIST_NAMESPACES_LIMIT: usize = 100;
+
+/// Operational request and response limits for the Native HTTP and Agent Memory APIs.
+///
+/// AWS S3 Vectors compatibility limits stay fixed in code per the S3 Vectors specification.
+/// Published benchmarks correspond to shipped default profiles; self-hosted operators may
+/// adjust these bounds without throughput or latency guarantees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeApiLimits {
+    pub max_query_batch: usize,
+    pub default_list_namespaces_limit: usize,
+    pub max_list_namespaces_limit: usize,
+    pub max_facet_fields: usize,
+    pub max_facet_buckets_per_field: usize,
+    pub max_memory_upsert: usize,
+    pub max_memory_text_bytes: usize,
+    pub max_pinned_limit: usize,
+    pub default_pinned_limit: usize,
+    pub default_episodic_top_k: usize,
+    pub default_eventual_max_staleness_ms: u64,
+}
+
+impl Default for NativeApiLimits {
+    fn default() -> Self {
+        Self {
+            max_query_batch: MAX_QUERY_BATCH,
+            default_list_namespaces_limit: DEFAULT_LIST_NAMESPACES_LIMIT,
+            max_list_namespaces_limit: MAX_LIST_NAMESPACES_LIMIT,
+            max_facet_fields: MAX_FACET_FIELDS,
+            max_facet_buckets_per_field: MAX_FACET_BUCKETS_PER_FIELD,
+            max_memory_upsert: super::memory::MAX_MEMORY_UPSERT,
+            max_memory_text_bytes: super::memory::MAX_MEMORY_TEXT_BYTES,
+            max_pinned_limit: super::memory::MAX_PINNED_LIMIT,
+            default_pinned_limit: super::memory::DEFAULT_PINNED_LIMIT,
+            default_episodic_top_k: super::memory::DEFAULT_EPISODIC_TOP_K,
+            default_eventual_max_staleness_ms: crate::engine::DEFAULT_EVENTUAL_MAX_STALENESS_MS,
+        }
+    }
+}
+
+impl NativeApiLimits {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=64).contains(&self.max_query_batch) {
+            return Err(Error::Invalid(
+                "native_api.max_query_batch must be 1..=64".into(),
+            ));
+        }
+        if !(1..=500).contains(&self.default_list_namespaces_limit) {
+            return Err(Error::Invalid(
+                "native_api.default_list_namespaces_limit must be 1..=500".into(),
+            ));
+        }
+        if !(1..=500).contains(&self.max_list_namespaces_limit) {
+            return Err(Error::Invalid(
+                "native_api.max_list_namespaces_limit must be 1..=500".into(),
+            ));
+        }
+        if self.default_list_namespaces_limit > self.max_list_namespaces_limit {
+            return Err(Error::Invalid(
+                "native_api.default_list_namespaces_limit must not exceed native_api.max_list_namespaces_limit".into(),
+            ));
+        }
+        if !(1..=32).contains(&self.max_facet_fields) {
+            return Err(Error::Invalid(
+                "native_api.max_facet_fields must be 1..=32".into(),
+            ));
+        }
+        if !(1..=256).contains(&self.max_facet_buckets_per_field) {
+            return Err(Error::Invalid(
+                "native_api.max_facet_buckets_per_field must be 1..=256".into(),
+            ));
+        }
+        if !(1..=500).contains(&self.max_memory_upsert) {
+            return Err(Error::Invalid(
+                "native_api.max_memory_upsert must be 1..=500".into(),
+            ));
+        }
+        if !(1_024..=1_048_576).contains(&self.max_memory_text_bytes) {
+            return Err(Error::Invalid(
+                "native_api.max_memory_text_bytes must be 1024..=1048576".into(),
+            ));
+        }
+        if !(1..=256).contains(&self.max_pinned_limit) {
+            return Err(Error::Invalid(
+                "native_api.max_pinned_limit must be 1..=256".into(),
+            ));
+        }
+        if self.default_pinned_limit > self.max_pinned_limit {
+            return Err(Error::Invalid(
+                "native_api.default_pinned_limit must not exceed native_api.max_pinned_limit"
+                    .into(),
+            ));
+        }
+        if !(1..=query::MAX_TOP_K).contains(&self.default_episodic_top_k) {
+            return Err(Error::Invalid(
+                "native_api.default_episodic_top_k must be 1..=100".into(),
+            ));
+        }
+        if !(crate::engine::MIN_EVENTUAL_MAX_STALENESS_MS
+            ..=crate::engine::MAX_EVENTUAL_MAX_STALENESS_MS)
+            .contains(&self.default_eventual_max_staleness_ms)
+        {
+            return Err(Error::Invalid(
+                "native_api.default_eventual_max_staleness_ms must be 100..=30000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn lexical_search_enabled() -> bool {
+    cfg!(feature = "lexical-search")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceRef {
+    pub namespace: String,
+    pub index: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeUpsertRequest {
+    pub namespace: NamespaceRef,
+    pub documents: Vec<Document>,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeDeleteRequest {
+    pub namespace: NamespaceRef,
+    pub keys: Vec<String>,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeGetRequest {
+    pub namespace: NamespaceRef,
+    pub keys: Vec<String>,
+    pub include_vector: bool,
+    pub include_metadata: bool,
+    pub include_text: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeQueryMode {
+    Vector,
+    Lexical,
+    Hybrid,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeQueryRequest {
+    pub namespace: NamespaceRef,
+    pub mode: NativeQueryMode,
+    pub vector: Option<Vec<f32>>,
+    pub text_query: Option<String>,
+    pub top_k: usize,
+    pub filter: Option<Filter>,
+    pub fusion: FusionStrategy,
+    pub include_vector: bool,
+    pub include_metadata: bool,
+    pub include_text: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeQueryOptions {
+    pub text_fields: Option<BTreeMap<String, f64>>,
+    pub consistency: ReadConsistency,
+    pub facets: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeQueryBatchItem {
+    pub request: NativeQueryRequest,
+    pub text_fields: Option<BTreeMap<String, f64>>,
+    pub facets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetBucket {
+    pub value: Value,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeQueryHit {
+    pub key: String,
+    pub score: f64,
+    pub distance: Option<f64>,
+    pub lexical_rank: Option<usize>,
+    pub vector_rank: Option<usize>,
+    pub vector_score: Option<f64>,
+    pub lexical_score: Option<f64>,
+    pub vector: Option<Vec<f32>>,
+    pub metadata: Option<BTreeMap<String, Value>>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeQueryResponse {
+    pub mode: NativeQueryMode,
+    pub metric: Metric,
+    pub consistency: ReadConsistency,
+    pub snapshot_age_ms: u64,
+    pub hits: Vec<NativeQueryHit>,
+    pub facets: BTreeMap<String, Vec<FacetBucket>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeQueryBatchResponse {
+    pub consistency: ReadConsistency,
+    pub snapshot_age_ms: u64,
+    pub results: Vec<NativeQueryResponse>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeSearchRequest {
+    pub namespace: NamespaceRef,
+    pub vector: Vec<f32>,
+    pub top_k: usize,
+    pub filter: Option<Filter>,
+    pub include_metadata: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeSearchHit {
+    pub key: String,
+    pub distance: f64,
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeSearchResponse {
+    pub hits: Vec<NativeSearchHit>,
+    pub metric: Metric,
+}
+
+pub(super) struct QueryMeterStats {
+    pub(super) scanned_vectors: u64,
+    pub(super) lexical_docs_scored: u64,
+    pub(super) queried_bytes: u64,
+}
+
+fn consistency_label(consistency: ReadConsistency) -> &'static str {
+    match consistency {
+        ReadConsistency::Strong => CONSISTENCY_STRONG,
+        ReadConsistency::Eventual { .. } => CONSISTENCY_EVENTUAL,
+    }
+}
+
+pub struct NativeApi {
+    api: Arc<Api>,
+    engine: Arc<Engine>,
+    catalog: Arc<dyn Catalog>,
+    limits: NativeApiLimits,
+}
+
+impl NativeApi {
+    pub const DEFAULT_INDEX_NAME: &str = DEFAULT_INDEX_NAME;
+
+    pub fn new(api: Arc<Api>) -> Self {
+        let engine = api.engine.clone();
+        let catalog = api.catalog.clone();
+        Self {
+            api,
+            engine,
+            catalog,
+            limits: NativeApiLimits::default(),
+        }
+    }
+
+    pub fn with_limits(mut self, limits: NativeApiLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> NativeApiLimits {
+        self.limits
+    }
+
+    pub async fn create_namespace(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        schema: &IndexSchema,
+    ) -> Result<IndexRecord> {
+        self.create_namespace_with_metadata_config(principal, namespace, schema, Vec::new())
+            .await
+    }
+
+    pub async fn create_namespace_with_metadata_config(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+    ) -> Result<IndexRecord> {
+        self.create_namespace_with_shards(
+            principal,
+            namespace,
+            schema,
+            non_filterable_metadata_keys,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_namespace_with_shards(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: Option<usize>,
+    ) -> Result<IndexRecord> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(namespace)?;
+        query::validate_schema(schema)?;
+        validate_non_filterable_keys(&non_filterable_metadata_keys)?;
+        let effective_shards = match shard_count {
+            Some(count) => {
+                if !(1..=s3v_format::MAX_LOGICAL_SHARDS).contains(&count) {
+                    return Err(Error::Invalid(format!(
+                        "shard_count must be 1..={}",
+                        s3v_format::MAX_LOGICAL_SHARDS
+                    )));
+                }
+                count
+            }
+            None => self.api.default_index_shards,
+        };
+        match self
+            .catalog
+            .create_bucket(principal.tenant(), &namespace.namespace)
+            .await
+        {
+            Ok(_) | Err(CatalogError::Conflict) => {}
+            Err(error) => return Err(catalog_error(error)),
+        }
+        if effective_shards > 1 {
+            self.catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    &namespace.namespace,
+                    &namespace.index,
+                    schema,
+                    non_filterable_metadata_keys,
+                    effective_shards,
+                )
+                .await
+                .map_err(catalog_error)
+        } else {
+            self.catalog
+                .create_index_with_metadata_config(
+                    principal.tenant(),
+                    &namespace.namespace,
+                    &namespace.index,
+                    schema,
+                    non_filterable_metadata_keys,
+                )
+                .await
+                .map_err(catalog_error)
+        }
+    }
+
+    pub async fn get_namespace(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+    ) -> Result<IndexRecord> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(namespace)?;
+        self.catalog
+            .get_index(principal.tenant(), &namespace.namespace, &namespace.index)
+            .await
+            .map_err(catalog_error)
+    }
+
+    pub async fn list_namespaces(
+        &self,
+        principal: &Principal,
+        prefix: Option<&str>,
+        max_results: usize,
+        next_token: Option<&str>,
+    ) -> Result<(Vec<IndexRecord>, Option<String>)> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        if !(1..=self.limits.max_list_namespaces_limit).contains(&max_results) {
+            return Err(Error::Invalid(format!(
+                "max_results must be 1..={}",
+                self.limits.max_list_namespaces_limit
+            )));
+        }
+        let prefix = prefix.unwrap_or("");
+        if prefix.len() > 63 || next_token.is_some_and(|token| token.len() > 4096) {
+            return Err(Error::Invalid(
+                "prefix or pagination token exceeds limit".into(),
+            ));
+        }
+        let page = self
+            .catalog
+            .list_buckets(
+                principal.tenant(),
+                ListRequest {
+                    prefix,
+                    max_results,
+                    next_token,
+                },
+            )
+            .await
+            .map_err(catalog_error)?;
+        const LIST_NAMESPACES_CONCURRENCY: usize = 8;
+        let tenant = principal.tenant();
+        let page_len = page.items.len();
+        let mut ordered: Vec<Option<crate::catalog::IndexRecord>> = vec![None; page_len];
+        {
+            use futures::{StreamExt, TryStreamExt};
+            let mut fetches = futures::stream::iter(page.items.into_iter().enumerate().map(
+                |(idx, bucket)| async move {
+                    match self
+                        .catalog
+                        .get_index(tenant, &bucket.name, DEFAULT_INDEX_NAME)
+                        .await
+                    {
+                        Ok(record) => Ok((idx, Some(record))),
+                        Err(CatalogError::NotFound) => Ok((idx, None)),
+                        Err(error) => Err(catalog_error(error)),
+                    }
+                },
+            ))
+            .buffer_unordered(LIST_NAMESPACES_CONCURRENCY);
+            while let Some((idx, record)) = fetches.try_next().await? {
+                ordered[idx] = record;
+            }
+        }
+        let items: Vec<crate::catalog::IndexRecord> = ordered.into_iter().flatten().collect();
+        Ok((items, page.next_token))
+    }
+
+    pub async fn delete_namespace(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+    ) -> Result<()> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(namespace)?;
+        let prior_shards = self
+            .api
+            .lookup_read_index(principal.tenant(), &namespace.namespace, &namespace.index)
+            .await
+            .ok()
+            .map(|record| record.effective_shards().to_vec())
+            .unwrap_or_default();
+        self.catalog
+            .delete_index(principal.tenant(), &namespace.namespace, &namespace.index)
+            .await
+            .map_err(catalog_error)?;
+        self.api.invalidate_cached_index(
+            principal.tenant(),
+            &namespace.namespace,
+            &namespace.index,
+        );
+        for id in prior_shards {
+            self.api
+                .invalidate_cached_global_tree(principal.tenant(), &id.index);
+            self.engine.evict_index_cache(&id);
+        }
+        match self
+            .catalog
+            .delete_bucket(principal.tenant(), &namespace.namespace)
+            .await
+        {
+            Ok(()) | Err(CatalogError::Conflict | CatalogError::NotFound) => Ok(()),
+            Err(error) => Err(catalog_error(error)),
+        }
+    }
+
+    pub async fn upsert(&self, principal: &Principal, request: NativeUpsertRequest) -> Result<()> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(&request.namespace)?;
+        if request.documents.is_empty() || request.documents.len() > super::MAX_PUT_VECTORS_COUNT {
+            return Err(Error::Invalid("upsert requires 1..=500 documents".into()));
+        }
+        if let Some(token) = &request.idempotency_key {
+            validate_idempotency_token(token).map_err(failure_to_error)?;
+        }
+        let mut unique = BTreeSet::new();
+        let mut mutations = Vec::with_capacity(request.documents.len());
+        for document in request.documents {
+            query::validate_key(&document.key)?;
+            if !unique.insert(document.key.clone()) {
+                return Err(Error::Invalid(
+                    "duplicate vector key in upsert batch".into(),
+                ));
+            }
+            mutations.push(Mutation::Upsert { document });
+        }
+        let record = self
+            .api
+            .write_index(
+                principal.tenant(),
+                &request.namespace.namespace,
+                &request.namespace.index,
+            )
+            .await
+            .map_err(failure_to_error)?;
+        let server_id = Uuid::new_v4().to_string();
+        let (write_id, fresh_server_id) = write_request_identity(
+            &record.id,
+            "NativeUpsert",
+            request.idempotency_key.as_deref(),
+            &server_id,
+        );
+        if record.is_sharded() {
+            let (written_bytes, written_vectors) = super::sharded::write_mutations_sharded(
+                &self.api,
+                principal,
+                &record,
+                &write_id,
+                mutations,
+                fresh_server_id,
+                true,
+            )
+            .await
+            .map_err(failure_to_error)?;
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
+                    "upsert",
+                    0,
+                ),
+                timestamp_ms: self.api.now_ms(),
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "upsert",
+                status_code: 200,
+                written_bytes,
+                written_vectors,
+                queried_bytes: 0,
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                consistency: CONSISTENCY_STRONG,
+                storage_logical_bytes: None,
+            });
+            return Ok(());
+        }
+        let chunks = super::s3vectors::plan_mutation_chunks(&record.schema, &mutations)?;
+        if chunks.len() == 1 {
+            let (_, bytes) = chunks[0];
+            let written_vectors = mutations.len() as u64;
+            self.api
+                .write(
+                    principal,
+                    &record.id,
+                    &write_id,
+                    mutations,
+                    Some(bytes),
+                    fresh_server_id,
+                )
+                .await
+                .map_err(failure_to_error)?;
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
+                    "upsert",
+                    0,
+                ),
+                timestamp_ms: self.api.now_ms(),
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "upsert",
+                status_code: 200,
+                written_bytes: bytes as u64,
+                written_vectors,
+                queried_bytes: 0,
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                consistency: CONSISTENCY_STRONG,
+                storage_logical_bytes: None,
+            });
+            return Ok(());
+        }
+        for (chunk_idx, (range, bytes)) in chunks.into_iter().enumerate() {
+            let chunk_write_id = super::s3vectors::chunk_request_id(&write_id, chunk_idx);
+            let written_vectors = range.len() as u64;
+            self.api
+                .write(
+                    principal,
+                    &record.id,
+                    &chunk_write_id,
+                    mutations[range].to_vec(),
+                    Some(bytes),
+                    fresh_server_id,
+                )
+                .await
+                .map_err(failure_to_error)?;
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!(
+                        "{}:{}:{}",
+                        record.id.tenant, record.id.index, chunk_write_id
+                    ),
+                    "upsert",
+                    chunk_idx,
+                ),
+                timestamp_ms: self.api.now_ms(),
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "upsert",
+                status_code: 200,
+                written_bytes: bytes as u64,
+                written_vectors,
+                queried_bytes: 0,
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                consistency: CONSISTENCY_STRONG,
+                storage_logical_bytes: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn delete(&self, principal: &Principal, request: NativeDeleteRequest) -> Result<()> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(&request.namespace)?;
+        validate_unique_keys(&request.keys, super::MAX_DELETE_VECTORS_COUNT)?;
+        if let Some(token) = &request.idempotency_key {
+            validate_idempotency_token(token).map_err(failure_to_error)?;
+        }
+        let record = self
+            .api
+            .write_index(
+                principal.tenant(),
+                &request.namespace.namespace,
+                &request.namespace.index,
+            )
+            .await
+            .map_err(failure_to_error)?;
+        let server_id = Uuid::new_v4().to_string();
+        let (write_id, fresh_server_id) = write_request_identity(
+            &record.id,
+            "NativeDelete",
+            request.idempotency_key.as_deref(),
+            &server_id,
+        );
+        if record.is_sharded() {
+            let delete_mutations = request
+                .keys
+                .into_iter()
+                .map(|key| Mutation::Delete { key })
+                .collect();
+            let (_, written_vectors) = super::sharded::write_mutations_sharded(
+                &self.api,
+                principal,
+                &record,
+                &write_id,
+                delete_mutations,
+                fresh_server_id,
+                false,
+            )
+            .await
+            .map_err(failure_to_error)?;
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
+                    "delete",
+                    0,
+                ),
+                timestamp_ms: self.api.now_ms(),
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "delete",
+                status_code: 200,
+                written_bytes: 0,
+                written_vectors,
+                queried_bytes: 0,
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                consistency: CONSISTENCY_STRONG,
+                storage_logical_bytes: None,
+            });
+            return Ok(());
+        }
+        if request.keys.len() <= MAX_MUTATIONS {
+            let written_vectors = request.keys.len() as u64;
+            self.api
+                .write(
+                    principal,
+                    &record.id,
+                    &write_id,
+                    request
+                        .keys
+                        .into_iter()
+                        .map(|key| Mutation::Delete { key })
+                        .collect(),
+                    None,
+                    fresh_server_id,
+                )
+                .await
+                .map_err(failure_to_error)?;
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
+                    "delete",
+                    0,
+                ),
+                timestamp_ms: self.api.now_ms(),
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "delete",
+                status_code: 200,
+                written_bytes: 0,
+                written_vectors,
+                queried_bytes: 0,
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                consistency: CONSISTENCY_STRONG,
+                storage_logical_bytes: None,
+            });
+            return Ok(());
+        }
+        for (chunk_idx, chunk) in request.keys.chunks(MAX_MUTATIONS).enumerate() {
+            let chunk_write_id = super::s3vectors::chunk_request_id(&write_id, chunk_idx);
+            let written_vectors = chunk.len() as u64;
+            self.api
+                .write(
+                    principal,
+                    &record.id,
+                    &chunk_write_id,
+                    chunk
+                        .iter()
+                        .cloned()
+                        .map(|key| Mutation::Delete { key })
+                        .collect(),
+                    None,
+                    fresh_server_id,
+                )
+                .await
+                .map_err(failure_to_error)?;
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!(
+                        "{}:{}:{}",
+                        record.id.tenant, record.id.index, chunk_write_id
+                    ),
+                    "delete",
+                    chunk_idx,
+                ),
+                timestamp_ms: self.api.now_ms(),
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "delete",
+                status_code: 200,
+                written_bytes: 0,
+                written_vectors,
+                queried_bytes: 0,
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                consistency: CONSISTENCY_STRONG,
+                storage_logical_bytes: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn get(
+        &self,
+        principal: &Principal,
+        request: NativeGetRequest,
+    ) -> Result<Vec<Document>> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(&request.namespace)?;
+        validate_unique_keys(&request.keys, 100)?;
+        let (mut record, from_cache) = self
+            .lookup_read_index(principal.tenant(), &request.namespace)
+            .await?;
+        let mut stage = VectorReadStage::default();
+        let records = if record.is_sharded() {
+            match super::sharded::get_vectors_sharded(
+                &self.engine,
+                principal,
+                &record,
+                &request.keys,
+                &mut stage,
+            )
+            .await
+            {
+                Ok(records) => records,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), &request.namespace)
+                        .await?;
+                    super::sharded::get_vectors_sharded(
+                        &self.engine,
+                        principal,
+                        &record,
+                        &request.keys,
+                        &mut stage,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            let snapshot = match self
+                .engine
+                .read_vector_keys(principal, &record.id, &request.keys, &mut stage)
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), &request.namespace)
+                        .await?;
+                    self.engine
+                        .read_vector_keys(principal, &record.id, &request.keys, &mut stage)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+            snapshot.records
+        };
+        self.verify_index_unchanged(principal.tenant(), &record)
+            .await?;
+        let queried_bytes: u64 = request
+            .keys
+            .iter()
+            .filter_map(|key| records.get(key))
+            .map(|entry| crate::quota::document_bytes(&entry.document).unwrap_or(0))
+            .sum();
+        let request_id = Uuid::new_v4().to_string();
+        self.api.record_usage(UsageEvent {
+            event_id: deterministic_event_id(
+                &format!("{}:{}:{}", record.id.tenant, record.id.index, request_id),
+                "get",
+                0,
+            ),
+            timestamp_ms: self.api.now_ms(),
+            tenant_id: record.id.tenant.clone(),
+            index_id: Some(record.id.index.clone()),
+            api_surface: SURFACE_NATIVE,
+            operation: "get",
+            status_code: 200,
+            written_bytes: 0,
+            written_vectors: 0,
+            queried_bytes,
+            scanned_vectors: request.keys.len() as u64,
+            lexical_docs_scored: 0,
+            consistency: CONSISTENCY_STRONG,
+            storage_logical_bytes: None,
+        });
+        Ok(request
+            .keys
+            .iter()
+            .filter_map(|key| records.get(key))
+            .map(|entry| Document {
+                key: entry.document.key.clone(),
+                vector: if request.include_vector {
+                    entry.document.vector.clone()
+                } else {
+                    Vec::new()
+                },
+                metadata: if request.include_metadata {
+                    entry.document.metadata.clone()
+                } else {
+                    BTreeMap::new()
+                },
+                text: if request.include_text {
+                    entry.document.text.clone()
+                } else {
+                    None
+                },
+            })
+            .collect())
+    }
+
+    pub async fn search(
+        &self,
+        principal: &Principal,
+        request: NativeSearchRequest,
+    ) -> Result<NativeSearchResponse> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(&request.namespace)?;
+        if !(1..=query::MAX_TOP_K).contains(&request.top_k) {
+            return Err(Error::Invalid("top_k must be 1..=100".into()));
+        }
+        if let Some(filter) = &request.filter {
+            query::validate_filter(filter)?;
+        }
+        let (mut record, from_cache) = self
+            .lookup_read_index(principal.tenant(), &request.namespace)
+            .await?;
+        validate_query_against_record(
+            &record,
+            Some(&request.vector),
+            request.filter.as_ref(),
+            &[],
+        )?;
+        let mut stage = VectorReadStage::default();
+        let (result_hits, records) = if record.is_sharded() {
+            match super::sharded::query_vectors_sharded(
+                &self.api,
+                principal,
+                &record,
+                &request.vector,
+                request.top_k,
+                request.filter.as_ref(),
+                None,
+                &mut stage,
+            )
+            .await
+            {
+                Ok((hits, records, _)) => (hits, records),
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), &request.namespace)
+                        .await?;
+                    validate_query_against_record(
+                        &record,
+                        Some(&request.vector),
+                        request.filter.as_ref(),
+                        &[],
+                    )?;
+                    let (hits, records, _) = super::sharded::query_vectors_sharded(
+                        &self.api,
+                        principal,
+                        &record,
+                        &request.vector,
+                        request.top_k,
+                        request.filter.as_ref(),
+                        None,
+                        &mut stage,
+                    )
+                    .await?;
+                    (hits, records)
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            let (result, records) = match self
+                .engine
+                .query_vector_documents(
+                    principal,
+                    &record.id,
+                    &request.vector,
+                    request.top_k,
+                    request.filter.as_ref(),
+                    &mut stage,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), &request.namespace)
+                        .await?;
+                    validate_query_against_record(
+                        &record,
+                        Some(&request.vector),
+                        request.filter.as_ref(),
+                        &[],
+                    )?;
+                    self.engine
+                        .query_vector_documents(
+                            principal,
+                            &record.id,
+                            &request.vector,
+                            request.top_k,
+                            request.filter.as_ref(),
+                            &mut stage,
+                        )
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+            let owned_records = records
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (result.hits, owned_records)
+        };
+        let mut hits = Vec::with_capacity(result_hits.len());
+        for hit in result_hits {
+            if !hit.distance.is_finite() {
+                return Err(Error::Invalid("computed distance is non-finite".into()));
+            }
+            let metadata = if request.include_metadata {
+                let doc = records
+                    .get(&hit.key)
+                    .ok_or_else(|| Error::Corrupt("query member missing".into()))?;
+                Some(doc.document.metadata.clone())
+            } else {
+                None
+            };
+            hits.push(NativeSearchHit {
+                key: hit.key,
+                distance: hit.distance,
+                metadata,
+            });
+        }
+        self.verify_index_unchanged(principal.tenant(), &record)
+            .await?;
+        Ok(NativeSearchResponse {
+            hits,
+            metric: record.schema.metric,
+        })
+    }
+
+    pub async fn query(
+        &self,
+        principal: &Principal,
+        request: NativeQueryRequest,
+    ) -> Result<NativeQueryResponse> {
+        self.query_with_options(principal, request, NativeQueryOptions::default())
+            .await
+    }
+
+    pub async fn query_with_options(
+        &self,
+        principal: &Principal,
+        request: NativeQueryRequest,
+        options: NativeQueryOptions,
+    ) -> Result<NativeQueryResponse> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_single_query(
+            &request,
+            options.text_fields.as_ref(),
+            &options.facets,
+            self.limits.max_facet_fields,
+        )?;
+        validate_read_consistency(options.consistency)?;
+        let (mut record, from_cache) = self
+            .lookup_read_index(principal.tenant(), &request.namespace)
+            .await?;
+        validate_query_against_record(
+            &record,
+            request.vector.as_deref(),
+            request.filter.as_ref(),
+            &options.facets,
+        )?;
+        let (response, meter_stats) = if record.is_sharded()
+            && request.mode == NativeQueryMode::Vector
+        {
+            let vector = request
+                .vector
+                .as_deref()
+                .expect("validated vector query input");
+            let mut routed_indices =
+                super::sharded::resolve_global_tree_routes(&self.api, &record, vector).await?;
+            let (selected_snapshots, snapshot_age_ms) =
+                match super::sharded::select_sharded_query_snapshots_for(
+                    &self.engine,
+                    principal,
+                    &record,
+                    options.consistency,
+                    routed_indices.as_deref(),
+                )
+                .await
+                {
+                    Ok(selected) => selected,
+                    Err(Error::NotFound) if from_cache => {
+                        record = self
+                            .refresh_read_index(principal.tenant(), &request.namespace)
+                            .await?;
+                        validate_query_against_record(
+                            &record,
+                            request.vector.as_deref(),
+                            request.filter.as_ref(),
+                            &options.facets,
+                        )?;
+                        routed_indices =
+                            super::sharded::resolve_global_tree_routes(&self.api, &record, vector)
+                                .await?;
+                        super::sharded::select_sharded_query_snapshots_for(
+                            &self.engine,
+                            principal,
+                            &record,
+                            options.consistency,
+                            routed_indices.as_deref(),
+                        )
+                        .await?
+                    }
+                    Err(error) => return Err(error),
+                };
+            let (response, meter_stats, probed_indices) =
+                super::sharded::execute_native_vector_query_sharded(
+                    &self.api,
+                    principal,
+                    &record,
+                    routed_indices,
+                    selected_snapshots,
+                    options.consistency,
+                    snapshot_age_ms,
+                    request,
+                    options.facets,
+                    self.limits.max_facet_buckets_per_field,
+                )
+                .await?;
+            if options.consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    super::sharded::check_sharded_open_for(
+                        &self.engine,
+                        &record,
+                        Some(&probed_indices),
+                    ),
+                    self.verify_index_unchanged(principal.tenant(), &record),
+                )?;
+            }
+            (response, meter_stats)
+        } else if record.is_sharded() {
+            let (snapshots, snapshot_age_ms) = match super::sharded::select_sharded_query_snapshots(
+                &self.engine,
+                principal,
+                &record,
+                options.consistency,
+            )
+            .await
+            {
+                Ok(selected) => selected,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), &request.namespace)
+                        .await?;
+                    validate_query_against_record(
+                        &record,
+                        request.vector.as_deref(),
+                        request.filter.as_ref(),
+                        &options.facets,
+                    )?;
+                    super::sharded::select_sharded_query_snapshots(
+                        &self.engine,
+                        principal,
+                        &record,
+                        options.consistency,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            };
+            let _engine_permit = self.engine.admit_operation()?;
+            let result = super::sharded::execute_native_query_sharded(
+                &self.api,
+                &record,
+                &snapshots,
+                options.consistency,
+                snapshot_age_ms,
+                request,
+                options.text_fields,
+                options.facets,
+                self.limits.max_facet_buckets_per_field,
+            )
+            .await?;
+            if options.consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    super::sharded::check_sharded_open(&self.engine, &record),
+                    self.verify_index_unchanged(principal.tenant(), &record),
+                )?;
+            }
+            result
+        } else {
+            let (snapshot, snapshot_age_ms) = match self
+                .engine
+                .select_query_snapshot(principal, &record.id, options.consistency)
+                .await
+            {
+                Ok(selected) => selected,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), &request.namespace)
+                        .await?;
+                    validate_query_against_record(
+                        &record,
+                        request.vector.as_deref(),
+                        request.filter.as_ref(),
+                        &options.facets,
+                    )?;
+                    self.engine
+                        .select_query_snapshot(principal, &record.id, options.consistency)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+            let _engine_permit = self.engine.admit_operation()?;
+            let result = self
+                .execute_query_on_snapshot(
+                    &record,
+                    snapshot,
+                    options.consistency,
+                    snapshot_age_ms,
+                    request,
+                    options.text_fields,
+                    options.facets,
+                )
+                .await?;
+            if options.consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    self.engine.check_index_open(&record.id),
+                    self.verify_index_unchanged(principal.tenant(), &record),
+                )?;
+            }
+            result
+        };
+        let request_id = Uuid::new_v4().to_string();
+        self.api.record_usage(UsageEvent {
+            event_id: deterministic_event_id(
+                &format!("{}:{}:{}", record.id.tenant, record.id.index, request_id),
+                "query",
+                0,
+            ),
+            timestamp_ms: self.api.now_ms(),
+            tenant_id: record.id.tenant.clone(),
+            index_id: Some(record.id.index.clone()),
+            api_surface: SURFACE_NATIVE,
+            operation: "query",
+            status_code: 200,
+            written_bytes: 0,
+            written_vectors: 0,
+            queried_bytes: meter_stats.queried_bytes,
+            scanned_vectors: meter_stats.scanned_vectors,
+            lexical_docs_scored: meter_stats.lexical_docs_scored,
+            consistency: consistency_label(options.consistency),
+            storage_logical_bytes: None,
+        });
+        Ok(response)
+    }
+
+    pub async fn query_batch(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        items: Vec<NativeQueryBatchItem>,
+        consistency: ReadConsistency,
+    ) -> Result<NativeQueryBatchResponse> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(namespace)?;
+        validate_read_consistency(consistency)?;
+        if !(1..=self.limits.max_query_batch).contains(&items.len()) {
+            return Err(Error::Invalid(format!(
+                "query batch requires between 1 and {} queries",
+                self.limits.max_query_batch
+            )));
+        }
+        for item in &items {
+            if &item.request.namespace != namespace {
+                return Err(Error::Invalid("batch item namespace mismatch".into()));
+            }
+            validate_single_query(
+                &item.request,
+                item.text_fields.as_ref(),
+                &item.facets,
+                self.limits.max_facet_fields,
+            )?;
+        }
+        let (mut record, from_cache) = self
+            .lookup_read_index(principal.tenant(), namespace)
+            .await?;
+        for item in &items {
+            validate_query_against_record(
+                &record,
+                item.request.vector.as_deref(),
+                item.request.filter.as_ref(),
+                &item.facets,
+            )?;
+        }
+        let item_count = items.len();
+        let (outcomes, snapshot_age_ms) = if record.is_sharded() {
+            let (snapshots, snapshot_age_ms) = match super::sharded::select_sharded_query_snapshots(
+                &self.engine,
+                principal,
+                &record,
+                consistency,
+            )
+            .await
+            {
+                Ok(selected) => selected,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), namespace)
+                        .await?;
+                    for item in &items {
+                        validate_query_against_record(
+                            &record,
+                            item.request.vector.as_deref(),
+                            item.request.filter.as_ref(),
+                            &item.facets,
+                        )?;
+                    }
+                    super::sharded::select_sharded_query_snapshots(
+                        &self.engine,
+                        principal,
+                        &record,
+                        consistency,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            };
+            let _engine_permit = self.engine.admit_operation()?;
+            let target_concurrency = (self.engine.cpu_tasks() / 2)
+                .clamp(1, self.limits.max_query_batch)
+                .min(items.len());
+            let mut extra_api_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+            let mut extra_engine_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+            for _ in 1..target_concurrency {
+                let Ok(api_extra) = self.api.operations.try_acquire() else {
+                    break;
+                };
+                let Ok(engine_extra) = self.engine.admit_operation() else {
+                    drop(api_extra);
+                    break;
+                };
+                extra_api_permits.push(api_extra);
+                extra_engine_permits.push(engine_extra);
+            }
+            let batch_concurrency = 1 + extra_engine_permits.len();
+            let read_ctx = crate::storage::query::ReadContext::capture();
+            let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
+                (0..item_count).map(|_| None).collect();
+            {
+                use futures::{StreamExt, TryStreamExt};
+                let mut stream =
+                    futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
+                        let rec = &record;
+                        let cuts = &snapshots;
+                        let item_ctx = read_ctx.clone();
+                        async move {
+                            let outcome = item_ctx
+                                .scope(super::sharded::execute_native_query_sharded(
+                                    &self.api,
+                                    rec,
+                                    cuts,
+                                    consistency,
+                                    snapshot_age_ms,
+                                    item.request,
+                                    item.text_fields,
+                                    item.facets,
+                                    self.limits.max_facet_buckets_per_field,
+                                ))
+                                .await?;
+                            Ok::<_, Error>((idx, outcome))
+                        }
+                    }))
+                    .buffer_unordered(batch_concurrency);
+                while let Some((idx, outcome)) = stream.try_next().await? {
+                    outcomes[idx] = Some(outcome);
+                }
+            }
+            let outcomes: Vec<(NativeQueryResponse, QueryMeterStats)> = outcomes
+                .into_iter()
+                .map(|slot| slot.expect("every batch item completed"))
+                .collect();
+            drop(extra_engine_permits);
+            drop(extra_api_permits);
+            if consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    super::sharded::check_sharded_open(&self.engine, &record),
+                    self.verify_index_unchanged(principal.tenant(), &record),
+                )?;
+            }
+            (outcomes, snapshot_age_ms)
+        } else {
+            let (snapshot, snapshot_age_ms) = match self
+                .engine
+                .select_query_snapshot(principal, &record.id, consistency)
+                .await
+            {
+                Ok(selected) => selected,
+                Err(Error::NotFound) if from_cache => {
+                    record = self
+                        .refresh_read_index(principal.tenant(), namespace)
+                        .await?;
+                    for item in &items {
+                        validate_query_against_record(
+                            &record,
+                            item.request.vector.as_deref(),
+                            item.request.filter.as_ref(),
+                            &item.facets,
+                        )?;
+                    }
+                    self.engine
+                        .select_query_snapshot(principal, &record.id, consistency)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+            let _engine_permit = self.engine.admit_operation()?;
+            let target_concurrency = (self.engine.cpu_tasks() / 2)
+                .clamp(1, self.limits.max_query_batch)
+                .min(items.len());
+            let mut extra_api_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+            let mut extra_engine_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+            for _ in 1..target_concurrency {
+                let Ok(api_extra) = self.api.operations.try_acquire() else {
+                    break;
+                };
+                let Ok(engine_extra) = self.engine.admit_operation() else {
+                    drop(api_extra);
+                    break;
+                };
+                extra_api_permits.push(api_extra);
+                extra_engine_permits.push(engine_extra);
+            }
+            let batch_concurrency = 1 + extra_engine_permits.len();
+            let read_ctx = crate::storage::query::ReadContext::capture();
+            let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
+                (0..item_count).map(|_| None).collect();
+            {
+                use futures::{StreamExt, TryStreamExt};
+                let mut stream =
+                    futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
+                        let cut = snapshot.clone();
+                        let rec = &record;
+                        let item_ctx = read_ctx.clone();
+                        async move {
+                            let outcome = item_ctx
+                                .scope(self.execute_query_on_snapshot(
+                                    rec,
+                                    cut,
+                                    consistency,
+                                    snapshot_age_ms,
+                                    item.request,
+                                    item.text_fields,
+                                    item.facets,
+                                ))
+                                .await?;
+                            Ok::<_, Error>((idx, outcome))
+                        }
+                    }))
+                    .buffer_unordered(batch_concurrency);
+                while let Some((idx, outcome)) = stream.try_next().await? {
+                    outcomes[idx] = Some(outcome);
+                }
+            }
+            let outcomes: Vec<(NativeQueryResponse, QueryMeterStats)> = outcomes
+                .into_iter()
+                .map(|slot| slot.expect("every batch item completed"))
+                .collect();
+            drop(extra_engine_permits);
+            drop(extra_api_permits);
+            if consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    self.engine.check_index_open(&record.id),
+                    self.verify_index_unchanged(principal.tenant(), &record),
+                )?;
+            }
+            (outcomes, snapshot_age_ms)
+        };
+        let batch_request_id = Uuid::new_v4().to_string();
+        let timestamp_ms = self.api.now_ms();
+        let mut results = Vec::with_capacity(outcomes.len());
+        for (item_idx, (response, stats)) in outcomes.into_iter().enumerate() {
+            self.api.record_usage(UsageEvent {
+                event_id: deterministic_event_id(
+                    &format!(
+                        "{}:{}:{}",
+                        record.id.tenant, record.id.index, batch_request_id
+                    ),
+                    "query_batch",
+                    item_idx,
+                ),
+                timestamp_ms,
+                tenant_id: record.id.tenant.clone(),
+                index_id: Some(record.id.index.clone()),
+                api_surface: SURFACE_NATIVE,
+                operation: "query_batch",
+                status_code: 200,
+                written_bytes: 0,
+                written_vectors: 0,
+                queried_bytes: stats.queried_bytes,
+                scanned_vectors: stats.scanned_vectors,
+                lexical_docs_scored: stats.lexical_docs_scored,
+                consistency: consistency_label(consistency),
+                storage_logical_bytes: None,
+            });
+            results.push(response);
+        }
+        Ok(NativeQueryBatchResponse {
+            consistency,
+            snapshot_age_ms,
+            results,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_query_on_snapshot(
+        &self,
+        record: &IndexRecord,
+        snapshot: Snapshot,
+        consistency: ReadConsistency,
+        snapshot_age_ms: u64,
+        request: NativeQueryRequest,
+        text_fields: Option<BTreeMap<String, f64>>,
+        facet_fields: Vec<String>,
+    ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+        let need_facets = !facet_fields.is_empty();
+        let need_docs = request.include_vector
+            || request.include_metadata
+            || request.include_text
+            || need_facets;
+        let (hits, facets, stats) = match request.mode {
+            NativeQueryMode::Vector => {
+                let vector = request
+                    .vector
+                    .as_deref()
+                    .expect("validated vector query input");
+                let mut stage = VectorReadStage::default();
+                let (result, records) = self
+                    .engine
+                    .query_vector_documents_on_snapshot(
+                        &record.id,
+                        snapshot,
+                        vector,
+                        request.top_k,
+                        request.filter.as_ref(),
+                        &mut stage,
+                    )
+                    .await?;
+                let scanned_vectors = records.len().max(result.hits.len()) as u64;
+                let mut returned_bytes = 0u64;
+                let mut hits = Vec::with_capacity(result.hits.len());
+                for (idx, hit) in result.hits.into_iter().enumerate() {
+                    if !hit.distance.is_finite() {
+                        return Err(Error::Invalid("computed distance is non-finite".into()));
+                    }
+                    if let Some(entry) = records.get(&hit.key) {
+                        returned_bytes = returned_bytes.saturating_add(
+                            crate::quota::document_bytes(&entry.document).unwrap_or(0),
+                        );
+                    }
+                    let doc = if need_docs {
+                        Some(
+                            records
+                                .get(&hit.key)
+                                .ok_or_else(|| Error::Corrupt("query member missing".into()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    hits.push(NativeQueryHit {
+                        key: hit.key,
+                        score: hit.distance,
+                        distance: Some(hit.distance),
+                        lexical_rank: None,
+                        vector_rank: Some(idx + 1),
+                        vector_score: Some(1.0 / (1.0 + hit.distance.max(0.0))),
+                        lexical_score: None,
+                        vector: doc
+                            .filter(|_| request.include_vector)
+                            .map(|d| d.document.vector.clone()),
+                        metadata: doc
+                            .filter(|_| request.include_metadata)
+                            .map(|d| d.document.metadata.clone()),
+                        text: doc
+                            .filter(|_| request.include_text)
+                            .and_then(|d| d.document.text.clone()),
+                    });
+                }
+                let facets = compute_facets(
+                    &facet_fields,
+                    self.limits.max_facet_buckets_per_field,
+                    &hits,
+                    |key| records.get(key),
+                )?;
+                (
+                    hits,
+                    facets,
+                    QueryMeterStats {
+                        scanned_vectors,
+                        lexical_docs_scored: 0,
+                        queried_bytes: (vector.len() as u64)
+                            .saturating_mul(4)
+                            .saturating_add(returned_bytes),
+                    },
+                )
+            }
+            NativeQueryMode::Lexical => {
+                #[cfg(not(feature = "lexical-search"))]
+                {
+                    let _ = (text_fields, &facet_fields);
+                    return Err(Error::Unsupported(
+                        "lexical search is disabled in this build",
+                    ));
+                }
+                #[cfg(feature = "lexical-search")]
+                {
+                    let text_query = request
+                        .text_query
+                        .as_deref()
+                        .expect("validated lexical query input");
+                    let (result, hydrated) = self
+                        .engine
+                        .lexical_snapshot_observed(
+                            &record.id,
+                            snapshot,
+                            text_query,
+                            request.top_k,
+                            request.filter.as_ref(),
+                            text_fields.as_ref(),
+                            need_docs,
+                        )
+                        .await?;
+                    let lexical_docs_scored = result.hits.len() as u64;
+                    let doc_bytes: u64 = hydrated
+                        .values()
+                        .map(|entry| crate::quota::document_bytes(&entry.document).unwrap_or(0))
+                        .sum();
+                    let hits: Vec<NativeQueryHit> = result
+                        .hits
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, hit)| {
+                            let doc = hydrated.get(&hit.key);
+                            NativeQueryHit {
+                                key: hit.key,
+                                score: hit.score,
+                                distance: None,
+                                lexical_rank: Some(idx + 1),
+                                vector_rank: None,
+                                vector_score: None,
+                                lexical_score: Some(hit.score),
+                                vector: doc
+                                    .filter(|_| request.include_vector)
+                                    .map(|d| d.document.vector.clone()),
+                                metadata: doc
+                                    .filter(|_| request.include_metadata)
+                                    .map(|d| d.document.metadata.clone()),
+                                text: doc
+                                    .filter(|_| request.include_text)
+                                    .and_then(|d| d.document.text.clone()),
+                            }
+                        })
+                        .collect();
+                    let facets = compute_facets(
+                        &facet_fields,
+                        self.limits.max_facet_buckets_per_field,
+                        &hits,
+                        |key| hydrated.get(key),
+                    )?;
+                    (
+                        hits,
+                        facets,
+                        QueryMeterStats {
+                            scanned_vectors: 0,
+                            lexical_docs_scored,
+                            queried_bytes: (text_query.len() as u64).saturating_add(doc_bytes),
+                        },
+                    )
+                }
+            }
+            NativeQueryMode::Hybrid => {
+                #[cfg(not(feature = "lexical-search"))]
+                {
+                    let _ = (text_fields, &facet_fields);
+                    return Err(Error::Unsupported(
+                        "hybrid search is disabled in this build",
+                    ));
+                }
+                #[cfg(feature = "lexical-search")]
+                {
+                    let vector = request
+                        .vector
+                        .as_deref()
+                        .expect("validated hybrid vector input");
+                    let text_query = request
+                        .text_query
+                        .as_deref()
+                        .expect("validated hybrid text input");
+                    let opts = crate::text::HybridSearchOptions {
+                        query_vector: vector,
+                        text_query,
+                        top_k: request.top_k,
+                        filter: request.filter.as_ref(),
+                        fusion: request.fusion,
+                        text_fields: text_fields.as_ref(),
+                    };
+                    let (result, hydrated) = self
+                        .engine
+                        .hybrid_snapshot_observed(&record.id, snapshot, opts, need_docs)
+                        .await?;
+                    let doc_bytes: u64 = hydrated
+                        .values()
+                        .map(|entry| crate::quota::document_bytes(&entry.document).unwrap_or(0))
+                        .sum();
+                    let scanned_vectors = result
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.vector_rank.is_some())
+                        .count() as u64;
+                    let lexical_docs_scored = result
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.lexical_rank.is_some())
+                        .count() as u64;
+                    let hits: Vec<NativeQueryHit> = result
+                        .hits
+                        .into_iter()
+                        .map(|hit| {
+                            let doc = hydrated.get(&hit.key);
+                            NativeQueryHit {
+                                key: hit.key,
+                                score: hit.score,
+                                distance: hit.vector_distance,
+                                lexical_rank: hit.lexical_rank,
+                                vector_rank: hit.vector_rank,
+                                vector_score: hit.vector_score,
+                                lexical_score: hit.lexical_score,
+                                vector: doc
+                                    .filter(|_| request.include_vector)
+                                    .map(|d| d.document.vector.clone()),
+                                metadata: doc
+                                    .filter(|_| request.include_metadata)
+                                    .map(|d| d.document.metadata.clone()),
+                                text: doc
+                                    .filter(|_| request.include_text)
+                                    .and_then(|d| d.document.text.clone()),
+                            }
+                        })
+                        .collect();
+                    let facets = compute_facets(
+                        &facet_fields,
+                        self.limits.max_facet_buckets_per_field,
+                        &hits,
+                        |key| hydrated.get(key),
+                    )?;
+                    (
+                        hits,
+                        facets,
+                        QueryMeterStats {
+                            scanned_vectors,
+                            lexical_docs_scored,
+                            queried_bytes: (vector.len() as u64)
+                                .saturating_mul(4)
+                                .saturating_add(text_query.len() as u64)
+                                .saturating_add(doc_bytes),
+                        },
+                    )
+                }
+            }
+        };
+        Ok((
+            NativeQueryResponse {
+                mode: request.mode,
+                metric: record.schema.metric,
+                consistency,
+                snapshot_age_ms,
+                hits,
+                facets,
+            },
+            stats,
+        ))
+    }
+
+    async fn lookup_read_index(
+        &self,
+        tenant: &str,
+        namespace: &NamespaceRef,
+    ) -> Result<(IndexRecord, bool)> {
+        self.api
+            .lookup_read_index_with_hit(tenant, &namespace.namespace, &namespace.index)
+            .await
+            .map_err(api_failure_to_error)
+    }
+
+    async fn refresh_read_index(
+        &self,
+        tenant: &str,
+        namespace: &NamespaceRef,
+    ) -> Result<IndexRecord> {
+        self.api
+            .invalidate_cached_index(tenant, &namespace.namespace, &namespace.index);
+        self.catalog
+            .get_index(tenant, &namespace.namespace, &namespace.index)
+            .await
+            .map_err(catalog_error)
+    }
+
+    async fn verify_index_unchanged(&self, tenant: &str, record: &IndexRecord) -> Result<()> {
+        let current = match self
+            .catalog
+            .get_index(tenant, &record.bucket, &record.name)
+            .await
+        {
+            Ok(current) => current,
+            Err(error @ (CatalogError::Conflict | CatalogError::NotFound)) => {
+                self.api
+                    .invalidate_cached_index(tenant, &record.bucket, &record.name);
+                return Err(catalog_error(error));
+            }
+            Err(error) => return Err(catalog_error(error)),
+        };
+        if current.id != record.id || current.shard_ids != record.shard_ids {
+            self.api
+                .invalidate_cached_index(tenant, &record.bucket, &record.name);
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+}
+
+fn validate_single_query(
+    request: &NativeQueryRequest,
+    text_fields: Option<&BTreeMap<String, f64>>,
+    facets: &[String],
+    max_facet_fields: usize,
+) -> Result<()> {
+    validate_namespace(&request.namespace)?;
+    if !(1..=query::MAX_TOP_K).contains(&request.top_k) {
+        return Err(Error::Invalid("top_k must be 1..=100".into()));
+    }
+    if let Some(filter) = &request.filter {
+        query::validate_filter(filter)?;
+    }
+    validate_facet_fields(facets, max_facet_fields)?;
+    if let Some(fields) = text_fields {
+        if matches!(request.mode, NativeQueryMode::Vector) {
+            return Err(Error::Invalid(
+                "vector query does not accept text_fields".into(),
+            ));
+        }
+        validate_text_fields(fields)?;
+    }
+    match request.mode {
+        NativeQueryMode::Vector => {
+            if request.vector.is_none() {
+                return Err(Error::Invalid("vector query requires vector".into()));
+            }
+            if request
+                .text_query
+                .as_deref()
+                .is_some_and(|query| !query.trim().is_empty())
+            {
+                return Err(Error::Invalid(
+                    "vector query does not accept text_query".into(),
+                ));
+            }
+        }
+        NativeQueryMode::Lexical => {
+            #[cfg(not(feature = "lexical-search"))]
+            {
+                return Err(Error::Unsupported(
+                    "lexical search is disabled in this build",
+                ));
+            }
+            #[cfg(feature = "lexical-search")]
+            {
+                if request.vector.is_some() {
+                    return Err(Error::Invalid(
+                        "lexical query does not accept vector".into(),
+                    ));
+                }
+                if request
+                    .text_query
+                    .as_deref()
+                    .is_none_or(|query| query.trim().is_empty())
+                {
+                    return Err(Error::Invalid(
+                        "lexical query requires non-empty text_query".into(),
+                    ));
+                }
+            }
+        }
+        NativeQueryMode::Hybrid => {
+            #[cfg(not(feature = "lexical-search"))]
+            {
+                return Err(Error::Unsupported(
+                    "hybrid search is disabled in this build",
+                ));
+            }
+            #[cfg(feature = "lexical-search")]
+            {
+                if request.vector.is_none() {
+                    return Err(Error::Invalid("hybrid query requires vector".into()));
+                }
+                if request
+                    .text_query
+                    .as_deref()
+                    .is_none_or(|query| query.trim().is_empty())
+                {
+                    return Err(Error::Invalid(
+                        "hybrid query requires non-empty text_query".into(),
+                    ));
+                }
+                crate::text::validate_fusion_strategy(request.fusion)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_facet_fields(facets: &[String], max_facet_fields: usize) -> Result<()> {
+    if facets.len() > max_facet_fields {
+        return Err(Error::Invalid(format!(
+            "facets must contain at most {max_facet_fields} fields"
+        )));
+    }
+    let mut unique = BTreeSet::new();
+    for field in facets {
+        if field.is_empty() || field.len() > 128 {
+            return Err(Error::Invalid(
+                "facet field name must be 1..=128 bytes".into(),
+            ));
+        }
+        query::validate_key(field)?;
+        if !unique.insert(field.as_str()) {
+            return Err(Error::Invalid("duplicate field in facets".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn compute_facets<'a>(
+    facet_fields: &[String],
+    max_buckets_per_field: usize,
+    hits: &[NativeQueryHit],
+    lookup: impl Fn(&str) -> Option<&'a crate::model::VersionedDocument>,
+) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
+    let mut out = BTreeMap::new();
+    if facet_fields.is_empty() {
+        return Ok(out);
+    }
+    for field in facet_fields {
+        let mut counts: HashMap<String, (Value, u64)> = HashMap::new();
+        for hit in hits {
+            let Some(doc) = lookup(&hit.key) else {
+                continue;
+            };
+            let Some(value) = doc.document.metadata.get(field) else {
+                continue;
+            };
+            let canonical = serde_json::to_string(value)
+                .map_err(|_| Error::Corrupt("failed to serialize facet value".into()))?;
+            counts
+                .entry(canonical)
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert_with(|| (value.clone(), 1));
+        }
+        let mut buckets: Vec<(String, FacetBucket)> = counts
+            .into_iter()
+            .map(|(canonical, (value, count))| (canonical, FacetBucket { value, count }))
+            .collect();
+        buckets.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+        buckets.truncate(max_buckets_per_field);
+        out.insert(
+            field.clone(),
+            buckets.into_iter().map(|(_, bucket)| bucket).collect(),
+        );
+    }
+    Ok(out)
+}
+
+fn validate_query_against_record(
+    record: &IndexRecord,
+    vector: Option<&[f32]>,
+    filter: Option<&Filter>,
+    facets: &[String],
+) -> Result<()> {
+    if let Some(filter) = filter
+        && !record.non_filterable_metadata_keys.is_empty()
+        && super::s3vectors::filter_uses_non_filterable(
+            filter,
+            &record.non_filterable_metadata_keys,
+        )
+    {
+        return Err(Error::Invalid(
+            "filter references a non-filterable metadata key".into(),
+        ));
+    }
+    if !facets.is_empty()
+        && !record.non_filterable_metadata_keys.is_empty()
+        && facets
+            .iter()
+            .any(|field| record.non_filterable_metadata_keys.contains(field))
+    {
+        return Err(Error::Invalid(
+            "facet references a non-filterable metadata key".into(),
+        ));
+    }
+    if let Some(vector) = vector {
+        query::validate_vector(&record.schema, vector)?;
+    }
+    Ok(())
+}
+
+fn api_failure_to_error(failure: Failure) -> Error {
+    match failure.status {
+        400 => Error::Invalid(failure.message.into()),
+        403 => Error::PolicyDenied,
+        404 => Error::NotFound,
+        409 => Error::AlreadyExists,
+        429 => Error::Capacity(failure.message.into()),
+        500 => Error::Corrupt(failure.message.into()),
+        504 => Error::UnknownOutcome,
+        _ => Error::Dependency(failure.message.into()),
+    }
+}
+
+fn validate_non_filterable_keys(keys: &[String]) -> Result<()> {
+    if keys.len() > MAX_NON_FILTERABLE_METADATA_KEYS {
+        return Err(Error::Invalid(
+            "non_filterable_metadata_keys must contain at most 10 keys".into(),
+        ));
+    }
+    let mut unique = BTreeSet::new();
+    for key in keys {
+        if key.len() > 63 {
+            return Err(Error::Invalid("metadata key exceeds 63 bytes".into()));
+        }
+        query::validate_key(key)?;
+        if !unique.insert(key.as_str()) {
+            return Err(Error::Invalid(
+                "duplicate key in non_filterable_metadata_keys".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_namespace(namespace: &NamespaceRef) -> Result<()> {
+    validate_bucket_name(&namespace.namespace).map_err(catalog_error)?;
+    validate_index_name(&namespace.index).map_err(catalog_error)?;
+    Ok(())
+}
+
+fn validate_unique_keys(keys: &[String], limit: usize) -> Result<()> {
+    if keys.is_empty() || keys.len() > limit {
+        return Err(Error::Invalid("key batch exceeds supported limit".into()));
+    }
+    let mut unique = BTreeSet::new();
+    for key in keys {
+        query::validate_key(key)?;
+        if !unique.insert(key.as_str()) {
+            return Err(Error::Invalid("duplicate vector key in batch".into()));
+        }
+    }
+    Ok(())
+}
+
+fn catalog_error(error: CatalogError) -> Error {
+    match error {
+        CatalogError::Invalid(message) => Error::Invalid(message),
+        CatalogError::StalePage | CatalogError::Unsupported => {
+            Error::Invalid("unsupported catalog operation".into())
+        }
+        CatalogError::NotFound => Error::NotFound,
+        CatalogError::Conflict => Error::AlreadyExists,
+        CatalogError::PolicyDenied => Error::PolicyDenied,
+        CatalogError::QuotaExceeded(kind) => Error::QuotaExceeded(kind),
+        CatalogError::Capacity => Error::Capacity("catalog capacity exceeded".into()),
+        CatalogError::UnknownOutcome => Error::UnknownOutcome,
+        CatalogError::Dependency(cause) => Error::Dependency(cause.to_string()),
+        CatalogError::Corrupt => Error::Corrupt("catalog state corrupt".into()),
+    }
+}
+
+fn failure_to_error(failure: Failure) -> Error {
+    match failure.status {
+        400 => Error::Invalid(failure.message.into()),
+        403 => Error::Unauthorized,
+        404 => Error::NotFound,
+        408 => Error::UnknownOutcome,
+        409 => Error::GenerationConflict,
+        429 => Error::Capacity(failure.message.into()),
+        503 => Error::Dependency(failure.message.into()),
+        _ => Error::Corrupt(failure.message.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,10 @@
+[package]
+name = "s3v-proto"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }

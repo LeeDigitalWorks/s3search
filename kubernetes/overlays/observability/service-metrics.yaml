@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3search-metrics
+  labels:
+    app: s3search
+    app.kubernetes.io/component: metrics
+spec:
+  selector:
+    app: s3search
+  ports:
+  - name: metrics
+    port: 9108
+    targetPort: metrics
+    protocol: TCP

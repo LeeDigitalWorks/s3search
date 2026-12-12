@@ -1,0 +1,415 @@
+use super::Metrics;
+
+pub(super) const READER_PIN_LOCK_WAIT: &str = "publication_lock_wait";
+pub(super) const READER_PIN_ROOT_UPDATE: &str = "root_update";
+use prometheus::{
+    HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    core::{Collector, Desc},
+    proto::MetricFamily,
+};
+use s3v_commit::{ReaderPinObserver, ReaderPinOperation};
+use s3v_objstore::{
+    ConditionalAdmissionRejection, ConditionalOperation, ConditionalOperationBudget,
+    ImmutableIoBudget, ImmutableIoWaitOutcome,
+};
+use s3v_query::snapshot::{SharedAnnQueryWorkspaceBudget, SharedDecodedValueBudget};
+use std::{
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum CollectionPoint {
+    BeforeSample,
+    AfterSample,
+}
+
+#[cfg(test)]
+pub(super) type CollectionHook = Arc<dyn Fn(CollectionPoint) + Send + Sync>;
+
+fn fixed_gauge_samples(state: &IntGaugeVec, values: &[(&str, usize)]) -> Vec<MetricFamily> {
+    let mut families = state.collect();
+    assert_eq!(families.len(), 1, "one initialized gauge family");
+    // The shared state supplies descriptors and initialized prototypes only.
+    // Each gather owns the values returned here; older scrapes cannot overwrite
+    // newer ones between sampling and materializing the metric family.
+    for metric in families[0].mut_metric() {
+        let kind = metric
+            .get_label()
+            .iter()
+            .find(|label| label.name() == "kind")
+            .map(|label| label.value())
+            .expect("fixed gauge samples require a kind label");
+        let (_, value) = values
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .expect("fixed gauge sample kind must have a supplied value");
+        metric.set_gauge(prometheus::proto::Gauge {
+            value: Some(i64::try_from(*value).unwrap_or(i64::MAX) as f64),
+            ..Default::default()
+        });
+    }
+    families
+}
+
+pub(super) struct AnnQueryWorkspaceCollector {
+    budget: Arc<RwLock<Option<Arc<SharedAnnQueryWorkspaceBudget>>>>,
+    state: IntGaugeVec,
+    #[cfg(test)]
+    pub(super) collect_hook: Option<CollectionHook>,
+}
+
+impl AnnQueryWorkspaceCollector {
+    pub(super) fn new(budget: Arc<RwLock<Option<Arc<SharedAnnQueryWorkspaceBudget>>>>) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_ann_query_workspace_bytes",
+                "Combined logical permit-byte capacity and live charge for compact ANN workspace and centroid-page scoring scratch sharing a configured Engine owner; excludes decoded values, cache ownership, transient allocations and physical RAM.",
+            ),
+            &["kind"],
+        )
+        .expect("static shared ANN query-workspace metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            state.with_label_values(&[kind]);
+        }
+        Self {
+            budget,
+            state,
+            #[cfg(test)]
+            collect_hook: None,
+        }
+    }
+}
+
+impl Collector for AnnQueryWorkspaceCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.state.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::BeforeSample);
+        }
+        let budget = self.budget.read().ok().and_then(|budget| budget.clone());
+        let (capacity, reserved) = budget.map_or((0, 0), |budget| {
+            (budget.capacity_bytes(), budget.reserved_bytes())
+        });
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::AfterSample);
+        }
+        fixed_gauge_samples(
+            &self.state,
+            &[("capacity_bytes", capacity), ("reserved_bytes", reserved)],
+        )
+    }
+}
+
+pub(super) struct DecodedValueCollector {
+    budget: Arc<RwLock<Option<Arc<SharedDecodedValueBudget>>>>,
+    state: IntGaugeVec,
+    #[cfg(test)]
+    pub(super) collect_hook: Option<CollectionHook>,
+}
+
+impl DecodedValueCollector {
+    pub(super) fn new(budget: Arc<RwLock<Option<Arc<SharedDecodedValueBudget>>>>) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_decoded_value_bytes",
+                "Combined logical permit-byte capacity and live charge for fresh centroid-page and decoded-WAL values sharing a configured Engine owner; excludes decoder transients, other buffers and physical RAM.",
+            ),
+            &["kind"],
+        )
+        .expect("static shared decoded-value metric descriptor");
+        for kind in ["capacity_bytes", "reserved_bytes"] {
+            state.with_label_values(&[kind]);
+        }
+        Self {
+            budget,
+            state,
+            #[cfg(test)]
+            collect_hook: None,
+        }
+    }
+}
+
+impl Collector for DecodedValueCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.state.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::BeforeSample);
+        }
+        let budget = self.budget.read().ok().and_then(|budget| budget.clone());
+        let (capacity, reserved) = budget.map_or((0, 0), |budget| {
+            (budget.capacity_bytes(), budget.reserved_bytes())
+        });
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::AfterSample);
+        }
+        fixed_gauge_samples(
+            &self.state,
+            &[("capacity_bytes", capacity), ("reserved_bytes", reserved)],
+        )
+    }
+}
+
+pub(super) struct ConditionalOperationCollector {
+    budget: ConditionalOperationBudget,
+    capacity: usize,
+    state: IntGaugeVec,
+    rejections: Option<IntCounterVec>,
+    #[cfg(test)]
+    pub(super) collect_hook: Option<CollectionHook>,
+}
+
+impl ConditionalOperationCollector {
+    #[cfg(test)]
+    pub(super) fn new(operations: &Arc<Semaphore>, capacity: usize) -> Self {
+        Self::from_budget(
+            &ConditionalOperationBudget::from_shared_operations(operations.clone()),
+            capacity,
+            None,
+        )
+    }
+
+    pub(super) fn from_budget(
+        budget: &ConditionalOperationBudget,
+        capacity: usize,
+        rejections: Option<IntCounterVec>,
+    ) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_conditional_operation_permits",
+                "Logical permits in the configured conditional GET/CAS owner, including body processing and encryption/decryption; capacity and in-use samples, not a queue, wait duration or immutable-I/O ownership.",
+            ),
+            &["kind"],
+        )
+        .expect("static conditional-operation metric descriptor");
+        for kind in ["capacity", "in_use"] {
+            state.with_label_values(&[kind]);
+        }
+        Self {
+            budget: budget.clone(),
+            capacity,
+            state,
+            rejections,
+            #[cfg(test)]
+            collect_hook: None,
+        }
+    }
+}
+
+impl Collector for ConditionalOperationCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        let mut descriptors = self.state.desc();
+        if let Some(rejections) = &self.rejections {
+            descriptors.extend(rejections.desc());
+        }
+        descriptors
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::BeforeSample);
+        }
+        let in_use = self
+            .capacity
+            .saturating_sub(self.budget.operations().available_permits());
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::AfterSample);
+        }
+        let mut families = fixed_gauge_samples(
+            &self.state,
+            &[("capacity", self.capacity), ("in_use", in_use)],
+        );
+        if let Some(rejections) = &self.rejections {
+            families.extend(rejections.collect());
+        }
+        families
+    }
+}
+
+pub(super) struct ImmutableIoCollector {
+    budget: ImmutableIoBudget,
+    state: IntGaugeVec,
+    active_waits: HistogramVec,
+    raw_read_sharing: IntGauge,
+    #[cfg(test)]
+    pub(super) collect_hook: Option<CollectionHook>,
+}
+
+impl ImmutableIoCollector {
+    pub(super) fn new(budget: &ImmutableIoBudget) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_immutable_io_permits",
+                "Logical immutable-I/O active capacity/in-use and pending capacity/in-use; optional raw native-inventory LIST/readiness HEADs share this owner, conditional work is excluded; not queue duration.",
+            ),
+            &["kind"],
+        )
+        .expect("static immutable-I/O metric descriptor");
+        for kind in [
+            "active_capacity",
+            "active_in_use",
+            "pending_capacity",
+            "pending_in_use",
+        ] {
+            state.with_label_values(&[kind]);
+        }
+        let active_waits = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_immutable_io_active_wait_duration_seconds",
+                "Local active-semaphore acquisition seconds for the configured immutable-I/O owner; includes explicitly shared raw inventory LIST/readiness HEADs; excludes provider execution, caller-held prepared values and conditional work.",
+            )
+            .buckets(vec![
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30.,
+                60.,
+            ]),
+            &["outcome"],
+        )
+        .expect("static immutable-I/O wait descriptor");
+        for outcome in [
+            ImmutableIoWaitOutcome::Acquired,
+            ImmutableIoWaitOutcome::Deadline,
+            ImmutableIoWaitOutcome::Cancelled,
+            ImmutableIoWaitOutcome::Closed,
+        ] {
+            active_waits.with_label_values(&[outcome.label()]);
+        }
+        let raw_read_sharing = IntGauge::new(
+            "s3search_immutable_io_raw_read_sharing",
+            "Whether raw native-inventory LIST and readiness HEADs explicitly share this immutable-I/O owner (1/0); conditional work and startup cleanup are controlled separately, not by this flag.",
+        )
+        .expect("static raw-read sharing metric descriptor");
+        raw_read_sharing.set(i64::from(budget.includes_raw_reads()));
+        Self {
+            budget: budget.clone(),
+            state,
+            active_waits,
+            raw_read_sharing,
+            #[cfg(test)]
+            collect_hook: None,
+        }
+    }
+}
+
+impl Collector for ImmutableIoCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.state
+            .desc()
+            .into_iter()
+            .chain(self.active_waits.desc())
+            .chain(self.raw_read_sharing.desc())
+            .collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::BeforeSample);
+        }
+        let (active_capacity, pending_capacity) = self.budget.capacity();
+        let active_in_use =
+            active_capacity.saturating_sub(self.budget.active_owner().available_permits());
+        let pending_in_use = pending_capacity.saturating_sub(self.budget.available_pending());
+        #[cfg(test)]
+        if let Some(hook) = &self.collect_hook {
+            hook(CollectionPoint::AfterSample);
+        }
+        let mut families = fixed_gauge_samples(
+            &self.state,
+            &[
+                ("active_capacity", active_capacity),
+                ("active_in_use", active_in_use),
+                ("pending_capacity", pending_capacity),
+                ("pending_in_use", pending_in_use),
+            ],
+        );
+        families.extend(self.active_waits.collect());
+        self.raw_read_sharing
+            .set(i64::from(self.budget.includes_raw_reads()));
+        families.extend(self.raw_read_sharing.collect());
+        families
+    }
+}
+
+// Keep the collector Arc concrete while the registry owns its proxy. Acquisition
+// observation targets this inner Arc weakly, keeping registry/owner lifetimes acyclic.
+pub(super) struct RegisteredImmutableIoCollector(pub(super) Arc<ImmutableIoCollector>);
+
+impl Collector for RegisteredImmutableIoCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.0.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.0.collect()
+    }
+}
+
+// Only acquisition events belong to the shared owner. Existing checkpoint/cache
+// observers stay on their adapters and inventory deliberately clears read observers.
+impl s3v_objstore::StorageObserver for ImmutableIoCollector {
+    fn observe_checkpoint_upload(&self, _bytes: u64) {}
+
+    fn observe_checkpoint_storage_read(&self, _source: &'static str, _bytes: u64) {}
+
+    fn observe_immutable_io_active_wait(&self, outcome: ImmutableIoWaitOutcome, elapsed: Duration) {
+        self.active_waits
+            .with_label_values(&[outcome.label()])
+            .observe(elapsed.as_secs_f64());
+    }
+}
+
+impl s3v_objstore::ConditionalOperationObserver for Metrics {
+    fn observe_conditional_admission_rejection(
+        &self,
+        operation: ConditionalOperation,
+        reason: ConditionalAdmissionRejection,
+    ) {
+        self.conditional_operation_rejections
+            .with_label_values(&[operation.label(), reason.label()])
+            .inc();
+    }
+}
+
+pub(super) fn reader_pin_operation_label(operation: ReaderPinOperation) -> &'static str {
+    match operation {
+        ReaderPinOperation::Acquire => "acquire",
+        ReaderPinOperation::Renew => "renew",
+        ReaderPinOperation::Release => "release",
+    }
+}
+
+impl ReaderPinObserver for Metrics {
+    fn observe_reader_pin(
+        &self,
+        operation: ReaderPinOperation,
+        publication_lock_wait: Duration,
+        root_update: Duration,
+    ) {
+        let label = reader_pin_operation_label(operation);
+        crate::read_trace::observe("pin_publication_lock_wait", publication_lock_wait);
+        crate::read_trace::observe("pin_root_update", root_update);
+        for (phase, elapsed) in [
+            (READER_PIN_LOCK_WAIT, publication_lock_wait),
+            (READER_PIN_ROOT_UPDATE, root_update),
+        ] {
+            self.reader_pin_phase_duration
+                .with_label_values(&[label, phase])
+                .observe(elapsed.as_secs_f64());
+        }
+    }
+}

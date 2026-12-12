@@ -1,0 +1,53 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../single-worker
+patches:
+- target:
+    group: gateway.networking.k8s.io
+    version: v1
+    kind: Gateway
+    name: ^s3search$
+  patch: |-
+    $patch: delete
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: Gateway
+    metadata:
+      name: s3search
+- target:
+    group: gateway.envoyproxy.io
+    version: v1alpha1
+    kind: ClientTrafficPolicy
+    name: ^s3search$
+  patch: |-
+    $patch: delete
+    apiVersion: gateway.envoyproxy.io/v1alpha1
+    kind: ClientTrafficPolicy
+    metadata:
+      name: s3search
+# Optional overrides when attaching to a pre-existing cluster Gateway with a
+# different name, namespace, or hostname (see README.md):
+# - target:
+#     group: gateway.networking.k8s.io
+#     version: v1
+#     kind: HTTPRoute
+#     name: ^s3search$
+#   patch: |-
+#     - op: replace
+#       path: /spec/parentRefs/0
+#       value: {name: shared-gateway, namespace: envoy-gateway-system, sectionName: https}
+#     - op: replace
+#       path: /spec/hostnames
+#       value: [search.example.com]
+# - target:
+#     group: networking.k8s.io
+#     version: v1
+#     kind: NetworkPolicy
+#     name: ^s3search-ingress$
+#   patch: |-
+#     - op: replace
+#       path: /spec/ingress/0/from/0/podSelector/matchLabels/gateway.envoyproxy.io~1owning-gateway-name
+#       value: shared-gateway
+#     - op: replace
+#       path: /spec/ingress/0/from/0/podSelector/matchLabels/gateway.envoyproxy.io~1owning-gateway-namespace
+#       value: envoy-gateway-system

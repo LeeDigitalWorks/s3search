@@ -1,0 +1,192 @@
+//! Original checkpoint/WAL materialization shared by live Engine and quarantined reads.
+//! A Snapshot is input data, not retention authority. The caller must keep every
+//! dependency protected across this entire operation and enforce an I/O deadline.
+use crate::QueryError as Error;
+use ports::*;
+use s3v_proto::*;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, Weak, atomic::Ordering::Relaxed},
+    time::Duration,
+};
+#[cfg(test)]
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+    sync::atomic::AtomicU64,
+};
+use tokio::sync::{OnceCell, Semaphore};
+
+mod ann_query_workspace_budget;
+mod ann_wal_blocks;
+mod ann_wal_trace;
+pub use ann_wal_blocks::DEFAULT_ANN_WAL_GROUP_SLOTS;
+pub use ann_wal_trace::{AnnWalGroupTrace, with_ann_wal_group_trace};
+mod cache;
+mod centroid_page_budget;
+pub mod checkpoint_cpu_trace;
+mod compact_search;
+mod compact_workspace;
+mod decoded_centroid_page;
+mod decoded_value_budget;
+mod flights;
+mod hierarchical_search;
+mod packed_search;
+mod ports;
+mod read_cache;
+mod read_cpu_trace;
+pub use read_cpu_trace::{ReadCpuEvent, ReadCpuPermit, with_read_cpu_trace};
+mod replay_cache;
+mod route_plan;
+mod route_work;
+mod same_cut_replay;
+mod wal_batch_budget;
+mod wal_key_summary;
+mod wal_replay;
+
+pub use ann_query_workspace_budget::{
+    MAX_ANN_QUERY_WORKSPACE_BYTES, SharedAnnQueryWorkspaceBudget,
+};
+pub use cache::SnapshotPrewarmer;
+pub(in crate::snapshot) use cache::{
+    centroid_page_scratch_charge, json_value_charge, record_charge,
+};
+pub use centroid_page_budget::{
+    DEFAULT_CENTROID_PAGE_SCRATCH_BYTES, MAX_CENTROID_PAGE_SCRATCH_BYTES,
+    SharedCentroidPageScratchBudget,
+};
+pub(in crate::snapshot) use compact_search::CompactCandidate;
+#[cfg(test)]
+pub(in crate::snapshot) use compact_search::{
+    CentroidScoringGate, centroid_identity_charge, search_centroid_pages,
+};
+pub use compact_search::{
+    search_centroid_snapshot, search_centroid_snapshot_observed, search_centroid_snapshot_planned,
+    search_compact_pages,
+};
+pub use compact_workspace::{
+    CompactPageKind, CompactWorkspaceReservation, DEFAULT_COMPACT_WORKSPACE_BYTES,
+    MAX_COMPACT_WORKSPACE_BYTES, SharedCompactWorkspaceBudget,
+};
+pub use decoded_centroid_page::{
+    DEFAULT_DECODED_CENTROID_PAGE_BYTES, DecodedCentroidPageReservation,
+    MAX_DECODED_CENTROID_PAGE_BYTES, SharedDecodedCentroidPageBudget,
+};
+pub use decoded_value_budget::{MAX_DECODED_VALUE_BYTES, SharedDecodedValueBudget};
+pub(in crate::snapshot) use flights::{
+    CoalescedLoads, LiveWalEntry, VerifiedWalFlight, WalFlightParticipant, WalLoads,
+};
+pub use hierarchical_search::{
+    DEFAULT_HIERARCHICAL_L0_PROBES, search_hierarchical_snapshot, with_hierarchical_l0_probes,
+};
+pub use packed_search::{search_packed_snapshot, search_packed_snapshot_planned};
+#[cfg(test)]
+pub(crate) use ports::UnitObserver;
+pub use ports::*;
+pub use read_cache::{CacheScope, CheckpointKey};
+pub(in crate::snapshot) use read_cache::{
+    CachedCandidateBatch, CheckpointPageKey, FilteredPage, FilteredPageKey, LiveWalBatches,
+    ReadCache, ResetEvictingFlag, WalKey,
+};
+#[cfg(test)]
+pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
+pub use route_plan::{FilteredQueryPlan, QueryRouteEstimate, plan_filtered_query};
+pub use route_work::{QueryRouteActual, QueryRouteWork};
+pub use wal_batch_budget::{
+    DEFAULT_WAL_BATCH_BUDGET_BYTES, MAX_WAL_BATCH_BUDGET_BYTES, SharedWalBatchBudget,
+};
+use wal_key_summary::WalKeySummary;
+pub(in crate::snapshot) use wal_replay::{
+    MATERIALIZED_READ_CPU_WAIT, PhaseTimer, bounded_read_cpu_permit, load_wal, load_wal_refs,
+    read_cpu_permit,
+};
+pub use wal_replay::{
+    MaterializationTiming, ReplayWorkerTiming, WalRetentionTiming, checkpoint_tail,
+    materialize_checkpoint_input, materialize_original_snapshot, materialize_vector_keys,
+    materialize_vector_page, materialize_vector_snapshot, materialized_read_cpu_permit,
+    with_materialized_read_cpu_wait,
+};
+
+pub struct SnapshotRecords {
+    pub cursor: u64,
+    pub records: BTreeMap<String, VersionedDocument>,
+}
+
+// This cache is scoped to one engine and its storage configuration. A caller
+// must select and protect a snapshot before looking up any of its objects.
+pub struct SnapshotCache {
+    factory: Arc<dyn ProtectedCheckpointFactory>,
+    metrics: Arc<dyn SnapshotObserver>,
+    configured_budget: usize,
+    per_tenant_budget: Option<usize>,
+    checkpoints: ReadCache<CheckpointKey, Records>,
+    checkpoint_loads: CoalescedLoads<CheckpointKey, Records>,
+    share_checkpoint_loads: bool,
+    cache_packed_pages: bool,
+    packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
+    packed_manifest_loads: CoalescedLoads<CheckpointKey, Option<ProtectedView>>,
+    packed_pages: ReadCache<CheckpointPageKey, Records>,
+    packed_page_loads: CoalescedLoads<CheckpointPageKey, Records>,
+    wal_loads: Option<WalLoads>,
+    live_wal: Option<LiveWalBatches>,
+    wal_decode_flights: Option<(SharedWalBatchBudget, Arc<Semaphore>)>,
+    same_cut_replays: Option<same_cut_replay::SameCutReplays>,
+    ann_wal_blocks: Option<ann_wal_blocks::AnnWalBlocks>,
+    protected_replay_key_limit: usize,
+    newest_first_keys: bool,
+    wal_key_summaries: Option<ReadCache<WalKey, WalKeySummary>>,
+    wal: ReadCache<WalKey, wal_batch_budget::BudgetedWalBatch>,
+    append_replay: bool,
+    replayed: Option<ReadCache<replay_cache::ReplayKey, replay_cache::ReplayOverlay>>,
+    centroids: ReadCache<CheckpointKey, s3v_index::Centroids>,
+    centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
+    centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,
+    compact_candidates: ReadCache<CheckpointPageKey, CachedCandidateBatch>,
+    compact_candidate_loads: CoalescedLoads<CheckpointPageKey, CachedCandidateBatch>,
+    compact_rerank_pages: ReadCache<CheckpointPageKey, Records>,
+    compact_rerank_loads: CoalescedLoads<CheckpointPageKey, Records>,
+    hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
+    hierarchical_l1_partition_loads:
+        CoalescedLoads<HierarchicalPartitionKey, HierarchicalL1Partition>,
+    delta_overlays: ReadCache<CheckpointKey, replay_cache::ReplayOverlay>,
+    delta_overlay_loads: CoalescedLoads<CheckpointKey, replay_cache::ReplayOverlay>,
+    centroid_page_scratch: SharedCentroidPageScratchBudget,
+    decoded_centroid_pages: SharedDecodedCentroidPageBudget,
+    centroid_reads: Semaphore,
+    centroid_read_window: usize,
+    centroid_scoring_cpu_wait: Duration,
+    posting_cpu_wait_budget: Option<Duration>,
+    #[cfg(test)]
+    centroid_scoring_gate: Option<CentroidScoringGate>,
+    filtered_pages: ReadCache<FilteredPageKey, FilteredPage>,
+    filtered_reads: Semaphore,
+}
+
+#[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
+mod centroid_page_scratch_tests;
+#[cfg(test)]
+mod compact_workspace_tests;
+#[cfg(test)]
+mod decoded_centroid_page_tests;
+#[cfg(test)]
+mod replay_cache_tests;
+#[cfg(test)]
+mod tenant_scope_tests;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct HierarchicalPartitionKey {
+    pub(super) checkpoint: CheckpointKey,
+    pub(super) l0: usize,
+}
+
+impl CacheScope for HierarchicalPartitionKey {
+    fn tenant(&self) -> &str {
+        &self.checkpoint.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.checkpoint.index
+    }
+}

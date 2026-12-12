@@ -1,0 +1,67 @@
+//! Composition-owned recovery fencing at the actual engine deletion boundary.
+use super::{BlobStore, PreparedBlob};
+use crate::{
+    Result,
+    metadata::Metadata,
+    model::{IndexId, ObjectRef},
+};
+use async_trait::async_trait;
+use bytes::Bytes;
+use std::sync::Arc;
+
+struct DeleteGuard {
+    metadata: Arc<dyn Metadata>,
+    inner: Arc<dyn BlobStore>,
+}
+
+#[async_trait]
+impl BlobStore for DeleteGuard {
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+        self.inner.get(reference).await
+    }
+
+    async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
+        self.inner.prepare_put(key, payload).await
+    }
+
+    async fn put_prepared(&self, prepared: PreparedBlob) -> Result<ObjectRef> {
+        self.inner.put_prepared(prepared).await
+    }
+
+    async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
+        // Ticket creation/advancement and Root-backed holds share the durable
+        // Root CAS. Re-read the authoritative Root at the deletion boundary;
+        // a planner receipt or prior no-hold read is not deletion authority.
+        self.metadata.ensure_deletion_allowed(id).await?;
+        self.inner.delete(id, reference).await
+    }
+
+    async fn read_global_tree_head(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+        self.inner.read_global_tree_head(key).await
+    }
+
+    async fn cas_put_global_tree_head(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        expected_etag: Option<&str>,
+    ) -> Result<ObjectRef> {
+        self.inner
+            .cas_put_global_tree_head(key, bytes, expected_etag)
+            .await
+    }
+}
+
+pub(crate) fn with_guard(
+    metadata: &Arc<dyn Metadata>,
+    inner: Arc<dyn BlobStore>,
+) -> Arc<dyn BlobStore> {
+    Arc::new(DeleteGuard {
+        metadata: metadata.clone(),
+        inner,
+    })
+}

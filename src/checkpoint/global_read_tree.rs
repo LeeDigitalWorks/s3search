@@ -1,0 +1,958 @@
+//! Decoupled Global 2-Level Centroid Read Tree (`L0` coarse shard router)
+//! for `K`-shard logical indexes (`v1/tenants/{tenant}/global-trees/...`).
+use super::{
+    MAX_BATCH_BYTES, RecordSelection, checked_reference, corrupt, decode, fetch_refs_bounded,
+    read_manifest, read_record_pages,
+};
+use crate::{
+    Error, Result,
+    metadata::Metadata,
+    model::{IndexId, IndexSchema, Metric, Mutation, ObjectRef},
+    storage::BlobStore,
+};
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
+use s3v_format::{
+    MAX_LOGICAL_SHARDS,
+    layout::{
+        MAX_HIERARCHICAL_L0_CENTER_OBJECTS, MAX_HIERARCHICAL_L0_CLUSTERS, MAX_SCALED_FLAT_DIMENSION,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const GLOBAL_READ_TREE_FORMAT_VERSION: u32 = 1;
+pub const MAX_GLOBAL_READ_TREE_L0_CLUSTERS: usize = MAX_HIERARCHICAL_L0_CLUSTERS;
+pub const DEFAULT_GLOBAL_TREE_L0_CLUSTERS: usize = 64;
+pub const DEFAULT_GLOBAL_TREE_MULTI_ASSIGN: usize = 2;
+
+const SHARD_SAMPLE_CONCURRENCY: usize = 4;
+const MAX_SAMPLES_PER_SHARD: usize = 64;
+const MAX_GLOBAL_TRAIN_SAMPLES: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalReadTreeManifest {
+    pub format_version: u32,
+    pub tenant: String,
+    pub logical_index: String,
+    pub shard_count: usize,
+    pub shard_ids: Vec<IndexId>,
+    pub l0_count: usize,
+    pub l0_centers: Vec<ObjectRef>,
+    pub coarse_shard_routing: Vec<Vec<usize>>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalReadTreeHead {
+    pub tree_uuid: String,
+    pub manifest: ObjectRef,
+    pub shard_count: usize,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedGlobalReadTree {
+    pub manifest: GlobalReadTreeManifest,
+    pub l0_centers: Vec<Vec<f64>>,
+}
+
+impl LoadedGlobalReadTree {
+    /// Score global coarse `L0` centroids against `query` in RAM and collect the
+    /// union of `coarse_shard_routing[g]` in ascending centroid distance order
+    /// until `max_shards` unique shard ordinals are gathered.
+    pub fn route_shards(&self, metric: Metric, query: &[f32], max_shards: usize) -> Vec<usize> {
+        let shard_count = self.manifest.shard_count;
+        if max_shards == 0 || shard_count == 0 || self.l0_centers.is_empty() {
+            return Vec::new();
+        }
+        let cap = max_shards.min(shard_count);
+        let ranked =
+            s3v_index::rank_centers(metric, &self.l0_centers, query, self.l0_centers.len());
+        let mut out = Vec::with_capacity(cap);
+        let mut seen = vec![false; shard_count];
+        for group in ranked {
+            let Some(shards) = self.manifest.coarse_shard_routing.get(group) else {
+                continue;
+            };
+            for &shard_idx in shards {
+                if shard_idx < shard_count && !seen[shard_idx] {
+                    seen[shard_idx] = true;
+                    out.push(shard_idx);
+                    if out.len() == cap {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn now_epoch_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .ok_or_else(|| Error::Dependency("system clock unavailable".into()))
+}
+
+fn expected_center_counts(count: usize, dimension: usize) -> Result<Vec<usize>> {
+    let total = count
+        .checked_mul(dimension)
+        .ok_or_else(|| corrupt("global read tree center element overflow"))?;
+    let values_per_object = MAX_BATCH_BYTES / size_of::<f32>();
+    Ok((0..total)
+        .step_by(values_per_object)
+        .map(|first| (total - first).min(values_per_object))
+        .collect())
+}
+
+fn encode_centers_f32(centers: &[Vec<f64>], dimension: usize) -> Result<Vec<u8>> {
+    let total_bytes = centers
+        .len()
+        .checked_mul(dimension)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| Error::Capacity("global read tree center byte overflow".into()))?;
+    let mut encoded = Vec::with_capacity(total_bytes);
+    for center in centers {
+        if center.len() != dimension {
+            return Err(corrupt("global read tree center dimension mismatch"));
+        }
+        for &coordinate in center {
+            let narrowed = coordinate as f32;
+            if !coordinate.is_finite() || !narrowed.is_finite() {
+                return Err(corrupt("invalid global read tree center coordinate"));
+            }
+            encoded.extend_from_slice(&narrowed.to_le_bytes());
+        }
+    }
+    Ok(encoded)
+}
+
+async fn upload_center_chunks(
+    blobs: &dyn BlobStore,
+    key_prefix: &str,
+    centers: &[Vec<f64>],
+    dimension: usize,
+) -> Result<Vec<ObjectRef>> {
+    let raw = Bytes::from(encode_centers_f32(centers, dimension)?);
+    let total = raw.len();
+    futures::stream::iter((0..total).step_by(MAX_BATCH_BYTES).enumerate().map(
+        |(ordinal, start)| {
+            let slice = raw.slice(start..(start + MAX_BATCH_BYTES).min(total));
+            (ordinal, slice)
+        },
+    ))
+    .map(|(ordinal, slice)| async move {
+        let key = format!("{key_prefix}/{ordinal}");
+        let reference = blobs.put(&key, slice).await?;
+        checked_reference(&reference, &key)?;
+        Ok::<_, Error>(reference)
+    })
+    .buffered(SHARD_SAMPLE_CONCURRENCY)
+    .try_collect()
+    .await
+}
+
+async fn fetch_and_decode_global_centers(
+    blobs: &dyn BlobStore,
+    refs: &[ObjectRef],
+    count: usize,
+) -> Result<Vec<Vec<f64>>> {
+    if refs.is_empty() || refs.len() > MAX_HIERARCHICAL_L0_CENTER_OBJECTS || count == 0 {
+        return Err(corrupt("global read tree center object bounds invalid"));
+    }
+    let tasks: Vec<(usize, usize, &ObjectRef)> = refs
+        .iter()
+        .enumerate()
+        .map(|(idx, reference)| (idx, 0, reference))
+        .collect();
+    let mut payloads: Vec<Option<Bytes>> = vec![None; refs.len()];
+    for (idx, _, payload) in fetch_refs_bounded(blobs, tasks).await? {
+        payloads[idx] = Some(payload);
+    }
+    let total_bytes: usize = payloads
+        .iter()
+        .map(|p| {
+            p.as_ref()
+                .ok_or_else(|| corrupt("missing global read tree center chunk"))
+                .map(Bytes::len)
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum();
+    if total_bytes == 0 || !total_bytes.is_multiple_of(size_of::<f32>()) {
+        return Err(corrupt("global read tree center payload unaligned"));
+    }
+    let total_floats = total_bytes / size_of::<f32>();
+    if !total_floats.is_multiple_of(count) {
+        return Err(corrupt("global read tree center float count mismatch"));
+    }
+    let dimension = total_floats / count;
+    if !(1..=MAX_SCALED_FLAT_DIMENSION).contains(&dimension) {
+        return Err(corrupt("global read tree dimension out of bounds"));
+    }
+    let expected_counts = expected_center_counts(count, dimension)?;
+    if refs.len() != expected_counts.len() {
+        return Err(corrupt("global read tree center chunk count mismatch"));
+    }
+
+    let mut centers = vec![Vec::with_capacity(dimension); count];
+    let mut scalar_idx = 0usize;
+    for (maybe_payload, expected_scalars) in payloads.into_iter().zip(expected_counts) {
+        let payload = maybe_payload.expect("checked above");
+        if payload.len() != expected_scalars * size_of::<f32>() {
+            return Err(corrupt("global read tree center chunk length mismatch"));
+        }
+        for bytes in payload.chunks_exact(size_of::<f32>()) {
+            let value = f32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+            if !value.is_finite() {
+                return Err(corrupt("invalid global read tree center value"));
+            }
+            centers[scalar_idx / dimension].push(f64::from(value));
+            scalar_idx += 1;
+        }
+    }
+    Ok(centers)
+}
+
+fn narrow_f64_centers(centers: &[Vec<f64>]) -> Vec<Vec<f32>> {
+    centers
+        .iter()
+        .map(|center| center.iter().map(|&c| c as f32).collect())
+        .collect()
+}
+
+fn bounded_evenly(mut items: Vec<Vec<f32>>, limit: usize) -> Vec<Vec<f32>> {
+    if items.len() <= limit || limit == 0 {
+        return items;
+    }
+    let step = (items.len() / limit).max(1);
+    let mut out = Vec::with_capacity(limit);
+    for (idx, item) in items.drain(..).enumerate() {
+        if idx % step == 0 && out.len() < limit {
+            out.push(item);
+        }
+    }
+    out
+}
+
+async fn sample_shard_representatives(
+    blobs: &dyn BlobStore,
+    metadata: &dyn Metadata,
+    shard_id: &IndexId,
+    schema: &IndexSchema,
+) -> Result<Vec<Vec<f32>>> {
+    let snapshot = metadata.snapshot(shard_id).await?;
+    if let Some(manifest_ref) = &snapshot.manifest {
+        let mut checkpoint = read_manifest(
+            blobs,
+            shard_id,
+            schema,
+            manifest_ref.indexed_through,
+            &manifest_ref.object,
+        )
+        .await?;
+        checkpoint.load_scaled_centers(blobs).await?;
+        if let Some(l0_centers) = &checkpoint.l0_centers_cache
+            && !l0_centers.is_empty()
+        {
+            return Ok(narrow_f64_centers(l0_centers));
+        }
+        if let Some(clusters) = &checkpoint.centroids
+            && !clusters.is_empty()
+        {
+            let centers: Vec<Vec<f64>> = clusters.iter().map(|c| c.center.clone()).collect();
+            return Ok(narrow_f64_centers(&centers));
+        }
+        if !checkpoint.records_pages.is_empty() {
+            let page_count = checkpoint.records_pages.len();
+            let stride = (page_count / MAX_SAMPLES_PER_SHARD).max(1);
+            let mut vectors = Vec::new();
+            for ordinal in (0..page_count).step_by(stride).take(MAX_SAMPLES_PER_SHARD) {
+                let (records, _) = read_record_pages(
+                    blobs,
+                    shard_id,
+                    schema,
+                    manifest_ref.indexed_through,
+                    &checkpoint,
+                    RecordSelection::Ordinal(ordinal),
+                )
+                .await?;
+                for record in records.into_values() {
+                    vectors.push(record.document.vector);
+                }
+            }
+            if !vectors.is_empty() {
+                return Ok(bounded_evenly(vectors, MAX_SAMPLES_PER_SHARD));
+            }
+        }
+    }
+
+    if snapshot.wal.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tasks: Vec<(usize, usize, &ObjectRef)> = snapshot
+        .wal
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| (idx, 0, &entry.object))
+        .collect();
+    let mut payloads: Vec<Option<Bytes>> = vec![None; snapshot.wal.len()];
+    for (idx, _, payload) in fetch_refs_bounded(blobs, tasks).await? {
+        payloads[idx] = Some(payload);
+    }
+    let mut live: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    for (entry, maybe_payload) in snapshot.wal.iter().zip(payloads) {
+        let payload =
+            maybe_payload.ok_or_else(|| corrupt("missing WAL payload for global tree"))?;
+        let batch = s3v_query::decode_wal_payload(shard_id, schema, entry, &payload)
+            .map_err(|err| Error::Corrupt(format!("global tree WAL decode failed: {err}")))?;
+        for mutation in batch.mutations {
+            match mutation {
+                Mutation::Upsert { document } => {
+                    live.insert(document.key, document.vector);
+                }
+                Mutation::Delete { key } => {
+                    live.remove(&key);
+                }
+            }
+        }
+    }
+    Ok(bounded_evenly(
+        live.into_values().collect(),
+        MAX_SAMPLES_PER_SHARD,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_and_publish_global_read_tree(
+    blobs: &dyn BlobStore,
+    metadata: &dyn Metadata,
+    tenant: &str,
+    logical_index: &str,
+    schema: &IndexSchema,
+    shard_ids: &[IndexId],
+    l0_clusters: usize,
+    multi_assign: usize,
+) -> Result<GlobalReadTreeHead> {
+    if tenant.is_empty()
+        || logical_index.is_empty()
+        || shard_ids.is_empty()
+        || shard_ids.len() > MAX_LOGICAL_SHARDS
+        || l0_clusters == 0
+        || l0_clusters > MAX_GLOBAL_READ_TREE_L0_CLUSTERS
+        || multi_assign == 0
+    {
+        return Err(Error::Invalid(
+            "invalid global read tree build parameters".into(),
+        ));
+    }
+    for shard_id in shard_ids {
+        if shard_id.tenant != tenant {
+            return Err(Error::Invalid(
+                "global read tree shard tenant mismatch".into(),
+            ));
+        }
+    }
+
+    let mut shard_reps: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(shard_ids.len());
+    let mut fetched = futures::stream::iter(shard_ids.iter().enumerate().map(
+        |(idx, shard_id)| async move {
+            let reps = sample_shard_representatives(blobs, metadata, shard_id, schema).await?;
+            Ok::<_, Error>((idx, reps))
+        },
+    ))
+    .buffer_unordered(SHARD_SAMPLE_CONCURRENCY);
+    let mut ordered_reps: Vec<Option<Vec<Vec<f32>>>> = vec![None; shard_ids.len()];
+    while let Some((idx, reps)) = fetched.try_next().await? {
+        ordered_reps[idx] = Some(reps);
+    }
+    let mut all_samples = Vec::new();
+    for (idx, maybe_reps) in ordered_reps.into_iter().enumerate() {
+        let reps = maybe_reps.expect("every shard sampled");
+        for vec in &reps {
+            all_samples.push(vec.clone());
+        }
+        shard_reps.push((idx, reps));
+    }
+    if all_samples.is_empty() {
+        return Err(Error::Invalid(
+            "global read tree requires at least one live vector or centroid".into(),
+        ));
+    }
+
+    let train_samples = bounded_evenly(all_samples, MAX_GLOBAL_TRAIN_SAMPLES);
+    let eff_l0 = l0_clusters
+        .clamp(1, MAX_GLOBAL_READ_TREE_L0_CLUSTERS)
+        .min(train_samples.len());
+    let train_options = s3v_index::HierarchicalTrainingOptions {
+        l0_clusters: eff_l0,
+        l1_per_l0: 1,
+        samples_per_centroid: 32,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let train_schema = schema.clone();
+    let trained = tokio::task::spawn_blocking(move || {
+        s3v_index::HierarchicalCentroids::train(&train_schema, &train_samples, train_options)
+    })
+    .await
+    .map_err(|_| Error::Dependency("global read tree centroid training failed".into()))??;
+
+    let global_l0_centers = trained.l0_centers().to_vec();
+    let g_count = global_l0_centers.len();
+    if g_count == 0 || g_count > MAX_GLOBAL_READ_TREE_L0_CLUSTERS {
+        return Err(corrupt(
+            "global read tree produced invalid L0 centroid count",
+        ));
+    }
+    let eff_multi = multi_assign.clamp(1, g_count);
+
+    // Track minimum squared distance from any representative in `shard_idx` to group `g`.
+    let mut group_shard_dists: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
+    for (shard_idx, reps) in &shard_reps {
+        for vec in reps {
+            let coords = s3v_index::coordinates(schema.metric, vec);
+            let top_groups =
+                s3v_index::rank_centers(schema.metric, &global_l0_centers, vec, eff_multi);
+            for g in top_groups {
+                let dist = s3v_index::squared_distance(&global_l0_centers[g], &coords);
+                group_shard_dists[g]
+                    .entry(*shard_idx)
+                    .and_modify(|prev| {
+                        if dist < *prev {
+                            *prev = dist;
+                        }
+                    })
+                    .or_insert(dist);
+            }
+        }
+    }
+    let coarse_shard_routing: Vec<Vec<usize>> = group_shard_dists
+        .into_iter()
+        .map(|dist_map| {
+            let mut entries: Vec<(usize, f64)> = dist_map.into_iter().collect();
+            entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            entries
+                .into_iter()
+                .map(|(shard_idx, _)| shard_idx)
+                .collect()
+        })
+        .collect();
+
+    let tree_uuid = uuid::Uuid::new_v4().to_string();
+    let base_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}");
+    let tree_prefix = format!("{base_prefix}/{tree_uuid}");
+    let l0_centers = upload_center_chunks(
+        blobs,
+        &format!("{tree_prefix}/l0-centers"),
+        &global_l0_centers,
+        schema.dimension,
+    )
+    .await?;
+
+    let created_at_ms = now_epoch_ms()?;
+    let manifest = GlobalReadTreeManifest {
+        format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+        tenant: tenant.to_string(),
+        logical_index: logical_index.to_string(),
+        shard_count: shard_ids.len(),
+        shard_ids: shard_ids.to_vec(),
+        l0_count: g_count,
+        l0_centers,
+        coarse_shard_routing,
+        created_at_ms,
+    };
+    let manifest_key = format!("{tree_prefix}/manifest");
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let manifest_ref = blobs
+        .put(&manifest_key, Bytes::from(manifest_bytes))
+        .await?;
+    checked_reference(&manifest_ref, &manifest_key)?;
+
+    let head = GlobalReadTreeHead {
+        tree_uuid,
+        manifest: manifest_ref,
+        shard_count: shard_ids.len(),
+        updated_at_ms: now_epoch_ms()?,
+    };
+    let head_key = format!("{base_prefix}/head");
+    let head_bytes = serde_json::to_vec(&head)?;
+    let expected_etag = blobs
+        .read_global_tree_head(&head_key)
+        .await?
+        .and_then(|(_, etag)| etag);
+    blobs
+        .cas_put_global_tree_head(&head_key, Bytes::from(head_bytes), expected_etag.as_deref())
+        .await?;
+    Ok(head)
+}
+
+fn validate_tree_manifest(
+    manifest: &GlobalReadTreeManifest,
+    tenant: &str,
+    logical_index: &str,
+    tree_uuid: &str,
+) -> Result<()> {
+    if manifest.format_version != GLOBAL_READ_TREE_FORMAT_VERSION
+        || manifest.tenant != tenant
+        || manifest.logical_index != logical_index
+        || manifest.shard_count == 0
+        || manifest.shard_count > MAX_LOGICAL_SHARDS
+        || manifest.shard_ids.len() != manifest.shard_count
+        || manifest.l0_count == 0
+        || manifest.l0_count > MAX_GLOBAL_READ_TREE_L0_CLUSTERS
+        || manifest.coarse_shard_routing.len() != manifest.l0_count
+        || manifest.l0_centers.is_empty()
+        || manifest.l0_centers.len() > MAX_HIERARCHICAL_L0_CENTER_OBJECTS
+    {
+        return Err(corrupt("global read tree manifest bounds invalid"));
+    }
+    for shard_id in &manifest.shard_ids {
+        if shard_id.tenant != tenant {
+            return Err(corrupt("global read tree shard tenant mismatch"));
+        }
+    }
+    let tree_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}/{tree_uuid}");
+    for (page, reference) in manifest.l0_centers.iter().enumerate() {
+        checked_reference(reference, &format!("{tree_prefix}/l0-centers/{page}"))?;
+    }
+    for group_shards in &manifest.coarse_shard_routing {
+        let mut seen = BTreeSet::new();
+        for &shard_idx in group_shards {
+            if shard_idx >= manifest.shard_count || !seen.insert(shard_idx) {
+                return Err(corrupt("global read tree shard routing invalid"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn load_global_read_tree(
+    blobs: &dyn BlobStore,
+    tenant: &str,
+    logical_index: &str,
+) -> Result<Option<LoadedGlobalReadTree>> {
+    if tenant.is_empty() || logical_index.is_empty() {
+        return Err(Error::Invalid(
+            "global read tree tenant and index required".into(),
+        ));
+    }
+    let base_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}");
+    let head_key = format!("{base_prefix}/head");
+    let Some((head_bytes, _)) = blobs.read_global_tree_head(&head_key).await? else {
+        return Ok(None);
+    };
+    let head: GlobalReadTreeHead = decode(&head_bytes)?;
+    if uuid::Uuid::parse_str(&head.tree_uuid)
+        .ok()
+        .is_none_or(|parsed| parsed.to_string() != head.tree_uuid)
+    {
+        return Err(corrupt("global read tree head UUID invalid"));
+    }
+    let expected_manifest_key = format!("{base_prefix}/{}/manifest", head.tree_uuid);
+    checked_reference(&head.manifest, &expected_manifest_key)?;
+
+    let manifest_payload = blobs.get(&head.manifest).await?;
+    let manifest: GlobalReadTreeManifest = decode(&manifest_payload)?;
+    if head.shard_count != manifest.shard_count {
+        return Err(corrupt("global read tree head shard_count mismatch"));
+    }
+    validate_tree_manifest(&manifest, tenant, logical_index, &head.tree_uuid)?;
+    let l0_centers =
+        fetch_and_decode_global_centers(blobs, &manifest.l0_centers, manifest.l0_count).await?;
+    Ok(Some(LoadedGlobalReadTree {
+        manifest,
+        l0_centers,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checkpoint::{
+            BuildCentroidTrainingBudget, BuildPageBudget, CentroidBuild, CompactEncoding,
+            HierarchicalBuildConfig,
+        },
+        engine::{Engine, Principal},
+        metadata::memory::MemoryMetadata,
+        metrics::Metrics,
+        model::{Document, FORMAT_VERSION, Snapshot, VersionedDocument},
+        storage::ObjectStoreBlob,
+    };
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn global_read_tree_roundtrip_build_load_cas_update_and_route_pruning() {
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let tenant = "tenant-grt";
+        let logical_index = "idx-grt-001";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+
+        // Missing head yields Ok(None).
+        assert!(
+            load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let shard_ids: Vec<IndexId> = (0..8)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("shard-{i:04}"),
+            })
+            .collect();
+
+        // Empty shards reject cleanly.
+        for shard_id in &shard_ids {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+        }
+        assert!(
+            build_and_publish_global_read_tree(
+                blobs.as_ref(),
+                metadata.as_ref(),
+                tenant,
+                logical_index,
+                &schema,
+                &shard_ids,
+                8,
+                1,
+            )
+            .await
+            .is_err()
+        );
+
+        // Populate each shard `s` with vectors pointing sharply along basis axis `s % 8`.
+        for (shard_idx, shard_id) in shard_ids.iter().enumerate() {
+            let writer = engine
+                .claim_writer(&principal, shard_id, "grt-writer")
+                .await
+                .unwrap();
+            let mut mutations = Vec::new();
+            for j in 0..8usize {
+                let mut vec = vec![0.01_f32; 8];
+                vec[shard_idx] = 1.0 + (j as f32) * 0.01;
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("doc-{shard_idx:02}-{j:02}"),
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                });
+            }
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("wal-{shard_idx}"),
+                    mutations,
+                )
+                .await
+                .unwrap();
+        }
+
+        // First build publishes via PutMode::Create.
+        let head_v1 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            8,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_v1.shard_count, 8);
+
+        let loaded = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .expect("global read tree head present");
+        assert_eq!(loaded.manifest.shard_count, 8);
+        assert_eq!(loaded.manifest.shard_ids, shard_ids);
+        assert_eq!(loaded.l0_centers.len(), 8);
+
+        // Query aligned to shard 5 must route shard 5 first in `<= 2` shards.
+        let mut q5 = vec![0.0_f32; 8];
+        q5[5] = 1.0;
+        let routed = loaded.route_shards(Metric::Cosine, &q5, 2);
+        assert!(!routed.is_empty() && routed.len() <= 2);
+        assert_eq!(routed[0], 5);
+
+        // Checkpoint shard 5 to Hierarchical IVF and verify rebuild updates head via CAS.
+        let mut cp_docs = BTreeMap::new();
+        for j in 0..8u64 {
+            let mut vec = vec![0.01_f32; 8];
+            vec[5] = 1.0 + (j as f32) * 0.01;
+            let key = format!("doc-05-{j:02}");
+            cp_docs.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: j + 1,
+                    document: Document {
+                        key,
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
+        }
+        let page_budget =
+            BuildPageBudget::new(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let train_budget =
+            BuildCentroidTrainingBudget::new(8 * 1024 * 1024, Arc::new(Metrics::default()))
+                .unwrap();
+        let cp_obj = super::super::save_vector_checkpoint_with_options(
+            blobs.as_ref(),
+            &shard_ids[5],
+            &Snapshot {
+                cursor: 8,
+                schema: schema.clone(),
+                wal_floor: 0,
+                slot_cut: None,
+                manifest: None,
+                wal: vec![],
+            },
+            &BTreeSet::new(),
+            cp_docs,
+            &page_budget,
+            Some(CentroidBuild {
+                cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+                training_budget: train_budget,
+                encoding: Some(CompactEncoding::RaBitQ),
+                local_rerank: false,
+                bundle_profile: None,
+                scaled: None,
+                hierarchical_ivf: Some(HierarchicalBuildConfig {
+                    options: s3v_index::HierarchicalTrainingOptions {
+                        l0_clusters: 2,
+                        l1_per_l0: 2,
+                        samples_per_centroid: 8,
+                        ..Default::default()
+                    },
+                    spill_dir: None,
+                    max_l1_delta_segments: 0,
+                }),
+            }),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pub_writer = engine
+            .claim_writer(&principal, &shard_ids[5], "grt-cp-writer")
+            .await
+            .unwrap();
+        let cp_manifest = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 8,
+            object: cp_obj,
+        };
+        metadata
+            .publish_manifest(crate::metadata::PublishManifestRequest {
+                id: &shard_ids[5],
+                writer: &pub_writer,
+                expected_generation: 0,
+                manifest: &cp_manifest,
+            })
+            .await
+            .unwrap();
+
+        let head_v2 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            8,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_ne!(head_v2.tree_uuid, head_v1.tree_uuid);
+
+        let reloaded = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .unwrap();
+        let routed_v2 = reloaded.route_shards(Metric::Cosine, &q5, 2);
+        assert!(routed_v2.contains(&5));
+    }
+
+    #[tokio::test]
+    async fn global_read_tree_rejects_corrupt_head_or_manifest() {
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        let tenant = "tenant-grt-corrupt";
+        let logical_index = "idx-bad";
+        let head_key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/head");
+        let bad_head = GlobalReadTreeHead {
+            tree_uuid: uuid::Uuid::new_v4().to_string(),
+            manifest: ObjectRef {
+                key: format!(
+                    "v1/tenants/{tenant}/global-trees/{logical_index}/wrong-uuid/manifest"
+                ),
+                sha256: "a".repeat(64),
+                bytes: 128,
+            },
+            shard_count: 8,
+            updated_at_ms: 1,
+        };
+        blobs
+            .cas_put_global_tree_head(
+                &head_key,
+                Bytes::from(serde_json::to_vec(&bad_head).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            load_global_read_tree(blobs.as_ref(), tenant, logical_index).await,
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn global_read_tree_encrypted_build_load_and_route_roundtrip() {
+        use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey, inspect_envelope};
+        use object_store::ObjectStoreExt as _;
+
+        let tenant = "tenant-grt-enc";
+        let logical_index = "idx-grt-enc";
+        let keys = LocalKeyManager::new(tenant.into(), "kek-v1".into(), SecretKey::new([42u8; 32]))
+            .unwrap();
+        let codec = Arc::new(EnvelopeCodec::new(Arc::new(keys)));
+
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(
+            ObjectStoreBlob::new(backend.clone())
+                .with_encryption(codec)
+                .with_conditional_blobs(),
+        );
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local(tenant.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+
+        let shard_ids: Vec<IndexId> = (0..4)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: if i == 0 {
+                    logical_index.into()
+                } else {
+                    format!("shard-enc-{i:04}")
+                },
+            })
+            .collect();
+
+        for (shard_idx, shard_id) in shard_ids.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "enc-writer")
+                .await
+                .unwrap();
+            let mut vec = vec![0.02_f32; 8];
+            vec[shard_idx] = 1.0;
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    "seed",
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: format!("doc-{shard_idx}"),
+                            vector: vec,
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+
+        let head = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            4,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.shard_count, 4);
+
+        // Verify stored `head` and `manifest` objects are real encrypted envelopes on storage.
+        let head_key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/head");
+        let raw_head = backend
+            .get(&object_store::path::Path::from(head_key))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect_envelope(&raw_head).unwrap().index.index,
+            logical_index
+        );
+
+        let raw_manifest = backend
+            .get(&object_store::path::Path::from(head.manifest.key.clone()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect_envelope(&raw_manifest).unwrap().index.index,
+            logical_index
+        );
+
+        let loaded = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .expect("encrypted global read tree should load and decrypt");
+        let mut q2 = vec![0.02_f32; 8];
+        q2[2] = 1.0;
+        let routed = loaded.route_shards(Metric::Cosine, &q2, 1);
+        assert_eq!(routed, vec![2]);
+    }
+}

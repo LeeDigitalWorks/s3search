@@ -1,0 +1,2096 @@
+//! Versioned Native Namespace + Hybrid / Text Search HTTP adapter.
+//!
+//! Strictly separate from AWS S3 Vectors compatibility ([`super::s3vectors`])
+//! while sharing [`Api`], `ObjectCatalog`, `Direct-WAL Pure Object Store`, and `SigV4Verifier`.
+use crate::{
+    Error, Result,
+    api::{
+        Api, MAX_PUT_VECTORS_BODY_BYTES, StrictValue, admission_response,
+        auth::{
+            BearerRole, SigV4Verifier, SignedRequest, decode_percent_utf8,
+            is_native_documents_upsert_path,
+        },
+        fifo_put_trace,
+        http::http_common::{
+            ApiServer, BodyReadError, DEFAULT_COLD_REQUESTS, DEFAULT_CONNECTIONS, DEFAULT_REQUESTS,
+            DEFAULT_WAITING_QUERIES, HttpAdmission, HttpBind, HttpLimits, MAX_BODY_BYTES,
+            REQUEST_DEADLINE, WireResponse, auth_clock_now, await_with_request_deadline,
+            failure_with_id, observe_traced_dispatch, read_bounded_body, request_timeout_response,
+            resolve_credential, resolve_serving_context, validate_and_collect_headers, wire_error,
+            wire_response,
+        },
+        memory::{
+            MemoryApi, MemoryDeleteRequest, MemoryFetchRequest, MemoryInput, MemoryKind,
+            MemoryRecallHit, MemoryRecallRequest, MemoryRecallResponse, MemoryRecord,
+            MemorySupersedeRequest, MemoryUpsertRequest,
+        },
+        native::{
+            DEFAULT_INDEX_NAME, FacetBucket, NamespaceRef, NativeApi, NativeApiLimits,
+            NativeDeleteRequest, NativeGetRequest, NativeQueryBatchItem, NativeQueryMode,
+            NativeQueryOptions, NativeQueryRequest, NativeQueryResponse, NativeUpsertRequest,
+            lexical_search_enabled,
+        },
+        resolver::{FileTenantResolver, TenantResolver},
+    },
+    catalog::IndexRecord,
+    engine::{Principal, ReadConsistency, validate_read_consistency},
+    model::{Document, FORMAT_VERSION, IndexSchema, MAX_BATCH_BYTES, Metric},
+    text::FusionStrategy,
+};
+use axum::{
+    Router,
+    body::Body,
+    extract::State,
+    http::{Method, Request, Response},
+    routing::any,
+};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{borrow::Cow, collections::BTreeMap, net::SocketAddr, sync::Arc};
+
+#[derive(Clone)]
+struct NativeHttpState {
+    read_only: bool,
+    native_limits: NativeApiLimits,
+    verifier: Arc<SigV4Verifier>,
+    resolver: Arc<dyn TenantResolver>,
+    admission: HttpAdmission,
+    metrics: Arc<crate::metrics::Metrics>,
+}
+
+pub fn router(api: Arc<Api>, verifier: Arc<SigV4Verifier>) -> Router {
+    let resolver = Arc::new(FileTenantResolver::new(verifier.clone(), api.clone()));
+    router_with_resolver(api.metrics(), verifier, resolver)
+}
+
+pub fn router_with_resolver(
+    metrics: Arc<crate::metrics::Metrics>,
+    verifier: Arc<SigV4Verifier>,
+    resolver: Arc<dyn TenantResolver>,
+) -> Router {
+    let limits = HttpLimits {
+        cold_requests: DEFAULT_COLD_REQUESTS,
+        waiting_queries: DEFAULT_WAITING_QUERIES,
+        requests: DEFAULT_REQUESTS,
+        connections: DEFAULT_CONNECTIONS,
+        ..HttpLimits::default()
+    };
+    router_with_limits(metrics, verifier, resolver, limits, false)
+}
+
+pub(crate) fn router_with_limits(
+    metrics: Arc<crate::metrics::Metrics>,
+    verifier: Arc<SigV4Verifier>,
+    resolver: Arc<dyn TenantResolver>,
+    limits: HttpLimits,
+    read_only: bool,
+) -> Router {
+    router_with_limits_and_native(
+        metrics,
+        verifier,
+        resolver,
+        limits,
+        NativeApiLimits::default(),
+        read_only,
+    )
+}
+
+pub(crate) fn router_with_limits_and_native(
+    metrics: Arc<crate::metrics::Metrics>,
+    verifier: Arc<SigV4Verifier>,
+    resolver: Arc<dyn TenantResolver>,
+    limits: HttpLimits,
+    native_limits: NativeApiLimits,
+    read_only: bool,
+) -> Router {
+    Router::new()
+        .fallback(any(dispatch))
+        .with_state(NativeHttpState {
+            read_only,
+            native_limits,
+            metrics,
+            verifier,
+            resolver,
+            admission: HttpAdmission::new(limits),
+        })
+}
+
+/// Bounded HTTP listener serving the Native Namespace + Hybrid / Text Search API.
+pub struct NativeApiServer(ApiServer);
+
+impl NativeApiServer {
+    pub async fn bind(
+        address: SocketAddr,
+        allow_local_http: bool,
+        api: Arc<Api>,
+        verifier: Arc<SigV4Verifier>,
+    ) -> Result<Self> {
+        ApiServer::bind_listener(
+            address,
+            HttpBind::from_flags(allow_local_http, false)?,
+            router(api, verifier),
+            true,
+            DEFAULT_CONNECTIONS,
+        )
+        .await
+        .map(Self)
+    }
+
+    pub async fn bind_read_only(
+        address: SocketAddr,
+        allow_local_http: bool,
+        api: Arc<Api>,
+        verifier: Arc<SigV4Verifier>,
+    ) -> Result<Self> {
+        let resolver = Arc::new(FileTenantResolver::new(verifier.clone(), api.clone()));
+        let limits = HttpLimits::default();
+        Self::bind_signed(
+            address,
+            HttpBind::from_flags(allow_local_http, false)?,
+            api.metrics(),
+            verifier,
+            resolver,
+            limits,
+            NativeApiLimits::default(),
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bind_signed(
+        address: SocketAddr,
+        scope: HttpBind,
+        metrics: Arc<crate::metrics::Metrics>,
+        verifier: Arc<SigV4Verifier>,
+        resolver: Arc<dyn TenantResolver>,
+        limits: HttpLimits,
+        native_limits: NativeApiLimits,
+        read_only: bool,
+    ) -> Result<Self> {
+        let app = router_with_limits_and_native(
+            metrics,
+            verifier,
+            resolver,
+            limits,
+            native_limits,
+            read_only,
+        );
+        ApiServer::bind_listener(address, scope, app, true, limits.connections)
+            .await
+            .map(Self)
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.0.local_addr()
+    }
+
+    pub(crate) async fn wait_for_listener_loss(&mut self) {
+        self.0.wait_for_listener_loss().await;
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.0.shutdown().await
+    }
+
+    pub(crate) async fn shutdown_for_handoff(self) -> Result<()> {
+        self.0.shutdown_for_handoff().await
+    }
+}
+
+fn is_native_vector_read(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/v1/namespaces/") else {
+        return false;
+    };
+    let Some((_, action)) = rest.split_once('/') else {
+        return false;
+    };
+    matches!(
+        action,
+        "query" | "queries" | "documents:fetch" | "documents%3Afetch"
+    )
+}
+
+fn unauthorized_bearer(request_id: &str) -> Response<Body> {
+    let mut response = failure_with_id(
+        401,
+        "UnauthorizedException",
+        "missing or invalid bearer token",
+        request_id,
+    );
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+fn is_bearer_authorization(value: &str) -> bool {
+    value.len() >= 6
+        && value[..6].eq_ignore_ascii_case("bearer")
+        && (value.len() == 6 || value.as_bytes()[6].is_ascii_whitespace())
+}
+
+async fn dispatch(
+    State(state): State<NativeHttpState>,
+    mut request: Request<Body>,
+) -> Response<Body> {
+    let ingress = fifo_put_trace::Ingress::take(&mut request);
+    let metrics = state.metrics.clone();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let run = dispatch_inner(state, request, request_id.clone());
+    observe_traced_dispatch(&metrics, ingress, &request_id, run).await
+}
+
+async fn dispatch_inner(
+    state: NativeHttpState,
+    request: Request<Body>,
+    request_id: String,
+) -> Response<Body> {
+    let deadline = tokio::time::Instant::now() + REQUEST_DEADLINE;
+    let vector_read = is_native_vector_read(request.method(), request.uri().path());
+    let _permit = match state
+        .admission
+        .admit_or_reject(vector_read, &request_id)
+        .await
+    {
+        Ok(permit) => permit,
+        Err(rejection) => return *rejection,
+    };
+    let dispatch = async {
+        let (parts, body) = request.into_parts();
+        let operation = parts
+            .uri
+            .path()
+            .strip_prefix('/')
+            .unwrap_or(parts.uri.path());
+        let headers = match validate_and_collect_headers(&parts, &request_id) {
+            Ok(headers) => headers,
+            Err(response) => return *response,
+        };
+        let body_limit =
+            if parts.method == Method::POST && is_native_documents_upsert_path(parts.uri.path()) {
+                MAX_PUT_VECTORS_BODY_BYTES
+            } else {
+                MAX_BODY_BYTES
+            };
+        let body = match read_bounded_body(body, body_limit).await {
+            Ok(body) => body,
+            Err(BodyReadError::TooLarge) => {
+                return failure_with_id(
+                    413,
+                    "PayloadTooLargeException",
+                    "request body exceeds maximum size",
+                    &request_id,
+                );
+            }
+            Err(BodyReadError::Invalid) => {
+                return failure_with_id(
+                    400,
+                    "ValidationException",
+                    "invalid request body",
+                    &request_id,
+                );
+            }
+        };
+        let now = match auth_clock_now(operation, &request_id) {
+            Ok(now) => now,
+            Err(response) => return *response,
+        };
+        let target = parts
+            .uri
+            .path_and_query()
+            .map_or("/", |target| target.as_str());
+        let mut cold = state.admission.cold();
+        let auth_headers: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let authenticated = if auth_headers.is_empty() {
+            return unauthorized_bearer(&request_id);
+        } else if auth_headers.len() == 1 && is_bearer_authorization(auth_headers[0]) {
+            let Ok(authenticated) = state.verifier.verify_native_bearer_at(&headers, now) else {
+                return unauthorized_bearer(&request_id);
+            };
+            authenticated
+        } else {
+            let signing = state.verifier.prepare_native(
+                SignedRequest {
+                    method: parts.method.as_str(),
+                    target,
+                    headers: &headers,
+                    body: &body,
+                },
+                now,
+            );
+            let Ok(signing) = signing else {
+                return failure_with_id(
+                    403,
+                    "AccessDeniedException",
+                    "request authentication denied",
+                    &request_id,
+                );
+            };
+            let binding = match resolve_credential(
+                state.resolver.as_ref(),
+                &mut cold,
+                &signing.access_key,
+                operation,
+                &request_id,
+            )
+            .await
+            {
+                Ok(binding) => binding,
+                Err(response) => return *response,
+            };
+            let Ok(authenticated) = state.verifier.authenticate(&signing, binding.as_deref())
+            else {
+                return failure_with_id(
+                    403,
+                    "AccessDeniedException",
+                    "request authentication denied",
+                    &request_id,
+                );
+            };
+            authenticated
+        };
+        let mut route = match parse_native_route(&parts.method, &parts.uri, state.native_limits) {
+            Ok(route) => route,
+            Err(failure) => {
+                return failure_with_id(
+                    failure.status,
+                    failure.code,
+                    failure.message.as_ref(),
+                    &request_id,
+                );
+            }
+        };
+        if let Some(scope) = &authenticated.scope {
+            if !scope.allows_role(route.required_bearer_role()) {
+                return failure_with_id(
+                    403,
+                    "AccessDeniedException",
+                    "credential scope denies this operation",
+                    &request_id,
+                );
+            }
+            if let Some(namespace) = route.namespace() {
+                if !scope.allows_namespace(namespace) {
+                    return failure_with_id(
+                        403,
+                        "AccessDeniedException",
+                        "credential scope denies this namespace",
+                        &request_id,
+                    );
+                }
+            } else if let NativeRoute::ListNamespaces { prefix, .. } = &mut route {
+                let Ok(resolved_prefix) = scope.resolve_list_prefix(prefix.as_deref()) else {
+                    return failure_with_id(
+                        403,
+                        "AccessDeniedException",
+                        "credential scope denies this namespace",
+                        &request_id,
+                    );
+                };
+                *prefix = resolved_prefix;
+            }
+        }
+        if state.read_only && !route.is_read_only() {
+            return failure_with_id(
+                403,
+                "AccessDeniedException",
+                "operation requires the writer",
+                &request_id,
+            );
+        }
+        let serving = match resolve_serving_context(
+            state.resolver.as_ref(),
+            &mut cold,
+            &authenticated.tenant,
+            operation,
+            &request_id,
+        )
+        .await
+        {
+            Ok(serving) => serving,
+            Err(response) => return *response,
+        };
+        state
+            .resolver
+            .authenticated_use(&authenticated.access_key, &authenticated.tenant);
+        let Ok(principal) = Principal::local(authenticated.tenant) else {
+            return failure_with_id(
+                403,
+                "AccessDeniedException",
+                "request authentication denied",
+                &request_id,
+            );
+        };
+        let _admission_permit = match serving.api().admit_budget(
+            &principal,
+            &authenticated.access_key,
+            route.budget_class(),
+        ) {
+            Ok(permit) => permit,
+            Err(err) => {
+                if matches!(
+                    err,
+                    crate::admission::AdmissionError::Blocked
+                        | crate::admission::AdmissionError::CredentialRevoked
+                ) {
+                    serving.api().evict_tenant_cache(principal.tenant());
+                }
+                return wire_response(admission_response(err, request_id.clone()).into());
+            }
+        };
+        let idempotency_key = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("idempotency-key"))
+            .map(|(_, value)| value.as_str());
+        let shard_hint = resolve_shard_hint(&headers, &principal, &route);
+        let native = NativeApi::new(serving.shared_api()).with_limits(state.native_limits);
+        let result = Box::pin(execute_route(
+            native,
+            principal,
+            route,
+            &body,
+            idempotency_key,
+            request_id.clone(),
+        ))
+        .await;
+        let mut response = wire_response(result);
+        if let Some(hint) = shard_hint
+            && let Ok(value) = axum::http::HeaderValue::from_str(&hint)
+        {
+            response
+                .headers_mut()
+                .insert("x-s3search-shard-hint", value);
+        }
+        response
+    };
+    await_with_request_deadline(vector_read, deadline, dispatch)
+        .await
+        .unwrap_or_else(|| request_timeout_response(vector_read, &request_id))
+}
+
+enum NativeRoute {
+    ListNamespaces {
+        prefix: Option<String>,
+        max_results: usize,
+        next_token: Option<String>,
+    },
+    CreateNamespace(String),
+    GetNamespace(String),
+    DeleteNamespace(String),
+    UpsertDocuments(String),
+    DeleteDocuments(String),
+    FetchDocuments(String),
+    QueryNamespace(String),
+    QueryBatchNamespace(String),
+    UpsertMemories(String),
+    RecallMemories(String),
+    SupersedeMemory(String),
+    FetchMemories(String),
+    DeleteMemories(String),
+}
+
+impl NativeRoute {
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ListNamespaces { .. }
+                | Self::GetNamespace(_)
+                | Self::FetchDocuments(_)
+                | Self::QueryNamespace(_)
+                | Self::QueryBatchNamespace(_)
+                | Self::RecallMemories(_)
+                | Self::FetchMemories(_)
+        )
+    }
+
+    fn required_bearer_role(&self) -> BearerRole {
+        match self {
+            Self::ListNamespaces { .. }
+            | Self::GetNamespace(_)
+            | Self::FetchDocuments(_)
+            | Self::QueryNamespace(_)
+            | Self::QueryBatchNamespace(_)
+            | Self::RecallMemories(_)
+            | Self::FetchMemories(_) => BearerRole::Read,
+            Self::UpsertDocuments(_)
+            | Self::DeleteDocuments(_)
+            | Self::UpsertMemories(_)
+            | Self::SupersedeMemory(_)
+            | Self::DeleteMemories(_) => BearerRole::Write,
+            Self::CreateNamespace(_) | Self::DeleteNamespace(_) => BearerRole::Admin,
+        }
+    }
+
+    fn budget_class(&self) -> crate::policy::BudgetClass {
+        use crate::policy::BudgetClass as B;
+        match self {
+            Self::ListNamespaces { .. }
+            | Self::GetNamespace(_)
+            | Self::FetchDocuments(_)
+            | Self::QueryNamespace(_)
+            | Self::QueryBatchNamespace(_)
+            | Self::RecallMemories(_)
+            | Self::FetchMemories(_) => B::Query,
+            Self::UpsertDocuments(_)
+            | Self::DeleteDocuments(_)
+            | Self::UpsertMemories(_)
+            | Self::SupersedeMemory(_)
+            | Self::DeleteMemories(_) => B::Write,
+            Self::CreateNamespace(_) | Self::DeleteNamespace(_) => B::Admin,
+        }
+    }
+
+    fn namespace(&self) -> Option<&str> {
+        match self {
+            Self::ListNamespaces { .. } => None,
+            Self::CreateNamespace(ns)
+            | Self::GetNamespace(ns)
+            | Self::DeleteNamespace(ns)
+            | Self::UpsertDocuments(ns)
+            | Self::DeleteDocuments(ns)
+            | Self::FetchDocuments(ns)
+            | Self::QueryNamespace(ns)
+            | Self::QueryBatchNamespace(ns)
+            | Self::UpsertMemories(ns)
+            | Self::RecallMemories(ns)
+            | Self::SupersedeMemory(ns)
+            | Self::FetchMemories(ns)
+            | Self::DeleteMemories(ns) => Some(ns.as_str()),
+        }
+    }
+}
+
+struct RouteFailure {
+    status: u16,
+    code: &'static str,
+    message: Cow<'static, str>,
+}
+
+fn route_invalid(message: impl Into<Cow<'static, str>>) -> RouteFailure {
+    RouteFailure {
+        status: 400,
+        code: "ValidationException",
+        message: message.into(),
+    }
+}
+
+fn parse_native_route(
+    method: &Method,
+    uri: &axum::http::Uri,
+    limits: NativeApiLimits,
+) -> std::result::Result<NativeRoute, RouteFailure> {
+    let path = uri.path();
+    if path == "/v1/namespaces" {
+        if method != Method::GET {
+            return Err(RouteFailure {
+                status: 405,
+                code: "MethodNotAllowedException",
+                message: Cow::Borrowed("Method not allowed for /v1/namespaces"),
+            });
+        }
+        let (prefix, max_results, next_token) = parse_list_query(uri.query(), limits)?;
+        return Ok(NativeRoute::ListNamespaces {
+            prefix,
+            max_results,
+            next_token,
+        });
+    }
+    let Some(rest) = path.strip_prefix("/v1/namespaces/") else {
+        return Err(RouteFailure {
+            status: 404,
+            code: "NotFoundException",
+            message: Cow::Borrowed("Route not found"),
+        });
+    };
+    if rest.is_empty() {
+        return Err(route_invalid("Invalid namespace path"));
+    }
+    let mut segments = Vec::new();
+    for raw in rest.split('/') {
+        if raw.is_empty() || segments.len() >= 2 {
+            return Err(RouteFailure {
+                status: 404,
+                code: "NotFoundException",
+                message: Cow::Borrowed("Route not found"),
+            });
+        }
+        let decoded =
+            decode_percent_utf8(raw).map_err(|_| route_invalid("Invalid percent-encoding"))?;
+        if decoded.is_empty() || matches!(decoded.as_str(), "." | "..") {
+            return Err(route_invalid("Invalid path segment"));
+        }
+        segments.push(decoded);
+    }
+    if uri.query().is_some() {
+        return Err(route_invalid("Unexpected query parameters"));
+    }
+    match segments.as_slice() {
+        [namespace] => match *method {
+            Method::PUT => Ok(NativeRoute::CreateNamespace(namespace.clone())),
+            Method::GET => Ok(NativeRoute::GetNamespace(namespace.clone())),
+            Method::DELETE => Ok(NativeRoute::DeleteNamespace(namespace.clone())),
+            _ => Err(RouteFailure {
+                status: 405,
+                code: "MethodNotAllowedException",
+                message: Cow::Borrowed("Method not allowed for namespace resource"),
+            }),
+        },
+        [namespace, action] => match action.as_str() {
+            "documents" | "documents:delete" | "documents:fetch" | "query" | "queries"
+            | "memories" | "memories:recall" | "memories:supersede" | "memories:fetch"
+            | "memories:delete" => {
+                if method != Method::POST {
+                    return Err(RouteFailure {
+                        status: 405,
+                        code: "MethodNotAllowedException",
+                        message: Cow::Borrowed("POST required for namespace action"),
+                    });
+                }
+                match action.as_str() {
+                    "documents" => Ok(NativeRoute::UpsertDocuments(namespace.clone())),
+                    "documents:delete" => Ok(NativeRoute::DeleteDocuments(namespace.clone())),
+                    "documents:fetch" => Ok(NativeRoute::FetchDocuments(namespace.clone())),
+                    "query" => Ok(NativeRoute::QueryNamespace(namespace.clone())),
+                    "queries" => Ok(NativeRoute::QueryBatchNamespace(namespace.clone())),
+                    "memories" => Ok(NativeRoute::UpsertMemories(namespace.clone())),
+                    "memories:recall" => Ok(NativeRoute::RecallMemories(namespace.clone())),
+                    "memories:supersede" => Ok(NativeRoute::SupersedeMemory(namespace.clone())),
+                    "memories:fetch" => Ok(NativeRoute::FetchMemories(namespace.clone())),
+                    "memories:delete" => Ok(NativeRoute::DeleteMemories(namespace.clone())),
+                    _ => unreachable!(),
+                }
+            }
+            _ => Err(RouteFailure {
+                status: 404,
+                code: "NotFoundException",
+                message: Cow::Borrowed("Route not found"),
+            }),
+        },
+        _ => Err(RouteFailure {
+            status: 404,
+            code: "NotFoundException",
+            message: Cow::Borrowed("Route not found"),
+        }),
+    }
+}
+
+fn parse_list_query(
+    raw_query: Option<&str>,
+    limits: NativeApiLimits,
+) -> std::result::Result<(Option<String>, usize, Option<String>), RouteFailure> {
+    let Some(query) = raw_query else {
+        return Ok((None, limits.default_list_namespaces_limit, None));
+    };
+    if query.is_empty() {
+        return Err(route_invalid("Empty query string"));
+    }
+    let mut prefix = None;
+    let mut max_results = None;
+    let mut next_token = None;
+    for pair in query.split('&') {
+        let (raw_k, raw_v) = pair
+            .split_once('=')
+            .ok_or_else(|| route_invalid("Malformed query parameter"))?;
+        let key = decode_percent_utf8(raw_k)
+            .map_err(|_| route_invalid("Invalid percent-encoding in query key"))?;
+        let val = decode_percent_utf8(raw_v)
+            .map_err(|_| route_invalid("Invalid percent-encoding in query value"))?;
+        match key.as_str() {
+            "prefix" => {
+                if prefix.replace(val).is_some() {
+                    return Err(route_invalid("Duplicate prefix parameter"));
+                }
+            }
+            "max_results" => {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| route_invalid("Invalid max_results parameter"))?;
+                if !(1..=limits.max_list_namespaces_limit).contains(&parsed) {
+                    return Err(route_invalid(format!(
+                        "max_results must be between 1 and {}",
+                        limits.max_list_namespaces_limit
+                    )));
+                }
+                if max_results.replace(parsed).is_some() {
+                    return Err(route_invalid("Duplicate max_results parameter"));
+                }
+            }
+            "next_token" => {
+                if val.is_empty() {
+                    return Err(route_invalid("Empty next_token parameter"));
+                }
+                if next_token.replace(val).is_some() {
+                    return Err(route_invalid("Duplicate next_token parameter"));
+                }
+            }
+            _ => return Err(route_invalid("Unsupported query parameter")),
+        }
+    }
+    Ok((
+        prefix,
+        max_results.unwrap_or(limits.default_list_namespaces_limit),
+        next_token,
+    ))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mode() -> WireQueryMode {
+    WireQueryMode::Vector
+}
+
+fn default_rrf_k() -> usize {
+    crate::text::RRF_CONSTANT
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorConfigBody {
+    dimension: usize,
+    metric: Metric,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateNamespaceBody {
+    vector: VectorConfigBody,
+    #[serde(default)]
+    non_filterable_metadata_keys: Vec<String>,
+    #[serde(default = "default_true")]
+    #[allow(dead_code)]
+    text_enabled: bool,
+    #[serde(default)]
+    shard_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireDocument {
+    key: String,
+    vector: Vec<f32>,
+    #[serde(default)]
+    metadata: BTreeMap<String, Value>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertDocumentsBody {
+    documents: Vec<WireDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteDocumentsBody {
+    keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchDocumentsBody {
+    keys: Vec<String>,
+    #[serde(default = "default_true")]
+    include_vector: bool,
+    #[serde(default = "default_true")]
+    include_metadata: bool,
+    #[serde(default)]
+    include_text: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WireQueryMode {
+    Vector,
+    Lexical,
+    Hybrid,
+}
+
+impl From<WireQueryMode> for NativeQueryMode {
+    fn from(mode: WireQueryMode) -> Self {
+        match mode {
+            WireQueryMode::Vector => Self::Vector,
+            WireQueryMode::Lexical => Self::Lexical,
+            WireQueryMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+impl From<NativeQueryMode> for WireQueryMode {
+    fn from(mode: NativeQueryMode) -> Self {
+        match mode {
+            NativeQueryMode::Vector => Self::Vector,
+            NativeQueryMode::Lexical => Self::Lexical,
+            NativeQueryMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum WireFusion {
+    Rrf {
+        #[serde(default = "default_rrf_k")]
+        k: usize,
+    },
+    Linear {
+        alpha: f64,
+    },
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WireConsistency {
+    Strong,
+    Eventual,
+}
+
+impl From<ReadConsistency> for WireConsistency {
+    fn from(value: ReadConsistency) -> Self {
+        match value {
+            ReadConsistency::Strong => Self::Strong,
+            ReadConsistency::Eventual { .. } => Self::Eventual,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBody {
+    #[serde(default = "default_mode")]
+    mode: WireQueryMode,
+    #[serde(default)]
+    vector: Option<Vec<f32>>,
+    #[serde(default)]
+    text_query: Option<String>,
+    #[serde(default)]
+    text_fields: Option<BTreeMap<String, f64>>,
+    top_k: usize,
+    #[serde(default)]
+    filter: Option<Value>,
+    #[serde(default)]
+    fusion: Option<WireFusion>,
+    #[serde(default)]
+    consistency: Option<WireConsistency>,
+    #[serde(default)]
+    max_staleness_ms: Option<u64>,
+    #[serde(default)]
+    include_vector: bool,
+    #[serde(default)]
+    include_metadata: bool,
+    #[serde(default)]
+    include_text: bool,
+    #[serde(default)]
+    facets: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBatchBody {
+    #[serde(default)]
+    consistency: Option<WireConsistency>,
+    #[serde(default)]
+    max_staleness_ms: Option<u64>,
+    queries: Vec<QueryBody>,
+}
+
+#[derive(Serialize)]
+struct WireFetchedDocument {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireQueryHit {
+    key: String,
+    score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lexical_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lexical_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireNamespaceDescriptor<'a> {
+    namespace: &'a str,
+    dimension: usize,
+    metric: Metric,
+    non_filterable_metadata_keys: &'a [String],
+    lexical_search_enabled: bool,
+    shard_count: usize,
+}
+
+#[derive(Serialize)]
+struct WireListNamespacesBody<'a> {
+    namespaces: Vec<WireNamespaceDescriptor<'a>>,
+    next_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireUpsertBody {
+    upserted: usize,
+}
+
+#[derive(Serialize)]
+struct WireDeleteBody {
+    deleted: usize,
+}
+
+#[derive(Serialize)]
+struct WireEmptyBody {}
+
+#[derive(Serialize)]
+struct WireFetchDocumentsBody {
+    documents: Vec<WireFetchedDocument>,
+}
+
+#[derive(Serialize)]
+struct WireQueryBody {
+    mode: WireQueryMode,
+    metric: Metric,
+    consistency: WireConsistency,
+    snapshot_age_ms: u64,
+    hits: Vec<WireQueryHit>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    facets: BTreeMap<String, Vec<FacetBucket>>,
+}
+
+#[derive(Serialize)]
+struct WireQueryBatchBody {
+    consistency: WireConsistency,
+    snapshot_age_ms: u64,
+    results: Vec<WireQueryBody>,
+}
+
+fn default_importance() -> f64 {
+    1.0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryInputBody {
+    id: String,
+    #[serde(default)]
+    kind: MemoryKind,
+    text: String,
+    vector: Vec<f32>,
+    agent_id: String,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    created_at_ms: Option<i64>,
+    #[serde(default)]
+    valid_at_ms: Option<i64>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
+    #[serde(default = "default_importance")]
+    importance: f64,
+    #[serde(default)]
+    metadata: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertMemoriesBody {
+    memories: Vec<MemoryInputBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecallMemoriesBody {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    mode: Option<WireQueryMode>,
+    #[serde(default)]
+    query_vector: Option<Vec<f32>>,
+    #[serde(default)]
+    text_query: Option<String>,
+    #[serde(default)]
+    text_fields: Option<BTreeMap<String, f64>>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    pinned_limit: Option<usize>,
+    #[serde(default)]
+    as_of_ms: Option<i64>,
+    #[serde(default)]
+    half_life_ms: Option<f64>,
+    #[serde(default)]
+    filter: Option<Value>,
+    #[serde(default)]
+    fusion: Option<WireFusion>,
+    #[serde(default)]
+    consistency: Option<WireConsistency>,
+    #[serde(default)]
+    max_staleness_ms: Option<u64>,
+    #[serde(default)]
+    include_vector: bool,
+    #[serde(default = "default_true")]
+    include_metadata: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupersedeMemoryBody {
+    target_id: String,
+    replacement: MemoryInputBody,
+    #[serde(default)]
+    invalidated_at_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchMemoriesBody {
+    ids: Vec<String>,
+    #[serde(default)]
+    include_vector: bool,
+    #[serde(default = "default_true")]
+    include_metadata: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteMemoriesBody {
+    ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct WireMemoryRecord {
+    id: String,
+    kind: MemoryKind,
+    active: bool,
+    text: String,
+    agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    created_at_ms: i64,
+    valid_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidated_at_ms: Option<i64>,
+    importance: f64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector: Option<Vec<f32>>,
+}
+
+#[derive(Serialize)]
+struct WireMemoryRecallHit {
+    #[serde(flatten)]
+    record: WireMemoryRecord,
+    score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distance: Option<f64>,
+    effective_score: f64,
+}
+
+#[derive(Serialize)]
+struct WireRecallMemoriesResponse {
+    mode: WireQueryMode,
+    metric: Metric,
+    consistency: WireConsistency,
+    snapshot_age_ms: u64,
+    as_of_ms: i64,
+    prefix_digest: String,
+    routing_affinity_key: String,
+    stable_prefix_memories: Vec<WireMemoryRecallHit>,
+    dynamic_suffix_memories: Vec<WireMemoryRecallHit>,
+}
+
+#[derive(Serialize)]
+struct WireSupersedeMemoryResponse {
+    superseded_id: String,
+    replacement_id: String,
+    invalidated_at_ms: i64,
+}
+
+#[derive(Serialize)]
+struct WireFetchMemoriesResponse {
+    memories: Vec<WireMemoryRecord>,
+}
+
+fn wire_memory_record(record: MemoryRecord) -> WireMemoryRecord {
+    WireMemoryRecord {
+        id: record.id,
+        kind: record.kind,
+        active: record.active,
+        text: record.text,
+        agent_id: record.agent_id,
+        user_id: record.user_id,
+        session_id: record.session_id,
+        created_at_ms: record.created_at_ms,
+        valid_at_ms: record.valid_at_ms,
+        expires_at_ms: record.expires_at_ms,
+        superseded_by: record.superseded_by,
+        invalidated_at_ms: record.invalidated_at_ms,
+        importance: record.importance,
+        metadata: record.metadata,
+        vector: record.vector,
+    }
+}
+
+fn wire_memory_hit(hit: MemoryRecallHit) -> WireMemoryRecallHit {
+    WireMemoryRecallHit {
+        record: wire_memory_record(hit.record),
+        score: hit.score,
+        distance: hit.distance,
+        effective_score: hit.effective_score,
+    }
+}
+
+fn wire_recall_body(resp: MemoryRecallResponse) -> WireRecallMemoriesResponse {
+    WireRecallMemoriesResponse {
+        mode: WireQueryMode::from(resp.mode),
+        metric: resp.metric,
+        consistency: WireConsistency::from(resp.consistency),
+        snapshot_age_ms: resp.snapshot_age_ms,
+        as_of_ms: resp.as_of_ms,
+        prefix_digest: resp.prefix_digest,
+        routing_affinity_key: resp.routing_affinity_key,
+        stable_prefix_memories: resp
+            .stable_prefix_memories
+            .into_iter()
+            .map(wire_memory_hit)
+            .collect(),
+        dynamic_suffix_memories: resp
+            .dynamic_suffix_memories
+            .into_iter()
+            .map(wire_memory_hit)
+            .collect(),
+    }
+}
+
+fn memory_input_from_body(body: MemoryInputBody) -> MemoryInput {
+    MemoryInput {
+        id: body.id,
+        kind: body.kind,
+        text: body.text,
+        vector: body.vector,
+        agent_id: body.agent_id,
+        user_id: body.user_id,
+        session_id: body.session_id,
+        created_at_ms: body.created_at_ms,
+        valid_at_ms: body.valid_at_ms,
+        expires_at_ms: body.expires_at_ms,
+        importance: body.importance,
+        metadata: body.metadata,
+    }
+}
+
+fn parse_wire_consistency(
+    consistency: Option<WireConsistency>,
+    max_staleness_ms: Option<u64>,
+    default_eventual_max_staleness_ms: u64,
+) -> std::result::Result<ReadConsistency, RouteFailure> {
+    match (consistency, max_staleness_ms) {
+        (None | Some(WireConsistency::Strong), None) => Ok(ReadConsistency::Strong),
+        (None | Some(WireConsistency::Strong), Some(_)) => Err(route_invalid(
+            "max_staleness_ms requires consistency=eventual",
+        )),
+        (Some(WireConsistency::Eventual), ms) => {
+            let max_staleness_ms = ms.unwrap_or(default_eventual_max_staleness_ms);
+            let parsed = ReadConsistency::Eventual { max_staleness_ms };
+            validate_read_consistency(parsed)
+                .map_err(|_| route_invalid("max_staleness_ms must be between 100 and 30000"))?;
+            Ok(parsed)
+        }
+    }
+}
+
+struct BuiltQueryItem {
+    request: NativeQueryRequest,
+    text_fields: Option<BTreeMap<String, f64>>,
+    facets: Vec<String>,
+}
+
+fn build_query_item(
+    ns_ref: NamespaceRef,
+    parsed: QueryBody,
+    request_id: &str,
+) -> std::result::Result<BuiltQueryItem, WireResponse> {
+    if parsed
+        .vector
+        .as_ref()
+        .is_some_and(|vector| vector.iter().any(|value| !value.is_finite()))
+    {
+        return Err(route_error_response(
+            route_invalid("Query vector values must be finite"),
+            request_id.to_owned(),
+        ));
+    }
+    let filter = match parsed
+        .filter
+        .as_ref()
+        .map(super::s3vectors::parse_filter_value)
+        .transpose()
+    {
+        Ok(filter) => filter,
+        Err(failure) => {
+            return Err(wire_error(
+                failure.status,
+                failure.code,
+                failure.message,
+                request_id.to_owned(),
+            ));
+        }
+    };
+    let fusion = match parsed.fusion {
+        Some(WireFusion::Rrf { k }) => FusionStrategy::Rrf { k },
+        Some(WireFusion::Linear { alpha }) => FusionStrategy::Linear { alpha },
+        None => FusionStrategy::default(),
+    };
+    Ok(BuiltQueryItem {
+        request: NativeQueryRequest {
+            namespace: ns_ref,
+            mode: parsed.mode.into(),
+            vector: parsed.vector,
+            text_query: parsed.text_query,
+            top_k: parsed.top_k,
+            filter,
+            fusion,
+            include_vector: parsed.include_vector,
+            include_metadata: parsed.include_metadata,
+            include_text: parsed.include_text,
+        },
+        text_fields: parsed.text_fields,
+        facets: parsed.facets,
+    })
+}
+
+fn wire_query_body(resp: NativeQueryResponse) -> WireQueryBody {
+    let hits: Vec<WireQueryHit> = resp
+        .hits
+        .into_iter()
+        .map(|hit| WireQueryHit {
+            key: hit.key,
+            score: hit.score,
+            distance: hit.distance,
+            lexical_rank: hit.lexical_rank,
+            vector_rank: hit.vector_rank,
+            vector_score: hit.vector_score,
+            lexical_score: hit.lexical_score,
+            vector: hit.vector,
+            metadata: hit.metadata,
+            text: hit.text,
+        })
+        .collect();
+    WireQueryBody {
+        mode: WireQueryMode::from(resp.mode),
+        metric: resp.metric,
+        consistency: WireConsistency::from(resp.consistency),
+        snapshot_age_ms: resp.snapshot_age_ms,
+        hits,
+        facets: resp.facets,
+    }
+}
+
+fn parse_strict_json<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T, RouteFailure> {
+    let StrictValue(value) = serde_json::from_slice::<StrictValue>(body)
+        .map_err(|_| route_invalid("Malformed JSON body"))?;
+    serde_json::from_value(value).map_err(|_| route_invalid("Invalid JSON request schema"))
+}
+
+fn namespace_ref(namespace: String) -> NamespaceRef {
+    NamespaceRef {
+        namespace,
+        index: DEFAULT_INDEX_NAME.to_owned(),
+    }
+}
+
+fn is_valid_shard_hint(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn resolve_shard_hint(
+    headers: &[(String, String)],
+    principal: &Principal,
+    route: &NativeRoute,
+) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-s3search-shard-hint"))
+        .map(|(_, value)| value.as_str().to_owned())
+        .filter(|value| is_valid_shard_hint(value))
+        .or_else(|| shard_hint_for_route(principal, route))
+}
+
+fn shard_hint_for_route(principal: &Principal, route: &NativeRoute) -> Option<String> {
+    route
+        .namespace()
+        .map(|namespace| format!("{}:{namespace}", principal.tenant()))
+}
+
+fn namespace_descriptor(record: &IndexRecord) -> WireNamespaceDescriptor<'_> {
+    WireNamespaceDescriptor {
+        namespace: &record.bucket,
+        dimension: record.schema.dimension,
+        metric: record.schema.metric,
+        non_filterable_metadata_keys: &record.non_filterable_metadata_keys,
+        lexical_search_enabled: lexical_search_enabled(),
+        shard_count: record.shard_count(),
+    }
+}
+
+fn native_error_response(
+    error: Error,
+    request_id: String,
+    mutation_conflict: bool,
+) -> WireResponse {
+    let (status, code, message) = match error {
+        Error::Unsupported(message) => (501, "NotImplementedException", message),
+        Error::Invalid(_) => (400, "ValidationException", "Invalid native request"),
+        Error::QuotaExceeded(_) => (
+            400,
+            "ServiceQuotaExceededException",
+            "Durable quota exceeded",
+        ),
+        Error::NotFound => (404, "NotFoundException", "Resource not found"),
+        Error::AlreadyExists | Error::RecoveryProtected => {
+            (409, "ConflictException", "Resource or writer conflict")
+        }
+        Error::IdempotencyConflict => (
+            409,
+            "IdempotencyConflictException",
+            "Idempotency key conflicts with an earlier request",
+        ),
+        Error::GenerationConflict => {
+            if mutation_conflict {
+                (
+                    409,
+                    "IdempotencyConflictException",
+                    "Idempotency key conflicts with an earlier request",
+                )
+            } else {
+                (409, "ConflictException", "Resource or writer conflict")
+            }
+        }
+        Error::Unauthorized => (403, "AccessDeniedException", "Access denied"),
+        Error::PolicyDenied => (
+            403,
+            "AccessDeniedException",
+            "Tenant policy denies this mutation",
+        ),
+        Error::UnknownOutcome => (
+            408,
+            "RequestTimeoutException",
+            "Request outcome unknown; reconcile current state before retrying",
+        ),
+        Error::Capacity(_) => (
+            429,
+            "TooManyRequestsException",
+            "Service capacity exceeded; retry shortly",
+        ),
+        Error::Fenced | Error::LeaseExpired => (
+            503,
+            "ServiceUnavailableException",
+            "Writer lease fenced or expired",
+        ),
+        Error::ObjectStorage { .. } => (
+            503,
+            "ServiceUnavailableException",
+            "Backing object storage temporarily unavailable",
+        ),
+        Error::Dependency(_) => (
+            503,
+            "ServiceUnavailableException",
+            "Upstream dependency temporarily unavailable",
+        ),
+        #[cfg(feature = "lexical-search")]
+        Error::TextIndex { .. } => (
+            503,
+            "ServiceUnavailableException",
+            "Lexical index temporarily unavailable",
+        ),
+        Error::Corrupt(_) | Error::Json(_) => (
+            500,
+            "InternalServerException",
+            "Committed state could not be verified",
+        ),
+    };
+    if status == 429 || status >= 500 {
+        crate::observability::emit_operational_log(
+            if status >= 500 { "error" } else { "warn" },
+            "native_http_error",
+            message,
+            serde_json::json!({
+                "status": status,
+                "code": code,
+                "request_id": request_id,
+            }),
+        );
+    }
+    wire_error(status, code, message, request_id)
+}
+
+fn route_error_response(failure: RouteFailure, request_id: String) -> WireResponse {
+    wire_error(
+        failure.status,
+        failure.code,
+        failure.message.as_ref(),
+        request_id,
+    )
+}
+
+fn ok_response<T: Serialize>(status: u16, body: &T, request_id: String) -> WireResponse {
+    match serde_json::to_vec(body) {
+        Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => WireResponse {
+            status,
+            body: Bytes::from(bytes),
+            error_code: None,
+            request_id,
+            resource_id: None,
+            retry_after_ms: None,
+        },
+        _ => wire_error(
+            400,
+            "ValidationException",
+            "Response exceeds 1 MiB; request fewer vectors or fields",
+            request_id,
+        ),
+    }
+}
+
+async fn execute_route(
+    native: NativeApi,
+    principal: Principal,
+    route: NativeRoute,
+    body: &[u8],
+    idempotency_key: Option<&str>,
+    request_id: String,
+) -> WireResponse {
+    match route {
+        NativeRoute::ListNamespaces {
+            prefix,
+            max_results,
+            next_token,
+        } => {
+            if !body.is_empty() {
+                return route_error_response(
+                    route_invalid("GET request body must be empty"),
+                    request_id,
+                );
+            }
+            match native
+                .list_namespaces(
+                    &principal,
+                    prefix.as_deref(),
+                    max_results,
+                    next_token.as_deref(),
+                )
+                .await
+            {
+                Ok((records, next_token)) => ok_response(
+                    200,
+                    &WireListNamespacesBody {
+                        namespaces: records.iter().map(namespace_descriptor).collect(),
+                        next_token,
+                    },
+                    request_id,
+                ),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::CreateNamespace(namespace) => {
+            let parsed: CreateNamespaceBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: parsed.vector.dimension,
+                metric: parsed.vector.metric,
+            };
+            let ns_ref = namespace_ref(namespace);
+            match native
+                .create_namespace_with_shards(
+                    &principal,
+                    &ns_ref,
+                    &schema,
+                    parsed.non_filterable_metadata_keys,
+                    parsed.shard_count,
+                )
+                .await
+            {
+                Ok(record) => ok_response(201, &namespace_descriptor(&record), request_id),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::GetNamespace(namespace) => {
+            if !body.is_empty() {
+                return route_error_response(
+                    route_invalid("GET request body must be empty"),
+                    request_id,
+                );
+            }
+            let ns_ref = namespace_ref(namespace);
+            match native.get_namespace(&principal, &ns_ref).await {
+                Ok(record) => ok_response(200, &namespace_descriptor(&record), request_id),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::DeleteNamespace(namespace) => {
+            if !body.is_empty() {
+                return route_error_response(
+                    route_invalid("DELETE request body must be empty"),
+                    request_id,
+                );
+            }
+            let ns_ref = namespace_ref(namespace);
+            match native.delete_namespace(&principal, &ns_ref).await {
+                Ok(()) => ok_response(200, &WireEmptyBody {}, request_id),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::UpsertDocuments(namespace) => {
+            let parsed: UpsertDocumentsBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            if parsed
+                .documents
+                .iter()
+                .any(|doc| doc.vector.iter().any(|value| !value.is_finite()))
+            {
+                return route_error_response(
+                    route_invalid("Vector values must be finite"),
+                    request_id,
+                );
+            }
+            let count = parsed.documents.len();
+            let documents = parsed
+                .documents
+                .into_iter()
+                .map(|doc| Document {
+                    key: doc.key,
+                    vector: doc.vector,
+                    metadata: doc.metadata,
+                    text: doc.text,
+                })
+                .collect();
+            let ns_ref = namespace_ref(namespace);
+            match native
+                .upsert(
+                    &principal,
+                    NativeUpsertRequest {
+                        namespace: ns_ref,
+                        documents,
+                        idempotency_key: idempotency_key.map(str::to_owned),
+                    },
+                )
+                .await
+            {
+                Ok(()) => ok_response(200, &WireUpsertBody { upserted: count }, request_id),
+                Err(error) => native_error_response(error, request_id, true),
+            }
+        }
+        NativeRoute::DeleteDocuments(namespace) => {
+            let parsed: DeleteDocumentsBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let count = parsed.keys.len();
+            let ns_ref = namespace_ref(namespace);
+            match native
+                .delete(
+                    &principal,
+                    NativeDeleteRequest {
+                        namespace: ns_ref,
+                        keys: parsed.keys,
+                        idempotency_key: idempotency_key.map(str::to_owned),
+                    },
+                )
+                .await
+            {
+                Ok(()) => ok_response(200, &WireDeleteBody { deleted: count }, request_id),
+                Err(error) => native_error_response(error, request_id, true),
+            }
+        }
+        NativeRoute::FetchDocuments(namespace) => {
+            let parsed: FetchDocumentsBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let ns_ref = namespace_ref(namespace);
+            let include_vector = parsed.include_vector;
+            let include_metadata = parsed.include_metadata;
+            let include_text = parsed.include_text;
+            match native
+                .get(
+                    &principal,
+                    NativeGetRequest {
+                        namespace: ns_ref,
+                        keys: parsed.keys,
+                        include_vector,
+                        include_metadata,
+                        include_text,
+                    },
+                )
+                .await
+            {
+                Ok(documents) => {
+                    let wire_docs: Vec<WireFetchedDocument> = documents
+                        .into_iter()
+                        .map(|doc| WireFetchedDocument {
+                            key: doc.key,
+                            vector: include_vector.then_some(doc.vector),
+                            metadata: include_metadata.then_some(doc.metadata),
+                            text: if include_text { doc.text } else { None },
+                        })
+                        .collect();
+                    ok_response(
+                        200,
+                        &WireFetchDocumentsBody {
+                            documents: wire_docs,
+                        },
+                        request_id,
+                    )
+                }
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::QueryNamespace(namespace) => {
+            let parsed: QueryBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let consistency = match parse_wire_consistency(
+                parsed.consistency,
+                parsed.max_staleness_ms,
+                native.limits().default_eventual_max_staleness_ms,
+            ) {
+                Ok(consistency) => consistency,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let ns_ref = namespace_ref(namespace);
+            let built = match build_query_item(ns_ref, parsed, &request_id) {
+                Ok(built) => built,
+                Err(response) => return response,
+            };
+            match native
+                .query_with_options(
+                    &principal,
+                    built.request,
+                    NativeQueryOptions {
+                        text_fields: built.text_fields,
+                        consistency,
+                        facets: built.facets,
+                    },
+                )
+                .await
+            {
+                Ok(resp) => ok_response(200, &wire_query_body(resp), request_id),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::QueryBatchNamespace(namespace) => {
+            let parsed: QueryBatchBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let max_query_batch = native.limits().max_query_batch;
+            if !(1..=max_query_batch).contains(&parsed.queries.len()) {
+                return route_error_response(
+                    route_invalid(format!(
+                        "Batch queries must contain between 1 and {max_query_batch} items"
+                    )),
+                    request_id,
+                );
+            }
+            let consistency = match parse_wire_consistency(
+                parsed.consistency,
+                parsed.max_staleness_ms,
+                native.limits().default_eventual_max_staleness_ms,
+            ) {
+                Ok(consistency) => consistency,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let ns_ref = namespace_ref(namespace);
+            let mut items = Vec::with_capacity(parsed.queries.len());
+            for item in parsed.queries {
+                if item.consistency.is_some() || item.max_staleness_ms.is_some() {
+                    return route_error_response(
+                        route_invalid("Batch item must inherit top-level consistency"),
+                        request_id,
+                    );
+                }
+                let built = match build_query_item(ns_ref.clone(), item, &request_id) {
+                    Ok(built) => built,
+                    Err(response) => return response,
+                };
+                items.push(NativeQueryBatchItem {
+                    request: built.request,
+                    text_fields: built.text_fields,
+                    facets: built.facets,
+                });
+            }
+            match native
+                .query_batch(&principal, &ns_ref, items, consistency)
+                .await
+            {
+                Ok(batch) => ok_response(
+                    200,
+                    &WireQueryBatchBody {
+                        consistency: WireConsistency::from(batch.consistency),
+                        snapshot_age_ms: batch.snapshot_age_ms,
+                        results: batch.results.into_iter().map(wire_query_body).collect(),
+                    },
+                    request_id,
+                ),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::UpsertMemories(namespace) => {
+            let parsed: UpsertMemoriesBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let memories = parsed
+                .memories
+                .into_iter()
+                .map(memory_input_from_body)
+                .collect();
+            let memory_api = MemoryApi::from_native(native);
+            match memory_api
+                .upsert_memories(
+                    &principal,
+                    MemoryUpsertRequest {
+                        namespace: namespace_ref(namespace),
+                        memories,
+                        idempotency_key: idempotency_key.map(str::to_owned),
+                    },
+                )
+                .await
+            {
+                Ok(upserted) => ok_response(200, &WireUpsertBody { upserted }, request_id),
+                Err(error) => native_error_response(error, request_id, true),
+            }
+        }
+        NativeRoute::RecallMemories(namespace) => {
+            let parsed: RecallMemoriesBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            if parsed
+                .query_vector
+                .as_ref()
+                .is_some_and(|vector| vector.iter().any(|value| !value.is_finite()))
+            {
+                return route_error_response(
+                    route_invalid("Query vector values must be finite"),
+                    request_id,
+                );
+            }
+            let limits = native.limits();
+            let consistency = match parse_wire_consistency(
+                parsed.consistency,
+                parsed.max_staleness_ms,
+                limits.default_eventual_max_staleness_ms,
+            ) {
+                Ok(consistency) => consistency,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let filter = match parsed
+                .filter
+                .as_ref()
+                .map(super::s3vectors::parse_filter_value)
+                .transpose()
+            {
+                Ok(filter) => filter,
+                Err(failure) => {
+                    return wire_error(failure.status, failure.code, failure.message, request_id);
+                }
+            };
+            let fusion = match parsed.fusion {
+                Some(WireFusion::Rrf { k }) => FusionStrategy::Rrf { k },
+                Some(WireFusion::Linear { alpha }) => FusionStrategy::Linear { alpha },
+                None => FusionStrategy::default(),
+            };
+            let memory_api = MemoryApi::from_native(native);
+            match memory_api
+                .recall_memories(
+                    &principal,
+                    MemoryRecallRequest {
+                        namespace: namespace_ref(namespace),
+                        agent_id: parsed.agent_id,
+                        user_id: parsed.user_id,
+                        session_id: parsed.session_id,
+                        mode: parsed.mode.map(NativeQueryMode::from),
+                        query_vector: parsed.query_vector,
+                        text_query: parsed.text_query,
+                        text_fields: parsed.text_fields,
+                        top_k: parsed.top_k.unwrap_or(limits.default_episodic_top_k),
+                        pinned_limit: parsed.pinned_limit.unwrap_or(limits.default_pinned_limit),
+                        as_of_ms: parsed.as_of_ms,
+                        half_life_ms: parsed.half_life_ms,
+                        filter,
+                        fusion,
+                        consistency,
+                        include_vector: parsed.include_vector,
+                        include_metadata: parsed.include_metadata,
+                    },
+                )
+                .await
+            {
+                Ok(resp) => ok_response(200, &wire_recall_body(resp), request_id),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::SupersedeMemory(namespace) => {
+            let parsed: SupersedeMemoryBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let memory_api = MemoryApi::from_native(native);
+            match memory_api
+                .supersede_memory(
+                    &principal,
+                    MemorySupersedeRequest {
+                        namespace: namespace_ref(namespace),
+                        target_id: parsed.target_id,
+                        replacement: memory_input_from_body(parsed.replacement),
+                        invalidated_at_ms: parsed.invalidated_at_ms,
+                        idempotency_key: idempotency_key.map(str::to_owned),
+                    },
+                )
+                .await
+            {
+                Ok(resp) => ok_response(
+                    200,
+                    &WireSupersedeMemoryResponse {
+                        superseded_id: resp.superseded_id,
+                        replacement_id: resp.replacement_id,
+                        invalidated_at_ms: resp.invalidated_at_ms,
+                    },
+                    request_id,
+                ),
+                Err(error) => native_error_response(error, request_id, true),
+            }
+        }
+        NativeRoute::FetchMemories(namespace) => {
+            let parsed: FetchMemoriesBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let memory_api = MemoryApi::from_native(native);
+            match memory_api
+                .fetch_memories(
+                    &principal,
+                    MemoryFetchRequest {
+                        namespace: namespace_ref(namespace),
+                        ids: parsed.ids,
+                        include_vector: parsed.include_vector,
+                        include_metadata: parsed.include_metadata,
+                    },
+                )
+                .await
+            {
+                Ok(memories) => ok_response(
+                    200,
+                    &WireFetchMemoriesResponse {
+                        memories: memories.into_iter().map(wire_memory_record).collect(),
+                    },
+                    request_id,
+                ),
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::DeleteMemories(namespace) => {
+            let parsed: DeleteMemoriesBody = match parse_strict_json(body) {
+                Ok(parsed) => parsed,
+                Err(failure) => return route_error_response(failure, request_id),
+            };
+            let deleted = parsed.ids.len();
+            let memory_api = MemoryApi::from_native(native);
+            match memory_api
+                .delete_memories(
+                    &principal,
+                    MemoryDeleteRequest {
+                        namespace: namespace_ref(namespace),
+                        ids: parsed.ids,
+                        idempotency_key: idempotency_key.map(str::to_owned),
+                    },
+                )
+                .await
+            {
+                Ok(()) => ok_response(200, &WireDeleteBody { deleted }, request_id),
+                Err(error) => native_error_response(error, request_id, true),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_error_response_separates_capacity_429_from_storage_dependency_503() {
+        let cap = native_error_response(
+            Error::Capacity("CPU operations".into()),
+            "req-cap".into(),
+            false,
+        );
+        assert_eq!(cap.status, 429);
+        assert_eq!(cap.error_code, Some("TooManyRequestsException"));
+
+        let storage = native_error_response(
+            Error::ObjectStorage {
+                category: "throttled",
+                source: object_store::Error::Generic {
+                    store: "test",
+                    source: Box::new(std::io::Error::other("slow down")),
+                },
+            },
+            "req-s3".into(),
+            false,
+        );
+        assert_eq!(storage.status, 503);
+        assert_eq!(storage.error_code, Some("ServiceUnavailableException"));
+    }
+
+    #[test]
+    fn route_and_consistency_respect_custom_native_api_limits() {
+        let limits = NativeApiLimits {
+            default_list_namespaces_limit: 12,
+            max_list_namespaces_limit: 20,
+            default_eventual_max_staleness_ms: 4_500,
+            ..NativeApiLimits::default()
+        };
+        let uri_default: axum::http::Uri = "/v1/namespaces".parse().unwrap();
+        let Ok(NativeRoute::ListNamespaces { max_results, .. }) =
+            parse_native_route(&Method::GET, &uri_default, limits)
+        else {
+            panic!("expected ListNamespaces route");
+        };
+        assert_eq!(max_results, 12);
+
+        let uri_over: axum::http::Uri = "/v1/namespaces?max_results=21".parse().unwrap();
+        assert!(parse_native_route(&Method::GET, &uri_over, limits).is_err());
+
+        assert_eq!(
+            parse_wire_consistency(
+                Some(WireConsistency::Eventual),
+                None,
+                limits.default_eventual_max_staleness_ms,
+            )
+            .ok(),
+            Some(ReadConsistency::Eventual {
+                max_staleness_ms: 4_500
+            })
+        );
+    }
+
+    #[test]
+    fn create_namespace_body_accepts_optional_shard_count_and_emits_shard_hint() {
+        let with_shards: CreateNamespaceBody =
+            parse_strict_json(br#"{"vector":{"dimension":8,"metric":"cosine"},"shard_count":16}"#)
+                .ok()
+                .expect("parse with shard_count");
+        assert_eq!(with_shards.shard_count, Some(16));
+
+        let default_shards: CreateNamespaceBody =
+            parse_strict_json(br#"{"vector":{"dimension":8,"metric":"euclidean"}}"#)
+                .ok()
+                .expect("parse default shard_count");
+        assert_eq!(default_shards.shard_count, None);
+
+        let principal = Principal::local("tenant-a".into()).unwrap();
+        let route = NativeRoute::QueryNamespace("ns-1".into());
+        assert_eq!(
+            shard_hint_for_route(&principal, &route).as_deref(),
+            Some("tenant-a:ns-1")
+        );
+    }
+
+    #[test]
+    fn resolve_shard_hint_accepts_safe_hints_and_rejects_untrusted_characters_or_oversized() {
+        let principal = Principal::local("tenant-a".into()).unwrap();
+        let route = NativeRoute::QueryNamespace("ns-1".into());
+
+        let valid_cases = ["tenant-a:ns-1:index_0.main", &"a".repeat(128)];
+        for hint in valid_cases {
+            let headers = vec![("X-S3Search-Shard-Hint".to_owned(), hint.to_owned())];
+            assert_eq!(
+                resolve_shard_hint(&headers, &principal, &route).as_deref(),
+                Some(hint),
+                "expected valid hint {hint:?} to be accepted"
+            );
+        }
+
+        let rejected_cases = [
+            "",
+            "tenant-a:ns-1;evil=1",
+            "tenant-a:\"quoted\"",
+            "<script>alert(1)</script>",
+            "tenant-a ns-1",
+            "tenant-a/ns-1",
+            "tenant-a\nns-1",
+            &"a".repeat(129),
+        ];
+        for hint in rejected_cases {
+            let headers = vec![("x-s3search-shard-hint".to_owned(), hint.to_owned())];
+            assert_eq!(
+                resolve_shard_hint(&headers, &principal, &route).as_deref(),
+                Some("tenant-a:ns-1"),
+                "expected untrusted hint {hint:?} to fall back to computed route hint"
+            );
+        }
+
+        let list_route = NativeRoute::ListNamespaces {
+            prefix: None,
+            max_results: 10,
+            next_token: None,
+        };
+        let bad_headers = vec![("x-s3search-shard-hint".to_owned(), "bad;hint".to_owned())];
+        assert_eq!(
+            resolve_shard_hint(&bad_headers, &principal, &list_route),
+            None
+        );
+    }
+}

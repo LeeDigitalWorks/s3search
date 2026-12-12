@@ -1,0 +1,1620 @@
+//! Restricted S3 Vectors REST/JSON profile; authentication belongs to the caller.
+pub mod auth;
+pub mod directory;
+mod fifo_put_trace;
+pub(crate) mod group_commit;
+pub mod http;
+pub mod memory;
+pub mod native;
+pub mod native_http;
+pub use directory::{TenantDirectoryCursor, TenantDirectoryPage, TenantRoster};
+pub use memory::MemoryApi;
+pub use native::NativeApi;
+pub mod resolver;
+pub use resolver::{
+    CachedTenantResolver, LookupError, LookupResult, TenantContext, TenantResolver,
+};
+mod s3vectors;
+mod sharded;
+mod write_admission;
+pub mod writer_routes;
+use crate::{
+    Error,
+    catalog::{Catalog, CatalogError, IndexRecord},
+    engine::{Engine, Principal},
+    model::{IndexId, MAX_BATCH_BYTES, Mutation, Snapshot, WriterToken},
+    query,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Semaphore;
+pub(crate) use write_admission::{DEFAULT_INDEX_WRITE_WAIT_MS, MAX_INDEX_WRITE_WAIT_MS};
+pub use writer_routes::{
+    PlacementAssignment, PlacementSnapshot, PlacementSource, PlacementUpdate, RouteAuthority,
+    WriterMtlsConfig, WriterRoutes,
+};
+use zeroize::Zeroizing;
+
+pub(super) const PAGE_TTL: Duration = Duration::from_secs(60);
+// The token deadline starts before selecting its cut. Compaction can retire
+// that cut immediately afterwards; account for the supported 30s clock skew.
+const _: () = assert!(PAGE_TTL.as_millis() + 30_000 < s3v_proto::RECLAIM_GRACE_MS as u128);
+pub(super) const MAX_PAGE_TOKEN_BYTES: usize = 4096;
+const MAX_PAGE_TOKEN_UNCOMPRESSED_BYTES: usize = 256 * 1024;
+pub const MAX_PUT_VECTORS_COUNT: usize = 500;
+pub const MAX_DELETE_VECTORS_COUNT: usize = 500;
+pub const MAX_PUT_VECTORS_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CACHED_INDEX_RECORDS: usize = 1024;
+const MAX_CACHED_GLOBAL_TREES: usize = 256;
+const GLOBAL_TREE_CACHE_TTL: Duration = Duration::from_secs(60);
+type HmacSha256 = Hmac<Sha256>;
+type GlobalTreeCacheValue = (
+    tokio::time::Instant,
+    Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
+);
+type GlobalTreeInflightMap =
+    std::sync::Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
+#[derive(Default)]
+struct IndexRecordCache {
+    records: HashMap<(String, String, String), IndexRecord>,
+    order: VecDeque<(String, String, String)>,
+}
+
+impl IndexRecordCache {
+    fn get(&self, key: &(String, String, String)) -> Option<IndexRecord> {
+        self.records.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: (String, String, String), record: IndexRecord) {
+        if let Some(existing) = self.records.get_mut(&key) {
+            *existing = record;
+            return;
+        }
+        while self.records.len() >= MAX_CACHED_INDEX_RECORDS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.records.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.records.insert(key, record);
+    }
+
+    fn invalidate(&mut self, tenant: &str, bucket: &str, name: &str) -> Option<IndexRecord> {
+        let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        let removed = self.records.remove(&key);
+        if removed.is_some() {
+            self.order.retain(|entry| entry != &key);
+        }
+        removed
+    }
+
+    fn invalidate_bucket(&mut self, tenant: &str, bucket: &str) -> Vec<IndexRecord> {
+        let mut removed = Vec::new();
+        self.records.retain(|(t, b, _), record| {
+            if t == tenant && b == bucket {
+                removed.push(record.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.order.retain(|(t, b, _)| !(t == tenant && b == bucket));
+        removed
+    }
+
+    fn invalidate_tenant(&mut self, tenant: &str) {
+        self.records.retain(|(t, _, _), _| t != tenant);
+        self.order.retain(|(t, _, _)| t != tenant);
+    }
+}
+
+pub struct ApiConfig {
+    pub region: String,
+    pub account_id: String,
+    pub writer_owner: String,
+}
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: Value,
+    pub error_code: Option<&'static str>,
+    pub request_id: String,
+    pub resource_id: Option<String>,
+    pub retry_after_ms: Option<u64>,
+}
+pub struct Api {
+    writer_routes: Option<Arc<WriterRoutes>>,
+    pub(super) admission: Option<Arc<crate::admission::LocalAdmission>>,
+    pub(super) engine: Arc<Engine>,
+    pub(super) catalog: Arc<dyn Catalog>,
+    index_cache: RwLock<IndexRecordCache>,
+    global_tree_cache: std::sync::Mutex<lru::LruCache<(String, String), GlobalTreeCacheValue>>,
+    global_tree_inflight: GlobalTreeInflightMap,
+    pub(super) config: ApiConfig,
+    operations: Semaphore,
+    writes: write_admission::WriteAdmission,
+    group_queue: Option<group_commit::GroupQueue>,
+    usage_meter: Option<Arc<crate::metering::UsageMeter>>,
+    pub(super) default_index_shards: usize,
+    pub(super) global_tree_shard_probes: usize,
+    page_token_key: Zeroizing<[u8; 32]>,
+    clock_epoch_ms: u64,
+    clock_start: tokio::time::Instant,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PageTokenPayload {
+    pub(super) v: u8,
+    pub(super) t: String,
+    pub(super) i: String,
+    pub(super) d: bool,
+    pub(super) m: bool,
+    pub(super) r: usize,
+    pub(super) e: u64,
+    pub(super) k: String,
+    pub(super) c: Snapshot,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) sharded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) segment_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) segment_index: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Failure {
+    pub(super) status: u16,
+    pub(super) code: &'static str,
+    pub(super) message: &'static str,
+}
+pub(super) type ApiResult<T> = std::result::Result<T, Failure>;
+pub(super) fn invalid(message: &'static str) -> Failure {
+    Failure {
+        status: 400,
+        code: "ValidationException",
+        message,
+    }
+}
+pub(super) fn unavailable() -> Failure {
+    Failure {
+        status: 503,
+        code: "ServiceUnavailableException",
+        message: "Service temporarily unavailable",
+    }
+}
+
+fn report_read_unavailable(
+    operation: &str,
+    request_id: &str,
+    stage: &'static str,
+    reason: &'static str,
+) {
+    if matches!(operation, "GetVectors" | "QueryVectors") {
+        crate::observability::emit_operational_log(
+            "warn",
+            "read_unavailable",
+            "read request unavailable",
+            json!({
+                "operation": operation,
+                "request_id": request_id,
+                "stage": stage,
+                "reason": reason,
+            }),
+        );
+    }
+}
+
+pub(super) fn read_failure(
+    operation: &str,
+    request_id: &str,
+    stage: &'static str,
+    error: Error,
+) -> Failure {
+    let reason = match &error {
+        Error::Capacity(reason) => crate::metrics::capacity_resource(reason),
+        Error::LeaseExpired => "lease_expired",
+        Error::ObjectStorage { .. } => "object_storage",
+        _ => "dependency",
+    };
+    let failure = Failure::from(error);
+    if failure.status == 503 {
+        report_read_unavailable(operation, request_id, stage, reason);
+    }
+    failure
+}
+
+pub(super) fn read_catalog_failure(
+    operation: &str,
+    request_id: &str,
+    stage: &'static str,
+    failure: Failure,
+) -> Failure {
+    if failure.status == 503 {
+        report_read_unavailable(operation, request_id, stage, "catalog_dependency");
+    }
+    failure
+}
+
+fn write_failure(engine: &Engine, stage: &'static str, error: Error) -> Failure {
+    // Capture the first integrity failure per process without logging
+    // request data or turning error strings into metric labels.
+    if let Error::Corrupt(reason) = &error {
+        static FIRST_INTEGRITY_ERROR: std::sync::Once = std::sync::Once::new();
+        FIRST_INTEGRITY_ERROR.call_once(|| {
+            crate::observability::emit_operational_log(
+                "error",
+                "write_integrity_error",
+                "integrity verification failed during write",
+                serde_json::json!({
+                    "stage": stage,
+                    "reason_sha256": crate::engine::hex_digest(reason.as_bytes()),
+                }),
+            );
+        });
+    }
+    if matches!(
+        error,
+        Error::Capacity(_)
+            | Error::LeaseExpired
+            | Error::Dependency(_)
+            | Error::ObjectStorage { .. }
+    ) {
+        engine
+            .metrics()
+            .observe_api_write_unavailable(stage, Some(&error));
+    }
+    #[cfg(feature = "lexical-search")]
+    if matches!(error, Error::TextIndex { .. }) {
+        engine
+            .metrics()
+            .observe_api_write_unavailable(stage, Some(&error));
+    }
+    error.into()
+}
+
+fn write_rejection(engine: &Engine, reason: &'static str) -> Failure {
+    engine.metrics().observe_index_write_rejection(reason);
+    Failure {
+        status: 429,
+        code: "TooManyRequestsException",
+        message: "Too many concurrent writes to this index",
+    }
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Invalid(_) => invalid("Invalid vector request"),
+            Error::Unsupported(message) => Self {
+                status: 501,
+                code: "NotImplementedException",
+                message,
+            },
+            Error::QuotaExceeded(_) => Self {
+                status: 400,
+                code: "ServiceQuotaExceededException",
+                message: "Durable quota exceeded",
+            },
+            Error::PolicyDenied => Self {
+                status: 403,
+                code: "AccessDeniedException",
+                message: "Tenant policy denies this mutation",
+            },
+            Error::RecoveryProtected => Self {
+                status: 409,
+                code: "ConflictException",
+                message: "Resource is retained by a recovery point",
+            },
+            Error::Unauthorized => Self {
+                status: 403,
+                code: "AccessDeniedException",
+                message: "Access denied",
+            },
+            Error::NotFound => Self {
+                status: 404,
+                code: "NotFoundException",
+                message: "Resource not found",
+            },
+            Error::AlreadyExists
+            | Error::IdempotencyConflict
+            | Error::GenerationConflict
+            | Error::Fenced => Self {
+                status: 409,
+                code: "ConflictException",
+                message: "Resource or writer conflict",
+            },
+            Error::UnknownOutcome => Self {
+                status: 408,
+                code: "RequestTimeoutException",
+                message: "Request outcome unknown; reconcile current state before retrying",
+            },
+            Error::LeaseExpired
+            | Error::Dependency(_)
+            | Error::ObjectStorage { .. }
+            | Error::Capacity(_) => unavailable(),
+            #[cfg(feature = "lexical-search")]
+            Error::TextIndex { .. } => unavailable(),
+            Error::Corrupt(_) | Error::Json(_) => Self {
+                status: 500,
+                code: "InternalServerException",
+                message: "Committed state could not be verified",
+            },
+        }
+    }
+}
+impl From<CatalogError> for Failure {
+    fn from(error: CatalogError) -> Self {
+        match error {
+            CatalogError::Invalid(_) | CatalogError::StalePage | CatalogError::Unsupported => {
+                invalid("Invalid or unsupported catalog request or pagination token")
+            }
+            CatalogError::NotFound => Self {
+                status: 404,
+                code: "NotFoundException",
+                message: "Resource not found",
+            },
+            CatalogError::Conflict => Self {
+                status: 409,
+                code: "ConflictException",
+                message: "Resource already exists or conflicts",
+            },
+            CatalogError::PolicyDenied => Self {
+                status: 403,
+                code: "AccessDeniedException",
+                message: "Tenant policy denies catalog growth",
+            },
+            CatalogError::QuotaExceeded(_) => Self {
+                status: 400,
+                code: "ServiceQuotaExceededException",
+                message: "Durable catalog quota exceeded",
+            },
+            CatalogError::Capacity => Self {
+                status: 400,
+                code: "ServiceQuotaExceededException",
+                message: "Catalog capacity exceeded",
+            },
+            CatalogError::UnknownOutcome => Self {
+                status: 408,
+                code: "RequestTimeoutException",
+                message: "Catalog write outcome unknown; reconcile resource incarnation",
+            },
+            CatalogError::Dependency(_) => unavailable(),
+            CatalogError::Corrupt => Self {
+                status: 500,
+                code: "InternalServerException",
+                message: "Catalog state could not be verified",
+            },
+        }
+    }
+}
+impl Api {
+    pub fn with_admission(mut self, admission: Arc<crate::admission::LocalAdmission>) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+    /// Admission is local and occurs only after transport authentication. The permit spans dispatch.
+    pub async fn dispatch_authenticated(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        operation: &str,
+        body: &[u8],
+        guard: Option<&str>,
+    ) -> ApiResponse {
+        self.dispatch_authenticated_with_id(
+            principal,
+            credential,
+            operation,
+            body,
+            guard,
+            None,
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_authenticated_with_id(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        operation: &str,
+        body: &[u8],
+        guard: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_id: String,
+    ) -> ApiResponse {
+        let _permit = match self.admit_operation(principal, credential, operation) {
+            Ok(permit) => permit,
+            Err(error) => return admission_response(error, request_id),
+        };
+        fifo_put_trace::mark("api_admitted");
+        self.dispatch_with_id(
+            principal,
+            operation,
+            body,
+            guard,
+            idempotency_key,
+            request_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_authenticated_wire_with_id(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        operation: &str,
+        body: &[u8],
+        guard: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_id: String,
+    ) -> http::WireResponse {
+        let _permit = match self.admit_operation(principal, credential, operation) {
+            Ok(permit) => permit,
+            Err(error) => return admission_response(error, request_id).into(),
+        };
+        fifo_put_trace::mark("api_admitted");
+        let operation = operation.strip_prefix('/').unwrap_or(operation);
+        if crate::read_trace::request_enabled(operation) {
+            return crate::read_trace::request(
+                operation,
+                Box::pin(self.dispatch_inner(
+                    principal,
+                    operation,
+                    body,
+                    guard,
+                    idempotency_key,
+                    request_id,
+                )),
+            )
+            .await
+            .into();
+        }
+        let result = self
+            .dispatch_inner_result(
+                principal,
+                operation,
+                body,
+                guard,
+                idempotency_key,
+                &request_id,
+            )
+            .await;
+        match result {
+            Ok((body, resource_id)) => match serde_json::to_vec(&body) {
+                Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => http::WireResponse {
+                    status: 200,
+                    body: Bytes::from(bytes),
+                    error_code: None,
+                    request_id,
+                    resource_id,
+                    retry_after_ms: None,
+                },
+                _ => {
+                    let failure =
+                        invalid("Response exceeds 1 MiB; request fewer vectors or fields");
+                    http::wire_error(failure.status, failure.code, failure.message, request_id)
+                }
+            },
+            Err(failure) => {
+                http::wire_error(failure.status, failure.code, failure.message, request_id)
+            }
+        }
+    }
+
+    fn admit_operation(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        operation: &str,
+    ) -> std::result::Result<
+        Option<crate::admission::AdmissionPermit>,
+        crate::admission::AdmissionError,
+    > {
+        self.admit_budget(principal, credential, operation_budget(operation))
+    }
+
+    pub(super) fn admit_budget(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        class: crate::policy::BudgetClass,
+    ) -> std::result::Result<
+        Option<crate::admission::AdmissionPermit>,
+        crate::admission::AdmissionError,
+    > {
+        let Some(admission) = &self.admission else {
+            return Ok(None);
+        };
+        let start = std::time::Instant::now();
+        let result = admission.admit(principal.tenant(), Some(credential), class, 1);
+        self.metrics().observe_admission(&result, start.elapsed());
+        result.map(Some)
+    }
+
+    /// Evicts tenant-resident index, snapshot, checkpoint, and lexical caches.
+    pub fn evict_tenant_cache(&self, tenant: &str) -> usize {
+        self.index_cache
+            .write()
+            .expect("index cache lock")
+            .invalidate_tenant(tenant);
+        {
+            let mut trees = self
+                .global_tree_cache
+                .lock()
+                .expect("global tree cache lock");
+            let keys: Vec<(String, String)> = trees
+                .iter()
+                .filter(|((t, _), _)| t == tenant)
+                .map(|((t, idx), _)| (t.clone(), idx.clone()))
+                .collect();
+            for key in keys {
+                trees.pop(&key);
+            }
+        }
+        self.engine.evict_tenant_cache(tenant)
+    }
+    pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
+        self.engine.metrics()
+    }
+
+    /// Resolves the [`IndexId`] for a tenant's logical `(bucket, index)` pair.
+    pub async fn index_id(&self, tenant: &str, bucket: &str, name: &str) -> crate::Result<IndexId> {
+        self.catalog
+            .get_index(tenant, bucket, name)
+            .await
+            .map(|record| record.id)
+            .map_err(|err| match err {
+                CatalogError::NotFound => Error::NotFound,
+                CatalogError::Invalid(msg) => Error::Invalid(msg),
+                CatalogError::PolicyDenied => Error::PolicyDenied,
+                _ => Error::Dependency("catalog lookup failed".into()),
+            })
+    }
+    pub fn new(
+        engine: Arc<Engine>,
+        catalog: Arc<dyn Catalog>,
+        config: ApiConfig,
+    ) -> crate::Result<Self> {
+        if config.region.is_empty()
+            || config.region.len() > 32
+            || !config
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || config.account_id.len() != 12
+            || !config.account_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::Invalid(
+                "API requires a valid region and twelve-digit account ID".into(),
+            ));
+        }
+        query::validate_request_id(&config.writer_owner)?;
+        let mut page_token_key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *page_token_key)
+            .map_err(|_| Error::Dependency("cryptographic entropy unavailable".into()))?;
+        let clock_epoch_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::Dependency("system clock unavailable".into()))?
+                .as_millis(),
+        )
+        .map_err(|_| Error::Dependency("system clock overflow".into()))?;
+        Ok(Self {
+            engine,
+            admission: None,
+            writer_routes: None,
+            catalog,
+            index_cache: RwLock::default(),
+            global_tree_cache: std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CACHED_GLOBAL_TREES)
+                    .expect("global tree cache capacity is positive"),
+            )),
+            global_tree_inflight: std::sync::Mutex::default(),
+            config,
+            operations: Semaphore::new(http::DEFAULT_REQUESTS),
+            writes: write_admission::WriteAdmission::default(),
+            group_queue: None,
+            usage_meter: None,
+            default_index_shards: 1,
+            global_tree_shard_probes: 8,
+            page_token_key,
+            clock_epoch_ms,
+            clock_start: tokio::time::Instant::now(),
+        })
+    }
+
+    /// Configures a shared HMAC key across API instances for stateless `ListVectors` cursors.
+    pub fn with_page_token_key(mut self, key: [u8; 32]) -> Self {
+        self.page_token_key = Zeroizing::new(key);
+        self
+    }
+
+    /// Configures the default shard count for newly created logical indexes (`1..=128`).
+    pub fn with_default_index_shards(mut self, shards: usize) -> crate::Result<Self> {
+        if !(1..=s3v_format::MAX_LOGICAL_SHARDS).contains(&shards) {
+            return Err(Error::Invalid(format!(
+                "default_index_shards must be 1..={}",
+                s3v_format::MAX_LOGICAL_SHARDS
+            )));
+        }
+        self.default_index_shards = shards;
+        Ok(self)
+    }
+
+    pub fn default_index_shards(&self) -> usize {
+        self.default_index_shards
+    }
+
+    /// Configures how many coarse-routed shards to probe when a Global Read Tree is present (`1..=128`).
+    pub fn with_global_tree_shard_probes(mut self, probes: usize) -> Self {
+        self.global_tree_shard_probes = probes.clamp(1, s3v_format::MAX_LOGICAL_SHARDS);
+        self
+    }
+
+    pub fn global_tree_shard_probes(&self) -> usize {
+        self.global_tree_shard_probes
+    }
+
+    pub fn with_usage_meter(mut self, meter: Arc<crate::metering::UsageMeter>) -> Self {
+        self.usage_meter = Some(meter);
+        self
+    }
+
+    pub fn usage_meter(&self) -> Option<&Arc<crate::metering::UsageMeter>> {
+        self.usage_meter.as_ref()
+    }
+
+    pub(super) fn record_usage(&self, event: crate::metering::UsageEvent) {
+        if let Some(meter) = &self.usage_meter {
+            meter.record(event);
+        }
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        let elapsed = u64::try_from(self.clock_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.clock_epoch_ms.saturating_add(elapsed)
+    }
+
+    pub fn with_operation_limit(mut self, limit: usize) -> Self {
+        self.operations = Semaphore::new(limit);
+        self
+    }
+
+    pub fn with_writer_routes(mut self, routes: Arc<WriterRoutes>) -> Self {
+        self.writer_routes = Some(routes);
+        self
+    }
+
+    /// Collect validated same-index puts for one durable publication, capped at four members.
+    pub fn with_group_commit_queue(self, wait: Duration, bytes: usize) -> Self {
+        self.with_opportunistic_group_commit_queue(wait, bytes, Duration::ZERO)
+    }
+
+    /// Publish a lone available put immediately. With a positive fill, give compatible
+    /// concurrent puts until the oldest put's deadline or a byte, mutation or member
+    /// limit before publishing. A zero fill publishes the eligible backlog immediately.
+    pub fn with_opportunistic_group_commit_queue(
+        mut self,
+        wait: Duration,
+        bytes: usize,
+        idle_fill: Duration,
+    ) -> Self {
+        self.group_queue =
+            (!wait.is_zero()).then(|| group_commit::GroupQueue::new(wait, bytes, idle_fill));
+        self
+    }
+
+    /// Select the maximum physical publication width for an enabled FIFO.
+    pub fn with_group_commit_members(mut self, members: usize) -> crate::Result<Self> {
+        if !(1..=s3v_format::queued_group::MAX_MANIFEST_MEMBERS).contains(&members) {
+            return Err(Error::Invalid(
+                "queued group member limit is out of range".into(),
+            ));
+        }
+        if let Some(queue) = &mut self.group_queue {
+            queue.set_max_members(members);
+        }
+        Ok(self)
+    }
+
+    pub(crate) const DEFAULT_GROUP_COMMIT_INDEX_WAITERS: usize =
+        group_commit::GroupQueue::DEFAULT_INDEX_WAITERS;
+    pub(crate) const MAX_GROUP_COMMIT_INDEX_WAITERS: usize =
+        group_commit::GroupQueue::MAX_INDEX_WAITERS;
+    pub(crate) const DEFAULT_GROUP_COMMIT_POD_WRITES: usize =
+        group_commit::GroupQueue::DEFAULT_POD_WRITES;
+    pub(crate) const MAX_GROUP_COMMIT_POD_WRITES: usize = group_commit::GroupQueue::MAX_POD_WRITES;
+
+    pub fn with_group_commit_capacity(
+        mut self,
+        max_index_waiters: usize,
+        max_pod_writes: usize,
+    ) -> crate::Result<Self> {
+        if !(1..=Self::MAX_GROUP_COMMIT_INDEX_WAITERS).contains(&max_index_waiters)
+            || !(1..=Self::MAX_GROUP_COMMIT_POD_WRITES).contains(&max_pod_writes)
+        {
+            return Err(Error::Invalid(
+                "queued group capacity limits are out of range".into(),
+            ));
+        }
+        if let Some(queue) = &mut self.group_queue {
+            queue.set_capacity(max_index_waiters, max_pod_writes);
+        }
+        Ok(self)
+    }
+
+    pub(crate) async fn drain_group_publishers(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> crate::Result<()> {
+        if let Some(queue) = &self.group_queue {
+            queue.drain(deadline).await?;
+        }
+        Ok(())
+    }
+
+    pub fn with_index_write_wait(mut self, wait: Duration) -> Self {
+        self.writes = write_admission::WriteAdmission::with_wait(wait);
+        self
+    }
+
+    pub async fn dispatch(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        body: &[u8],
+    ) -> ApiResponse {
+        self.dispatch_with_resource_guard(principal, operation, body, None)
+            .await
+    }
+    /// Optional incarnation guard must arrive from an authenticated signed header.
+    pub async fn dispatch_with_resource_guard(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        body: &[u8],
+        expected_resource_id: Option<&str>,
+    ) -> ApiResponse {
+        self.dispatch_with_id(
+            principal,
+            operation,
+            body,
+            expected_resource_id,
+            None,
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+    }
+
+    async fn dispatch_with_id(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        body: &[u8],
+        expected_resource_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_id: String,
+    ) -> ApiResponse {
+        let operation = operation.strip_prefix('/').unwrap_or(operation);
+        let run = self.dispatch_inner(
+            principal,
+            operation,
+            body,
+            expected_resource_id,
+            idempotency_key,
+            request_id,
+        );
+        if crate::read_trace::request_enabled(operation) {
+            // The task-local wrapper owns the future while it is suspended.
+            // Keep this state out of the untraced dispatch future's storage.
+            crate::read_trace::request(operation, Box::pin(run)).await
+        } else {
+            run.await
+        }
+    }
+
+    async fn dispatch_inner(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        body: &[u8],
+        expected_resource_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_id: String,
+    ) -> ApiResponse {
+        let result = self
+            .dispatch_inner_result(
+                principal,
+                operation,
+                body,
+                expected_resource_id,
+                idempotency_key,
+                &request_id,
+            )
+            .await;
+        match result {
+            Ok((body, resource_id))
+                if serde_json::to_vec(&body).is_ok_and(|bytes| bytes.len() <= MAX_BATCH_BYTES) =>
+            {
+                ApiResponse {
+                    status: 200,
+                    body,
+                    error_code: None,
+                    request_id,
+                    resource_id,
+                    retry_after_ms: None,
+                }
+            }
+            Ok(_) => Self::error_response(
+                request_id,
+                invalid("Response exceeds 1 MiB; request fewer vectors or fields"),
+            ),
+            Err(error) => Self::error_response(request_id, error),
+        }
+    }
+
+    async fn dispatch_inner_result(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        body: &[u8],
+        expected_resource_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_id: &str,
+    ) -> ApiResult<(Value, Option<String>)> {
+        let max_body_bytes = if operation == "PutVectors" {
+            MAX_PUT_VECTORS_BODY_BYTES
+        } else {
+            MAX_BATCH_BYTES
+        };
+        if body.len() > max_body_bytes {
+            return Err(invalid(if operation == "PutVectors" {
+                "Request body exceeds 20 MiB"
+            } else {
+                "Request body exceeds 1 MiB"
+            }));
+        }
+        let _permit = self.operations.try_acquire().map_err(|_| Failure {
+            status: 429,
+            code: "TooManyRequestsException",
+            message: "Request concurrency exceeded",
+        })?;
+        let StrictValue(input) = serde_json::from_slice::<StrictValue>(body)
+            .map_err(|_| invalid("Malformed JSON or duplicate object member"))?;
+        fifo_put_trace::mark("json_parsed");
+        if !input.is_object() {
+            return Err(invalid("Request body must be an object"));
+        }
+        if let Some(id) = expected_resource_id
+            && (!matches!(operation, "DeleteIndex" | "DeleteVectorBucket")
+                || uuid::Uuid::parse_str(id).is_err()
+                || id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(invalid("Invalid or unsupported resource incarnation guard"));
+        }
+        if let Some(token) = idempotency_key {
+            if !matches!(operation, "PutVectors" | "DeleteVectors") {
+                return Err(invalid(
+                    "Idempotency key is only supported on PutVectors and DeleteVectors",
+                ));
+            }
+            validate_idempotency_token(token)?;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            // Keep one operation future out of the enclosing deadline and trace frames.
+            Box::pin(self.dispatch_s3vectors(
+                principal,
+                operation,
+                &input,
+                expected_resource_id,
+                idempotency_key,
+                request_id,
+            )),
+        )
+        .await
+        .map_err(|_| Failure {
+            status: 408,
+            code: "RequestTimeoutException",
+            message: "Request deadline exceeded; write outcome may be unknown",
+        })?
+    }
+    fn error_response(request_id: String, error: Failure) -> ApiResponse {
+        ApiResponse {
+            status: error.status,
+            body: json!({"message":error.message}),
+            error_code: Some(error.code),
+            request_id,
+            resource_id: None,
+            retry_after_ms: None,
+        }
+    }
+    pub(super) async fn lookup_read_index_with_hit(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> ApiResult<(IndexRecord, bool)> {
+        let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        if let Some(cached) = self.index_cache.read().expect("index cache lock").get(&key) {
+            return Ok((cached, true));
+        }
+        let record = self.catalog.get_index(tenant, bucket, name).await?;
+        self.index_cache
+            .write()
+            .expect("index cache lock")
+            .insert(key, record.clone());
+        Ok((record, false))
+    }
+
+    pub(super) async fn lookup_read_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> ApiResult<IndexRecord> {
+        self.lookup_read_index_with_hit(tenant, bucket, name)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    pub(super) fn invalidate_cached_index(&self, tenant: &str, bucket: &str, name: &str) {
+        let removed = self
+            .index_cache
+            .write()
+            .expect("index cache lock")
+            .invalidate(tenant, bucket, name);
+        if let Some(record) = removed {
+            self.invalidate_cached_global_tree(tenant, &record.id.index);
+        }
+    }
+
+    pub(super) fn invalidate_cached_bucket(&self, tenant: &str, bucket: &str) {
+        let removed = self
+            .index_cache
+            .write()
+            .expect("index cache lock")
+            .invalidate_bucket(tenant, bucket);
+        for record in removed {
+            self.invalidate_cached_global_tree(tenant, &record.id.index);
+        }
+    }
+
+    pub(super) fn invalidate_cached_global_tree(&self, tenant: &str, logical_index: &str) {
+        let key = (tenant.to_owned(), logical_index.to_owned());
+        self.global_tree_cache
+            .lock()
+            .expect("global tree cache lock")
+            .pop(&key);
+        self.global_tree_inflight
+            .lock()
+            .expect("global tree inflight lock")
+            .remove(&key);
+    }
+
+    fn global_tree_cache_get(
+        &self,
+        key: &(String, String),
+    ) -> Option<Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self
+            .global_tree_cache
+            .lock()
+            .expect("global tree cache lock");
+        if let Some((cached_at, tree)) = guard.get(key) {
+            if now.saturating_duration_since(*cached_at) < GLOBAL_TREE_CACHE_TTL {
+                return Some(tree.clone());
+            }
+            guard.pop(key);
+        }
+        None
+    }
+
+    fn acquire_global_tree_flight(&self, key: &(String, String)) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .global_tree_inflight
+            .lock()
+            .expect("global tree inflight lock");
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.clone(), Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(super) async fn load_cached_global_tree(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+    ) -> crate::Result<Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>> {
+        let key = (tenant.to_owned(), logical_index.to_owned());
+        if let Some(hit) = self.global_tree_cache_get(&key) {
+            return Ok(hit);
+        }
+        let flight = self.acquire_global_tree_flight(&key);
+        let _flight_guard = flight.lock().await;
+        if let Some(hit) = self.global_tree_cache_get(&key) {
+            return Ok(hit);
+        }
+        let loaded =
+            crate::checkpoint::load_global_read_tree(self.engine.blobs(), tenant, logical_index)
+                .await?
+                .map(Arc::new);
+        let mut guard = self
+            .global_tree_cache
+            .lock()
+            .expect("global tree cache lock");
+        guard.put(key, (tokio::time::Instant::now(), loaded.clone()));
+        Ok(loaded)
+    }
+
+    pub(super) async fn write_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> ApiResult<IndexRecord> {
+        self.catalog
+            .get_index(tenant, bucket, name)
+            .await
+            .map_err(|error| {
+                if matches!(error, CatalogError::Dependency(_)) {
+                    self.engine
+                        .metrics()
+                        .observe_api_write_unavailable("catalog", None);
+                }
+                error.into()
+            })
+    }
+
+    pub(super) async fn write(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        put_bytes: Option<usize>,
+        fresh_server_id: bool,
+    ) -> ApiResult<()> {
+        let predecessor = self.writer_predecessor(id)?;
+        let lane = self.writes.lane(id);
+        let arrived = std::time::Instant::now();
+        if let Some(queue) = &self.group_queue {
+            return queue
+                .submit(
+                    self,
+                    lane,
+                    principal,
+                    id,
+                    group_commit::Write {
+                        _route_permit: writer_routes::WRITE_TARGET
+                            .try_with(|(_, _, permit)| permit.clone())
+                            .ok(),
+                        predecessor,
+                        id: request_id.into(),
+                        mutations,
+                        arrived,
+                        put_bytes,
+                        fresh_server_id,
+                    },
+                )
+                .await;
+        }
+        let _admission = lane
+            .enter()
+            .await
+            .map_err(|reason| write_rejection(&self.engine, reason))?;
+        group_commit::FOREGROUND_WRITE
+            .scope(self.metrics(), async {
+                if put_bytes.is_some() {
+                    self.metrics().observe_commit_wait(arrived.elapsed());
+                    self.metrics().observe_put_group(1);
+                }
+                self.commit_mutations(
+                    principal,
+                    id,
+                    predecessor.as_ref(),
+                    request_id,
+                    mutations,
+                    fresh_server_id,
+                )
+                .await
+            })
+            .await
+    }
+
+    async fn commit_mutations(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        predecessor: Option<&WriterToken>,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        fresh_server_id: bool,
+    ) -> ApiResult<()> {
+        group_commit::commit_mutations_fresh(
+            &self.engine,
+            &self.config.writer_owner,
+            predecessor,
+            principal,
+            id,
+            request_id,
+            mutations,
+            fresh_server_id,
+        )
+        .await
+        .0
+    }
+}
+pub(super) fn validate_idempotency_token(token: &str) -> ApiResult<()> {
+    if token.is_empty()
+        || token.len() > 128
+        || !token.bytes().all(|b| b.is_ascii() && !b.is_ascii_control())
+    {
+        return Err(invalid(
+            "Idempotency token must be 1..=128 printable ASCII bytes",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn resolve_caller_token<'a>(
+    header_token: Option<&'a str>,
+    input: &'a Value,
+) -> ApiResult<Option<&'a str>> {
+    let body_token = input
+        .get("clientToken")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| invalid("Invalid string field"))
+        })
+        .transpose()?;
+    if let Some(token) = body_token {
+        validate_idempotency_token(token)?;
+    }
+    match (header_token, body_token) {
+        (Some(header), Some(body)) if header != body => Err(invalid(
+            "Conflicting idempotency key header and clientToken",
+        )),
+        (Some(token), _) | (_, Some(token)) => Ok(Some(token)),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(super) fn write_request_identity(
+    id: &IndexId,
+    operation: &str,
+    caller_token: Option<&str>,
+    server_request_id: &str,
+) -> (String, bool) {
+    match caller_token {
+        Some(token) => (idempotency_write_id(id, operation, token), false),
+        None => (server_request_id.to_owned(), true),
+    }
+}
+fn idempotency_write_id(id: &IndexId, operation: &str, token: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"s3search/idempotency-write-id/v1");
+    for part in [id.tenant.as_str(), id.index.as_str(), operation, token] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // RFC 4122/9562 version 5 + variant bits; always passes validate_write_id.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let write_id = uuid::Uuid::from_bytes(bytes).to_string();
+    debug_assert!(s3v_format::layout::validate_write_id(&write_id).is_ok());
+    write_id
+}
+impl Api {
+    fn page_token_mac(&self, encoded: &str) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.page_token_key[..])
+            .expect("HMAC accepts any key length");
+        mac.update(b"s3search/list-vectors-token/v1\0");
+        mac.update(encoded.as_bytes());
+        mac
+    }
+
+    pub(super) fn encode_page_token(&self, payload: &PageTokenPayload) -> ApiResult<String> {
+        let json = serde_json::to_vec(payload).map_err(|_| unavailable())?;
+        let compressed = zstd::bulk::compress(&json, 3).map_err(|_| unavailable())?;
+        let encoded = URL_SAFE_NO_PAD.encode(&compressed);
+        let signature = self.page_token_mac(&encoded).finalize().into_bytes();
+        let sig_hex: String = signature.iter().map(|b| format!("{b:02x}")).collect();
+        let token = format!("v1.{encoded}.{sig_hex}");
+        if token.len() > MAX_PAGE_TOKEN_BYTES {
+            return Err(unavailable());
+        }
+        Ok(token)
+    }
+
+    pub(super) fn decode_page_token(&self, token: &str) -> ApiResult<PageTokenPayload> {
+        let rest = token
+            .strip_prefix("v1.")
+            .ok_or_else(|| invalid("Invalid pagination token"))?;
+        let (encoded, signature) = rest
+            .split_once('.')
+            .ok_or_else(|| invalid("Invalid pagination token"))?;
+        if encoded.is_empty()
+            || signature.len() != 64
+            || !signature
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid("Invalid pagination token"));
+        }
+        let bytes = (0..32)
+            .map(|i| {
+                u8::from_str_radix(&signature[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| invalid("Invalid token signature"))
+            })
+            .collect::<ApiResult<Vec<_>>>()?;
+        self.page_token_mac(encoded)
+            .verify_slice(&bytes)
+            .map_err(|_| invalid("Pagination token signature mismatch"))?;
+        let compressed = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| invalid("Invalid pagination token"))?;
+        let json = zstd::bulk::decompress(&compressed, MAX_PAGE_TOKEN_UNCOMPRESSED_BYTES)
+            .map_err(|_| invalid("Invalid pagination token"))?;
+        let payload: PageTokenPayload =
+            serde_json::from_slice(&json).map_err(|_| invalid("Invalid pagination token"))?;
+        if payload.v != 1 {
+            return Err(invalid("Invalid pagination token"));
+        }
+        Ok(payload)
+    }
+}
+
+// Serde's built-in recursion limit bounds nesting; reject duplicate JSON members
+// before converting into Value, including duplicates inside metadata/filter objects.
+pub(super) struct StrictValue(pub(super) Value);
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+struct StrictVisitor;
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = StrictValue;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("bounded JSON value with unique object members")
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(json!(v)))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(json!(v)))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(json!(v)))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(|n| StrictValue(Value::Number(n)))
+            .ok_or_else(|| E::custom("nonfinite number"))
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(Value::String(v.into())))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(Value::String(v)))
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(Value::Null))
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(StrictValue(Value::Null))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(StrictValue(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(StrictValue(Value::Array(values)))
+    }
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut values = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if values.contains_key(&key) {
+                return Err(de::Error::custom("duplicate JSON member"));
+            }
+            let StrictValue(value) = map.next_value()?;
+            values.insert(key, value);
+        }
+        Ok(StrictValue(Value::Object(values)))
+    }
+}
+
+fn operation_budget(operation: &str) -> crate::policy::BudgetClass {
+    use crate::policy::BudgetClass as B;
+    match operation.strip_prefix('/').unwrap_or(operation) {
+        "GetVectors"
+        | "QueryVectors"
+        | "ListVectors"
+        | "GetVectorBucket"
+        | "GetIndex"
+        | "ListVectorBuckets"
+        | "ListIndexes"
+        | "GetVectorBucketPolicy"
+        | "ListTagsForResource" => B::Query,
+        "PutVectors" => B::Write,
+        "DeleteVectors"
+        | "DeleteIndex"
+        | "DeleteVectorBucket"
+        | "DeleteVectorBucketPolicy"
+        | "UntagResource" => B::Maintenance,
+        _ => B::Admin,
+    }
+}
+pub(super) fn admission_response(
+    error: crate::admission::AdmissionError,
+    request_id: String,
+) -> ApiResponse {
+    use crate::admission::AdmissionError as A;
+    let (status, code, message, retry) = match error {
+        A::RateLimited { retry_after_ms } => (
+            429,
+            "TooManyRequestsException",
+            "Local rate budget exhausted",
+            Some(retry_after_ms),
+        ),
+        A::BudgetExhausted => (
+            429,
+            "TooManyRequestsException",
+            "Finite allocation exhausted",
+            Some(1000),
+        ),
+        A::TenantConcurrency => (
+            429,
+            "TooManyRequestsException",
+            "Tenant concurrency exhausted",
+            Some(100),
+        ),
+        A::Blocked => (
+            403,
+            "AccessDeniedException",
+            "Tenant policy blocks this operation",
+            None,
+        ),
+        A::CredentialRevoked => (403, "AccessDeniedException", "Credential revoked", None),
+        A::LeaseExpired => (
+            503,
+            "ServiceUnavailableException",
+            "Policy allocation expired",
+            Some(1000),
+        ),
+        A::UnknownTenant | A::PolicyUnavailable => (
+            503,
+            "ServiceUnavailableException",
+            "Policy allocation unavailable",
+            Some(1000),
+        ),
+        _ => (
+            503,
+            "ServiceUnavailableException",
+            "Policy allocation cannot be verified",
+            Some(1000),
+        ),
+    };
+    ApiResponse {
+        status,
+        error_code: Some(code),
+        body: json!({"message":message}),
+        resource_id: None,
+        retry_after_ms: retry,
+        request_id,
+    }
+}
+
+#[cfg(test)]
+mod query_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn centroid_page_scratch_capacity_is_service_unavailable() {
+        let failure = Failure::from(Error::Capacity(
+            "query failed: centroid page scratch".into(),
+        ));
+        assert_eq!(failure.status, 503);
+        assert_eq!(failure.code, "ServiceUnavailableException");
+        assert_eq!(failure.message, "Service temporarily unavailable");
+    }
+
+    #[test]
+    fn catalog_dependency_capacity_is_503_while_catalog_capacity_is_400() {
+        let dependency = Failure::from(CatalogError::Dependency(Box::new(
+            s3v_objstore::Error::Capacity("decryption operations".into()),
+        )));
+        assert_eq!(dependency.status, 503);
+        assert_eq!(dependency.code, "ServiceUnavailableException");
+
+        let capacity = Failure::from(CatalogError::Capacity);
+        assert_eq!(capacity.status, 400);
+        assert_eq!(capacity.code, "ServiceQuotaExceededException");
+    }
+
+    #[test]
+    fn caller_token_disables_fresh_server_id_while_server_uuid_enables_it() {
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "idx".into(),
+        };
+        let server_id = uuid::Uuid::new_v4().to_string();
+        let (put_fresh_id, put_fresh) = write_request_identity(&id, "PutVectors", None, &server_id);
+        assert_eq!(put_fresh_id, server_id);
+        assert!(put_fresh);
+
+        let (del_fresh_id, del_fresh) =
+            write_request_identity(&id, "DeleteVectors", None, &server_id);
+        assert_eq!(del_fresh_id, server_id);
+        assert!(del_fresh);
+
+        let (put_tok_id, put_tok_fresh) =
+            write_request_identity(&id, "PutVectors", Some("client-req-1"), &server_id);
+        assert_eq!(
+            put_tok_id,
+            idempotency_write_id(&id, "PutVectors", "client-req-1")
+        );
+        assert!(!put_tok_fresh);
+
+        let (del_tok_id, del_tok_fresh) =
+            write_request_identity(&id, "DeleteVectors", Some("client-req-2"), &server_id);
+        assert_eq!(
+            del_tok_id,
+            idempotency_write_id(&id, "DeleteVectors", "client-req-2")
+        );
+        assert!(!del_tok_fresh);
+    }
+
+    #[tokio::test]
+    async fn global_tree_cache_singleflight_coalesces_concurrent_loads_and_respects_ttl() {
+        use object_store::{ObjectStore, path::Path};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingObjectStore {
+            inner: Arc<object_store::memory::InMemory>,
+            head_gets: AtomicUsize,
+        }
+
+        impl fmt::Display for CountingObjectStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("CountingObjectStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for CountingObjectStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if location.as_ref().ends_with("/head") {
+                    self.head_gets.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let backing = Arc::new(CountingObjectStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            head_gets: AtomicUsize::new(0),
+        });
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(backing.clone()));
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "singleflight-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+
+        let futs = (0..16).map(|_| api.load_cached_global_tree("tenant-sf", "idx-sf"));
+        let results = futures::future::try_join_all(futs).await.unwrap();
+        assert!(results.iter().all(Option::is_none));
+        assert_eq!(
+            backing.head_gets.load(Ordering::SeqCst),
+            1,
+            "16 concurrent cold global-tree loads must coalesce into 1 backend GET"
+        );
+
+        // Instant invalidation clears the cached negative entry and triggers 1 fresh load.
+        api.invalidate_cached_global_tree("tenant-sf", "idx-sf");
+        assert!(
+            api.load_cached_global_tree("tenant-sf", "idx-sf")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(backing.head_gets.load(Ordering::SeqCst), 2);
+    }
+}

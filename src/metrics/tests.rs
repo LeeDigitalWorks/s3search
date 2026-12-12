@@ -1,0 +1,761 @@
+#[allow(unused_imports)]
+use super::collectors::{
+    AnnQueryWorkspaceCollector, CollectionHook, CollectionPoint, ConditionalOperationCollector,
+    DecodedValueCollector, ImmutableIoCollector,
+};
+#[allow(unused_imports)]
+use super::server::{HEADER_LIMIT, classify_request};
+#[allow(unused_imports)]
+use super::*;
+#[allow(unused_imports)]
+use prometheus::core::Collector;
+#[allow(unused_imports)]
+use std::{net::SocketAddr, time::Duration};
+#[allow(unused_imports)]
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Semaphore,
+};
+
+#[cfg(test)]
+mod snapshot_collection_tests {
+    use super::*;
+    use std::sync::{
+        Mutex,
+        atomic::AtomicUsize,
+        mpsc::{Receiver, Sender, channel},
+    };
+
+    struct Observer;
+
+    impl s3v_query::snapshot::SnapshotObserver for Observer {
+        fn observe_checkpoint_load(&self, _kind: &'static str) {}
+        fn observe_centroid_page_lookup(&self, _hit: bool) {}
+        fn observe_centroid_page_read(&self, _bytes: usize) {}
+        fn observe_compact_page_read(&self, _kind: &'static str) {}
+        fn observe_filtered_page_lookup(&self, _hit: bool) {}
+        fn observe_centroid_query_route(&self, _route: &'static str) {}
+    }
+
+    fn encoded(collector: &dyn Collector) -> String {
+        let families = collector.collect();
+        let mut bytes = Vec::new();
+        TextEncoder::new().encode(&families, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    async fn receive(receiver: Receiver<()>) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || receiver.recv_timeout(Duration::from_secs(5))),
+        )
+        .await
+        .expect("collector test synchronization deadline")
+        .unwrap()
+        .expect("collector test synchronization must receive a signal");
+    }
+
+    fn first_sample_hook() -> (CollectionHook, Receiver<()>, Sender<()>) {
+        let (sampled_tx, sampled_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        // Only the first gather consumes this release. Both receive paths are
+        // bounded, including the one hidden behind the shared Fn hook.
+        let release_rx = Mutex::new(release_rx);
+        let samples = Arc::new(AtomicUsize::new(0));
+        let hook = Arc::new(move |point| {
+            if matches!(point, CollectionPoint::AfterSample)
+                && samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                sampled_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first gather must receive its bounded release");
+            }
+        });
+        (hook, sampled_rx, release_tx)
+    }
+
+    fn assert_samples(text: &str, family: &str, values: &[(&str, usize)]) {
+        for (kind, expected) in values {
+            assert!(
+                text.contains(&format!("{family}{{kind=\"{kind}\"}} {expected}\n")),
+                "missing {family} {kind}={expected}: {text}"
+            );
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with(&format!("{family}{{kind=\"")))
+                .count(),
+            values.len(),
+            "unexpected sample cardinality for {family}"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assert_snapshot_overlap(
+        collector: Arc<dyn Collector>,
+        sampled_rx: Receiver<()>,
+        release_first_tx: Sender<()>,
+        reserve: impl FnOnce(),
+        release: impl FnOnce(),
+        family: &str,
+        initial: &[(&str, usize)],
+        changed: &[(&str, usize)],
+    ) {
+        let first = {
+            let collector = collector.clone();
+            tokio::task::spawn_blocking(move || encoded(collector.as_ref()))
+        };
+        // The first gather has sampled its initial state and cannot switch it.
+        receive(sampled_rx).await;
+        reserve();
+        let second = {
+            let collector = collector.clone();
+            tokio::task::spawn_blocking(move || encoded(collector.as_ref()))
+        };
+        // No gather lock may serialize these snapshots. The second can finish
+        // while the first is paused, with its own post-reservation values.
+        let changed_text = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("second independent gather join deadline")
+            .unwrap();
+        assert_samples(&changed_text, family, changed);
+        release_first_tx.send(()).unwrap();
+        let initial_text = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("first independent gather join deadline")
+            .unwrap();
+        assert_samples(&initial_text, family, initial);
+        release();
+        assert_samples(&encoded(collector.as_ref()), family, initial);
+    }
+
+    #[tokio::test]
+    async fn overlapping_scrapes_retain_their_own_conditional_occupancy_samples() {
+        let operations = Arc::new(Semaphore::new(1));
+        let held = Arc::new(Mutex::new(None));
+        let (hook, sampled_rx, release_first_tx) = first_sample_hook();
+        let mut collector = ConditionalOperationCollector::new(&operations, 1);
+        collector.collect_hook = Some(hook);
+        let before = [("capacity", 1), ("in_use", 0)];
+        let acquired = [("capacity", 1), ("in_use", 1)];
+        assert_snapshot_overlap(
+            Arc::new(collector),
+            sampled_rx,
+            release_first_tx,
+            || {
+                *held.lock().unwrap() = Some(operations.clone().try_acquire_owned().unwrap());
+            },
+            || drop(held.lock().unwrap().take()),
+            "s3search_conditional_operation_permits",
+            &before,
+            &acquired,
+        )
+        .await;
+        assert_eq!(operations.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_scrapes_retain_their_own_immutable_io_samples() {
+        let budget = ImmutableIoBudget::with_concurrency(1).unwrap();
+        let held = Arc::new(Mutex::new(None));
+        let (hook, sampled_rx, release_first_tx) = first_sample_hook();
+        let mut collector = ImmutableIoCollector::new(&budget);
+        collector.collect_hook = Some(hook);
+        let before = [
+            ("active_capacity", 1),
+            ("active_in_use", 0),
+            ("pending_capacity", 2),
+            ("pending_in_use", 0),
+        ];
+        let acquired = [
+            ("active_capacity", 1),
+            ("active_in_use", 1),
+            ("pending_capacity", 2),
+            ("pending_in_use", 1),
+        ];
+        assert_snapshot_overlap(
+            Arc::new(collector),
+            sampled_rx,
+            release_first_tx,
+            || {
+                *held.lock().unwrap() = Some((
+                    budget.pending_owner().try_acquire_owned().unwrap(),
+                    budget.active_owner().try_acquire_owned().unwrap(),
+                ));
+            },
+            || drop(held.lock().unwrap().take()),
+            "s3search_immutable_io_permits",
+            &before,
+            &acquired,
+        )
+        .await;
+        assert_eq!(budget.active_owner().available_permits(), 1);
+        assert_eq!(budget.pending_owner().available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn overlapping_scrapes_retain_their_own_ann_query_workspace_samples() {
+        let stats = s3v_format::checkpoint::PackedRecordsStats {
+            record_count: 1,
+            header_bytes: 32,
+        };
+        let charge = std::mem::size_of::<s3v_proto::VersionedDocument>()
+            + 2 * stats.header_bytes
+            + 2 * std::mem::size_of::<f32>()
+            + s3v_filter::MAX_ID_BYTES;
+        let owner = Arc::new(SharedAnnQueryWorkspaceBudget::with_capacity(charge).unwrap());
+        let compact = s3v_query::snapshot::SharedCompactWorkspaceBudget::with_shared_budget(
+            owner.clone(),
+            Arc::new(Observer),
+        );
+        let held = Arc::new(Mutex::new(None));
+        let attached = Arc::new(RwLock::new(Some(owner.clone())));
+        let (hook, sampled_rx, release_first_tx) = first_sample_hook();
+        let mut collector = AnnQueryWorkspaceCollector::new(attached);
+        collector.collect_hook = Some(hook);
+        let before = [("capacity_bytes", charge), ("reserved_bytes", 0)];
+        let occupied = [("capacity_bytes", charge), ("reserved_bytes", charge)];
+        assert_snapshot_overlap(
+            Arc::new(collector),
+            sampled_rx,
+            release_first_tx,
+            || {
+                *held.lock().unwrap() = Some(
+                    compact
+                        .retain_page_records(
+                            stats,
+                            2,
+                            s3v_query::snapshot::CompactPageKind::Canonical,
+                        )
+                        .unwrap(),
+                );
+                assert_eq!(owner.reserved_bytes(), charge);
+            },
+            || drop(held.lock().unwrap().take()),
+            "s3search_ann_query_workspace_bytes",
+            &before,
+            &occupied,
+        )
+        .await;
+        assert_eq!(owner.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn overlapping_scrapes_retain_their_own_decoded_value_samples() {
+        let stats = s3v_format::checkpoint::PackedRecordsStats {
+            record_count: 1,
+            header_bytes: 32,
+        };
+        let charge = std::mem::size_of::<s3v_proto::VersionedDocument>()
+            + 2 * stats.header_bytes
+            + std::mem::size_of::<f32>();
+        let owner = Arc::new(SharedDecodedValueBudget::with_capacity(charge).unwrap());
+        let page = s3v_query::snapshot::SharedDecodedCentroidPageBudget::with_shared_budget(
+            owner.clone(),
+            Arc::new(Observer),
+        );
+        let held = Arc::new(Mutex::new(None));
+        let attached = Arc::new(RwLock::new(Some(owner.clone())));
+        let (hook, sampled_rx, release_first_tx) = first_sample_hook();
+        let mut collector = DecodedValueCollector::new(attached);
+        collector.collect_hook = Some(hook);
+        let before = [("capacity_bytes", charge), ("reserved_bytes", 0)];
+        let occupied = [("capacity_bytes", charge), ("reserved_bytes", charge)];
+        assert_snapshot_overlap(
+            Arc::new(collector),
+            sampled_rx,
+            release_first_tx,
+            || {
+                *held.lock().unwrap() = Some(Arc::new(page.retain_records(stats, 1).unwrap()));
+                assert_eq!(owner.reserved_bytes(), charge);
+            },
+            || drop(held.lock().unwrap().take()),
+            "s3search_decoded_value_bytes",
+            &before,
+            &occupied,
+        )
+        .await;
+        assert_eq!(owner.reserved_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod parser_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use tokio::sync::Notify;
+
+    pub(crate) async fn probe(addr: SocketAddr, path: &str) -> String {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn stalled_readiness_is_bounded_and_leaves_liveness_and_metrics_available() {
+        let entered = Arc::new(Notify::new());
+        let ready: Readiness = Arc::new({
+            let entered = entered.clone();
+            move || {
+                let entered = entered.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    std::future::pending().await
+                })
+            }
+        });
+        let server = MetricsServer::bind_with_readiness(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Metrics::default()),
+            Some(ready),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let stalled = tokio::spawn(probe(addr, "/readyz"));
+        entered.notified().await;
+        assert!(probe(addr, "/livez").await.starts_with("HTTP/1.1 200"));
+        assert!(probe(addr, "/metrics").await.starts_with("HTTP/1.1 200"));
+        assert!(!stalled.is_finished());
+        assert!(probe(addr, "/readyz").await.starts_with("HTTP/1.1 503"));
+        assert!(stalled.await.unwrap().starts_with("HTTP/1.1 503"));
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn healthz_draining_readyz_and_prometheus_disabled_behave_cleanly() {
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ready: Readiness = Arc::new({
+            let probes = probes.clone();
+            move || {
+                let probes = probes.clone();
+                Box::pin(async move {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        });
+        let server = MetricsServer::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Metrics::default()),
+            Some(ready),
+            false,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        assert!(probe(addr, "/livez").await.starts_with("HTTP/1.1 200"));
+        assert!(probe(addr, "/healthz").await.starts_with("HTTP/1.1 200"));
+        assert!(probe(addr, "/metrics").await.starts_with("HTTP/1.1 404"));
+        assert!(probe(addr, "/readyz").await.starts_with("HTTP/1.1 200"));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        server.start_draining();
+        let draining_resp = probe(addr, "/readyz").await;
+        assert!(draining_resp.starts_with("HTTP/1.1 503"));
+        assert!(draining_resp.ends_with("\r\n\r\ndraining\n"));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(probe(addr, "/healthz").await.starts_with("HTTP/1.1 200"));
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metrics_server_readiness_gate_transitions_503_to_200_to_503() {
+        use std::sync::atomic::AtomicUsize;
+        let probes = Arc::new(AtomicUsize::new(0));
+        let ready: Readiness = Arc::new({
+            let probes = Arc::clone(&probes);
+            move || {
+                let probes = Arc::clone(&probes);
+                Box::pin(async move {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        });
+        let server = MetricsServer::bind_with_options_and_ready(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Metrics::default()),
+            Some(ready),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        assert!(probe(addr, "/livez").await.starts_with("HTTP/1.1 200"));
+        let unready_resp = probe(addr, "/readyz").await;
+        assert!(unready_resp.starts_with("HTTP/1.1 503"));
+        assert!(unready_resp.ends_with("\r\n\r\nunready\n"));
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+        server.set_ready(true);
+        let ready_resp = probe(addr, "/readyz").await;
+        assert!(ready_resp.starts_with("HTTP/1.1 200"));
+        assert!(ready_resp.ends_with("\r\n\r\nready\n"));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        server.set_ready(false);
+        server.start_draining();
+        let draining_resp = probe(addr, "/readyz").await;
+        assert!(draining_resp.starts_with("HTTP/1.1 503"));
+        assert!(draining_resp.ends_with("\r\n\r\ndraining\n"));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(probe(addr, "/livez").await.starts_with("HTTP/1.1 200"));
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_readyz_probes_coalesce_and_all_return_200() {
+        use std::sync::atomic::AtomicUsize;
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let ready: Readiness = Arc::new({
+            let probes = Arc::clone(&probes);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            move || {
+                let probes = Arc::clone(&probes);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let server = MetricsServer::bind_with_readiness(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Metrics::default()),
+            Some(ready),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        let first = tokio::spawn(probe(addr, "/readyz"));
+        entered.notified().await;
+        let second = tokio::spawn(probe(addr, "/readyz"));
+        // Give the second TCP request time to enter run_readiness_probe while the leader is held.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        release.notify_waiters();
+        let first_resp = first.await.unwrap();
+        let second_resp = second.await.unwrap();
+        assert!(first_resp.starts_with("HTTP/1.1 200"), "first={first_resp}");
+        assert!(
+            second_resp.starts_with("HTTP/1.1 200"),
+            "second={second_resp}"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Once the inflight leader completes, subsequent probes execute a fresh check.
+        assert!(probe(addr, "/readyz").await.starts_with("HTTP/1.1 200"));
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        server.shutdown().await.unwrap();
+    }
+    proptest! {
+        #[test]
+        fn bounded_header_classification_never_panics(bytes in proptest::collection::vec(any::<u8>(),0..=HEADER_LIMIT)) {
+            let _=classify_request(&bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod maintenance_observation_tests {
+    use super::*;
+    use crate::maintenance::{MaintenanceKind, MaintenanceOutcome, MaintenanceReport};
+
+    #[test]
+    fn pass_outcomes_and_progress_are_fixed_cardinality_and_distinct() {
+        let metrics = Metrics::default();
+        let initial = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for kind in ["indexing", "cleanup", "retirement"] {
+            assert!(initial.contains(&format!(
+                "s3search_maintenance_last_successful_item_unix_ms{{kind=\"{kind}\"}} 0"
+            )));
+        }
+        metrics.observe_maintenance_item_success(MaintenanceKind::Cleanup);
+        let recorded = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(
+            !recorded.contains(
+                "s3search_maintenance_last_successful_item_unix_ms{kind=\"cleanup\"} 0\n"
+            )
+        );
+        metrics.record_maintenance_item_success_at(MaintenanceKind::Cleanup, 123_456);
+        metrics.observe_maintenance_pass(
+            MaintenanceKind::Indexing,
+            MaintenanceOutcome::WorkLimit,
+            &MaintenanceReport {
+                list_pages: 5,
+                visited: 2,
+                attempted: 1,
+                failed: 1,
+                empty_buckets: 1,
+                elapsed: Duration::from_millis(5),
+                ..MaintenanceReport::default()
+            },
+        );
+        metrics.observe_maintenance_pass(
+            MaintenanceKind::Indexing,
+            MaintenanceOutcome::TimeLimit,
+            &MaintenanceReport {
+                list_pages: 2,
+                visited: 1,
+                attempted: 1,
+                timed_out: 1,
+                elapsed: Duration::from_millis(10),
+                ..MaintenanceReport::default()
+            },
+        );
+        metrics.observe_maintenance_pass(
+            MaintenanceKind::Cleanup,
+            MaintenanceOutcome::EndOfCatalog,
+            &MaintenanceReport {
+                list_pages: 1,
+                visited: 1,
+                attempted: 1,
+                succeeded: 1,
+                elapsed: Duration::from_millis(1),
+                ..MaintenanceReport::default()
+            },
+        );
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(text.contains(
+            "s3search_maintenance_passes_total{kind=\"indexing\",outcome=\"work_limit\"} 1\n"
+        ));
+        assert!(text.contains(
+            "s3search_maintenance_passes_total{kind=\"indexing\",outcome=\"time_limit\"} 1\n"
+        ));
+        assert!(text.contains("s3search_maintenance_catalog_pages_total{kind=\"indexing\"} 7\n"));
+        assert!(text.contains(
+            "s3search_maintenance_item_observations_total{kind=\"indexing\",outcome=\"failed\"} 1\n"
+        ));
+        assert!(text.contains("s3search_maintenance_item_observations_total{kind=\"indexing\",outcome=\"timeout\"} 1\n"));
+        assert!(text.contains("s3search_maintenance_item_observations_total{kind=\"indexing\",outcome=\"empty_bucket\"} 1\n"));
+        assert!(
+            text.contains(
+                "s3search_maintenance_pass_duration_seconds_count{kind=\"indexing\"} 2\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "s3search_maintenance_last_successful_item_unix_ms{kind=\"indexing\"} 0\n"
+            )
+        );
+        assert!(text.contains(
+            "s3search_maintenance_item_observations_total{kind=\"cleanup\",outcome=\"succeeded\"} 1\n"
+        ));
+        assert!(text.contains(
+            "s3search_maintenance_last_successful_item_unix_ms{kind=\"cleanup\"} 123456\n"
+        ));
+        assert!(text.contains(
+            "s3search_maintenance_last_successful_item_unix_ms{kind=\"retirement\"} 0\n"
+        ));
+        for line in text.lines() {
+            assert!(!line.contains("tenant=\""));
+            assert!(!line.contains("index=\""));
+            assert!(!line.contains("object=\""));
+        }
+    }
+
+    #[test]
+    fn immutable_hedge_outcomes_export_fixed_cardinality_prometheus_counters() {
+        let metrics = Metrics::default();
+        for outcome in [
+            s3v_objstore::HedgeOutcome::Won,
+            s3v_objstore::HedgeOutcome::Lost,
+            s3v_objstore::HedgeOutcome::SuppressedBudget,
+            s3v_objstore::HedgeOutcome::SuppressedSlowdown,
+            s3v_objstore::HedgeOutcome::SuppressedPermit,
+        ] {
+            metrics.observe_immutable_hedge(outcome);
+        }
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for outcome in [
+            "won",
+            "lost",
+            "suppressed_budget",
+            "suppressed_slowdown",
+            "suppressed_permit",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "s3search_immutable_hedges_total{{outcome=\"{outcome}\"}} 1\n"
+                )),
+                "missing counter line for outcome={outcome}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_unavailable_tests {
+    use super::*;
+
+    #[test]
+    fn write_unavailable_uses_bounded_stage_and_cause_labels() {
+        let metrics = Metrics::default();
+        metrics.observe_api_write_unavailable(
+            "claim_writer",
+            Some(&Error::Capacity("concurrent operations".into())),
+        );
+        metrics.observe_api_write_unavailable(
+            "apply",
+            Some(&Error::Capacity("encryption CPU tasks".into())),
+        );
+        metrics.observe_api_write_unavailable(
+            "apply",
+            Some(&Error::Capacity("slot request contention".into())),
+        );
+        metrics.observe_api_write_unavailable(
+            "apply",
+            Some(&Error::Capacity(s3v_commit::CUT_MEMBER_CAPACITY.into())),
+        );
+        metrics.observe_api_write_unavailable(
+            "apply",
+            Some(&Error::Capacity(s3v_commit::SLOT_CONTROL_CONTENTION.into())),
+        );
+        metrics.observe_api_write_unavailable(
+            "apply",
+            Some(&Error::Capacity(
+                s3v_commit::PENDING_RETIREMENT_CAPACITY.into(),
+            )),
+        );
+        metrics.observe_api_write_unavailable(
+            "apply",
+            Some(&Error::Capacity("private context".into())),
+        );
+        metrics.observe_api_write_unavailable("catalog", None);
+        let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for (stage, cause) in [
+            ("claim_writer", "engine_operations"),
+            ("apply", "encrypt_cpu"),
+            ("apply", "slot_request_contention"),
+            ("apply", "cut_members"),
+            ("apply", "slot_control_contention"),
+            ("apply", "pending_retirement_tickets"),
+            ("apply", "other_capacity"),
+            ("catalog", "dependency"),
+        ] {
+            assert!(rendered.contains(&format!(
+                "s3search_api_write_unavailable_total{{cause=\"{cause}\",stage=\"{stage}\"}} 1\n"
+            )));
+        }
+        assert!(!rendered.contains("private context"));
+    }
+}
+
+#[cfg(test)]
+mod disk_cache_observation_tests {
+    use super::*;
+
+    /// Cache outcomes and gauges expose pressure without identity labels.
+    #[test]
+    fn disk_cache_outcomes_and_idle_gauges_use_fixed_labels() {
+        let metrics = Metrics::default();
+        let empty = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(empty.contains("s3search_checkpoint_disk_cache{kind=\"entries\"} 0\n"));
+        assert!(empty.contains(
+            "s3search_checkpoint_disk_cache_events_total{operation=\"read\",outcome=\"hit\"} 0\n"
+        ));
+
+        metrics.observe_checkpoint_disk_cache("read", "corrupt");
+        metrics.observe_checkpoint_disk_cache("read", "timeout");
+        metrics.observe_checkpoint_disk_cache("write", "reserve");
+        metrics.observe_checkpoint_disk_cache("eviction", "capacity");
+        for (kind, value) in [
+            ("entries", 2),
+            ("charged_bytes", 8192),
+            ("capacity_bytes", 16384),
+            ("reserve_bytes", 4096),
+        ] {
+            metrics.set_checkpoint_disk_cache_gauge(kind, value);
+        }
+        for (operation, outcome) in [
+            ("read", "tenant"),
+            ("write", "index"),
+            ("eviction", "object"),
+            ("blob", "stored"),
+        ] {
+            metrics.observe_checkpoint_disk_cache(operation, outcome);
+        }
+        metrics.set_checkpoint_disk_cache_gauge("tenant", 42);
+        metrics.set_checkpoint_disk_cache_gauge("capacity_bytes", u64::MAX);
+        assert_eq!(
+            metrics
+                .checkpoint_disk_cache_state
+                .with_label_values(&["capacity_bytes"])
+                .get(),
+            i64::MAX,
+            "undersized signed gauges must saturate rather than wrap"
+        );
+
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for (operation, outcome) in [
+            ("read", "corrupt"),
+            ("read", "timeout"),
+            ("write", "reserve"),
+            ("eviction", "capacity"),
+        ] {
+            assert!(text.contains(&format!(
+                "s3search_checkpoint_disk_cache_events_total{{operation=\"{operation}\",outcome=\"{outcome}\"}} 1\n"
+            )));
+        }
+        assert!(text.contains("s3search_checkpoint_disk_cache{kind=\"entries\"} 2\n"));
+        assert!(text.contains("s3search_checkpoint_disk_cache{kind=\"charged_bytes\"} 8192\n"));
+        assert!(text.contains("s3search_checkpoint_disk_cache{kind=\"reserve_bytes\"} 4096\n"));
+        for line in text.lines() {
+            assert!(!line.contains("tenant=\""));
+            assert!(!line.contains("index=\""));
+            assert!(!line.contains("object=\""));
+        }
+    }
+
+    #[test]
+    fn immutable_hedge_outcomes_export_fixed_cardinality_prometheus_counters() {
+        let metrics = Metrics::default();
+        for outcome in [
+            s3v_objstore::HedgeOutcome::Won,
+            s3v_objstore::HedgeOutcome::Lost,
+            s3v_objstore::HedgeOutcome::SuppressedBudget,
+            s3v_objstore::HedgeOutcome::SuppressedSlowdown,
+            s3v_objstore::HedgeOutcome::SuppressedPermit,
+        ] {
+            metrics.observe_immutable_hedge(outcome);
+        }
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for outcome in [
+            "won",
+            "lost",
+            "suppressed_budget",
+            "suppressed_slowdown",
+            "suppressed_permit",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "s3search_immutable_hedges_total{{outcome=\"{outcome}\"}} 1\n"
+                )),
+                "missing counter line for outcome={outcome}"
+            );
+        }
+    }
+}

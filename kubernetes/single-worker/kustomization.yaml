@@ -1,0 +1,39 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: s3search-directory
+resources: [../base]
+replacements:
+- source: {kind: Gateway, name: s3search, fieldPath: metadata.namespace}
+  targets:
+  - select: {kind: NetworkPolicy, name: s3search-ingress}
+    fieldPaths:
+    - spec.ingress.0.from.0.podSelector.matchLabels.[gateway.envoyproxy.io/owning-gateway-namespace]
+configMapGenerator:
+- name: s3search-storage
+  envs: [storage.env]
+  literals:
+  - S3SEARCH_CONFIG_FILE=/etc/s3search/profiles/small-2vcpu.json
+  - S3SEARCH_TENANT_CLIENT_POOL=64
+  - S3SEARCH_DIRECTORY_INDEX_SLICE_ITEMS=1
+  - S3SEARCH_RECOVER_CHECKPOINT_FAILURE_RECORD=0
+  - S3SEARCH_RECONCILE_UNCONFIRMED_CHECKPOINT=0
+  - S3SEARCH_DIRECTORY_RETRY_CHECKPOINT_ON_STORAGE_PRESSURE=0
+  - S3SEARCH_DIRECTORY_INDEX_INTERVAL_SECONDS=5
+patches:
+- target:
+    kind: ConfigMap
+    name: s3search-settings
+  patch: |-
+    - op: remove
+      path: /data/S3SEARCH_API_CREDENTIALS_FILE
+    - op: remove
+      path: /data/S3SEARCH_ENCRYPTION_CONFIG_FILE
+    - op: remove
+      path: /data/S3SEARCH_READINESS_OBJECT
+- path: statefulset-patch.yaml
+images:
+- name: s3search-api
+  newName: ghcr.io/s3search/s3search
+  newTag: "1.0.0"
+  # Pin an immutable image digest from your build or registry before deploying:
+  # digest: sha256:...

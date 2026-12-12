@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: s3search-observability
+data:
+  S3SEARCH_METRICS_LISTEN: "0.0.0.0:9108"
+  # Clear base readiness_object so non-loopback metrics bind is permitted cleanly.
+  S3SEARCH_READINESS_OBJECT: ""
+  S3SEARCH_OBSERVABILITY_PROMETHEUS_ENABLED: "1"
+  S3SEARCH_OBSERVABILITY_LOG_SINK: "stdout_json"
+  S3SEARCH_OBSERVABILITY_OPENSEARCH_INDEX_PREFIX: "s3search-events"
+  S3SEARCH_OBSERVABILITY_SERVICE_NAME: "s3search"
+  # Optional OpenSearch / HTTP NDJSON / OTLP destinations (keep auth headers in a K8s Secret):
+  # S3SEARCH_OBSERVABILITY_LOG_SINK: "opensearch_bulk"
+  # S3SEARCH_OBSERVABILITY_OPENSEARCH_URL: "https://opensearch.internal:9200"
+  # S3SEARCH_OBSERVABILITY_OTLP_ENDPOINT: "https://otel-collector.internal:4318/v1/traces"

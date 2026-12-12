@@ -1,0 +1,85 @@
+{
+  "generator": "botocore 1.42.97 SigV4Auth",
+  "requests": [
+    {
+      "method": "POST",
+      "target": "/QueryVectors",
+      "headers": [
+        [
+          "Content-Type",
+          "application/json"
+        ],
+        [
+          "X-Amz-Date",
+          "20261010T120000Z"
+        ],
+        [
+          "Authorization",
+          "AWS4-HMAC-SHA256 Credential=SYNTHETICSDK000000001/20261010/us-east-1/s3vectors/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5103b7f395fd93805333a6276696d47253978330010978f8ab300a19e237b627"
+        ],
+        [
+          "Host",
+          "127.0.0.1:4910"
+        ]
+      ],
+      "body": "{\"vectorBucketName\":\"synthetic-bucket\",\"indexName\":\"index\",\"topK\":2,\"queryVector\":{\"float32\":[1.0,2.0]}}",
+      "now": 1791633600
+    },
+    {
+      "method": "POST",
+      "target": "/QueryVectors",
+      "headers": [
+        [
+          "Content-Type",
+          "application/json"
+        ],
+        [
+          "X-Test",
+          "  one\t  two  "
+        ],
+        [
+          "X-Amz-Date",
+          "20261010T120000Z"
+        ],
+        [
+          "Authorization",
+          "AWS4-HMAC-SHA256 Credential=SYNTHETICSDK000000001/20261010/us-east-1/s3vectors/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-test, Signature=13fff3bc90c95009c1190e24029d30e297abbaa9cd182b9f7186e8395d68a271"
+        ],
+        [
+          "Host",
+          "127.0.0.1:4910"
+        ]
+      ],
+      "body": "{\"vectorBucketName\":\"synthetic-bucket\",\"indexName\":\"index\",\"topK\":2,\"queryVector\":{\"float32\":[1.0,2.0]}}",
+      "now": 1791633600
+    },
+    {
+      "method": "POST",
+      "target": "/DeleteIndex",
+      "headers": [
+        [
+          "Content-Type",
+          "application/json"
+        ],
+        [
+          "x-s3search-expected-resource-id",
+          "12345678901234567890123456789012"
+        ],
+        [
+          "X-Amz-Date",
+          "20261010T120000Z"
+        ],
+        [
+          "Authorization",
+          "AWS4-HMAC-SHA256 Credential=SYNTHETICSDK000000001/20261010/us-east-1/s3vectors/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-s3search-expected-resource-id, Signature=ec3b61c6bdb283a4690169b66658ffb8b2ace8cc3d78b92f5227b7f33051f92a"
+        ],
+        [
+          "Host",
+          "127.0.0.1:4910"
+        ]
+      ],
+      "body": "{\"vectorBucketName\":\"synthetic-bucket\",\"indexName\":\"index\"}",
+      "now": 1791633600
+    }
+  ]
+}

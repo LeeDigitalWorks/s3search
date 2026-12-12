@@ -1,0 +1,762 @@
+use super::{
+    IndexId, IndexSchema, LiveWalEntry, ManifestRef, ObjectRef, ProtectedCandidateBatch, Records,
+    SharedWalBatchBudget, VerifiedWalFlight, WalFlightParticipant, WalRef, WalRetentionTiming,
+    wal_batch_budget,
+};
+use lru::LruCache;
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    hash::{Hash, Hasher},
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex,
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
+        },
+    },
+};
+use tokio::sync::Semaphore;
+
+const MAX_CACHE_ENTRIES: usize = 128;
+
+pub trait CacheScope {
+    fn tenant(&self) -> &str;
+    fn index_id(&self) -> &IndexId;
+}
+
+pub(super) const READ_CACHE_STRIPES: usize = 16;
+
+pub(super) fn cache_stripe_index<K: Hash>(key: &K) -> usize {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) & (READ_CACHE_STRIPES - 1)
+}
+
+pub(super) struct ResetEvictingFlag<'a>(pub(super) &'a AtomicBool);
+
+impl Drop for ResetEvictingFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Release);
+    }
+}
+
+pub(super) struct ReadCache<K, V> {
+    pub(super) budget: usize,
+    max_entries: usize,
+    pub(super) per_tenant_budget: Option<usize>,
+    total_bytes: Arc<AtomicUsize>,
+    total_entries: Arc<AtomicUsize>,
+    access_clock: Arc<AtomicU64>,
+    pub(super) evicting: Arc<AtomicBool>,
+    pub(super) evict_lock: Arc<Mutex<()>>,
+    pub(super) stripes: Arc<[Mutex<CacheStripe<K, V>>; READ_CACHE_STRIPES]>,
+}
+
+impl<K, V> Clone for ReadCache<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            budget: self.budget,
+            max_entries: self.max_entries,
+            per_tenant_budget: self.per_tenant_budget,
+            total_bytes: Arc::clone(&self.total_bytes),
+            total_entries: Arc::clone(&self.total_entries),
+            access_clock: Arc::clone(&self.access_clock),
+            evicting: Arc::clone(&self.evicting),
+            evict_lock: Arc::clone(&self.evict_lock),
+            stripes: Arc::clone(&self.stripes),
+        }
+    }
+}
+
+pub(super) struct CacheStripe<K, V> {
+    pub(super) bytes: usize,
+    tenant_bytes: HashMap<String, usize>,
+    tenant_counts: HashMap<String, usize>,
+    pub(super) tenant_order: HashMap<String, VecDeque<(u64, K)>>,
+    pub(super) entries: LruCache<K, CacheEntry<V>>,
+}
+
+pub(super) struct CacheEntry<V> {
+    value: Arc<V>,
+    charge: usize,
+    access_seq: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct CheckpointKey {
+    pub(super) index: IndexId,
+    pub(super) schema: IndexSchema,
+    pub(super) manifest: ManifestRef,
+}
+
+impl CacheScope for CheckpointKey {
+    fn tenant(&self) -> &str {
+        &self.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.index
+    }
+}
+
+impl CheckpointKey {
+    pub fn new(index: IndexId, schema: IndexSchema, manifest: ManifestRef) -> Self {
+        Self {
+            index,
+            schema,
+            manifest,
+        }
+    }
+
+    pub fn manifest(&self) -> &ManifestRef {
+        &self.manifest
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct CheckpointPageKey {
+    pub(super) checkpoint: CheckpointKey,
+    pub(super) object: ObjectRef,
+}
+
+impl CacheScope for CheckpointPageKey {
+    fn tenant(&self) -> &str {
+        &self.checkpoint.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.checkpoint.index
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct WalKey {
+    pub(super) index: IndexId,
+    pub(super) schema: IndexSchema,
+    pub(super) reference: WalRef,
+}
+
+impl CacheScope for WalKey {
+    fn tenant(&self) -> &str {
+        &self.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.index
+    }
+}
+
+impl WalKey {
+    pub(super) fn owned_key_bytes(&self) -> usize {
+        self.index.tenant.len()
+            + self.index.index.len()
+            + self.reference.object.key.len()
+            + self.reference.object.sha256.len()
+            + self.reference.request_id.len()
+            + self.reference.digest.len()
+    }
+}
+
+// Weak entries can help overlapping readers even for batches that bypass the
+// resident cache. Dropping the last reader still frees the decoded payload and
+// releases its original reservation. No index/epoch-wide trust is implied.
+pub(super) type LiveWalBatches = ReadCache<WalKey, Mutex<LiveWalEntry>>;
+
+impl LiveWalBatches {
+    pub(super) fn verified(
+        &self,
+        key: &WalKey,
+        owner: &SharedWalBatchBudget,
+    ) -> Option<Arc<wal_batch_budget::BudgetedWalBatch>> {
+        let entry = self.get(key)?;
+        let batch = entry.lock().expect("live WAL batch").batch.upgrade()?;
+        batch.reserved_by(owner).then_some(batch)
+    }
+
+    fn entry(&self, key: &WalKey) -> Option<Arc<Mutex<LiveWalEntry>>> {
+        if let Some(entry) = self.get(key) {
+            return Some(entry);
+        }
+        // Includes the LRU node, owned key, weak handles, lock and allocator overhead.
+        let charge = 1024 + key.owned_key_bytes();
+        (charge <= self.budget).then(|| self.remember(key.clone(), Mutex::default(), charge))
+    }
+
+    pub(super) fn participate(
+        &self,
+        key: &WalKey,
+        slots: &Arc<Semaphore>,
+    ) -> Option<WalFlightParticipant> {
+        let permit = slots.clone().try_acquire_owned().ok()?;
+        let entry = self.entry(key)?;
+        let mut state = entry.lock().expect("live WAL batch");
+        let flight = state.flight.upgrade().unwrap_or_else(|| {
+            let flight = Arc::new(VerifiedWalFlight::default());
+            state.flight = Arc::downgrade(&flight);
+            flight
+        });
+        Some(WalFlightParticipant {
+            flight,
+            _permit: permit,
+        })
+    }
+
+    pub(super) fn observe(&self, key: &WalKey, batch: &Arc<wal_batch_budget::BudgetedWalBatch>) {
+        if let Some(entry) = self.entry(key) {
+            entry.lock().expect("live WAL batch").batch = Arc::downgrade(batch);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct FilteredPageKey {
+    pub(super) index: IndexId,
+    pub(super) object: ObjectRef,
+    pub(super) schema: IndexSchema,
+    pub(super) watermark: u64,
+    pub(super) first: String,
+    pub(super) last: String,
+    pub(super) bytes: u64,
+    pub(super) summary: Option<[u64; 4]>,
+    pub(super) filter: Arc<str>,
+}
+
+impl CacheScope for FilteredPageKey {
+    fn tenant(&self) -> &str {
+        &self.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.index
+    }
+}
+
+#[cfg(test)]
+static TEST_SCOPE_INDEX: std::sync::LazyLock<IndexId> = std::sync::LazyLock::new(|| IndexId {
+    tenant: "test-tenant".into(),
+    index: "test-index".into(),
+});
+
+#[cfg(test)]
+impl CacheScope for &str {
+    fn tenant(&self) -> &str {
+        TEST_SCOPE_INDEX.tenant.as_str()
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &TEST_SCOPE_INDEX
+    }
+}
+
+#[cfg(test)]
+impl CacheScope for usize {
+    fn tenant(&self) -> &str {
+        TEST_SCOPE_INDEX.tenant.as_str()
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &TEST_SCOPE_INDEX
+    }
+}
+
+pub(super) struct FilteredPage {
+    pub(super) records: Arc<Records>,
+    pub(super) sequences: Vec<u64>,
+}
+
+pub(super) struct CachedCandidateBatch(pub(super) Arc<dyn ProtectedCandidateBatch>);
+
+impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
+    pub(super) fn new(budget: usize) -> Self {
+        Self::with_capacity(budget, MAX_CACHE_ENTRIES)
+    }
+
+    pub(super) fn with_capacity(budget: usize, max_entries: usize) -> Self {
+        let max_entries = NonZeroUsize::new(max_entries)
+            .expect("cache entry limit")
+            .get();
+        let stripes = std::array::from_fn(|_| {
+            Mutex::new(CacheStripe {
+                bytes: 0,
+                tenant_bytes: HashMap::new(),
+                tenant_counts: HashMap::new(),
+                tenant_order: HashMap::new(),
+                entries: LruCache::unbounded(),
+            })
+        });
+        Self {
+            budget,
+            max_entries,
+            per_tenant_budget: None,
+            total_bytes: Arc::new(AtomicUsize::new(0)),
+            total_entries: Arc::new(AtomicUsize::new(0)),
+            access_clock: Arc::new(AtomicU64::new(1)),
+            evicting: Arc::new(AtomicBool::new(false)),
+            evict_lock: Arc::new(Mutex::new(())),
+            stripes: Arc::new(stripes),
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.access_clock.fetch_add(1, Relaxed)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.total_bytes.load(Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.total_entries.load(Acquire)
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn len(&self) -> usize {
+        self.total_entries.load(Acquire)
+    }
+
+    pub(super) fn tenant_bytes(&self, tenant: &str) -> usize {
+        self.stripes
+            .iter()
+            .map(|stripe| {
+                stripe
+                    .lock()
+                    .expect("snapshot cache")
+                    .tenant_bytes
+                    .get(tenant)
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    pub(super) fn peek(&self, key: &K) -> bool {
+        let idx = cache_stripe_index(key);
+        self.stripes[idx]
+            .lock()
+            .expect("snapshot cache")
+            .entries
+            .peek(key)
+            .is_some()
+    }
+
+    pub(super) fn peek_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let idx = cache_stripe_index(key);
+        self.stripes[idx]
+            .lock()
+            .expect("snapshot cache")
+            .entries
+            .peek(key)
+            .map(|entry| f(entry.value.as_ref()))
+    }
+
+    pub(super) fn find_max_by<T, B: Ord>(
+        &self,
+        mut predicate: impl FnMut(&K, &V) -> bool,
+        mut score: impl FnMut(&K) -> B,
+        mut map: impl FnMut(&K, &Arc<V>) -> T,
+    ) -> Option<T> {
+        let mut best: Option<(B, T)> = None;
+        for stripe_lock in self.stripes.iter() {
+            let stripe = stripe_lock.lock().expect("snapshot cache");
+            for (k, entry) in stripe.entries.iter() {
+                if predicate(k, entry.value.as_ref()) {
+                    let s = score(k);
+                    if best.as_ref().is_none_or(|(cur, _)| s > *cur) {
+                        best = Some((s, map(k, &entry.value)));
+                    }
+                }
+            }
+        }
+        best.map(|(_, val)| val)
+    }
+
+    pub(super) fn set_per_tenant_budget(&mut self, bytes: Option<usize>) {
+        self.per_tenant_budget = bytes;
+        if let Some(cap) = bytes {
+            let _evict = self.evict_lock.lock().expect("snapshot cache evict");
+            self.evicting.store(true, SeqCst);
+            let _reset = ResetEvictingFlag(&self.evicting);
+            let mut over: BTreeSet<String> = BTreeSet::new();
+            let mut totals: HashMap<String, usize> = HashMap::new();
+            for stripe_lock in self.stripes.iter() {
+                let stripe = stripe_lock.lock().expect("snapshot cache");
+                for (tenant, used) in &stripe.tenant_bytes {
+                    *totals.entry(tenant.clone()).or_default() += *used;
+                }
+            }
+            for (tenant, used) in totals {
+                if used > cap {
+                    over.insert(tenant);
+                }
+            }
+            for tenant in over {
+                self.trim_tenant_to_locked(&tenant, cap);
+            }
+        }
+    }
+
+    pub(super) fn evict_tenant(&self, tenant: &str) -> usize {
+        let _evict = self.evict_lock.lock().expect("snapshot cache evict");
+        self.remove_matching_locked(|k| k.tenant() == tenant)
+    }
+
+    pub(super) fn evict_index(&self, id: &IndexId) -> usize {
+        let _evict = self.evict_lock.lock().expect("snapshot cache evict");
+        self.remove_matching_locked(|k| k.index_id() == id)
+    }
+
+    fn remove_matching_locked(&self, mut predicate: impl FnMut(&K) -> bool) -> usize {
+        let mut total_removed = 0usize;
+        let mut total_freed = 0usize;
+        for stripe_lock in self.stripes.iter() {
+            let mut stripe = stripe_lock.lock().expect("snapshot cache");
+            let keys: Vec<K> = stripe
+                .entries
+                .iter()
+                .filter(|(k, _)| predicate(k))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(charge) = stripe.remove_key(&key) {
+                    total_removed += 1;
+                    total_freed += charge;
+                }
+            }
+        }
+        if total_removed > 0 {
+            self.total_entries.fetch_sub(total_removed, Release);
+            self.total_bytes.fetch_sub(total_freed, Release);
+        }
+        total_removed
+    }
+
+    pub(super) fn get(&self, key: &K) -> Option<Arc<V>> {
+        self.get_charged(key).map(|(value, _)| value)
+    }
+
+    pub(super) fn get_charged(&self, key: &K) -> Option<(Arc<V>, usize)> {
+        let idx = cache_stripe_index(key);
+        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        let seq = self.next_seq();
+        let (value, charge) = {
+            let entry = stripe.entries.get_mut(key)?;
+            entry.access_seq = seq;
+            (Arc::clone(&entry.value), entry.charge)
+        };
+        stripe.record_tenant_access(key.tenant(), key, seq);
+        Some((value, charge))
+    }
+
+    pub(super) fn remember(&self, key: K, value: V, charge: usize) -> Arc<V> {
+        self.remember_with_budget(key, value, charge, self.budget, None)
+    }
+
+    fn try_reserve_under_stripe_lock(&self, charge: usize, budget: usize) -> bool {
+        loop {
+            let cur_entries = self.total_entries.load(Acquire);
+            if cur_entries >= self.max_entries {
+                return false;
+            }
+            if self
+                .total_entries
+                .compare_exchange_weak(cur_entries, cur_entries + 1, SeqCst, Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            loop {
+                let cur_bytes = self.total_bytes.load(Acquire);
+                if cur_bytes.saturating_add(charge) > budget {
+                    self.total_entries.fetch_sub(1, Release);
+                    return false;
+                }
+                if self
+                    .total_bytes
+                    .compare_exchange_weak(cur_bytes, cur_bytes + charge, SeqCst, Relaxed)
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    fn evict_oldest_across_stripes_locked(&self) -> bool {
+        let mut oldest: Option<(u64, usize)> = None;
+        for (idx, stripe_lock) in self.stripes.iter().enumerate() {
+            let stripe = stripe_lock.lock().expect("snapshot cache");
+            if let Some((_, entry)) = stripe.entries.peek_lru()
+                && oldest.is_none_or(|(best_seq, _)| entry.access_seq < best_seq)
+            {
+                oldest = Some((entry.access_seq, idx));
+            }
+        }
+        let Some((_, idx)) = oldest else {
+            return false;
+        };
+        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        let Some(charge) = stripe.evict_oldest() else {
+            return false;
+        };
+        self.total_entries.fetch_sub(1, Release);
+        self.total_bytes.fetch_sub(charge, Release);
+        true
+    }
+
+    fn evict_oldest_for_tenant_across_stripes_locked(&self, tenant: &str) -> bool {
+        let mut oldest: Option<(u64, usize)> = None;
+        for (idx, stripe_lock) in self.stripes.iter().enumerate() {
+            let mut stripe = stripe_lock.lock().expect("snapshot cache");
+            if let Some(seq) = stripe.peek_oldest_for_tenant(tenant)
+                && oldest.is_none_or(|(best_seq, _)| seq < best_seq)
+            {
+                oldest = Some((seq, idx));
+            }
+        }
+        let Some((_, idx)) = oldest else {
+            return false;
+        };
+        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        let Some(charge) = stripe.evict_oldest_for_tenant(tenant) else {
+            return false;
+        };
+        self.total_entries.fetch_sub(1, Release);
+        self.total_bytes.fetch_sub(charge, Release);
+        true
+    }
+
+    pub(super) fn trim_to_locked(&self, bytes: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.total_bytes.load(Acquire) > bytes {
+            if !self.evict_oldest_across_stripes_locked() {
+                break;
+            }
+            evicted += 1;
+        }
+        evicted
+    }
+
+    fn trim_tenant_to_locked(&self, tenant: &str, bytes: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.tenant_bytes(tenant) > bytes {
+            assert!(
+                self.evict_oldest_for_tenant_across_stripes_locked(tenant),
+                "charged tenant entry missing from LRU"
+            );
+            evicted += 1;
+        }
+        evicted
+    }
+
+    pub(super) fn remember_with_budget(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        budget: usize,
+        mut trace: Option<&mut WalRetentionTiming>,
+    ) -> Arc<V> {
+        let value = Arc::new(value);
+        if let Some(t) = trace.as_deref_mut() {
+            t.maximum_charge = t.maximum_charge.max(charge);
+            t.minimum_budget = Some(t.minimum_budget.map_or(budget, |old| old.min(budget)));
+        }
+        if charge > budget
+            || budget == 0
+            || self
+                .per_tenant_budget
+                .is_some_and(|cap| charge > cap || cap == 0)
+        {
+            if let Some(t) = trace {
+                t.bypassed += 1;
+            }
+            return value;
+        }
+        let idx = cache_stripe_index(&key);
+        {
+            let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+            let seq = self.next_seq();
+            if let Some(existing) = stripe.entries.get_mut(&key) {
+                existing.access_seq = seq;
+                let existing_val = Arc::clone(&existing.value);
+                stripe.record_tenant_access(key.tenant(), &key, seq);
+                if let Some(t) = trace {
+                    t.already_present += 1;
+                }
+                return existing_val;
+            }
+            if !self.evicting.load(Acquire)
+                && self.per_tenant_budget.is_none()
+                && self.try_reserve_under_stripe_lock(charge, budget)
+            {
+                stripe.insert_prepared(key, Arc::clone(&value), charge, seq);
+                if let Some(t) = trace {
+                    t.inserted += 1;
+                }
+                return value;
+            }
+        }
+
+        let _evict = self.evict_lock.lock().expect("snapshot cache evict");
+        self.evicting.store(true, SeqCst);
+        let _reset = ResetEvictingFlag(&self.evicting);
+        self.remember_with_budget_locked(key, value, charge, budget, trace)
+    }
+
+    pub(super) fn remember_with_budget_locked(
+        &self,
+        key: K,
+        value: Arc<V>,
+        charge: usize,
+        budget: usize,
+        trace: Option<&mut WalRetentionTiming>,
+    ) -> Arc<V> {
+        let idx = cache_stripe_index(&key);
+        {
+            let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+            let seq = self.next_seq();
+            if let Some(existing) = stripe.entries.get_mut(&key) {
+                existing.access_seq = seq;
+                let existing_val = Arc::clone(&existing.value);
+                stripe.record_tenant_access(key.tenant(), &key, seq);
+                if let Some(t) = trace {
+                    t.already_present += 1;
+                }
+                return existing_val;
+            }
+        }
+        let mut evicted = 0usize;
+        if let Some(cap) = self.per_tenant_budget {
+            evicted += self.trim_tenant_to_locked(key.tenant(), cap - charge);
+        }
+        let mut spins = 0u32;
+        loop {
+            while self.total_entries.load(Acquire) >= self.max_entries {
+                if !self.evict_oldest_across_stripes_locked() {
+                    break;
+                }
+                evicted += 1;
+            }
+            evicted += self.trim_to_locked(budget - charge);
+            if self.try_reserve_under_stripe_lock(charge, budget) {
+                break;
+            }
+            if !self.evict_oldest_across_stripes_locked() {
+                if spins < 4 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                spins = spins.saturating_add(1);
+            } else {
+                evicted += 1;
+                spins = 0;
+            }
+        }
+        if let Some(t) = trace {
+            t.inserted += 1;
+            t.evicted_on_insert += evicted;
+        }
+        let seq = self.next_seq();
+        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        stripe.insert_prepared(key, Arc::clone(&value), charge, seq);
+        value
+    }
+}
+
+impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
+    fn add_charge(&mut self, tenant: &str, charge: usize) {
+        self.bytes += charge;
+        *self.tenant_bytes.entry(tenant.to_owned()).or_default() += charge;
+        *self.tenant_counts.entry(tenant.to_owned()).or_default() += 1;
+    }
+
+    fn release_charge(&mut self, tenant: &str, charge: usize) {
+        self.bytes -= charge;
+        if let Some(used) = self.tenant_bytes.get_mut(tenant) {
+            *used -= charge;
+            if *used == 0 {
+                self.tenant_bytes.remove(tenant);
+            }
+        }
+        if let Some(count) = self.tenant_counts.get_mut(tenant) {
+            *count -= 1;
+            if *count == 0 {
+                self.tenant_counts.remove(tenant);
+                self.tenant_order.remove(tenant);
+            }
+        }
+    }
+
+    fn record_tenant_access(&mut self, tenant: &str, key: &K, seq: u64) {
+        let live_count = self.tenant_counts.get(tenant).copied().unwrap_or(0);
+        let queue = self.tenant_order.entry(tenant.to_owned()).or_default();
+        queue.push_back((seq, key.clone()));
+        if queue.len() > 2 * live_count.max(1) && queue.len() > 32 {
+            let entries = &self.entries;
+            queue.retain(|(entry_seq, entry_key)| {
+                entries
+                    .peek(entry_key)
+                    .is_some_and(|entry| entry.access_seq == *entry_seq)
+            });
+        }
+    }
+
+    fn peek_oldest_for_tenant(&mut self, tenant: &str) -> Option<u64> {
+        let queue = self.tenant_order.get_mut(tenant)?;
+        while let Some((seq, key)) = queue.front() {
+            if self
+                .entries
+                .peek(key)
+                .is_some_and(|entry| entry.access_seq == *seq)
+            {
+                return Some(*seq);
+            }
+            queue.pop_front();
+        }
+        None
+    }
+
+    fn evict_oldest(&mut self) -> Option<usize> {
+        let (key, entry) = self.entries.pop_lru()?;
+        self.release_charge(key.tenant(), entry.charge);
+        Some(entry.charge)
+    }
+
+    fn evict_oldest_for_tenant(&mut self, tenant: &str) -> Option<usize> {
+        let queue = self.tenant_order.get_mut(tenant)?;
+        while let Some((seq, key)) = queue.pop_front() {
+            if self
+                .entries
+                .peek(&key)
+                .is_some_and(|entry| entry.access_seq == seq)
+            {
+                return self.remove_key(&key);
+            }
+        }
+        None
+    }
+
+    fn remove_key(&mut self, key: &K) -> Option<usize> {
+        let entry = self.entries.pop(key)?;
+        self.release_charge(key.tenant(), entry.charge);
+        Some(entry.charge)
+    }
+
+    fn insert_prepared(&mut self, key: K, value: Arc<V>, charge: usize, seq: u64) {
+        debug_assert!(self.entries.peek(&key).is_none());
+        let tenant = key.tenant().to_owned();
+        self.add_charge(&tenant, charge);
+        self.entries.put(
+            key.clone(),
+            CacheEntry {
+                value,
+                charge,
+                access_seq: seq,
+            },
+        );
+        self.record_tenant_access(&tenant, &key, seq);
+    }
+}

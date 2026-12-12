@@ -1,0 +1,16 @@
+[package]
+name = "s3v-index"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytes = "1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+sha2 = "=0.11.3"
+s3v-filter = { path = "../s3v-filter" }
+s3v-format = { path = "../s3v-format" }
+s3v-proto = { path = "../s3v-proto" }
+thiserror = "2"

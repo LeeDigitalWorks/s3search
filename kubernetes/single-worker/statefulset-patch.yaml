@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: s3search
+spec:
+  template:
+    spec:
+      initContainers:
+      - name: stage-private-files
+        $patch: delete
+      containers:
+      - name: api
+        volumeMounts:
+        - mountPath: /private
+          $patch: delete
+        - {name: tenant-keys, mountPath: /tenant-keys, readOnly: true}
+        - {name: tenant-signing, mountPath: /tenant-signing, readOnly: true}
+      volumes:
+      - name: credentials
+        $patch: delete
+      - name: encryption
+        $patch: delete
+      - name: private
+        $patch: delete
+      - name: tenant-keys
+        secret: {secretName: s3search-tenant-keys, defaultMode: 0440}
+      - name: tenant-signing
+        secret: {secretName: s3search-tenant-signing, defaultMode: 0440}
