@@ -17,6 +17,7 @@ use crate::{
     query::{self, Filter},
     text::{FusionStrategy, validate_text_fields},
 };
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -1640,6 +1641,7 @@ impl NativeApi {
                     options.facets,
                     self.limits.max_facet_buckets_per_field,
                 )
+                .boxed()
                 .await?;
             if options.consistency == ReadConsistency::Strong {
                 tokio::try_join!(
@@ -1674,6 +1676,7 @@ impl NativeApi {
                 options.facets,
                 self.limits.max_facet_buckets_per_field,
             )
+            .boxed()
             .await?;
             if options.consistency == ReadConsistency::Strong {
                 tokio::try_join!(

@@ -305,7 +305,9 @@ async fn probe_vector_shards(
                 .await?;
                 Ok::<_, Error>((result.hits, records, local_stage))
             }
+            .boxed()
         }))
+        .boxed()
         .await?
     } else {
         let per_shard_rerank = if filter.is_none() {
@@ -313,26 +315,32 @@ async fn probe_vector_shards(
         } else {
             None
         };
-        futures::stream::iter(targets.into_iter().map(|shard_id| async move {
-            let mut local_stage = VectorReadStage::default();
-            let query_fut = engine.query_vector_documents(
-                principal,
-                &shard_id,
-                vector,
-                top_k,
-                filter,
-                &mut local_stage,
-            );
-            let (result, records) = match per_shard_rerank {
-                Some(rerank) => {
-                    s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
-                }
-                None => query_fut.await?,
-            };
-            Ok::<_, Error>((result.hits, records, local_stage))
+        futures::stream::iter(targets.into_iter().map(|shard_id| {
+            async move {
+                let mut local_stage = VectorReadStage::default();
+                let query_fut = engine
+                    .query_vector_documents(
+                        principal,
+                        &shard_id,
+                        vector,
+                        top_k,
+                        filter,
+                        &mut local_stage,
+                    )
+                    .boxed();
+                let (result, records) = match per_shard_rerank {
+                    Some(rerank) => {
+                        s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+                    }
+                    None => query_fut.await?,
+                };
+                Ok::<_, Error>((result.hits, records, local_stage))
+            }
+            .boxed()
         }))
         .buffer_unordered(fanout)
         .try_collect::<Vec<_>>()
+        .boxed()
         .await?
     };
 
@@ -393,6 +401,7 @@ pub(super) async fn query_vectors_sharded(
         filter,
         stage,
     )
+    .boxed()
     .await?;
     let mut merged_hits = merge_vector_hits(all_hits, top_k);
 
@@ -405,6 +414,7 @@ pub(super) async fn query_vectors_sharded(
             let (extra_hits, extra_maps, extra_scanned) = probe_vector_shards(
                 engine, principal, shards, &remaining, vector, top_k, filter, stage,
             )
+            .boxed()
             .await?;
             scanned = scanned.saturating_add(extra_scanned);
             shard_maps.extend(extra_maps);
@@ -642,8 +652,10 @@ async fn probe_vector_snapshots(
                     .await?;
                     Ok::<_, Error>((result.hits, records))
                 }
+                .boxed()
             },
         ))
+        .boxed()
         .await?
     } else {
         let per_shard_rerank = if filter.is_none() {
@@ -651,21 +663,27 @@ async fn probe_vector_snapshots(
         } else {
             None
         };
-        futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| async move {
-            let mut stage = VectorReadStage::default();
-            let query_fut = engine.query_vector_documents_on_snapshot(
-                &shard_id, cut, vector, top_k, filter, &mut stage,
-            );
-            let (result, records) = match per_shard_rerank {
-                Some(rerank) => {
-                    s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
-                }
-                None => query_fut.await?,
-            };
-            Ok::<_, Error>((result.hits, records))
+        futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
+            async move {
+                let mut stage = VectorReadStage::default();
+                let query_fut = engine
+                    .query_vector_documents_on_snapshot(
+                        &shard_id, cut, vector, top_k, filter, &mut stage,
+                    )
+                    .boxed();
+                let (result, records) = match per_shard_rerank {
+                    Some(rerank) => {
+                        s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+                    }
+                    None => query_fut.await?,
+                };
+                Ok::<_, Error>((result.hits, records))
+            }
+            .boxed()
         }))
         .buffer_unordered(fanout)
         .try_collect::<Vec<_>>()
+        .boxed()
         .await?
     };
 
@@ -782,6 +800,7 @@ pub(super) async fn execute_native_vector_query_sharded(
             request.top_k,
             request.filter.as_ref(),
         )
+        .boxed()
         .await?
     };
     let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
@@ -814,6 +833,7 @@ pub(super) async fn execute_native_vector_query_sharded(
                     request.top_k,
                     request.filter.as_ref(),
                 )
+                .boxed()
                 .await?
             };
             scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
@@ -891,6 +911,7 @@ pub(super) async fn execute_native_query_sharded(
                 request.top_k,
                 request.filter.as_ref(),
             )
+            .boxed()
             .await?;
             let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
@@ -911,6 +932,7 @@ pub(super) async fn execute_native_query_sharded(
                         request.top_k,
                         request.filter.as_ref(),
                     )
+                    .boxed()
                     .await?;
                     scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
                     shard_maps.extend(extra_maps);
@@ -1146,6 +1168,7 @@ pub(super) async fn execute_native_query_sharded(
                             request.top_k,
                             request.filter.as_ref(),
                         )
+                        .boxed()
                         .await?;
                         shard_maps.extend(extra_maps);
                         merged_vector.extend(extra_hits);
