@@ -895,3 +895,212 @@ async fn canonical_sequence_disagreement_preserves_corruption_and_drains_pages()
     drop(permit);
     assert_eq!(fixture.observer.reserved.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn multi_page_candidate_wave_acquires_single_cpu_permit_without_starvation() {
+    struct MultiPageBatch {
+        member: usize,
+        payload: Bytes,
+    }
+
+    impl ProtectedCandidateBatch for MultiPageBatch {
+        fn frames(&self, member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            assert_eq!(member, self.member);
+            Ok(vec![(
+                member,
+                CandidateFrame::from_plaintext(&self.payload, Encoding::Int8),
+            )])
+        }
+    }
+
+    struct MultiPageView {
+        batches: Vec<Arc<MultiPageBatch>>,
+        records: Records,
+        cpu: Arc<Semaphore>,
+        candidate_reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for MultiPageView {
+        fn packed(&self) -> bool {
+            false
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            unreachable!()
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::Int8)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            ordinal: usize,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            assert_eq!(ordinal, 0);
+            let reservation = workspace.retain_page_records(
+                packed_page_stats(),
+                2,
+                CompactPageKind::Canonical,
+            )?;
+            Ok(CompactPageRecords::new(self.records.clone(), reservation))
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            encoding: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            assert_eq!(encoding, Encoding::Int8);
+            let idx: usize = reference
+                .key
+                .strip_prefix("candidate-")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // Stagger completions AND briefly hold the single shared CPU permit during a fetch
+            // (simulating ciphertext decrypt contention) so a per-page-wave scorer would both
+            // bounce CPU multiple times and contend with sibling decrypts.
+            if idx == 1 {
+                tokio::task::yield_now().await;
+            } else if idx == 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                let permit = self.cpu.clone().acquire_owned().await.unwrap();
+                drop(permit);
+            }
+            self.candidate_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.batches[idx].clone())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let records = records();
+    let record_list: Vec<VersionedDocument> = records.values().cloned().collect();
+    let mut batches = Vec::with_capacity(3);
+    let mut clusters = Vec::with_capacity(3);
+    for (idx, doc) in record_list.iter().enumerate() {
+        let payload = s3v_index::compact_candidates::encode(
+            Encoding::Int8,
+            &[0.0, 0.0],
+            2,
+            std::iter::once((0u32, doc)),
+        )
+        .unwrap();
+        batches.push(Arc::new(MultiPageBatch {
+            member: idx,
+            payload,
+        }));
+        clusters.push(Cluster {
+            center: vec![0.0, 0.0],
+            pages: vec![ObjectRef {
+                key: format!("candidate-{idx}"),
+                bytes: 1,
+                sha256: String::new(),
+            }],
+            encoding: Some(Encoding::Int8),
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: None,
+        });
+    }
+
+    let view = MultiPageView {
+        batches,
+        records,
+        cpu: fixture.cpu.clone(),
+        candidate_reads: AtomicUsize::new(0),
+    };
+    let (gate, control) = CompactWorkspaceGate::channel();
+    let mut budget = fixture.budget(Fixture::full_charge());
+    budget.set_workspace_gate(gate);
+
+    let cluster_refs: Vec<&Cluster> = clusters.iter().collect();
+    let store = NoopRead;
+    let changed = BTreeSet::<&str>::new();
+    let scored_waves = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = scored_waves.clone();
+    let gate_driver = std::thread::spawn(move || {
+        while let Ok(event) = control.events.recv() {
+            if matches!(event, CompactWorkspaceEvent::Scored(_)) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = control.release.send(());
+            } else if matches!(event, CompactWorkspaceEvent::WorkspaceReleased) {
+                let _ = control.release.send(());
+            }
+        }
+    });
+
+    let (hits, _) = {
+        let work = search_compact_pages(
+            &store,
+            &fixture.cache,
+            fixture.cpu.clone(),
+            &budget,
+            &fixture.key,
+            &view,
+            Encoding::Int8,
+            &cluster_refs,
+            crate::CentroidQuery {
+                vector: &[0.0, 0.0],
+                top_k: 2,
+                probes: 3,
+                filter: None,
+            },
+            None,
+            BTreeMap::new(),
+            &changed,
+        );
+        work.await.unwrap()
+    };
+    drop(budget);
+    gate_driver.join().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(view.candidate_reads.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        scored_waves.load(Ordering::SeqCst),
+        1,
+        "entire 3-page candidate wave must acquire CPU scoring permit exactly once"
+    );
+}

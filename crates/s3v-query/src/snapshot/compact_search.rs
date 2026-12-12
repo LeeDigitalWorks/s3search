@@ -6,7 +6,7 @@ use super::{
     SnapshotCache, SnapshotReadRef, bounded_read_cpu_permit, centroid_page_budget,
     compact_workspace, json_value_charge, read_cpu_permit, replay_cache, route_plan,
 };
-use futures::{FutureExt, StreamExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -856,7 +856,7 @@ pub(super) async fn search_compact_pages_timed(
             }
         }
         let cache_candidates = cache.cache_packed_pages && cache.compact_candidates.budget > 0;
-        let mut ready_batches: Vec<(Vec<usize>, Arc<dyn ProtectedCandidateBatch>)> =
+        let mut batch_items: Vec<(Vec<usize>, Arc<dyn ProtectedCandidateBatch>)> =
             Vec::with_capacity(refs.len());
         let mut misses: Vec<(ObjectRef, Vec<usize>)> = Vec::new();
         for (reference, indexes) in refs {
@@ -866,15 +866,62 @@ pub(super) async fn search_compact_pages_timed(
                     object: reference.clone(),
                 };
                 if let Some(cached) = cache.compact_candidates.get(&page_key) {
-                    ready_batches.push((indexes, Arc::clone(&cached.0)));
+                    batch_items.push((indexes, Arc::clone(&cached.0)));
                     continue;
                 }
             }
             misses.push((reference, indexes));
         }
 
+        if !misses.is_empty() {
+            let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
+            let fetch_window = cache.centroid_read_window.max(1);
+            let fetched: Vec<(Vec<usize>, Arc<dyn ProtectedCandidateBatch>)> =
+                futures::stream::iter(misses)
+                    .map(|(reference, indexes)| async move {
+                        let page_key = CheckpointPageKey {
+                            checkpoint: key.clone(),
+                            object: reference.clone(),
+                        };
+                        let cached = cache
+                            .compact_candidate_loads
+                            .get_or_init(page_key.clone(), || {}, async {
+                                if cache_candidates
+                                    && let Some(cached) = cache.compact_candidates.get(&page_key)
+                                {
+                                    return Ok(cached);
+                                }
+                                let _read = cache
+                                    .centroid_reads
+                                    .acquire()
+                                    .await
+                                    .expect("cache owns semaphore");
+                                let batch = checkpoint
+                                    .read_candidate_batch(blobs, &reference, encoding)
+                                    .await?;
+                                cache.metrics.observe_compact_page_read("candidate");
+                                let wrapped = CachedCandidateBatch(batch);
+                                if cache_candidates {
+                                    let charge = usize::try_from(reference.bytes)
+                                        .unwrap_or(usize::MAX)
+                                        .max(1024);
+                                    Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
+                                } else {
+                                    Ok(Arc::new(wrapped))
+                                }
+                            })
+                            .await?;
+                        Ok::<_, Error>((indexes, Arc::clone(&cached.0)))
+                    })
+                    .buffer_unordered(fetch_window)
+                    .try_collect()
+                    .await?;
+            batch_items.extend(fetched);
+            drop(fetch);
+        }
+
         let mut nonempty = vec![false; end - next];
-        if !ready_batches.is_empty() || !misses.is_empty() {
+        if !batch_items.is_empty() {
             enum ClusterCenter {
                 None,
                 Shared(Arc<[f64]>),
@@ -906,52 +953,6 @@ pub(super) async fn search_compact_pages_timed(
                 batch: Arc<dyn ProtectedCandidateBatch>,
             }
 
-            let make_miss_fut = |reference: ObjectRef, indexes: Vec<usize>| async move {
-                let page_key = CheckpointPageKey {
-                    checkpoint: key.clone(),
-                    object: reference.clone(),
-                };
-                let cached = cache
-                    .compact_candidate_loads
-                    .get_or_init(page_key.clone(), || {}, async {
-                        if cache_candidates
-                            && let Some(cached) = cache.compact_candidates.get(&page_key)
-                        {
-                            return Ok(cached);
-                        }
-                        let _read = cache
-                            .centroid_reads
-                            .acquire()
-                            .await
-                            .expect("cache owns semaphore");
-                        let batch = checkpoint
-                            .read_candidate_batch(blobs, &reference, encoding)
-                            .await?;
-                        cache.metrics.observe_compact_page_read("candidate");
-                        let wrapped = CachedCandidateBatch(batch);
-                        if cache_candidates {
-                            let charge = usize::try_from(reference.bytes)
-                                .unwrap_or(usize::MAX)
-                                .max(1024);
-                            Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
-                        } else {
-                            Ok(Arc::new(wrapped))
-                        }
-                    })
-                    .await?;
-                Ok::<_, Error>((indexes, Arc::clone(&cached.0)))
-            };
-
-            let fetch_window = cache.centroid_read_window.max(1);
-            let mut miss_iter = misses.into_iter();
-            let mut inflight = FuturesUnordered::new();
-            for _ in 0..fetch_window {
-                let Some((reference, indexes)) = miss_iter.next() else {
-                    break;
-                };
-                inflight.push(make_miss_fut(reference, indexes));
-            }
-
             let cpu_wait = if cache.centroid_scoring_cpu_wait.is_zero() {
                 MATERIALIZED_READ_CPU_WAIT
                     .try_with(|wait| *wait)
@@ -960,250 +961,186 @@ pub(super) async fn search_compact_pages_timed(
                 cache.centroid_scoring_cpu_wait
             };
 
-            while !ready_batches.is_empty() || !inflight.is_empty() {
-                if ready_batches.is_empty() {
-                    let fetch =
-                        PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
-                    if let Some(item) = inflight.next().await {
-                        ready_batches.push(item?);
-                        if let Some((reference, indexes)) = miss_iter.next() {
-                            inflight.push(make_miss_fut(reference, indexes));
-                        }
-                        while let Some(polled) = inflight.next().now_or_never() {
-                            match polled {
-                                Some(Ok(next_item)) => {
-                                    ready_batches.push(next_item);
-                                    if let Some((reference, indexes)) = miss_iter.next() {
-                                        inflight.push(make_miss_fut(reference, indexes));
-                                    }
-                                }
-                                Some(Err(err)) => return Err(err),
-                                None => break,
+            let permit = bounded_read_cpu_permit(
+                cpu.clone(),
+                timing.as_deref_mut(),
+                "bundle_scoring",
+                cpu_wait,
+                bundle_wait.as_mut(),
+            )
+            .await?;
+            let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
+            let wave = batch_items;
+            let scored_batches: Vec<ScoredBatchItem> = wave
+                .into_iter()
+                .map(|(indexes, batch)| {
+                    let can_omit_center = q_rot.is_some() && batch.supports_prepared_rabitq();
+                    let clusters = indexes
+                        .into_iter()
+                        .map(|index| {
+                            let (orig_idx, cluster, dist_sq) = ranked[index];
+                            let local = !cluster.rerank_pages.is_empty();
+                            let page_count = if local {
+                                cluster.rerank_pages.len()
+                            } else {
+                                checkpoint.page_count()
+                            };
+                            let c_rot = cluster_rotations
+                                .get(orig_idx)
+                                .and_then(|rot| rot.as_ref())
+                                .cloned();
+                            let center = if can_omit_center
+                                && c_rot.is_some()
+                                && dist_sq.is_finite()
+                                && cluster.center.len() == key.schema.dimension
+                            {
+                                ClusterCenter::None
+                            } else if let Some(shared) = cluster_centers.get(orig_idx) {
+                                ClusterCenter::Shared(Arc::clone(shared))
+                            } else {
+                                ClusterCenter::Owned(cluster.center.clone())
+                            };
+                            SelectedClusterTarget {
+                                index,
+                                member: orig_idx,
+                                center,
+                                c_rot,
+                                q_rel_norm_sq: dist_sq,
+                                local,
+                                page_count,
                             }
-                        }
-                    }
-                    drop(fetch);
-                    if ready_batches.is_empty() {
-                        continue;
-                    }
-                }
-
-                let permit = bounded_read_cpu_permit(
-                    cpu.clone(),
-                    timing.as_deref_mut(),
-                    "bundle_scoring",
-                    cpu_wait,
-                    bundle_wait.as_mut(),
-                )
-                .await?;
-                let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
-                let wave = std::mem::take(&mut ready_batches);
-                let scored_batches: Vec<ScoredBatchItem> = wave
-                    .into_iter()
-                    .map(|(indexes, batch)| {
-                        let can_omit_center = q_rot.is_some() && batch.supports_prepared_rabitq();
-                        let clusters = indexes
-                            .into_iter()
-                            .map(|index| {
-                                let (orig_idx, cluster, dist_sq) = ranked[index];
-                                let local = !cluster.rerank_pages.is_empty();
-                                let page_count = if local {
-                                    cluster.rerank_pages.len()
-                                } else {
-                                    checkpoint.page_count()
-                                };
-                                let c_rot = cluster_rotations
-                                    .get(orig_idx)
-                                    .and_then(|rot| rot.as_ref())
-                                    .cloned();
-                                let center = if can_omit_center
-                                    && c_rot.is_some()
-                                    && dist_sq.is_finite()
-                                    && cluster.center.len() == key.schema.dimension
-                                {
-                                    ClusterCenter::None
-                                } else if let Some(shared) = cluster_centers.get(orig_idx) {
-                                    ClusterCenter::Shared(Arc::clone(shared))
-                                } else {
-                                    ClusterCenter::Owned(cluster.center.clone())
-                                };
-                                SelectedClusterTarget {
-                                    index,
-                                    member: orig_idx,
-                                    center,
-                                    c_rot,
-                                    q_rel_norm_sq: dist_sq,
-                                    local,
-                                    page_count,
-                                }
-                            })
-                            .collect();
-                        ScoredBatchItem { clusters, batch }
-                    })
-                    .collect();
-                let vector = vector.clone();
-                let q_rot = q_rot.clone();
-                let metric = key.schema.metric;
-                let overlay_ref = overlay.clone();
-                let has_changed = !overlay_ref.changed.is_empty();
-                #[cfg(test)]
-                let workspace = workspace.clone();
-                let mut candidates_in = candidates;
-                let (reply, mut receive) = tokio::sync::oneshot::channel();
-                let worker = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let result = (|| {
-                        let mut wave_nonempty = Vec::new();
-                        let mut cutoff = if candidates_in.values.len() == limit {
-                            candidates_in
-                                .values
-                                .peek()
-                                .expect("non-empty heap")
-                                .distance
-                        } else {
-                            f64::INFINITY
-                        };
-                        for item in scored_batches {
-                            let frames = item.batch.frames(item.clusters[0].member)?;
-                            for target in item.clusters {
-                                let mut found = false;
-                                for (_, frame) in
-                                    frames.iter().filter(|(id, _)| *id == target.member)
-                                {
-                                    found = true;
-                                    let target_cluster = target.local.then_some(target.index);
-                                    let eligible = frame.score_threshold_prepared(
-                                        target.center.as_deref(),
-                                        metric,
-                                        &vector,
-                                        q_rot.as_deref(),
-                                        target.c_rot.as_deref(),
-                                        Some(target.q_rel_norm_sq),
-                                        target.page_count,
-                                        cursor,
-                                        &mut cutoff,
-                                        has_changed,
-                                        |key| overlay_ref.changed.contains(key),
-                                        |ordinal, sequence, key, distance, cutoff_ref| {
-                                            if candidates_in.values.len() < limit {
-                                                candidates_in.values.push(CompactCandidate {
-                                                    distance,
-                                                    key: key.to_owned(),
-                                                    ordinal,
-                                                    cluster: target_cluster,
-                                                    sequence,
-                                                });
-                                                if candidates_in.values.len() == limit {
-                                                    *cutoff_ref = candidates_in
-                                                        .values
-                                                        .peek()
-                                                        .expect("non-empty heap")
-                                                        .distance;
-                                                }
+                        })
+                        .collect();
+                    ScoredBatchItem { clusters, batch }
+                })
+                .collect();
+            let vector = vector.clone();
+            let q_rot = q_rot.clone();
+            let metric = key.schema.metric;
+            let overlay_ref = overlay.clone();
+            let has_changed = !overlay_ref.changed.is_empty();
+            #[cfg(test)]
+            let workspace = workspace.clone();
+            let mut candidates_in = candidates;
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = (|| {
+                    let mut wave_nonempty = Vec::new();
+                    let mut cutoff = if candidates_in.values.len() == limit {
+                        candidates_in
+                            .values
+                            .peek()
+                            .expect("non-empty heap")
+                            .distance
+                    } else {
+                        f64::INFINITY
+                    };
+                    for item in scored_batches {
+                        let frames = item.batch.frames(item.clusters[0].member)?;
+                        for target in item.clusters {
+                            let mut found = false;
+                            for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
+                                found = true;
+                                let target_cluster = target.local.then_some(target.index);
+                                let eligible = frame.score_threshold_prepared(
+                                    target.center.as_deref(),
+                                    metric,
+                                    &vector,
+                                    q_rot.as_deref(),
+                                    target.c_rot.as_deref(),
+                                    Some(target.q_rel_norm_sq),
+                                    target.page_count,
+                                    cursor,
+                                    &mut cutoff,
+                                    has_changed,
+                                    |key| overlay_ref.changed.contains(key),
+                                    |ordinal, sequence, key, distance, cutoff_ref| {
+                                        if candidates_in.values.len() < limit {
+                                            candidates_in.values.push(CompactCandidate {
+                                                distance,
+                                                key: key.to_owned(),
+                                                ordinal,
+                                                cluster: target_cluster,
+                                                sequence,
+                                            });
+                                            if candidates_in.values.len() == limit {
+                                                *cutoff_ref = candidates_in
+                                                    .values
+                                                    .peek()
+                                                    .expect("non-empty heap")
+                                                    .distance;
+                                            }
+                                            return;
+                                        }
+                                        if let Some(mut worst) = candidates_in.values.peek_mut() {
+                                            if distance > worst.distance {
                                                 return;
                                             }
-                                            if let Some(mut worst) = candidates_in.values.peek_mut()
+                                            if distance == worst.distance
+                                                && distance
+                                                    .total_cmp(&worst.distance)
+                                                    .then_with(|| key.cmp(&worst.key))
+                                                    .is_ge()
                                             {
-                                                if distance > worst.distance {
-                                                    return;
-                                                }
-                                                if distance == worst.distance
-                                                    && distance
-                                                        .total_cmp(&worst.distance)
-                                                        .then_with(|| key.cmp(&worst.key))
-                                                        .is_ge()
-                                                {
-                                                    return;
-                                                }
-                                                worst.distance = distance;
-                                                worst.key.clear();
-                                                worst.key.push_str(key);
-                                                worst.ordinal = ordinal;
-                                                worst.cluster = target_cluster;
-                                                worst.sequence = sequence;
+                                                return;
                                             }
-                                            *cutoff_ref = candidates_in
-                                                .values
-                                                .peek()
-                                                .expect("non-empty heap")
-                                                .distance;
-                                        },
-                                    )?;
-                                    if eligible {
-                                        wave_nonempty.push(target.index);
-                                    }
-                                }
-                                if !found {
-                                    return Err(Error::Corrupt(
-                                        "candidate bundle missing selected centroid".into(),
-                                    ));
+                                            worst.distance = distance;
+                                            worst.key.clear();
+                                            worst.key.push_str(key);
+                                            worst.ordinal = ordinal;
+                                            worst.cluster = target_cluster;
+                                            worst.sequence = sequence;
+                                        }
+                                        *cutoff_ref = candidates_in
+                                            .values
+                                            .peek()
+                                            .expect("non-empty heap")
+                                            .distance;
+                                    },
+                                )?;
+                                if eligible {
+                                    wave_nonempty.push(target.index);
                                 }
                             }
-                        }
-                        Ok(wave_nonempty)
-                    })();
-                    #[cfg(test)]
-                    let result =
-                        workspace.complete_scoring_for_test(result, candidates_in.values.len());
-                    match result {
-                        Ok(wave_nonempty) => {
-                            if let Err(unsent) = reply.send(Ok((candidates_in, wave_nonempty)))
-                                && let Ok((candidates_in, _)) = unsent
-                            {
-                                compact_workspace::release_candidates_for_worker(candidates_in);
+                            if !found {
+                                return Err(Error::Corrupt(
+                                    "candidate bundle missing selected centroid".into(),
+                                ));
                             }
                         }
-                        Err(error) => {
+                    }
+                    Ok(wave_nonempty)
+                })();
+                #[cfg(test)]
+                let result =
+                    workspace.complete_scoring_for_test(result, candidates_in.values.len());
+                match result {
+                    Ok(wave_nonempty) => {
+                        if let Err(unsent) = reply.send(Ok((candidates_in, wave_nonempty)))
+                            && let Ok((candidates_in, _)) = unsent
+                        {
                             compact_workspace::release_candidates_for_worker(candidates_in);
-                            let _ = reply.send(Err(error));
                         }
                     }
-                    #[cfg(test)]
-                    workspace.after_worker_for_test();
-                });
+                    Err(error) => {
+                        compact_workspace::release_candidates_for_worker(candidates_in);
+                        let _ = reply.send(Err(error));
+                    }
+                }
+                #[cfg(test)]
+                workspace.after_worker_for_test();
+            });
 
-                let mut fetch_err: Option<Error> = None;
-                let worker_result = loop {
-                    if inflight.is_empty() {
-                        break receive.await.map_err(|_| {
-                            Error::Dependency("compact candidate scoring failed".into())
-                        });
-                    }
-                    tokio::select! {
-                        biased;
-                        reply_res = &mut receive => {
-                            break reply_res
-                                .map_err(|_| Error::Dependency("compact candidate scoring failed".into()));
-                        }
-                        next_item = inflight.next() => {
-                            match next_item {
-                                Some(Ok(item)) => {
-                                    ready_batches.push(item);
-                                    if let Some((reference, indexes)) = miss_iter.next() {
-                                        inflight.push(make_miss_fut(reference, indexes));
-                                    }
-                                }
-                                Some(Err(err)) => {
-                                    fetch_err = Some(err);
-                                    drop(receive);
-                                    break Err(Error::Dependency("aborted after candidate fetch failure".into()));
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                };
-                // Join worker before propagating errors or entering the next scoring wave so CPU
-                // permit and candidate-heap ownership remain strictly serialized.
-                let _ = worker.await;
-                if let Some(err) = fetch_err {
-                    return Err(err);
-                }
-                let (updated, eligible) = worker_result??;
-                candidates = updated;
-                for index in eligible {
-                    nonempty[index - next] = true;
-                }
+            let worker_result = receive
+                .await
+                .map_err(|_| Error::Dependency("compact candidate scoring failed".into()));
+            // Join worker before propagating errors or returning CPU capacity to callers.
+            let _ = worker.await;
+            let (updated, eligible) = worker_result??;
+            candidates = updated;
+            for index in eligible {
+                nonempty[index - next] = true;
             }
         }
         remaining =
