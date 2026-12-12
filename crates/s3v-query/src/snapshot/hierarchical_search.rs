@@ -145,7 +145,13 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     });
 
     if let Some(encoding) = encoding {
-        let initial_clusters = collect_eligible_clusters(&initial_partitions, request.filter);
+        let rot_dim = if encoding == s3v_index::Encoding::RaBitQ {
+            snapshot.schema.dimension
+        } else {
+            0
+        };
+        let (initial_clusters, initial_rotations) =
+            collect_eligible_clusters_with_rotations(&initial_partitions, rot_dim, request.filter);
         let max_candidates = compact_workspace::max_selected_candidates_for_budget(
             workspace,
             snapshot.schema.dimension,
@@ -183,6 +189,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             directory,
             encoding,
             &initial_clusters,
+            &initial_rotations,
             request,
             rerank_limit,
             Arc::clone(&overlay),
@@ -209,6 +216,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     directory,
                     encoding,
                     &initial_clusters,
+                    &initial_rotations,
                     request,
                     expanded_rerank,
                     Arc::clone(&overlay),
@@ -239,7 +247,11 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     )
                     .await?;
                     next_l0 = end_l0;
-                    let wave_clusters = collect_eligible_clusters(&wave_partitions, request.filter);
+                    let (wave_clusters, wave_rotations) = collect_eligible_clusters_with_rotations(
+                        &wave_partitions,
+                        rot_dim,
+                        request.filter,
+                    );
                     if wave_clusters.is_empty() {
                         continue;
                     }
@@ -256,6 +268,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                         directory,
                         encoding,
                         &wave_clusters,
+                        &wave_rotations,
                         wave_request,
                         expanded_rerank,
                         Arc::clone(&empty_overlay),
@@ -362,19 +375,36 @@ async fn load_l1_partitions(
         .await
 }
 
+type EligibleClusterSelection<'a> = (Vec<&'a Cluster>, Vec<Option<Arc<[f64]>>>);
+
 fn collect_eligible_clusters<'a>(
     partitions: &'a [Arc<HierarchicalL1Partition>],
     filter: Option<&s3v_filter::Filter>,
 ) -> Vec<&'a Cluster> {
+    collect_eligible_clusters_with_rotations(partitions, 0, filter).0
+}
+
+fn collect_eligible_clusters_with_rotations<'a>(
+    partitions: &'a [Arc<HierarchicalL1Partition>],
+    rotation_dim: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> EligibleClusterSelection<'a> {
     let mut clusters = Vec::new();
+    let mut rotations = Vec::new();
     for partition in partitions {
-        for cluster in &partition.clusters {
+        let rots = (rotation_dim > 0)
+            .then(|| partition.rotated_centers(rotation_dim))
+            .flatten();
+        for (idx, cluster) in partition.clusters.iter().enumerate() {
             if filter.is_none_or(|f| cluster.may_match(f)) {
                 clusters.push(cluster);
+                if rotation_dim > 0 {
+                    rotations.push(rots.and_then(|slice| slice.get(idx).cloned()));
+                }
             }
         }
     }
-    clusters
+    (clusters, rotations)
 }
 
 fn merge_search_results(

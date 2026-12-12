@@ -76,3 +76,7 @@ rustix = { version = "1", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
 proptest = "1"
 tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

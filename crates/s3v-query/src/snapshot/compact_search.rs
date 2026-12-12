@@ -608,8 +608,19 @@ pub async fn search_compact_pages(
         records: overlay,
     });
     search_compact_pages_timed(
-        blobs, cache, cpu, workspace, key, checkpoint, encoding, clusters, request, rerank,
-        overlay, None,
+        blobs,
+        cache,
+        cpu,
+        workspace,
+        key,
+        checkpoint,
+        encoding,
+        clusters,
+        &[],
+        request,
+        rerank,
+        overlay,
+        None,
     )
     .await
 }
@@ -624,6 +635,7 @@ pub(super) async fn search_compact_pages_timed(
     checkpoint: &dyn ProtectedCheckpointView,
     encoding: s3v_index::Encoding,
     clusters: &[&s3v_index::centroid_blocks::Cluster],
+    cluster_rotations: &[Option<Arc<[f64]>>],
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
     overlay: Arc<replay_cache::ReplayOverlay>,
@@ -641,6 +653,10 @@ pub(super) async fn search_compact_pages_timed(
     };
     let vector = Arc::new(request.vector.to_vec());
     let coordinates = coordinates(key.schema.metric, &vector);
+    let q_rot: Option<Arc<[f64]>> = (encoding == s3v_index::Encoding::RaBitQ)
+        .then(|| s3v_index::rabitq::rotate(key.schema.dimension, &coordinates).ok())
+        .flatten()
+        .map(Arc::from);
     let mut ranked: Vec<_> = clusters.iter().copied().enumerate().collect();
     ranked.sort_by_cached_key(|(_, cluster)| {
         squared_distance(&cluster.center, &coordinates).to_bits()
@@ -746,6 +762,7 @@ pub(super) async fn search_compact_pages_timed(
                 index: usize,
                 member: usize,
                 center: Vec<f64>,
+                c_rot: Option<Arc<[f64]>>,
                 local: bool,
                 page_count: usize,
             }
@@ -777,7 +794,7 @@ pub(super) async fn search_compact_pages_timed(
                     let clusters = indexes
                         .into_iter()
                         .map(|index| {
-                            let (member, cluster) = ranked[index];
+                            let (orig_idx, cluster) = ranked[index];
                             let local = !cluster.rerank_pages.is_empty();
                             let page_count = if local {
                                 cluster.rerank_pages.len()
@@ -786,8 +803,12 @@ pub(super) async fn search_compact_pages_timed(
                             };
                             SelectedClusterTarget {
                                 index,
-                                member,
+                                member: orig_idx,
                                 center: cluster.center.clone(),
+                                c_rot: cluster_rotations
+                                    .get(orig_idx)
+                                    .and_then(|rot| rot.as_ref())
+                                    .cloned(),
                                 local,
                                 page_count,
                             }
@@ -797,8 +818,10 @@ pub(super) async fn search_compact_pages_timed(
                 })
                 .collect();
             let vector = vector.clone();
+            let q_rot = q_rot.clone();
             let metric = key.schema.metric;
             let overlay_ref = overlay.clone();
+            let has_changed = !overlay_ref.changed.is_empty();
             #[cfg(test)]
             let workspace = workspace.clone();
             let (reply, receive) = tokio::sync::oneshot::channel();
@@ -813,14 +836,16 @@ pub(super) async fn search_compact_pages_timed(
                             for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
                                 found = true;
                                 let mut eligible = false;
-                                frame.score(
+                                frame.score_prepared(
                                     &target.center,
                                     metric,
                                     &vector,
+                                    q_rot.as_deref(),
+                                    target.c_rot.as_deref(),
                                     target.page_count,
                                     cursor,
                                     |ordinal, sequence, key, distance| {
-                                        if overlay_ref.changed.contains(key) {
+                                        if has_changed && overlay_ref.changed.contains(key) {
                                             return;
                                         }
                                         eligible = true;
@@ -983,7 +1008,7 @@ pub(super) async fn search_compact_pages_timed(
         })
         .collect();
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
-    let mut page_records = Records::new();
+    let mut page_records: BTreeMap<String, Arc<VersionedDocument>> = BTreeMap::new();
     let mut cache_misses = Vec::new();
     for (ordinal, local, candidates) in requests {
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
@@ -1037,25 +1062,27 @@ pub(super) async fn search_compact_pages_timed(
                                 .acquire()
                                 .await
                                 .expect("cache owns semaphore");
-                            let records: Records = if let Some(reference) = local {
+                            let page = if let Some(reference) = local {
                                 let list = checkpoint.read_rerank_page(blobs, &reference).await?;
-                                let mut map = Records::new();
-                                for doc in list {
-                                    if map.insert(doc.document.key.clone(), doc).is_some() {
+                                for pair in list.windows(2) {
+                                    if pair[0].document.key >= pair[1].document.key {
                                         return Err(Error::Corrupt(
-                                            "duplicate key in compact rerank page".into(),
+                                            "duplicate or unsorted key in compact rerank page"
+                                                .into(),
                                         ));
                                     }
                                 }
-                                map
+                                super::CachedRerankPage::from_sorted_vec(list)
                             } else {
-                                checkpoint.read_page(blobs, ordinal).await?
+                                super::CachedRerankPage::from_records(
+                                    checkpoint.read_page(blobs, ordinal).await?,
+                                )
                             };
                             cache.metrics.observe_compact_page_read("rerank");
-                            let charge = rerank_records_charge(&records, rerank_object.bytes);
+                            let charge = rerank_records_charge(&page, rerank_object.bytes);
                             Ok(cache
                                 .compact_rerank_pages
-                                .remember(rerank_key, records, charge))
+                                .remember(rerank_key, page, charge))
                         })
                         .await?;
                     candidates
@@ -1106,7 +1133,7 @@ pub(super) async fn search_compact_pages_timed(
                                         "compact candidate disagrees with canonical record".into(),
                                     )
                                 })?;
-                            Ok((candidate.key, record))
+                            Ok((candidate.key, Arc::new(record)))
                         })
                         .collect::<Result<Vec<_>>>()
                 }
@@ -1126,7 +1153,10 @@ pub(super) async fn search_compact_pages_timed(
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
     let hits = crate::score_records(
         &key.schema,
-        page_records.iter().chain(overlay.records.iter()),
+        page_records
+            .iter()
+            .map(|(k, v)| (k, v.as_ref()))
+            .chain(overlay.records.iter()),
         request.vector,
         request.top_k,
         request.filter,
@@ -1136,6 +1166,7 @@ pub(super) async fn search_compact_pages_timed(
         .map(|hit| {
             let record = page_records
                 .remove(&hit.key)
+                .map(Arc::unwrap_or_clone)
                 .or_else(|| overlay.records.get(&hit.key).cloned())
                 .expect("scored compact candidate");
             (hit.key.clone(), record)
@@ -1144,11 +1175,11 @@ pub(super) async fn search_compact_pages_timed(
     Ok((hits, Arc::new(matched)))
 }
 
-fn rerank_records_charge(records: &Records, encoded_bytes: u64) -> usize {
+fn rerank_records_charge(records: &super::CachedRerankPage, encoded_bytes: u64) -> usize {
     let mut total = usize::try_from(encoded_bytes)
         .unwrap_or(usize::MAX)
         .max(1024);
-    for record in records.values() {
+    for record in &records.0 {
         let doc_bytes = record
             .document
             .key
@@ -1412,6 +1443,7 @@ pub async fn search_centroid_snapshot_observed(
                 directory,
                 encoding,
                 &clusters,
+                &[],
                 request,
                 compact_rerank,
                 overlay,

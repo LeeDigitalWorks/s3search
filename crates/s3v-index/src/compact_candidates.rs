@@ -395,7 +395,15 @@ pub struct Page<'a> {
     rows: Vec<Row<'a>>,
 }
 
-pub fn decode(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<Page<'_>> {
+struct ParsedHeader<'a> {
+    count: usize,
+    code_bytes: usize,
+    scales: Vec<f64>,
+    scales_f32: Option<Vec<f32>>,
+    rest: &'a [u8],
+}
+
+fn parse_header(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<ParsedHeader<'_>> {
     if payload.len() < HEADER_BYTES
         || payload.len() > MAX_BATCH_BYTES
         || !payload.starts_with(MAGIC)
@@ -425,88 +433,234 @@ pub fn decode(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<Pa
         }
         scales.push(scale);
     }
-    let mut rows = Vec::with_capacity(count);
-    for _ in 0..count {
-        if rest.len() < IDENTITY_BYTES {
-            return Err(corrupt("truncated compact candidate identity"));
-        }
-        let page = rest.get_u32_le();
-        let sequence = rest.get_u64_le();
-        let key_bytes = rest.get_u16_le() as usize;
-        if page as usize >= MAX_TREE_PACKED_RECORD_PAGES
-            || sequence == 0
-            || !(1..=MAX_ID_BYTES).contains(&key_bytes)
-            || rest.len() < key_bytes + code_bytes
+    let scales_f32 = if encoding == Encoding::Int8 {
+        to_f32_slice(&scales)
+    } else {
+        None
+    };
+    Ok(ParsedHeader {
+        count,
+        code_bytes,
+        scales,
+        scales_f32,
+        rest,
+    })
+}
+
+fn parse_next_row<'a>(
+    rest: &mut &'a [u8],
+    encoding: Encoding,
+    dimension: usize,
+    code_bytes: usize,
+) -> Result<(u32, u64, &'a str, &'a [u8])> {
+    if rest.len() < IDENTITY_BYTES {
+        return Err(corrupt("truncated compact candidate identity"));
+    }
+    let page = rest.get_u32_le();
+    let sequence = rest.get_u64_le();
+    let key_bytes = rest.get_u16_le() as usize;
+    if page as usize >= MAX_TREE_PACKED_RECORD_PAGES
+        || sequence == 0
+        || !(1..=MAX_ID_BYTES).contains(&key_bytes)
+        || rest.len() < key_bytes + code_bytes
+    {
+        return Err(corrupt("invalid compact candidate row"));
+    }
+    let (key, rest_of_row) = rest.split_at(key_bytes);
+    let key = std::str::from_utf8(key).map_err(|_| corrupt("invalid compact candidate key"))?;
+    validate_key(key).map_err(|_| corrupt("invalid compact candidate key"))?;
+    let (code, remaining) = rest_of_row.split_at(code_bytes);
+    if encoding == Encoding::OneBit {
+        let mut numbers = code;
+        let norm_squared = numbers.get_f64_le();
+        let correction = numbers.get_f64_le();
+        let maximum_residual = 2.0 * f64::from(f32::MAX);
+        if !norm_squared.is_finite()
+            || !(0.0..=maximum_residual.powi(2) * dimension as f64 * 1.000_001)
+                .contains(&norm_squared)
+            || !correction.is_finite()
+            || !(0.0..=maximum_residual * (dimension as f64).sqrt() * 1.000_001)
+                .contains(&correction)
+            || (norm_squared == 0.0) != (correction == 0.0)
+            || (!dimension.is_multiple_of(8) && numbers[dimension / 8] >> (dimension % 8) != 0)
         {
-            return Err(corrupt("invalid compact candidate row"));
+            return Err(corrupt("invalid compact candidate residual"));
         }
-        let (key, rest_of_row) = rest.split_at(key_bytes);
-        let key = std::str::from_utf8(key).map_err(|_| corrupt("invalid compact candidate key"))?;
-        validate_key(key).map_err(|_| corrupt("invalid compact candidate key"))?;
-        let (code, remaining) = rest_of_row.split_at(code_bytes);
-        if encoding == Encoding::OneBit {
-            let mut numbers = code;
-            let norm_squared = numbers.get_f64_le();
-            let correction = numbers.get_f64_le();
-            let maximum_residual = 2.0 * f64::from(f32::MAX);
-            if !norm_squared.is_finite()
-                || !(0.0..=maximum_residual.powi(2) * dimension as f64 * 1.000_001)
-                    .contains(&norm_squared)
-                || !correction.is_finite()
-                || !(0.0..=maximum_residual * (dimension as f64).sqrt() * 1.000_001)
-                    .contains(&correction)
-                || (norm_squared == 0.0) != (correction == 0.0)
-                || (!dimension.is_multiple_of(8) && numbers[dimension / 8] >> (dimension % 8) != 0)
-            {
-                return Err(corrupt("invalid compact candidate residual"));
-            }
-        } else if encoding == Encoding::RaBitQ {
-            let mut numbers = code;
-            let norm = numbers.get_f32_le();
-            let inner_corr = numbers.get_f32_le();
-            rabitq::validate_code(dimension, norm, inner_corr, numbers)
-                .map_err(|_| corrupt("invalid compact candidate residual"))?;
-        }
+    } else if encoding == Encoding::RaBitQ {
+        let mut numbers = code;
+        let norm = numbers.get_f32_le();
+        let inner_corr = numbers.get_f32_le();
+        rabitq::validate_code(dimension, norm, inner_corr, numbers)
+            .map_err(|_| corrupt("invalid compact candidate residual"))?;
+    }
+    *rest = remaining;
+    Ok((page, sequence, key, code))
+}
+
+fn int8_row_norm_sq_f32(code: &[u8], scales: &[f64]) -> f32 {
+    let norm_sq: f64 = code
+        .iter()
+        .zip(scales)
+        .map(|(&c, &s)| {
+            let v = f64::from(c as i8) * s;
+            v * v
+        })
+        .sum();
+    let narrow = norm_sq as f32;
+    if norm_sq.is_finite() && narrow.is_finite() {
+        narrow
+    } else {
+        f32::NAN
+    }
+}
+
+pub fn decode(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<Page<'_>> {
+    let header = parse_header(payload, encoding, dimension)?;
+    let mut rest = header.rest;
+    let mut rows = Vec::with_capacity(header.count);
+    for _ in 0..header.count {
+        let (page, sequence, key, code) =
+            parse_next_row(&mut rest, encoding, dimension, header.code_bytes)?;
         rows.push(Row {
             page,
             sequence,
             key,
             code,
             row_norm_sq: if encoding == Encoding::Int8 {
-                let norm_sq: f64 = code
-                    .iter()
-                    .zip(&scales)
-                    .map(|(&c, &s)| {
-                        let v = f64::from(c as i8) * s;
-                        v * v
-                    })
-                    .sum();
-                let narrow = norm_sq as f32;
-                if norm_sq.is_finite() && narrow.is_finite() {
-                    narrow
-                } else {
-                    f32::NAN
-                }
+                int8_row_norm_sq_f32(code, &header.scales)
             } else {
                 0.0
             },
         });
-        rest = remaining;
     }
     if !rest.is_empty() {
         return Err(corrupt("trailing compact candidate bytes"));
     }
-    let scales_f32 = if encoding == Encoding::Int8 {
-        to_f32_slice(&scales)
-    } else {
-        None
-    };
     Ok(Page {
         encoding,
         dimension,
-        scales,
-        scales_f32,
+        scales: header.scales,
+        scales_f32: header.scales_f32,
         rows,
+    })
+}
+
+/// Pre-decoded and pre-validated immutable compact candidate page for warm cache reuse.
+/// Eliminates per-query wire decoding, key validation, and per-row floating-point division.
+pub struct OwnedPage {
+    encoding: Encoding,
+    dimension: usize,
+    scales: Vec<f64>,
+    scales_f32: Option<Vec<f32>>,
+    pages: Vec<u32>,
+    sequences: Vec<u64>,
+    keys_buf: String,
+    key_offsets: Vec<u32>,
+    codes_buf: Vec<u8>,
+    code_stride: usize,
+    int8_row_norm_sq: Vec<f32>,
+    row_norm_sq: Vec<f64>,
+    row_neg_two_scale: Vec<f64>,
+    max_ordinal: u32,
+    max_sequence: u64,
+}
+
+/// Decodes and validates a compact candidate payload once into a flat cacheable [`OwnedPage`].
+pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<OwnedPage> {
+    let header = parse_header(payload, encoding, dimension)?;
+    let mut rest = header.rest;
+    let count = header.count;
+    let code_stride = match encoding {
+        Encoding::Int8 => dimension,
+        Encoding::OneBit => dimension.div_ceil(8),
+        Encoding::RaBitQ => dimension.next_power_of_two().div_ceil(8),
+    };
+    let sqrt_padded_dim = if encoding == Encoding::RaBitQ {
+        (dimension.next_power_of_two() as f64).sqrt()
+    } else {
+        1.0
+    };
+
+    let mut pages = Vec::with_capacity(count);
+    let mut sequences = Vec::with_capacity(count);
+    let mut keys_buf = String::new();
+    let mut key_offsets = Vec::with_capacity(count + 1);
+    key_offsets.push(0);
+    let mut codes_buf = Vec::with_capacity(count * code_stride);
+    let mut int8_row_norm_sq = if encoding == Encoding::Int8 {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let (mut row_norm_sq, mut row_neg_two_scale) = if encoding != Encoding::Int8 {
+        (Vec::with_capacity(count), Vec::with_capacity(count))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut max_ordinal = 0_u32;
+    let mut max_sequence = 0_u64;
+
+    for _ in 0..count {
+        let (page, sequence, key, code) =
+            parse_next_row(&mut rest, encoding, dimension, header.code_bytes)?;
+        max_ordinal = max_ordinal.max(page);
+        max_sequence = max_sequence.max(sequence);
+        pages.push(page);
+        sequences.push(sequence);
+        keys_buf.push_str(key);
+        let next_offset = u32::try_from(keys_buf.len())
+            .map_err(|_| corrupt("compact candidate keys buffer overflow"))?;
+        key_offsets.push(next_offset);
+
+        match encoding {
+            Encoding::Int8 => {
+                codes_buf.extend_from_slice(code);
+                int8_row_norm_sq.push(int8_row_norm_sq_f32(code, &header.scales));
+            }
+            Encoding::OneBit => {
+                let mut numbers = code;
+                let norm_squared = numbers.get_f64_le();
+                let correction = numbers.get_f64_le();
+                codes_buf.extend_from_slice(numbers);
+                row_norm_sq.push(norm_squared);
+                row_neg_two_scale.push(-2.0 * correction);
+            }
+            Encoding::RaBitQ => {
+                let mut numbers = code;
+                let norm = numbers.get_f32_le();
+                let inner_corr = numbers.get_f32_le();
+                codes_buf.extend_from_slice(numbers);
+                let norm_f64 = f64::from(norm);
+                row_norm_sq.push(norm_f64 * norm_f64);
+                let neg_two_scale = if norm == 0.0 || inner_corr == 0.0 {
+                    0.0
+                } else {
+                    -2.0 * norm_f64 / (f64::from(inner_corr) * sqrt_padded_dim)
+                };
+                row_neg_two_scale.push(neg_two_scale);
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Err(corrupt("trailing compact candidate bytes"));
+    }
+
+    Ok(OwnedPage {
+        encoding,
+        dimension,
+        scales: header.scales,
+        scales_f32: header.scales_f32,
+        pages,
+        sequences,
+        keys_buf,
+        key_offsets,
+        codes_buf,
+        code_stride,
+        int8_row_norm_sq,
+        row_norm_sq,
+        row_neg_two_scale,
+        max_ordinal,
+        max_sequence,
     })
 }
 
@@ -660,6 +814,278 @@ impl Page<'_> {
                         return Err(corrupt("invalid compact candidate score"));
                     }
                     visit(row.page, row.sequence, row.key, distance);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OwnedPage {
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub fn max_ordinal(&self) -> u32 {
+        self.max_ordinal
+    }
+
+    pub fn max_sequence(&self) -> u64 {
+        self.max_sequence
+    }
+
+    #[inline]
+    pub fn row_key(&self, index: usize) -> &str {
+        let start = self.key_offsets[index] as usize;
+        let end = self.key_offsets[index + 1] as usize;
+        &self.keys_buf[start..end]
+    }
+
+    pub fn score_with_metric(
+        &self,
+        center: &[f64],
+        metric: Metric,
+        query: &[f32],
+        visit: impl FnMut(u32, u64, &str, f64),
+    ) -> Result<()> {
+        self.score_with_metric_prepared(center, metric, query, None, None, visit)
+    }
+
+    /// Scores all rows against `(center, query)`, optionally reusing pre-rotated `(q_rot, c_rot)`
+    /// (`R(query_unit)` and `R(center)`) under `Encoding::RaBitQ` to skip redundant `O(D log D)` FWHT.
+    pub fn score_with_metric_prepared(
+        &self,
+        center: &[f64],
+        metric: Metric,
+        query: &[f32],
+        q_rot: Option<&[f64]>,
+        c_rot: Option<&[f64]>,
+        mut visit: impl FnMut(u32, u64, &str, f64),
+    ) -> Result<()> {
+        if !self.encoding.supported(&IndexSchema {
+            version: 1,
+            dimension: self.dimension,
+            metric,
+        }) {
+            return Err(Error::Invalid(
+                "unsupported compact candidate metric".into(),
+            ));
+        }
+        validate_center(center, self.dimension)?;
+        if query.len() != self.dimension || query.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Invalid(
+                "invalid compact candidate query vector".into(),
+            ));
+        }
+        let query_norm = if metric == Metric::Cosine {
+            let norm = l2_norm(query);
+            if !norm.is_finite() || norm <= 0.0 {
+                return Err(Error::Invalid(
+                    "invalid compact candidate query vector".into(),
+                ));
+            }
+            Some(norm)
+        } else {
+            None
+        };
+
+        let count = self.pages.len();
+        match self.encoding {
+            Encoding::Int8 => {
+                let relative: Vec<_> = residual_with_norm(query, center, query_norm).collect();
+                let fast_inputs = self
+                    .scales_f32
+                    .as_deref()
+                    .zip(to_f32_slice(&relative))
+                    .and_then(|(scales_f32, rel_f32)| {
+                        let mut scaled_query = Vec::with_capacity(scales_f32.len());
+                        let mut query_rel_norm_sq = 0.0_f32;
+                        for (&s, &r) in scales_f32.iter().zip(&rel_f32) {
+                            let sq = s * r;
+                            if !sq.is_finite() {
+                                return None;
+                            }
+                            scaled_query.push(sq);
+                            query_rel_norm_sq = r.mul_add(r, query_rel_norm_sq);
+                        }
+                        query_rel_norm_sq
+                            .is_finite()
+                            .then_some((scaled_query, query_rel_norm_sq))
+                    });
+                match fast_inputs {
+                    Some((scaled_query, query_rel_norm_sq)) => {
+                        for i in 0..count {
+                            let code =
+                                &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+                            let row_norm = self.int8_row_norm_sq[i];
+                            let sum_norm_sq = row_norm + query_rel_norm_sq;
+                            let dot = dot_int8_f32(code, &scaled_query);
+                            let approx = sum_norm_sq - 2.0_f32 * dot;
+                            let distance = if approx.is_finite()
+                                && sum_norm_sq.is_finite()
+                                && approx >= sum_norm_sq * 1e-3
+                            {
+                                f64::from(approx)
+                            } else {
+                                score_int8_f64_row(code, &self.scales, &relative)
+                            };
+                            visit(self.pages[i], self.sequences[i], self.row_key(i), distance);
+                        }
+                    }
+                    None => {
+                        for i in 0..count {
+                            let code =
+                                &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+                            let distance = score_int8_f64_row(code, &self.scales, &relative);
+                            visit(self.pages[i], self.sequences[i], self.row_key(i), distance);
+                        }
+                    }
+                }
+            }
+            Encoding::OneBit => {
+                let mut relative: Vec<_> = residual_with_norm(query, center, query_norm).collect();
+                rotate_blocks(&mut relative);
+                let query_norm_sq: f64 = relative.iter().map(|v| v * v).sum();
+                let nibble_tables = build_one_bit_nibble_tables(&relative);
+                for i in 0..count {
+                    let code = &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+                    let mut s0 = 0.0_f64;
+                    let mut s1 = 0.0_f64;
+                    let mut s2 = 0.0_f64;
+                    let mut s3 = 0.0_f64;
+                    let mut code_chunks = code.chunks_exact(4);
+                    let mut table_chunks = nibble_tables.chunks_exact(4);
+                    for (c, t) in (&mut code_chunks).zip(&mut table_chunks) {
+                        s0 += t[0].0[usize::from(c[0] & 0x0f)] + t[0].1[usize::from(c[0] >> 4)];
+                        s1 += t[1].0[usize::from(c[1] & 0x0f)] + t[1].1[usize::from(c[1] >> 4)];
+                        s2 += t[2].0[usize::from(c[2] & 0x0f)] + t[2].1[usize::from(c[2] >> 4)];
+                        s3 += t[3].0[usize::from(c[3] & 0x0f)] + t[3].1[usize::from(c[3] >> 4)];
+                    }
+                    let mut dot = (s0 + s1) + (s2 + s3);
+                    for (&bits, (lo, hi)) in
+                        code_chunks.remainder().iter().zip(table_chunks.remainder())
+                    {
+                        dot += lo[usize::from(bits & 0x0f)] + hi[usize::from(bits >> 4)];
+                    }
+                    let distance =
+                        self.row_norm_sq[i] + query_norm_sq + self.row_neg_two_scale[i] * dot;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    visit(
+                        self.pages[i],
+                        self.sequences[i],
+                        self.row_key(i),
+                        distance.max(0.0),
+                    );
+                }
+            }
+            Encoding::RaBitQ => {
+                let padded_dim = self.dimension.next_power_of_two();
+                let prepared = q_rot
+                    .zip(c_rot)
+                    .filter(|(q, c)| q.len() == padded_dim && c.len() == padded_dim);
+                let q_norm_sq: f64;
+                let tables_f32: Option<rabitq::NibbleTablesF32>;
+                let mut rotated_fallback: Option<Vec<f64>> = None;
+                if let Some((qr, cr)) = prepared {
+                    q_norm_sq = residual_with_norm(query, center, query_norm)
+                        .map(|v| v * v)
+                        .sum();
+                    tables_f32 = rabitq::NibbleTablesF32::from_rotated_diff(qr, cr)?;
+                    if tables_f32.is_none() {
+                        let relative: Vec<_> =
+                            residual_with_norm(query, center, query_norm).collect();
+                        rotated_fallback = Some(rabitq::rotate(self.dimension, &relative)?);
+                    }
+                } else {
+                    let relative: Vec<_> = residual_with_norm(query, center, query_norm).collect();
+                    q_norm_sq = relative.iter().map(|v| v * v).sum();
+                    let rotated = rabitq::rotate(self.dimension, &relative)?;
+                    tables_f32 = rabitq::NibbleTablesF32::from_rotated(&rotated)?;
+                    if tables_f32.is_none() {
+                        rotated_fallback = Some(rotated);
+                    }
+                }
+
+                if let Some(tables) = tables_f32 {
+                    let stride = self.code_stride;
+                    let mut i = 0;
+                    while i + 4 <= count {
+                        let b0 = i * stride;
+                        let dots = tables.sign_dot_4(
+                            &self.codes_buf[b0..b0 + stride],
+                            &self.codes_buf[b0 + stride..b0 + 2 * stride],
+                            &self.codes_buf[b0 + 2 * stride..b0 + 3 * stride],
+                            &self.codes_buf[b0 + 3 * stride..b0 + 4 * stride],
+                        )?;
+                        for (lane, &dot) in dots.iter().enumerate() {
+                            let idx = i + lane;
+                            let distance = self.row_norm_sq[idx]
+                                + q_norm_sq
+                                + self.row_neg_two_scale[idx] * f64::from(dot);
+                            if !distance.is_finite() {
+                                return Err(corrupt("invalid compact candidate score"));
+                            }
+                            visit(
+                                self.pages[idx],
+                                self.sequences[idx],
+                                self.row_key(idx),
+                                distance.max(0.0),
+                            );
+                        }
+                        i += 4;
+                    }
+                    while i < count {
+                        let b0 = i * stride;
+                        let dot = tables.sign_dot(&self.codes_buf[b0..b0 + stride])?;
+                        let distance = self.row_norm_sq[i]
+                            + q_norm_sq
+                            + self.row_neg_two_scale[i] * f64::from(dot);
+                        if !distance.is_finite() {
+                            return Err(corrupt("invalid compact candidate score"));
+                        }
+                        visit(
+                            self.pages[i],
+                            self.sequences[i],
+                            self.row_key(i),
+                            distance.max(0.0),
+                        );
+                        i += 1;
+                    }
+                } else {
+                    let rotated = rotated_fallback
+                        .as_deref()
+                        .expect("rotated fallback set when f32 table overflows");
+                    let tables_f64 = rabitq::NibbleTables::from_rotated(rotated)?;
+                    for i in 0..count {
+                        let code =
+                            &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+                        let dot = tables_f64.sign_dot(code)?;
+                        let distance =
+                            self.row_norm_sq[i] + q_norm_sq + self.row_neg_two_scale[i] * dot;
+                        if !distance.is_finite() {
+                            return Err(corrupt("invalid compact candidate score"));
+                        }
+                        visit(
+                            self.pages[i],
+                            self.sequences[i],
+                            self.row_key(i),
+                            distance.max(0.0),
+                        );
+                    }
                 }
             }
         }
@@ -1485,6 +1911,187 @@ mod tests {
                 matches!(rejected_decode, Err(Error::Corrupt(_))),
                 "expected Error::Corrupt at MAX_TREE_PACKED_RECORD_PAGES for {encoding:?}/{metric:?}"
             );
+            assert!(matches!(
+                decode_owned(&mutated, encoding, dim),
+                Err(Error::Corrupt(_))
+            ));
         }
+    }
+
+    #[test]
+    fn owned_page_matches_borrowed_page_across_encodings_and_prepared_rotation() {
+        let dim = 128;
+        let center: Vec<f64> = (0..dim).map(|i| ((i % 7) as f64 - 3.0) * 0.05).collect();
+        let query: Vec<f32> = (0..dim)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.1 + 1.0)
+            .collect();
+        let docs: Vec<VersionedDocument> = (0..11)
+            .map(|r| {
+                let mut doc = record(
+                    &format!("row-{r:02}"),
+                    (0..dim)
+                        .map(|i| (((i + r * 3) % 13) as f32 - 6.0) * 0.12 + 1.0)
+                        .collect(),
+                );
+                doc.sequence = (r + 1) as u64;
+                doc
+            })
+            .collect();
+
+        for (encoding, metric) in [
+            (Encoding::Int8, Metric::Euclidean),
+            (Encoding::Int8, Metric::Cosine),
+            (Encoding::OneBit, Metric::Euclidean),
+            (Encoding::RaBitQ, Metric::Euclidean),
+            (Encoding::RaBitQ, Metric::Cosine),
+        ] {
+            let payload = encode_with_metric(
+                encoding,
+                metric,
+                &center,
+                dim,
+                docs.iter().enumerate().map(|(i, d)| (i as u32 + 2, d)),
+            )
+            .unwrap();
+            let borrowed = decode(&payload, encoding, dim).unwrap();
+            let owned = decode_owned(&payload, encoding, dim).unwrap();
+            assert_eq!(owned.len(), docs.len());
+            assert_eq!(owned.max_ordinal(), docs.len() as u32 + 1);
+            assert_eq!(owned.max_sequence(), docs.len() as u64);
+
+            let mut expected = Vec::new();
+            borrowed
+                .score_with_metric(&center, metric, &query, |p, s, k, d| {
+                    expected.push((p, s, k.to_string(), d));
+                })
+                .unwrap();
+
+            let mut actual = Vec::new();
+            owned
+                .score_with_metric(&center, metric, &query, |p, s, k, d| {
+                    actual.push((p, s, k.to_string(), d));
+                })
+                .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!((a.0, a.1, &a.2), (e.0, e.1, &e.2));
+                let tol = if encoding == Encoding::RaBitQ {
+                    e.3.abs().max(1.0) * 1e-4
+                } else {
+                    1e-10
+                };
+                assert!(
+                    (a.3 - e.3).abs() <= tol,
+                    "{encoding:?}/{metric:?}: owned={} borrowed={}",
+                    a.3,
+                    e.3
+                );
+            }
+
+            if encoding == Encoding::RaBitQ {
+                let q_coord = crate::centroids::coordinates(metric, &query);
+                let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
+                let c_rot = rabitq::rotate(dim, &center).unwrap();
+                let mut prepared = Vec::new();
+                owned
+                    .score_with_metric_prepared(
+                        &center,
+                        metric,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        |p, s, k, d| prepared.push((p, s, k.to_string(), d)),
+                    )
+                    .unwrap();
+                for (a, e) in prepared.iter().zip(&expected) {
+                    assert_eq!((a.0, a.1, &a.2), (e.0, e.1, &e.2));
+                    let tol = e.3.abs().max(1.0) * 1e-4;
+                    assert!((a.3 - e.3).abs() <= tol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 4 CPU/assembly microbenchmark measuring 768d RaBitQ legacy decode+score vs OwnedPage+NibbleTablesF32"]
+    fn wave4_rabitq_scoring_microbench() {
+        let dim = 768;
+        let clusters = 24;
+        let rows_per_cluster = 512;
+        let queries = 20;
+        let center: Vec<f64> = (0..dim).map(|i| ((i % 19) as f64 - 9.0) * 0.03).collect();
+        let norm_c = center.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let center_unit: Vec<f64> = center.iter().map(|v| v / norm_c).collect();
+        let docs: Vec<VersionedDocument> = (0..rows_per_cluster)
+            .map(|r| {
+                let mut d = record(
+                    &format!("doc-{r:04}"),
+                    (0..dim)
+                        .map(|i| (((i * 7 + r * 13) % 31) as f32 - 15.0) * 0.05)
+                        .collect(),
+                );
+                d.sequence = (r + 1) as u64;
+                d
+            })
+            .collect();
+        let payload = encode_with_metric(
+            Encoding::RaBitQ,
+            Metric::Cosine,
+            &center_unit,
+            dim,
+            docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+        )
+        .unwrap();
+        let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+        let c_rot = rabitq::rotate(dim, &center_unit).unwrap();
+        let query: Vec<f32> = (0..dim)
+            .map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.07)
+            .collect();
+        let total_vecs = (queries * clusters * rows_per_cluster) as f64;
+
+        let t_legacy = std::time::Instant::now();
+        let mut legacy_acc = 0.0_f64;
+        for _ in 0..queries {
+            for _ in 0..clusters {
+                let page = decode(&payload, Encoding::RaBitQ, dim).unwrap();
+                page.score_with_metric(&center_unit, Metric::Cosine, &query, |_, _, _, dist| {
+                    legacy_acc += dist;
+                })
+                .unwrap();
+            }
+        }
+        let legacy_dt = t_legacy.elapsed();
+
+        let t_wave4 = std::time::Instant::now();
+        let mut wave4_acc = 0.0_f64;
+        for _ in 0..queries {
+            let q_coord = crate::centroids::coordinates(Metric::Cosine, &query);
+            let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
+            for _ in 0..clusters {
+                owned
+                    .score_with_metric_prepared(
+                        &center_unit,
+                        Metric::Cosine,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        |_, _, _, dist| {
+                            wave4_acc += dist;
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let wave4_dt = t_wave4.elapsed();
+
+        std::hint::black_box((legacy_acc, wave4_acc));
+        let legacy_ms = legacy_dt.as_secs_f64() * 1e3 / queries as f64;
+        let wave4_ms = wave4_dt.as_secs_f64() * 1e3 / queries as f64;
+        let legacy_ns_vec = legacy_dt.as_nanos() as f64 / total_vecs;
+        let wave4_ns_vec = wave4_dt.as_nanos() as f64 / total_vecs;
+        println!(
+            "wave4_rabitq_scoring_microbench (768d, 24x512=12288 vecs/query, {queries} queries): legacy={legacy_ms:.2} ms/q ({legacy_ns_vec:.1} ns/vec) | wave4={wave4_ms:.2} ms/q ({wave4_ns_vec:.1} ns/vec) | speedup={:.2}x",
+            legacy_dt.as_secs_f64() / wave4_dt.as_secs_f64()
+        );
     }
 }

@@ -301,9 +301,11 @@ fn populate_all_caches(
         CachedCandidateBatch(Arc::new(DummyBatch(Vec::new()))),
         charge,
     );
-    cache
-        .compact_rerank_pages
-        .remember(pk.clone(), BTreeMap::new(), charge);
+    cache.compact_rerank_pages.remember(
+        pk.clone(),
+        crate::snapshot::CachedRerankPage::from_records(BTreeMap::new()),
+        charge,
+    );
     cache.filtered_pages.remember(
         fk.clone(),
         FilteredPage {

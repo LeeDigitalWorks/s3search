@@ -477,6 +477,48 @@ fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let mut ca = a[..n].chunks_exact(8);
     let mut cb = b[..n].chunks_exact(8);
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for (xa, xb) in (&mut ca).zip(&mut cb) {
+        let &[a0, a1, a2, a3, a4, a5, a6, a7] = xa else {
+            unreachable!();
+        };
+        let &[b0, b1, b2, b3, b4, b5, b6, b7] = xb else {
+            unreachable!();
+        };
+        let d0 = a0 - b0;
+        let d1 = a1 - b1;
+        let d2 = a2 - b2;
+        let d3 = a3 - b3;
+        let d4 = a4 - b4;
+        let d5 = a5 - b5;
+        let d6 = a6 - b6;
+        let d7 = a7 - b7;
+        s0 = d0.mul_add(d0, s0);
+        s1 = d1.mul_add(d1, s1);
+        s2 = d2.mul_add(d2, s2);
+        s3 = d3.mul_add(d3, s3);
+        s4 = d4.mul_add(d4, s4);
+        s5 = d5.mul_add(d5, s5);
+        s6 = d6.mul_add(d6, s6);
+        s7 = d7.mul_add(d7, s7);
+    }
+    let mut rem = 0.0_f32;
+    for (&va, &vb) in ca.remainder().iter().zip(cb.remainder()) {
+        let d = va - vb;
+        rem = d.mul_add(d, rem);
+    }
+    let sum_f32 = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem;
+    if sum_f32.is_finite() && (sum_f32 == 0.0 || (1e-5..=1e30).contains(&sum_f32)) {
+        return f64::from(sum_f32);
+    }
+    euclidean_squared_f64(&a[..n], &b[..n])
+}
+
+fn euclidean_squared_f64(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut ca = a[..n].chunks_exact(8);
+    let mut cb = b[..n].chunks_exact(8);
     let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let (mut s4, mut s5, mut s6, mut s7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     for (xa, xb) in (&mut ca).zip(&mut cb) {
@@ -512,6 +554,55 @@ fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
 }
 
 fn cosine_dot_and_norm_unrolled(query: &[f32], candidate: &[f32]) -> (f64, f64) {
+    let n = query.len().min(candidate.len());
+    let mut cq = query[..n].chunks_exact(8);
+    let mut cc = candidate[..n].chunks_exact(8);
+    let (mut d0, mut d1, mut d2, mut d3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut d4, mut d5, mut d6, mut d7) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut n0, mut n1, mut n2, mut n3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut n4, mut n5, mut n6, mut n7) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for (xq, xc) in (&mut cq).zip(&mut cc) {
+        let &[q0, q1, q2, q3, q4, q5, q6, q7] = xq else {
+            unreachable!();
+        };
+        let &[c0, c1, c2, c3, c4, c5, c6, c7] = xc else {
+            unreachable!();
+        };
+        d0 = q0.mul_add(c0, d0);
+        d1 = q1.mul_add(c1, d1);
+        d2 = q2.mul_add(c2, d2);
+        d3 = q3.mul_add(c3, d3);
+        d4 = q4.mul_add(c4, d4);
+        d5 = q5.mul_add(c5, d5);
+        d6 = q6.mul_add(c6, d6);
+        d7 = q7.mul_add(c7, d7);
+        n0 = c0.mul_add(c0, n0);
+        n1 = c1.mul_add(c1, n1);
+        n2 = c2.mul_add(c2, n2);
+        n3 = c3.mul_add(c3, n3);
+        n4 = c4.mul_add(c4, n4);
+        n5 = c5.mul_add(c5, n5);
+        n6 = c6.mul_add(c6, n6);
+        n7 = c7.mul_add(c7, n7);
+    }
+    let (mut d_rem, mut n_rem) = (0.0_f32, 0.0_f32);
+    for (&vq, &vc) in cq.remainder().iter().zip(cc.remainder()) {
+        d_rem = vq.mul_add(vc, d_rem);
+        n_rem = vc.mul_add(vc, n_rem);
+    }
+    let dot_f32 = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7)) + d_rem;
+    let norm_sq_f32 = ((n0 + n1) + (n2 + n3)) + ((n4 + n5) + (n6 + n7)) + n_rem;
+    if dot_f32.is_finite()
+        && norm_sq_f32.is_finite()
+        && norm_sq_f32 > 1e-12
+        && dot_f32.abs() <= 1e30
+    {
+        return (f64::from(dot_f32), f64::from(norm_sq_f32));
+    }
+    cosine_dot_and_norm_f64(&query[..n], &candidate[..n])
+}
+
+fn cosine_dot_and_norm_f64(query: &[f32], candidate: &[f32]) -> (f64, f64) {
     let n = query.len().min(candidate.len());
     let mut cq = query[..n].chunks_exact(8);
     let mut cc = candidate[..n].chunks_exact(8);

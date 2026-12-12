@@ -1967,20 +1967,17 @@ fn snapshot_cache_scales_compact_and_directory_entry_caps_with_budget() {
             CachedCandidateBatch(Arc::new(StubBatch(vec![0u8; 64]))),
             1024,
         );
-        cache
-            .compact_rerank_pages
-            .remember(page_key, Records::new(), 1024);
+        cache.compact_rerank_pages.remember(
+            page_key,
+            crate::snapshot::CachedRerankPage::from_records(Records::new()),
+            1024,
+        );
         cache.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
                 checkpoint: ckpt.clone(),
                 l0: 0,
             },
-            HierarchicalL1Partition {
-                l0: 0,
-                clusters: Vec::new(),
-                compact_encoding: None,
-                local_rerank: false,
-            },
+            HierarchicalL1Partition::new(0, Vec::new(), None, false),
             1024,
         );
         if i < 600 {

@@ -86,8 +86,8 @@ pub(crate) use ports::UnitObserver;
 pub use ports::*;
 pub use read_cache::{CacheScope, CheckpointKey};
 pub(in crate::snapshot) use read_cache::{
-    CachedCandidateBatch, CheckpointPageKey, FilteredPage, FilteredPageKey, LiveWalBatches,
-    ReadCache, ResetEvictingFlag, WalKey,
+    CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, FilteredPage, FilteredPageKey,
+    LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey,
 };
 #[cfg(test)]
 pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
@@ -145,8 +145,8 @@ pub struct SnapshotCache {
     centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,
     compact_candidates: ReadCache<CheckpointPageKey, CachedCandidateBatch>,
     compact_candidate_loads: CoalescedLoads<CheckpointPageKey, CachedCandidateBatch>,
-    compact_rerank_pages: ReadCache<CheckpointPageKey, Records>,
-    compact_rerank_loads: CoalescedLoads<CheckpointPageKey, Records>,
+    compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
+    compact_rerank_loads: CoalescedLoads<CheckpointPageKey, CachedRerankPage>,
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:
         CoalescedLoads<HierarchicalPartitionKey, HierarchicalL1Partition>,

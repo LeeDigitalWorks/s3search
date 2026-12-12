@@ -500,7 +500,9 @@ macro_rules! impl_protected_view {
                 Ok(Arc::new(RootCandidateBatch {
                     payload,
                     encoding,
+                    dimension: checkpoint.schema.dimension,
                     bundled,
+                    decoded: std::sync::OnceLock::new(),
                 }))
             }
         }
@@ -593,17 +595,68 @@ fn candidate_frames(payload: &[u8]) -> QueryResult<Vec<(usize, Range<usize>)>> {
 struct RootCandidateBatch {
     payload: Bytes,
     encoding: s3v_index::Encoding,
+    dimension: usize,
     bundled: bool,
+    decoded: std::sync::OnceLock<Vec<(usize, s3v_index::compact_candidates::OwnedPage)>>,
 }
 
 impl ProtectedCandidateBatch for RootCandidateBatch {
     fn frames(&self, single_member: usize) -> QueryResult<Vec<(usize, CandidateFrame<'_>)>> {
         // This synchronous entry point runs under the query's existing CPU permit.
+        // Cache decoded & validated OwnedPages after the first load while keeping malformed
+        // compact frames deferred to scoring, preserving the bundle-only framing error boundary.
+        if let Some(cached) = self.decoded.get() {
+            return if self.bundled {
+                Ok(cached
+                    .iter()
+                    .map(|(member, page)| (*member, CandidateFrame::from_decoded(page)))
+                    .collect())
+            } else {
+                Ok(cached
+                    .first()
+                    .map(|(_, page)| vec![(single_member, CandidateFrame::from_decoded(page))])
+                    .unwrap_or_default())
+            };
+        }
         let frames = if self.bundled {
             candidate_frames(&self.payload)?
         } else {
             vec![(single_member, 0..self.payload.len())]
         };
+        if self.dimension > 0 {
+            let mut decoded_pages = Vec::with_capacity(frames.len());
+            let mut all_ok = true;
+            for &(member, ref range) in &frames {
+                if let Ok(page) = s3v_index::compact_candidates::decode_owned(
+                    &self.payload[range.clone()],
+                    self.encoding,
+                    self.dimension,
+                ) {
+                    decoded_pages.push((member, page));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let _ = self.decoded.set(decoded_pages);
+                if let Some(cached) = self.decoded.get() {
+                    return if self.bundled {
+                        Ok(cached
+                            .iter()
+                            .map(|(member, page)| (*member, CandidateFrame::from_decoded(page)))
+                            .collect())
+                    } else {
+                        Ok(cached
+                            .first()
+                            .map(|(_, page)| {
+                                vec![(single_member, CandidateFrame::from_decoded(page))]
+                            })
+                            .unwrap_or_default())
+                    };
+                }
+            }
+        }
         Ok(frames
             .into_iter()
             .map(|(member, range)| {
@@ -1325,7 +1378,9 @@ mod tests {
         let unbundled = RootCandidateBatch {
             payload: Bytes::from_static(b"framed later by the query"),
             encoding: s3v_index::Encoding::Int8,
+            dimension: 0,
             bundled: false,
+            decoded: std::sync::OnceLock::new(),
         };
         let frames = unbundled.frames(41).unwrap();
         assert_eq!(frames.len(), 1);
@@ -1335,7 +1390,9 @@ mod tests {
         let bundled = RootCandidateBatch {
             payload: Bytes::from_static(b"S3CB\x01\x00"),
             encoding: s3v_index::Encoding::Int8,
+            dimension: 0,
             bundled: true,
+            decoded: std::sync::OnceLock::new(),
         };
         let Err(error) = bundled.frames(0) else {
             panic!("malformed bundle must fail during synchronous frame decoding");

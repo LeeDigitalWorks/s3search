@@ -267,6 +267,28 @@ pub(super) struct FilteredPage {
 
 pub(super) struct CachedCandidateBatch(pub(super) Arc<dyn ProtectedCandidateBatch>);
 
+/// Sorted vector of shared canonical rerank documents loaded into `compact_rerank_pages`.
+/// Binary search avoids `BTreeMap` key duplication while returning `Arc` references with zero vector cloning.
+pub(super) struct CachedRerankPage(pub(super) Vec<Arc<s3v_proto::VersionedDocument>>);
+
+impl CachedRerankPage {
+    pub(super) fn from_sorted_vec(records: Vec<s3v_proto::VersionedDocument>) -> Self {
+        Self(records.into_iter().map(Arc::new).collect())
+    }
+
+    pub(super) fn from_records(records: Records) -> Self {
+        Self(records.into_values().map(Arc::new).collect())
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&Arc<s3v_proto::VersionedDocument>> {
+        let idx = self
+            .0
+            .binary_search_by(|record| record.document.key.as_str().cmp(key))
+            .ok()?;
+        Some(&self.0[idx])
+    }
+}
+
 impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn new(budget: usize) -> Self {
         Self::with_capacity(budget, MAX_CACHE_ENTRIES)

@@ -22,6 +22,9 @@ use std::{
 
 pub type Records = BTreeMap<String, VersionedDocument>;
 
+#[doc(hidden)]
+pub type RotatedCenterCache = Arc<std::sync::OnceLock<Option<Vec<Arc<[f64]>>>>>;
+
 /// One lazily fetched L1 partition directory belonging to a Format 16 hierarchical IVF checkpoint.
 #[derive(Clone)]
 pub struct HierarchicalL1Partition {
@@ -29,6 +32,44 @@ pub struct HierarchicalL1Partition {
     pub clusters: Vec<Cluster>,
     pub compact_encoding: Option<Encoding>,
     pub local_rerank: bool,
+    #[doc(hidden)]
+    pub rotated_centers: RotatedCenterCache,
+}
+
+impl HierarchicalL1Partition {
+    #[doc(hidden)]
+    pub fn new(
+        l0: usize,
+        clusters: Vec<Cluster>,
+        compact_encoding: Option<Encoding>,
+        local_rerank: bool,
+    ) -> Self {
+        Self {
+            l0,
+            clusters,
+            compact_encoding,
+            local_rerank,
+            rotated_centers: Arc::default(),
+        }
+    }
+
+    pub(crate) fn rotated_centers(&self, dimension: usize) -> Option<&[Arc<[f64]>]> {
+        if self.compact_encoding != Some(Encoding::RaBitQ) || dimension == 0 {
+            return None;
+        }
+        self.rotated_centers
+            .get_or_init(|| {
+                self.clusters
+                    .iter()
+                    .map(|cluster| {
+                        s3v_index::rabitq::rotate(dimension, &cluster.center)
+                            .ok()
+                            .map(Arc::from)
+                    })
+                    .collect()
+            })
+            .as_deref()
+    }
 }
 
 /// A private canonical or local-rerank page whose reservation encloses its
@@ -160,39 +201,71 @@ impl CentroidPageData {
     }
 }
 
-/// Opaque framed compact plaintext borrowed from a trusted candidate batch.
+enum CandidateFrameInner<'a> {
+    Plaintext {
+        payload: &'a [u8],
+        encoding: Encoding,
+    },
+    Decoded(&'a s3v_index::compact_candidates::OwnedPage),
+}
+
+/// Opaque framed compact plaintext (or pre-decoded page) borrowed from a trusted candidate batch.
 /// Its bytes are never exposed for unchecked independent parsing. The shared
 /// index codec validates approximate rows before canonical full-precision
 /// records are selected and scored by the query engine.
 pub struct CandidateFrame<'a> {
-    payload: &'a [u8],
-    encoding: Encoding,
+    inner: CandidateFrameInner<'a>,
 }
 
 impl<'a> CandidateFrame<'a> {
     #[doc(hidden)]
     pub fn from_plaintext(payload: &'a [u8], encoding: Encoding) -> Self {
-        Self { payload, encoding }
+        Self {
+            inner: CandidateFrameInner::Plaintext { payload, encoding },
+        }
     }
 
-    pub(crate) fn score(
+    #[doc(hidden)]
+    pub fn from_decoded(page: &'a s3v_index::compact_candidates::OwnedPage) -> Self {
+        Self {
+            inner: CandidateFrameInner::Decoded(page),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_prepared(
         &self,
         center: &[f64],
         metric: Metric,
         vector: &[f32],
+        q_rot: Option<&[f64]>,
+        c_rot: Option<&[f64]>,
         page_count: usize,
         cursor: u64,
         visit: impl FnMut(u32, u64, &str, f64),
     ) -> Result<()> {
-        let page =
-            s3v_index::compact_candidates::decode(self.payload, self.encoding, vector.len())?;
-        if page.rows().any(|(ordinal, sequence, _)| {
-            ordinal as usize >= page_count || sequence == 0 || sequence > cursor
-        }) {
-            return Err(corrupt("invalid compact candidate address"));
+        match self.inner {
+            CandidateFrameInner::Plaintext { payload, encoding } => {
+                let page = s3v_index::compact_candidates::decode(payload, encoding, vector.len())?;
+                if page.rows().any(|(ordinal, sequence, _)| {
+                    ordinal as usize >= page_count || sequence == 0 || sequence > cursor
+                }) {
+                    return Err(corrupt("invalid compact candidate address"));
+                }
+                page.score_with_metric(center, metric, vector, visit)?;
+                Ok(())
+            }
+            CandidateFrameInner::Decoded(page) => {
+                if page.dimension() != vector.len() {
+                    return Err(corrupt("invalid compact candidate page format"));
+                }
+                if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
+                    return Err(corrupt("invalid compact candidate address"));
+                }
+                page.score_with_metric_prepared(center, metric, vector, q_rot, c_rot, visit)?;
+                Ok(())
+            }
         }
-        page.score_with_metric(center, metric, vector, visit)?;
-        Ok(())
     }
 }
 

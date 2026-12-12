@@ -337,12 +337,12 @@ pub(super) async fn load_l1_partition(
     for (cluster, center) in part.clusters.iter_mut().zip(centers) {
         cluster.center = center;
     }
-    Ok(HierarchicalL1Partition {
+    Ok(HierarchicalL1Partition::new(
         l0,
-        clusters: part.clusters,
-        compact_encoding: dir.compact_encoding,
-        local_rerank: dir.local_rerank,
-    })
+        part.clusters,
+        dir.compact_encoding,
+        dir.local_rerank,
+    ))
 }
 
 pub(super) async fn collect_all_references(
