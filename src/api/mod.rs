@@ -999,14 +999,28 @@ impl Api {
         name: &str,
         stale: &IndexRecord,
     ) -> ApiResult<(IndexRecord, bool)> {
-        self.invalidate_cached_index(tenant, bucket, name);
-        self.invalidate_cached_global_tree(tenant, &stale.id.index);
-        for shard_id in stale.effective_shards() {
-            self.invalidate_cached_global_tree(tenant, &shard_id.index);
-            self.engine.evict_index_cache(shard_id);
-        }
-        let fresh = self.catalog.get_index(tenant, bucket, name).await?;
+        let fresh = match self.catalog.get_index(tenant, bucket, name).await {
+            Ok(fresh) => fresh,
+            Err(error @ (CatalogError::NotFound | CatalogError::Conflict)) => {
+                self.invalidate_cached_index(tenant, bucket, name);
+                self.invalidate_cached_global_tree(tenant, &stale.id.index);
+                for shard_id in stale.effective_shards() {
+                    self.invalidate_cached_global_tree(tenant, &shard_id.index);
+                    self.engine.evict_index_cache(shard_id);
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let changed = fresh.id != stale.id || fresh.shard_ids != stale.shard_ids;
+        if changed {
+            self.invalidate_cached_index(tenant, bucket, name);
+            self.invalidate_cached_global_tree(tenant, &stale.id.index);
+            for shard_id in stale.effective_shards() {
+                self.invalidate_cached_global_tree(tenant, &shard_id.index);
+                self.engine.evict_index_cache(shard_id);
+            }
+        }
         self.index_cache.write().expect("index cache lock").insert(
             (tenant.to_owned(), bucket.to_owned(), name.to_owned()),
             fresh.clone(),
