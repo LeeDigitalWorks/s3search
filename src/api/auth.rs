@@ -192,6 +192,7 @@ impl BearerScope {
 pub struct BearerCredential {
     pub id: String,
     pub token: String,
+    pub secret_sha256_hex: Option<String>,
     pub tenant: String,
     pub role: BearerRole,
     pub actions: Option<Vec<BearerAction>>,
@@ -205,6 +206,21 @@ impl BearerCredential {
         Self {
             id,
             token,
+            secret_sha256_hex: None,
+            tenant,
+            role: BearerRole::Admin,
+            actions: None,
+            namespaces: Vec::new(),
+            namespace_prefixes: Vec::new(),
+            expires_at_ms: None,
+        }
+    }
+
+    pub fn from_secret_sha256(id: String, secret_sha256_hex: String, tenant: String) -> Self {
+        Self {
+            id,
+            token: String::new(),
+            secret_sha256_hex: Some(secret_sha256_hex),
             tenant,
             role: BearerRole::Admin,
             actions: None,
@@ -229,8 +245,10 @@ struct WireCredential {
 #[serde(deny_unknown_fields)]
 struct WireBearerCredential {
     id: String,
-    #[serde(deserialize_with = "deserialize_secret")]
-    token: Zeroizing<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_secret")]
+    token: Option<Zeroizing<String>>,
+    #[serde(default)]
+    secret_sha256_hex: Option<String>,
     tenant: String,
     #[serde(default)]
     role: BearerRole,
@@ -245,17 +263,18 @@ struct WireBearerCredential {
 }
 
 impl WireBearerCredential {
-    fn into_binding(self) -> BearerBinding {
-        BearerBinding {
-            id: self.id,
-            token: self.token,
-            tenant: self.tenant,
-            role: self.role,
-            actions: self.actions,
-            namespaces: self.namespaces,
-            namespace_prefixes: self.namespace_prefixes,
-            expires_at_ms: self.expires_at_ms,
-        }
+    fn into_binding(self) -> Result<BearerBinding, AuthError> {
+        BearerBinding::from_parts(
+            self.id,
+            self.token,
+            self.secret_sha256_hex,
+            self.tenant,
+            self.role,
+            self.actions,
+            self.namespaces,
+            self.namespace_prefixes,
+            self.expires_at_ms,
+        )
     }
 }
 #[derive(Deserialize)]
@@ -295,9 +314,24 @@ pub struct CredentialBinding {
     session_token: Option<Zeroizing<String>>,
     tenant: String,
 }
+// Deliberately has no Debug or Serialize implementation.
+enum BearerSecret {
+    Plaintext(Zeroizing<String>),
+    SecretSha256([u8; 32]),
+}
+
+impl BearerSecret {
+    fn field_bytes(&self) -> usize {
+        match self {
+            Self::Plaintext(token) => token.len(),
+            Self::SecretSha256(_) => 32,
+        }
+    }
+}
+
 struct BearerBinding {
     id: String,
-    token: Zeroizing<String>,
+    secret: BearerSecret,
     tenant: String,
     role: BearerRole,
     actions: Option<Vec<BearerAction>>,
@@ -306,6 +340,38 @@ struct BearerBinding {
     expires_at_ms: Option<u64>,
 }
 impl BearerBinding {
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        id: String,
+        token: Option<Zeroizing<String>>,
+        secret_sha256_hex: Option<String>,
+        tenant: String,
+        role: BearerRole,
+        actions: Option<Vec<BearerAction>>,
+        namespaces: Vec<String>,
+        namespace_prefixes: Vec<String>,
+        expires_at_ms: Option<u64>,
+    ) -> Result<Self, AuthError> {
+        let secret = match (token, secret_sha256_hex) {
+            (Some(token), None) => BearerSecret::Plaintext(token),
+            (None, Some(hex)) => {
+                let digest = decode_lower_hex_32(&hex).ok_or(AuthError::InvalidConfiguration)?;
+                BearerSecret::SecretSha256(digest)
+            }
+            (Some(_), Some(_)) | (None, None) => return Err(AuthError::InvalidConfiguration),
+        };
+        Ok(Self {
+            id,
+            secret,
+            tenant,
+            role,
+            actions,
+            namespaces,
+            namespace_prefixes,
+            expires_at_ms,
+        })
+    }
+
     fn validate(&self) -> Result<(), AuthError> {
         if query::validate_request_id(&self.id).is_err()
             || query::validate_id(&IndexId {
@@ -313,13 +379,21 @@ impl BearerBinding {
                 index: "auth".into(),
             })
             .is_err()
-            || !(16..=512).contains(&self.token.len())
-            || !self.token.bytes().all(|b| (33..=126).contains(&b))
-            || extract_structured_bearer_id(&self.token) != Some(self.id.as_str())
             || self.namespaces.len() > MAX_BEARER_NAMESPACES
             || self.namespace_prefixes.len() > MAX_BEARER_NAMESPACE_PREFIXES
         {
             return Err(AuthError::InvalidConfiguration);
+        }
+        match &self.secret {
+            BearerSecret::Plaintext(token) => {
+                if !(16..=512).contains(&token.len())
+                    || !token.bytes().all(|b| (33..=126).contains(&b))
+                    || split_structured_bearer(token).map(|(id, _)| id) != Some(self.id.as_str())
+                {
+                    return Err(AuthError::InvalidConfiguration);
+                }
+            }
+            BearerSecret::SecretSha256(_) => {}
         }
         if let Some(actions) = &self.actions {
             if actions.is_empty() {
@@ -358,7 +432,7 @@ impl BearerBinding {
     fn field_bytes(&self) -> usize {
         self.id.len()
             + self.tenant.len()
-            + self.token.len()
+            + self.secret.field_bytes()
             + self.actions.as_ref().map_or(0, |a| a.len() * 16)
             + self.namespaces.iter().map(String::len).sum::<usize>()
             + self
@@ -380,7 +454,7 @@ impl BearerBinding {
         }
     }
 }
-fn extract_structured_bearer_id(token: &str) -> Option<&str> {
+fn split_structured_bearer(token: &str) -> Option<(&str, &str)> {
     let rest = token
         .strip_prefix("s3s_live_")
         .or_else(|| token.strip_prefix("s3s_test_"))?;
@@ -388,7 +462,17 @@ fn extract_structured_bearer_id(token: &str) -> Option<&str> {
     if id.is_empty() || secret.is_empty() {
         return None;
     }
-    Some(id)
+    Some((id, secret))
+}
+fn split_structured_bearer_last(token: &str) -> Option<(&str, &str)> {
+    let rest = token
+        .strip_prefix("s3s_live_")
+        .or_else(|| token.strip_prefix("s3s_test_"))?;
+    let (id, secret) = rest.rsplit_once('_')?;
+    if id.is_empty() || secret.is_empty() {
+        return None;
+    }
+    Some((id, secret))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -486,7 +570,7 @@ impl SigV4Verifier {
         self,
         credentials: Vec<BearerCredential>,
     ) -> Result<Self, AuthError> {
-        let bindings = Self::retain_bearer_credentials(credentials);
+        let bindings = Self::retain_bearer_credentials(credentials)?;
         if bindings.is_empty() {
             return Err(AuthError::InvalidConfiguration);
         }
@@ -564,38 +648,56 @@ impl SigV4Verifier {
             .bearer_credentials
             .into_iter()
             .map(WireBearerCredential::into_binding)
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((sigv4, bearer))
     }
     fn parse_bearer_json(bytes: &[u8]) -> Result<Vec<BearerBinding>, AuthError> {
         if bytes.len() > MAX_AUTH_CONFIG_BYTES {
             return Err(AuthError::TooLarge);
         }
-        let file: BearerCredentialsFile =
-            serde_json::from_slice(bytes).map_err(|_| AuthError::InvalidConfiguration)?;
-        if file.format_version != 1 {
-            return Err(AuthError::InvalidConfiguration);
-        }
-        Ok(file
-            .credentials
-            .into_iter()
-            .map(WireBearerCredential::into_binding)
-            .collect())
-    }
-    fn retain_bearer_credentials(credentials: Vec<BearerCredential>) -> Vec<BearerBinding> {
+        let first_non_ws = bytes
+            .iter()
+            .copied()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+        let credentials = match first_non_ws {
+            Some(b'{') => {
+                let file: BearerCredentialsFile =
+                    serde_json::from_slice(bytes).map_err(|_| AuthError::InvalidConfiguration)?;
+                if file.format_version != 1 {
+                    return Err(AuthError::InvalidConfiguration);
+                }
+                file.credentials
+            }
+            Some(b'[') => serde_json::from_slice::<Vec<WireBearerCredential>>(bytes)
+                .map_err(|_| AuthError::InvalidConfiguration)?,
+            _ => return Err(AuthError::InvalidConfiguration),
+        };
         credentials
             .into_iter()
-            .map(|credential| BearerBinding {
-                id: credential.id,
-                token: Zeroizing::new(credential.token),
-                tenant: credential.tenant,
-                role: credential.role,
-                actions: credential.actions,
-                namespaces: credential.namespaces,
-                namespace_prefixes: credential.namespace_prefixes,
-                expires_at_ms: credential.expires_at_ms,
-            })
+            .map(WireBearerCredential::into_binding)
             .collect()
+    }
+    fn retain_bearer_credentials(
+        credentials: Vec<BearerCredential>,
+    ) -> Result<Vec<BearerBinding>, AuthError> {
+        let mut bindings = Vec::with_capacity(credentials.len());
+        for credential in credentials {
+            // Move plaintext secret into zeroizing storage before any validation exit.
+            let token = Zeroizing::new(credential.token);
+            let token = (!token.is_empty()).then_some(token);
+            bindings.push(BearerBinding::from_parts(
+                credential.id,
+                token,
+                credential.secret_sha256_hex,
+                credential.tenant,
+                credential.role,
+                credential.actions,
+                credential.namespaces,
+                credential.namespace_prefixes,
+                credential.expires_at_ms,
+            )?);
+        }
+        Ok(bindings)
     }
     fn build_bearer_roster(credentials: Vec<BearerBinding>) -> Result<BearerRoster, AuthError> {
         let mut ids = BTreeSet::new();
@@ -745,9 +847,29 @@ impl SigV4Verifier {
         if roster.by_id.is_empty() {
             return Err(AuthError::Unauthenticated);
         }
-        let key_id = extract_structured_bearer_id(&presented).ok_or(AuthError::Unauthenticated)?;
-        let candidate = roster.by_id.get(key_id).ok_or(AuthError::Unauthenticated)?;
-        if !constant_time_eq(candidate.token.as_bytes(), presented.as_bytes()) {
+        let (key_id, secret) =
+            split_structured_bearer(&presented).ok_or(AuthError::Unauthenticated)?;
+        let (candidate, secret) = match roster.by_id.get(key_id) {
+            Some(entry) => (entry, secret),
+            None => {
+                // Control-plane minted keys use `k_<12hex>` IDs containing one `_`
+                // paired with an underscore-free secret (`s3s_live_k_<12hex>_<secret>`).
+                let (alt_id, alt_secret) =
+                    split_structured_bearer_last(&presented).ok_or(AuthError::Unauthenticated)?;
+                let entry = roster.by_id.get(alt_id).ok_or(AuthError::Unauthenticated)?;
+                (entry, alt_secret)
+            }
+        };
+        let verified = match &candidate.secret {
+            BearerSecret::Plaintext(expected) => {
+                constant_time_eq(expected.as_bytes(), presented.as_bytes())
+            }
+            BearerSecret::SecretSha256(expected_digest) => {
+                let actual_digest = Sha256::digest(secret.as_bytes());
+                constant_time_eq(expected_digest, actual_digest.as_slice())
+            }
+        };
+        if !verified {
             return Err(AuthError::Unauthenticated);
         }
         let entry = candidate;
@@ -1297,9 +1419,9 @@ fn derive_signing_key(secret: &str, day: &str, region: &str, service: &str) -> Z
     let service_key = Zeroizing::new(hmac(region_key.as_ref(), service.as_bytes()));
     Zeroizing::new(hmac(service_key.as_ref(), b"aws4_request"))
 }
-fn decode_signature(input: &str) -> Result<[u8; 32], AuthError> {
+fn decode_lower_hex_32(input: &str) -> Option<[u8; 32]> {
     if input.len() != 64 {
-        return Err(AuthError::Malformed);
+        return None;
     }
     let mut output = [0; 32];
     let nibble = |b| match b {
@@ -1308,10 +1430,12 @@ fn decode_signature(input: &str) -> Result<[u8; 32], AuthError> {
         _ => None,
     };
     for (slot, pair) in output.iter_mut().zip(input.as_bytes().chunks_exact(2)) {
-        *slot = nibble(pair[0]).ok_or(AuthError::Malformed)? * 16
-            + nibble(pair[1]).ok_or(AuthError::Malformed)?;
+        *slot = nibble(pair[0])? * 16 + nibble(pair[1])?;
     }
-    Ok(output)
+    Some(output)
+}
+fn decode_signature(input: &str) -> Result<[u8; 32], AuthError> {
+    decode_lower_hex_32(input).ok_or(AuthError::Malformed)
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

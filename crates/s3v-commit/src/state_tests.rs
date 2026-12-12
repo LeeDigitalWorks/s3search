@@ -316,4 +316,241 @@ mod persistence_tests {
         state.complete_retirement_ticket(&id, ticket_id).unwrap();
         assert!(state.tickets[ticket_id].ticket.completed);
     }
+
+    #[test]
+    fn seed_bulk_manifest_enforces_fencing_empty_shard_and_idempotent_replay() {
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "bulk-seed".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let mut state = IndexState::new(schema.clone(), false);
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 500,
+            object: ObjectRef {
+                key: "v1/tenants/synthetic/indexes/bulk-seed/checkpoints/00000000-0000-4000-8000-000000000001/manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 128,
+            },
+        };
+
+        // No claimed writer -> Fenced.
+        let unowned = WriterToken {
+            owner: "bulk-loader".into(),
+            epoch: 1,
+        };
+        assert!(matches!(
+            state.seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &unowned,
+                manifest: &manifest,
+            }),
+            Err(CommitError::Fenced)
+        ));
+
+        let writer = state.claim_writer(&id, "bulk-loader").unwrap();
+        let stale = WriterToken {
+            owner: "old-loader".into(),
+            epoch: writer.epoch - 1,
+        };
+        assert!(matches!(
+            state.seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &stale,
+                manifest: &manifest,
+            }),
+            Err(CommitError::Fenced)
+        ));
+
+        // Validation errors on generation != 1, indexed_through == 0, bad format_version, bad object.
+        for (name, bad) in [
+            (
+                "generation zero",
+                ManifestRef {
+                    generation: 0,
+                    ..manifest.clone()
+                },
+            ),
+            (
+                "generation two",
+                ManifestRef {
+                    generation: 2,
+                    ..manifest.clone()
+                },
+            ),
+            (
+                "indexed_through zero",
+                ManifestRef {
+                    indexed_through: 0,
+                    ..manifest.clone()
+                },
+            ),
+            (
+                "unsupported format_version",
+                ManifestRef {
+                    format_version: FORMAT_VERSION + 1,
+                    ..manifest.clone()
+                },
+            ),
+            (
+                "invalid object hash",
+                ManifestRef {
+                    object: ObjectRef {
+                        sha256: "not-hex".into(),
+                        ..manifest.object.clone()
+                    },
+                    ..manifest.clone()
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    state.seed_bulk_manifest(SeedBulkManifestRequest {
+                        id: &id,
+                        writer: &writer,
+                        manifest: &bad,
+                    }),
+                    Err(CommitError::Invalid(_))
+                ),
+                "{name}"
+            );
+        }
+
+        // Empty shard seed commits gen 1 atomically and sets cursor & wal_floor = N.
+        let rev_before = state.revision;
+        let seeded = state
+            .seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &writer,
+                manifest: &manifest,
+            })
+            .unwrap();
+        assert_eq!(seeded, manifest);
+        assert_eq!(state.revision, rev_before + 1);
+        let snap = state.snapshot(&id).unwrap();
+        assert_eq!(snap.cursor, 500);
+        assert_eq!(snap.wal_floor, 500);
+        assert_eq!(snap.manifest.as_ref(), Some(&manifest));
+        assert!(snap.wal.is_empty());
+
+        // Idempotent retry with identical gen-1 manifest succeeds without bumping revision.
+        let replayed = state
+            .seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &writer,
+                manifest: &manifest,
+            })
+            .unwrap();
+        assert_eq!(replayed, manifest);
+        assert_eq!(state.revision, rev_before + 1);
+
+        // Mismatched gen-1 replay fails with GenerationConflict.
+        let mismatched = ManifestRef {
+            indexed_through: 501,
+            ..manifest.clone()
+        };
+        assert!(matches!(
+            state.seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &writer,
+                manifest: &mismatched,
+            }),
+            Err(CommitError::GenerationConflict)
+        ));
+
+        // Subsequent live commit advances cleanly at sequence N + 1.
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let token = state
+            .commit(CommitRequest {
+                id: &id,
+                writer: &writer,
+                schema_version: FORMAT_VERSION,
+                request_id: &req_id,
+                digest: &"b".repeat(64),
+                object: &ObjectRef {
+                    key: format!("v1/tenants/synthetic/indexes/bulk-seed/wal/{req_id}"),
+                    sha256: "c".repeat(64),
+                    bytes: 64,
+                },
+                mutation_count: 3,
+            })
+            .unwrap();
+        assert_eq!(
+            token,
+            CommitToken {
+                first_sequence: 501,
+                last_sequence: 503,
+            }
+        );
+
+        // Non-empty shard (WAL / cursor > 0 / existing manifest / retired) rejects bulk seed.
+        let mut non_empty = IndexState::new(schema.clone(), false);
+        let non_empty_writer = non_empty.claim_writer(&id, "live-writer").unwrap();
+        let live_req = uuid::Uuid::new_v4().to_string();
+        non_empty
+            .commit(CommitRequest {
+                id: &id,
+                writer: &non_empty_writer,
+                schema_version: FORMAT_VERSION,
+                request_id: &live_req,
+                digest: &"d".repeat(64),
+                object: &ObjectRef {
+                    key: format!("v1/tenants/synthetic/indexes/bulk-seed/wal/{live_req}"),
+                    sha256: "e".repeat(64),
+                    bytes: 64,
+                },
+                mutation_count: 1,
+            })
+            .unwrap();
+        assert!(matches!(
+            non_empty.seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &non_empty_writer,
+                manifest: &manifest,
+            }),
+            Err(CommitError::GenerationConflict)
+        ));
+
+        // Existing manifest with empty WAL (gen 1 at 0) rejects mismatched bulk seed.
+        let mut existing_manifest = IndexState::new(schema.clone(), false);
+        let existing_writer = existing_manifest.claim_writer(&id, "writer").unwrap();
+        existing_manifest
+            .publish_manifest(PublishManifestRequest {
+                id: &id,
+                writer: &existing_writer,
+                expected_generation: 0,
+                manifest: &ManifestRef {
+                    indexed_through: 0,
+                    ..manifest.clone()
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            existing_manifest.seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &existing_writer,
+                manifest: &manifest,
+            }),
+            Err(CommitError::GenerationConflict)
+        ));
+
+        // Closed resource fails with NotFound.
+        let mut closed = IndexState::new(schema, false);
+        let closed_writer = closed.claim_writer(&id, "writer").unwrap();
+        closed.close(&id, 10).unwrap();
+        assert!(matches!(
+            closed.seed_bulk_manifest(SeedBulkManifestRequest {
+                id: &id,
+                writer: &closed_writer,
+                manifest: &manifest,
+            }),
+            Err(CommitError::NotFound)
+        ));
+    }
 }

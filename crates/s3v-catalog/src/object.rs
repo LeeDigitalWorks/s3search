@@ -17,7 +17,7 @@ const VERSION: u32 = 1;
 const CAS_ATTEMPTS: usize = 12;
 #[cfg(test)]
 const INITIALIZATION_RESUME_GRACE: Duration = Duration::from_secs(30);
-const ACTIVATE_SHARD_CONCURRENCY: usize = 8;
+const ACTIVATE_SHARD_CONCURRENCY: usize = 32;
 // A maximum-length record, including its map key and retirement marker, is
 // under 512 bytes. The limit leaves room for every live record to retire
 // within the 1 MiB coordination payload.

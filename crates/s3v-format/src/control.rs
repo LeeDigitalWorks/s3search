@@ -46,7 +46,8 @@ pub fn cut_members(cut: &SealedCut) -> &[CutMember] {
         CutBody::Origin {} => &[],
         CutBody::Sealed { members, .. }
         | CutBody::Compacted { members, .. }
-        | CutBody::Observed { members, .. } => members,
+        | CutBody::Observed { members, .. }
+        | CutBody::BulkSeeded { members, .. } => members,
     }
 }
 
@@ -87,6 +88,9 @@ pub fn validate_cut(cut: &SealedCut, id: &IndexId, schema: &IndexSchema) -> Resu
     if matches!(&cut.body, CutBody::Observed { .. }) {
         return validate_observed(cut, id, schema);
     }
+    if matches!(&cut.body, CutBody::BulkSeeded { .. }) {
+        return validate_bulk_seeded(cut, id, schema);
+    }
     if cut.compaction_generation != 0 {
         return validate_sealed_compacted(cut, id, schema);
     }
@@ -109,6 +113,7 @@ pub fn validate_cut(cut: &SealedCut, id: &IndexId, schema: &IndexSchema) -> Resu
         } => (publisher, base, members, *next_sequence),
         CutBody::Compacted { .. } => return Err(corrupt("invalid compacted cut body")),
         CutBody::Observed { .. } => return Err(corrupt("invalid observed cut body")),
+        CutBody::BulkSeeded { .. } => return Err(corrupt("invalid bulk-seeded cut body")),
     };
     validate_writer(publisher)?;
     validate_identity(id, &base.identity)?;
@@ -340,6 +345,98 @@ fn validate_compacted(cut: &SealedCut, id: &IndexId, schema: &IndexSchema) -> Re
         return Err(corrupt(
             "compacted tail or nearest-fence anchor is incomplete",
         ));
+    }
+    Ok(frontier.clone())
+}
+
+fn validate_bulk_seeded(
+    cut: &SealedCut,
+    id: &IndexId,
+    schema: &IndexSchema,
+) -> Result<SlotFrontier> {
+    let CutBody::BulkSeeded {
+        publisher,
+        base,
+        checkpoint,
+        wal_floor,
+        frontier,
+        members,
+    } = &cut.body
+    else {
+        return Err(corrupt("invalid bulk-seeded cut body"));
+    };
+    let wal_floor = *wal_floor;
+    validate_writer(publisher)?;
+    validate_identity(id, &base.identity)?;
+    slot::validate_frontier(&base.frontier)?;
+    if base.identity.cut_id == cut.cut_id
+        || base.identity.cut_id != base.frontier.cut_id
+        || base.identity.terminal_slot != base.frontier.last_sealed_slot
+        || base.identity.compaction_generation != 0
+        || base.frontier.compaction_generation != 0
+        || base.frontier.next_sequence != 1
+    {
+        return Err(corrupt(
+            "bulk-seeded cut requires an empty uncompacted predecessor",
+        ));
+    }
+    if cut.compaction_generation != 1
+        || checkpoint.format_version != s3v_proto::FORMAT_VERSION
+        || checkpoint.generation != 1
+        || checkpoint.indexed_through == 0
+        || checkpoint.indexed_through > i64::MAX as u64
+        || wal_floor != checkpoint.indexed_through
+    {
+        return Err(corrupt(
+            "bulk-seeded cut requires generation-1 checkpoint with positive watermark",
+        ));
+    }
+    let next_sequence = wal_floor
+        .checked_add(1)
+        .ok_or_else(|| corrupt("bulk-seeded logical frontier overflow"))?;
+    if frontier
+        != &(SlotFrontier {
+            cut_id: cut.cut_id.clone(),
+            last_sealed_slot: base.frontier.last_sealed_slot,
+            next_sequence,
+            nearest_fence_epoch: base.frontier.nearest_fence_epoch,
+            nearest_attempt_id: base.frontier.nearest_attempt_id.clone(),
+            compaction_generation: 1,
+        })
+    {
+        return Err(corrupt("bulk-seeded frontier differs from its predecessor"));
+    }
+    slot::validate_immutable_reference(id, &checkpoint.object, &checkpoint.object.key)?;
+    slot::validate_frontier(frontier)?;
+    if frontier.nearest_fence_epoch == 0 {
+        if !members.is_empty() {
+            return Err(corrupt(
+                "bulk-seeded cut without fence anchor must have no members",
+            ));
+        }
+    } else {
+        if members.len() != 1 {
+            return Err(corrupt(
+                "bulk-seeded cut must retain only its nearest fence anchor",
+            ));
+        }
+        match &members[0] {
+            CutMember::Fence { object, fence } => {
+                if fence.header.slot == 0
+                    || fence.header.slot > frontier.last_sealed_slot
+                    || fence.header.epoch != frontier.nearest_fence_epoch
+                    || Some(&fence.header.attempt_id) != frontier.nearest_attempt_id.as_ref()
+                {
+                    return Err(corrupt("bulk-seeded nearest-fence anchor mismatch"));
+                }
+                let key = layout::slot_key(id, fence.header.slot)?;
+                slot::validate_slot(&SlotRecord::Fence(fence.clone()), id, schema)?;
+                slot::validate_immutable_reference(id, object, &key)?;
+            }
+            CutMember::Data { .. } => {
+                return Err(corrupt("bulk-seeded cut cannot retain WAL data"));
+            }
+        }
     }
     Ok(frontier.clone())
 }
@@ -599,6 +696,10 @@ fn validate_checkpoint_compaction(
         return Err(corrupt("compaction does not bind its selected predecessor"));
     }
     if let CutBody::Compacted {
+        wal_floor: prior_floor,
+        ..
+    }
+    | CutBody::BulkSeeded {
         wal_floor: prior_floor,
         ..
     } = previous.body
@@ -869,7 +970,10 @@ fn check_selected_frontier(
     {
         return Err(corrupt("control does not select this sealed cut"));
     }
-    if let CutBody::Sealed { publisher, .. } | CutBody::Observed { publisher, .. } = &cut.body {
+    if let CutBody::Sealed { publisher, .. }
+    | CutBody::Observed { publisher, .. }
+    | CutBody::BulkSeeded { publisher, .. } = &cut.body
+    {
         match &control.allocation {
             SlotAllocation::Allocated { writer }
                 if writer.epoch > publisher.epoch || writer == publisher => {}
@@ -965,8 +1069,68 @@ pub fn validate_extension_frontier(
                 &next_frontier,
             )
         }
+        CutBody::BulkSeeded {
+            publisher,
+            base,
+            members,
+            ..
+        } => {
+            if control.allocation
+                != (SlotAllocation::Allocated {
+                    writer: publisher.clone(),
+                })
+                || base.identity != control.sealed_cut
+                || base.frontier != frontier
+                || previous.compaction_generation != 0
+                || frontier.compaction_generation != 0
+                || frontier.next_sequence != 1
+            {
+                return Err(corrupt("bulk seed changes the selected cut or tenure"));
+            }
+            validate_bulk_seed_extension(previous, &frontier, members)
+        }
     }?;
     Ok(next_frontier)
+}
+
+fn validate_bulk_seed_extension(
+    previous: &SealedCut,
+    previous_frontier: &SlotFrontier,
+    members: &[CutMember],
+) -> Result<()> {
+    if cut_members(previous).iter().any(|member| {
+        matches!(
+            member,
+            CutMember::Data {
+                disposition: DataDisposition::Included,
+                ..
+            }
+        )
+    }) {
+        return Err(corrupt("bulk seed requires an empty logical WAL"));
+    }
+    let expected: Vec<CutMember> = if previous_frontier.nearest_fence_epoch == 0 {
+        Vec::new()
+    } else {
+        let anchor = cut_members(previous)
+            .iter()
+            .rev()
+            .find(|member| {
+                matches!(
+                    member,
+                    CutMember::Fence { fence, .. }
+                        if fence.header.epoch == previous_frontier.nearest_fence_epoch
+                            && Some(&fence.header.attempt_id)
+                                == previous_frontier.nearest_attempt_id.as_ref()
+                )
+            })
+            .ok_or_else(|| corrupt("bulk seed loses its predecessor's nearest fence"))?;
+        vec![anchor.clone()]
+    };
+    if members != expected.as_slice() {
+        return Err(corrupt("bulk seed changes retained fence anchor"));
+    }
+    Ok(())
 }
 
 pub struct EncodedCutExtension {

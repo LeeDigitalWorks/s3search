@@ -1189,7 +1189,9 @@ impl OrphanScanner {
             protected_request_digests: &mut HashSet<String>,
             protected_manifests: &mut BTreeMap<(String, u64), crate::model::ManifestRef>,
         ) {
-            if let s3v_proto::CutBody::Compacted { checkpoint, .. } = &cut.body {
+            if let s3v_proto::CutBody::Compacted { checkpoint, .. }
+            | s3v_proto::CutBody::BulkSeeded { checkpoint, .. } = &cut.body
+            {
                 protect_manifest(
                     checkpoint,
                     cp_prefix,

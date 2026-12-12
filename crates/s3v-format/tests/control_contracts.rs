@@ -1172,3 +1172,178 @@ fn cut_extension_preparation_cost() {
         }
     }
 }
+
+#[test]
+fn bulk_seeded_cut_validates_empty_predecessor_retains_fence_and_advances_frontier() {
+    let original = origin();
+    let fenced = observed_cut(&original, &original, 1, vec![fence(1, 1, &original)], 1, 1);
+    let fenced_base = base(&fenced);
+    let checkpoint = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 500,
+        object: reference(format!(
+            "{}/manifest",
+            layout::checkpoint_prefix(&id(), uuid::Uuid::nil()).unwrap()
+        )),
+    };
+    let seeded = SealedCut {
+        cut_id: NEXT.into(),
+        compaction_generation: 1,
+        body: CutBody::BulkSeeded {
+            publisher: writer(1),
+            base: fenced_base.clone(),
+            checkpoint: checkpoint.clone(),
+            wal_floor: 500,
+            frontier: SlotFrontier {
+                cut_id: NEXT.into(),
+                last_sealed_slot: 1,
+                next_sequence: 501,
+                nearest_fence_epoch: 1,
+                nearest_attempt_id: Some(writer(1).attempt_id),
+                compaction_generation: 1,
+            },
+            members: vec![fence(1, 1, &original)],
+        },
+        ..origin()
+    };
+    let ctrl = control(&fenced, 1);
+    let encoded = encode_cut_extension(&ctrl, &fenced, &seeded, &id(), &schema()).unwrap();
+    assert_eq!(encoded.frontier.next_sequence, 501);
+    assert_eq!(encoded.frontier.compaction_generation, 1);
+    assert_eq!(cut_members(&seeded), [fence(1, 1, &original)]);
+
+    // Subsequent live Observed append begins at sequence N + 1 = 501.
+    let appended = observed_cut(
+        &seeded,
+        &seeded,
+        1,
+        vec![
+            fence(1, 1, &original),
+            data(2, 1, 501, "req-501", DataDisposition::Included),
+        ],
+        2,
+        502,
+    );
+    check_observed(&seeded, &appended);
+
+    // Subsequent gen-2 compaction cannot retreat wal_floor below 500, and succeeds at 501.
+    let appended_base = base(&appended);
+    let mut retreating = SealedCut {
+        cut_id: "20000000-0000-4000-8000-000000000004".into(),
+        compaction_generation: 2,
+        body: CutBody::Compacted {
+            publisher: writer(1),
+            base: appended_base.clone(),
+            checkpoint: ManifestRef {
+                generation: 2,
+                indexed_through: 501,
+                ..checkpoint.clone()
+            },
+            wal_floor: 499,
+            frontier: SlotFrontier {
+                cut_id: "20000000-0000-4000-8000-000000000004".into(),
+                last_sealed_slot: 2,
+                next_sequence: 502,
+                nearest_fence_epoch: 1,
+                nearest_attempt_id: Some(writer(1).attempt_id),
+                compaction_generation: 2,
+            },
+            members: vec![
+                fence(1, 1, &original),
+                data(2, 1, 501, "req-501", DataDisposition::Included),
+            ],
+        },
+        ..origin()
+    };
+    corrupt(
+        validate_cut_extension(
+            &control(&appended, 1),
+            &appended,
+            &retreating,
+            &id(),
+            &schema(),
+        ),
+        "compaction retreating below bulk wal_floor",
+    );
+    let CutBody::Compacted {
+        wal_floor, members, ..
+    } = &mut retreating.body
+    else {
+        unreachable!();
+    };
+    *wal_floor = 501;
+    *members = vec![fence(1, 1, &original)];
+    validate_cut_extension(
+        &control(&appended, 1),
+        &appended,
+        &retreating,
+        &id(),
+        &schema(),
+    )
+    .unwrap();
+
+    // Negative cases: non-empty WAL base, gen != 1, wal_floor mismatch, data member in BulkSeeded.
+    let mut bad_gen = seeded.clone();
+    if let CutBody::BulkSeeded { checkpoint, .. } = &mut bad_gen.body {
+        checkpoint.generation = 2;
+    }
+    corrupt(
+        validate_cut(&bad_gen, &id(), &schema()),
+        "bulk-seeded generation != 1",
+    );
+
+    let mut bad_floor = seeded.clone();
+    if let CutBody::BulkSeeded { wal_floor, .. } = &mut bad_floor.body {
+        *wal_floor = 499;
+    }
+    corrupt(
+        validate_cut(&bad_floor, &id(), &schema()),
+        "bulk-seeded wal_floor != indexed_through",
+    );
+
+    let mut bad_members = seeded.clone();
+    if let CutBody::BulkSeeded { members, .. } = &mut bad_members.body {
+        members.push(data(2, 1, 1, "req-1", DataDisposition::Included));
+    }
+    corrupt(
+        validate_cut(&bad_members, &id(), &schema()),
+        "bulk-seeded cut with WAL data member",
+    );
+
+    let non_empty_base = observed_cut(
+        &fenced,
+        &fenced,
+        1,
+        vec![
+            fence(1, 1, &original),
+            data(2, 1, 1, "req-1", DataDisposition::Included),
+        ],
+        2,
+        2,
+    );
+    let non_empty_seed = SealedCut {
+        cut_id: "20000000-0000-4000-8000-000000000005".into(),
+        compaction_generation: 1,
+        body: CutBody::BulkSeeded {
+            publisher: writer(1),
+            base: base(&non_empty_base),
+            checkpoint,
+            wal_floor: 500,
+            frontier: SlotFrontier {
+                cut_id: "20000000-0000-4000-8000-000000000005".into(),
+                last_sealed_slot: 2,
+                next_sequence: 501,
+                nearest_fence_epoch: 1,
+                nearest_attempt_id: Some(writer(1).attempt_id),
+                compaction_generation: 1,
+            },
+            members: vec![fence(1, 1, &original)],
+        },
+        ..origin()
+    };
+    corrupt(
+        validate_cut(&non_empty_seed, &id(), &schema()),
+        "bulk-seeded cut from non-empty base",
+    );
+}

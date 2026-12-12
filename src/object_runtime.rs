@@ -41,6 +41,7 @@ use tokio::sync::{Semaphore, watch};
 mod assigned_maintenance;
 mod auth_watch;
 mod builder_cli;
+mod bulk_load_cli;
 mod hooks;
 mod lifecycle;
 mod orphan_scanner;
@@ -67,7 +68,12 @@ pub use tenant_storage::{BucketOpenRequest, BucketStoreOpener, StaticCredentials
 
 pub async fn try_run_builder_args(args: &[std::ffi::OsString]) -> Option<Result<String>> {
     match builder_cli::parse_build_global_tree_args(args, RuntimeRole::Api) {
-        Ok(Some(cmd)) => Some(builder_cli::execute_build_global_tree(cmd).await),
+        Ok(Some(cmd)) => return Some(builder_cli::execute_build_global_tree(cmd).await),
+        Ok(None) => {}
+        Err(err) => return Some(Err(err)),
+    }
+    match bulk_load_cli::parse_bulk_load_args(args, RuntimeRole::Api) {
+        Ok(Some(cmd)) => Some(bulk_load_cli::execute_bulk_load(cmd).await),
         Ok(None) => None,
         Err(err) => Some(Err(err)),
     }

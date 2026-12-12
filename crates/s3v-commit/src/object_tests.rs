@@ -271,3 +271,260 @@ async fn empty_slot_index_archives_jobs_and_tickets_without_changing_its_cut() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn object_metadata_seed_bulk_manifest_persists_advances_wal_and_rejects_conflicts() {
+    for collapsed in [false, true] {
+        let backend = Arc::new(object_store::memory::InMemory::new());
+        let open = || {
+            let meta = ObjectMetadata::new(backend.clone(), "bulk_seed_tests", None).unwrap();
+            if collapsed {
+                meta.with_production_defaults()
+            } else {
+                meta
+            }
+        };
+        let metadata = open();
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: format!("bulk-{collapsed}"),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        metadata.create_index(&id, &schema).await.unwrap();
+        let writer = metadata.claim_writer(&id, "bulk-loader").await.unwrap();
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1_000,
+            object: ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant/indexes/bulk-{collapsed}/checkpoints/00000000-0000-4000-8000-000000000001/manifest"
+                ),
+                sha256: "a".repeat(64),
+                bytes: 256,
+            },
+        };
+
+        // Stale/wrong writer fails fenced.
+        let stale = WriterToken {
+            owner: "wrong-owner".into(),
+            epoch: writer.epoch,
+        };
+        assert!(matches!(
+            metadata
+                .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                    id: &id,
+                    writer: &stale,
+                    manifest: &manifest,
+                })
+                .await,
+            Err(crate::CommitError::Fenced)
+        ));
+
+        // Invalid generation or zero watermark fails Invalid.
+        assert!(matches!(
+            metadata
+                .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                    id: &id,
+                    writer: &writer,
+                    manifest: &ManifestRef {
+                        generation: 2,
+                        ..manifest.clone()
+                    },
+                })
+                .await,
+            Err(crate::CommitError::Invalid(_))
+        ));
+        assert!(matches!(
+            metadata
+                .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                    id: &id,
+                    writer: &writer,
+                    manifest: &ManifestRef {
+                        indexed_through: 0,
+                        ..manifest.clone()
+                    },
+                })
+                .await,
+            Err(crate::CommitError::Invalid(_))
+        ));
+
+        // Empty shard seed commits generation 1 atomically.
+        let seeded = metadata
+            .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                id: &id,
+                writer: &writer,
+                manifest: &manifest,
+            })
+            .await
+            .unwrap();
+        assert_eq!(seeded, manifest);
+
+        // Reopened ObjectMetadata observes cursor == 1000, wal_floor == 1000, manifest == gen 1.
+        let reopened = open();
+        let snap = reopened.snapshot(&id).await.unwrap();
+        assert_eq!(snap.cursor, 1_000);
+        assert_eq!(snap.wal_floor, 1_000);
+        assert_eq!(snap.manifest.as_ref(), Some(&manifest));
+        assert!(snap.wal.is_empty());
+
+        // Idempotent retry succeeds; mismatched gen-1 replay fails GenerationConflict.
+        assert_eq!(
+            reopened
+                .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                    id: &id,
+                    writer: &writer,
+                    manifest: &manifest,
+                })
+                .await
+                .unwrap(),
+            manifest
+        );
+        assert!(matches!(
+            reopened
+                .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                    id: &id,
+                    writer: &writer,
+                    manifest: &ManifestRef {
+                        indexed_through: 1_001,
+                        ..manifest.clone()
+                    },
+                })
+                .await,
+            Err(crate::CommitError::GenerationConflict)
+        ));
+
+        // Subsequent live commit_slot advances cleanly at sequence N + 1.
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            mutations: vec![
+                Mutation::Delete { key: "k1".into() },
+                Mutation::Delete { key: "k2".into() },
+            ],
+        };
+        let digest =
+            s3v_format::encode_hex_lower(&Sha256::digest(serde_json::to_vec(&batch).unwrap()));
+        let token = metadata
+            .commit_slot(&id, &writer, &batch, &digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            token,
+            CommitToken {
+                first_sequence: 1_001,
+                last_sequence: 1_002,
+            }
+        );
+
+        let after_commit = reopened.snapshot(&id).await.unwrap();
+        assert_eq!(after_commit.cursor, 1_002);
+        assert_eq!(after_commit.wal_floor, 1_000);
+        assert_eq!(after_commit.wal.len(), 1);
+        assert_eq!(after_commit.wal[0].token, token);
+
+        // Writer failover and subsequent gen-2 checkpoint + compaction continue cleanly.
+        let successor_meta = open();
+        let successor = successor_meta
+            .writer_transfer(&id, &writer, "successor")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let next_batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            mutations: vec![Mutation::Delete { key: "k3".into() }],
+        };
+        let next_digest =
+            s3v_format::encode_hex_lower(&Sha256::digest(serde_json::to_vec(&next_batch).unwrap()));
+        let next_token = successor_meta
+            .commit_slot(&id, &successor, &next_batch, &next_digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_token,
+            CommitToken {
+                first_sequence: 1_003,
+                last_sequence: 1_003,
+            }
+        );
+
+        let gen2 = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: 1_003,
+            object: ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant/indexes/bulk-{collapsed}/checkpoints/00000000-0000-4000-8000-000000000002/manifest"
+                ),
+                sha256: "b".repeat(64),
+                bytes: 256,
+            },
+        };
+        successor_meta
+            .publish_manifest(crate::PublishManifestRequest {
+                id: &id,
+                writer: &successor,
+                expected_generation: 1,
+                manifest: &gen2,
+            })
+            .await
+            .unwrap();
+        let ticket = successor_meta
+            .compact_current(&id, &uuid::Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        assert_eq!(ticket.wal_floor, 1_003);
+
+        // Non-empty WAL shard rejects bulk seed.
+        let non_empty_id = IndexId {
+            tenant: "tenant".into(),
+            index: format!("nonempty-{collapsed}"),
+        };
+        metadata.create_index(&non_empty_id, &schema).await.unwrap();
+        let non_empty_writer = metadata
+            .claim_writer(&non_empty_id, "writer")
+            .await
+            .unwrap();
+        let live_batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: non_empty_id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            mutations: vec![Mutation::Delete { key: "x".into() }],
+        };
+        let live_digest =
+            s3v_format::encode_hex_lower(&Sha256::digest(serde_json::to_vec(&live_batch).unwrap()));
+        metadata
+            .commit_slot(&non_empty_id, &non_empty_writer, &live_batch, &live_digest)
+            .await
+            .unwrap();
+        assert!(matches!(
+            metadata
+                .seed_bulk_manifest(crate::SeedBulkManifestRequest {
+                    id: &non_empty_id,
+                    writer: &non_empty_writer,
+                    manifest: &ManifestRef {
+                        object: ObjectRef {
+                            key: format!(
+                                "v1/tenants/tenant/indexes/nonempty-{collapsed}/checkpoints/00000000-0000-4000-8000-000000000001/manifest"
+                            ),
+                            ..manifest.object.clone()
+                        },
+                        ..manifest.clone()
+                    },
+                })
+                .await,
+            Err(crate::CommitError::GenerationConflict)
+        ));
+    }
+}

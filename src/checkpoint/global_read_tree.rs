@@ -29,9 +29,9 @@ pub const MAX_GLOBAL_READ_TREE_L0_CLUSTERS: usize = MAX_HIERARCHICAL_L0_CLUSTERS
 pub const DEFAULT_GLOBAL_TREE_L0_CLUSTERS: usize = 64;
 pub const DEFAULT_GLOBAL_TREE_MULTI_ASSIGN: usize = 2;
 
-const SHARD_SAMPLE_CONCURRENCY: usize = 4;
+const SHARD_SAMPLE_CONCURRENCY: usize = 16;
 const MAX_SAMPLES_PER_SHARD: usize = 64;
-const MAX_GLOBAL_TRAIN_SAMPLES: usize = 16_384;
+const MAX_GLOBAL_TRAIN_SAMPLES: usize = 32_768;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -414,37 +414,43 @@ pub async fn build_and_publish_global_read_tree(
     }
     let eff_multi = multi_assign.clamp(1, g_count);
 
-    // Track minimum squared distance from any representative in `shard_idx` to group `g`.
-    let mut group_shard_dists: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
-    for (shard_idx, reps) in &shard_reps {
-        for vec in reps {
-            let coords = s3v_index::coordinates(schema.metric, vec);
-            let top_groups =
-                s3v_index::rank_centers(schema.metric, &global_l0_centers, vec, eff_multi);
-            for g in top_groups {
-                let dist = s3v_index::squared_distance(&global_l0_centers[g], &coords);
-                group_shard_dists[g]
-                    .entry(*shard_idx)
-                    .and_modify(|prev| {
-                        if dist < *prev {
-                            *prev = dist;
-                        }
-                    })
-                    .or_insert(dist);
+    let routing_metric = schema.metric;
+    let (global_l0_centers, coarse_shard_routing) = tokio::task::spawn_blocking(move || {
+        // Track minimum squared distance from any representative in `shard_idx` to group `g`.
+        let mut group_shard_dists: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
+        for (shard_idx, reps) in &shard_reps {
+            for vec in reps {
+                let coords = s3v_index::coordinates(routing_metric, vec);
+                let top_groups =
+                    s3v_index::rank_centers(routing_metric, &global_l0_centers, vec, eff_multi);
+                for g in top_groups {
+                    let dist = s3v_index::squared_distance(&global_l0_centers[g], &coords);
+                    group_shard_dists[g]
+                        .entry(*shard_idx)
+                        .and_modify(|prev| {
+                            if dist < *prev {
+                                *prev = dist;
+                            }
+                        })
+                        .or_insert(dist);
+                }
             }
         }
-    }
-    let coarse_shard_routing: Vec<Vec<usize>> = group_shard_dists
-        .into_iter()
-        .map(|dist_map| {
-            let mut entries: Vec<(usize, f64)> = dist_map.into_iter().collect();
-            entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            entries
-                .into_iter()
-                .map(|(shard_idx, _)| shard_idx)
-                .collect()
-        })
-        .collect();
+        let coarse_shard_routing: Vec<Vec<usize>> = group_shard_dists
+            .into_iter()
+            .map(|dist_map| {
+                let mut entries: Vec<(usize, f64)> = dist_map.into_iter().collect();
+                entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                entries
+                    .into_iter()
+                    .map(|(shard_idx, _)| shard_idx)
+                    .collect()
+            })
+            .collect();
+        (global_l0_centers, coarse_shard_routing)
+    })
+    .await
+    .map_err(|_| Error::Dependency("global read tree coarse shard routing failed".into()))?;
 
     let tree_uuid = uuid::Uuid::new_v4().to_string();
     let base_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}");

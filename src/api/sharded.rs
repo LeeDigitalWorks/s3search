@@ -31,10 +31,14 @@ fn lookup_shard_doc<'a>(
         .max_by_key(|doc| doc.sequence)
 }
 
-pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 16;
+pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 64;
 
 fn shard_cpu_fanout(engine: &Engine) -> usize {
     engine.cpu_tasks().clamp(1, SHARD_FANOUT_CONCURRENCY)
+}
+
+fn shard_engine_op_fanout(engine: &Engine) -> usize {
+    engine.max_operations().clamp(1, SHARD_FANOUT_CONCURRENCY)
 }
 
 fn shard_op_fanout(engine: &Engine) -> usize {
@@ -134,13 +138,13 @@ pub(super) async fn write_mutations_sharded(
             }
             Ok::<(), super::Failure>(())
         }))
-        .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+        .buffer_unordered(shard_engine_op_fanout(&api.engine));
     while stream.try_next().await?.is_some() {}
     Ok((total_bytes, total_vectors))
 }
 
 /// Partition point-lookup `keys` via `shard_for_key`, fetch only matching shards in
-/// parallel (`<= 16`), and merge the resulting records.
+/// parallel (`<= 64`, bounded by `engine.max_operations()`), and merge the resulting records.
 pub(super) async fn get_vectors_sharded(
     engine: &Engine,
     principal: &Principal,
@@ -169,7 +173,7 @@ pub(super) async fn get_vectors_sharded(
             Ok::<_, Error>((snapshot.records, local_stage))
         },
     ))
-    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+    .buffer_unordered(shard_engine_op_fanout(engine));
 
     let mut merged = BTreeMap::new();
     while let Some((records, local_stage)) = stream.try_next().await? {
@@ -376,7 +380,7 @@ pub(super) async fn list_vectors_sharded(
         )
         .await
     }))
-    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+    .buffer_unordered(shard_engine_op_fanout(engine));
 
     let mut merged = Vec::new();
     while let Some(page) = stream.try_next().await? {

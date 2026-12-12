@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 
 /// Maximum number of physical shards permitted for one sharded logical index.
-pub const MAX_LOGICAL_SHARDS: usize = 128;
+pub const MAX_LOGICAL_SHARDS: usize = 512;
 
 fn sha256_prefix_mod(input: &[u8], count: usize) -> usize {
     if count <= 1 {
@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn max_logical_shards_matches_contract() {
-        assert_eq!(MAX_LOGICAL_SHARDS, 128);
+        assert_eq!(MAX_LOGICAL_SHARDS, 512);
     }
 
     #[test]

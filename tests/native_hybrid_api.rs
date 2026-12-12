@@ -3974,3 +3974,150 @@ async fn native_http_returns_413_401_www_authenticate_and_serves_h2c_concurrentl
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h2_driver).await;
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_http_sha256_hashed_bearer_authenticates_and_enforces_scope() {
+    use s3search::auth::{BearerAction, BearerRole};
+
+    let tenant = "hashed-bearer-tenant";
+    let (api, base_verifier) = setup_api(tenant).await;
+
+    let admin_secret = "hashed-admin-secret-0001";
+    let admin_hex: String = Sha256::digest(admin_secret.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let admin_token = format!("s3s_live_k_a1b2c3d4e5f6_{admin_secret}");
+
+    let scoped_secret = "hashed-query-secret-0002";
+    let scoped_hex: String = Sha256::digest(scoped_secret.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let scoped_token = format!("s3s_test_hashed-query-1_{scoped_secret}");
+
+    let mut scoped_cred =
+        BearerCredential::from_secret_sha256("hashed-query-1".into(), scoped_hex, tenant.into());
+    scoped_cred.role = BearerRole::Write;
+    scoped_cred.actions = Some(vec![BearerAction::Query, BearerAction::NamespaceRead]);
+    scoped_cred.namespaces = vec!["allowed-ns".into()];
+
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::from_secret_sha256(
+                    "k_a1b2c3d4e5f6".into(),
+                    admin_hex,
+                    tenant.into(),
+                ),
+                scoped_cred,
+            ])
+            .unwrap(),
+    );
+
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    // Admin hashed credential (control-plane `k_<hex>` ID) creates namespaces and upserts docs.
+    for ns in ["allowed-ns", "other-ns"] {
+        let create_body = serde_json::to_vec(&json!({
+            "vector": { "dimension": 2, "metric": "cosine" }
+        }))
+        .unwrap();
+        let (status, err, _) = send_bearer(
+            &client,
+            addr,
+            &admin_token,
+            "PUT",
+            &format!("/v1/namespaces/{ns}"),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(status, 201, "hashed admin create {ns}: {err:?}");
+    }
+
+    let upsert_body = serde_json::to_vec(&json!({
+        "documents": [{ "key": "doc-sha256-1", "vector": [1.0, 0.0] }]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        &admin_token,
+        "POST",
+        "/v1/namespaces/allowed-ns/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 200, "hashed admin upsert: {err:?}");
+
+    // Scoped hashed credential (`s3s_test_` prefix) can read/query `allowed-ns`.
+    let query_body = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 1
+    }))
+    .unwrap();
+    let (status, err, resp) = send_bearer(
+        &client,
+        addr,
+        &scoped_token,
+        "POST",
+        "/v1/namespaces/allowed-ns/query",
+        Some(&query_body),
+    )
+    .await;
+    assert_eq!(status, 200, "hashed scoped query: {err:?}");
+    assert_eq!(resp["hits"][0]["key"], "doc-sha256-1");
+
+    // Action/namespace restrictions return 403 AccessDeniedException.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        &scoped_token,
+        "POST",
+        "/v1/namespaces/allowed-ns/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        &scoped_token,
+        "POST",
+        "/v1/namespaces/other-ns/query",
+        Some(&query_body),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // Wrong secret against hashed credential returns 401 + WWW-Authenticate: Bearer.
+    let wrong_resp = client
+        .get(format!("http://{addr}/v1/namespaces/allowed-ns"))
+        .header(
+            "authorization",
+            "Bearer s3s_live_k_a1b2c3d4e5f6_wrongsecret",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_resp.status().as_u16(), 401);
+    assert_eq!(
+        wrong_resp
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+
+    server.shutdown().await.unwrap();
+}

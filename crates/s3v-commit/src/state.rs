@@ -31,6 +31,13 @@ pub struct PublishManifestRequest<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub struct SeedBulkManifestRequest<'a> {
+    pub id: &'a IndexId,
+    pub writer: &'a WriterToken,
+    pub manifest: &'a ManifestRef,
+}
+
+#[derive(Clone, Copy)]
 pub struct RetirementRequest<'a> {
     pub id: &'a IndexId,
     pub ticket_id: &'a str,
@@ -183,9 +190,13 @@ pub fn validate_manifest(manifest: &ManifestRef) -> Result<()> {
     }
     Ok(())
 }
+fn validate_manifest_actor(id: &IndexId, writer: &WriterToken) -> Result<()> {
+    index(id)?;
+    identifier(&writer.owner)
+}
+
 pub fn validate_publish(request: PublishManifestRequest<'_>) -> Result<()> {
-    index(request.id)?;
-    identifier(&request.writer.owner)?;
+    validate_manifest_actor(request.id, request.writer)?;
     if request.expected_generation.checked_add(1) != Some(request.manifest.generation) {
         return Err(CommitError::Invalid(
             "proposed manifest generation must follow expected generation".into(),
@@ -193,19 +204,26 @@ pub fn validate_publish(request: PublishManifestRequest<'_>) -> Result<()> {
     }
     validate_manifest(request.manifest)
 }
-pub fn validate_new_manifest(
+
+pub fn validate_bulk_seed(request: SeedBulkManifestRequest<'_>) -> Result<()> {
+    validate_manifest_actor(request.id, request.writer)?;
+    validate_manifest(request.manifest)?;
+    if request.manifest.generation != 1 || request.manifest.indexed_through == 0 {
+        return Err(CommitError::Invalid(
+            "bulk seed requires generation 1 and positive watermark".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_writer_and_manifest_admission(
     state: &IndexState,
     writer: &WriterToken,
-    expected: u64,
     manifest: &ManifestRef,
 ) -> Result<()> {
     if state.writer.as_ref() != Some(writer) {
         return Err(CommitError::Fenced);
     }
-    let (generation, watermark) = state
-        .manifest
-        .as_ref()
-        .map_or((0, 0), |m| (m.generation, m.indexed_through));
     if state.manifests.len() >= MAX_MANIFEST_GENERATIONS as usize {
         return Err(CommitError::Capacity(
             "retained manifest generations".into(),
@@ -216,6 +234,20 @@ pub fn validate_new_manifest(
     {
         return Err(CommitError::GenerationConflict);
     }
+    Ok(())
+}
+
+pub fn validate_new_manifest(
+    state: &IndexState,
+    writer: &WriterToken,
+    expected: u64,
+    manifest: &ManifestRef,
+) -> Result<()> {
+    check_writer_and_manifest_admission(state, writer, manifest)?;
+    let (generation, watermark) = state
+        .manifest
+        .as_ref()
+        .map_or((0, 0), |m| (m.generation, m.indexed_through));
     if generation != expected {
         return Err(CommitError::GenerationConflict);
     }
@@ -1689,6 +1721,45 @@ impl IndexState {
         self.manifests
             .insert(request.manifest.generation, request.manifest.clone());
         self.manifest = Some(request.manifest.clone());
+        self.bump()?;
+        Ok(request.manifest.clone())
+    }
+
+    pub fn seed_bulk_manifest(
+        &mut self,
+        request: SeedBulkManifestRequest<'_>,
+    ) -> Result<ManifestRef> {
+        validate_bulk_seed(request)?;
+        self.ensure_open()?;
+        if let Some(prior) = self.manifests.get(&request.manifest.generation) {
+            return replay_manifest(prior, request.manifest);
+        }
+        check_writer_and_manifest_admission(self, request.writer, request.manifest)?;
+        if self.cursor != 0
+            || self.wal_floor != 0
+            || !self.wal.is_empty()
+            || self.batches != 0
+            || self.bytes != 0
+            || self.manifest.is_some()
+            || !self.manifests.is_empty()
+            || !self.retired.is_empty()
+            || self
+                .slot_cut
+                .as_ref()
+                .is_some_and(|cut| cut.compaction_generation != 0)
+            || self.lifecycle.pins.values().any(|pin| pin.live.is_some())
+            || self
+                .lifecycle
+                .jobs
+                .values()
+                .any(|job| matches!(job.record.phase, JobPhase::Queued | JobPhase::Running))
+        {
+            return Err(CommitError::GenerationConflict);
+        }
+        self.cursor = request.manifest.indexed_through;
+        self.wal_floor = request.manifest.indexed_through;
+        self.manifest = Some(request.manifest.clone());
+        self.manifests.insert(1, request.manifest.clone());
         self.bump()?;
         Ok(request.manifest.clone())
     }

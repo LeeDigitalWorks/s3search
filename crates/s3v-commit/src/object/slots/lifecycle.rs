@@ -2,7 +2,7 @@
 use super::super::ReaderPinOperation;
 use super::super::root_trace::Operation as RootOperation;
 use super::*;
-use crate::{PublishManifestRequest, RetirementRequest};
+use crate::{PublishManifestRequest, RetirementRequest, SeedBulkManifestRequest};
 
 impl SlotRuntime {
     async fn write_job_archive(
@@ -291,6 +291,145 @@ impl SlotRuntime {
         .await
     }
 
+    fn bulk_seeded_cut(
+        &self,
+        loaded: &Loaded,
+        state: &IndexState,
+        manifest: &ManifestRef,
+    ) -> Result<(SealedCut, String, Bytes)> {
+        let publisher = Self::current_attempt(loaded)?;
+        let members = if loaded.selected.frontier.nearest_fence_epoch == 0 {
+            Vec::new()
+        } else {
+            let anchor = control::cut_members(&loaded.selected.cut)
+                .iter()
+                .rev()
+                .find(|member| {
+                    matches!(
+                        member,
+                        CutMember::Fence { fence, .. }
+                            if fence.header.epoch == loaded.selected.frontier.nearest_fence_epoch
+                                && Some(&fence.header.attempt_id)
+                                    == loaded.selected.frontier.nearest_attempt_id.as_ref()
+                    )
+                })
+                .ok_or_else(|| CommitError::Corrupt("bulk seed has no fence anchor".into()))?;
+            vec![anchor.clone()]
+        };
+        let cut_id = identity_uuid(&serde_json::to_vec(&(
+            "s3search-bulk-seeded-cut-v1",
+            &loaded.selected.control.sealed_cut,
+            manifest,
+            state.wal_floor,
+            &publisher,
+            &members,
+        ))?);
+        let next_sequence = state
+            .wal_floor
+            .checked_add(1)
+            .ok_or_else(|| CommitError::Capacity("sequence overflow".into()))?;
+        let frontier = SlotFrontier {
+            cut_id: cut_id.clone(),
+            last_sealed_slot: loaded.selected.frontier.last_sealed_slot,
+            next_sequence,
+            nearest_fence_epoch: loaded.selected.frontier.nearest_fence_epoch,
+            nearest_attempt_id: loaded.selected.frontier.nearest_attempt_id.clone(),
+            compaction_generation: 1,
+        };
+        let cut = SealedCut {
+            cut_version: SEALED_CUT_VERSION,
+            index: loaded.id.clone(),
+            schema_version: state.schema.version,
+            cut_id,
+            compaction_generation: 1,
+            body: CutBody::BulkSeeded {
+                publisher,
+                base: Box::new(CutBase {
+                    identity: loaded.selected.control.sealed_cut.clone(),
+                    frontier: loaded.selected.frontier.clone(),
+                }),
+                checkpoint: manifest.clone(),
+                wal_floor: state.wal_floor,
+                frontier,
+                members,
+            },
+        };
+        let encoded = control::encode_cut_extension(
+            &loaded.selected.control,
+            &loaded.selected.cut,
+            &cut,
+            &loaded.id,
+            &state.schema,
+        )
+        .map_err(crate::slot_claim::codec)?;
+        Ok((cut, encoded.key, encoded.body))
+    }
+
+    pub(in super::super) async fn seed_bulk_manifest(
+        &self,
+        request: SeedBulkManifestRequest<'_>,
+    ) -> Result<ManifestRef> {
+        root_trace::run(RootOperation::ManifestSelection, async {
+            reject_slot_as_manifest(request.id, request.manifest)?;
+            crate::validate_bulk_seed(request)?;
+            let _tenure = if self.collapsed_direct_wal {
+                let guard = self.tenure(request.id).await;
+                self.flush_collapsed_tail_guarded(request.id, &guard)
+                    .await?;
+                Some(guard)
+            } else {
+                None
+            };
+            Box::pin(async move {
+                for attempt in 0..CONTEND_ATTEMPTS {
+                    let mut loaded = self.load(request.id).await?;
+                    loaded.state.ensure_open()?;
+                    if let Some(prior) = loaded.state.manifests.get(&1) {
+                        return crate::replay_manifest(prior, request.manifest);
+                    }
+                    if self.collapsed_direct_wal
+                        && self
+                            .claims
+                            .blobs
+                            .observe_slot(request.id, loaded.selected.next_slot)
+                            .await?
+                            .is_some()
+                    {
+                        loaded = self.seal_existing_collapsed_tail(loaded).await?;
+                        loaded.state.ensure_open()?;
+                        if let Some(prior) = loaded.state.manifests.get(&1) {
+                            return crate::replay_manifest(prior, request.manifest);
+                        }
+                    }
+                    let mut state = loaded.state.clone();
+                    let manifest = state.seed_bulk_manifest(request)?;
+                    let (cut, key, body) = self.bulk_seeded_cut(&loaded, &state, &manifest)?;
+                    let identity = SlotCutIdentity {
+                        cut_id: cut.cut_id.clone(),
+                        terminal_slot: loaded.selected.frontier.last_sealed_slot,
+                        compaction_generation: cut.compaction_generation,
+                        object: self.publication_object(key, body).await?,
+                    };
+                    if let Some(seeded) = self
+                        .publish(&loaded, state, Some(&(cut, identity)), manifest)
+                        .await?
+                    {
+                        if self.collapsed_direct_wal {
+                            self.collapsed_writers.lock().await.remove(request.id);
+                        }
+                        return Ok(seeded);
+                    }
+                    if attempt + 1 < CONTEND_ATTEMPTS {
+                        root_trace::retry();
+                    }
+                }
+                Err(CommitError::Capacity(crate::SLOT_CONTROL_CONTENTION.into()))
+            })
+            .await
+        })
+        .await
+    }
+
     pub(in super::super) async fn retire_resource(
         &self,
         id: &IndexId,
@@ -479,6 +618,7 @@ impl SlotRuntime {
                     if matches!(
                         &loaded.selected.cut.body,
                         CutBody::Compacted { checkpoint, .. }
+                        | CutBody::BulkSeeded { checkpoint, .. }
                             if request.generations.contains(&checkpoint.generation)
                     ) {
                         return Err(CommitError::GenerationConflict);

@@ -1,6 +1,7 @@
 //! Root facade for the native slot-and-fence coordinator.
 use super::{
-    CommitRequest, Metadata, PublishManifestRequest, RetirementRequest, SlotCommitAccounting,
+    CommitRequest, Metadata, PublishManifestRequest, RetirementRequest, SeedBulkManifestRequest,
+    SlotCommitAccounting,
 };
 use crate::{Error, Result, crypto::EnvelopeCodec, model::*};
 use async_trait::async_trait;
@@ -673,6 +674,16 @@ impl Metadata for ObjectMetadata {
     async fn publish_manifest(&self, request: PublishManifestRequest<'_>) -> Result<ManifestRef> {
         self.inner
             .publish_manifest(request)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn seed_bulk_manifest(
+        &self,
+        request: SeedBulkManifestRequest<'_>,
+    ) -> Result<ManifestRef> {
+        self.inner
+            .seed_bulk_manifest(request)
             .await
             .map_err(Into::into)
     }

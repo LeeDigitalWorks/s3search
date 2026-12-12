@@ -162,7 +162,8 @@ async fn read_rehearsal_frontiers() -> Result<()> {
                 CutBody::Origin {} => serde_json::Value::Null,
                 CutBody::Sealed { publisher, .. }
                 | CutBody::Compacted { publisher, .. }
-                | CutBody::Observed { publisher, .. } => json!(publisher),
+                | CutBody::Observed { publisher, .. }
+                | CutBody::BulkSeeded { publisher, .. } => json!(publisher),
             };
         }
         records.push(record);

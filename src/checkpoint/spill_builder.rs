@@ -17,12 +17,99 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const SPILL_FLUSH_TARGET_BYTES: usize = 64 * 1024;
+pub(super) const SPILL_FLUSH_TARGET_BYTES: usize = 64 * 1024;
 const MAX_SPILL_CIPHERTEXT_BYTES: usize = MAX_BATCH_BYTES + 256 * 1024;
 const SPILL_AAD_TAG: &[u8] = b"S3SW_SPILL_V1";
 
-fn spill_io(err: std::io::Error) -> Error {
+pub(super) fn spill_io(err: std::io::Error) -> Error {
     Error::Dependency(format!("checkpoint spill I/O: {err}"))
+}
+
+pub(super) fn new_ephemeral_cipher() -> Result<(Zeroizing<[u8; 32]>, Aes256Gcm)> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *key)
+        .map_err(|_| Error::Dependency("cryptographic entropy unavailable".into()))?;
+    let cipher = Aes256Gcm::new_from_slice(&*key)
+        .map_err(|_| Error::Dependency("ephemeral spill cipher key size".into()))?;
+    Ok((key, cipher))
+}
+
+pub(super) fn write_encrypted_frame(
+    path: &Path,
+    cipher: &Aes256Gcm,
+    stream_id: u32,
+    frame_seq: u64,
+    plaintext: &[u8],
+) -> Result<()> {
+    let nonce_bytes = spill_nonce(stream_id, frame_seq);
+    let aad = spill_aad(stream_id, frame_seq);
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::from(nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Dependency("spill frame encryption failed".into()))?;
+    let ct_len = u32::try_from(ciphertext.len())
+        .map_err(|_| Error::Capacity("spill frame ciphertext exceeds u32".into()))?;
+
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(spill_io)?;
+    file.write_all(&frame_seq.to_le_bytes()).map_err(spill_io)?;
+    file.write_all(&ct_len.to_le_bytes()).map_err(spill_io)?;
+    file.write_all(&ciphertext).map_err(spill_io)?;
+    file.flush().map_err(spill_io)?;
+    Ok(())
+}
+
+pub(super) fn read_next_encrypted_frame(
+    file: &mut File,
+    cipher: &Aes256Gcm,
+    stream_id: u32,
+    expected_seq: u64,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let mut header = [0u8; 12];
+    let read = file.read(&mut header).map_err(spill_io)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if read < header.len() {
+        file.read_exact(&mut header[read..])
+            .map_err(|_| corrupt("truncated spill frame header"))?;
+    }
+    let seq = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+    if seq != expected_seq {
+        return Err(corrupt("out-of-order or replayed spill frame"));
+    }
+    let ct_len = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes")) as usize;
+    if ct_len == 0 || ct_len > MAX_SPILL_CIPHERTEXT_BYTES {
+        return Err(corrupt("spill frame length out of bounds"));
+    }
+    let mut ciphertext = vec![0u8; ct_len];
+    file.read_exact(&mut ciphertext)
+        .map_err(|_| corrupt("truncated spill frame body"))?;
+    let nonce_bytes = spill_nonce(stream_id, seq);
+    let aad = spill_aad(stream_id, seq);
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                &Nonce::from(nonce_bytes),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| corrupt("spill frame authentication failed"))?,
+    );
+    Ok(Some(plaintext))
 }
 
 /// Isolated `0700` temporary directory for one checkpoint build; removed on drop.
@@ -73,7 +160,11 @@ fn spill_aad(l0: u32, frame_seq: u64) -> [u8; 25] {
     aad
 }
 
-fn encode_spill_entry(buf: &mut Vec<u8>, l1: u32, record: &VersionedDocument) -> Result<()> {
+pub(super) fn encode_spill_entry(
+    buf: &mut Vec<u8>,
+    l1: u32,
+    record: &VersionedDocument,
+) -> Result<()> {
     let key_bytes = record.document.key.as_bytes();
     let key_len = u32::try_from(key_bytes.len())
         .map_err(|_| Error::Invalid("spill record key exceeds u32".into()))?;
@@ -129,7 +220,10 @@ fn take_u64(cursor: &mut &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
 }
 
-fn decode_spill_frame(plaintext: &[u8], out: &mut Vec<(usize, VersionedDocument)>) -> Result<()> {
+pub(super) fn decode_spill_frame(
+    plaintext: &[u8],
+    out: &mut Vec<(usize, VersionedDocument)>,
+) -> Result<()> {
     let mut cursor = plaintext;
     while !cursor.is_empty() {
         let l1 = take_u32(&mut cursor)? as usize;
@@ -215,11 +309,7 @@ impl PartitionSpillWriter {
         u32::try_from(partition_count)
             .map_err(|_| Error::Invalid("spill partition count exceeds u32".into()))?;
         let guard = SpillDirGuard::new(base_dir)?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *key)
-            .map_err(|_| Error::Dependency("cryptographic entropy unavailable".into()))?;
-        let cipher = Aes256Gcm::new_from_slice(&*key)
-            .map_err(|_| Error::Dependency("ephemeral spill cipher key size".into()))?;
+        let (key, cipher) = new_ephemeral_cipher()?;
         let partitions = (0..partition_count)
             .map(|_| PartitionBuffer::new())
             .collect();
@@ -265,34 +355,9 @@ impl PartitionSpillWriter {
         part.next_frame_seq = seq
             .checked_add(1)
             .ok_or_else(|| Error::Capacity("spill frame sequence overflow".into()))?;
-        let nonce_bytes = spill_nonce(l0, seq);
-        let aad = spill_aad(l0, seq);
-        let ciphertext = cipher
-            .encrypt(
-                &Nonce::from(nonce_bytes),
-                Payload {
-                    msg: &part.buffer[..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| Error::Dependency("spill frame encryption failed".into()))?;
-        part.buffer.zeroize();
-        let ct_len = u32::try_from(ciphertext.len())
-            .map_err(|_| Error::Capacity("spill frame ciphertext exceeds u32".into()))?;
-
         let path = guard.path().join(format!("l0_{l0}.spill"));
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).map_err(spill_io)?;
-        file.write_all(&seq.to_le_bytes()).map_err(spill_io)?;
-        file.write_all(&ct_len.to_le_bytes()).map_err(spill_io)?;
-        file.write_all(&ciphertext).map_err(spill_io)?;
-        file.flush().map_err(spill_io)?;
+        write_encrypted_frame(&path, cipher, l0, seq, &part.buffer[..])?;
+        part.buffer.zeroize();
         Ok(())
     }
 
@@ -344,40 +409,9 @@ impl PartitionSpillReader {
         let mut records = Vec::with_capacity(expected_records);
         let mut seen_frames = 0u64;
 
-        loop {
-            let mut header = [0u8; 12];
-            let read = file.read(&mut header).map_err(spill_io)?;
-            if read == 0 {
-                break;
-            }
-            if read < header.len() {
-                file.read_exact(&mut header[read..])
-                    .map_err(|_| corrupt("truncated spill frame header"))?;
-            }
-            let seq = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
-            if seq != seen_frames {
-                return Err(corrupt("out-of-order or replayed spill frame"));
-            }
-            let ct_len = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes")) as usize;
-            if ct_len == 0 || ct_len > MAX_SPILL_CIPHERTEXT_BYTES {
-                return Err(corrupt("spill frame length out of bounds"));
-            }
-            let mut ciphertext = vec![0u8; ct_len];
-            file.read_exact(&mut ciphertext)
-                .map_err(|_| corrupt("truncated spill frame body"))?;
-            let nonce_bytes = spill_nonce(l0_u32, seq);
-            let aad = spill_aad(l0_u32, seq);
-            let plaintext = Zeroizing::new(
-                self.cipher
-                    .decrypt(
-                        &Nonce::from(nonce_bytes),
-                        Payload {
-                            msg: &ciphertext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| corrupt("spill frame authentication failed"))?,
-            );
+        while let Some(plaintext) =
+            read_next_encrypted_frame(&mut file, &self.cipher, l0_u32, seen_frames)?
+        {
             decode_spill_frame(&plaintext, &mut records)?;
             seen_frames += 1;
         }

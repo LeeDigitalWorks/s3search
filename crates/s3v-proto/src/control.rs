@@ -311,6 +311,17 @@ pub enum CutBody {
         #[serde(deserialize_with = "deserialize_members")]
         members: Vec<CutMember>,
     },
+    /// Generation-1 bulk-seeded checkpoint base with empty pre-seed WAL and
+    /// at most the single nearest-fence anchor from its empty predecessor.
+    BulkSeeded {
+        publisher: WriterAttempt,
+        base: Box<CutBase>,
+        checkpoint: ManifestRef,
+        wal_floor: u64,
+        frontier: SlotFrontier,
+        #[serde(deserialize_with = "deserialize_members")]
+        members: Vec<CutMember>,
+    },
 }
 
 /// The cut never contains its own ObjectRef. Its descriptor is held by control.

@@ -3,7 +3,8 @@
 //! Index membership and lifecycle execute in s3v-commit. This adapter composes
 //! those candidates with root-only history, recovery and quota sidecars.
 use super::{
-    Clock, CommitRequest, Metadata, PublishManifestRequest, RetirementRequest, SystemClock,
+    Clock, CommitRequest, Metadata, PublishManifestRequest, RetirementRequest,
+    SeedBulkManifestRequest, SystemClock,
 };
 use crate::history::HistoryClass;
 use crate::{Error, Result, model::*};
@@ -301,6 +302,44 @@ impl MemoryMetadata {
             charge_candidate(id, next, None, &mut guard, class)?;
         }
         Ok(())
+    }
+
+    async fn apply_manifest_update(
+        &self,
+        id: &IndexId,
+        manifest: &ManifestRef,
+        apply: impl FnOnce(&mut State) -> s3v_commit::Result<ManifestRef>,
+    ) -> Result<ManifestRef> {
+        let mut states = self.state.lock().await;
+        let mut candidate = states.get(id).ok_or(Error::NotFound)?.clone();
+        let state = &mut candidate;
+        state.ensure_open()?;
+        if self.quota_policy.is_some() && !state.quota_enrolled() {
+            return Err(Error::Invalid(
+                "existing tenant requires complete offline quota migration".into(),
+            ));
+        }
+        if let Some(prior) = state.manifests.get(&manifest.generation) {
+            return s3v_commit::replay_manifest(prior, manifest).map_err(Into::into);
+        }
+        let mut policy_guard = if let Some(policy) = &self.quota_policy {
+            let guard = policy
+                .policy_guard(&id.tenant)
+                .await
+                .map_err(crate::quota::policy_error)?;
+            crate::quota::require_policy(guard.policy(), crate::quota::UploadClass::Maintenance)?;
+            let quota = self.quota.lock().await;
+            quota.verify_reserved(id, &manifest.object)?;
+            Some(guard)
+        } else {
+            None
+        };
+        let result = apply(state)?;
+        if let Some(guard) = &mut policy_guard {
+            charge_candidate(id, &mut candidate, None, guard, HistoryClass::Privileged)?;
+        }
+        states.insert(id.clone(), candidate);
+        Ok(result)
     }
 }
 #[async_trait]
@@ -1404,42 +1443,20 @@ impl Metadata for MemoryMetadata {
     }
     async fn publish_manifest(&self, request: PublishManifestRequest<'_>) -> Result<ManifestRef> {
         s3v_commit::validate_publish(request)?;
-        let mut states = self.state.lock().await;
-        let mut candidate = states.get(request.id).ok_or(Error::NotFound)?.clone();
-        let state = &mut candidate;
-        state.ensure_open()?;
-        if self.quota_policy.is_some() && !state.quota_enrolled() {
-            return Err(Error::Invalid(
-                "existing tenant requires complete offline quota migration".into(),
-            ));
-        }
-        if let Some(prior) = state.manifests.get(&request.manifest.generation) {
-            return s3v_commit::replay_manifest(prior, request.manifest).map_err(Into::into);
-        }
-        let mut policy_guard = if let Some(policy) = &self.quota_policy {
-            let guard = policy
-                .policy_guard(&request.id.tenant)
-                .await
-                .map_err(crate::quota::policy_error)?;
-            crate::quota::require_policy(guard.policy(), crate::quota::UploadClass::Maintenance)?;
-            let quota = self.quota.lock().await;
-            quota.verify_reserved(request.id, &request.manifest.object)?;
-            Some(guard)
-        } else {
-            None
-        };
-        let result = state.publish_manifest(request)?;
-        if let Some(guard) = &mut policy_guard {
-            charge_candidate(
-                request.id,
-                &mut candidate,
-                None,
-                guard,
-                HistoryClass::Privileged,
-            )?;
-        }
-        states.insert(request.id.clone(), candidate);
-        Ok(result)
+        self.apply_manifest_update(request.id, request.manifest, |state| {
+            state.publish_manifest(request)
+        })
+        .await
+    }
+    async fn seed_bulk_manifest(
+        &self,
+        request: SeedBulkManifestRequest<'_>,
+    ) -> Result<ManifestRef> {
+        s3v_commit::validate_bulk_seed(request)?;
+        self.apply_manifest_update(request.id, request.manifest, |state| {
+            state.seed_bulk_manifest(request)
+        })
+        .await
     }
 }
 

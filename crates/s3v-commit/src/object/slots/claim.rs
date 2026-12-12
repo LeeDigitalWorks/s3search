@@ -1132,6 +1132,7 @@ impl SlotRuntime {
             if matches!(
                 &loaded.selected.cut.body,
                 CutBody::Compacted { checkpoint, wal_floor, .. }
+                | CutBody::BulkSeeded { checkpoint, wal_floor, .. }
                     if Some(checkpoint) == state.manifest.as_ref()
                         && *wal_floor == state.wal_floor
             ) {

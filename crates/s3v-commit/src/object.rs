@@ -1,6 +1,7 @@
 //! Native conditional coordination over sealed slots and their lifecycle Root.
 use crate::{
-    CommitError, PublishManifestRequest, Result, RetirementRequest, SharedClosedRetirementInspector,
+    CommitError, PublishManifestRequest, Result, RetirementRequest, SeedBulkManifestRequest,
+    SharedClosedRetirementInspector,
 };
 use bytes::Bytes;
 use object_store::ObjectStore;
@@ -707,6 +708,13 @@ impl ObjectMetadata {
         request: PublishManifestRequest<'_>,
     ) -> Result<ManifestRef> {
         self.slots.publish_manifest(request).await
+    }
+
+    pub async fn seed_bulk_manifest(
+        &self,
+        request: SeedBulkManifestRequest<'_>,
+    ) -> Result<ManifestRef> {
+        self.slots.seed_bulk_manifest(request).await
     }
 
     pub async fn retire_resource(&self, id: &IndexId) -> Result<ResourceRetirement> {

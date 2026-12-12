@@ -239,6 +239,9 @@ fn collect_cut_evidence(
         }
         s3v_proto::CutBody::Compacted {
             base, checkpoint, ..
+        }
+        | s3v_proto::CutBody::BulkSeeded {
+            base, checkpoint, ..
         } => {
             collect_cut_identity(id, &base.identity, protected)?;
             // A historical receipt needs its exact Included member, not every

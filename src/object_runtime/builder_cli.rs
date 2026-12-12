@@ -110,7 +110,7 @@ pub(super) fn parse_build_global_tree_args(
     }))
 }
 
-async fn load_optional_codec(tenant: &str) -> Result<Option<Arc<EnvelopeCodec>>> {
+pub(super) async fn load_optional_codec(tenant: &str) -> Result<Option<Arc<EnvelopeCodec>>> {
     if let Some(root) = optional("S3SEARCH_TENANT_KEY_ROOT")? {
         let (cpu_tasks, cpu) = configured_cpu()?;
         let crypto_operations = integer(

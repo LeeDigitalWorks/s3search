@@ -895,3 +895,358 @@ fn granular_bearer_actions_and_exact_namespaces_validation_contracts() {
         );
     }
 }
+
+#[test]
+fn sha256_hashed_bearer_verification_and_prefix_contracts() {
+    let secret_a = "synthetic-sha256-secret-0001";
+    let secret_a_hex = hex(&Sha256::digest(secret_a.as_bytes()));
+    let secret_cp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let secret_cp_hex = hex(&Sha256::digest(secret_cp.as_bytes()));
+
+    let mut cred_a =
+        BearerCredential::from_secret_sha256("cp-key-1".into(), secret_a_hex, "tenant-a".into());
+    cred_a.role = BearerRole::Write;
+    cred_a.actions = Some(vec![BearerAction::Query, BearerAction::Upsert]);
+    cred_a.namespaces = vec!["prod-docs".into()];
+    cred_a.expires_at_ms = Some(10_000);
+
+    let mut cred_cp = BearerCredential::from_secret_sha256(
+        "k_0123456789ab".into(),
+        secret_cp_hex,
+        "tenant-cp".into(),
+    );
+    cred_cp.role = BearerRole::Read;
+
+    let verifier = SigV4Verifier::for_directory("us-east-1".into())
+        .unwrap()
+        .with_bearer_credentials(vec![cred_a, cred_cp])
+        .unwrap();
+
+    type AuthCase<'a> = (&'a str, &'a str, i64, Result<(&'a str, &'a str), AuthError>);
+    let cases: [AuthCase<'_>; 8] = [
+        (
+            "valid s3s_live secret_sha256_hex",
+            "Bearer s3s_live_cp-key-1_synthetic-sha256-secret-0001",
+            9,
+            Ok(("tenant-a", "cp-key-1")),
+        ),
+        (
+            "valid s3s_test secret_sha256_hex",
+            "Bearer s3s_test_cp-key-1_synthetic-sha256-secret-0001",
+            9,
+            Ok(("tenant-a", "cp-key-1")),
+        ),
+        (
+            "valid control-plane k_<12hex> key id",
+            "Bearer s3s_live_k_0123456789ab_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            9,
+            Ok(("tenant-cp", "k_0123456789ab")),
+        ),
+        (
+            "wrong secret rejected",
+            "Bearer s3s_live_cp-key-1_wrong-secret-value-0001",
+            9,
+            Err(AuthError::Unauthenticated),
+        ),
+        (
+            "wrong key id rejected",
+            "Bearer s3s_live_other-key_synthetic-sha256-secret-0001",
+            9,
+            Err(AuthError::Unauthenticated),
+        ),
+        (
+            "unstructured token rejected",
+            "Bearer synthetic-sha256-secret-0001",
+            9,
+            Err(AuthError::Unauthenticated),
+        ),
+        (
+            "missing secret after underscore rejected",
+            "Bearer s3s_live_cp-key-1_",
+            9,
+            Err(AuthError::Unauthenticated),
+        ),
+        (
+            "expired hashed credential rejected",
+            "Bearer s3s_live_cp-key-1_synthetic-sha256-secret-0001",
+            10,
+            Err(AuthError::Expired),
+        ),
+    ];
+
+    for (name, header, now_secs, expected) in cases {
+        let headers = vec![("authorization".to_owned(), header.to_owned())];
+        let actual = verifier.verify_native_bearer_at(&headers, now_secs);
+        match expected {
+            Ok((exp_tenant, exp_id)) => {
+                let auth = actual.unwrap_or_else(|e| panic!("case '{name}' failed: {e:?}"));
+                assert_eq!(auth.tenant, exp_tenant, "case '{name}' tenant");
+                assert_eq!(auth.access_key, exp_id, "case '{name}' access_key");
+                if exp_id == "cp-key-1" {
+                    let scope = auth.scope.expect("scope populated");
+                    assert!(scope.allows_action(BearerAction::Query));
+                    assert!(scope.allows_action(BearerAction::Upsert));
+                    assert!(!scope.allows_action(BearerAction::Delete));
+                    assert!(scope.allows_namespace("prod-docs"));
+                    assert!(!scope.allows_namespace("prod-docs-2"));
+                }
+            }
+            Err(exp_err) => {
+                assert_eq!(actual.err(), Some(exp_err), "case '{name}' error");
+            }
+        }
+    }
+}
+
+#[test]
+fn sha256_bearer_config_validation_xor_and_hex_rejections() {
+    let valid_hex = hex(&Sha256::digest(b"valid-secret-0001"));
+    let upper_hex = valid_hex.to_ascii_uppercase();
+    let short_hex = valid_hex[..63].to_owned();
+    let long_hex = format!("{valid_hex}0");
+    let non_hex = format!("{}g", &valid_hex[..63]);
+
+    // Programmatic BearerCredential XOR and hex checks.
+    let mut both_set =
+        BearerCredential::from_secret_sha256("k1".into(), valid_hex.clone(), "tenant-a".into());
+    both_set.token = "s3s_live_k1_secret_value_0001".into();
+
+    let programmatic_invalid = [
+        ("programmatic both set", both_set),
+        (
+            "programmatic neither set (empty token)",
+            BearerCredential::new("k1".into(), String::new(), "tenant-a".into()),
+        ),
+        (
+            "programmatic uppercase hex",
+            BearerCredential::from_secret_sha256("k1".into(), upper_hex.clone(), "tenant-a".into()),
+        ),
+        (
+            "programmatic short hex",
+            BearerCredential::from_secret_sha256("k1".into(), short_hex.clone(), "tenant-a".into()),
+        ),
+        (
+            "programmatic long hex",
+            BearerCredential::from_secret_sha256("k1".into(), long_hex.clone(), "tenant-a".into()),
+        ),
+        (
+            "programmatic non-hex",
+            BearerCredential::from_secret_sha256("k1".into(), non_hex.clone(), "tenant-a".into()),
+        ),
+    ];
+    for (name, cred) in programmatic_invalid {
+        let res = SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![cred]);
+        assert_eq!(
+            res.err(),
+            Some(AuthError::InvalidConfiguration),
+            "expected InvalidConfiguration for '{name}'"
+        );
+    }
+
+    // JSON wire XOR, hex, and unknown-field rejections across both versioned and bare-array shapes.
+    let json_invalid_entries = [
+        (
+            "both token and secret_sha256_hex",
+            serde_json::json!({
+                "id": "k1",
+                "token": "s3s_live_k1_secret_value_0001",
+                "secret_sha256_hex": valid_hex,
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "empty token with secret_sha256_hex",
+            serde_json::json!({
+                "id": "k1",
+                "token": "",
+                "secret_sha256_hex": valid_hex,
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "neither token nor secret_sha256_hex",
+            serde_json::json!({
+                "id": "k1",
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "uppercase hex",
+            serde_json::json!({
+                "id": "k1",
+                "secret_sha256_hex": upper_hex,
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "short hex",
+            serde_json::json!({
+                "id": "k1",
+                "secret_sha256_hex": short_hex,
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "long hex",
+            serde_json::json!({
+                "id": "k1",
+                "secret_sha256_hex": long_hex,
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "non-hex",
+            serde_json::json!({
+                "id": "k1",
+                "secret_sha256_hex": non_hex,
+                "tenant": "tenant-a"
+            }),
+        ),
+        (
+            "unknown field rejected",
+            serde_json::json!({
+                "id": "k1",
+                "secret_sha256_hex": valid_hex,
+                "tenant": "tenant-a",
+                "unexpected": true
+            }),
+        ),
+    ];
+    for (name, entry) in json_invalid_entries {
+        let versioned = serde_json::json!({
+            "format_version": 1,
+            "credentials": [entry.clone()]
+        })
+        .to_string();
+        assert_eq!(
+            SigV4Verifier::for_directory("us-east-1".into())
+                .unwrap()
+                .with_bearer_credentials_from_json(versioned.as_bytes())
+                .err(),
+            Some(AuthError::InvalidConfiguration),
+            "versioned JSON expected InvalidConfiguration for '{name}'"
+        );
+
+        let bare_array = serde_json::Value::Array(vec![entry]).to_string();
+        assert_eq!(
+            SigV4Verifier::for_directory("us-east-1".into())
+                .unwrap()
+                .with_bearer_credentials_from_json(bare_array.as_bytes())
+                .err(),
+            Some(AuthError::InvalidConfiguration),
+            "bare JSON array expected InvalidConfiguration for '{name}'"
+        );
+    }
+}
+
+#[test]
+fn bare_control_plane_bearer_tokens_json_loads_and_reloads_atomically() {
+    let secret_1 = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let secret_1_hex = hex(&Sha256::digest(secret_1.as_bytes()));
+    let secret_2 = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+    let secret_2_hex = hex(&Sha256::digest(secret_2.as_bytes()));
+
+    // Matches services/control-plane's DataPlaneBearerTokenEntry[] export in bearer-tokens.json.
+    let initial_bare = serde_json::json!([
+        {
+            "id": "k_aabbccddeeff",
+            "secret_sha256_hex": secret_1_hex,
+            "tenant": "org-cp-1",
+            "role": "write",
+            "actions": ["query", "namespace:read"],
+            "namespaces": ["prod-exact"],
+            "namespace_prefixes": ["logs-"],
+            "expires_at_ms": 50_000
+        }
+    ])
+    .to_string();
+
+    let verifier = SigV4Verifier::for_directory("us-east-1".into())
+        .unwrap()
+        .with_bearer_credentials_from_json(initial_bare.as_bytes())
+        .expect("bare control-plane bearer-tokens.json loads");
+    assert!(verifier.file_serves("org-cp-1"));
+
+    let headers_1 = vec![(
+        "authorization".to_owned(),
+        format!("Bearer s3s_live_k_aabbccddeeff_{secret_1}"),
+    )];
+    let auth = verifier
+        .verify_native_bearer_at(&headers_1, 49)
+        .expect("valid before expiry");
+    assert_eq!(auth.tenant, "org-cp-1");
+    assert_eq!(auth.access_key, "k_aabbccddeeff");
+    let scope = auth.scope.expect("scope populated");
+    assert_eq!(scope.role, BearerRole::Write);
+    assert!(scope.allows_action(BearerAction::Query));
+    assert!(scope.allows_action(BearerAction::NamespaceRead));
+    assert!(!scope.allows_action(BearerAction::Upsert));
+    assert!(scope.allows_namespace("prod-exact"));
+    assert!(!scope.allows_namespace("prod-exact-2"));
+    assert!(scope.allows_namespace("logs-2026"));
+
+    assert_eq!(
+        verifier.verify_native_bearer_at(&headers_1, 50).err(),
+        Some(AuthError::Expired)
+    );
+
+    // Invalid reload leaves existing roster intact.
+    assert_eq!(
+        verifier
+            .reload_bearer_credentials_from_json(b"[{\"id\":\"bad\"}]")
+            .err(),
+        Some(AuthError::InvalidConfiguration)
+    );
+    assert!(verifier.verify_native_bearer_at(&headers_1, 49).is_ok());
+
+    // Oversized payload fails closed with TooLarge and preserves existing roster.
+    let mut oversized = vec![b' '; MAX_AUTH_CONFIG_BYTES + 1];
+    oversized[0] = b'[';
+    oversized[1] = b']';
+    assert_eq!(
+        verifier
+            .reload_bearer_credentials_from_json(&oversized)
+            .err(),
+        Some(AuthError::TooLarge)
+    );
+    assert!(verifier.verify_native_bearer_at(&headers_1, 49).is_ok());
+
+    // Rotate to a new bare array entry (no optional fields).
+    let rotated_bare = serde_json::json!([
+        {
+            "id": "k_112233445566",
+            "secret_sha256_hex": secret_2_hex,
+            "tenant": "org-cp-2",
+            "role": "read"
+        }
+    ])
+    .to_string();
+    verifier
+        .reload_bearer_credentials_from_json(rotated_bare.as_bytes())
+        .expect("bare array reload rotates token");
+    assert_eq!(
+        verifier.verify_native_bearer_at(&headers_1, 49).err(),
+        Some(AuthError::Unauthenticated)
+    );
+    let headers_2 = vec![(
+        "authorization".to_owned(),
+        format!("Bearer s3s_live_k_112233445566_{secret_2}"),
+    )];
+    let auth_2 = verifier
+        .verify_native_bearer_at(&headers_2, 49)
+        .expect("rotated bare array token succeeds");
+    assert_eq!(auth_2.tenant, "org-cp-2");
+    assert_eq!(auth_2.access_key, "k_112233445566");
+
+    // Empty bare array clears the roster cleanly.
+    verifier
+        .reload_bearer_credentials_from_json(b"  [] \n")
+        .expect("empty bare array clears bearer roster");
+    assert!(verifier.bearer_identities().is_empty());
+    assert_eq!(
+        verifier.verify_native_bearer_at(&headers_2, 49).err(),
+        Some(AuthError::Unauthenticated)
+    );
+}

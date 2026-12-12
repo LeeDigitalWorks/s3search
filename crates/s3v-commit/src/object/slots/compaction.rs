@@ -780,6 +780,7 @@ impl SlotRuntime {
                     let already_compacted = matches!(
                         &loaded.selected.cut.body,
                         CutBody::Compacted { checkpoint, wal_floor, .. }
+                        | CutBody::BulkSeeded { checkpoint, wal_floor, .. }
                             if Some(checkpoint.clone()) == state.manifest
                                 && *wal_floor == state.wal_floor
                     );

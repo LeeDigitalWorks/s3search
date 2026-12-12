@@ -68,6 +68,12 @@ pub(crate) use training_budget::{
     BuildCentroidTrainingBudget, DEFAULT_TRAINING_BUDGET_BYTES, MAX_TRAINING_BUDGET_BYTES,
     TrainingReservation,
 };
+pub mod bulk_loader;
+pub use bulk_loader::{
+    BulkEncoding, BulkInputSource, BulkLoadConfig, BulkLoadReport, BulkShardSeedResult,
+    DEFAULT_BULK_BATCH_SIZE, DEFAULT_BULK_PAGE_BUDGET_BYTES, DEFAULT_BULK_RESERVOIR_CAP,
+    DEFAULT_BULK_SORT_RUN_BYTES, DEFAULT_BULK_WRITER_OWNER, bulk_load_shards,
+};
 mod delta_segments;
 pub mod global_read_tree;
 mod hierarchical_ivf;

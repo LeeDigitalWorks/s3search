@@ -3,7 +3,10 @@ use async_trait::async_trait;
 use s3v_proto::SlotClosureObservation;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use s3v_commit::{CommitRequest, OpenWorkerAction, PublishManifestRequest, RetirementRequest};
+pub use s3v_commit::{
+    CommitRequest, OpenWorkerAction, PublishManifestRequest, RetirementRequest,
+    SeedBulkManifestRequest,
+};
 
 impl From<s3v_commit::CommitError> for Error {
     fn from(error: s3v_commit::CommitError) -> Self {
@@ -468,6 +471,13 @@ pub trait Metadata: Send + Sync {
             "manifest publication unsupported by this metadata adapter".into(),
         ))
     }
+    /// Seed a generation-1 manifest on an empty shard, advancing cursor and wal_floor atomically.
+    async fn seed_bulk_manifest(
+        &self,
+        _request: SeedBulkManifestRequest<'_>,
+    ) -> Result<ManifestRef> {
+        Err(Error::Invalid("bulk seed unsupported".into()))
+    }
 }
 
 fn unsupported<T>() -> Result<T> {
@@ -660,6 +670,86 @@ mod verified_retirement_tests {
             let finished = metadata.retired_lifecycle_view(&id).await.unwrap();
             assert!(finished.retained_manifests.is_empty(), "{adapter}");
             assert!(finished.current.manifest.is_none(), "{adapter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_adapters_seed_bulk_manifest_and_fail_closed_on_conflicts() {
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "bulk-adapter".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        for adapter in ["memory", "object"] {
+            let backend = Arc::new(object_store::memory::InMemory::new());
+            let store = Arc::new(ObjectStoreBlob::new(backend.clone()));
+            let metadata: Arc<dyn Metadata> = match adapter {
+                "memory" => Arc::new(MemoryMetadata::new()),
+                "object" => Arc::new(
+                    ObjectMetadata::new(backend, "metadata_bulk_seed", None)
+                        .unwrap()
+                        .with_checkpoint_retention_store(store),
+                ),
+                _ => unreachable!(),
+            };
+            metadata.create_index(&id, &schema).await.unwrap();
+            let writer = metadata.claim_writer(&id, "loader").await.unwrap();
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 250,
+                object: ObjectRef {
+                    key: "v1/tenants/synthetic/indexes/bulk-adapter/checkpoints/00000000-0000-4000-8000-000000000001/manifest".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 128,
+                },
+            };
+            let seeded = metadata
+                .seed_bulk_manifest(SeedBulkManifestRequest {
+                    id: &id,
+                    writer: &writer,
+                    manifest: &manifest,
+                })
+                .await
+                .unwrap();
+            assert_eq!(seeded, manifest, "{adapter}");
+            let snap = metadata.snapshot(&id).await.unwrap();
+            assert_eq!(snap.cursor, 250, "{adapter}");
+            assert_eq!(snap.wal_floor, 250, "{adapter}");
+            assert_eq!(snap.manifest.as_ref(), Some(&manifest), "{adapter}");
+
+            // Idempotent replay succeeds.
+            assert_eq!(
+                metadata
+                    .seed_bulk_manifest(SeedBulkManifestRequest {
+                        id: &id,
+                        writer: &writer,
+                        manifest: &manifest,
+                    })
+                    .await
+                    .unwrap(),
+                manifest,
+                "{adapter}"
+            );
+
+            // Mismatched gen-1 replay fails closed.
+            assert!(matches!(
+                metadata
+                    .seed_bulk_manifest(SeedBulkManifestRequest {
+                        id: &id,
+                        writer: &writer,
+                        manifest: &ManifestRef {
+                            indexed_through: 251,
+                            ..manifest.clone()
+                        },
+                    })
+                    .await,
+                Err(Error::GenerationConflict)
+            ));
         }
     }
 }
