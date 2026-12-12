@@ -20,15 +20,10 @@ env:
   S3SEARCH_SPACES_TESTS: "0"
 
 jobs:
-  rust:
-    name: Rust fmt, clippy, and test
+  rust-lint:
+    name: Rust lint & pure-vector build
     runs-on: ubuntu-latest
     steps:
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -44,11 +39,75 @@ jobs:
       - name: Lint with Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run workspace unit and integration tests
-        run: cargo test --locked --workspace
+      - name: Run doc tests
+        run: cargo test --locked --doc --workspace
 
       - name: Verify pure-vector build (no tantivy)
         run: cargo build --locked --workspace --no-default-features --lib --bins
+
+  rust-test-unit:
+    name: Rust tests (unit & workspace crates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.97.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace unit & binary tests
+        run: cargo test --locked --workspace --lib --bins
+
+      - name: Run workspace crate integration tests
+        run: cargo test --locked --workspace --exclude s3search --tests
+
+  rust-test-checkpoint:
+    name: Rust tests (checkpoint & index integration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.97.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run checkpoint_and_index integration suite
+        run: cargo test --locked --package s3search --test checkpoint_and_index
+
+  rust-test-integration:
+    name: Rust tests (commit, lifecycle & API integration)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          df -h /
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.97.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run remaining integration suites
+        run: |
+          set -euo pipefail
+          ARGS=()
+          for f in tests/*.rs; do
+            name="$(basename "$f" .rs)"
+            if [ "$name" = "checkpoint_and_index" ]; then
+              continue
+            fi
+            ARGS+=(--test "$name")
+          done
+          echo "Running integration targets: ${ARGS[*]}"
+          cargo test --locked --package s3search "${ARGS[@]}"
 
   local-s3-provider:
     name: Local S3 provider qualification (VersityGW)
@@ -99,3 +158,22 @@ jobs:
 
       - name: Verify MCP server integration
         run: cd integrations/s3search-mcp && npm install && npm run typecheck && npm test
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs:
+      - rust-lint
+      - rust-test-unit
+      - rust-test-checkpoint
+      - rust-test-integration
+      - local-s3-provider
+      - tooling-and-mcp
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required CI jobs succeeded
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "CI job results: $RESULTS"
+          echo "$RESULTS" | jq -e 'length == 6 and all(. == "success")' > /dev/null
