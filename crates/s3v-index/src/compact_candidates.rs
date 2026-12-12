@@ -3,7 +3,7 @@
 use crate::{Error, Result, candidate_bundles, corrupt, rabitq};
 use bytes::{Buf, Bytes};
 use s3v_filter::{MAX_ID_BYTES, validate_key};
-use s3v_format::layout::MAX_PACKED_RECORD_PAGES;
+use s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES;
 use s3v_proto::{IndexSchema, MAX_BATCH_BYTES, Metric, VersionedDocument};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -119,7 +119,7 @@ pub fn encode_with_metric<'a>(
     };
     for &(page, row) in &rows {
         validate_key(&row.document.key).map_err(|error| Error::Invalid(error.as_str().into()))?;
-        if page as usize >= MAX_PACKED_RECORD_PAGES
+        if page as usize >= MAX_TREE_PACKED_RECORD_PAGES
             || row.sequence == 0
             || row.document.vector.len() != dimension
             || row.document.vector.iter().any(|v| !v.is_finite())
@@ -433,7 +433,7 @@ pub fn decode(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<Pa
         let page = rest.get_u32_le();
         let sequence = rest.get_u64_le();
         let key_bytes = rest.get_u16_le() as usize;
-        if page as usize >= MAX_PACKED_RECORD_PAGES
+        if page as usize >= MAX_TREE_PACKED_RECORD_PAGES
             || sequence == 0
             || !(1..=MAX_ID_BYTES).contains(&key_bytes)
             || rest.len() < key_bytes + code_bytes
@@ -1428,6 +1428,62 @@ mod tests {
             assert!(
                 recall >= 0.96,
                 "RaBitQ 768d {metric:?} top-{RERANK_K} rerank recall@{TOP_K}={recall:.4} < 0.96"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_candidates_allow_tree_page_ordinals_and_reject_at_limit() {
+        let dim = 16usize;
+        let max_valid_page = (MAX_TREE_PACKED_RECORD_PAGES - 1) as u32;
+        let out_of_bounds_page = MAX_TREE_PACKED_RECORD_PAGES as u32;
+        let center = vec![0.0_f64; dim];
+        let vector = vec![1.0_f32; dim];
+        let doc = record("high-ordinal", vector.clone());
+
+        for (encoding, metric) in [
+            (Encoding::Int8, Metric::Euclidean),
+            (Encoding::OneBit, Metric::Euclidean),
+            (Encoding::RaBitQ, Metric::Euclidean),
+            (Encoding::RaBitQ, Metric::Cosine),
+        ] {
+            let payload =
+                encode_with_metric(encoding, metric, &center, dim, [(max_valid_page, &doc)])
+                    .expect("tree page ordinal below MAX_TREE_PACKED_RECORD_PAGES must encode");
+            let decoded = decode(&payload, encoding, dim)
+                .expect("tree page ordinal below MAX_TREE_PACKED_RECORD_PAGES must decode");
+            assert_eq!(
+                decoded.rows().collect::<Vec<_>>(),
+                vec![(max_valid_page, 1, "high-ordinal")],
+                "decoded rows mismatch for {encoding:?}/{metric:?}"
+            );
+
+            let mut scored_pages = Vec::new();
+            decoded
+                .score_with_metric(&center, metric, &vector, |page, seq, key, dist| {
+                    scored_pages.push((page, seq, key.to_string(), dist));
+                })
+                .expect("scoring decoded high-ordinal page must succeed");
+            assert_eq!(scored_pages.len(), 1);
+            assert_eq!(scored_pages[0].0, max_valid_page);
+            assert_eq!(scored_pages[0].1, 1);
+            assert_eq!(scored_pages[0].2, "high-ordinal");
+            assert!(scored_pages[0].3.is_finite());
+
+            let rejected_encode =
+                encode_with_metric(encoding, metric, &center, dim, [(out_of_bounds_page, &doc)]);
+            assert!(
+                matches!(rejected_encode, Err(Error::Invalid(_))),
+                "expected Error::Invalid at MAX_TREE_PACKED_RECORD_PAGES for {encoding:?}/{metric:?}, got {rejected_encode:?}"
+            );
+
+            let mut mutated = payload.to_vec();
+            let offset = HEADER_BYTES + encoding.scales_bytes(dim);
+            mutated[offset..offset + 4].copy_from_slice(&out_of_bounds_page.to_le_bytes());
+            let rejected_decode = decode(&mutated, encoding, dim);
+            assert!(
+                matches!(rejected_decode, Err(Error::Corrupt(_))),
+                "expected Error::Corrupt at MAX_TREE_PACKED_RECORD_PAGES for {encoding:?}/{metric:?}"
             );
         }
     }
