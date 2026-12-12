@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f1_lexical_cache_dir_opens_base_pack_disk_backed_and_searches() {
+    async fn lexical_cache_dir_opens_base_pack_disk_backed_and_searches() {
         let tmp = tempfile::TempDir::new().unwrap();
         let metadata = Arc::new(MemoryMetadata::new());
         let blobs: Arc<dyn BlobStore> = Arc::new(ObjectStoreBlob::new(Arc::new(

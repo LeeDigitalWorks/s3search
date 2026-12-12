@@ -1609,7 +1609,7 @@ fn admitted_wait_bounds_accept_default_zero_and_cap_and_reject_excess() {
 }
 
 #[test]
-fn runtime_wal_and_provider_store_settings_enforce_c5_c6_bounds() {
+fn runtime_wal_and_provider_store_settings_enforce_configured_bounds() {
     use std::collections::BTreeMap;
 
     let cfg = crate::config::server::ServerConfig::from_json_str(

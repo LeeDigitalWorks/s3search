@@ -41,9 +41,9 @@ use s3v_format::{
         MAX_HIERARCHICAL_L0_CLUSTERS, MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER,
         MAX_HIERARCHICAL_L1_PER_L0, MAX_HIERARCHICAL_TOTAL_PAGES, MAX_TREE_PACKED_RECORD_PAGES,
     },
-    sharding::{MAX_LOGICAL_SHARDS, shard_for_key},
+    sharding::{MAX_LOGICAL_SHARDS, ShardRouting, shard_for_key, shard_for_key_bytes},
 };
-use s3v_index::{HierarchicalCentroids, HierarchicalTrainingOptions};
+use s3v_index::{HierarchicalCentroids, HierarchicalTrainingOptions, rank_centers};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -107,6 +107,33 @@ impl BulkEncoding {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkPlacement {
+    #[default]
+    KeyHash,
+    ClusterAffinity,
+}
+
+impl BulkPlacement {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "key-hash" | "key_hash" => Ok(Self::KeyHash),
+            "cluster-affinity" | "cluster_affinity" => Ok(Self::ClusterAffinity),
+            other => Err(Error::Invalid(format!(
+                "unsupported bulk placement '{other}'; expected key-hash or cluster-affinity"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeyHash => "key-hash",
+            Self::ClusterAffinity => "cluster-affinity",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BulkInputSource {
     Synthetic {
@@ -161,6 +188,7 @@ impl BulkInputSource {
 #[derive(Clone, Debug)]
 pub struct BulkLoadConfig {
     pub encoding: BulkEncoding,
+    pub placement: BulkPlacement,
     pub local_rerank: bool,
     pub seed: u64,
     pub batch_size: usize,
@@ -176,6 +204,7 @@ impl Default for BulkLoadConfig {
     fn default() -> Self {
         Self {
             encoding: BulkEncoding::RaBitQ,
+            placement: BulkPlacement::KeyHash,
             local_rerank: true,
             seed: HierarchicalTrainingOptions::default().seed,
             batch_size: DEFAULT_BULK_BATCH_SIZE,
@@ -228,7 +257,7 @@ impl BulkLoadConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BulkShardSeedResult {
     pub shard_ordinal: u16,
     pub shard_id: IndexId,
@@ -238,9 +267,11 @@ pub struct BulkShardSeedResult {
     pub already_seeded: bool,
     pub skipped_empty: bool,
     pub manifest: Option<ManifestRef>,
+    #[serde(skip)]
+    pub l0_centers: Option<Vec<Vec<f32>>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BulkLoadReport {
     pub tenant: String,
     pub bucket: String,
@@ -1041,6 +1072,57 @@ fn encode_l1_cluster(
     }
 }
 
+const SYNTHETIC_CLUSTERS_PER_SHARD: usize = 4;
+
+fn normalize_synthetic_vector(metric: Metric, dimension: usize, vec: &mut [f32]) {
+    if metric == Metric::Cosine || dimension > 1 {
+        let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for slot in vec.iter_mut() {
+                *slot /= norm;
+            }
+        } else if !vec.is_empty() {
+            vec[0] = 1.0;
+        }
+    } else if metric == Metric::Cosine && !vec.is_empty() && vec[0] == 0.0 {
+        vec[0] = 1.0;
+    }
+}
+
+fn format_synthetic_key_buf(buf: &mut [u8; 48], seed: u64, doc_index: usize) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf[..5].copy_from_slice(b"bulk-");
+    let mut pos = 5usize;
+    for shift in (0..16).rev() {
+        buf[pos] = HEX[((seed >> (shift * 4)) & 0xf) as usize];
+        pos += 1;
+    }
+    buf[pos] = b'-';
+    pos += 1;
+
+    let mut digits = [0u8; 20];
+    let mut rem = doc_index;
+    let mut dlen = 0usize;
+    loop {
+        digits[dlen] = b'0' + (rem % 10) as u8;
+        dlen += 1;
+        rem /= 10;
+        if rem == 0 {
+            break;
+        }
+    }
+    let width = dlen.max(12);
+    for _ in dlen..width {
+        buf[pos] = b'0';
+        pos += 1;
+    }
+    for j in (0..dlen).rev() {
+        buf[pos] = digits[j];
+        pos += 1;
+    }
+    pos
+}
+
 fn generate_synthetic_vector(
     seed: u64,
     doc_index: usize,
@@ -1060,19 +1142,145 @@ fn generate_synthetic_vector(
             *slot += 0.45;
         }
     }
-    if metric == Metric::Cosine || dimension > 1 {
-        let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for slot in &mut vec {
-                *slot /= norm;
-            }
-        } else if !vec.is_empty() {
-            vec[0] = 1.0;
-        }
-    } else if metric == Metric::Cosine && vec[0] == 0.0 {
-        vec[0] = 1.0;
-    }
+    normalize_synthetic_vector(metric, dimension, &mut vec);
     vec
+}
+
+fn generate_shard_cluster_centers(
+    seed: u64,
+    shard: usize,
+    dimension: usize,
+    metric: Metric,
+) -> Vec<Vec<f32>> {
+    let dim = dimension.max(1);
+    let mut anchor_prng = SplitMix64(
+        seed ^ (shard as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    );
+    let anchor: Vec<f32> = (0..dim).map(|_| anchor_prng.next_signed_f32()).collect();
+    let mut centers = Vec::with_capacity(SYNTHETIC_CLUSTERS_PER_SHARD);
+    for c in 0..SYNTHETIC_CLUSTERS_PER_SHARD {
+        let mut sub_prng = SplitMix64(
+            seed ^ ((shard as u64).wrapping_mul(17).wrapping_add(c as u64 + 1))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+        );
+        let mut center = Vec::with_capacity(dim);
+        for &a in &anchor {
+            center.push(a * 0.85 + sub_prng.next_signed_f32() * 0.35);
+        }
+        normalize_synthetic_vector(metric, dim, &mut center);
+        centers.push(center);
+    }
+    centers
+}
+
+fn generate_clustered_synthetic_vector(
+    seed: u64,
+    shard: usize,
+    local_index: usize,
+    center: &[f32],
+    dimension: usize,
+    metric: Metric,
+) -> Vec<f32> {
+    let mut prng = SplitMix64(
+        seed ^ ((shard as u64) << 32) ^ (local_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    );
+    let mut vec = Vec::with_capacity(dimension);
+    for &c in center {
+        vec.push(c + prng.next_signed_f32() * 0.08);
+    }
+    normalize_synthetic_vector(metric, dimension, &mut vec);
+    vec
+}
+
+fn coarse_cluster_reservoir_cap(shard_count: usize, dimension: usize) -> usize {
+    let k0 = shard_count.clamp(1, MAX_HIERARCHICAL_L0_CLUSTERS);
+    let desired = (k0 * 64).clamp(1024, 16_384);
+    let opts = HierarchicalTrainingOptions {
+        l0_clusters: k0,
+        l1_per_l0: 1,
+        samples_per_centroid: 32,
+        ..HierarchicalTrainingOptions::default()
+    };
+    compute_reservoir_cap(desired, opts, dimension).max(k0.min(desired))
+}
+
+fn train_coarse_shard_centroids(
+    schema: &IndexSchema,
+    samples: &[Vec<f32>],
+    shard_count: usize,
+    seed: u64,
+) -> Result<Option<HierarchicalCentroids>> {
+    if shard_count <= 1 || samples.is_empty() {
+        return Ok(None);
+    }
+    let k = shard_count
+        .min(samples.len())
+        .clamp(1, MAX_HIERARCHICAL_L0_CLUSTERS);
+    let opts = HierarchicalTrainingOptions {
+        l0_clusters: k,
+        l1_per_l0: 1,
+        samples_per_centroid: 32,
+        seed: seed ^ 0x434c_5553_5445_5231,
+        ..HierarchicalTrainingOptions::default()
+    };
+    Ok(Some(HierarchicalCentroids::train(schema, samples, opts)?))
+}
+
+fn assign_cluster_shard(
+    schema: &IndexSchema,
+    trained: Option<&HierarchicalCentroids>,
+    vector: &[f32],
+    shard_count: usize,
+) -> usize {
+    match trained {
+        Some(centroids) if shard_count > 1 => {
+            let ranked = rank_centers(schema.metric, centroids.l0_centers(), vector, 1);
+            ranked.first().copied().unwrap_or(0) % shard_count
+        }
+        _ => 0,
+    }
+}
+
+fn open_fvecs_reader(path: &Path) -> Result<BufReader<File>> {
+    let file = File::open(path).map_err(|err| {
+        Error::Invalid(format!(
+            "failed to open fvecs file {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(BufReader::with_capacity(1024 * 1024, file))
+}
+
+fn read_next_fvecs_raw(
+    reader: &mut BufReader<File>,
+    idx: usize,
+    dimension: usize,
+    raw_vec: &mut [u8],
+) -> Result<bool> {
+    let mut dim_bytes = [0u8; 4];
+    let first_read = reader
+        .read(&mut dim_bytes)
+        .map_err(|err| Error::Invalid(format!("failed reading fvecs header: {err}")))?;
+    if first_read == 0 {
+        return Ok(false);
+    }
+    if first_read < 4 {
+        reader
+            .read_exact(&mut dim_bytes[first_read..])
+            .map_err(|_| Error::Corrupt("truncated fvecs record dimension header".into()))?;
+    }
+    let dim = i32::from_le_bytes(dim_bytes);
+    if dim <= 0 || dim as usize != dimension {
+        return Err(Error::Invalid(format!(
+            "fvecs record {idx} dimension {dim} does not match schema dimension {dimension}"
+        )));
+    }
+    reader
+        .read_exact(raw_vec)
+        .map_err(|_| Error::Corrupt(format!("truncated fvecs vector payload at record {idx}")))?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -1090,6 +1298,7 @@ struct JsonlInputRecord {
 }
 
 /// Stream records from `input` matching `shard_start..shard_end`, invoking `on_doc(shard, doc)`.
+#[allow(clippy::too_many_arguments)]
 fn stream_input_records(
     input: &BulkInputSource,
     schema: &IndexSchema,
@@ -1097,94 +1306,234 @@ fn stream_input_records(
     shard_start: u16,
     shard_end: u16,
     seed: u64,
+    placement: BulkPlacement,
     mut on_doc: impl FnMut(u16, Document) -> Result<()>,
 ) -> Result<()> {
     let start_usize = shard_start as usize;
     let end_usize = shard_end as usize;
     match input {
-        BulkInputSource::Synthetic { count } => {
-            for i in 0..*count {
-                let key = format!("bulk-{seed:016x}-{i:012}");
-                let shard = shard_for_key(&key, shard_count);
-                if shard < start_usize || shard >= end_usize {
-                    continue;
+        BulkInputSource::Synthetic { count } => match placement {
+            BulkPlacement::KeyHash => {
+                let mut key_buf = [0u8; 48];
+                for i in 0..*count {
+                    let key_len = format_synthetic_key_buf(&mut key_buf, seed, i);
+                    let key_bytes = &key_buf[..key_len];
+                    let shard = shard_for_key_bytes(key_bytes, shard_count);
+                    if shard < start_usize || shard >= end_usize {
+                        continue;
+                    }
+                    let key = std::str::from_utf8(key_bytes)
+                        .expect("synthetic ASCII key")
+                        .to_owned();
+                    let vector =
+                        generate_synthetic_vector(seed, i, schema.dimension, schema.metric);
+                    let mut metadata = BTreeMap::new();
+                    metadata.insert("cluster".into(), serde_json::json!(i % 16));
+                    metadata.insert("shard".into(), serde_json::json!(shard));
+                    let doc = Document {
+                        key,
+                        vector,
+                        metadata,
+                        text: None,
+                    };
+                    s3v_format::validate_document(schema, &doc)?;
+                    on_doc(shard as u16, doc)?;
                 }
-                let vector = generate_synthetic_vector(seed, i, schema.dimension, schema.metric);
-                let mut metadata = BTreeMap::new();
-                metadata.insert("cluster".into(), serde_json::json!(i % 16));
-                metadata.insert("shard".into(), serde_json::json!(shard));
-                let doc = Document {
-                    key,
-                    vector,
-                    metadata,
-                    text: None,
-                };
-                s3v_format::validate_document(schema, &doc)?;
-                on_doc(shard as u16, doc)?;
+                Ok(())
             }
-            Ok(())
-        }
+            BulkPlacement::ClusterAffinity => {
+                let base_per_shard = *count / shard_count;
+                let extra = *count % shard_count;
+                for shard in start_usize..end_usize {
+                    let local_count = base_per_shard + usize::from(shard < extra);
+                    if local_count == 0 {
+                        continue;
+                    }
+                    let centers = generate_shard_cluster_centers(
+                        seed,
+                        shard,
+                        schema.dimension,
+                        schema.metric,
+                    );
+                    for local_i in 0..local_count {
+                        let key = if shard_count > 1 {
+                            format!("s{shard}__bulk-{seed:016x}-{local_i:012}")
+                        } else {
+                            format!("bulk-{seed:016x}-{local_i:012}")
+                        };
+                        let center = &centers[local_i % SYNTHETIC_CLUSTERS_PER_SHARD];
+                        let vector = generate_clustered_synthetic_vector(
+                            seed,
+                            shard,
+                            local_i,
+                            center,
+                            schema.dimension,
+                            schema.metric,
+                        );
+                        let mut metadata = BTreeMap::new();
+                        metadata.insert(
+                            "cluster".into(),
+                            serde_json::json!(local_i % SYNTHETIC_CLUSTERS_PER_SHARD),
+                        );
+                        metadata.insert("shard".into(), serde_json::json!(shard));
+                        let doc = Document {
+                            key,
+                            vector,
+                            metadata,
+                            text: None,
+                        };
+                        s3v_format::validate_document(schema, &doc)?;
+                        on_doc(shard as u16, doc)?;
+                    }
+                }
+                Ok(())
+            }
+        },
         BulkInputSource::Fvecs { path, max_records } => {
-            let file = File::open(path).map_err(|err| {
-                Error::Invalid(format!(
-                    "failed to open fvecs file {}: {err}",
-                    path.display()
-                ))
-            })?;
-            let mut reader = BufReader::with_capacity(1024 * 1024, file);
+            let trained = if placement == BulkPlacement::ClusterAffinity && shard_count > 1 {
+                let mut reader = open_fvecs_reader(path)?;
+                let mut raw_vec = vec![0u8; schema.dimension.saturating_mul(4)];
+                let mut vec_buf = vec![0.0_f32; schema.dimension];
+                let cap = coarse_cluster_reservoir_cap(shard_count, schema.dimension);
+                let mut reservoir = ReservoirSampler::new(cap, seed ^ 0x4656_4543_5331);
+                let mut idx = 0usize;
+                while max_records.is_none_or(|limit| idx < limit)
+                    && read_next_fvecs_raw(&mut reader, idx, schema.dimension, &mut raw_vec)?
+                {
+                    for (dst, chunk) in vec_buf.iter_mut().zip(raw_vec.chunks_exact(4)) {
+                        *dst = f32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+                    }
+                    reservoir.observe(&vec_buf);
+                    idx += 1;
+                }
+                let samples = reservoir.finish();
+                if samples.is_empty() {
+                    return Ok(());
+                }
+                train_coarse_shard_centroids(schema, &samples, shard_count, seed)?
+            } else {
+                None
+            };
+
+            let mut reader = open_fvecs_reader(path)?;
             let mut idx = 0usize;
             let mut raw_vec = vec![0u8; schema.dimension.saturating_mul(4)];
-            loop {
-                if max_records.is_some_and(|cap| idx >= cap) {
-                    break;
-                }
-                let mut dim_bytes = [0u8; 4];
-                let first_read = reader
-                    .read(&mut dim_bytes)
-                    .map_err(|err| Error::Invalid(format!("failed reading fvecs header: {err}")))?;
-                if first_read == 0 {
-                    break;
-                }
-                if first_read < 4 {
-                    reader
-                        .read_exact(&mut dim_bytes[first_read..])
-                        .map_err(|_| {
-                            Error::Corrupt("truncated fvecs record dimension header".into())
-                        })?;
-                }
-                let dim = i32::from_le_bytes(dim_bytes);
-                if dim <= 0 || dim as usize != schema.dimension {
-                    return Err(Error::Invalid(format!(
-                        "fvecs record {idx} dimension {dim} does not match schema dimension {}",
-                        schema.dimension
-                    )));
-                }
-                reader.read_exact(&mut raw_vec).map_err(|_| {
-                    Error::Corrupt(format!("truncated fvecs vector payload at record {idx}"))
-                })?;
-
-                let key = format!("fvecs-{idx:012}");
-                let shard = shard_for_key(&key, shard_count);
+            while max_records.is_none_or(|cap| idx < cap)
+                && read_next_fvecs_raw(&mut reader, idx, schema.dimension, &mut raw_vec)?
+            {
+                let cur_idx = idx;
                 idx += 1;
-                if shard < start_usize || shard >= end_usize {
-                    continue;
+                match placement {
+                    BulkPlacement::KeyHash => {
+                        let key = format!("fvecs-{cur_idx:012}");
+                        let shard = shard_for_key(&key, shard_count);
+                        if shard < start_usize || shard >= end_usize {
+                            continue;
+                        }
+                        let mut vector = Vec::with_capacity(schema.dimension);
+                        for chunk in raw_vec.chunks_exact(4) {
+                            vector.push(f32::from_le_bytes(chunk.try_into().expect("4 bytes")));
+                        }
+                        let doc = Document {
+                            key,
+                            vector,
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        };
+                        s3v_format::validate_document(schema, &doc)?;
+                        on_doc(shard as u16, doc)?;
+                    }
+                    BulkPlacement::ClusterAffinity => {
+                        let mut vector = Vec::with_capacity(schema.dimension);
+                        for chunk in raw_vec.chunks_exact(4) {
+                            vector.push(f32::from_le_bytes(chunk.try_into().expect("4 bytes")));
+                        }
+                        let shard =
+                            assign_cluster_shard(schema, trained.as_ref(), &vector, shard_count);
+                        if shard < start_usize || shard >= end_usize {
+                            continue;
+                        }
+                        let key = if shard_count > 1 {
+                            format!("s{shard}__fvecs-{cur_idx:012}")
+                        } else {
+                            format!("fvecs-{cur_idx:012}")
+                        };
+                        let doc = Document {
+                            key,
+                            vector,
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        };
+                        s3v_format::validate_document(schema, &doc)?;
+                        on_doc(shard as u16, doc)?;
+                    }
                 }
-                let mut vector = Vec::with_capacity(schema.dimension);
-                for chunk in raw_vec.chunks_exact(4) {
-                    vector.push(f32::from_le_bytes(chunk.try_into().expect("4 bytes")));
-                }
-                let doc = Document {
-                    key,
-                    vector,
-                    metadata: BTreeMap::new(),
-                    text: None,
-                };
-                s3v_format::validate_document(schema, &doc)?;
-                on_doc(shard as u16, doc)?;
             }
             Ok(())
         }
         BulkInputSource::Jsonl { path, max_records } => {
+            let trained = if placement == BulkPlacement::ClusterAffinity && shard_count > 1 {
+                let file = File::open(path).map_err(|err| {
+                    Error::Invalid(format!(
+                        "failed to open jsonl file {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                let mut reader = BufReader::with_capacity(1024 * 1024, file);
+                let mut line = String::new();
+                let mut count_read = 0usize;
+                let mut line_no = 0usize;
+                let cap = coarse_cluster_reservoir_cap(shard_count, schema.dimension);
+                let mut reservoir = ReservoirSampler::new(cap, seed ^ 0x4a53_4f4e_4c31);
+                loop {
+                    if max_records.is_some_and(|limit| count_read >= limit) {
+                        break;
+                    }
+                    line.clear();
+                    let n = {
+                        let mut limited = (&mut reader).take((MAX_JSONL_LINE_BYTES + 1) as u64);
+                        limited.read_line(&mut line).map_err(|err| {
+                            Error::Invalid(format!(
+                                "failed reading jsonl line {}: {err}",
+                                line_no + 1
+                            ))
+                        })?
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if n > MAX_JSONL_LINE_BYTES {
+                        return Err(Error::Invalid(format!(
+                            "jsonl line {} exceeds {} byte limit",
+                            line_no + 1,
+                            MAX_JSONL_LINE_BYTES
+                        )));
+                    }
+                    line_no += 1;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed: JsonlInputRecord =
+                        serde_json::from_str(trimmed).map_err(|err| {
+                            Error::Invalid(format!("invalid jsonl record at line {line_no}: {err}"))
+                        })?;
+                    let key = parsed.key.or(parsed.id).ok_or_else(|| {
+                        Error::Invalid(format!("jsonl record at line {line_no} missing 'key'"))
+                    })?;
+                    query::validate_key(&key)?;
+                    count_read += 1;
+                    reservoir.observe(&parsed.vector);
+                }
+                let samples = reservoir.finish();
+                if samples.is_empty() {
+                    return Ok(());
+                }
+                train_coarse_shard_centroids(schema, &samples, shard_count, seed)?
+            } else {
+                None
+            };
+
             let file = File::open(path).map_err(|err| {
                 Error::Invalid(format!(
                     "failed to open jsonl file {}: {err}",
@@ -1229,12 +1578,38 @@ fn stream_input_records(
                 })?;
                 query::validate_key(&key)?;
                 count_read += 1;
-                let shard = shard_for_key(&key, shard_count);
+                let (shard, routed_key) = match placement {
+                    BulkPlacement::KeyHash => (shard_for_key(&key, shard_count), key),
+                    BulkPlacement::ClusterAffinity => {
+                        let shard = assign_cluster_shard(
+                            schema,
+                            trained.as_ref(),
+                            &parsed.vector,
+                            shard_count,
+                        );
+                        if shard < start_usize || shard >= end_usize {
+                            continue;
+                        }
+                        let routed = if shard_count <= 1 {
+                            key
+                        } else {
+                            let direct_prefix = format!("s{shard}__");
+                            if key.starts_with(&direct_prefix) {
+                                key
+                            } else {
+                                let prefixed = format!("{direct_prefix}{key}");
+                                query::validate_key(&prefixed)?;
+                                prefixed
+                            }
+                        };
+                        (shard, routed)
+                    }
+                };
                 if shard < start_usize || shard >= end_usize {
                     continue;
                 }
                 let doc = Document {
-                    key,
+                    key: routed_key,
                     vector: parsed.vector,
                     metadata: parsed.metadata,
                     text: parsed.text,
@@ -1285,6 +1660,15 @@ pub async fn bulk_load_shards(
     if shard_start >= shard_end || (shard_end as usize) > shard_count {
         return Err(Error::Invalid(format!(
             "invalid half-open shard range [{shard_start}, {shard_end}) for shard_count {shard_count} (max logical shards {MAX_LOGICAL_SHARDS})"
+        )));
+    }
+    if config.placement == BulkPlacement::ClusterAffinity
+        && shard_count > 1
+        && record.shard_routing != ShardRouting::HashTag
+    {
+        return Err(Error::Invalid(format!(
+            "bulk placement cluster-affinity requires shard_routing hash_tag on multi-shard index '{}' (found {:?})",
+            record.name, record.shard_routing
         )));
     }
 
@@ -1358,6 +1742,7 @@ pub async fn bulk_load_shards(
         shard_start,
         shard_end,
         config.seed,
+        config.placement,
         |shard_ord, doc| {
             let local_idx = (shard_ord - shard_start) as usize;
             match &mut sinks[local_idx] {
@@ -1402,6 +1787,7 @@ pub async fn bulk_load_shards(
                     already_seeded: true,
                     skipped_empty: false,
                     manifest: Some(manifest),
+                    l0_centers: None,
                 });
             }
             ShardIngestSink::Direct { runs, reservoir } => {
@@ -1527,6 +1913,7 @@ async fn seed_single_shard(
             already_seeded: false,
             skipped_empty: true,
             manifest: None,
+            l0_centers: None,
         });
     }
 
@@ -1820,6 +2207,21 @@ async fn seed_single_shard(
     };
     dir.validate(shard_id, &prefix, schema, false)?;
 
+    const MAX_SHARD_REP_SAMPLES: usize = 64;
+    let sampled_l0_f32: Vec<Vec<f32>> = if active_l0_centers.len() <= MAX_SHARD_REP_SAMPLES {
+        active_l0_centers
+            .iter()
+            .map(|c| c.iter().map(|&v| v as f32).collect())
+            .collect()
+    } else {
+        (0..MAX_SHARD_REP_SAMPLES)
+            .map(|i| {
+                let idx = (i * active_l0_centers.len()) / MAX_SHARD_REP_SAMPLES;
+                active_l0_centers[idx].iter().map(|&v| v as f32).collect()
+            })
+            .collect()
+    };
+
     let mut checkpoint = Checkpoint {
         format_version: TREE_MANIFEST_VERSION,
         index: shard_id.clone(),
@@ -1876,6 +2278,7 @@ async fn seed_single_shard(
             already_seeded: false,
             skipped_empty: false,
             manifest: Some(seeded),
+            l0_centers: Some(sampled_l0_f32),
         }),
         Err(Error::GenerationConflict) => {
             let snap = metadata.snapshot(shard_id).await?;
@@ -1894,6 +2297,7 @@ async fn seed_single_shard(
                     already_seeded: true,
                     skipped_empty: false,
                     manifest: Some(existing),
+                    l0_centers: None,
                 })
             } else {
                 Err(Error::GenerationConflict)
@@ -2130,5 +2534,110 @@ mod tests {
         .unwrap();
         assert!(refs.iter().any(|r| r.key.contains("/l1-postings/")));
         assert!(!refs.iter().any(|r| r.key.contains("/l1-rerank/")));
+    }
+
+    #[test]
+    fn stack_synthetic_key_formatter_matches_std_format() {
+        let mut buf = [0u8; 48];
+        for seed in [0_u64, 2026, u64::MAX] {
+            for idx in [0usize, 1, 99, 1_000_000_000_000] {
+                let len = format_synthetic_key_buf(&mut buf, seed, idx);
+                let got = std::str::from_utf8(&buf[..len]).unwrap();
+                assert_eq!(got, format!("bulk-{seed:016x}-{idx:012}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_affinity_requires_hash_tag_and_routes_only_assigned_shards() {
+        let backend = Arc::new(InMemory::new());
+        let store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let metadata =
+            Arc::new(ObjectMetadata::new(backend.clone(), "cluster-aff-unit", None).unwrap());
+        let catalog = MemoryCatalog::new(metadata.clone());
+        let tenant = "tenant-aff";
+        let bucket = "bucket-aff";
+        catalog.create_bucket(tenant, bucket).await.unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 16,
+            metric: Metric::Cosine,
+        };
+        let key_hash_record = catalog
+            .create_sharded_index(tenant, bucket, "idx-kh", &schema, vec![], 4)
+            .await
+            .unwrap();
+
+        let aff_cfg = BulkLoadConfig {
+            placement: BulkPlacement::ClusterAffinity,
+            seed: 77,
+            batch_size: 16,
+            ..BulkLoadConfig::default()
+        };
+        let err = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &key_hash_record,
+            0,
+            4,
+            &BulkInputSource::Synthetic { count: 40 },
+            &aff_cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+
+        let ht_record = catalog
+            .create_sharded_index_with_routing(
+                tenant,
+                bucket,
+                "idx-ht",
+                &schema,
+                vec![],
+                4,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        let report = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &ht_record,
+            1,
+            3,
+            &BulkInputSource::Synthetic { count: 40 },
+            &aff_cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.total_records_loaded, 20);
+        assert_eq!(report.shards.len(), 2);
+        for res in &report.shards {
+            assert_eq!(res.records_loaded, 10);
+            assert!(res.l0_centers.as_ref().is_some_and(|c| !c.is_empty()));
+            let m = res.manifest.as_ref().unwrap();
+            let (docs, _) = super::super::load_checkpoint(
+                store.as_ref(),
+                &res.shard_id,
+                &schema,
+                m.indexed_through,
+                &m.object,
+            )
+            .await
+            .unwrap();
+            assert_eq!(docs.len(), 10);
+            let prefix = format!("s{}__", res.shard_ordinal);
+            for k in docs.keys() {
+                assert!(k.starts_with(&prefix), "unexpected key {k}");
+                assert_eq!(
+                    s3v_format::sharding::shard_for_key_with_routing(k, 4, ShardRouting::HashTag),
+                    res.shard_ordinal as usize
+                );
+            }
+        }
     }
 }

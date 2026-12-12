@@ -6,7 +6,7 @@ use crate::{
     Error, Result,
     catalog::{
         BucketScopeFilter, Catalog, CatalogError, IndexRecord, ListRequest,
-        MAX_NON_FILTERABLE_METADATA_KEYS, validate_bucket_name, validate_index_name,
+        MAX_NON_FILTERABLE_METADATA_KEYS, ShardRouting, validate_bucket_name, validate_index_name,
     },
     engine::{Engine, Principal, ReadConsistency, VectorReadStage, validate_read_consistency},
     metering::{
@@ -345,6 +345,26 @@ impl NativeApi {
         non_filterable_metadata_keys: Vec<String>,
         shard_count: Option<usize>,
     ) -> Result<IndexRecord> {
+        self.create_namespace_with_options(
+            principal,
+            namespace,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+            ShardRouting::KeyHash,
+        )
+        .await
+    }
+
+    pub async fn create_namespace_with_options(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: Option<usize>,
+        shard_routing: ShardRouting,
+    ) -> Result<IndexRecord> {
         let _permit = self
             .api
             .operations
@@ -373,15 +393,16 @@ impl NativeApi {
             Ok(_) | Err(CatalogError::Conflict) => {}
             Err(error) => return Err(catalog_error(error)),
         }
-        if effective_shards > 1 {
+        if effective_shards > 1 || shard_routing != ShardRouting::KeyHash {
             self.catalog
-                .create_sharded_index(
+                .create_sharded_index_with_routing(
                     principal.tenant(),
                     &namespace.namespace,
                     &namespace.index,
                     schema,
                     non_filterable_metadata_keys,
                     effective_shards,
+                    shard_routing,
                 )
                 .await
                 .map_err(catalog_error)

@@ -7,10 +7,11 @@ use crate::{
     Error, Result,
     catalog::{Catalog, ObjectCatalog},
     checkpoint::{
-        BulkEncoding, BulkInputSource, BulkLoadConfig, DEFAULT_BULK_BATCH_SIZE,
+        BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement, DEFAULT_BULK_BATCH_SIZE,
         DEFAULT_BULK_RESERVOIR_CAP, DEFAULT_BULK_SORT_RUN_BYTES, DEFAULT_BULK_WRITER_OWNER,
         DEFAULT_GLOBAL_TREE_L0_CLUSTERS, DEFAULT_GLOBAL_TREE_MULTI_ASSIGN,
-        MAX_GLOBAL_READ_TREE_L0_CLUSTERS, build_and_publish_global_read_tree, bulk_load_shards,
+        MAX_GLOBAL_READ_TREE_L0_CLUSTERS, build_and_publish_global_read_tree,
+        build_and_publish_global_read_tree_from_representatives, bulk_load_shards,
     },
     config::server::{ConfigResolver, EnvLookup, ProcessEnv, ServerConfig},
     metadata::Metadata,
@@ -41,6 +42,7 @@ Options:
   --count <N>                        Total synthetic corpus size (required for synthetic) or max records cap
   --dim <D>                          Expected vector dimension 1..=4096 (validated against index schema)
   --encoding <rabitq|int8|f32>       Compact posting encoding (default: config or rabitq)
+  --placement <key-hash|cluster-affinity> Shard key placement policy (default: key-hash)
   --metric <cosine|l2|euclidean>     Expected distance metric (validated against index schema; dot is rejected)
   --seed <u64>                       Deterministic seed for synthetic data and IVF training (default: 2026)
   --batch-size <N>                   Streaming assignment batch size 1..=65536 (default: 256)
@@ -75,6 +77,7 @@ pub(super) struct BulkLoadArgs {
     pub(super) count: Option<usize>,
     pub(super) dim: Option<usize>,
     pub(super) encoding: Option<BulkEncoding>,
+    pub(super) placement: BulkPlacement,
     pub(super) metric: Option<Metric>,
     pub(super) seed: u64,
     pub(super) batch_size: usize,
@@ -194,6 +197,7 @@ pub(super) fn parse_bulk_load_args(
     let mut count: Option<usize> = None;
     let mut dim: Option<usize> = None;
     let mut encoding: Option<BulkEncoding> = None;
+    let mut placement = BulkPlacement::KeyHash;
     let mut metric: Option<Metric> = None;
     let mut seed: u64 = 2026;
     let mut batch_size: usize = DEFAULT_BULK_BATCH_SIZE;
@@ -284,6 +288,7 @@ pub(super) fn parse_bulk_load_args(
                 dim = Some(d);
             }
             "--encoding" => encoding = Some(BulkEncoding::parse(val)?),
+            "--placement" => placement = BulkPlacement::parse(val)?,
             "--metric" => metric = Some(parse_metric_flag(val)?),
             "--seed" => {
                 seed = val
@@ -396,6 +401,7 @@ pub(super) fn parse_bulk_load_args(
         count,
         dim,
         encoding,
+        placement,
         metric,
         seed,
         batch_size,
@@ -606,6 +612,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
 
     let bulk_config = BulkLoadConfig {
         encoding,
+        placement: cmd.placement,
         local_rerank,
         seed: cmd.seed,
         batch_size: cmd.batch_size,
@@ -631,17 +638,57 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
     .await?;
 
     if cmd.build_global_tree {
-        let head = build_and_publish_global_read_tree(
-            &store,
-            metadata.as_ref(),
-            &record.id.tenant,
-            &record.id.index,
-            &record.schema,
-            record.effective_shards(),
-            cmd.global_tree_l0_clusters,
-            cmd.global_tree_multi_assign,
-        )
-        .await?;
+        let shard_count = record.shard_count();
+        let full_range = shard_start == 0 && shard_end as usize == shard_count;
+        let in_memory_reps = if full_range
+            && report.shards.len() == shard_count
+            && report.shards.iter().all(|s| {
+                s.l0_centers.as_ref().is_some_and(|c| !c.is_empty()) && s.manifest.is_some()
+            }) {
+            let mut reps = Vec::with_capacity(shard_count);
+            let mut digests = Vec::with_capacity(shard_count);
+            for s in &mut report.shards {
+                reps.push(s.l0_centers.take().expect("checked non-empty reps"));
+                digests.push(
+                    s.manifest
+                        .as_ref()
+                        .expect("checked manifest")
+                        .object
+                        .sha256
+                        .clone(),
+                );
+            }
+            Some((reps, digests))
+        } else {
+            None
+        };
+
+        let head = if let Some((per_shard_reps, shard_manifest_digests)) = in_memory_reps {
+            build_and_publish_global_read_tree_from_representatives(
+                &store,
+                &record.id.tenant,
+                &record.id.index,
+                &record.schema,
+                record.effective_shards(),
+                per_shard_reps,
+                shard_manifest_digests,
+                cmd.global_tree_l0_clusters,
+                cmd.global_tree_multi_assign,
+            )
+            .await?
+        } else {
+            build_and_publish_global_read_tree(
+                &store,
+                metadata.as_ref(),
+                &record.id.tenant,
+                &record.id.index,
+                &record.schema,
+                record.effective_shards(),
+                cmd.global_tree_l0_clusters,
+                cmd.global_tree_multi_assign,
+            )
+            .await?
+        };
         report.global_read_tree = Some(head);
     }
 
@@ -678,6 +725,8 @@ mod tests {
             OsString::from("768"),
             OsString::from("--encoding"),
             OsString::from("rabitq"),
+            OsString::from("--placement"),
+            OsString::from("cluster-affinity"),
             OsString::from("--metric"),
             OsString::from("l2"),
             OsString::from("--seed"),
@@ -704,6 +753,7 @@ mod tests {
         assert_eq!(parsed.count, Some(10000));
         assert_eq!(parsed.dim, Some(768));
         assert_eq!(parsed.encoding, Some(BulkEncoding::RaBitQ));
+        assert_eq!(parsed.placement, BulkPlacement::ClusterAffinity);
         assert_eq!(parsed.metric, Some(Metric::Euclidean));
         assert_eq!(parsed.seed, 42);
         assert_eq!(parsed.batch_size, 512);
@@ -771,6 +821,19 @@ mod tests {
             OsString::from("4097"),
         ];
         assert!(parse_bulk_load_args(&bad_dim, RuntimeRole::Api).is_err());
+
+        let bad_placement = vec![
+            OsString::from("bulk-load"),
+            OsString::from("--index"),
+            OsString::from("docs"),
+            OsString::from("--input"),
+            OsString::from("synthetic"),
+            OsString::from("--count"),
+            OsString::from("10"),
+            OsString::from("--placement"),
+            OsString::from("invalid-mode"),
+        ];
+        assert!(parse_bulk_load_args(&bad_placement, RuntimeRole::Api).is_err());
 
         let unrelated = vec![OsString::from("build-global-tree")];
         assert!(

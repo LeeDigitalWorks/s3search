@@ -381,7 +381,7 @@ fn e6_wand_top_docs_matches_for_each_across_ties_and_filters() {
 
 #[cfg(feature = "lexical-search")]
 #[test]
-fn f1_disk_directory_stages_reuses_recovers_corruption_and_falls_back() {
+fn disk_directory_stages_reuses_recovers_corruption_and_falls_back() {
     let schema = IndexSchema {
         version: 1,
         dimension: 2,
@@ -543,7 +543,7 @@ fn f1_disk_directory_stages_reuses_recovers_corruption_and_falls_back() {
 
 #[cfg(feature = "lexical-search")]
 #[test]
-fn f1_marker_mtime_controls_lexical_lru_eviction_order() {
+fn marker_mtime_controls_lexical_lru_eviction_order() {
     let schema = IndexSchema {
         version: 1,
         dimension: 2,
@@ -613,7 +613,7 @@ fn f1_marker_mtime_controls_lexical_lru_eviction_order() {
 
 #[cfg(feature = "lexical-search")]
 #[test]
-fn f1_concurrent_staging_respects_lexical_cache_budget() {
+fn concurrent_staging_respects_lexical_cache_budget() {
     let schema = IndexSchema {
         version: 1,
         dimension: 2,

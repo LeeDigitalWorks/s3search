@@ -284,6 +284,29 @@ impl Catalog for ObjectCatalog {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn create_sharded_index_with_routing(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+        shard_routing: ShardRouting,
+    ) -> CatalogResult<IndexRecord> {
+        adapt(self.inner.create_sharded_index_with_routing(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+            shard_routing,
+        ))
+        .await
+    }
+
     async fn put_bucket_policy(
         &self,
         tenant: &str,

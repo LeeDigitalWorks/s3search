@@ -70,7 +70,7 @@ fn mutation_key(mutation: &Mutation) -> &str {
     }
 }
 
-/// Partition validated `mutations` by `shard_for_key`, plan chunk boundaries upfront
+/// Partition validated `mutations` by `shard_for_key_with_routing`, plan chunk boundaries upfront
 /// before committing any shard, and submit non-empty shards with bounded concurrency.
 pub(super) async fn write_mutations_sharded(
     api: &Api,
@@ -85,7 +85,11 @@ pub(super) async fn write_mutations_sharded(
     let shard_count = shards.len();
     let mut per_shard: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
     for mutation in mutations {
-        let idx = s3v_format::shard_for_key(mutation_key(&mutation), shard_count);
+        let idx = s3v_format::shard_for_key_with_routing(
+            mutation_key(&mutation),
+            shard_count,
+            record.shard_routing,
+        );
         per_shard.entry(idx).or_default().push(mutation);
     }
 
@@ -143,7 +147,7 @@ pub(super) async fn write_mutations_sharded(
     Ok((total_bytes, total_vectors))
 }
 
-/// Partition point-lookup `keys` via `shard_for_key`, fetch only matching shards in
+/// Partition point-lookup `keys` via `shard_for_key_with_routing`, fetch only matching shards in
 /// parallel (`<= 64`, bounded by `engine.max_operations()`), and merge the resulting records.
 pub(super) async fn get_vectors_sharded(
     engine: &Engine,
@@ -156,7 +160,7 @@ pub(super) async fn get_vectors_sharded(
     let shard_count = shards.len();
     let mut per_shard: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for key in keys {
-        let idx = s3v_format::shard_for_key(key, shard_count);
+        let idx = s3v_format::shard_for_key_with_routing(key, shard_count, record.shard_routing);
         per_shard.entry(idx).or_default().push(key.clone());
     }
 
@@ -1289,6 +1293,7 @@ mod tests {
             id: shard_ids[0].clone(),
             shard_ids,
             shard_buckets: Vec::new(),
+            shard_routing: Default::default(),
             schema,
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),

@@ -1342,6 +1342,7 @@ mod tests {
                 index: "shard-pin-00".into(),
             }],
             shard_buckets: vec!["tenant-pool-3".into()],
+            shard_routing: Default::default(),
             schema: crate::model::IndexSchema {
                 version: crate::model::FORMAT_VERSION,
                 dimension: 4,
@@ -1598,6 +1599,7 @@ mod tests {
                 index: shard_keep.clone(),
             }],
             shard_buckets: vec!["reload-pool-1".into()],
+            shard_routing: Default::default(),
             schema: crate::model::IndexSchema {
                 version: crate::model::FORMAT_VERSION,
                 dimension: 4,

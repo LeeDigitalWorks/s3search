@@ -17,7 +17,8 @@ pub mod sharding;
 pub mod slot;
 
 pub use sharding::{
-    MAX_LOGICAL_SHARDS, bucket_index_for_index, shard_for_key, shard_idempotency_token,
+    MAX_LOGICAL_SHARDS, ShardRouting, bucket_index_for_index, shard_for_key, shard_for_key_bytes,
+    shard_for_key_with_routing, shard_idempotency_token,
 };
 
 pub const MAX_DIMENSION: usize = 4096;

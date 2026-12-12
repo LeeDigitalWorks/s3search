@@ -7,15 +7,17 @@ use s3search::{
     api::{Api, ApiConfig, ApiResponse},
     catalog::{Catalog, ObjectCatalog},
     checkpoint::{
-        BulkEncoding, BulkInputSource, BulkLoadConfig, build_and_publish_global_read_tree,
-        bulk_load_shards, load_global_read_tree,
+        BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement,
+        build_and_publish_global_read_tree,
+        build_and_publish_global_read_tree_from_representatives, bulk_load_shards,
+        load_global_read_tree,
     },
     engine::{Engine, Principal},
     metadata::{Metadata, object::ObjectMetadata},
     object_runtime::{OrphanScanner, configure_int8_compact_candidates, try_run_builder_args},
     storage::{BlobStore, ORPHAN_GRACE_MS, ObjectStoreBlob},
 };
-use s3v_format::{MAX_LOGICAL_SHARDS, shard_for_key};
+use s3v_format::{MAX_LOGICAL_SHARDS, ShardRouting, shard_for_key, shard_for_key_with_routing};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -903,4 +905,407 @@ async fn bulk_load_cli_help_and_dynamic_max_logical_shards_contract() {
     .await
     .expect("bulk-load error must be returned");
     assert!(matches!(out_of_bounds, Err(Error::Invalid(_))));
+}
+
+#[tokio::test]
+async fn bulk_load_cluster_affinity_global_tree_pruned_recall_and_crud() {
+    let backend = Arc::new(InMemory::new());
+    let blobs = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+    let coord_ns = "bulk_cluster_affinity_ns";
+    let metadata = Arc::new(
+        ObjectMetadata::new(backend.clone(), coord_ns, None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog =
+        Arc::new(ObjectCatalog::new(backend.clone(), coord_ns, None, metadata.clone()).unwrap());
+    let writer_owner = "bulk_cluster_affinity_writer";
+    let engine = Arc::new(
+        Engine::new(metadata.clone(), blobs.clone())
+            .with_hierarchical_ivf(Default::default())
+            .unwrap()
+            .with_hierarchical_l0_probes(8)
+            .unwrap()
+            .with_rabitq_compact_candidates(Some(64), true)
+            .with_centroid_probes(16)
+            .with_checkpoint_cache_policy(64 * 1024 * 1024, true)
+            .with_shared_checkpoint_loads(true),
+    );
+    let api = Arc::new(
+        Api::new(engine.clone(), catalog.clone(), api_config(writer_owner))
+            .unwrap()
+            .with_global_tree_shard_probes(4),
+    );
+    let principal = Principal::local("tenant-cluster-affinity".into()).unwrap();
+
+    let bucket = "cluster-aff-bucket";
+    let kh_index = "key-hash-4";
+    let ht_index = "hash-tag-16";
+    dispatch_ok(
+        &api,
+        &principal,
+        "CreateVectorBucket",
+        json!({ "vectorBucketName": bucket }),
+    )
+    .await;
+    dispatch_ok(
+        &api,
+        &principal,
+        "CreateIndex",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": kh_index,
+            "dimension": 32,
+            "distanceMetric": "cosine",
+            "dataType": "float32",
+            "shard_count": 4
+        }),
+    )
+    .await;
+    dispatch_ok(
+        &api,
+        &principal,
+        "CreateIndex",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": ht_index,
+            "dimension": 32,
+            "distanceMetric": "cosine",
+            "dataType": "float32",
+            "shard_count": 16,
+            "shard_routing": "hash_tag"
+        }),
+    )
+    .await;
+
+    let kh_record = catalog
+        .get_index(principal.tenant(), bucket, kh_index)
+        .await
+        .unwrap();
+    let ht_record = catalog
+        .get_index(principal.tenant(), bucket, ht_index)
+        .await
+        .unwrap();
+    assert_eq!(ht_record.shard_routing, ShardRouting::HashTag);
+    assert_eq!(ht_record.shard_count(), 16);
+
+    let aff_cfg = BulkLoadConfig {
+        encoding: BulkEncoding::RaBitQ,
+        placement: BulkPlacement::ClusterAffinity,
+        local_rerank: true,
+        seed: 4242,
+        batch_size: 128,
+        writer_owner: writer_owner.to_owned(),
+        ..BulkLoadConfig::default()
+    };
+    let rejected = bulk_load_shards(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        &kh_record,
+        0,
+        4,
+        &BulkInputSource::Synthetic { count: 400 },
+        &aff_cfg,
+        Arc::new(Semaphore::new(2)),
+        Arc::new(s3search::metrics::Metrics::default()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rejected, Error::Invalid(_)));
+
+    let report = bulk_load_shards(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        &ht_record,
+        0,
+        16,
+        &BulkInputSource::Synthetic { count: 1600 },
+        &aff_cfg,
+        Arc::new(Semaphore::new(4)),
+        Arc::new(s3search::metrics::Metrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.total_records_loaded, 1600);
+    assert_eq!(report.shards.len(), 16);
+
+    let mut per_shard_reps = Vec::with_capacity(16);
+    let mut shard_manifest_digests = Vec::with_capacity(16);
+    for (ord, res) in report.shards.iter().enumerate() {
+        assert_eq!(res.shard_ordinal as usize, ord);
+        assert_eq!(res.records_loaded, 100);
+        let reps = res
+            .l0_centers
+            .as_ref()
+            .expect("seeded shard retains in-memory L0 representatives");
+        assert!(!reps.is_empty());
+        per_shard_reps.push(reps.clone());
+        let manifest = res.manifest.as_ref().unwrap();
+        shard_manifest_digests.push(manifest.object.sha256.clone());
+    }
+
+    let head = build_and_publish_global_read_tree_from_representatives(
+        blobs.as_ref(),
+        &ht_record.id.tenant,
+        &ht_record.id.index,
+        &ht_record.schema,
+        ht_record.effective_shards(),
+        per_shard_reps,
+        shard_manifest_digests,
+        16,
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(head.shard_count, 16);
+    let loaded = load_global_read_tree(blobs.as_ref(), &ht_record.id.tenant, &ht_record.id.index)
+        .await
+        .unwrap()
+        .expect("published GlobalReadTree");
+    assert_eq!(loaded.manifest.shard_count, 16);
+    assert!(!loaded.manifest.shard_rep_objects.is_empty());
+
+    // Incremental rebuild immediately reuses cached shard representatives when shards are clean.
+    let cached_rebuild = build_and_publish_global_read_tree(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        &ht_record.id.tenant,
+        &ht_record.id.index,
+        &ht_record.schema,
+        ht_record.effective_shards(),
+        16,
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached_rebuild.shard_count, 16);
+
+    let mut corpus: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    for shard in 0..16usize {
+        let keys: Vec<String> = (0..100usize)
+            .map(|local_i| format!("s{shard}__bulk-{:016x}-{local_i:012}", aff_cfg.seed))
+            .collect();
+        let got = dispatch_ok(
+            &api,
+            &principal,
+            "GetVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": ht_index,
+                "keys": keys,
+                "returnData": true
+            }),
+        )
+        .await;
+        for entry in got["vectors"].as_array().unwrap() {
+            let k = entry["key"].as_str().unwrap().to_owned();
+            assert_eq!(
+                shard_for_key_with_routing(&k, 16, ShardRouting::HashTag),
+                shard
+            );
+            let v: Vec<f32> = entry["data"]["float32"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            corpus.insert(k, v);
+        }
+    }
+    assert_eq!(corpus.len(), 1600);
+
+    // Prune 16 -> 4 shards via GlobalReadTree and verify >= 0.90 recall@5 across every shard.
+    for shard in 0..16usize {
+        let probe_key = format!("s{shard}__bulk-{:016x}-{:012}", aff_cfg.seed, 0usize);
+        let q_vec = corpus[&probe_key].clone();
+        let mut scored: Vec<(f32, &str)> = corpus
+            .iter()
+            .map(|(k, v)| (cosine_distance(v, &q_vec), k.as_str()))
+            .collect();
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let expected: Vec<String> = scored
+            .into_iter()
+            .take(5)
+            .map(|(_, k)| k.to_owned())
+            .collect();
+
+        let res = dispatch_ok(
+            &api,
+            &principal,
+            "QueryVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": ht_index,
+                "queryVector": { "float32": q_vec },
+                "topK": 5
+            }),
+        )
+        .await;
+        let actual: Vec<String> = res["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(actual.len(), 5);
+        let r = recall_at_k(&actual, &expected);
+        assert!(
+            r >= 0.90,
+            "pruned cluster-affinity recall@5 too low for shard {shard}: {r} (expected {expected:?}, got {actual:?})"
+        );
+    }
+
+    // O(1) GetVectors/PutVectors/DeleteVectors honor s<N>__ direct shard routing.
+    let live_key = "s3__live-appended-doc".to_owned();
+    let live_vec = unit_vector(32, 3, 99_999);
+    dispatch_ok(
+        &api,
+        &principal,
+        "PutVectors",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": ht_index,
+            "vectors": [{
+                "key": live_key,
+                "data": { "float32": live_vec },
+                "metadata": { "source": "live" }
+            }]
+        }),
+    )
+    .await;
+    let got_live = dispatch_ok(
+        &api,
+        &principal,
+        "GetVectors",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": ht_index,
+            "keys": [&live_key],
+            "returnMetadata": true
+        }),
+    )
+    .await;
+    assert_eq!(got_live["vectors"].as_array().unwrap().len(), 1);
+    dispatch_ok(
+        &api,
+        &principal,
+        "DeleteVectors",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": ht_index,
+            "keys": [&live_key]
+        }),
+    )
+    .await;
+    let after_del = dispatch_ok(
+        &api,
+        &principal,
+        "GetVectors",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": ht_index,
+            "keys": [&live_key]
+        }),
+    )
+    .await;
+    assert!(after_del["vectors"].as_array().unwrap().is_empty());
+
+    // Fvecs ClusterAffinity end-to-end.
+    let fvecs_idx = "hash-tag-fvecs-8";
+    dispatch_ok(
+        &api,
+        &principal,
+        "CreateIndex",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": fvecs_idx,
+            "dimension": 16,
+            "distanceMetric": "cosine",
+            "dataType": "float32",
+            "shard_count": 8,
+            "shard_routing": "hash_tag"
+        }),
+    )
+    .await;
+    let fvecs_record = catalog
+        .get_index(principal.tenant(), bucket, fvecs_idx)
+        .await
+        .unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let fvecs_path = dir.path().join("clustered.fvecs");
+    let mut fvecs_vectors = Vec::with_capacity(400);
+    {
+        let mut f = std::fs::File::create(&fvecs_path).unwrap();
+        for i in 0..400usize {
+            let v = unit_vector(16, i % 8, 50_000 + i);
+            f.write_all(&16_i32.to_le_bytes()).unwrap();
+            for &coord in &v {
+                f.write_all(&coord.to_le_bytes()).unwrap();
+            }
+            fvecs_vectors.push(v);
+        }
+    }
+    let fvecs_report = bulk_load_shards(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        &fvecs_record,
+        0,
+        8,
+        &BulkInputSource::Fvecs {
+            path: fvecs_path,
+            max_records: None,
+        },
+        &aff_cfg,
+        Arc::new(Semaphore::new(4)),
+        Arc::new(s3search::metrics::Metrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fvecs_report.total_records_loaded, 400);
+    let fvecs_reps: Vec<Vec<Vec<f32>>> = fvecs_report
+        .shards
+        .iter()
+        .filter_map(|s| s.l0_centers.clone())
+        .collect();
+    assert_eq!(fvecs_reps.len(), 8);
+    let fvecs_digests: Vec<String> = fvecs_report
+        .shards
+        .iter()
+        .map(|s| s.manifest.as_ref().unwrap().object.sha256.clone())
+        .collect();
+    build_and_publish_global_read_tree_from_representatives(
+        blobs.as_ref(),
+        &fvecs_record.id.tenant,
+        &fvecs_record.id.index,
+        &fvecs_record.schema,
+        fvecs_record.effective_shards(),
+        fvecs_reps,
+        fvecs_digests,
+        8,
+        2,
+    )
+    .await
+    .unwrap();
+    let fvecs_q = dispatch_ok(
+        &api,
+        &principal,
+        "QueryVectors",
+        json!({
+            "vectorBucketName": bucket,
+            "indexName": fvecs_idx,
+            "queryVector": { "float32": fvecs_vectors[11] },
+            "topK": 3
+        }),
+    )
+    .await;
+    let fvecs_hits = fvecs_q["vectors"].as_array().unwrap();
+    assert_eq!(fvecs_hits.len(), 3);
+    assert!(
+        fvecs_hits[0]["key"]
+            .as_str()
+            .unwrap()
+            .ends_with("__fvecs-000000000011"),
+        "expected self-match in top hit, got {:?}",
+        fvecs_hits
+    );
 }

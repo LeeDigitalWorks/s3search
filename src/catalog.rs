@@ -12,7 +12,7 @@ pub use s3v_catalog::{
     BucketRecord, BucketScopeFilter, Catalog, CatalogError, CatalogResult, IndexRecord,
     LISTING_TTL_MS, ListRequest, MAX_BUCKET_POLICY_BYTES, MAX_CATALOG_ITEMS,
     MAX_NON_FILTERABLE_METADATA_KEYS, MAX_PAGE_SIZE, MAX_RESOURCE_TAGS, MAX_RETIRED_PENDING,
-    MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS, Page, TagTarget, validate_bucket_name,
+    MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS, Page, ShardRouting, TagTarget, validate_bucket_name,
     validate_index_name, validate_tenant,
 };
 use s3v_catalog::{
@@ -107,6 +107,7 @@ impl MemoryCatalog {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_index_with_shards(
         &self,
         tenant: &str,
@@ -115,6 +116,7 @@ impl MemoryCatalog {
         schema: &IndexSchema,
         non_filterable_metadata_keys: Vec<String>,
         shard_count: usize,
+        shard_routing: ShardRouting,
     ) -> CatalogResult<IndexRecord> {
         validate_tenant(tenant)?;
         validate_bucket_name(bucket)?;
@@ -134,6 +136,7 @@ impl MemoryCatalog {
                 || &prior.record.schema != schema
                 || prior.record.non_filterable_metadata_keys != non_filterable_metadata_keys
                 || prior.record.shard_count() != effective_shards
+                || prior.record.shard_routing != shard_routing
             {
                 return Err(CatalogError::Conflict);
             }
@@ -164,6 +167,7 @@ impl MemoryCatalog {
                     id,
                     shard_ids,
                     shard_buckets: Vec::new(),
+                    shard_routing,
                     schema: schema.clone(),
                     created_at_ms: clock_now(self.clock.as_ref())?,
                     non_filterable_metadata_keys,
@@ -518,6 +522,7 @@ impl Catalog for MemoryCatalog {
             schema,
             non_filterable_metadata_keys,
             1,
+            ShardRouting::KeyHash,
         )
         .await
     }
@@ -537,6 +542,29 @@ impl Catalog for MemoryCatalog {
             schema,
             non_filterable_metadata_keys,
             shard_count,
+            ShardRouting::KeyHash,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn create_sharded_index_with_routing(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+        shard_routing: ShardRouting,
+    ) -> CatalogResult<IndexRecord> {
+        self.create_index_with_shards(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+            shard_routing,
         )
         .await
     }

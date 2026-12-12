@@ -61,6 +61,7 @@ pub const MAX_HIERARCHICAL_L1_CENTER_OBJECTS: usize =
 pub const MAX_HIERARCHICAL_TOTAL_PAGES: usize = MAX_TREE_PACKED_RECORD_PAGES;
 pub const MAX_L1_DELTA_SEGMENTS: usize = 16;
 pub const MAX_L1_DELTA_PAGES_PER_SEGMENT: usize = 256;
+pub const MAX_GLOBAL_TREE_SHARD_REP_OBJECTS: usize = 64;
 
 /// Layout failure categories needed by the root storage/error compatibility facade.
 ///
@@ -1045,6 +1046,7 @@ pub fn checkpoint_object_key(
 pub enum GlobalReadTreeObject {
     Manifest,
     L0Centers { page: usize },
+    ShardReps { page: usize },
 }
 
 /// Construct the mutable head pointer key for one logical index's global read tree.
@@ -1071,13 +1073,17 @@ pub fn global_read_tree_object_key(
             checkpoint_ordinal(page, MAX_HIERARCHICAL_L0_CENTER_OBJECTS)?;
             format!("l0-centers/{page}")
         }
+        GlobalReadTreeObject::ShardReps { page } => {
+            checkpoint_ordinal(page, MAX_GLOBAL_TREE_SHARD_REP_OBJECTS)?;
+            format!("shard-reps/{page}")
+        }
     };
     let key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/{tree_uuid}/{suffix}");
     checked_path(&key)?;
     Ok(key)
 }
 
-/// Validate a canonical global read tree key (`head`, `manifest`, or `l0-centers/{page}`).
+/// Validate a canonical global read tree key (`head`, `manifest`, `l0-centers/{page}`, or `shard-reps/{page}`).
 pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
     checked_path(key)?;
     let parts: Vec<_> = key.split('/').collect();
@@ -1117,6 +1123,21 @@ pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
                 && validate_resource_id(logical_index).is_ok()
                 && canonical_uuid(tree_uuid)
                 && canonical_number(page, MAX_HIERARCHICAL_L0_CENTER_OBJECTS)
+        }
+        [
+            "v1",
+            "tenants",
+            tenant,
+            "global-trees",
+            logical_index,
+            tree_uuid,
+            "shard-reps",
+            page,
+        ] => {
+            validate_resource_id(tenant).is_ok()
+                && validate_resource_id(logical_index).is_ok()
+                && canonical_uuid(tree_uuid)
+                && canonical_number(page, MAX_GLOBAL_TREE_SHARD_REP_OBJECTS)
         }
         _ => false,
     };

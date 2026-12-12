@@ -13,6 +13,7 @@ pub use object::{
     TenantBucketPoolResolver,
 };
 use s3v_commit::CommitError;
+pub use s3v_format::ShardRouting;
 use s3v_proto::{FORMAT_VERSION, IndexSchema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,6 +88,8 @@ pub struct IndexRecord {
     pub shard_ids: Vec<s3v_proto::IndexId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shard_buckets: Vec<String>,
+    #[serde(default, skip_serializing_if = "ShardRouting::is_default")]
+    pub shard_routing: ShardRouting,
     pub schema: IndexSchema,
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,6 +365,30 @@ pub trait Catalog: Send + Sync {
         } else {
             Err(CatalogError::Unsupported)
         }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn create_sharded_index_with_routing(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+        shard_routing: ShardRouting,
+    ) -> CatalogResult<IndexRecord> {
+        if shard_routing != ShardRouting::KeyHash {
+            return Err(CatalogError::Unsupported);
+        }
+        self.create_sharded_index(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+        )
+        .await
     }
     async fn put_bucket_policy(
         &self,

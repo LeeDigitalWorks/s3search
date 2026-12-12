@@ -70,9 +70,10 @@ pub(crate) use training_budget::{
 };
 pub mod bulk_loader;
 pub use bulk_loader::{
-    BulkEncoding, BulkInputSource, BulkLoadConfig, BulkLoadReport, BulkShardSeedResult,
-    DEFAULT_BULK_BATCH_SIZE, DEFAULT_BULK_PAGE_BUDGET_BYTES, DEFAULT_BULK_RESERVOIR_CAP,
-    DEFAULT_BULK_SORT_RUN_BYTES, DEFAULT_BULK_WRITER_OWNER, bulk_load_shards,
+    BulkEncoding, BulkInputSource, BulkLoadConfig, BulkLoadReport, BulkPlacement,
+    BulkShardSeedResult, DEFAULT_BULK_BATCH_SIZE, DEFAULT_BULK_PAGE_BUDGET_BYTES,
+    DEFAULT_BULK_RESERVOIR_CAP, DEFAULT_BULK_SORT_RUN_BYTES, DEFAULT_BULK_WRITER_OWNER,
+    bulk_load_shards,
 };
 mod delta_segments;
 pub mod global_read_tree;
@@ -83,7 +84,8 @@ pub(crate) mod scaled_flat;
 pub use global_read_tree::{
     DEFAULT_GLOBAL_TREE_L0_CLUSTERS, DEFAULT_GLOBAL_TREE_MULTI_ASSIGN, GlobalReadTreeHead,
     GlobalReadTreeManifest, LoadedGlobalReadTree, MAX_GLOBAL_READ_TREE_L0_CLUSTERS,
-    build_and_publish_global_read_tree, load_global_read_tree,
+    build_and_publish_global_read_tree, build_and_publish_global_read_tree_from_representatives,
+    load_global_read_tree,
 };
 #[allow(unused_imports)]
 pub(crate) use hierarchical_ivf::HierarchicalBuildConfig;

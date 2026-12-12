@@ -210,6 +210,7 @@ impl Api {
                 "distanceMetric",
                 "metadataConfiguration",
                 "shard_count",
+                "shard_routing",
             ],
         )?;
         let bucket = self.bucket_selector(input)?;
@@ -238,16 +239,22 @@ impl Api {
             }
             None => self.default_index_shards,
         };
+        let shard_routing = match optional_string(input, "shard_routing")? {
+            None | Some("key_hash") => crate::catalog::ShardRouting::KeyHash,
+            Some("hash_tag") => crate::catalog::ShardRouting::HashTag,
+            Some(_) => return Err(invalid("Unsupported shard_routing")),
+        };
         let non_filterable_keys = parse_non_filterable_metadata_keys(input)?;
-        let record = if shard_count > 1 {
+        let record = if shard_count > 1 || shard_routing != crate::catalog::ShardRouting::KeyHash {
             self.catalog
-                .create_sharded_index(
+                .create_sharded_index_with_routing(
                     tenant,
                     &bucket,
                     name,
                     &schema,
                     non_filterable_keys,
                     shard_count,
+                    shard_routing,
                 )
                 .await?
         } else {

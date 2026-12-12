@@ -773,6 +773,8 @@ struct CreateNamespaceBody {
     text_enabled: bool,
     #[serde(default)]
     shard_count: Option<usize>,
+    #[serde(default)]
+    shard_routing: Option<crate::catalog::ShardRouting>,
 }
 
 #[derive(Deserialize)]
@@ -947,6 +949,7 @@ struct WireNamespaceDescriptor<'a> {
     non_filterable_metadata_keys: &'a [String],
     lexical_search_enabled: bool,
     shard_count: usize,
+    shard_routing: crate::catalog::ShardRouting,
 }
 
 #[derive(Serialize)]
@@ -1374,6 +1377,7 @@ fn namespace_descriptor(record: &IndexRecord) -> WireNamespaceDescriptor<'_> {
         non_filterable_metadata_keys: &record.non_filterable_metadata_keys,
         lexical_search_enabled: lexical_search_enabled(),
         shard_count: record.shard_count(),
+        shard_routing: record.shard_routing,
     }
 }
 
@@ -1553,12 +1557,13 @@ async fn execute_route(
             };
             let ns_ref = namespace_ref(namespace);
             match native
-                .create_namespace_with_shards(
+                .create_namespace_with_options(
                     &principal,
                     &ns_ref,
                     &schema,
                     parsed.non_filterable_metadata_keys,
                     parsed.shard_count,
+                    parsed.shard_routing.unwrap_or_default(),
                 )
                 .await
             {

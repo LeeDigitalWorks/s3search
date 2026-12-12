@@ -1,10 +1,30 @@
 #![forbid(unsafe_code)]
 //! Deterministic logical-index shard hashing and bucket-striping helpers.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Maximum number of physical shards permitted for one sharded logical index.
 pub const MAX_LOGICAL_SHARDS: usize = 512;
+
+/// Key-to-shard routing strategy for sharded logical indexes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardRouting {
+    /// Uniform SHA-256 hash over the entire document key.
+    #[default]
+    KeyHash,
+    /// Prefix-delimited hash-tag affinity (`ht_<tag>__<key>`) or direct shard ordinal
+    /// (`s<N>__<key>`), falling back to `KeyHash`.
+    HashTag,
+}
+
+impl ShardRouting {
+    /// Returns true when the default uniform `KeyHash` routing strategy is configured.
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::KeyHash)
+    }
+}
 
 fn sha256_prefix_mod(input: &[u8], count: usize) -> usize {
     if count <= 1 {
@@ -18,6 +38,42 @@ fn sha256_prefix_mod(input: &[u8], count: usize) -> usize {
 /// Deterministically maps a document `key` to a shard ordinal in `0..shard_count`.
 pub fn shard_for_key(key: &str, shard_count: usize) -> usize {
     sha256_prefix_mod(key.as_bytes(), shard_count)
+}
+
+/// Deterministically maps raw `key` bytes to a shard ordinal in `0..shard_count`.
+pub fn shard_for_key_bytes(key: &[u8], shard_count: usize) -> usize {
+    sha256_prefix_mod(key, shard_count)
+}
+
+/// Deterministically maps `key` to a shard ordinal in `0..shard_count` using `routing`.
+pub fn shard_for_key_with_routing(key: &str, shard_count: usize, routing: ShardRouting) -> usize {
+    if shard_count <= 1 {
+        return 0;
+    }
+    match routing {
+        ShardRouting::KeyHash => shard_for_key(key, shard_count),
+        ShardRouting::HashTag => {
+            if let Some((prefix, rest)) = key.split_once("__")
+                && !rest.is_empty()
+            {
+                if let Some(num) = prefix.strip_prefix('s')
+                    && !num.is_empty()
+                    && num.bytes().all(|b| b.is_ascii_digit())
+                    && (num == "0" || !num.starts_with('0'))
+                    && let Ok(ord) = num.parse::<usize>()
+                    && ord < shard_count
+                {
+                    return ord;
+                }
+                if let Some(tag) = prefix.strip_prefix("ht_")
+                    && !tag.is_empty()
+                {
+                    return sha256_prefix_mod(tag.as_bytes(), shard_count);
+                }
+            }
+            shard_for_key(key, shard_count)
+        }
+    }
 }
 
 /// Derives a bounded 64-char hex idempotency token for per-shard conditional writes.
@@ -102,5 +158,76 @@ mod tests {
             hit[b] = true;
         }
         assert!(hit.into_iter().all(|seen| seen));
+    }
+
+    #[test]
+    fn shard_routing_hash_tag_handles_direct_ordinals_tags_and_fallbacks() {
+        for valid_key in [
+            "s0__doc",
+            "s511__bulk-00000000000007ea-000000000000",
+            "ht_cluster-42__alpha",
+        ] {
+            s3v_filter::validate_key(valid_key).expect("delimiter keys pass validate_key");
+        }
+        assert_eq!(
+            shard_for_key_with_routing("s0__doc", 1, ShardRouting::HashTag),
+            0
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s0__doc", 512, ShardRouting::HashTag),
+            0
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s511__doc", 512, ShardRouting::HashTag),
+            511
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s512__doc", 512, ShardRouting::HashTag),
+            shard_for_key("s512__doc", 512)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s01__doc", 512, ShardRouting::HashTag),
+            shard_for_key("s01__doc", 512)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s0__", 512, ShardRouting::HashTag),
+            shard_for_key("s0__", 512)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("ht_cluster-42__alpha", 64, ShardRouting::HashTag),
+            shard_for_key_with_routing("ht_cluster-42__beta", 64, ShardRouting::HashTag)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("ht_cluster-42__alpha", 64, ShardRouting::HashTag),
+            shard_for_key("cluster-42", 64)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("ht___untagged", 64, ShardRouting::HashTag),
+            shard_for_key("ht___untagged", 64)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("ht_tag__", 64, ShardRouting::HashTag),
+            shard_for_key("ht_tag__", 64)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("plain-key", 64, ShardRouting::HashTag),
+            shard_for_key("plain-key", 64)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s12__doc", 64, ShardRouting::KeyHash),
+            shard_for_key("s12__doc", 64)
+        );
+        assert_eq!(
+            shard_for_key_bytes(b"doc-bytes", 32),
+            shard_for_key("doc-bytes", 32)
+        );
+        assert_eq!(
+            serde_json::to_string(&ShardRouting::HashTag).unwrap(),
+            "\"hash_tag\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ShardRouting>("\"key_hash\"").unwrap(),
+            ShardRouting::KeyHash
+        );
     }
 }

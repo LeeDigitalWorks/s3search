@@ -18,10 +18,10 @@ const CAS_ATTEMPTS: usize = 12;
 #[cfg(test)]
 const INITIALIZATION_RESUME_GRACE: Duration = Duration::from_secs(30);
 const ACTIVATE_SHARD_CONCURRENCY: usize = 32;
-// A maximum-length record, including its map key and retirement marker, is
-// under 512 bytes. The limit leaves room for every live record to retire
-// within the 1 MiB coordination payload.
-const MAX_TENANT_RESOURCES: usize = 1024;
+// Bounds aggregate active, initializing, retiring, and deleted resources
+// per tenant (accommodating multiple 512-shard indexes), alongside a strict
+// conditional payload ceiling of `MAX_BATCH_BYTES - 16` in `ObjectCatalog::change`.
+const MAX_TENANT_RESOURCES: usize = 4096;
 
 /// Forward the dynamic application cipher without changing key or mode binding.
 /// ConditionalState never requires inspection through this supplied instance.
@@ -563,6 +563,7 @@ impl ObjectCatalog {
         Ok(self.load(&Self::key(tenant)?).await?.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_index_with_shards(
         &self,
         tenant: &str,
@@ -571,6 +572,7 @@ impl ObjectCatalog {
         schema: &IndexSchema,
         non_filterable_metadata_keys: Vec<String>,
         shard_count: usize,
+        shard_routing: ShardRouting,
     ) -> CatalogResult<IndexRecord> {
         validate_bucket_name(bucket)?;
         validate_index_name(name)?;
@@ -588,6 +590,7 @@ impl ObjectCatalog {
                         || existing.record.non_filterable_metadata_keys
                             != non_filterable_metadata_keys
                         || existing.record.shard_count() != effective_shards
+                        || existing.record.shard_routing != shard_routing
                     {
                         return Err(CatalogError::Conflict);
                     }
@@ -642,6 +645,7 @@ impl ObjectCatalog {
                     id,
                     shard_ids,
                     shard_buckets,
+                    shard_routing,
                     schema: schema.clone(),
                     created_at_ms: clock_now(self.clock.as_ref())
                         .map_err(|error| metadata_error(Box::new(error)))?,
@@ -764,7 +768,11 @@ impl ObjectCatalog {
                 Change::Unchanged(result) => return Ok(result),
             };
             state.revision = next_revision(state.revision)?;
-            let data = Bytes::from(serde_json::to_vec(&state).map_err(|_| CatalogError::Corrupt)?);
+            let encoded = serde_json::to_vec(&state).map_err(|_| CatalogError::Corrupt)?;
+            if encoded.len() > s3v_proto::MAX_BATCH_BYTES - 16 {
+                return Err(CatalogError::Capacity);
+            }
+            let data = Bytes::from(encoded);
             if self
                 .state
                 .write(&id, KIND, prior.as_ref(), data)
@@ -881,6 +889,7 @@ impl Catalog for ObjectCatalog {
             schema,
             non_filterable_metadata_keys,
             1,
+            ShardRouting::KeyHash,
         )
         .await
     }
@@ -901,6 +910,30 @@ impl Catalog for ObjectCatalog {
             schema,
             non_filterable_metadata_keys,
             shard_count,
+            ShardRouting::KeyHash,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_sharded_index_with_routing(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+        shard_routing: ShardRouting,
+    ) -> CatalogResult<IndexRecord> {
+        self.create_index_with_shards(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+            shard_routing,
         )
         .await
     }
@@ -1423,6 +1456,7 @@ mod tests {
             },
             shard_ids: Vec::new(),
             shard_buckets: Vec::new(),
+            shard_routing: ShardRouting::KeyHash,
             schema: IndexSchema {
                 version: FORMAT_VERSION,
                 dimension: 2,
@@ -1930,6 +1964,7 @@ mod tests {
             },
             shard_ids: Vec::new(),
             shard_buckets: Vec::new(),
+            shard_routing: ShardRouting::KeyHash,
             schema: IndexSchema {
                 version: FORMAT_VERSION,
                 dimension: 4,
@@ -1993,6 +2028,7 @@ mod tests {
             },
             shard_ids: Vec::new(),
             shard_buckets: Vec::new(),
+            shard_routing: ShardRouting::KeyHash,
             schema: IndexSchema {
                 version: FORMAT_VERSION,
                 dimension: 4,
@@ -2350,6 +2386,91 @@ mod tests {
                 reloaded_seen.lock().unwrap().get(&retired_shard.id.index),
                 expected_old.get(&retired_shard.id.index)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn hash_tag_routing_persists_conflicts_and_tenant_supports_multiple_512_shard_indexes() {
+        assert_eq!(MAX_TENANT_RESOURCES, 4096);
+        let legacy_json = r#"{
+            "bucket": "bucket",
+            "name": "legacy-idx",
+            "id": {"tenant": "tenant-a", "index": "idx-id"},
+            "schema": {"version": 1, "dimension": 4, "metric": "cosine"},
+            "created_at_ms": 1
+        }"#;
+        let legacy_rec: IndexRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_rec.shard_routing, ShardRouting::KeyHash);
+
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "test", None).unwrap());
+        let catalog = ObjectCatalog::new(backend.clone(), "test", None, metadata.clone()).unwrap();
+        catalog.create_bucket("tenant-a", "bucket").await.unwrap();
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let created = catalog
+            .create_sharded_index_with_routing(
+                "tenant-a",
+                "bucket",
+                "idx-ht",
+                &schema,
+                Vec::new(),
+                16,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.shard_routing, ShardRouting::HashTag);
+        assert!(matches!(
+            catalog
+                .create_sharded_index_with_routing(
+                    "tenant-a",
+                    "bucket",
+                    "idx-ht",
+                    &schema,
+                    Vec::new(),
+                    16,
+                    ShardRouting::KeyHash,
+                )
+                .await,
+            Err(CatalogError::Conflict)
+        ));
+
+        let reopened = ObjectCatalog::new(backend, "test", None, metadata).unwrap();
+        let reloaded = reopened
+            .get_index("tenant-a", "bucket", "idx-ht")
+            .await
+            .unwrap();
+        assert_eq!(reloaded.shard_routing, ShardRouting::HashTag);
+
+        // Verify MAX_TENANT_RESOURCES=4096 allows three 512-shard indexes (1,536+ resources > 1024).
+        let cap_backend = Arc::new(InMemory::new());
+        let cap_meta =
+            Arc::new(s3v_commit::ObjectMetadata::new(cap_backend.clone(), "cap", None).unwrap());
+        let cap_catalog = ObjectCatalog::new(cap_backend, "cap", None, cap_meta).unwrap();
+        cap_catalog
+            .create_bucket("tenant-512", "bucket-cap")
+            .await
+            .unwrap();
+        for n in 0..3 {
+            let rec = cap_catalog
+                .create_sharded_index_with_routing(
+                    "tenant-512",
+                    "bucket-cap",
+                    &format!("idx-512-{n}"),
+                    &schema,
+                    Vec::new(),
+                    512,
+                    ShardRouting::HashTag,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rec.shard_count(), 512);
         }
     }
 }

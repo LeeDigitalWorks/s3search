@@ -3,20 +3,21 @@ use object_store::path::Path;
 use s3v_format::layout::{
     CheckpointObject, CoordinationKind, ENVELOPE_HEADER_BYTES, GlobalReadTreeObject, LayoutError,
     MAX_ARCHIVE_FILES, MAX_BATCH_BYTES, MAX_CANONICAL_BYTES, MAX_CENTROID_BYTES,
-    MAX_CENTROID_DIR_CHUNKS, MAX_CENTROID_PAGES, MAX_CLUSTERS, MAX_HIERARCHICAL_L0_CENTER_OBJECTS,
-    MAX_HIERARCHICAL_L0_CLUSTERS, MAX_HIERARCHICAL_L1_CENTER_OBJECTS,
-    MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER, MAX_HIERARCHICAL_L1_PER_L0,
-    MAX_HIERARCHICAL_TOTAL_PAGES, MAX_L1_DELTA_PAGES_PER_SEGMENT, MAX_L1_DELTA_SEGMENTS,
-    MAX_LEXICAL_PACK_SHARDS, MAX_OBJECT_BYTES, MAX_OBJECT_KEY_BYTES, MAX_PACKED_CANONICAL_BYTES,
-    MAX_PACKED_CENTROID_BYTES, MAX_PACKED_CENTROID_PAGES, MAX_PACKED_RECORD_PAGES,
-    MAX_PLAINTEXT_OBJECT_BYTES, MAX_RECORD_DIR_CHUNKS, MAX_RECORD_PAGES, MAX_RESOURCE_ID_BYTES,
-    MAX_SCALED_CENTER_OBJECTS, MAX_SCALED_FLAT_CLUSTERS, MAX_SCALED_FLAT_PAGES, MAX_TEXT_CHUNKS,
-    MAX_TREE_CANONICAL_BYTES, MAX_TREE_PACKED_RECORD_PAGES, ScopedContext, checked_path,
-    checkpoint_object_key, checkpoint_prefix, checksum, coordination_context, decode_envelope,
-    encode_envelope, encryption_context, global_read_tree_head_key, global_read_tree_object_key,
-    scoped_retirement_path, valid_coordination_context, valid_global_read_tree_key,
-    validate_checkpoint_prefix, validate_coordination_namespace, validate_global_read_tree_key,
-    validate_index_id, validate_resource_id, wal_key,
+    MAX_CENTROID_DIR_CHUNKS, MAX_CENTROID_PAGES, MAX_CLUSTERS, MAX_GLOBAL_TREE_SHARD_REP_OBJECTS,
+    MAX_HIERARCHICAL_L0_CENTER_OBJECTS, MAX_HIERARCHICAL_L0_CLUSTERS,
+    MAX_HIERARCHICAL_L1_CENTER_OBJECTS, MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER,
+    MAX_HIERARCHICAL_L1_PER_L0, MAX_HIERARCHICAL_TOTAL_PAGES, MAX_L1_DELTA_PAGES_PER_SEGMENT,
+    MAX_L1_DELTA_SEGMENTS, MAX_LEXICAL_PACK_SHARDS, MAX_OBJECT_BYTES, MAX_OBJECT_KEY_BYTES,
+    MAX_PACKED_CANONICAL_BYTES, MAX_PACKED_CENTROID_BYTES, MAX_PACKED_CENTROID_PAGES,
+    MAX_PACKED_RECORD_PAGES, MAX_PLAINTEXT_OBJECT_BYTES, MAX_RECORD_DIR_CHUNKS, MAX_RECORD_PAGES,
+    MAX_RESOURCE_ID_BYTES, MAX_SCALED_CENTER_OBJECTS, MAX_SCALED_FLAT_CLUSTERS,
+    MAX_SCALED_FLAT_PAGES, MAX_TEXT_CHUNKS, MAX_TREE_CANONICAL_BYTES, MAX_TREE_PACKED_RECORD_PAGES,
+    ScopedContext, checked_path, checkpoint_object_key, checkpoint_prefix, checksum,
+    coordination_context, decode_envelope, encode_envelope, encryption_context,
+    global_read_tree_head_key, global_read_tree_object_key, scoped_retirement_path,
+    valid_coordination_context, valid_global_read_tree_key, validate_checkpoint_prefix,
+    validate_coordination_namespace, validate_global_read_tree_key, validate_index_id,
+    validate_resource_id, wal_key,
 };
 use s3v_proto::{IndexId, ObjectRef};
 use uuid::Uuid;
@@ -1165,12 +1166,43 @@ fn global_read_tree_keys_validate_strictly() {
         )
         .is_err()
     );
+
+    let last_rep_page = MAX_GLOBAL_TREE_SHARD_REP_OBJECTS - 1;
+    for page in [0, last_rep_page] {
+        let reps = global_read_tree_object_key(
+            "tenant-a",
+            "logical-idx",
+            uuid,
+            GlobalReadTreeObject::ShardReps { page },
+        )
+        .unwrap();
+        assert_eq!(
+            reps,
+            format!("v1/tenants/tenant-a/global-trees/logical-idx/{UUID}/shard-reps/{page}")
+        );
+        assert!(valid_global_read_tree_key(&reps));
+    }
+    assert!(
+        global_read_tree_object_key(
+            "tenant-a",
+            "logical-idx",
+            uuid,
+            GlobalReadTreeObject::ShardReps {
+                page: MAX_GLOBAL_TREE_SHARD_REP_OBJECTS,
+            },
+        )
+        .is_err()
+    );
     assert!(global_read_tree_head_key("tenant/bad", "idx").is_err());
 
     for bad_key in [
         format!("v1/tenants/tenant-a/global-trees/logical-idx/{UUID}/l0-centers/00"),
         format!(
             "v1/tenants/tenant-a/global-trees/logical-idx/{UUID}/l0-centers/{MAX_HIERARCHICAL_L0_CENTER_OBJECTS}"
+        ),
+        format!("v1/tenants/tenant-a/global-trees/logical-idx/{UUID}/shard-reps/00"),
+        format!(
+            "v1/tenants/tenant-a/global-trees/logical-idx/{UUID}/shard-reps/{MAX_GLOBAL_TREE_SHARD_REP_OBJECTS}"
         ),
         "v1/tenants/tenant-a/global-trees/logical-idx/550E8400-E29B-41D4-A716-446655440000/manifest".to_string(),
         "v1/tenants/tenant-a/global-trees/logical-idx/other".to_string(),
