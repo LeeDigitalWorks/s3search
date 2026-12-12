@@ -5,8 +5,8 @@ use super::{Api, Failure, validate_idempotency_token, write_request_identity};
 use crate::{
     Error, Result,
     catalog::{
-        Catalog, CatalogError, IndexRecord, ListRequest, MAX_NON_FILTERABLE_METADATA_KEYS,
-        validate_bucket_name, validate_index_name,
+        BucketScopeFilter, Catalog, CatalogError, IndexRecord, ListRequest,
+        MAX_NON_FILTERABLE_METADATA_KEYS, validate_bucket_name, validate_index_name,
     },
     engine::{Engine, Principal, ReadConsistency, VectorReadStage, validate_read_consistency},
     metering::{
@@ -423,6 +423,24 @@ impl NativeApi {
         max_results: usize,
         next_token: Option<&str>,
     ) -> Result<(Vec<IndexRecord>, Option<String>)> {
+        self.list_namespaces_scoped(
+            principal,
+            prefix,
+            max_results,
+            next_token,
+            BucketScopeFilter::default(),
+        )
+        .await
+    }
+
+    pub async fn list_namespaces_scoped(
+        &self,
+        principal: &Principal,
+        prefix: Option<&str>,
+        max_results: usize,
+        next_token: Option<&str>,
+        filter: BucketScopeFilter<'_>,
+    ) -> Result<(Vec<IndexRecord>, Option<String>)> {
         let _permit = self
             .api
             .operations
@@ -442,13 +460,14 @@ impl NativeApi {
         }
         let page = self
             .catalog
-            .list_buckets(
+            .list_buckets_scoped(
                 principal.tenant(),
                 ListRequest {
                     prefix,
                     max_results,
                     next_token,
                 },
+                filter,
             )
             .await
             .map_err(catalog_error)?;

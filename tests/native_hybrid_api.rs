@@ -2574,8 +2574,9 @@ async fn native_http_scoped_bearer_roles_prefixes_and_expiry_contracts() {
     .await;
     assert_eq!(status, 403);
 
-    // Multi-prefix reader must provide explicit allowed ?prefix=.
-    let (status, _, _) = send_bearer(
+    // Multi-prefix reader lists the union of allowed prefixes without ?prefix=,
+    // and rejects disjoint ?prefix= filters.
+    let (status, err, multi_unfiltered) = send_bearer(
         &client,
         addr,
         multi_prefix_tok,
@@ -2584,7 +2585,26 @@ async fn native_http_scoped_bearer_roles_prefixes_and_expiry_contracts() {
         None,
     )
     .await;
+    assert_eq!(status, 200, "multi-prefix list failed: {err:?}");
+    let multi_listed: Vec<&str> = multi_unfiltered["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ns| ns["namespace"].as_str().unwrap())
+        .collect();
+    assert_eq!(multi_listed, vec!["prod-alpha", "staging-beta"]);
+
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        multi_prefix_tok,
+        "GET",
+        "/v1/namespaces?prefix=other-",
+        None,
+    )
+    .await;
     assert_eq!(status, 403);
+
     let (status, _, multi_list) = send_bearer(
         &client,
         addr,
@@ -2597,6 +2617,363 @@ async fn native_http_scoped_bearer_roles_prefixes_and_expiry_contracts() {
     assert_eq!(status, 200);
     assert_eq!(multi_list["namespaces"].as_array().unwrap().len(), 1);
     assert_eq!(multi_list["namespaces"][0]["namespace"], "staging-beta");
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_granular_bearer_actions_exact_namespaces_and_scoped_pagination() {
+    use s3search::auth::BearerAction;
+
+    let tenant = "granular-bearer-tenant";
+    let (api, base_verifier) = setup_api(tenant).await;
+    let admin_tok = "s3s_live_gadmin_secret_admin_0001";
+    let exact_tok = "s3s_live_gexact_secret_exact_0002";
+    let query_tok = "s3s_live_gquery_secret_query_0003";
+    let upsert_tok = "s3s_live_gupsert_secret_upsert_0004";
+    let nscreate_tok = "s3s_live_gnscreate_secret_create_0005";
+    let multi_list_tok = "s3s_live_gmulti_secret_multi_0006";
+    let alt_list_tok = "s3s_live_galt_secret_alt_0007";
+
+    let mut exact_cred = BearerCredential::new("gexact".into(), exact_tok.into(), tenant.into());
+    exact_cred.namespaces = vec!["prod".into()];
+
+    let mut query_cred = BearerCredential::new("gquery".into(), query_tok.into(), tenant.into());
+    query_cred.actions = Some(vec![BearerAction::Query]);
+    query_cred.namespaces = vec!["prod".into()];
+
+    let mut upsert_cred = BearerCredential::new("gupsert".into(), upsert_tok.into(), tenant.into());
+    upsert_cred.actions = Some(vec![BearerAction::Upsert]);
+    upsert_cred.namespaces = vec!["prod".into()];
+
+    let mut nscreate_cred =
+        BearerCredential::new("gnscreate".into(), nscreate_tok.into(), tenant.into());
+    nscreate_cred.actions = Some(vec![BearerAction::NamespaceCreate]);
+    nscreate_cred.namespace_prefixes = vec!["dyn-".into()];
+
+    let mut multi_list_cred =
+        BearerCredential::new("gmulti".into(), multi_list_tok.into(), tenant.into());
+    multi_list_cred.actions = Some(vec![BearerAction::NamespaceList]);
+    multi_list_cred.namespaces = vec!["exact-a".into()];
+    multi_list_cred.namespace_prefixes = vec!["prod-".into(), "staging-".into()];
+
+    let mut alt_list_cred =
+        BearerCredential::new("galt".into(), alt_list_tok.into(), tenant.into());
+    alt_list_cred.actions = Some(vec![BearerAction::NamespaceList]);
+    alt_list_cred.namespaces = vec!["exact-a".into()];
+    alt_list_cred.namespace_prefixes = vec!["prod-".into()];
+
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new("gadmin".into(), admin_tok.into(), tenant.into()),
+                exact_cred,
+                query_cred,
+                upsert_cred,
+                nscreate_cred,
+                multi_list_cred,
+                alt_list_cred,
+            ])
+            .unwrap(),
+    );
+
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    let ns_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" }
+    }))
+    .unwrap();
+    for ns in [
+        "prod",
+        "prod-1",
+        "prod-2",
+        "prod-billing",
+        "exact-a",
+        "exact-a-extra",
+        "staging-1",
+        "other-1",
+    ] {
+        let (status, err, _) = send_bearer(
+            &client,
+            addr,
+            admin_tok,
+            "PUT",
+            &format!("/v1/namespaces/{ns}"),
+            Some(&ns_body),
+        )
+        .await;
+        assert_eq!(status, 201, "create {ns}: {err:?}");
+    }
+
+    // 1. Exact namespace allowlist prevents prefix bleed into "prod-billing" or "prod-1".
+    let (status, _, exact_list) =
+        send_bearer(&client, addr, exact_tok, "GET", "/v1/namespaces", None).await;
+    assert_eq!(status, 200);
+    let exact_names: Vec<&str> = exact_list["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ns| ns["namespace"].as_str().unwrap())
+        .collect();
+    assert_eq!(exact_names, vec!["prod"]);
+
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        exact_tok,
+        "GET",
+        "/v1/namespaces/prod-billing",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    // 2. Upsert-only token writes documents/memories/supersede but is denied delete, query, and admin.
+    let upsert_doc = serde_json::to_vec(&json!({
+        "documents": [{ "key": "doc-1", "vector": [1.0, 0.0], "metadata": { "k": "v" } }]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        upsert_tok,
+        "POST",
+        "/v1/namespaces/prod/documents",
+        Some(&upsert_doc),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert doc failed: {err:?}");
+
+    let upsert_mem = serde_json::to_vec(&json!({
+        "memories": [{
+            "id": "mem-1",
+            "kind": "pinned",
+            "text": "hello",
+            "vector": [1.0, 0.0],
+            "agent_id": "assistant",
+            "user_id": "u-1",
+            "created_at_ms": 1000,
+            "valid_at_ms": 1000
+        }]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        upsert_tok,
+        "POST",
+        "/v1/namespaces/prod/memories",
+        Some(&upsert_mem),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert mem failed: {err:?}");
+
+    let supersede_mem = serde_json::to_vec(&json!({
+        "target_id": "mem-1",
+        "invalidated_at_ms": 2000,
+        "replacement": {
+            "id": "mem-2",
+            "kind": "pinned",
+            "text": "hello-v2",
+            "vector": [1.0, 0.0],
+            "agent_id": "assistant",
+            "user_id": "u-1",
+            "created_at_ms": 2000,
+            "valid_at_ms": 2000
+        }
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        upsert_tok,
+        "POST",
+        "/v1/namespaces/prod/memories:supersede",
+        Some(&supersede_mem),
+    )
+    .await;
+    assert_eq!(status, 200, "supersede mem failed: {err:?}");
+
+    let del_docs = serde_json::to_vec(&json!({ "keys": ["doc-1"] })).unwrap();
+    let del_mems = serde_json::to_vec(&json!({ "ids": ["mem-2"] })).unwrap();
+    let query_body =
+        serde_json::to_vec(&json!({ "mode": "vector", "vector": [1.0, 0.0], "top_k": 5 })).unwrap();
+    for (method, path, payload) in [
+        (
+            "POST",
+            "/v1/namespaces/prod/documents:delete",
+            Some(del_docs.as_slice()),
+        ),
+        (
+            "POST",
+            "/v1/namespaces/prod/memories:delete",
+            Some(del_mems.as_slice()),
+        ),
+        (
+            "POST",
+            "/v1/namespaces/prod/query",
+            Some(query_body.as_slice()),
+        ),
+        ("PUT", "/v1/namespaces/prod", Some(ns_body.as_slice())),
+    ] {
+        let (status, err, _) = send_bearer(&client, addr, upsert_tok, method, path, payload).await;
+        assert_eq!(status, 403, "upsert-only must deny {method} {path}");
+        assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    }
+
+    // 3. Query-only token executes query, queries, and memories:recall, but is denied list/read/fetch/write.
+    let batch_query = serde_json::to_vec(&json!({
+        "queries": [{ "mode": "vector", "vector": [1.0, 0.0], "top_k": 5 }]
+    }))
+    .unwrap();
+    let recall_body = serde_json::to_vec(&json!({
+        "agent_id": "assistant",
+        "user_id": "u-1",
+        "query_vector": [1.0, 0.0],
+        "top_k": 5,
+        "as_of_ms": 3000
+    }))
+    .unwrap();
+    let (status, err, qresp) = send_bearer(
+        &client,
+        addr,
+        query_tok,
+        "POST",
+        "/v1/namespaces/prod/query",
+        Some(&query_body),
+    )
+    .await;
+    assert_eq!(status, 200, "query failed: {err:?}");
+    assert_eq!(qresp["hits"][0]["key"], "doc-1");
+
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        query_tok,
+        "POST",
+        "/v1/namespaces/prod/queries",
+        Some(&batch_query),
+    )
+    .await;
+    assert_eq!(status, 200, "batch query failed: {err:?}");
+
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        query_tok,
+        "POST",
+        "/v1/namespaces/prod/memories:recall",
+        Some(&recall_body),
+    )
+    .await;
+    assert_eq!(status, 200, "recall failed: {err:?}");
+
+    let fetch_body = serde_json::to_vec(&json!({ "keys": ["doc-1"] })).unwrap();
+    for (method, path, payload) in [
+        ("GET", "/v1/namespaces", None),
+        ("GET", "/v1/namespaces/prod", None),
+        (
+            "POST",
+            "/v1/namespaces/prod/documents:fetch",
+            Some(fetch_body.as_slice()),
+        ),
+        (
+            "POST",
+            "/v1/namespaces/prod/documents",
+            Some(upsert_doc.as_slice()),
+        ),
+        (
+            "POST",
+            "/v1/namespaces/prod/documents:delete",
+            Some(del_docs.as_slice()),
+        ),
+    ] {
+        let (status, err, _) = send_bearer(&client, addr, query_tok, method, path, payload).await;
+        assert_eq!(status, 403, "query-only must deny {method} {path}");
+        assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+    }
+
+    // 4. namespace:create token can create matching namespace but cannot delete or query it.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        nscreate_tok,
+        "PUT",
+        "/v1/namespaces/dyn-new",
+        Some(&ns_body),
+    )
+    .await;
+    assert_eq!(status, 201, "namespace:create failed: {err:?}");
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        nscreate_tok,
+        "DELETE",
+        "/v1/namespaces/dyn-new",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // 5. Multi-prefix + exact-namespace union pagination walks max_results=1 cleanly without leaks
+    //    and binds continuation tokens to the caller's scope & prefix.
+    let mut collected = Vec::new();
+    let mut next_token: Option<String> = None;
+    let mut first_token: Option<String> = None;
+    loop {
+        let target = match &next_token {
+            Some(tok) => format!("/v1/namespaces?max_results=1&next_token={tok}"),
+            None => "/v1/namespaces?max_results=1".to_string(),
+        };
+        let (status, err, page) =
+            send_bearer(&client, addr, multi_list_tok, "GET", &target, None).await;
+        assert_eq!(status, 200, "paginated list failed: {err:?}");
+        for item in page["namespaces"].as_array().unwrap() {
+            collected.push(item["namespace"].as_str().unwrap().to_owned());
+        }
+        next_token = page["next_token"].as_str().map(str::to_owned);
+        if first_token.is_none() {
+            first_token = next_token.clone();
+        }
+        if next_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        collected,
+        vec!["exact-a", "prod-1", "prod-2", "prod-billing", "staging-1",]
+    );
+
+    let tok = first_token.expect("multi-page list emitted a next_token");
+    // Replaying next_token with another bearer scope fails closed.
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        alt_list_tok,
+        "GET",
+        &format!("/v1/namespaces?max_results=1&next_token={tok}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+    // Replaying next_token with a narrower ?prefix= also fails closed.
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        multi_list_tok,
+        "GET",
+        &format!("/v1/namespaces?prefix=prod-&max_results=1&next_token={tok}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
 
     server.shutdown().await.unwrap();
 }

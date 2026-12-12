@@ -227,6 +227,15 @@ impl Catalog for ObjectCatalog {
         adapt(self.inner.list_buckets(tenant, request)).await
     }
 
+    async fn list_buckets_scoped(
+        &self,
+        tenant: &str,
+        request: ListRequest<'_>,
+        filter: crate::catalog::BucketScopeFilter<'_>,
+    ) -> CatalogResult<Page<BucketRecord>> {
+        adapt(self.inner.list_buckets_scoped(tenant, request, filter)).await
+    }
+
     async fn create_index(
         &self,
         tenant: &str,

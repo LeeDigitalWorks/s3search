@@ -7,7 +7,7 @@ use crate::{
     api::{
         Api, MAX_PUT_VECTORS_BODY_BYTES, StrictValue, admission_response,
         auth::{
-            BearerRole, SigV4Verifier, SignedRequest, decode_percent_utf8,
+            BearerAction, BearerScope, SigV4Verifier, SignedRequest, decode_percent_utf8,
             is_native_documents_upsert_path,
         },
         fifo_put_trace,
@@ -359,7 +359,7 @@ async fn dispatch_inner(
             };
             authenticated
         };
-        let mut route = match parse_native_route(&parts.method, &parts.uri, state.native_limits) {
+        let route = match parse_native_route(&parts.method, &parts.uri, state.native_limits) {
             Ok(route) => route,
             Err(failure) => {
                 return failure_with_id(
@@ -371,7 +371,7 @@ async fn dispatch_inner(
             }
         };
         if let Some(scope) = &authenticated.scope {
-            if !scope.allows_role(route.required_bearer_role()) {
+            if !scope.allows_action(route.required_bearer_action()) {
                 return failure_with_id(
                     403,
                     "AccessDeniedException",
@@ -388,16 +388,16 @@ async fn dispatch_inner(
                         &request_id,
                     );
                 }
-            } else if let NativeRoute::ListNamespaces { prefix, .. } = &mut route {
-                let Ok(resolved_prefix) = scope.resolve_list_prefix(prefix.as_deref()) else {
-                    return failure_with_id(
-                        403,
-                        "AccessDeniedException",
-                        "credential scope denies this namespace",
-                        &request_id,
-                    );
-                };
-                *prefix = resolved_prefix;
+            } else if let NativeRoute::ListNamespaces { prefix, .. } = &route
+                && let Some(requested) = prefix.as_deref()
+                && !scope.can_match_prefix(requested)
+            {
+                return failure_with_id(
+                    403,
+                    "AccessDeniedException",
+                    "credential scope denies this namespace",
+                    &request_id,
+                );
             }
         }
         if state.read_only && !route.is_read_only() {
@@ -457,6 +457,7 @@ async fn dispatch_inner(
         let result = Box::pin(execute_route(
             native,
             principal,
+            authenticated.scope.as_ref(),
             route,
             &body,
             idempotency_key,
@@ -513,21 +514,20 @@ impl NativeRoute {
         )
     }
 
-    fn required_bearer_role(&self) -> BearerRole {
+    fn required_bearer_action(&self) -> BearerAction {
         match self {
-            Self::ListNamespaces { .. }
-            | Self::GetNamespace(_)
-            | Self::FetchDocuments(_)
-            | Self::QueryNamespace(_)
-            | Self::QueryBatchNamespace(_)
-            | Self::RecallMemories(_)
-            | Self::FetchMemories(_) => BearerRole::Read,
-            Self::UpsertDocuments(_)
-            | Self::DeleteDocuments(_)
-            | Self::UpsertMemories(_)
-            | Self::SupersedeMemory(_)
-            | Self::DeleteMemories(_) => BearerRole::Write,
-            Self::CreateNamespace(_) | Self::DeleteNamespace(_) => BearerRole::Admin,
+            Self::ListNamespaces { .. } => BearerAction::NamespaceList,
+            Self::GetNamespace(_) => BearerAction::NamespaceRead,
+            Self::CreateNamespace(_) => BearerAction::NamespaceCreate,
+            Self::DeleteNamespace(_) => BearerAction::NamespaceDelete,
+            Self::QueryNamespace(_) | Self::QueryBatchNamespace(_) | Self::RecallMemories(_) => {
+                BearerAction::Query
+            }
+            Self::FetchDocuments(_) | Self::FetchMemories(_) => BearerAction::Fetch,
+            Self::UpsertDocuments(_) | Self::UpsertMemories(_) | Self::SupersedeMemory(_) => {
+                BearerAction::Upsert
+            }
+            Self::DeleteDocuments(_) | Self::DeleteMemories(_) => BearerAction::Delete,
         }
     }
 
@@ -1499,6 +1499,7 @@ fn ok_response<T: Serialize>(status: u16, body: &T, request_id: String) -> WireR
 async fn execute_route(
     native: NativeApi,
     principal: Principal,
+    bearer_scope: Option<&BearerScope>,
     route: NativeRoute,
     body: &[u8],
     idempotency_key: Option<&str>,
@@ -1516,12 +1517,16 @@ async fn execute_route(
                     request_id,
                 );
             }
+            let scope_filter = bearer_scope
+                .map(BearerScope::bucket_scope_filter)
+                .unwrap_or_default();
             match native
-                .list_namespaces(
+                .list_namespaces_scoped(
                     &principal,
                     prefix.as_deref(),
                     max_results,
                     next_token.as_deref(),
+                    scope_filter,
                 )
                 .await
             {

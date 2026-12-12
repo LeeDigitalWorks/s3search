@@ -723,3 +723,175 @@ fn reload_bearer_credentials_clears_last_token_and_sigv4_only_preserves_bearer_r
         Some(AuthError::Unauthenticated)
     );
 }
+
+#[test]
+fn granular_bearer_actions_and_exact_namespaces_validation_contracts() {
+    let base_sigv4 = serde_json::json!([{
+        "access_key": "SYNTHSIGV4A1",
+        "secret_key": "secret-sigv4-value-001",
+        "tenant": "tenant-a"
+    }]);
+
+    // 1. actions-only without role defaults role to Admin and grants only those actions.
+    let query_only_json = serde_json::json!({
+        "format_version": 1,
+        "credentials": base_sigv4,
+        "bearer_credentials": [{
+            "id": "bq1",
+            "token": "s3s_live_bq1_secret_value_0001",
+            "tenant": "tenant-a",
+            "actions": ["query", "namespace:read"],
+            "namespaces": ["prod", "staging-app"],
+            "namespace_prefixes": ["logs-"]
+        }]
+    })
+    .to_string();
+    let verifier = SigV4Verifier::from_json("us-east-1".into(), query_only_json.as_bytes())
+        .expect("valid granular bearer config");
+    let auth = verifier
+        .verify_native_bearer(&[(
+            "authorization".to_owned(),
+            "Bearer s3s_live_bq1_secret_value_0001".to_owned(),
+        )])
+        .expect("granular token authenticates");
+    let scope = auth.scope.expect("bearer scope populated");
+    assert!(scope.allows_action(BearerAction::Query));
+    assert!(scope.allows_action(BearerAction::NamespaceRead));
+    assert!(!scope.allows_action(BearerAction::Fetch));
+    assert!(!scope.allows_action(BearerAction::NamespaceList));
+    assert!(!scope.allows_action(BearerAction::Upsert));
+    assert!(!scope.allows_role(BearerRole::Read));
+
+    // Exact namespaces allow exact match and reject prefix lookalikes unless covered by prefixes.
+    for (ns, expected) in [
+        ("prod", true),
+        ("prod-billing", false),
+        ("pro", false),
+        ("staging-app", true),
+        ("staging-app-2", false),
+        ("logs-2026", true),
+        ("other", false),
+    ] {
+        assert_eq!(
+            scope.allows_namespace(ns),
+            expected,
+            "allows_namespace mismatch for {ns}"
+        );
+    }
+
+    // can_match_prefix table across exact + prefix rules.
+    for (prefix, expected) in [
+        ("p", true),
+        ("prod", true),
+        ("prod-billing", false),
+        ("logs", true),
+        ("logs-2026", true),
+        ("other", false),
+    ] {
+        assert_eq!(
+            scope.can_match_prefix(prefix),
+            expected,
+            "can_match_prefix mismatch for {prefix}"
+        );
+    }
+
+    // 2. Role + narrowing actions succeeds; role escalation or malformed fields fail closed.
+    let valid_narrow = serde_json::json!({
+        "format_version": 1,
+        "credentials": base_sigv4,
+        "bearer_credentials": [{
+            "id": "bn1",
+            "token": "s3s_live_bn1_secret_value_0001",
+            "tenant": "tenant-a",
+            "role": "write",
+            "actions": ["upsert"]
+        }]
+    })
+    .to_string();
+    assert!(SigV4Verifier::from_json("us-east-1".into(), valid_narrow.as_bytes()).is_ok());
+
+    let max_namespaces: Vec<String> = (0..MAX_BEARER_NAMESPACES)
+        .map(|i| format!("ns-{i:03}"))
+        .collect();
+    let max_ok = serde_json::json!({
+        "format_version": 1,
+        "credentials": base_sigv4,
+        "bearer_credentials": [{
+            "id": "bmax",
+            "token": "s3s_live_bmax_secret_value_0001",
+            "tenant": "tenant-a",
+            "namespaces": max_namespaces
+        }]
+    })
+    .to_string();
+    assert!(SigV4Verifier::from_json("us-east-1".into(), max_ok.as_bytes()).is_ok());
+
+    let too_many_namespaces: Vec<String> = (0..=MAX_BEARER_NAMESPACES)
+        .map(|i| format!("ns-{i:03}"))
+        .collect();
+    let invalid_cases = [
+        (
+            "empty actions",
+            serde_json::json!({ "role": "read", "actions": [] }),
+        ),
+        (
+            "duplicate actions",
+            serde_json::json!({ "actions": ["query", "query"] }),
+        ),
+        (
+            "role read escalating to delete",
+            serde_json::json!({ "role": "read", "actions": ["delete"] }),
+        ),
+        (
+            "role write escalating to namespace:create",
+            serde_json::json!({ "role": "write", "actions": ["namespace:create"] }),
+        ),
+        (
+            "duplicate exact namespaces",
+            serde_json::json!({ "namespaces": ["prod", "prod"] }),
+        ),
+        (
+            "too short exact namespace",
+            serde_json::json!({ "namespaces": ["ab"] }),
+        ),
+        (
+            "uppercase exact namespace",
+            serde_json::json!({ "namespaces": ["PROD"] }),
+        ),
+        (
+            "underscore in exact namespace",
+            serde_json::json!({ "namespaces": ["bad_ns"] }),
+        ),
+        (
+            "leading hyphen exact namespace",
+            serde_json::json!({ "namespaces": ["-prod"] }),
+        ),
+        (
+            "too many exact namespaces",
+            serde_json::json!({ "namespaces": too_many_namespaces }),
+        ),
+    ];
+
+    for (name, extra) in invalid_cases {
+        let mut entry = serde_json::json!({
+            "id": "bad1",
+            "token": "s3s_live_bad1_secret_value_0001",
+            "tenant": "tenant-a",
+        });
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let doc = serde_json::json!({
+            "format_version": 1,
+            "credentials": base_sigv4,
+            "bearer_credentials": [entry]
+        })
+        .to_string();
+        assert_eq!(
+            SigV4Verifier::from_json("us-east-1".into(), doc.as_bytes()).err(),
+            Some(AuthError::InvalidConfiguration),
+            "expected InvalidConfiguration for case '{name}'"
+        );
+    }
+}

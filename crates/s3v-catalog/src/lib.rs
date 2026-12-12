@@ -151,6 +151,23 @@ impl Default for ListRequest<'_> {
         }
     }
 }
+/// Scope filter constraining bucket/namespace listing to exact names and/or prefixes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BucketScopeFilter<'a> {
+    pub exact: &'a [String],
+    pub prefixes: &'a [String],
+}
+impl BucketScopeFilter<'_> {
+    pub fn is_unrestricted(&self) -> bool {
+        self.exact.is_empty() && self.prefixes.is_empty()
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        self.is_unrestricted()
+            || self.exact.iter().any(|allowed| allowed == name)
+            || self.prefixes.iter().any(|prefix| name.starts_with(prefix))
+    }
+}
 
 /// Only the index-head operations required by catalog lifecycle orchestration.
 /// The composition root retains service-specific history, quota and recovery APIs.
@@ -290,6 +307,18 @@ pub trait Catalog: Send + Sync {
         tenant: &str,
         request: ListRequest<'_>,
     ) -> CatalogResult<Page<BucketRecord>>;
+    async fn list_buckets_scoped(
+        &self,
+        tenant: &str,
+        request: ListRequest<'_>,
+        filter: BucketScopeFilter<'_>,
+    ) -> CatalogResult<Page<BucketRecord>> {
+        if filter.is_unrestricted() {
+            self.list_buckets(tenant, request).await
+        } else {
+            Err(CatalogError::Unsupported)
+        }
+    }
     /// Production initializes engine metadata and visible catalog entry atomically.
     async fn create_index(
         &self,
@@ -525,6 +554,32 @@ pub fn retired_scope(namespace: &str, tenant: &str, prefix: &str) -> [u8; 32] {
     Sha256::digest(
         serde_json::to_vec(&(namespace, tenant, "retired_pending", 1u8, prefix))
             .expect("scope serializes"),
+    )
+    .into()
+}
+#[doc(hidden)]
+pub fn scoped_bucket_list_scope(
+    namespace: &str,
+    tenant: &str,
+    prefix: &str,
+    filter: BucketScopeFilter<'_>,
+) -> [u8; 32] {
+    if filter.is_unrestricted() {
+        return scope(namespace, tenant, None, prefix);
+    }
+    let exact_sorted: BTreeSet<&str> = filter.exact.iter().map(String::as_str).collect();
+    let prefixes_sorted: BTreeSet<&str> = filter.prefixes.iter().map(String::as_str).collect();
+    Sha256::digest(
+        serde_json::to_vec(&(
+            namespace,
+            tenant,
+            "scoped_buckets",
+            1u8,
+            prefix,
+            exact_sorted,
+            prefixes_sorted,
+        ))
+        .expect("scope serializes"),
     )
     .into()
 }

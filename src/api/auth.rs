@@ -17,6 +17,7 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_BEARER_NAMESPACE_PREFIXES: usize = 32;
+pub const MAX_BEARER_NAMESPACES: usize = 64;
 pub const MAX_BEARER_PREFIX_BYTES: usize = 64;
 const MAX_DERIVED_KEYS: usize = 256;
 type HmacSha256 = Hmac<Sha256>;
@@ -50,6 +51,26 @@ pub struct SessionCredential {
     pub session_token: String,
     pub tenant: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BearerAction {
+    #[serde(rename = "namespace:list")]
+    NamespaceList,
+    #[serde(rename = "namespace:read")]
+    NamespaceRead,
+    #[serde(rename = "namespace:create")]
+    NamespaceCreate,
+    #[serde(rename = "namespace:delete")]
+    NamespaceDelete,
+    #[serde(rename = "query")]
+    Query,
+    #[serde(rename = "fetch")]
+    Fetch,
+    #[serde(rename = "upsert")]
+    Upsert,
+    #[serde(rename = "delete")]
+    Delete,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BearerRole {
@@ -60,6 +81,35 @@ pub enum BearerRole {
 }
 
 impl BearerRole {
+    pub const fn actions(self) -> &'static [BearerAction] {
+        use BearerAction as A;
+        match self {
+            Self::Read => &[A::NamespaceList, A::NamespaceRead, A::Query, A::Fetch],
+            Self::Write => &[
+                A::NamespaceList,
+                A::NamespaceRead,
+                A::Query,
+                A::Fetch,
+                A::Upsert,
+                A::Delete,
+            ],
+            Self::Admin => &[
+                A::NamespaceList,
+                A::NamespaceRead,
+                A::NamespaceCreate,
+                A::NamespaceDelete,
+                A::Query,
+                A::Fetch,
+                A::Upsert,
+                A::Delete,
+            ],
+        }
+    }
+
+    pub fn permits_action(self, action: BearerAction) -> bool {
+        self.actions().contains(&action)
+    }
+
     pub fn permits(self, required: Self) -> bool {
         match self {
             Self::Admin => true,
@@ -72,32 +122,65 @@ impl BearerRole {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BearerScope {
     pub role: BearerRole,
+    pub actions: Option<BTreeSet<BearerAction>>,
+    pub namespaces: Vec<String>,
     pub namespace_prefixes: Vec<String>,
 }
 
 impl BearerScope {
+    pub fn allows_action(&self, required: BearerAction) -> bool {
+        match &self.actions {
+            Some(allowed) => allowed.contains(&required),
+            None => self.role.permits_action(required),
+        }
+    }
+
     pub fn allows_role(&self, required: BearerRole) -> bool {
-        self.role.permits(required)
+        required
+            .actions()
+            .iter()
+            .all(|action| self.allows_action(*action))
+    }
+
+    pub fn is_namespace_restricted(&self) -> bool {
+        !self.namespaces.is_empty() || !self.namespace_prefixes.is_empty()
     }
 
     pub fn allows_namespace(&self, namespace: &str) -> bool {
-        self.namespace_prefixes.is_empty()
+        !self.is_namespace_restricted()
+            || self.namespaces.iter().any(|allowed| allowed == namespace)
             || self
                 .namespace_prefixes
                 .iter()
                 .any(|prefix| namespace.starts_with(prefix))
     }
 
+    pub fn can_match_prefix(&self, requested: &str) -> bool {
+        !self.is_namespace_restricted()
+            || self.namespaces.iter().any(|ns| ns.starts_with(requested))
+            || self
+                .namespace_prefixes
+                .iter()
+                .any(|prefix| requested.starts_with(prefix) || prefix.starts_with(requested))
+    }
+
+    pub fn bucket_scope_filter(&self) -> crate::catalog::BucketScopeFilter<'_> {
+        crate::catalog::BucketScopeFilter {
+            exact: &self.namespaces,
+            prefixes: &self.namespace_prefixes,
+        }
+    }
+
     pub fn resolve_list_prefix(
         &self,
         requested: Option<&str>,
     ) -> Result<Option<String>, AuthError> {
-        if self.namespace_prefixes.is_empty() {
+        if !self.is_namespace_restricted() {
             return Ok(requested.map(str::to_owned));
         }
         match requested {
-            Some(prefix) if self.allows_namespace(prefix) => Ok(Some(prefix.to_owned())),
-            None if self.namespace_prefixes.len() == 1 => {
+            Some(prefix) if self.can_match_prefix(prefix) => Ok(Some(prefix.to_owned())),
+            None if self.namespaces.is_empty() && self.namespace_prefixes.len() == 1 => {
                 Ok(Some(self.namespace_prefixes[0].clone()))
             }
             _ => Err(AuthError::Unauthenticated),
@@ -111,6 +194,8 @@ pub struct BearerCredential {
     pub token: String,
     pub tenant: String,
     pub role: BearerRole,
+    pub actions: Option<Vec<BearerAction>>,
+    pub namespaces: Vec<String>,
     pub namespace_prefixes: Vec<String>,
     pub expires_at_ms: Option<u64>,
 }
@@ -122,6 +207,8 @@ impl BearerCredential {
             token,
             tenant,
             role: BearerRole::Admin,
+            actions: None,
+            namespaces: Vec::new(),
             namespace_prefixes: Vec::new(),
             expires_at_ms: None,
         }
@@ -148,6 +235,10 @@ struct WireBearerCredential {
     #[serde(default)]
     role: BearerRole,
     #[serde(default)]
+    actions: Option<Vec<BearerAction>>,
+    #[serde(default)]
+    namespaces: Vec<String>,
+    #[serde(default)]
     namespace_prefixes: Vec<String>,
     #[serde(default)]
     expires_at_ms: Option<u64>,
@@ -160,6 +251,8 @@ impl WireBearerCredential {
             token: self.token,
             tenant: self.tenant,
             role: self.role,
+            actions: self.actions,
+            namespaces: self.namespaces,
             namespace_prefixes: self.namespace_prefixes,
             expires_at_ms: self.expires_at_ms,
         }
@@ -207,6 +300,8 @@ struct BearerBinding {
     token: Zeroizing<String>,
     tenant: String,
     role: BearerRole,
+    actions: Option<Vec<BearerAction>>,
+    namespaces: Vec<String>,
     namespace_prefixes: Vec<String>,
     expires_at_ms: Option<u64>,
 }
@@ -221,9 +316,29 @@ impl BearerBinding {
             || !(16..=512).contains(&self.token.len())
             || !self.token.bytes().all(|b| (33..=126).contains(&b))
             || extract_structured_bearer_id(&self.token) != Some(self.id.as_str())
+            || self.namespaces.len() > MAX_BEARER_NAMESPACES
             || self.namespace_prefixes.len() > MAX_BEARER_NAMESPACE_PREFIXES
         {
             return Err(AuthError::InvalidConfiguration);
+        }
+        if let Some(actions) = &self.actions {
+            if actions.is_empty() {
+                return Err(AuthError::InvalidConfiguration);
+            }
+            let mut seen_actions = BTreeSet::new();
+            for action in actions {
+                if !self.role.permits_action(*action) || !seen_actions.insert(*action) {
+                    return Err(AuthError::InvalidConfiguration);
+                }
+            }
+        }
+        let mut seen_namespaces = BTreeSet::new();
+        for ns in &self.namespaces {
+            if crate::catalog::validate_bucket_name(ns).is_err()
+                || !seen_namespaces.insert(ns.as_str())
+            {
+                return Err(AuthError::InvalidConfiguration);
+            }
         }
         let mut seen_prefixes = BTreeSet::new();
         for prefix in &self.namespace_prefixes {
@@ -244,6 +359,8 @@ impl BearerBinding {
         self.id.len()
             + self.tenant.len()
             + self.token.len()
+            + self.actions.as_ref().map_or(0, |a| a.len() * 16)
+            + self.namespaces.iter().map(String::len).sum::<usize>()
             + self
                 .namespace_prefixes
                 .iter()
@@ -254,6 +371,11 @@ impl BearerBinding {
     fn to_scope(&self) -> BearerScope {
         BearerScope {
             role: self.role,
+            actions: self
+                .actions
+                .as_ref()
+                .map(|actions| actions.iter().copied().collect()),
+            namespaces: self.namespaces.clone(),
             namespace_prefixes: self.namespace_prefixes.clone(),
         }
     }
@@ -468,6 +590,8 @@ impl SigV4Verifier {
                 token: Zeroizing::new(credential.token),
                 tenant: credential.tenant,
                 role: credential.role,
+                actions: credential.actions,
+                namespaces: credential.namespaces,
                 namespace_prefixes: credential.namespace_prefixes,
                 expires_at_ms: credential.expires_at_ms,
             })

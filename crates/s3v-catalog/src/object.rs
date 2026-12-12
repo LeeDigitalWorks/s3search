@@ -830,15 +830,27 @@ impl Catalog for ObjectCatalog {
         tenant: &str,
         request: ListRequest<'_>,
     ) -> CatalogResult<Page<BucketRecord>> {
+        self.list_buckets_scoped(tenant, request, BucketScopeFilter::default())
+            .await
+    }
+
+    async fn list_buckets_scoped(
+        &self,
+        tenant: &str,
+        request: ListRequest<'_>,
+        filter: BucketScopeFilter<'_>,
+    ) -> CatalogResult<Page<BucketRecord>> {
         list_valid(request, false)?;
         let state = self.read(tenant).await?;
+        let hash = scoped_bucket_list_scope(&self.namespace, tenant, request.prefix, filter);
         state.page(
             state
                 .buckets
                 .iter()
+                .filter(|(name, _)| filter.matches(name))
                 .map(|(name, b)| (name.as_str(), &b.record)),
             request,
-            &scope(&self.namespace, tenant, None, request.prefix),
+            &hash,
             self.clock.as_ref(),
         )
     }

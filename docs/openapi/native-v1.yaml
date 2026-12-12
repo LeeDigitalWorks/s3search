@@ -779,10 +779,15 @@ components:
         Scoped or static bearer token (`Authorization: Bearer <token>`) enabled only when
         `S3SEARCH_NATIVE_BEARER_TOKENS_FILE` (`0600` JSON) is configured on `s3search-native-api`.
         Supports structured prefix-indexed keys (`s3s_live_<id>_<secret>` / `s3s_test_<id>_<secret>`)
-        with `role` (`read`, `write`, `admin`), optional `namespace_prefixes`, and optional
-        `expires_at_ms`. Missing `Authorization` headers or invalid/expired/revoked Bearer tokens
-        fail with `401 Unauthorized` and `WWW-Authenticate: Bearer`; valid tokens denied by role,
-        namespace prefix, policy, or read-only listener constraints fail with `403 AccessDeniedException`.
+        with `role` presets (`read`, `write`, `admin`), optional explicit `actions`
+        (`namespace:list`, `namespace:read`, `namespace:create`, `namespace:delete`,
+        `query`, `fetch`, `upsert`, `delete`), optional exact `namespaces` allowlist,
+        optional `namespace_prefixes`, and optional `expires_at_ms`. `GET /v1/namespaces`
+        returns only namespaces permitted by `namespaces` and `namespace_prefixes`. Missing
+        `Authorization` headers or invalid/expired/revoked Bearer tokens fail with
+        `401 Unauthorized` and `WWW-Authenticate: Bearer`; valid tokens denied by action,
+        role, namespace scope, policy, or read-only listener constraints fail with
+        `403 AccessDeniedException`.
   parameters:
     NamespacePath:
       name: namespace

@@ -9,16 +9,17 @@ use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 pub use object::ObjectCatalog;
 pub use s3v_catalog::{
-    BucketRecord, Catalog, CatalogError, CatalogResult, IndexRecord, LISTING_TTL_MS, ListRequest,
-    MAX_BUCKET_POLICY_BYTES, MAX_CATALOG_ITEMS, MAX_NON_FILTERABLE_METADATA_KEYS, MAX_PAGE_SIZE,
-    MAX_RESOURCE_TAGS, MAX_RETIRED_PENDING, MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS, Page,
-    TagTarget, validate_bucket_name, validate_index_name, validate_tenant,
+    BucketRecord, BucketScopeFilter, Catalog, CatalogError, CatalogResult, IndexRecord,
+    LISTING_TTL_MS, ListRequest, MAX_BUCKET_POLICY_BYTES, MAX_CATALOG_ITEMS,
+    MAX_NON_FILTERABLE_METADATA_KEYS, MAX_PAGE_SIZE, MAX_RESOURCE_TAGS, MAX_RETIRED_PENDING,
+    MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS, Page, TagTarget, validate_bucket_name,
+    validate_index_name, validate_tenant,
 };
 use s3v_catalog::{
     apply_tags, check_drained, expected_id, list_valid, next_revision, remove_tags, resume,
-    retired_scope, schema_valid, scope, secret, token, uuid_valid, validate_bucket_policy,
-    validate_non_filterable_metadata_keys, validate_shard_count, validate_tag_keys,
-    validate_tag_target, validate_tags,
+    retired_scope, schema_valid, scope, scoped_bucket_list_scope, secret, token, uuid_valid,
+    validate_bucket_policy, validate_non_filterable_metadata_keys, validate_shard_count,
+    validate_tag_keys, validate_tag_target, validate_tags,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -452,18 +453,28 @@ impl Catalog for MemoryCatalog {
         tenant: &str,
         request: ListRequest<'_>,
     ) -> CatalogResult<Page<BucketRecord>> {
+        self.list_buckets_scoped(tenant, request, BucketScopeFilter::default())
+            .await
+    }
+    async fn list_buckets_scoped(
+        &self,
+        tenant: &str,
+        request: ListRequest<'_>,
+        filter: BucketScopeFilter<'_>,
+    ) -> CatalogResult<Page<BucketRecord>> {
         validate_tenant(tenant)?;
         list_valid(request, false)?;
         let states = self.state.lock().await;
         let empty = TenantState::default();
         let state = states.get(tenant).unwrap_or(&empty);
-        let hash = scope("memory", tenant, None, request.prefix);
+        let hash = scoped_bucket_list_scope("memory", tenant, request.prefix, filter);
         let after = resume(&self.key, state.revision, &hash, request.next_token)?;
         let mut items: Vec<_> = state
             .buckets
             .values()
             .filter(|r| {
-                r.name.starts_with(request.prefix)
+                filter.matches(&r.name)
+                    && r.name.starts_with(request.prefix)
                     && after.as_ref().is_none_or(|after| r.name > *after)
             })
             .take(request.max_results + 1)
