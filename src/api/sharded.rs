@@ -225,6 +225,21 @@ pub(super) async fn resolve_global_tree_routes(
     Ok(Some(routed))
 }
 
+pub(super) fn sharded_per_shard_rerank(
+    global_rerank: usize,
+    probed_shards: usize,
+    top_k: usize,
+) -> Option<usize> {
+    if probed_shards <= 2 || global_rerank == 0 {
+        return None;
+    }
+    Some(
+        (global_rerank.saturating_mul(2) / probed_shards)
+            .max(top_k.saturating_mul(2))
+            .min(global_rerank),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_shards(
     engine: &Engine,
@@ -241,18 +256,27 @@ async fn probe_vector_shards(
     u64,
 )> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
+    let per_shard_rerank = if filter.is_none() {
+        sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k)
+    } else {
+        None
+    };
     let mut stream = futures::stream::iter(targets.into_iter().map(|shard_id| async move {
         let mut local_stage = VectorReadStage::default();
-        let (result, records) = engine
-            .query_vector_documents(
-                principal,
-                &shard_id,
-                vector,
-                top_k,
-                filter,
-                &mut local_stage,
-            )
-            .await?;
+        let query_fut = engine.query_vector_documents(
+            principal,
+            &shard_id,
+            vector,
+            top_k,
+            filter,
+            &mut local_stage,
+        );
+        let (result, records) = match per_shard_rerank {
+            Some(rerank) => {
+                s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+            }
+            None => query_fut.await?,
+        };
         Ok::<_, Error>((result.hits, records, local_stage))
     }))
     .buffer_unordered(shard_op_fanout(engine));
@@ -538,11 +562,21 @@ async fn probe_vector_snapshots(
     u64,
 )> {
     let target_len = targets.len();
+    let per_shard_rerank = if filter.is_none() {
+        sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
+    } else {
+        None
+    };
     let mut stream = futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| async move {
         let mut stage = VectorReadStage::default();
-        let (result, records) = engine
-            .query_vector_documents_on_snapshot(&shard_id, cut, vector, top_k, filter, &mut stage)
-            .await?;
+        let query_fut = engine
+            .query_vector_documents_on_snapshot(&shard_id, cut, vector, top_k, filter, &mut stage);
+        let (result, records) = match per_shard_rerank {
+            Some(rerank) => {
+                s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+            }
+            None => query_fut.await?,
+        };
         Ok::<_, Error>((result.hits, records))
     }))
     .buffer_unordered(shard_cpu_fanout(engine));
@@ -1309,5 +1343,59 @@ mod tests {
         .await
         .expect("16-shard snapshot selection must succeed with max_operations = 1");
         assert_eq!(selected.len(), 16);
+    }
+
+    #[test]
+    fn sharded_per_shard_rerank_scales_above_two_shards() {
+        struct RerankCase {
+            global_rerank: usize,
+            probed_shards: usize,
+            top_k: usize,
+            expected: Option<usize>,
+        }
+        let cases = [
+            RerankCase {
+                global_rerank: 128,
+                probed_shards: 1,
+                top_k: 10,
+                expected: None,
+            },
+            RerankCase {
+                global_rerank: 128,
+                probed_shards: 2,
+                top_k: 10,
+                expected: None,
+            },
+            RerankCase {
+                global_rerank: 128,
+                probed_shards: 4,
+                top_k: 10,
+                expected: Some(64),
+            },
+            RerankCase {
+                global_rerank: 128,
+                probed_shards: 8,
+                top_k: 10,
+                expected: Some(32),
+            },
+            RerankCase {
+                global_rerank: 128,
+                probed_shards: 16,
+                top_k: 10,
+                expected: Some(20),
+            },
+            RerankCase {
+                global_rerank: 128,
+                probed_shards: 8,
+                top_k: 50,
+                expected: Some(100),
+            },
+        ];
+        for case in &cases {
+            assert_eq!(
+                sharded_per_shard_rerank(case.global_rerank, case.probed_shards, case.top_k),
+                case.expected
+            );
+        }
     }
 }

@@ -20,12 +20,24 @@ tokio::task_local! {
     static HIERARCHICAL_L0_PROBES: usize;
 }
 
+tokio::task_local! {
+    static COMPACT_RERANK_OVERRIDE: usize;
+}
+
 /// Scope an explicit hierarchical `L0` probe count for `search_centroid_snapshot*` calls.
 pub async fn with_hierarchical_l0_probes<F>(l0_probes: usize, future: F) -> F::Output
 where
     F: std::future::Future,
 {
     HIERARCHICAL_L0_PROBES.scope(l0_probes, future).await
+}
+
+/// Scope an explicit unfiltered `compact_rerank` limit for hierarchical snapshot searches.
+pub async fn with_compact_rerank_override<F>(rerank: usize, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    COMPACT_RERANK_OVERRIDE.scope(rerank, future).await
 }
 
 fn active_l0_probes(explicit: Option<usize>) -> usize {
@@ -141,16 +153,24 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             s3v_index::Encoding::OneBit => 512,
             s3v_index::Encoding::RaBitQ => 128,
         };
+        let base_rerank = if request.filter.is_none() {
+            COMPACT_RERANK_OVERRIDE
+                .try_with(|v| *v)
+                .ok()
+                .or(compact_rerank)
+        } else {
+            compact_rerank
+        };
         let rerank_limit = if request.filter.is_some() {
             Some(
-                compact_rerank
+                base_rerank
                     .unwrap_or(default_rerank)
                     .max(request.top_k.saturating_mul(4))
                     .min(max_candidates)
                     .max(request.top_k),
             )
         } else {
-            compact_rerank
+            base_rerank
         };
         let (mut best_hits, mut best_records) = compact_search::search_compact_pages_timed(
             blobs,

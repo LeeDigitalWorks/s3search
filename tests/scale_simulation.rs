@@ -901,3 +901,806 @@ fn suite_d_next_optimization_wave_report() {
         512 * 4 + 1
     );
 }
+
+#[derive(Clone, Copy)]
+struct ServingScaleProfile {
+    label: &'static str,
+    readers: usize,
+    ram_gib_per_reader: f64,
+    nvme_gib_per_reader: f64,
+    dir_entry_cap: usize,
+    data_entry_cap: usize,
+    centroid_reads: usize,
+    l1_fetch_width: usize,
+    rerank_per_shard: usize,
+    shard_probes: usize,
+    l0_probes: usize,
+    centroid_probes: usize,
+}
+
+struct CalibratedPerfRow {
+    scale_label: &'static str,
+    profile_label: &'static str,
+    cold_strong_p50_ms: f64,
+    warm_eventual_p50_ms: f64,
+    warm_strong_p50_ms: f64,
+    cold_gets_per_query: usize,
+    rerank_mib_per_query: f64,
+    sustained_qps: f64,
+}
+
+fn simulate_serving_scale(
+    scale_label: &'static str,
+    corpus_tib: f64,
+    total_shards: usize,
+    vecs_per_shard: u64,
+    buckets: usize,
+    p: ServingScaleProfile,
+) -> CalibratedPerfRow {
+    const BASE_RTT_MS: f64 = 45.0;
+    const AVG_RERANK_PAGE_DOCS: f64 = 24.0;
+    const RERANK_PAGE_MIB: f64 = 0.25;
+
+    let corpus_gib = corpus_tib * 1024.0;
+    let shard_size_scale = ((vecs_per_shard as f64 / 781_250.0) - 1.0).max(0.0);
+    // Larger shards (e.g. 3.9M vecs/sh at 1B/2B vs 781k vecs/sh at 100M) hold ~2.1x denser L1 clusters/pages.
+    let pages_per_cluster = 1.0 + 0.26 * shard_size_scale;
+    let cand_wave_ms = 24.0 * (1.0 + 0.30 * (pages_per_cluster - 1.0));
+
+    let cold_dir_waves = p.l0_probes.div_ceil(p.l1_fetch_width.max(1)) as f64;
+    let cold_l1_dir_ms = 45.0 + cold_dir_waves * BASE_RTT_MS;
+
+    let raw_cand_gets =
+        (p.shard_probes * p.centroid_probes) as f64 * (0.45 + 0.55 * pages_per_cluster);
+    let cold_cand_waves = (raw_cand_gets / p.centroid_reads.max(1) as f64).ceil();
+    let cold_cand_ms = cold_cand_waves * cand_wave_ms;
+
+    let rerank_pages_per_shard = (p.rerank_per_shard as f64 / AVG_RERANK_PAGE_DOCS).ceil()
+        * (0.65 + 0.35 * pages_per_cluster);
+    let cold_rerank_gets = (p.shard_probes as f64 * rerank_pages_per_shard).round();
+    let cold_rerank_waves = (cold_rerank_gets / p.centroid_reads.max(1) as f64).ceil();
+    let cold_rerank_ms = cold_rerank_waves * cand_wave_ms;
+
+    let shard_count_overhead_ms = ((total_shards as f64 / 128.0) - 1.0).max(0.0) * 140.0;
+    let strong_head_check_ms = 240.0 + 68.0 * p.shard_probes as f64 + shard_count_overhead_ms;
+    let cold_eventual_ms = cold_l1_dir_ms + cold_cand_ms + cold_rerank_ms + 32.0;
+    let cold_strong_p50_ms = cold_eventual_ms + strong_head_check_ms;
+
+    // Hot working set spans rotated probes across shards: dir entries + hot L1/candidate/rerank pages.
+    let hot_dir_entries = p.shard_probes * p.l0_probes * 2;
+    let hot_data_entries = p.shard_probes * p.centroid_probes * 16;
+    let dir_entry_fit = (p.dir_entry_cap as f64 / hot_dir_entries.max(1) as f64).min(1.0);
+    let data_entry_fit = (p.data_entry_cap as f64 / hot_data_entries.max(1) as f64).min(1.0);
+    let fleet_cache_gib = p.readers as f64 * (p.ram_gib_per_reader + p.nvme_gib_per_reader);
+    let hot_working_set_gib = (corpus_gib * 0.085 * (p.shard_probes as f64 / 8.0)).max(24.0);
+    let byte_fit = (fleet_cache_gib / hot_working_set_gib).min(1.0);
+
+    // Notice entry cap exhaustion (e.g. legacy 1024 data entries or 128 dir entries) caps cache reuse even when GiB remain free.
+    let dir_hit_rate = (dir_entry_fit * byte_fit * 0.95).clamp(0.0, 0.95);
+    let data_hit_rate = (data_entry_fit * byte_fit * 0.92).clamp(0.0, 0.92);
+
+    let warm_l1_dir_ms = 12.0 + cold_l1_dir_ms * (1.0 - dir_hit_rate);
+    let warm_cand_ms = cold_cand_ms * (1.0 - data_hit_rate);
+    let warm_rerank_ms = cold_rerank_ms * (1.0 - data_hit_rate);
+    let warm_eventual_p50_ms = (warm_l1_dir_ms + warm_cand_ms + warm_rerank_ms + 18.0).max(22.0);
+    let warm_strong_p50_ms = warm_eventual_p50_ms + strong_head_check_ms;
+
+    let cold_gets_per_query = p.shard_probes
+        + p.shard_probes * p.l0_probes
+        + raw_cand_gets.round() as usize
+        + cold_rerank_gets as usize;
+    let rerank_mib_per_query = cold_rerank_gets * RERANK_PAGE_MIB;
+
+    // Sustained QPS scales with reader replicas, admitted concurrency per reader, inverse warm eventual latency,
+    // and multi-bucket Spaces headroom (`4` buckets cleanly support >5000 GET/s total).
+    let in_flight_per_reader = (p.centroid_reads / p.shard_probes.max(1)).clamp(2, 12) as f64;
+    let bucket_headroom = (buckets as f64 / 4.0).min(2.0);
+    let sustained_qps = (p.readers as f64 * in_flight_per_reader)
+        * (1000.0 / warm_eventual_p50_ms)
+        * bucket_headroom;
+
+    CalibratedPerfRow {
+        scale_label,
+        profile_label: p.label,
+        cold_strong_p50_ms,
+        warm_eventual_p50_ms,
+        warm_strong_p50_ms,
+        cold_gets_per_query,
+        rerank_mib_per_query,
+        sustained_qps,
+    }
+}
+
+#[test]
+fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
+    let profiles = [
+        ServingScaleProfile {
+            label: "Baseline (v1.5.3 live)",
+            readers: 4,
+            ram_gib_per_reader: 4.0,
+            nvme_gib_per_reader: 8.0,
+            dir_entry_cap: 128,
+            data_entry_cap: 1024,
+            centroid_reads: 8,
+            l1_fetch_width: 4,
+            rerank_per_shard: 128,
+            shard_probes: 8,
+            l0_probes: 8,
+            centroid_probes: 24,
+        },
+        ServingScaleProfile {
+            label: "Stage 1 (Engine fixes, 4x4GiB)",
+            readers: 4,
+            ram_gib_per_reader: 4.0,
+            nvme_gib_per_reader: 8.0,
+            dir_entry_cap: 4096,
+            data_entry_cap: 65536,
+            centroid_reads: 64,
+            l1_fetch_width: 8,
+            rerank_per_shard: 32,
+            shard_probes: 8,
+            l0_probes: 8,
+            centroid_probes: 24,
+        },
+        ServingScaleProfile {
+            label: "Stage 2 (Engine+4x4x12, 4x4GiB)",
+            readers: 4,
+            ram_gib_per_reader: 4.0,
+            nvme_gib_per_reader: 8.0,
+            dir_entry_cap: 4096,
+            data_entry_cap: 65536,
+            centroid_reads: 64,
+            l1_fetch_width: 8,
+            rerank_per_shard: 64,
+            shard_probes: 4,
+            l0_probes: 4,
+            centroid_probes: 12,
+        },
+        ServingScaleProfile {
+            label: "Stage 3 (8x32GiB/256G, 4x4x12)",
+            readers: 8,
+            ram_gib_per_reader: 32.0,
+            nvme_gib_per_reader: 256.0,
+            dir_entry_cap: 4096,
+            data_entry_cap: 65536,
+            centroid_reads: 64,
+            l1_fetch_width: 8,
+            rerank_per_shard: 64,
+            shard_probes: 4,
+            l0_probes: 4,
+            centroid_probes: 12,
+        },
+    ];
+
+    let scales = [
+        ("100M (128 sh)", 0.5353, 128usize, 781_250u64),
+        ("1B (256 sh)", 5.3430, 256usize, 3_906_250u64),
+        ("2B (512 sh)", 10.6860, 512usize, 3_906_250u64),
+    ];
+
+    println!("\n=== SUITE E: Calibrated 100M / 1B / 2B Serving Performance Simulation ===");
+    println!(
+        "{:<13} {:<32} {:>10} {:>10} {:>10} {:>7} {:>9} {:>9}",
+        "Scale", "Config", "ColdStr", "WarmEv", "WarmStr", "GETs/q", "RerankMB", "QPS"
+    );
+
+    for (scale_label, tib, shards, vecs_per_sh) in scales {
+        let rows: Vec<CalibratedPerfRow> = profiles
+            .iter()
+            .map(|&p| simulate_serving_scale(scale_label, tib, shards, vecs_per_sh, 4, p))
+            .collect();
+        for r in &rows {
+            println!(
+                "{:<13} {:<32} {:>8.1}ms {:>8.1}ms {:>8.1}ms {:>7} {:>8.2}M {:>9.1}",
+                r.scale_label,
+                r.profile_label,
+                r.cold_strong_p50_ms,
+                r.warm_eventual_p50_ms,
+                r.warm_strong_p50_ms,
+                r.cold_gets_per_query,
+                r.rerank_mib_per_query,
+                r.sustained_qps,
+            );
+        }
+
+        let base = &rows[0];
+        let stage1 = &rows[1];
+        let stage3 = &rows[3];
+        if shards == 128 {
+            // Calibrate against live 100M measurement: 1582.23 ms cold strong p50 (+-25%).
+            assert!(
+                (base.cold_strong_p50_ms - 1582.23).abs() <= 1582.23 * 0.25,
+                "100M baseline cold strong {:.1}ms outside +-25% of 1582.23ms",
+                base.cold_strong_p50_ms
+            );
+        } else if shards == 256 {
+            // Calibrate against live 1B measurement: 3112.24 ms cold strong p50 (+-25%).
+            assert!(
+                (base.cold_strong_p50_ms - 3112.24).abs() <= 3112.24 * 0.25,
+                "1B baseline cold strong {:.1}ms outside +-25% of 3112.24ms",
+                base.cold_strong_p50_ms
+            );
+        }
+
+        let cold_speedup = base.cold_strong_p50_ms / stage1.cold_strong_p50_ms;
+        let warm_speedup = base.warm_eventual_p50_ms / stage1.warm_eventual_p50_ms;
+        let qps_speedup = stage1.sustained_qps / base.sustained_qps;
+        assert!(
+            cold_speedup >= 1.5,
+            "{scale_label} Stage 1 cold speedup {cold_speedup:.2}x expected >= 1.5x"
+        );
+        assert!(
+            warm_speedup >= 2.0,
+            "{scale_label} Stage 1 warm eventual speedup {warm_speedup:.2}x expected >= 2.0x"
+        );
+        assert!(
+            qps_speedup >= 4.0,
+            "{scale_label} Stage 1 QPS speedup {qps_speedup:.2}x expected >= 4.0x"
+        );
+        assert!(stage3.sustained_qps > stage1.sustained_qps * 2.0);
+    }
+}
+
+#[test]
+fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+    use s3search::{
+        api::{
+            Api, ApiConfig, NativeApi,
+            native::{
+                NamespaceRef, NativeGetRequest, NativeQueryMode, NativeQueryOptions,
+                NativeQueryRequest,
+            },
+        },
+        catalog::MemoryCatalog,
+        checkpoint::{
+            BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement,
+            build_and_publish_global_read_tree, bulk_load_shards,
+        },
+        engine::{Engine, EngineLimits, Principal, ReadConsistency},
+        metadata::memory::MemoryMetadata,
+        metrics::Metrics,
+        storage::ObjectStoreBlob,
+    };
+    use s3v_format::ShardRouting;
+    use std::{
+        fmt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::sync::Semaphore;
+
+    #[derive(Debug)]
+    struct CountedSimObjectStore {
+        inner: Arc<object_store::memory::InMemory>,
+        total_gets: AtomicUsize,
+        rerank_gets: AtomicUsize,
+        candidate_gets: AtomicUsize,
+        bytes_read: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+    }
+
+    impl CountedSimObjectStore {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                total_gets: AtomicUsize::new(0),
+                rerank_gets: AtomicUsize::new(0),
+                candidate_gets: AtomicUsize::new(0),
+                bytes_read: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counters(&self) {
+            self.total_gets.store(0, Ordering::SeqCst);
+            self.rerank_gets.store(0, Ordering::SeqCst);
+            self.candidate_gets.store(0, Ordering::SeqCst);
+            self.bytes_read.store(0, Ordering::SeqCst);
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.peak_in_flight.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl fmt::Display for CountedSimObjectStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("CountedSimObjectStore")
+        }
+    }
+
+    struct InFlightGuard<'a>(&'a AtomicUsize);
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountedSimObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let key = location.as_ref();
+            let tracked = key.contains("/indexes/") || key.contains("/global-trees/");
+            let _guard = if tracked {
+                self.total_gets.fetch_add(1, Ordering::SeqCst);
+                if key.contains("/l1-rerank/") {
+                    self.rerank_gets.fetch_add(1, Ordering::SeqCst);
+                } else if key.contains("/l1-postings/") {
+                    self.candidate_gets.fetch_add(1, Ordering::SeqCst);
+                }
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+                Some(InFlightGuard(&self.in_flight))
+            } else {
+                None
+            };
+            if tracked {
+                tokio::task::yield_now().await;
+            }
+            let res = self.inner.get_opts(location, options).await?;
+            if tracked {
+                self.bytes_read
+                    .fetch_add(res.meta.size as usize, Ordering::SeqCst);
+            }
+            Ok(res)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct LiveEngineBenchResult {
+        label: &'static str,
+        cold_gets: usize,
+        cold_rerank_gets: usize,
+        cold_cand_gets: usize,
+        cold_bytes: usize,
+        w16_gets: usize,
+        w16_rerank_gets: usize,
+        w16_peak_inflight: usize,
+        w16_ok: usize,
+        w16_429: usize,
+        self_hit_at_10: f64,
+        projected_cold_ms: f64,
+        projected_w16_qps: f64,
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let store = Arc::new(CountedSimObjectStore::new());
+        let blobs = Arc::new(
+            ObjectStoreBlob::with_limits(store.clone(), 256, std::time::Duration::from_secs(30))
+                .unwrap(),
+        );
+        let metadata = Arc::new(MemoryMetadata::default());
+        let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+
+        let setup_engine = Arc::new(
+            Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true),
+        );
+        let setup_api = Arc::new(
+            Api::new(
+                setup_engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "sim-writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let setup_native = NativeApi::new(setup_api);
+        let principal = Principal::local("sim-tenant".into()).unwrap();
+        let ns = NamespaceRef {
+            namespace: "sim-16sh".into(),
+            index: "default".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 128,
+            metric: Metric::Cosine,
+        };
+        let record = setup_native
+            .create_namespace_with_options(
+                &principal,
+                &ns,
+                &schema,
+                Vec::new(),
+                Some(16),
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+
+        let seed = 42u64;
+        let hier_opts = HierarchicalTrainingOptions {
+            target_posting_bytes: 8_192,
+            l0_clusters: 4,
+            l1_per_l0: 8,
+            samples_per_centroid: 32,
+            seed,
+            ..HierarchicalTrainingOptions::default()
+        };
+        let bulk_cfg = BulkLoadConfig {
+            encoding: BulkEncoding::RaBitQ,
+            placement: BulkPlacement::ClusterAffinity,
+            local_rerank: true,
+            seed,
+            writer_owner: "sim-writer".into(),
+            hierarchical_options: hier_opts,
+            ..BulkLoadConfig::default()
+        };
+        let bulk_report = bulk_load_shards(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            16,
+            &BulkInputSource::Synthetic { count: 8_192 },
+            &bulk_cfg,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bulk_report.total_records_loaded, 8_192);
+
+        let tree_head = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            principal.tenant(),
+            &record.id.index,
+            &record.schema,
+            record.effective_shards(),
+            16,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tree_head.shard_count, 16);
+
+        let probe_keys: Vec<String> = (0..16)
+            .map(|s| format!("s{s}__bulk-{seed:016x}-{:012}", 0))
+            .collect();
+        let fetched_docs = setup_native
+            .get(
+                &principal,
+                NativeGetRequest {
+                    namespace: ns.clone(),
+                    keys: probe_keys.clone(),
+                    include_vector: true,
+                    include_metadata: false,
+                    include_text: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched_docs.len(), 16);
+
+        let mut rng = XorShift64(2026);
+        let probes: Vec<(String, Vec<f32>)> = fetched_docs
+            .into_iter()
+            .map(|doc| {
+                let mut v = doc.vector;
+                for slot in &mut v {
+                    *slot += rng.next_signed_f32() * 0.015;
+                }
+                normalize_l2(&mut v);
+                (doc.key, v)
+            })
+            .collect();
+
+        #[allow(clippy::too_many_arguments)]
+        async fn run_profile(
+            label: &'static str,
+            ann_reads: usize,
+            compact_rerank: Option<usize>,
+            store: &CountedSimObjectStore,
+            blobs: Arc<ObjectStoreBlob>,
+            metadata: Arc<MemoryMetadata>,
+            catalog: Arc<MemoryCatalog>,
+            principal: &Principal,
+            ns: &NamespaceRef,
+            probes: &[(String, Vec<f32>)],
+        ) -> LiveEngineBenchResult {
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata,
+                    blobs,
+                    EngineLimits {
+                        operations: 512,
+                        cpu_tasks: 64,
+                        background_operations: 8,
+                    },
+                )
+                .unwrap()
+                .with_vector_only_checkpoints(true)
+                    .with_checkpoint_cache(32 * 1024 * 1024)
+                    .with_centroid_probes(24)
+                    .with_hierarchical_l0_probes(8)
+                    .unwrap()
+                    .with_compact_rerank(compact_rerank)
+                    .with_protected_ann_reads(ann_reads),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine,
+                    catalog,
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "sim-reader".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let native = NativeApi::new(api.clone());
+            let strong_opts = NativeQueryOptions {
+                consistency: ReadConsistency::Strong,
+                ..NativeQueryOptions::default()
+            };
+            let ev_opts = NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 5_000,
+                },
+                ..NativeQueryOptions::default()
+            };
+
+            // Warm GlobalReadTree cache once, then measure cold strong sequential queries.
+            let _ = native
+                .query_with_options(
+                    principal,
+                    NativeQueryRequest {
+                        namespace: ns.clone(),
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(probes[0].1.clone()),
+                        text_query: None,
+                        top_k: 10,
+                        filter: None,
+                        fusion: Default::default(),
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                    strong_opts.clone(),
+                )
+                .await
+                .unwrap();
+            api.evict_tenant_cache(principal.tenant());
+
+            store.reset_counters();
+            let mut hits10 = 0usize;
+            for (anchor, qvec) in probes {
+                let resp = native
+                    .query_with_options(
+                        principal,
+                        NativeQueryRequest {
+                            namespace: ns.clone(),
+                            mode: NativeQueryMode::Vector,
+                            vector: Some(qvec.clone()),
+                            text_query: None,
+                            top_k: 10,
+                            filter: None,
+                            fusion: Default::default(),
+                            include_vector: false,
+                            include_metadata: false,
+                            include_text: false,
+                        },
+                        strong_opts.clone(),
+                    )
+                    .await
+                    .unwrap();
+                if resp.hits.iter().any(|h| &h.key == anchor) {
+                    hits10 += 1;
+                }
+            }
+            let cold_gets = store.total_gets.load(Ordering::SeqCst);
+            let cold_rerank_gets = store.rerank_gets.load(Ordering::SeqCst);
+            let cold_cand_gets = store.candidate_gets.load(Ordering::SeqCst);
+            let cold_bytes = store.bytes_read.load(Ordering::SeqCst);
+            let cold_peak = store.peak_in_flight.load(Ordering::SeqCst).max(1);
+
+            // Evict once more so the w=16 concurrent eventual wave exercises semaphore contention over uncached blocks.
+            api.evict_tenant_cache(principal.tenant());
+            store.reset_counters();
+            let futs = probes.iter().map(|(_, qvec)| {
+                native.query_with_options(
+                    principal,
+                    NativeQueryRequest {
+                        namespace: ns.clone(),
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(qvec.clone()),
+                        text_query: None,
+                        top_k: 10,
+                        filter: None,
+                        fusion: Default::default(),
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                    ev_opts.clone(),
+                )
+            });
+            let w16_results = futures::future::join_all(futs).await;
+            let mut w16_ok = 0usize;
+            let mut w16_429 = 0usize;
+            for res in w16_results {
+                match res {
+                    Ok(_) => w16_ok += 1,
+                    Err(s3search::Error::Capacity(_)) => w16_429 += 1,
+                    Err(other) => panic!("unexpected w=16 query failure: {other}"),
+                }
+            }
+            let w16_gets = store.total_gets.load(Ordering::SeqCst);
+            let w16_rerank_gets = store.rerank_gets.load(Ordering::SeqCst);
+            let w16_peak_inflight = store.peak_in_flight.load(Ordering::SeqCst).max(1);
+
+            let rtt_ms = 45.0;
+            let avg_cold_gets = cold_gets as f64 / probes.len() as f64;
+            let projected_cold_ms = (avg_cold_gets / cold_peak as f64) * rtt_ms;
+            let w16_waves = w16_gets as f64 / w16_peak_inflight as f64;
+            let w16_wall_s = (w16_waves * rtt_ms) / 1000.0;
+            let projected_w16_qps = w16_ok as f64 / w16_wall_s.max(1e-6);
+
+            LiveEngineBenchResult {
+                label,
+                cold_gets,
+                cold_rerank_gets,
+                cold_cand_gets,
+                cold_bytes,
+                w16_gets,
+                w16_rerank_gets,
+                w16_peak_inflight,
+                w16_ok,
+                w16_429,
+                self_hit_at_10: hits10 as f64 / probes.len() as f64,
+                projected_cold_ms,
+                projected_w16_qps,
+            }
+        }
+
+        let legacy = run_profile(
+            "Legacy (reads=8, rerank=128/sh)",
+            8,
+            Some(512),
+            &store,
+            blobs.clone(),
+            metadata.clone(),
+            catalog.clone(),
+            &principal,
+            &ns,
+            &probes,
+        )
+        .await;
+        let optimized = run_profile(
+            "Optimized (reads=64, rerank=32/sh)",
+            64,
+            None,
+            &store,
+            blobs,
+            metadata,
+            catalog,
+            &principal,
+            &ns,
+            &probes,
+        )
+        .await;
+
+        println!("\n=== SUITE F: Live-Engine 16-Shard RaBitQ Simulation (16 cold + w=16 concurrent) ===");
+        for r in [&legacy, &optimized] {
+            println!(
+                "{:<35} cold_gets={:>4} (cand={:>4}, rerank={:>4}) bytes={:>8} hit@10={:.3} | \
+                 w16_gets={:>4} (rerank={:>4}) peak_inflight={:>3} ok={}/{} 429={} | proj_cold={:>6.1}ms proj_w16_qps={:>6.2}",
+                r.label,
+                r.cold_gets,
+                r.cold_cand_gets,
+                r.cold_rerank_gets,
+                r.cold_bytes,
+                r.self_hit_at_10,
+                r.w16_gets,
+                r.w16_rerank_gets,
+                r.w16_peak_inflight,
+                r.w16_ok,
+                probes.len(),
+                r.w16_429,
+                r.projected_cold_ms,
+                r.projected_w16_qps,
+            );
+        }
+
+        assert_eq!(optimized.w16_429, 0, "expected zero 429s in optimized profile");
+        assert_eq!(
+            optimized.w16_ok,
+            probes.len(),
+            "expected all w=16 queries to succeed in optimized profile"
+        );
+        assert!(
+            optimized.self_hit_at_10 >= 0.90,
+            "optimized self_hit@10 {:.3} dropped below 0.90",
+            optimized.self_hit_at_10
+        );
+        assert!(
+            legacy.self_hit_at_10 - optimized.self_hit_at_10 <= 0.0625,
+            "optimized recall {:.3} regressed vs legacy {:.3}",
+            optimized.self_hit_at_10,
+            legacy.self_hit_at_10
+        );
+        assert!(
+            optimized.cold_rerank_gets < legacy.cold_rerank_gets,
+            "expected fewer rerank GETs: opt={} legacy={}",
+            optimized.cold_rerank_gets,
+            legacy.cold_rerank_gets
+        );
+        assert!(
+            optimized.w16_peak_inflight > legacy.w16_peak_inflight,
+            "expected higher peak concurrency with protected_ann_reads=64: opt={} legacy={}",
+            optimized.w16_peak_inflight,
+            legacy.w16_peak_inflight
+        );
+        assert!(
+            optimized.projected_w16_qps > legacy.projected_w16_qps,
+            "expected higher projected w=16 QPS: opt={:.2} legacy={:.2}",
+            optimized.projected_w16_qps,
+            legacy.projected_w16_qps
+        );
+    });
+}

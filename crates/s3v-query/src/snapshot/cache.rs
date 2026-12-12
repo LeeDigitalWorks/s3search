@@ -259,6 +259,20 @@ impl SnapshotCache {
         self
     }
 
+    pub fn with_protected_ann_reads(mut self, permits: usize) -> Self {
+        let permits = permits.max(1);
+        self.centroid_read_window = permits.clamp(4, 32);
+        self.centroid_reads = Semaphore::new(permits);
+        self
+    }
+
+    pub fn protected_ann_read_permits(&self) -> (usize, usize) {
+        (
+            self.centroid_reads.available_permits(),
+            self.centroid_read_window,
+        )
+    }
+
     pub fn set_centroid_page_scratch_budget(
         &mut self,
         budget: SharedCentroidPageScratchBudget,

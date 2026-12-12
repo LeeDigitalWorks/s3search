@@ -47,6 +47,8 @@ pub(crate) const DEFAULT_CONDITIONAL_OPERATIONS: usize = 64;
 pub(crate) const DEFAULT_DIRECTORY_INDEX_INTERVAL_SECONDS: usize = 5;
 const DEFAULT_DISK_CACHE_MIB: usize = 256;
 const MAX_DISK_CACHE_MIB: usize = 1_048_576;
+pub const MAX_CHECKPOINT_CACHE_MIB: usize = 65_536;
+pub const MAX_DISK_CACHE_CONCURRENCY: usize = 128;
 const DEFAULT_METERING_FLUSH_INTERVAL_MS: u64 = 1_000;
 const MIN_METERING_FLUSH_INTERVAL_MS: u64 = 100;
 const MAX_METERING_FLUSH_INTERVAL_MS: u64 = 60_000;
@@ -710,8 +712,16 @@ impl Default for CacheSection {
 
 impl CacheSection {
     fn validate(&self) -> Result<()> {
-        validate_usize_range("cache.checkpoint_mib", self.checkpoint_mib, 0..=4096)?;
-        validate_usize_range("cache.per_tenant_mib", self.per_tenant_mib, 0..=4096)?;
+        validate_usize_range(
+            "cache.checkpoint_mib",
+            self.checkpoint_mib,
+            0..=MAX_CHECKPOINT_CACHE_MIB,
+        )?;
+        validate_usize_range(
+            "cache.per_tenant_mib",
+            self.per_tenant_mib,
+            0..=MAX_CHECKPOINT_CACHE_MIB,
+        )?;
         match self.share_checkpoint_loads.as_deref() {
             None | Some("0") | Some("1") | Some("manifest") => {}
             Some(_) => {
@@ -733,7 +743,11 @@ impl CacheSection {
                 "cache.disk_policy must be lru or s3-fifo".into(),
             ));
         }
-        validate_usize_range("cache.disk_concurrency", self.disk_concurrency, 1..=64)?;
+        validate_usize_range(
+            "cache.disk_concurrency",
+            self.disk_concurrency,
+            1..=MAX_DISK_CACHE_CONCURRENCY,
+        )?;
         validate_usize_range(
             "cache.startup_prewarm_indexes",
             self.startup_prewarm_indexes,
@@ -1749,5 +1763,26 @@ mod tree_manifest_tests {
             DEFAULT_GLOBAL_TREE_SHARD_PROBES
         );
         assert!(defaults.storage.bucket_pool.is_empty());
+
+        let high_cache = ServerConfig::from_json_str(
+            r#"{"cache":{"checkpoint_mib":65536,"per_tenant_mib":65536,"disk_concurrency":128}}"#,
+        )
+        .unwrap();
+        assert_eq!(high_cache.cache.checkpoint_mib, MAX_CHECKPOINT_CACHE_MIB);
+        assert_eq!(high_cache.cache.per_tenant_mib, MAX_CHECKPOINT_CACHE_MIB);
+        assert_eq!(
+            high_cache.cache.disk_concurrency,
+            MAX_DISK_CACHE_CONCURRENCY
+        );
+
+        for invalid in [
+            r#"{"cache":{"checkpoint_mib":65537}}"#,
+            r#"{"cache":{"per_tenant_mib":65537}}"#,
+            r#"{"cache":{"disk_concurrency":0}}"#,
+            r#"{"cache":{"disk_concurrency":129}}"#,
+        ] {
+            let err = ServerConfig::from_json_str(invalid).unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{invalid}");
+        }
     }
 }

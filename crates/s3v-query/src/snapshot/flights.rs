@@ -12,7 +12,9 @@ use tokio::sync::{OnceCell, Semaphore};
 
 type Loads<K, V> = Mutex<HashMap<K, Weak<OnceCell<Arc<V>>>>>;
 
-const DEFAULT_FLIGHT_PARTICIPANTS: usize = 64;
+// Size for multi-shard query fanout + concurrent clients (shards x L0/rerank fanout)
+// while underlying `centroid_reads` and `ImmutableIoBudget` enforce storage backpressure.
+const DEFAULT_FLIGHT_PARTICIPANTS: usize = 4_096;
 const DEFAULT_FLIGHT_WAITER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]

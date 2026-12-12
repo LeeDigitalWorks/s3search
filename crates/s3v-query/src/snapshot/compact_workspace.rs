@@ -17,7 +17,9 @@ use s3v_proto::{ObjectRef, VersionedDocument};
 use std::{collections::BinaryHeap, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 
-pub const DEFAULT_COMPACT_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
+// 512 MiB logical permit headroom covers multi-shard concurrent rerank under
+// `selected_record_charge`'s worst-case text + metadata bound without premature 429s.
+pub const DEFAULT_COMPACT_WORKSPACE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_COMPACT_WORKSPACE_BYTES: usize = 4 * 1024 * 1024 * 1024;
 pub(super) const COMPACT_WORKSPACE_ERROR: &str = "compact ANN workspace";
 

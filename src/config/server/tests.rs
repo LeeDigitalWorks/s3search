@@ -153,13 +153,13 @@ fn enforces_local_http_loopback_and_section_bounds() {
             true,
         ),
         (
-            "cache disk_concurrency 64 upper bound accepted",
-            r#"{"cache": {"disk_concurrency": 64}}"#,
+            "cache disk_concurrency 128 upper bound accepted",
+            r#"{"cache": {"disk_concurrency": 128}}"#,
             true,
         ),
         (
-            "cache disk_concurrency 65 out of bounds rejected",
-            r#"{"cache": {"disk_concurrency": 65}}"#,
+            "cache disk_concurrency 129 out of bounds rejected",
+            r#"{"cache": {"disk_concurrency": 129}}"#,
             false,
         ),
         (

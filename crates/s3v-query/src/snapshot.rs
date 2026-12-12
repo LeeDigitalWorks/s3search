@@ -77,7 +77,8 @@ pub(in crate::snapshot) use flights::{
     CoalescedLoads, LiveWalEntry, VerifiedWalFlight, WalFlightParticipant, WalLoads,
 };
 pub use hierarchical_search::{
-    DEFAULT_HIERARCHICAL_L0_PROBES, search_hierarchical_snapshot, with_hierarchical_l0_probes,
+    DEFAULT_HIERARCHICAL_L0_PROBES, search_hierarchical_snapshot, with_compact_rerank_override,
+    with_hierarchical_l0_probes,
 };
 pub use packed_search::{search_packed_snapshot, search_packed_snapshot_planned};
 #[cfg(test)]

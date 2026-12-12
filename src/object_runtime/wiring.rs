@@ -534,7 +534,7 @@ pub(super) fn configured_checkpoint_disk_cache_with_resolver<E: EnvLookup>(
     )?;
     let concurrency = resolver.usize_in(
         "S3SEARCH_CHECKPOINT_DISK_CONCURRENCY",
-        1..=64,
+        1..=crate::config::server::MAX_DISK_CACHE_CONCURRENCY,
         cache.disk_concurrency,
     )?;
     let persistent = resolver.flag(
@@ -1164,7 +1164,7 @@ fn configured_engine_resolved<E: EnvLookup>(
     let checkpoint_cache_mib = if use_ram_cache || verified_reuse {
         resolver.usize_in(
             "S3SEARCH_CHECKPOINT_CACHE_MIB",
-            0..=4096,
+            0..=crate::config::server::MAX_CHECKPOINT_CACHE_MIB,
             cache.checkpoint_mib,
         )?
     } else {
@@ -1172,7 +1172,7 @@ fn configured_engine_resolved<E: EnvLookup>(
     };
     let per_tenant_cache_mib = resolver.usize_in(
         "S3SEARCH_PER_TENANT_CACHE_MIB",
-        0..=4096,
+        0..=crate::config::server::MAX_CHECKPOINT_CACHE_MIB,
         cache.per_tenant_mib,
     )?;
     let protected_ann_reads = resolver.optional("S3SEARCH_PROTECTED_ANN_READS", None)?;
@@ -1280,6 +1280,21 @@ pub(super) fn configure_serving_reader_cache(
     )
 }
 
+fn parse_protected_ann_reads(raw: Option<&str>, default: usize) -> Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| Error::Invalid("S3SEARCH_PROTECTED_ANN_READS must be 4..=128".into()))?;
+    if !(4..=128).contains(&parsed) {
+        return Err(Error::Invalid(
+            "S3SEARCH_PROTECTED_ANN_READS must be 4..=128".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
 pub(super) fn configure_serving_reader_cache_with_options(
     mut engine: Engine,
     options: &ReaderCacheOptions<'_>,
@@ -1291,15 +1306,7 @@ pub(super) fn configure_serving_reader_cache_with_options(
         ));
     }
     if !use_ram_cache {
-        let window = match options.protected_ann_reads {
-            None | Some("4") => 4,
-            Some("8") => 8,
-            _ => {
-                return Err(Error::Invalid(
-                    "S3SEARCH_PROTECTED_ANN_READS must be 4 or 8".into(),
-                ));
-            }
-        };
+        let window = parse_protected_ann_reads(options.protected_ann_reads, 4)?;
         let directory_budget = if options.verified_reuse {
             options.cache_bytes
         } else {
@@ -1307,11 +1314,18 @@ pub(super) fn configure_serving_reader_cache_with_options(
         };
         if options.probes != 0 || directory_budget != 0 {
             engine = engine.with_uncached_reader(options.probes, window, directory_budget);
+            if window > 8 {
+                engine = engine.with_protected_ann_reads(window);
+            }
         }
     } else {
+        let ann_reads = parse_protected_ann_reads(options.protected_ann_reads, 8)?;
         engine = engine
             .with_checkpoint_cache_policy(options.cache_bytes, options.reuse_replay)
             .with_centroid_probes(options.probes);
+        if options.protected_ann_reads.is_some() {
+            engine = engine.with_protected_ann_reads(ann_reads);
+        }
         if options.reuse_replay && options.cache_bytes != 0 {
             engine.enable_append_replay();
         }

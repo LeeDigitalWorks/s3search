@@ -677,6 +677,29 @@ impl Engine {
         Ok(())
     }
 
+    pub fn with_protected_ann_reads(mut self, permits: usize) -> Self {
+        if let Some(cache) = self.checkpoint_cache.take() {
+            self.checkpoint_cache = Some(cache.with_protected_ann_reads(permits));
+        }
+        self
+    }
+
+    pub fn with_compact_rerank(mut self, rerank: Option<usize>) -> Self {
+        self.compact_rerank = rerank;
+        self
+    }
+
+    pub(crate) fn compact_rerank(&self) -> Option<usize> {
+        self.compact_rerank
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protected_ann_read_permits(&self) -> Option<(usize, usize)> {
+        self.checkpoint_cache
+            .as_ref()
+            .map(|cache| cache.protected_ann_read_permits())
+    }
+
     /// Enable centroid reads with a bounded read window and no retained checkpoint cache.
     pub fn with_uncached_centroid_reads(self, probes: usize, read_window: usize) -> Self {
         self.with_uncached_reader(probes, read_window, 0)

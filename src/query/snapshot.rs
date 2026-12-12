@@ -261,6 +261,16 @@ impl SnapshotCache {
         self
     }
 
+    pub(crate) fn with_protected_ann_reads(mut self, permits: usize) -> Self {
+        self.inner = self.inner.with_protected_ann_reads(permits);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protected_ann_read_permits(&self) -> (usize, usize) {
+        self.inner.protected_ann_read_permits()
+    }
+
     pub(crate) fn set_centroid_page_scratch_budget(
         &mut self,
         bytes: usize,

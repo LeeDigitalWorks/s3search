@@ -1700,7 +1700,7 @@ fn disk_cache_concurrency_config_and_env_bounds_resolve() {
     .expect("disk cache present");
     assert_eq!(resolved.concurrency, 16);
 
-    for (raw, expected) in [("1", 1usize), ("8", 8), ("64", 64)] {
+    for (raw, expected) in [("1", 1usize), ("8", 8), ("64", 64), ("128", 128)] {
         let mut override_env = BTreeMap::new();
         override_env.insert("S3SEARCH_CHECKPOINT_DISK_CONCURRENCY".into(), raw.into());
         let resolved = super::configured_checkpoint_disk_cache_with_resolver(&ConfigResolver::new(
@@ -1712,7 +1712,7 @@ fn disk_cache_concurrency_config_and_env_bounds_resolve() {
         assert_eq!(resolved.concurrency, expected);
     }
 
-    for invalid in ["0", "65", "nope"] {
+    for invalid in ["0", "129", "nope"] {
         let mut invalid_env = BTreeMap::new();
         invalid_env.insert(
             "S3SEARCH_CHECKPOINT_DISK_CONCURRENCY".into(),
@@ -2782,4 +2782,82 @@ async fn encryption_config_hot_reload_rotates_keys_fails_closed_and_shuts_down_c
     handle.abort();
     let joined = handle.await;
     assert!(joined.unwrap_err().is_cancelled());
+}
+
+#[test]
+fn configure_serving_reader_cache_wires_protected_ann_reads_in_both_modes() {
+    use super::wiring::{ReaderCacheOptions, configure_serving_reader_cache_with_options};
+
+    let make_engine = || {
+        Engine::new(
+            Arc::new(crate::metadata::memory::MemoryMetadata::default()),
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+        )
+    };
+
+    for (raw, expected_permits, expected_window) in
+        [("4", 4, 4), ("8", 8, 8), ("64", 64, 32), ("128", 128, 32)]
+    {
+        let ram_engine = configure_serving_reader_cache_with_options(
+            make_engine(),
+            &ReaderCacheOptions {
+                protected: true,
+                protected_ram_cache: true,
+                probes: 16,
+                reuse_replay: false,
+                verified_reuse: false,
+                cache_bytes: 64 * 1024 * 1024,
+                per_tenant_cache_mib: 0,
+                protected_ann_reads: Some(raw),
+                share_checkpoint_loads: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ram_engine.protected_ann_read_permits(),
+            Some((expected_permits, expected_window)),
+            "RAM-cached mode permits for S3SEARCH_PROTECTED_ANN_READS={raw}"
+        );
+
+        let uncached_engine = configure_serving_reader_cache_with_options(
+            make_engine(),
+            &ReaderCacheOptions {
+                protected: true,
+                protected_ram_cache: false,
+                probes: 16,
+                reuse_replay: false,
+                verified_reuse: false,
+                cache_bytes: 0,
+                per_tenant_cache_mib: 0,
+                protected_ann_reads: Some(raw),
+                share_checkpoint_loads: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            uncached_engine.protected_ann_read_permits(),
+            Some((expected_permits, expected_window)),
+            "uncached mode permits for S3SEARCH_PROTECTED_ANN_READS={raw}"
+        );
+    }
+
+    for invalid in ["0", "3", "129", "abc"] {
+        let err = configure_serving_reader_cache_with_options(
+            make_engine(),
+            &ReaderCacheOptions {
+                protected: true,
+                protected_ram_cache: true,
+                probes: 16,
+                reuse_replay: false,
+                verified_reuse: false,
+                cache_bytes: 64 * 1024 * 1024,
+                per_tenant_cache_mib: 0,
+                protected_ann_reads: Some(invalid),
+                share_checkpoint_loads: None,
+            },
+        )
+        .err()
+        .expect("out-of-range protected_ann_reads should fail");
+        assert!(matches!(err, Error::Invalid(msg) if msg.contains("4..=128")));
+    }
 }
