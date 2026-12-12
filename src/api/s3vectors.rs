@@ -231,7 +231,8 @@ impl Api {
         let shard_count = match optional_integer(input, "shard_count")? {
             Some(count) => {
                 if !(1..=s3v_format::MAX_LOGICAL_SHARDS).contains(&count) {
-                    return Err(invalid("shard_count must be 1..=128"));
+                    const { assert!(s3v_format::MAX_LOGICAL_SHARDS == 512) };
+                    return Err(invalid("shard_count must be 1..=512"));
                 }
                 count
             }
