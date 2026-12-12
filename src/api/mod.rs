@@ -55,6 +55,7 @@ pub const MAX_PUT_VECTORS_COUNT: usize = 500;
 pub const MAX_DELETE_VECTORS_COUNT: usize = 500;
 pub const MAX_PUT_VECTORS_BODY_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CACHED_INDEX_RECORDS: usize = 1024;
+pub(super) const INDEX_RECORD_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_CACHED_GLOBAL_TREES: usize = 256;
 const GLOBAL_TREE_CACHE_TTL: Duration = Duration::from_secs(60);
 type HmacSha256 = Hmac<Sha256>;
@@ -67,33 +68,51 @@ type GlobalTreeInflightMap =
 
 #[derive(Default)]
 struct IndexRecordCache {
-    records: HashMap<(String, String, String), IndexRecord>,
+    records: HashMap<(String, String, String), (tokio::time::Instant, IndexRecord)>,
     order: VecDeque<(String, String, String)>,
 }
 
 impl IndexRecordCache {
-    fn get(&self, key: &(String, String, String)) -> Option<IndexRecord> {
-        self.records.get(key).cloned()
+    fn get(
+        &self,
+        key: &(String, String, String),
+        now: tokio::time::Instant,
+    ) -> Option<IndexRecord> {
+        self.records
+            .get(key)
+            .filter(|(cached_at, _)| {
+                now.saturating_duration_since(*cached_at) < INDEX_RECORD_CACHE_TTL
+            })
+            .map(|(_, record)| record.clone())
     }
 
-    fn insert(&mut self, key: (String, String, String), record: IndexRecord) {
+    fn insert(
+        &mut self,
+        key: (String, String, String),
+        record: IndexRecord,
+        now: tokio::time::Instant,
+    ) {
         if let Some(existing) = self.records.get_mut(&key) {
-            *existing = record;
+            *existing = (now, record);
             return;
         }
+        self.records.retain(|_, (cached_at, _)| {
+            now.saturating_duration_since(*cached_at) < INDEX_RECORD_CACHE_TTL
+        });
         while self.records.len() >= MAX_CACHED_INDEX_RECORDS {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             self.records.remove(&oldest);
         }
+        self.order.retain(|entry| self.records.contains_key(entry));
         self.order.push_back(key.clone());
-        self.records.insert(key, record);
+        self.records.insert(key, (now, record));
     }
 
     fn invalidate(&mut self, tenant: &str, bucket: &str, name: &str) -> Option<IndexRecord> {
         let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
-        let removed = self.records.remove(&key);
+        let removed = self.records.remove(&key).map(|(_, record)| record);
         if removed.is_some() {
             self.order.retain(|entry| entry != &key);
         }
@@ -102,7 +121,7 @@ impl IndexRecordCache {
 
     fn invalidate_bucket(&mut self, tenant: &str, bucket: &str) -> Vec<IndexRecord> {
         let mut removed = Vec::new();
-        self.records.retain(|(t, b, _), record| {
+        self.records.retain(|(t, b, _), (_, record)| {
             if t == tenant && b == bucket {
                 removed.push(record.clone());
                 false
@@ -955,15 +974,45 @@ impl Api {
         name: &str,
     ) -> ApiResult<(IndexRecord, bool)> {
         let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
-        if let Some(cached) = self.index_cache.read().expect("index cache lock").get(&key) {
+        let now = tokio::time::Instant::now();
+        if let Some(cached) = self
+            .index_cache
+            .read()
+            .expect("index cache lock")
+            .get(&key, now)
+        {
             return Ok((cached, true));
         }
         let record = self.catalog.get_index(tenant, bucket, name).await?;
-        self.index_cache
-            .write()
-            .expect("index cache lock")
-            .insert(key, record.clone());
+        self.index_cache.write().expect("index cache lock").insert(
+            key,
+            record.clone(),
+            tokio::time::Instant::now(),
+        );
         Ok((record, false))
+    }
+
+    pub(super) async fn refresh_cached_read_index(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        stale: &IndexRecord,
+    ) -> ApiResult<(IndexRecord, bool)> {
+        self.invalidate_cached_index(tenant, bucket, name);
+        self.invalidate_cached_global_tree(tenant, &stale.id.index);
+        for shard_id in stale.effective_shards() {
+            self.invalidate_cached_global_tree(tenant, &shard_id.index);
+            self.engine.evict_index_cache(shard_id);
+        }
+        let fresh = self.catalog.get_index(tenant, bucket, name).await?;
+        let changed = fresh.id != stale.id || fresh.shard_ids != stale.shard_ids;
+        self.index_cache.write().expect("index cache lock").insert(
+            (tenant.to_owned(), bucket.to_owned(), name.to_owned()),
+            fresh.clone(),
+            tokio::time::Instant::now(),
+        );
+        Ok((fresh, changed))
     }
 
     pub(super) async fn lookup_read_index(
@@ -1616,5 +1665,61 @@ mod query_capacity_tests {
                 .is_none()
         );
         assert_eq!(backing.head_gets.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn index_record_cache_expires_after_ttl() {
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "ttl-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        catalog
+            .create_bucket("tenant-ttl", "bucket-a")
+            .await
+            .unwrap();
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        catalog
+            .create_index("tenant-ttl", "bucket-a", "default", &schema)
+            .await
+            .unwrap();
+
+        let (_, hit1) = api
+            .lookup_read_index_with_hit("tenant-ttl", "bucket-a", "default")
+            .await
+            .unwrap();
+        assert!(!hit1);
+        let (_, hit2) = api
+            .lookup_read_index_with_hit("tenant-ttl", "bucket-a", "default")
+            .await
+            .unwrap();
+        assert!(hit2);
+
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        let (_, hit3) = api
+            .lookup_read_index_with_hit("tenant-ttl", "bucket-a", "default")
+            .await
+            .unwrap();
+        assert!(
+            !hit3,
+            "cached IndexRecord must expire after INDEX_RECORD_CACHE_TTL"
+        );
     }
 }

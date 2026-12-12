@@ -802,16 +802,19 @@ impl Api {
             .await
             {
                 Ok(records) => records,
-                Err(Error::NotFound) if cache_hit => {
-                    self.invalidate_cached_index(tenant, &bucket, &name);
-                    record = crate::read_trace::time(
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
+                    let (fresh, changed) = crate::read_trace::time(
                         "catalog_lookup",
-                        self.lookup_read_index(tenant, &bucket, &name),
+                        self.refresh_cached_read_index(tenant, &bucket, &name, &record),
                     )
                     .await
                     .map_err(|failure| {
                         read_catalog_failure(operation, request_id, "catalog_lookup", failure)
                     })?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(read_failure(operation, request_id, stage.name(), error));
+                    }
+                    record = fresh;
                     super::sharded::get_vectors_sharded(
                         &self.engine,
                         principal,
@@ -831,16 +834,19 @@ impl Api {
                 .await
             {
                 Ok(snapshot) => snapshot,
-                Err(Error::NotFound) if cache_hit => {
-                    self.invalidate_cached_index(tenant, &bucket, &name);
-                    record = crate::read_trace::time(
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
+                    let (fresh, changed) = crate::read_trace::time(
                         "catalog_lookup",
-                        self.lookup_read_index(tenant, &bucket, &name),
+                        self.refresh_cached_read_index(tenant, &bucket, &name, &record),
                     )
                     .await
                     .map_err(|failure| {
                         read_catalog_failure(operation, request_id, "catalog_lookup", failure)
                     })?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(read_failure(operation, request_id, stage.name(), error));
+                    }
+                    record = fresh;
                     self.engine
                         .read_vector_keys(principal, &record.id, &keys, &mut stage)
                         .await
@@ -962,16 +968,19 @@ impl Api {
             .await
             {
                 Ok(found) => found,
-                Err(Error::NotFound) if cache_hit => {
-                    self.invalidate_cached_index(tenant, &bucket, &name);
-                    record = crate::read_trace::time(
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
+                    let (fresh, changed) = crate::read_trace::time(
                         "catalog_lookup",
-                        self.lookup_read_index(tenant, &bucket, &name),
+                        self.refresh_cached_read_index(tenant, &bucket, &name, &record),
                     )
                     .await
                     .map_err(|failure| {
                         read_catalog_failure(operation, request_id, "catalog_lookup", failure)
                     })?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(read_failure(operation, request_id, stage.name(), error));
+                    }
+                    record = fresh;
                     if let Some(ref filter) = filter
                         && !record.non_filterable_metadata_keys.is_empty()
                         && filter_uses_non_filterable(filter, &record.non_filterable_metadata_keys)
@@ -1007,16 +1016,19 @@ impl Api {
                 .await
             {
                 Ok(found) => found,
-                Err(Error::NotFound) if cache_hit => {
-                    self.invalidate_cached_index(tenant, &bucket, &name);
-                    record = crate::read_trace::time(
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
+                    let (fresh, changed) = crate::read_trace::time(
                         "catalog_lookup",
-                        self.lookup_read_index(tenant, &bucket, &name),
+                        self.refresh_cached_read_index(tenant, &bucket, &name, &record),
                     )
                     .await
                     .map_err(|failure| {
                         read_catalog_failure(operation, request_id, "catalog_lookup", failure)
                     })?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(read_failure(operation, request_id, stage.name(), error));
+                    }
+                    record = fresh;
                     if let Some(ref filter) = filter
                         && !record.non_filterable_metadata_keys.is_empty()
                         && filter_uses_non_filterable(filter, &record.non_filterable_metadata_keys)

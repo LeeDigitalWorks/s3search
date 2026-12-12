@@ -1430,3 +1430,246 @@ async fn strong_query_and_batch_reuse_published_base_and_observe_closure_without
         Err(Error::NotFound)
     ));
 }
+
+#[tokio::test]
+async fn stale_cached_index_record_self_heals_on_recreated_purged_namespace_and_preserves_real_corruption()
+ {
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+    let metadata = Arc::new(
+        crate::metadata::object::ObjectMetadata::new(store.clone(), "test-ns", None).unwrap(),
+    );
+    let catalog = Arc::new(
+        crate::catalog::ObjectCatalog::new(store.clone(), "test-ns", None, metadata.clone())
+            .unwrap(),
+    );
+
+    let mk_native = |owner: &str| {
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs.clone()));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: owner.into(),
+                },
+            )
+            .unwrap(),
+        );
+        NativeApi::new(api)
+    };
+
+    let native_a = mk_native("pod-a");
+    let native_b = mk_native("pod-b");
+    let principal = Principal::local("cross-pod-tenant".into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: "reused-ns".into(),
+        index: "default".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+
+    native_a
+        .create_namespace(&principal, &ns, &schema)
+        .await
+        .unwrap();
+    native_a
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![Document {
+                    key: "doc-old".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                }],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pod B warms its IndexRecordCache on the old namespace.
+    let old_got = native_b
+        .get(
+            &principal,
+            NativeGetRequest {
+                namespace: ns.clone(),
+                keys: vec!["doc-old".into()],
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_got.len(), 1);
+    let old_record = catalog
+        .get_index(principal.tenant(), &ns.namespace, &ns.index)
+        .await
+        .unwrap();
+
+    // Pod A deletes and recreates the same namespace name; old shard objects are purged from storage.
+    native_a.delete_namespace(&principal, &ns).await.unwrap();
+    let old_prefix = object_store::path::Path::from(format!(
+        "v1/tenants/{}/indexes/{}/",
+        principal.tenant(),
+        old_record.id.index
+    ));
+    let mut old_keys = Vec::new();
+    let mut list = store.list(Some(&old_prefix));
+    while let Some(meta) = futures::TryStreamExt::try_next(&mut list).await.unwrap() {
+        old_keys.push(meta.location);
+    }
+    for key in old_keys {
+        store.delete(&key).await.unwrap();
+    }
+
+    native_a
+        .create_namespace(&principal, &ns, &schema)
+        .await
+        .unwrap();
+    native_a
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![Document {
+                    key: "doc-new".into(),
+                    vector: vec![0.0, 1.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                }],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pod B still holds the stale cached IndexRecord, yet fetch and query self-heal immediately.
+    let new_got = native_b
+        .get(
+            &principal,
+            NativeGetRequest {
+                namespace: ns.clone(),
+                keys: vec!["doc-new".into()],
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_got.len(), 1);
+    assert_eq!(new_got[0].key, "doc-new");
+
+    let queried = native_b
+        .query(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.0, 1.0]),
+                text_query: None,
+                top_k: 1,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(queried.hits.len(), 1);
+    assert_eq!(queried.hits[0].key, "doc-new");
+
+    // Corrupting a newly written WAL payload on the active unchanged namespace must fail closed with Corrupt.
+    let active_record = catalog
+        .get_index(principal.tenant(), &ns.namespace, &ns.index)
+        .await
+        .unwrap();
+    let active_wal_prefix = object_store::path::Path::from(format!(
+        "v1/tenants/{}/indexes/{}/wal/",
+        principal.tenant(),
+        active_record.id.index
+    ));
+    let mut existing_wals = std::collections::BTreeSet::new();
+    let mut wal_stream = store.list(Some(&active_wal_prefix));
+    while let Some(meta) = futures::TryStreamExt::try_next(&mut wal_stream)
+        .await
+        .unwrap()
+    {
+        existing_wals.insert(meta.location);
+    }
+
+    native_a
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![Document {
+                    key: "doc-corrupt".into(),
+                    vector: vec![0.0, 1.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                }],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut corrupted_count = 0usize;
+    let mut wal_stream2 = store.list(Some(&active_wal_prefix));
+    while let Some(meta) = futures::TryStreamExt::try_next(&mut wal_stream2)
+        .await
+        .unwrap()
+    {
+        if !existing_wals.contains(&meta.location) {
+            store
+                .put(
+                    &meta.location,
+                    object_store::PutPayload::from_static(b"corrupt"),
+                )
+                .await
+                .unwrap();
+            corrupted_count += 1;
+        }
+    }
+    assert!(
+        corrupted_count >= 1,
+        "expected new WAL object for doc-corrupt"
+    );
+
+    let err = native_b
+        .query(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns,
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.0, 1.0]),
+                text_query: None,
+                top_k: 1,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Corrupt(_)),
+        "expected fail-closed Error::Corrupt on unchanged namespace, got {err:?}"
+    );
+}

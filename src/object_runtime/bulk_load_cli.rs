@@ -49,7 +49,7 @@ Options:
   --reservoir-cap <N>                Bounded reservoir training cap 1..=65536 (default: 65536)
   --sort-run-bytes <N>               External merge-sort run buffer bytes >= 1024 (default: 16777216)
   --spill-dir <path>                 Encrypted local SSD spill directory (default: S3SEARCH_CHECKPOINT_SPILL_DIR or temp)
-  --writer-owner <owner>             Writer owner identity (default: S3SEARCH_WRITER_OWNER or s3search-bulk-loader)
+  --writer-owner <owner>             Writer owner identity (default: S3SEARCH_API_WRITER_OWNER, S3SEARCH_WRITER_OWNER, config, or s3search-bulk-loader)
   --local-rerank / --no-local-rerank Embed local 1 MiB rerank pages per L1 cluster (default: true for RaBitQ/Int8)
   --build-global-tree                Build and publish GlobalReadTree after seeding shards
   --global-tree-l0-clusters <N>      GlobalReadTree L0 clusters (default: 64)
@@ -457,6 +457,25 @@ fn resolve_metadata_namespace<E: EnvLookup>(
     }
 }
 
+fn resolve_bulk_writer_owner<E: EnvLookup>(
+    explicit: Option<&str>,
+    resolver: &ConfigResolver<'_, E>,
+) -> Result<String> {
+    if let Some(owner) = explicit {
+        return Ok(owner.to_owned());
+    }
+    if let Some(owner) = resolver.optional("S3SEARCH_API_WRITER_OWNER", None)? {
+        return Ok(owner);
+    }
+    if let Some(owner) = resolver.optional(
+        "S3SEARCH_WRITER_OWNER",
+        resolver.config().server.writer_owner.as_deref(),
+    )? {
+        return Ok(owner);
+    }
+    Ok(DEFAULT_BULK_WRITER_OWNER.to_owned())
+}
+
 pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> {
     let cmd = match action {
         BulkLoadAction::Help(usage) => return Ok(usage.to_owned()),
@@ -593,15 +612,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
             resolver.config().indexing.checkpoint_spill_dir.as_deref(),
         ),
     };
-    let writer_owner = match &cmd.writer_owner {
-        Some(owner) => owner.clone(),
-        None => resolver
-            .optional(
-                "S3SEARCH_WRITER_OWNER",
-                resolver.config().server.writer_owner.as_deref(),
-            )?
-            .unwrap_or_else(|| DEFAULT_BULK_WRITER_OWNER.to_owned()),
-    };
+    let writer_owner = resolve_bulk_writer_owner(cmd.writer_owner.as_deref(), &resolver)?;
 
     let (_, cpu) = configured_cpu_with_resolver(&resolver)?;
     let input_source = BulkInputSource::parse(&cmd.input, cmd.count)?;
@@ -841,5 +852,75 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn resolve_bulk_writer_owner_honors_precedence_table() {
+        struct WriterOwnerCase<'a> {
+            name: &'a str,
+            explicit: Option<&'a str>,
+            api_env: Option<&'a str>,
+            legacy_env: Option<&'a str>,
+            cfg_owner: Option<&'a str>,
+            expected: &'a str,
+        }
+
+        let cases = [
+            WriterOwnerCase {
+                name: "explicit CLI beats api env, legacy env, and config",
+                explicit: Some("cli-owner"),
+                api_env: Some("writer-api"),
+                legacy_env: Some("writer-legacy"),
+                cfg_owner: Some("config-owner"),
+                expected: "cli-owner",
+            },
+            WriterOwnerCase {
+                name: "S3SEARCH_API_WRITER_OWNER beats legacy env and config",
+                explicit: None,
+                api_env: Some("writer-1"),
+                legacy_env: Some("writer-legacy"),
+                cfg_owner: Some("config-owner"),
+                expected: "writer-1",
+            },
+            WriterOwnerCase {
+                name: "S3SEARCH_WRITER_OWNER beats config",
+                explicit: None,
+                api_env: None,
+                legacy_env: Some("writer-legacy"),
+                cfg_owner: Some("config-owner"),
+                expected: "writer-legacy",
+            },
+            WriterOwnerCase {
+                name: "ServerConfig writer_owner beats default",
+                explicit: None,
+                api_env: None,
+                legacy_env: None,
+                cfg_owner: Some("config-owner"),
+                expected: "config-owner",
+            },
+            WriterOwnerCase {
+                name: "falls back to DEFAULT_BULK_WRITER_OWNER when unset",
+                explicit: None,
+                api_env: None,
+                legacy_env: None,
+                cfg_owner: None,
+                expected: DEFAULT_BULK_WRITER_OWNER,
+            },
+        ];
+
+        for case in &cases {
+            let mut env = std::collections::BTreeMap::new();
+            if let Some(val) = case.api_env {
+                env.insert("S3SEARCH_API_WRITER_OWNER".to_owned(), val.to_owned());
+            }
+            if let Some(val) = case.legacy_env {
+                env.insert("S3SEARCH_WRITER_OWNER".to_owned(), val.to_owned());
+            }
+            let mut cfg = ServerConfig::default();
+            cfg.server.writer_owner = case.cfg_owner.map(str::to_owned);
+            let resolver = ConfigResolver::new(Some(&cfg), &env);
+            let actual = resolve_bulk_writer_owner(case.explicit, &resolver).expect(case.name);
+            assert_eq!(actual, case.expected, "{}", case.name);
+        }
     }
 }

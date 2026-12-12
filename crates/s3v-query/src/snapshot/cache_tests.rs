@@ -1843,3 +1843,182 @@ fn read_cache_concurrent_fast_path_and_eviction_inserts_converge_under_tight_bud
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
 }
+
+#[test]
+fn snapshot_cache_scales_compact_and_directory_entry_caps_with_budget() {
+    struct StubBatch(Vec<u8>);
+
+    impl ProtectedCandidateBatch for StubBatch {
+        fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Ok(vec![(
+                0,
+                CandidateFrame::from_plaintext(&self.0, s3v_index::Encoding::Int8),
+            )])
+        }
+    }
+
+    struct StubView;
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for StubView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            0
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            false
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    let budget = 512 * 1024 * 1024;
+    let cache = SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+
+    for i in 0..2000usize {
+        let idx_id = IndexId {
+            tenant: "t".into(),
+            index: format!("shard-{i}"),
+        };
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1,
+            object: ObjectRef {
+                key: format!("checkpoints/{i}/manifest"),
+                sha256: "a".into(),
+                bytes: 256,
+            },
+        };
+        let ckpt = CheckpointKey::new(idx_id, schema.clone(), manifest);
+        let page_key = CheckpointPageKey {
+            checkpoint: ckpt.clone(),
+            object: ObjectRef {
+                key: format!("checkpoints/{i}/page"),
+                sha256: "b".into(),
+                bytes: 512,
+            },
+        };
+        cache.compact_candidates.remember(
+            page_key.clone(),
+            CachedCandidateBatch(Arc::new(StubBatch(vec![0u8; 64]))),
+            1024,
+        );
+        cache
+            .compact_rerank_pages
+            .remember(page_key, Records::new(), 1024);
+        cache.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: ckpt.clone(),
+                l0: 0,
+            },
+            HierarchicalL1Partition {
+                l0: 0,
+                clusters: Vec::new(),
+                compact_encoding: None,
+                local_rerank: false,
+            },
+            1024,
+        );
+        if i < 600 {
+            cache
+                .centroid_directories
+                .remember(ckpt, Arc::new(StubView), 1024);
+        }
+    }
+
+    assert_eq!(cache.compact_candidates.len(), 2000);
+    assert_eq!(cache.compact_rerank_pages.len(), 2000);
+    assert_eq!(cache.hierarchical_l1_partitions.len(), 2000);
+    assert_eq!(cache.centroid_directories.len(), 600);
+    assert!(cache.centroid_directories.bytes() <= cache.centroid_directories.budget);
+
+    // Byte budget still strictly bounds entries.
+    let small = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    for i in 0..40usize {
+        let ckpt = CheckpointKey::new(
+            IndexId {
+                tenant: "t".into(),
+                index: format!("small-{i}"),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: format!("checkpoints/{i}/manifest"),
+                    sha256: "a".into(),
+                    bytes: 128,
+                },
+            },
+        );
+        small
+            .centroid_directories
+            .remember(ckpt, Arc::new(StubView), 1024);
+    }
+    assert!(small.centroid_directories.bytes() <= small.centroid_directories.budget);
+}

@@ -19,6 +19,18 @@ use tokio::sync::Semaphore;
 const FILTERED_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
 const MAX_FILTERED_CACHE_ENTRIES: usize = 16 * s3v_format::layout::MAX_PACKED_RECORD_PAGES;
 const FILTERED_PAGE_READS: usize = 8;
+const COMPACT_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
+const MAX_SCALED_CACHE_ENTRIES: usize = 65_536;
+const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4_096;
+
+fn scaled_cache_entries(
+    sub_budget: usize,
+    bytes_per_entry: usize,
+    min_entries: usize,
+    max_entries: usize,
+) -> usize {
+    (sub_budget / bytes_per_entry.max(1)).clamp(min_entries, max_entries)
+}
 
 fn centroid_directory_charge(key: &CheckpointKey, directory: &ProtectedView) -> usize {
     1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes()
@@ -120,6 +132,7 @@ impl SnapshotCache {
         let replay_budget = if reuse_replay { budget / 4 } else { 0 };
         let filtered_budget = if reuse_replay { budget / 8 } else { budget / 4 };
         let canonical_budget = budget - wal_budget - replay_budget - filtered_budget;
+        let centroid_dir_budget = (canonical_budget / 8).max(wal_budget / 16);
         let filtered_entries =
             (filtered_budget / FILTERED_CACHE_BYTES_PER_ENTRY).clamp(1, MAX_FILTERED_CACHE_ENTRIES);
         let centroid_page_scratch = SharedCentroidPageScratchBudget::new(metrics.clone());
@@ -133,9 +146,25 @@ impl SnapshotCache {
             checkpoint_loads: CoalescedLoads::default(),
             share_checkpoint_loads: false,
             cache_packed_pages: false,
-            packed_manifests: ReadCache::new(canonical_budget / 16),
+            packed_manifests: ReadCache::with_capacity(
+                canonical_budget / 16,
+                scaled_cache_entries(
+                    canonical_budget / 16,
+                    COMPACT_CACHE_BYTES_PER_ENTRY,
+                    512,
+                    MAX_DIRECTORY_CACHE_ENTRIES,
+                ),
+            ),
             packed_manifest_loads: CoalescedLoads::default(),
-            packed_pages: ReadCache::new(canonical_budget * 7 / 16),
+            packed_pages: ReadCache::with_capacity(
+                canonical_budget * 7 / 16,
+                scaled_cache_entries(
+                    canonical_budget * 7 / 16,
+                    32 * 1024,
+                    1024,
+                    MAX_SCALED_CACHE_ENTRIES,
+                ),
+            ),
             packed_page_loads: CoalescedLoads::default(),
             // A sequential scan longer than the entry limit evicts the next
             // entries it needs. Fit one full legal WAL within the byte budget.
@@ -151,15 +180,55 @@ impl SnapshotCache {
             append_replay: false,
             replayed: (replay_budget > 0).then(|| ReadCache::new(replay_budget)),
             centroids: ReadCache::new(wal_budget / 16),
-            centroid_directories: ReadCache::new(wal_budget / 16),
+            centroid_directories: ReadCache::with_capacity(
+                centroid_dir_budget,
+                scaled_cache_entries(
+                    centroid_dir_budget,
+                    COMPACT_CACHE_BYTES_PER_ENTRY,
+                    512,
+                    MAX_DIRECTORY_CACHE_ENTRIES,
+                ),
+            ),
             centroid_pages: ReadCache::new(wal_budget - 2 * (wal_budget / 16)),
-            compact_candidates: ReadCache::with_capacity(canonical_budget / 4, 1024),
+            compact_candidates: ReadCache::with_capacity(
+                canonical_budget / 4,
+                scaled_cache_entries(
+                    canonical_budget / 4,
+                    COMPACT_CACHE_BYTES_PER_ENTRY,
+                    1024,
+                    MAX_SCALED_CACHE_ENTRIES,
+                ),
+            ),
             compact_candidate_loads: CoalescedLoads::default(),
-            compact_rerank_pages: ReadCache::with_capacity(canonical_budget / 2, 1024),
+            compact_rerank_pages: ReadCache::with_capacity(
+                canonical_budget / 2,
+                scaled_cache_entries(
+                    canonical_budget / 2,
+                    COMPACT_CACHE_BYTES_PER_ENTRY,
+                    1024,
+                    MAX_SCALED_CACHE_ENTRIES,
+                ),
+            ),
             compact_rerank_loads: CoalescedLoads::default(),
-            hierarchical_l1_partitions: ReadCache::with_capacity(canonical_budget / 4, 1024),
+            hierarchical_l1_partitions: ReadCache::with_capacity(
+                canonical_budget / 4,
+                scaled_cache_entries(
+                    canonical_budget / 4,
+                    COMPACT_CACHE_BYTES_PER_ENTRY,
+                    1024,
+                    MAX_SCALED_CACHE_ENTRIES,
+                ),
+            ),
             hierarchical_l1_partition_loads: CoalescedLoads::default(),
-            delta_overlays: ReadCache::with_capacity(canonical_budget, 1024),
+            delta_overlays: ReadCache::with_capacity(
+                canonical_budget,
+                scaled_cache_entries(
+                    canonical_budget,
+                    COMPACT_CACHE_BYTES_PER_ENTRY,
+                    1024,
+                    MAX_SCALED_CACHE_ENTRIES,
+                ),
+            ),
             delta_overlay_loads: CoalescedLoads::default(),
             centroid_page_scratch,
             decoded_centroid_pages,

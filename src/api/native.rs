@@ -891,10 +891,14 @@ impl NativeApi {
             .await
             {
                 Ok(records) => records,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), &request.namespace)
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if from_cache => {
+                    let (fresh, changed) = self
+                        .refresh_read_index(principal.tenant(), &request.namespace, &record)
                         .await?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(error);
+                    }
+                    record = fresh;
                     super::sharded::get_vectors_sharded(
                         &self.engine,
                         principal,
@@ -913,10 +917,14 @@ impl NativeApi {
                 .await
             {
                 Ok(snapshot) => snapshot,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), &request.namespace)
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if from_cache => {
+                    let (fresh, changed) = self
+                        .refresh_read_index(principal.tenant(), &request.namespace, &record)
                         .await?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(error);
+                    }
+                    record = fresh;
                     self.engine
                         .read_vector_keys(principal, &record.id, &request.keys, &mut stage)
                         .await?
@@ -1020,10 +1028,14 @@ impl NativeApi {
             .await
             {
                 Ok((hits, records, _)) => (hits, records),
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), &request.namespace)
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if from_cache => {
+                    let (fresh, changed) = self
+                        .refresh_read_index(principal.tenant(), &request.namespace, &record)
                         .await?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(error);
+                    }
+                    record = fresh;
                     validate_query_against_record(
                         &record,
                         Some(&request.vector),
@@ -1059,10 +1071,14 @@ impl NativeApi {
                 .await
             {
                 Ok(res) => res,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), &request.namespace)
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if from_cache => {
+                    let (fresh, changed) = self
+                        .refresh_read_index(principal.tenant(), &request.namespace, &record)
                         .await?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(error);
+                    }
+                    record = fresh;
                     validate_query_against_record(
                         &record,
                         Some(&request.vector),
@@ -1151,167 +1167,40 @@ impl NativeApi {
             request.filter.as_ref(),
             &options.facets,
         )?;
-        let (response, meter_stats) = if record.is_sharded()
-            && request.mode == NativeQueryMode::Vector
-        {
-            let vector = request
-                .vector
-                .as_deref()
-                .expect("validated vector query input");
-            let mut routed_indices =
-                super::sharded::resolve_global_tree_routes(&self.api, &record, vector).await?;
-            let (selected_snapshots, snapshot_age_ms) =
-                match super::sharded::select_sharded_query_snapshots_for(
-                    &self.engine,
+        let consistency = options.consistency;
+        let (response, meter_stats) = if from_cache {
+            match self
+                .execute_query_with_options_attempt(
                     principal,
                     &record,
-                    options.consistency,
-                    routed_indices.as_deref(),
+                    request.clone(),
+                    options.clone(),
                 )
                 .await
-                {
-                    Ok(selected) => selected,
-                    Err(Error::NotFound) if from_cache => {
-                        record = self
-                            .refresh_read_index(principal.tenant(), &request.namespace)
-                            .await?;
-                        validate_query_against_record(
-                            &record,
-                            request.vector.as_deref(),
-                            request.filter.as_ref(),
-                            &options.facets,
-                        )?;
-                        routed_indices =
-                            super::sharded::resolve_global_tree_routes(&self.api, &record, vector)
-                                .await?;
-                        super::sharded::select_sharded_query_snapshots_for(
-                            &self.engine,
-                            principal,
-                            &record,
-                            options.consistency,
-                            routed_indices.as_deref(),
-                        )
-                        .await?
+            {
+                Ok(outcome) => outcome,
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) => {
+                    let (fresh, changed) = self
+                        .refresh_read_index(principal.tenant(), &request.namespace, &record)
+                        .await?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
-                };
-            let (response, meter_stats, probed_indices) =
-                super::sharded::execute_native_vector_query_sharded(
-                    &self.api,
-                    principal,
-                    &record,
-                    routed_indices,
-                    selected_snapshots,
-                    options.consistency,
-                    snapshot_age_ms,
-                    request,
-                    options.facets,
-                    self.limits.max_facet_buckets_per_field,
-                )
-                .await?;
-            if options.consistency == ReadConsistency::Strong {
-                tokio::try_join!(
-                    super::sharded::check_sharded_open_for(
-                        &self.engine,
-                        &record,
-                        Some(&probed_indices),
-                    ),
-                    self.verify_index_unchanged(principal.tenant(), &record),
-                )?;
-            }
-            (response, meter_stats)
-        } else if record.is_sharded() {
-            let (snapshots, snapshot_age_ms) = match super::sharded::select_sharded_query_snapshots(
-                &self.engine,
-                principal,
-                &record,
-                options.consistency,
-            )
-            .await
-            {
-                Ok(selected) => selected,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), &request.namespace)
-                        .await?;
+                    record = fresh;
                     validate_query_against_record(
                         &record,
                         request.vector.as_deref(),
                         request.filter.as_ref(),
                         &options.facets,
                     )?;
-                    super::sharded::select_sharded_query_snapshots(
-                        &self.engine,
-                        principal,
-                        &record,
-                        options.consistency,
-                    )
-                    .await?
-                }
-                Err(error) => return Err(error),
-            };
-            let _engine_permit = self.engine.admit_operation()?;
-            let result = super::sharded::execute_native_query_sharded(
-                &self.api,
-                &record,
-                &snapshots,
-                options.consistency,
-                snapshot_age_ms,
-                request,
-                options.text_fields,
-                options.facets,
-                self.limits.max_facet_buckets_per_field,
-            )
-            .await?;
-            if options.consistency == ReadConsistency::Strong {
-                tokio::try_join!(
-                    super::sharded::check_sharded_open(&self.engine, &record),
-                    self.verify_index_unchanged(principal.tenant(), &record),
-                )?;
-            }
-            result
-        } else {
-            let (snapshot, snapshot_age_ms) = match self
-                .engine
-                .select_query_snapshot(principal, &record.id, options.consistency)
-                .await
-            {
-                Ok(selected) => selected,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), &request.namespace)
-                        .await?;
-                    validate_query_against_record(
-                        &record,
-                        request.vector.as_deref(),
-                        request.filter.as_ref(),
-                        &options.facets,
-                    )?;
-                    self.engine
-                        .select_query_snapshot(principal, &record.id, options.consistency)
+                    self.execute_query_with_options_attempt(principal, &record, request, options)
                         .await?
                 }
                 Err(error) => return Err(error),
-            };
-            let _engine_permit = self.engine.admit_operation()?;
-            let result = self
-                .execute_query_on_snapshot(
-                    &record,
-                    snapshot,
-                    options.consistency,
-                    snapshot_age_ms,
-                    request,
-                    options.text_fields,
-                    options.facets,
-                )
-                .await?;
-            if options.consistency == ReadConsistency::Strong {
-                tokio::try_join!(
-                    self.engine.check_index_open(&record.id),
-                    self.verify_index_unchanged(principal.tenant(), &record),
-                )?;
             }
-            result
+        } else {
+            self.execute_query_with_options_attempt(principal, &record, request, options)
+                .await?
         };
         let request_id = Uuid::new_v4().to_string();
         self.api.record_usage(UsageEvent {
@@ -1331,7 +1220,7 @@ impl NativeApi {
             queried_bytes: meter_stats.queried_bytes,
             scanned_vectors: meter_stats.scanned_vectors,
             lexical_docs_scored: meter_stats.lexical_docs_scored,
-            consistency: consistency_label(options.consistency),
+            consistency: consistency_label(consistency),
             storage_logical_bytes: None,
         });
         Ok(response)
@@ -1379,113 +1268,20 @@ impl NativeApi {
                 &item.facets,
             )?;
         }
-        let item_count = items.len();
-        let (outcomes, snapshot_age_ms) = if record.is_sharded() {
-            let (snapshots, snapshot_age_ms) = match super::sharded::select_sharded_query_snapshots(
-                &self.engine,
-                principal,
-                &record,
-                consistency,
-            )
-            .await
-            {
-                Ok(selected) => selected,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), namespace)
-                        .await?;
-                    for item in &items {
-                        validate_query_against_record(
-                            &record,
-                            item.request.vector.as_deref(),
-                            item.request.filter.as_ref(),
-                            &item.facets,
-                        )?;
-                    }
-                    super::sharded::select_sharded_query_snapshots(
-                        &self.engine,
-                        principal,
-                        &record,
-                        consistency,
-                    )
-                    .await?
-                }
-                Err(error) => return Err(error),
-            };
-            let _engine_permit = self.engine.admit_operation()?;
-            let target_concurrency = (self.engine.cpu_tasks() / 2)
-                .clamp(1, self.limits.max_query_batch)
-                .min(items.len());
-            let mut extra_api_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
-            let mut extra_engine_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
-            for _ in 1..target_concurrency {
-                let Ok(api_extra) = self.api.operations.try_acquire() else {
-                    break;
-                };
-                let Ok(engine_extra) = self.engine.admit_operation() else {
-                    drop(api_extra);
-                    break;
-                };
-                extra_api_permits.push(api_extra);
-                extra_engine_permits.push(engine_extra);
-            }
-            let batch_concurrency = 1 + extra_engine_permits.len();
-            let read_ctx = crate::storage::query::ReadContext::capture();
-            let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
-                (0..item_count).map(|_| None).collect();
-            {
-                use futures::{StreamExt, TryStreamExt};
-                let mut stream =
-                    futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
-                        let rec = &record;
-                        let cuts = &snapshots;
-                        let item_ctx = read_ctx.clone();
-                        async move {
-                            let outcome = item_ctx
-                                .scope(super::sharded::execute_native_query_sharded(
-                                    &self.api,
-                                    rec,
-                                    cuts,
-                                    consistency,
-                                    snapshot_age_ms,
-                                    item.request,
-                                    item.text_fields,
-                                    item.facets,
-                                    self.limits.max_facet_buckets_per_field,
-                                ))
-                                .await?;
-                            Ok::<_, Error>((idx, outcome))
-                        }
-                    }))
-                    .buffer_unordered(batch_concurrency);
-                while let Some((idx, outcome)) = stream.try_next().await? {
-                    outcomes[idx] = Some(outcome);
-                }
-            }
-            let outcomes: Vec<(NativeQueryResponse, QueryMeterStats)> = outcomes
-                .into_iter()
-                .map(|slot| slot.expect("every batch item completed"))
-                .collect();
-            drop(extra_engine_permits);
-            drop(extra_api_permits);
-            if consistency == ReadConsistency::Strong {
-                tokio::try_join!(
-                    super::sharded::check_sharded_open(&self.engine, &record),
-                    self.verify_index_unchanged(principal.tenant(), &record),
-                )?;
-            }
-            (outcomes, snapshot_age_ms)
-        } else {
-            let (snapshot, snapshot_age_ms) = match self
-                .engine
-                .select_query_snapshot(principal, &record.id, consistency)
+        let (outcomes, snapshot_age_ms) = if from_cache {
+            match self
+                .execute_query_batch_attempt(principal, &record, items.clone(), consistency)
                 .await
             {
-                Ok(selected) => selected,
-                Err(Error::NotFound) if from_cache => {
-                    record = self
-                        .refresh_read_index(principal.tenant(), namespace)
+                Ok(outcome) => outcome,
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) => {
+                    let (fresh, changed) = self
+                        .refresh_read_index(principal.tenant(), namespace, &record)
                         .await?;
+                    if matches!(error, Error::Corrupt(_)) && !changed {
+                        return Err(error);
+                    }
+                    record = fresh;
                     for item in &items {
                         validate_query_against_record(
                             &record,
@@ -1494,73 +1290,14 @@ impl NativeApi {
                             &item.facets,
                         )?;
                     }
-                    self.engine
-                        .select_query_snapshot(principal, &record.id, consistency)
+                    self.execute_query_batch_attempt(principal, &record, items, consistency)
                         .await?
                 }
                 Err(error) => return Err(error),
-            };
-            let _engine_permit = self.engine.admit_operation()?;
-            let target_concurrency = (self.engine.cpu_tasks() / 2)
-                .clamp(1, self.limits.max_query_batch)
-                .min(items.len());
-            let mut extra_api_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
-            let mut extra_engine_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
-            for _ in 1..target_concurrency {
-                let Ok(api_extra) = self.api.operations.try_acquire() else {
-                    break;
-                };
-                let Ok(engine_extra) = self.engine.admit_operation() else {
-                    drop(api_extra);
-                    break;
-                };
-                extra_api_permits.push(api_extra);
-                extra_engine_permits.push(engine_extra);
             }
-            let batch_concurrency = 1 + extra_engine_permits.len();
-            let read_ctx = crate::storage::query::ReadContext::capture();
-            let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
-                (0..item_count).map(|_| None).collect();
-            {
-                use futures::{StreamExt, TryStreamExt};
-                let mut stream =
-                    futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
-                        let cut = snapshot.clone();
-                        let rec = &record;
-                        let item_ctx = read_ctx.clone();
-                        async move {
-                            let outcome = item_ctx
-                                .scope(self.execute_query_on_snapshot(
-                                    rec,
-                                    cut,
-                                    consistency,
-                                    snapshot_age_ms,
-                                    item.request,
-                                    item.text_fields,
-                                    item.facets,
-                                ))
-                                .await?;
-                            Ok::<_, Error>((idx, outcome))
-                        }
-                    }))
-                    .buffer_unordered(batch_concurrency);
-                while let Some((idx, outcome)) = stream.try_next().await? {
-                    outcomes[idx] = Some(outcome);
-                }
-            }
-            let outcomes: Vec<(NativeQueryResponse, QueryMeterStats)> = outcomes
-                .into_iter()
-                .map(|slot| slot.expect("every batch item completed"))
-                .collect();
-            drop(extra_engine_permits);
-            drop(extra_api_permits);
-            if consistency == ReadConsistency::Strong {
-                tokio::try_join!(
-                    self.engine.check_index_open(&record.id),
-                    self.verify_index_unchanged(principal.tenant(), &record),
-                )?;
-            }
-            (outcomes, snapshot_age_ms)
+        } else {
+            self.execute_query_batch_attempt(principal, &record, items, consistency)
+                .await?
         };
         let batch_request_id = Uuid::new_v4().to_string();
         let timestamp_ms = self.api.now_ms();
@@ -1867,6 +1604,257 @@ impl NativeApi {
         ))
     }
 
+    async fn execute_query_with_options_attempt(
+        &self,
+        principal: &Principal,
+        record: &IndexRecord,
+        request: NativeQueryRequest,
+        options: NativeQueryOptions,
+    ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+        if record.is_sharded() && request.mode == NativeQueryMode::Vector {
+            let vector = request
+                .vector
+                .as_deref()
+                .expect("validated vector query input");
+            let routed_indices =
+                super::sharded::resolve_global_tree_routes(&self.api, record, vector).await?;
+            let (selected_snapshots, snapshot_age_ms) =
+                super::sharded::select_sharded_query_snapshots_for(
+                    &self.engine,
+                    principal,
+                    record,
+                    options.consistency,
+                    routed_indices.as_deref(),
+                )
+                .await?;
+            let (response, meter_stats, probed_indices) =
+                super::sharded::execute_native_vector_query_sharded(
+                    &self.api,
+                    principal,
+                    record,
+                    routed_indices,
+                    selected_snapshots,
+                    options.consistency,
+                    snapshot_age_ms,
+                    request,
+                    options.facets,
+                    self.limits.max_facet_buckets_per_field,
+                )
+                .await?;
+            if options.consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    super::sharded::check_sharded_open_for(
+                        &self.engine,
+                        record,
+                        Some(&probed_indices),
+                    ),
+                    self.verify_index_unchanged(principal.tenant(), record),
+                )?;
+            }
+            return Ok((response, meter_stats));
+        }
+
+        if record.is_sharded() {
+            let (snapshots, snapshot_age_ms) = super::sharded::select_sharded_query_snapshots(
+                &self.engine,
+                principal,
+                record,
+                options.consistency,
+            )
+            .await?;
+            let _engine_permit = self.engine.admit_operation()?;
+            let result = super::sharded::execute_native_query_sharded(
+                &self.api,
+                record,
+                &snapshots,
+                options.consistency,
+                snapshot_age_ms,
+                request,
+                options.text_fields,
+                options.facets,
+                self.limits.max_facet_buckets_per_field,
+            )
+            .await?;
+            if options.consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    super::sharded::check_sharded_open(&self.engine, record),
+                    self.verify_index_unchanged(principal.tenant(), record),
+                )?;
+            }
+            return Ok(result);
+        }
+
+        let (snapshot, snapshot_age_ms) = self
+            .engine
+            .select_query_snapshot(principal, &record.id, options.consistency)
+            .await?;
+        let _engine_permit = self.engine.admit_operation()?;
+        let result = self
+            .execute_query_on_snapshot(
+                record,
+                snapshot,
+                options.consistency,
+                snapshot_age_ms,
+                request,
+                options.text_fields,
+                options.facets,
+            )
+            .await?;
+        if options.consistency == ReadConsistency::Strong {
+            tokio::try_join!(
+                self.engine.check_index_open(&record.id),
+                self.verify_index_unchanged(principal.tenant(), record),
+            )?;
+        }
+        Ok(result)
+    }
+
+    async fn execute_query_batch_attempt(
+        &self,
+        principal: &Principal,
+        record: &IndexRecord,
+        items: Vec<NativeQueryBatchItem>,
+        consistency: ReadConsistency,
+    ) -> Result<(Vec<(NativeQueryResponse, QueryMeterStats)>, u64)> {
+        let item_count = items.len();
+        if record.is_sharded() {
+            let (snapshots, snapshot_age_ms) = super::sharded::select_sharded_query_snapshots(
+                &self.engine,
+                principal,
+                record,
+                consistency,
+            )
+            .await?;
+            let _engine_permit = self.engine.admit_operation()?;
+            let target_concurrency = (self.engine.cpu_tasks() / 2)
+                .clamp(1, self.limits.max_query_batch)
+                .min(items.len());
+            let mut extra_api_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+            let mut extra_engine_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+            for _ in 1..target_concurrency {
+                let Ok(api_extra) = self.api.operations.try_acquire() else {
+                    break;
+                };
+                let Ok(engine_extra) = self.engine.admit_operation() else {
+                    drop(api_extra);
+                    break;
+                };
+                extra_api_permits.push(api_extra);
+                extra_engine_permits.push(engine_extra);
+            }
+            let batch_concurrency = 1 + extra_engine_permits.len();
+            let read_ctx = crate::storage::query::ReadContext::capture();
+            let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
+                (0..item_count).map(|_| None).collect();
+            {
+                use futures::{StreamExt, TryStreamExt};
+                let mut stream =
+                    futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
+                        let cuts = &snapshots;
+                        let item_ctx = read_ctx.clone();
+                        async move {
+                            let outcome = item_ctx
+                                .scope(super::sharded::execute_native_query_sharded(
+                                    &self.api,
+                                    record,
+                                    cuts,
+                                    consistency,
+                                    snapshot_age_ms,
+                                    item.request,
+                                    item.text_fields,
+                                    item.facets,
+                                    self.limits.max_facet_buckets_per_field,
+                                ))
+                                .await?;
+                            Ok::<_, Error>((idx, outcome))
+                        }
+                    }))
+                    .buffer_unordered(batch_concurrency);
+                while let Some((idx, outcome)) = stream.try_next().await? {
+                    outcomes[idx] = Some(outcome);
+                }
+            }
+            let outcomes: Vec<(NativeQueryResponse, QueryMeterStats)> = outcomes
+                .into_iter()
+                .map(|slot| slot.expect("every batch item completed"))
+                .collect();
+            drop(extra_engine_permits);
+            drop(extra_api_permits);
+            if consistency == ReadConsistency::Strong {
+                tokio::try_join!(
+                    super::sharded::check_sharded_open(&self.engine, record),
+                    self.verify_index_unchanged(principal.tenant(), record),
+                )?;
+            }
+            return Ok((outcomes, snapshot_age_ms));
+        }
+
+        let (snapshot, snapshot_age_ms) = self
+            .engine
+            .select_query_snapshot(principal, &record.id, consistency)
+            .await?;
+        let _engine_permit = self.engine.admit_operation()?;
+        let target_concurrency = (self.engine.cpu_tasks() / 2)
+            .clamp(1, self.limits.max_query_batch)
+            .min(items.len());
+        let mut extra_api_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+        let mut extra_engine_permits = Vec::with_capacity(target_concurrency.saturating_sub(1));
+        for _ in 1..target_concurrency {
+            let Ok(api_extra) = self.api.operations.try_acquire() else {
+                break;
+            };
+            let Ok(engine_extra) = self.engine.admit_operation() else {
+                drop(api_extra);
+                break;
+            };
+            extra_api_permits.push(api_extra);
+            extra_engine_permits.push(engine_extra);
+        }
+        let batch_concurrency = 1 + extra_engine_permits.len();
+        let read_ctx = crate::storage::query::ReadContext::capture();
+        let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
+            (0..item_count).map(|_| None).collect();
+        {
+            use futures::{StreamExt, TryStreamExt};
+            let mut stream =
+                futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
+                    let cut = snapshot.clone();
+                    let item_ctx = read_ctx.clone();
+                    async move {
+                        let outcome = item_ctx
+                            .scope(self.execute_query_on_snapshot(
+                                record,
+                                cut,
+                                consistency,
+                                snapshot_age_ms,
+                                item.request,
+                                item.text_fields,
+                                item.facets,
+                            ))
+                            .await?;
+                        Ok::<_, Error>((idx, outcome))
+                    }
+                }))
+                .buffer_unordered(batch_concurrency);
+            while let Some((idx, outcome)) = stream.try_next().await? {
+                outcomes[idx] = Some(outcome);
+            }
+        }
+        let outcomes: Vec<(NativeQueryResponse, QueryMeterStats)> = outcomes
+            .into_iter()
+            .map(|slot| slot.expect("every batch item completed"))
+            .collect();
+        drop(extra_engine_permits);
+        drop(extra_api_permits);
+        if consistency == ReadConsistency::Strong {
+            tokio::try_join!(
+                self.engine.check_index_open(&record.id),
+                self.verify_index_unchanged(principal.tenant(), record),
+            )?;
+        }
+        Ok((outcomes, snapshot_age_ms))
+    }
+
     async fn lookup_read_index(
         &self,
         tenant: &str,
@@ -1882,13 +1870,12 @@ impl NativeApi {
         &self,
         tenant: &str,
         namespace: &NamespaceRef,
-    ) -> Result<IndexRecord> {
+        stale: &IndexRecord,
+    ) -> Result<(IndexRecord, bool)> {
         self.api
-            .invalidate_cached_index(tenant, &namespace.namespace, &namespace.index);
-        self.catalog
-            .get_index(tenant, &namespace.namespace, &namespace.index)
+            .refresh_cached_read_index(tenant, &namespace.namespace, &namespace.index, stale)
             .await
-            .map_err(catalog_error)
+            .map_err(api_failure_to_error)
     }
 
     async fn verify_index_unchanged(&self, tenant: &str, record: &IndexRecord) -> Result<()> {

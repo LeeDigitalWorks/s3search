@@ -284,13 +284,12 @@ async fn fetch_and_decode_cached_shard_reps(
     Ok(out)
 }
 
-async fn load_prior_shard_reps(
+async fn load_prior_tree_manifest(
     blobs: &dyn BlobStore,
     tenant: &str,
     logical_index: &str,
-    dimension: usize,
     shard_ids: &[IndexId],
-) -> Result<Option<Vec<(String, Vec<Vec<f32>>)>>> {
+) -> Result<Option<GlobalReadTreeManifest>> {
     let base_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}");
     let head_key = format!("{base_prefix}/head");
     let Some((head_bytes, _)) = blobs.read_global_tree_head(&head_key).await? else {
@@ -320,10 +319,7 @@ async fn load_prior_shard_reps(
     {
         return Ok(None);
     }
-    match fetch_and_decode_cached_shard_reps(blobs, &manifest, dimension).await {
-        Ok(reps) => Ok(Some(reps)),
-        Err(_) => Ok(None),
-    }
+    Ok(Some(manifest))
 }
 
 async fn fetch_and_decode_global_centers(
@@ -540,33 +536,12 @@ pub async fn build_and_publish_global_read_tree(
         }
     }
 
-    let maybe_cached_reps =
-        load_prior_shard_reps(blobs, tenant, logical_index, schema.dimension, shard_ids).await?;
+    let prior_manifest = load_prior_tree_manifest(blobs, tenant, logical_index, shard_ids).await?;
 
-    let mut fetched = futures::stream::iter(shard_ids.iter().enumerate().map(|(idx, shard_id)| {
-        let cached_entry = maybe_cached_reps
-            .as_ref()
-            .and_then(|entries| entries.get(idx))
-            .map(|(digest, reps)| (digest.as_str(), reps.as_slice()));
-        async move {
+    let mut fetched_snapshots = futures::stream::iter(shard_ids.iter().enumerate().map(
+        |(idx, shard_id)| async move {
             let snapshot = metadata.snapshot(shard_id).await?;
             let unindexed_wal = snapshot_has_unindexed_wal(&snapshot);
-            if let Some(manifest_ref) = &snapshot.manifest
-                && !unindexed_wal
-                && let Some((cached_digest, cached_reps)) = cached_entry
-                && !cached_digest.is_empty()
-                && manifest_ref.object.sha256 == cached_digest
-                && !cached_reps.is_empty()
-            {
-                return Ok::<_, Error>((
-                    idx,
-                    cached_reps.to_vec(),
-                    manifest_ref.object.sha256.clone(),
-                ));
-            }
-            let reps =
-                sample_shard_representatives_from_snapshot(blobs, shard_id, schema, &snapshot)
-                    .await?;
             let digest = if !unindexed_wal {
                 snapshot
                     .manifest
@@ -576,14 +551,84 @@ pub async fn build_and_publish_global_read_tree(
             } else {
                 String::new()
             };
-            Ok::<_, Error>((idx, reps, digest))
-        }
-    }))
+            Ok::<_, Error>((idx, snapshot, digest))
+        },
+    ))
     .buffer_unordered(SHARD_SAMPLE_CONCURRENCY);
+
+    let mut snapshots: Vec<Option<(Snapshot, String)>> = vec![None; shard_ids.len()];
+    while let Some((idx, snapshot, digest)) = fetched_snapshots.try_next().await? {
+        snapshots[idx] = Some((snapshot, digest));
+    }
+
+    let mut matched_shards = vec![false; shard_ids.len()];
+    let mut matched_count = 0usize;
+    if let Some(pm) = prior_manifest.as_ref() {
+        for (idx, entry) in snapshots.iter().enumerate() {
+            let (_, current_digest) = entry.as_ref().expect("every shard snapshot fetched");
+            if !current_digest.is_empty()
+                && pm
+                    .shard_manifest_digests
+                    .get(idx)
+                    .is_some_and(|cached_digest| cached_digest == current_digest)
+            {
+                matched_shards[idx] = true;
+                matched_count += 1;
+            }
+        }
+    }
+
+    let cached_reps = if matched_count > 0 {
+        let pm = prior_manifest
+            .as_ref()
+            .expect("matched_count > 0 requires prior_manifest");
+        fetch_and_decode_cached_shard_reps(blobs, pm, schema.dimension)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
     let mut ordered_reps: Vec<Option<(Vec<Vec<f32>>, String)>> = vec![None; shard_ids.len()];
-    while let Some((idx, reps, digest)) = fetched.try_next().await? {
+    let mut unmatched_indices = Vec::new();
+    let mut changed_count = 0usize;
+    for idx in 0..shard_ids.len() {
+        let (_, current_digest) = snapshots[idx]
+            .as_ref()
+            .expect("every shard snapshot fetched");
+        if matched_shards[idx]
+            && let Some(reps_list) = cached_reps.as_ref()
+            && let Some((cached_digest, reps)) = reps_list.get(idx)
+            && !cached_digest.is_empty()
+            && cached_digest == current_digest
+            && !reps.is_empty()
+        {
+            ordered_reps[idx] = Some((reps.clone(), current_digest.clone()));
+        } else {
+            unmatched_indices.push(idx);
+            if !matched_shards[idx] {
+                changed_count += 1;
+            }
+        }
+    }
+
+    let snapshots_ref = &snapshots;
+    let mut sampled_unmatched =
+        futures::stream::iter(unmatched_indices.into_iter().map(|idx| async move {
+            let shard_id = &shard_ids[idx];
+            let (snapshot, current_digest) = snapshots_ref[idx]
+                .as_ref()
+                .expect("every shard snapshot fetched");
+            let reps =
+                sample_shard_representatives_from_snapshot(blobs, shard_id, schema, snapshot)
+                    .await?;
+            Ok::<_, Error>((idx, reps, current_digest.clone()))
+        }))
+        .buffer_unordered(SHARD_SAMPLE_CONCURRENCY);
+    while let Some((idx, reps, digest)) = sampled_unmatched.try_next().await? {
         ordered_reps[idx] = Some((reps, digest));
     }
+
     let mut per_shard_reps = Vec::with_capacity(shard_ids.len());
     let mut shard_manifest_digests = Vec::with_capacity(shard_ids.len());
     for entry in ordered_reps {
@@ -592,7 +637,22 @@ pub async fn build_and_publish_global_read_tree(
         shard_manifest_digests.push(digest);
     }
 
-    build_and_publish_global_read_tree_from_representatives(
+    let total_samples: usize = per_shard_reps.iter().map(Vec::len).sum();
+    let eff_l0 = l0_clusters
+        .clamp(1, MAX_GLOBAL_READ_TREE_L0_CLUSTERS)
+        .min(total_samples.clamp(1, MAX_GLOBAL_TRAIN_SAMPLES));
+    let precomputed_l0_centers = if changed_count == 0
+        && let Some(pm) = prior_manifest.as_ref()
+        && pm.l0_count == eff_l0
+    {
+        fetch_and_decode_global_centers(blobs, &pm.l0_centers, pm.l0_count)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    build_and_publish_global_read_tree_with_prior_centers(
         blobs,
         tenant,
         logical_index,
@@ -602,6 +662,7 @@ pub async fn build_and_publish_global_read_tree(
         shard_manifest_digests,
         l0_clusters,
         multi_assign,
+        precomputed_l0_centers,
     )
     .await
 }
@@ -621,6 +682,34 @@ pub async fn build_and_publish_global_read_tree_from_representatives(
     shard_manifest_digests: Vec<String>,
     l0_clusters: usize,
     multi_assign: usize,
+) -> Result<GlobalReadTreeHead> {
+    build_and_publish_global_read_tree_with_prior_centers(
+        blobs,
+        tenant,
+        logical_index,
+        schema,
+        shard_ids,
+        per_shard_reps,
+        shard_manifest_digests,
+        l0_clusters,
+        multi_assign,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_and_publish_global_read_tree_with_prior_centers(
+    blobs: &dyn BlobStore,
+    tenant: &str,
+    logical_index: &str,
+    schema: &IndexSchema,
+    shard_ids: &[IndexId],
+    per_shard_reps: Vec<Vec<Vec<f32>>>,
+    shard_manifest_digests: Vec<String>,
+    l0_clusters: usize,
+    multi_assign: usize,
+    precomputed_l0_centers: Option<Vec<Vec<f64>>>,
 ) -> Result<GlobalReadTreeHead> {
     if tenant.is_empty()
         || logical_index.is_empty()
@@ -662,20 +751,28 @@ pub async fn build_and_publish_global_read_tree_from_representatives(
     let eff_l0 = l0_clusters
         .clamp(1, MAX_GLOBAL_READ_TREE_L0_CLUSTERS)
         .min(train_samples.len());
-    let train_options = s3v_index::HierarchicalTrainingOptions {
-        l0_clusters: eff_l0,
-        l1_per_l0: 1,
-        samples_per_centroid: 32,
-        ..s3v_index::HierarchicalTrainingOptions::default()
+    let global_l0_centers = match precomputed_l0_centers {
+        Some(centers) if centers.len() == eff_l0 => centers,
+        _ => {
+            let train_options = s3v_index::HierarchicalTrainingOptions {
+                l0_clusters: eff_l0,
+                l1_per_l0: 1,
+                samples_per_centroid: 32,
+                ..s3v_index::HierarchicalTrainingOptions::default()
+            };
+            let train_schema = schema.clone();
+            let trained = tokio::task::spawn_blocking(move || {
+                s3v_index::HierarchicalCentroids::train(
+                    &train_schema,
+                    &train_samples,
+                    train_options,
+                )
+            })
+            .await
+            .map_err(|_| Error::Dependency("global read tree centroid training failed".into()))??;
+            trained.l0_centers().to_vec()
+        }
     };
-    let train_schema = schema.clone();
-    let trained = tokio::task::spawn_blocking(move || {
-        s3v_index::HierarchicalCentroids::train(&train_schema, &train_samples, train_options)
-    })
-    .await
-    .map_err(|_| Error::Dependency("global read tree centroid training failed".into()))??;
-
-    let global_l0_centers = trained.l0_centers().to_vec();
     let g_count = global_l0_centers.len();
     if g_count == 0 || g_count > MAX_GLOBAL_READ_TREE_L0_CLUSTERS {
         return Err(corrupt(
@@ -688,16 +785,56 @@ pub async fn build_and_publish_global_read_tree_from_representatives(
     let raw_per_shard: Vec<Vec<Vec<f32>>> = shard_reps.iter().map(|(_, r)| r.clone()).collect();
     let (global_l0_centers, coarse_shard_routing) = tokio::task::spawn_blocking(move || {
         // Track minimum squared distance from any representative in `shard_idx` to group `g`.
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 16)
+            .min(shard_reps.len().max(1));
+        let chunk_size = shard_reps.len().div_ceil(workers).max(1);
+        let partial_maps: Vec<Vec<BTreeMap<usize, f64>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = shard_reps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let centers = &global_l0_centers;
+                    scope.spawn(move || {
+                        let mut local: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
+                        for (shard_idx, reps) in chunk {
+                            for vec in reps {
+                                let coords = s3v_index::coordinates(routing_metric, vec);
+                                let top_groups = s3v_index::rank_centers(
+                                    routing_metric,
+                                    centers,
+                                    vec,
+                                    eff_multi,
+                                );
+                                for g in top_groups {
+                                    let dist = s3v_index::squared_distance(&centers[g], &coords);
+                                    local[g]
+                                        .entry(*shard_idx)
+                                        .and_modify(|prev| {
+                                            if dist < *prev {
+                                                *prev = dist;
+                                            }
+                                        })
+                                        .or_insert(dist);
+                                }
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("coarse shard routing worker"))
+                .collect()
+        });
         let mut group_shard_dists: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
-        for (shard_idx, reps) in &shard_reps {
-            for vec in reps {
-                let coords = s3v_index::coordinates(routing_metric, vec);
-                let top_groups =
-                    s3v_index::rank_centers(routing_metric, &global_l0_centers, vec, eff_multi);
-                for g in top_groups {
-                    let dist = s3v_index::squared_distance(&global_l0_centers[g], &coords);
+        for worker_maps in partial_maps {
+            for (g, map) in worker_maps.into_iter().enumerate() {
+                for (shard_idx, dist) in map {
                     group_shard_dists[g]
-                        .entry(*shard_idx)
+                        .entry(shard_idx)
                         .and_modify(|prev| {
                             if dist < *prev {
                                 *prev = dist;
@@ -1556,5 +1693,158 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.manifest.shard_count, 24);
+    }
+
+    #[tokio::test]
+    async fn incremental_rebuild_all_unchanged_skips_checkpoint_gets_and_updates_multi_assign() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBlobStore {
+            inner: Arc<dyn BlobStore>,
+            shard_checkpoint_gets: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for CountingBlobStore {
+            async fn put(&self, key: &str, value: Bytes) -> Result<ObjectRef> {
+                self.inner.put(key, value).await
+            }
+
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                if reference.key.contains("/checkpoints/") {
+                    self.shard_checkpoint_gets.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.get(reference).await
+            }
+
+            async fn read_global_tree_head(
+                &self,
+                key: &str,
+            ) -> Result<Option<(Bytes, Option<String>)>> {
+                self.inner.read_global_tree_head(key).await
+            }
+
+            async fn cas_put_global_tree_head(
+                &self,
+                key: &str,
+                bytes: Bytes,
+                expected_etag: Option<&str>,
+            ) -> Result<ObjectRef> {
+                self.inner
+                    .cas_put_global_tree_head(key, bytes, expected_etag)
+                    .await
+            }
+        }
+
+        let backend = Arc::new(InMemory::new());
+        let raw_blobs: Arc<dyn BlobStore> =
+            Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        let blobs = Arc::new(CountingBlobStore {
+            inner: Arc::clone(&raw_blobs),
+            shard_checkpoint_gets: AtomicUsize::new(0),
+        });
+        let metadata = Arc::new(MemoryMetadata::default());
+        let tenant = "tenant-fast-inc";
+        let logical_index = "idx-fast-inc";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..4)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("shard-{i:02}"),
+            })
+            .collect();
+        let engine = Engine::new(metadata.clone(), Arc::clone(&raw_blobs))
+            .with_vector_only_checkpoints(true);
+        for (shard_ord, shard_id) in shard_ids.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "fast-writer")
+                .await
+                .unwrap();
+            let mut vec = vec![0.02_f32; 8];
+            vec[shard_ord] = 1.0;
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("init-{shard_ord}"),
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: format!("k-{shard_ord}"),
+                            vector: vec,
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+
+        // Initial build reads shard checkpoints and builds with multi_assign=1.
+        let head1 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            4,
+            1,
+        )
+        .await
+        .unwrap();
+
+        // Unchanged rebuild with higher multi_assign=2 reuses L0 centers with zero checkpoint GETs
+        // while recomputing coarse_shard_routing for the new multi_assign.
+        blobs.shard_checkpoint_gets.store(0, Ordering::Relaxed);
+        let head2 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            4,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_ne!(head1.tree_uuid, head2.tree_uuid);
+        assert_eq!(blobs.shard_checkpoint_gets.load(Ordering::Relaxed), 0);
+
+        let loaded1 = {
+            let bytes = raw_blobs.get(&head1.manifest).await.unwrap();
+            decode::<GlobalReadTreeManifest>(&bytes).unwrap()
+        };
+        let loaded2 = load_global_read_tree(raw_blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded2.manifest.l0_count, 4);
+        let total_assigns_1: usize = loaded1.coarse_shard_routing.iter().map(Vec::len).sum();
+        let total_assigns_2: usize = loaded2
+            .manifest
+            .coarse_shard_routing
+            .iter()
+            .map(Vec::len)
+            .sum();
+        assert!(total_assigns_2 > total_assigns_1);
+        let mut q = vec![0.02_f32; 8];
+        q[2] = 1.0;
+        assert_eq!(loaded2.route_shards(Metric::Cosine, &q, 1), vec![2]);
     }
 }

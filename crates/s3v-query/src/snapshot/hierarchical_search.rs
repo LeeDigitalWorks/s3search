@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 pub const DEFAULT_HIERARCHICAL_L0_PROBES: usize = 4;
-const L1_PARTITION_FETCH_WIDTH: usize = 4;
+const L1_PARTITION_FETCH_WIDTH: usize = 8;
 
 tokio::task_local! {
     static HIERARCHICAL_L0_PROBES: usize;
