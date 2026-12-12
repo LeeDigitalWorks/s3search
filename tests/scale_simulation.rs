@@ -913,6 +913,7 @@ struct ServingScaleProfile {
     centroid_reads: usize,
     l1_fetch_width: usize,
     rerank_per_shard: usize,
+    use_global_rerank: bool,
     shard_probes: usize,
     l0_probes: usize,
     centroid_probes: usize,
@@ -955,9 +956,18 @@ fn simulate_serving_scale(
     let cold_cand_waves = (raw_cand_gets / p.centroid_reads.max(1) as f64).ceil();
     let cold_cand_ms = cold_cand_waves * cand_wave_ms;
 
-    let rerank_pages_per_shard = (p.rerank_per_shard as f64 / AVG_RERANK_PAGE_DOCS).ceil()
-        * (0.65 + 0.35 * pages_per_cluster);
-    let cold_rerank_gets = (p.shard_probes as f64 * rerank_pages_per_shard).round();
+    let cold_rerank_gets = if p.use_global_rerank {
+        // Two-phase GlobalRerankCoordinator prunes distant shards down to global top-B candidates,
+        // confining rerank page GETs to the 2-3 closest shards instead of every probed shard.
+        let global_pages = (p.rerank_per_shard as f64 / AVG_RERANK_PAGE_DOCS).ceil()
+            * (0.65 + 0.35 * pages_per_cluster)
+            + 2.0;
+        global_pages.round()
+    } else {
+        let rerank_pages_per_shard = (p.rerank_per_shard as f64 / AVG_RERANK_PAGE_DOCS).ceil()
+            * (0.65 + 0.35 * pages_per_cluster);
+        (p.shard_probes as f64 * rerank_pages_per_shard).round()
+    };
     let cold_rerank_waves = (cold_rerank_gets / p.centroid_reads.max(1) as f64).ceil();
     let cold_rerank_ms = cold_rerank_waves * cand_wave_ms;
 
@@ -1024,12 +1034,13 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             centroid_reads: 8,
             l1_fetch_width: 4,
             rerank_per_shard: 128,
+            use_global_rerank: false,
             shard_probes: 8,
             l0_probes: 8,
             centroid_probes: 24,
         },
         ServingScaleProfile {
-            label: "Stage 1 (Engine fixes, 4x4GiB)",
+            label: "Stage 1 (Wave2 fixes, 4x4GiB)",
             readers: 4,
             ram_gib_per_reader: 4.0,
             nvme_gib_per_reader: 8.0,
@@ -1038,12 +1049,13 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             centroid_reads: 64,
             l1_fetch_width: 8,
             rerank_per_shard: 32,
+            use_global_rerank: false,
             shard_probes: 8,
             l0_probes: 8,
             centroid_probes: 24,
         },
         ServingScaleProfile {
-            label: "Stage 2 (Engine+4x4x12, 4x4GiB)",
+            label: "Stage 1b (Wave3 GlobalRerank)",
             readers: 4,
             ram_gib_per_reader: 4.0,
             nvme_gib_per_reader: 8.0,
@@ -1051,7 +1063,23 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             data_entry_cap: 65536,
             centroid_reads: 64,
             l1_fetch_width: 8,
-            rerank_per_shard: 64,
+            rerank_per_shard: 96,
+            use_global_rerank: true,
+            shard_probes: 8,
+            l0_probes: 8,
+            centroid_probes: 24,
+        },
+        ServingScaleProfile {
+            label: "Stage 2 (Wave3+4x4x12, 4x4GiB)",
+            readers: 4,
+            ram_gib_per_reader: 4.0,
+            nvme_gib_per_reader: 8.0,
+            dir_entry_cap: 4096,
+            data_entry_cap: 65536,
+            centroid_reads: 64,
+            l1_fetch_width: 8,
+            rerank_per_shard: 96,
+            use_global_rerank: true,
             shard_probes: 4,
             l0_probes: 4,
             centroid_probes: 12,
@@ -1065,7 +1093,8 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             data_entry_cap: 65536,
             centroid_reads: 64,
             l1_fetch_width: 8,
-            rerank_per_shard: 64,
+            rerank_per_shard: 96,
+            use_global_rerank: true,
             shard_probes: 4,
             l0_probes: 4,
             centroid_probes: 12,
@@ -1105,7 +1134,10 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
 
         let base = &rows[0];
         let stage1 = &rows[1];
-        let stage3 = &rows[3];
+        let stage1b = &rows[2];
+        let stage3 = rows.last().unwrap();
+        assert!(stage1b.cold_gets_per_query <= stage1.cold_gets_per_query);
+        assert!(stage1b.rerank_mib_per_query < stage1.rerank_mib_per_query);
         if shards == 128 {
             // Calibrate against live 100M measurement: 1582.23 ms cold strong p50 (+-25%).
             assert!(
@@ -1309,6 +1341,8 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
         cold_rerank_gets: usize,
         cold_cand_gets: usize,
         cold_bytes: usize,
+        warm_gets: usize,
+        warm_rerank_gets: usize,
         w16_gets: usize,
         w16_rerank_gets: usize,
         w16_peak_inflight: usize,
@@ -1475,6 +1509,7 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
                 .unwrap()
                 .with_vector_only_checkpoints(true)
                     .with_checkpoint_cache(32 * 1024 * 1024)
+                    .with_shared_checkpoint_loads(true)
                     .with_centroid_probes(24)
                     .with_hierarchical_l0_probes(8)
                     .unwrap()
@@ -1559,6 +1594,32 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
             let cold_bytes = store.bytes_read.load(Ordering::SeqCst);
             let cold_peak = store.peak_in_flight.load(Ordering::SeqCst).max(1);
 
+            // Re-run probes sequentially with warm RAM cache + Eventual read consistency.
+            store.reset_counters();
+            for (_, qvec) in probes {
+                let _ = native
+                    .query_with_options(
+                        principal,
+                        NativeQueryRequest {
+                            namespace: ns.clone(),
+                            mode: NativeQueryMode::Vector,
+                            vector: Some(qvec.clone()),
+                            text_query: None,
+                            top_k: 10,
+                            filter: None,
+                            fusion: Default::default(),
+                            include_vector: false,
+                            include_metadata: false,
+                            include_text: false,
+                        },
+                        ev_opts.clone(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let warm_gets = store.total_gets.load(Ordering::SeqCst);
+            let warm_rerank_gets = store.rerank_gets.load(Ordering::SeqCst);
+
             // Evict once more so the w=16 concurrent eventual wave exercises semaphore contention over uncached blocks.
             api.evict_tenant_cache(principal.tenant());
             store.reset_counters();
@@ -1607,6 +1668,8 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
                 cold_rerank_gets,
                 cold_cand_gets,
                 cold_bytes,
+                warm_gets,
+                warm_rerank_gets,
                 w16_gets,
                 w16_rerank_gets,
                 w16_peak_inflight,
@@ -1619,9 +1682,9 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
         }
 
         let legacy = run_profile(
-            "Legacy (reads=8, rerank=128/sh)",
+            "Legacy (reads=8, global=1024)",
             8,
-            Some(512),
+            Some(1024),
             &store,
             blobs.clone(),
             metadata.clone(),
@@ -1632,7 +1695,7 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
         )
         .await;
         let optimized = run_profile(
-            "Optimized (reads=64, rerank=32/sh)",
+            "Wave3 (reads=64, global=96)",
             64,
             None,
             &store,
@@ -1645,16 +1708,20 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
         )
         .await;
 
-        println!("\n=== SUITE F: Live-Engine 16-Shard RaBitQ Simulation (16 cold + w=16 concurrent) ===");
+        println!(
+            "\n=== SUITE F: Live-Engine 16-Shard RaBitQ Simulation (16 cold + 16 warm + w=16 concurrent) ==="
+        );
         for r in [&legacy, &optimized] {
             println!(
-                "{:<35} cold_gets={:>4} (cand={:>4}, rerank={:>4}) bytes={:>8} hit@10={:.3} | \
+                "{:<32} cold_gets={:>4} (cand={:>4}, rerank={:>4}) bytes={:>8} warm_gets={:>3} (rr={:>2}) hit@10={:.3} | \
                  w16_gets={:>4} (rerank={:>4}) peak_inflight={:>3} ok={}/{} 429={} | proj_cold={:>6.1}ms proj_w16_qps={:>6.2}",
                 r.label,
                 r.cold_gets,
                 r.cold_cand_gets,
                 r.cold_rerank_gets,
                 r.cold_bytes,
+                r.warm_gets,
+                r.warm_rerank_gets,
                 r.self_hit_at_10,
                 r.w16_gets,
                 r.w16_rerank_gets,
@@ -1667,38 +1734,44 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
             );
         }
 
-        assert_eq!(optimized.w16_429, 0, "expected zero 429s in optimized profile");
+        assert_eq!(optimized.w16_429, 0, "expected zero 429s in Wave3 profile");
         assert_eq!(
             optimized.w16_ok,
             probes.len(),
-            "expected all w=16 queries to succeed in optimized profile"
+            "expected all w=16 queries to succeed in Wave3 profile"
         );
         assert!(
             optimized.self_hit_at_10 >= 0.90,
-            "optimized self_hit@10 {:.3} dropped below 0.90",
+            "Wave3 self_hit@10 {:.3} dropped below 0.90",
             optimized.self_hit_at_10
         );
         assert!(
             legacy.self_hit_at_10 - optimized.self_hit_at_10 <= 0.0625,
-            "optimized recall {:.3} regressed vs legacy {:.3}",
+            "Wave3 recall {:.3} regressed vs legacy {:.3}",
             optimized.self_hit_at_10,
             legacy.self_hit_at_10
         );
         assert!(
-            optimized.cold_rerank_gets < legacy.cold_rerank_gets,
-            "expected fewer rerank GETs: opt={} legacy={}",
+            optimized.cold_rerank_gets < (legacy.cold_rerank_gets * 3) / 4,
+            "expected >= 25% fewer rerank GETs: wave3={} legacy={}",
             optimized.cold_rerank_gets,
             legacy.cold_rerank_gets
         );
         assert!(
+            optimized.warm_gets < optimized.cold_gets / 5,
+            "expected >5x warm RAM cache GET reduction: warm={} cold={}",
+            optimized.warm_gets,
+            optimized.cold_gets
+        );
+        assert!(
             optimized.w16_peak_inflight > legacy.w16_peak_inflight,
-            "expected higher peak concurrency with protected_ann_reads=64: opt={} legacy={}",
+            "expected higher peak concurrency with protected_ann_reads=64: wave3={} legacy={}",
             optimized.w16_peak_inflight,
             legacy.w16_peak_inflight
         );
         assert!(
-            optimized.projected_w16_qps > legacy.projected_w16_qps,
-            "expected higher projected w=16 QPS: opt={:.2} legacy={:.2}",
+            optimized.projected_w16_qps > legacy.projected_w16_qps * 2.0,
+            "expected >2x higher projected w=16 QPS: wave3={:.2} legacy={:.2}",
             optimized.projected_w16_qps,
             legacy.projected_w16_qps
         );

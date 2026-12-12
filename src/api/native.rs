@@ -1879,18 +1879,29 @@ impl NativeApi {
     }
 
     async fn verify_index_unchanged(&self, tenant: &str, record: &IndexRecord) -> Result<()> {
+        let key = (
+            tenant.to_owned(),
+            record.bucket.clone(),
+            record.name.clone(),
+        );
         let current = match self
-            .catalog
-            .get_index(tenant, &record.bucket, &record.name)
+            .api
+            .strong_index_verify_coalescer
+            .coalesce(&key, || async {
+                self.catalog
+                    .get_index(tenant, &record.bucket, &record.name)
+                    .await
+                    .map_err(catalog_error)
+            })
             .await
         {
             Ok(current) => current,
-            Err(error @ (CatalogError::Conflict | CatalogError::NotFound)) => {
+            Err(error @ (Error::AlreadyExists | Error::NotFound)) => {
                 self.api
                     .invalidate_cached_index(tenant, &record.bucket, &record.name);
-                return Err(catalog_error(error));
+                return Err(error);
             }
-            Err(error) => return Err(catalog_error(error)),
+            Err(error) => return Err(error),
         };
         if current.id != record.id || current.shard_ids != record.shard_ids {
             self.api

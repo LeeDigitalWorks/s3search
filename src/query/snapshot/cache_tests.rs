@@ -1111,8 +1111,12 @@ async fn compact_checkpoint_reranks_canonical_pages_and_applies_wal_changes() {
             metric("s3search_compact_workspace_reservations_total{outcome=\"admitted\"}"),
             page_reads + 2
         );
+        let cap_metric = format!(
+            "s3search_compact_workspace_bytes{{kind=\"capacity_bytes\"}} {}\n",
+            super::DEFAULT_COMPACT_WORKSPACE_BYTES
+        );
         for expected in [
-            "s3search_compact_workspace_bytes{kind=\"capacity_bytes\"} 67108864\n",
+            cap_metric.as_str(),
             "s3search_compact_workspace_bytes{kind=\"reserved_bytes\"} 0\n",
             "s3search_compact_workspace_reservations_total{outcome=\"rejected\"} 1\n",
         ] {

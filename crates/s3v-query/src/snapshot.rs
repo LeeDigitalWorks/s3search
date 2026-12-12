@@ -61,8 +61,8 @@ pub(in crate::snapshot) use compact_search::{
     CentroidScoringGate, centroid_identity_charge, search_centroid_pages,
 };
 pub use compact_search::{
-    search_centroid_snapshot, search_centroid_snapshot_observed, search_centroid_snapshot_planned,
-    search_compact_pages,
+    GlobalRerankCoordinator, search_centroid_snapshot, search_centroid_snapshot_observed,
+    search_centroid_snapshot_planned, search_compact_pages, with_global_rerank_shard,
 };
 pub use compact_workspace::{
     CompactPageKind, CompactWorkspaceReservation, DEFAULT_COMPACT_WORKSPACE_BYTES,
@@ -141,6 +141,7 @@ pub struct SnapshotCache {
     replayed: Option<ReadCache<replay_cache::ReplayKey, replay_cache::ReplayOverlay>>,
     centroids: ReadCache<CheckpointKey, s3v_index::Centroids>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
+    centroid_directory_loads: CoalescedLoads<CheckpointKey, ProtectedView>,
     centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,
     compact_candidates: ReadCache<CheckpointPageKey, CachedCandidateBatch>,
     compact_candidate_loads: CoalescedLoads<CheckpointPageKey, CachedCandidateBatch>,

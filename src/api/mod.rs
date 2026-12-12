@@ -158,6 +158,8 @@ pub struct Api {
     pub(super) engine: Arc<Engine>,
     pub(super) catalog: Arc<dyn Catalog>,
     index_cache: RwLock<IndexRecordCache>,
+    pub(super) strong_index_verify_coalescer:
+        crate::engine::LinearizableKeyCoalescer<(String, String, String), IndexRecord>,
     global_tree_cache: std::sync::Mutex<lru::LruCache<(String, String), GlobalTreeCacheValue>>,
     global_tree_inflight: GlobalTreeInflightMap,
     pub(super) config: ApiConfig,
@@ -640,6 +642,7 @@ impl Api {
             writer_routes: None,
             catalog,
             index_cache: RwLock::default(),
+            strong_index_verify_coalescer: crate::engine::LinearizableKeyCoalescer::default(),
             global_tree_cache: std::sync::Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CACHED_GLOBAL_TREES)
                     .expect("global tree cache capacity is positive"),

@@ -31,6 +31,7 @@ use prewarm::PrewarmLifecycle;
 mod read;
 pub(crate) use read::VectorReadStage;
 mod snapshots;
+pub(crate) use snapshots::LinearizableKeyCoalescer;
 mod text_cache;
 
 pub const DEFAULT_EVENTUAL_MAX_STALENESS_MS: u64 = 2_000;

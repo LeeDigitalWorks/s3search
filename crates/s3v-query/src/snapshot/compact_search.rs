@@ -6,13 +6,196 @@ use super::{
     SnapshotCache, SnapshotReadRef, bounded_read_cpu_permit, centroid_page_budget,
     compact_workspace, json_value_charge, read_cpu_permit, replay_cache, route_plan,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+
+tokio::task_local! {
+    static GLOBAL_RERANK_SLOT: (Arc<GlobalRerankCoordinator>, usize);
+}
+
+enum GlobalSlotState {
+    Pending,
+    Left,
+    Submitted {
+        encoding: s3v_index::Encoding,
+        scores: Vec<(f64, u64, usize)>,
+    },
+}
+
+struct GlobalRerankInner {
+    slots: Vec<GlobalSlotState>,
+    pending_count: usize,
+    skip_pruning: bool,
+    selection: Option<HashMap<usize, BTreeSet<usize>>>,
+}
+
+/// Coordinates global top-`global_budget` compact-rerank selection across concurrent shards
+/// so distant shards skip expensive canonical rerank page GETs.
+pub struct GlobalRerankCoordinator {
+    global_budget: usize,
+    inner: Mutex<GlobalRerankInner>,
+    notify: Notify,
+}
+
+impl GlobalRerankCoordinator {
+    pub fn new(expected_shards: usize, global_budget: usize) -> Self {
+        let slots = (0..expected_shards)
+            .map(|_| GlobalSlotState::Pending)
+            .collect();
+        Self {
+            global_budget,
+            inner: Mutex::new(GlobalRerankInner {
+                slots,
+                pending_count: expected_shards,
+                skip_pruning: expected_shards <= 1 || global_budget == 0,
+                selection: None,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn finalize_locked(inner: &mut GlobalRerankInner, global_budget: usize) {
+        if inner.selection.is_some() || inner.skip_pruning {
+            return;
+        }
+        let mut expected_encoding: Option<s3v_index::Encoding> = None;
+        let mut combined: Vec<(f64, u64, usize, usize)> = Vec::new();
+        for (slot, state) in inner.slots.iter().enumerate() {
+            if let GlobalSlotState::Submitted { encoding, scores } = state {
+                if let Some(first) = expected_encoding {
+                    if *encoding != first {
+                        inner.skip_pruning = true;
+                        return;
+                    }
+                } else {
+                    expected_encoding = Some(*encoding);
+                }
+                for &(distance, sequence, local_idx) in scores {
+                    combined.push((distance, sequence, slot, local_idx));
+                }
+            }
+        }
+        combined.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        combined.truncate(global_budget);
+        let mut map: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+        for (_, _, slot, local_idx) in combined {
+            map.entry(slot).or_default().insert(local_idx);
+        }
+        inner.selection = Some(map);
+    }
+
+    fn leave(&self, slot: usize) {
+        let notify = {
+            let mut inner = self.inner.lock().expect("global rerank lock");
+            let Some(slot_state) = inner.slots.get_mut(slot) else {
+                return;
+            };
+            if matches!(*slot_state, GlobalSlotState::Pending) {
+                *slot_state = GlobalSlotState::Left;
+                inner.pending_count = inner.pending_count.saturating_sub(1);
+                if inner.pending_count == 0 {
+                    Self::finalize_locked(&mut inner, self.global_budget);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if notify {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Submit one shard's candidate distances `(distance, sequence, local_idx)` and wait until all
+    /// participating shards have submitted or exited early. Returns `Some(retained_indices)` or
+    /// `None` if cross-shard pruning is disabled/aborted (mixed encodings, etc.).
+    pub(super) async fn submit_and_wait(
+        &self,
+        slot: usize,
+        encoding: s3v_index::Encoding,
+        scores: Vec<(f64, u64, usize)>,
+    ) -> Option<BTreeSet<usize>> {
+        let mut notify_now = false;
+        let ready = {
+            let mut inner = self.inner.lock().expect("global rerank lock");
+            let slot_state = inner.slots.get_mut(slot)?;
+            if !matches!(*slot_state, GlobalSlotState::Pending) {
+                return None;
+            }
+            *slot_state = GlobalSlotState::Submitted { encoding, scores };
+            inner.pending_count = inner.pending_count.saturating_sub(1);
+            if inner.pending_count == 0 {
+                Self::finalize_locked(&mut inner, self.global_budget);
+                notify_now = true;
+            }
+            notify_now
+        };
+        if ready {
+            self.notify.notify_waiters();
+        }
+        loop {
+            let notified = {
+                let inner = self.inner.lock().expect("global rerank lock");
+                if inner.pending_count == 0 {
+                    if inner.skip_pruning {
+                        return None;
+                    }
+                    return Some(
+                        inner
+                            .selection
+                            .as_ref()
+                            .and_then(|map| map.get(&slot).cloned())
+                            .unwrap_or_default(),
+                    );
+                }
+                self.notify.notified()
+            };
+            notified.await;
+        }
+    }
+}
+
+struct ShardRerankGuard {
+    coordinator: Arc<GlobalRerankCoordinator>,
+    slot: usize,
+}
+
+impl Drop for ShardRerankGuard {
+    fn drop(&mut self) {
+        self.coordinator.leave(self.slot);
+    }
+}
+
+/// Bind a shard future to a `GlobalRerankCoordinator` slot with an RAII exit guard so early
+/// exits or cancellations release waiting sibling shards cleanly.
+pub async fn with_global_rerank_shard<F>(
+    coordinator: Arc<GlobalRerankCoordinator>,
+    shard_slot: usize,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    let _guard = ShardRerankGuard {
+        coordinator: Arc::clone(&coordinator),
+        slot: shard_slot,
+    };
+    GLOBAL_RERANK_SLOT
+        .scope((coordinator, shard_slot), future)
+        .await
+}
 
 struct RetainedCentroidPage {
     page: Arc<CentroidPageData>,
@@ -718,6 +901,60 @@ pub(super) async fn search_compact_pages_timed(
         next = end;
     }
 
+    if request.filter.is_none()
+        && let Ok((coordinator, slot)) =
+            GLOBAL_RERANK_SLOT.try_with(|pair| (Arc::clone(&pair.0), pair.1))
+    {
+        let mut all: Vec<CompactCandidate> = candidates.values.drain().collect();
+        let scores: Vec<(f64, u64, usize)> = all
+            .iter()
+            .enumerate()
+            .map(|(idx, candidate)| (candidate.distance, candidate.sequence, idx))
+            .collect();
+        let selection = coordinator.submit_and_wait(slot, encoding, scores).await;
+        match selection {
+            Some(keep) => {
+                for (idx, item) in all.drain(..).enumerate() {
+                    if keep.contains(&idx) {
+                        candidates.values.push(item);
+                    }
+                }
+            }
+            None => {
+                for item in all {
+                    candidates.values.push(item);
+                }
+            }
+        }
+    }
+
+    if candidates.values.is_empty() {
+        drop(candidates);
+        if overlay.records.is_empty() {
+            return Ok((Vec::new(), Arc::new(Records::new())));
+        }
+        let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+        let hits = crate::score_records(
+            &key.schema,
+            overlay.records.iter(),
+            request.vector,
+            request.top_k,
+            request.filter,
+        )?;
+        let matched = hits
+            .iter()
+            .map(|hit| {
+                let record = overlay
+                    .records
+                    .get(&hit.key)
+                    .cloned()
+                    .expect("scored overlay candidate");
+                (hit.key.clone(), record)
+            })
+            .collect();
+        return Ok((hits, Arc::new(matched)));
+    }
+
     let selected_count = candidates.values.len();
     // Reserve a conservative bounded payload for every selected canonical record
     // before its full-precision page read, independently of the replay overlay.
@@ -1125,6 +1362,7 @@ pub async fn search_centroid_snapshot_observed(
             None,
             timing,
         )
+        .boxed()
         .await
         .map(Some);
     }
@@ -1246,4 +1484,87 @@ pub async fn search_centroid_snapshot_observed(
         cache.centroids.remember(key, built, charge);
     }
     Ok(Some((hits, Arc::new(candidates))))
+}
+
+#[cfg(test)]
+mod global_rerank_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn global_rerank_prunes_weak_shards_to_zero_candidates() {
+        let coord = Arc::new(GlobalRerankCoordinator::new(3, 3));
+        let (r0, r1, r2) = tokio::join!(
+            with_global_rerank_shard(coord.clone(), 0, async {
+                coord
+                    .submit_and_wait(
+                        0,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(0.1, 1, 0), (0.3, 2, 1), (0.9, 3, 2)],
+                    )
+                    .await
+            }),
+            with_global_rerank_shard(coord.clone(), 1, async {
+                coord
+                    .submit_and_wait(
+                        1,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(0.2, 4, 0), (1.5, 5, 1)],
+                    )
+                    .await
+            }),
+            with_global_rerank_shard(coord.clone(), 2, async {
+                coord
+                    .submit_and_wait(
+                        2,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(2.0, 6, 0), (3.0, 7, 1)],
+                    )
+                    .await
+            }),
+        );
+        assert_eq!(r0, Some(BTreeSet::from([0, 1])));
+        assert_eq!(r1, Some(BTreeSet::from([0])));
+        assert_eq!(r2, Some(BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    async fn global_rerank_early_exit_sibling_releases_waiters() {
+        let coord = Arc::new(GlobalRerankCoordinator::new(2, 2));
+        let waiter = with_global_rerank_shard(coord.clone(), 0, async {
+            coord
+                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.4, 10, 0)])
+                .await
+        });
+        let early_exit = with_global_rerank_shard(coord.clone(), 1, async {
+            // Simulates a non-compact or empty shard returning before compact search.
+            42usize
+        });
+        let (kept, exited) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(waiter, early_exit)
+        })
+        .await
+        .expect("early-exit sibling must unblock waiting shard immediately");
+        assert_eq!(exited, 42);
+        assert_eq!(kept, Some(BTreeSet::from([0])));
+    }
+
+    #[tokio::test]
+    async fn global_rerank_mixed_encoding_skips_pruning_safely() {
+        let coord = Arc::new(GlobalRerankCoordinator::new(2, 1));
+        let (r0, r1) = tokio::join!(
+            with_global_rerank_shard(coord.clone(), 0, async {
+                coord
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.1, 1, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(coord.clone(), 1, async {
+                coord
+                    .submit_and_wait(1, s3v_index::Encoding::Int8, vec![(5.0, 2, 0)])
+                    .await
+            }),
+        );
+        assert_eq!(r0, None);
+        assert_eq!(r1, None);
+    }
 }

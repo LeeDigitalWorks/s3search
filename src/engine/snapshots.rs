@@ -70,17 +70,19 @@ impl<T> Default for CoalesceState<T> {
     }
 }
 
-/// Strictly linearizable, cancellation-safe per-index flight coalescer.
+/// Strictly linearizable, cancellation-safe per-key flight coalescer.
 ///
 /// A request arriving at `t_call` never joins an upstream `fetch()` that started
 /// before `t_call`: if a flight is currently active, the caller waits in the
 /// next pending wave and runs (or shares) a fresh `fetch()` started only after
 /// the active wave completes or is cancelled.
-pub(super) struct LinearizableCoalescer<T> {
-    flights: Arc<std::sync::Mutex<HashMap<IndexId, CoalesceState<T>>>>,
+pub(crate) struct LinearizableKeyCoalescer<K, T> {
+    flights: Arc<std::sync::Mutex<HashMap<K, CoalesceState<T>>>>,
 }
 
-impl<T> Default for LinearizableCoalescer<T> {
+pub(super) type LinearizableCoalescer<T> = LinearizableKeyCoalescer<IndexId, T>;
+
+impl<K, T> Default for LinearizableKeyCoalescer<K, T> {
     fn default() -> Self {
         Self {
             flights: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -88,25 +90,25 @@ impl<T> Default for LinearizableCoalescer<T> {
     }
 }
 
-struct ActiveGuard<T> {
-    id: IndexId,
-    flights: Arc<std::sync::Mutex<HashMap<IndexId, CoalesceState<T>>>>,
+struct ActiveGuard<K: Eq + std::hash::Hash + Clone, T> {
+    id: K,
+    flights: Arc<std::sync::Mutex<HashMap<K, CoalesceState<T>>>>,
 }
 
-impl<T> Drop for ActiveGuard<T> {
+impl<K: Eq + std::hash::Hash + Clone, T> Drop for ActiveGuard<K, T> {
     fn drop(&mut self) {
         let mut flights = self.flights.lock().expect("coalescer flights lock");
         advance_or_clear_locked(&mut flights, &self.id);
     }
 }
 
-struct WaiterGuard<T> {
-    id: IndexId,
+struct WaiterGuard<K: Eq + std::hash::Hash + Clone, T> {
+    id: K,
     wave: Arc<PendingWave<T>>,
-    flights: Arc<std::sync::Mutex<HashMap<IndexId, CoalesceState<T>>>>,
+    flights: Arc<std::sync::Mutex<HashMap<K, CoalesceState<T>>>>,
 }
 
-impl<T> Drop for WaiterGuard<T> {
+impl<K: Eq + std::hash::Hash + Clone, T> Drop for WaiterGuard<K, T> {
     fn drop(&mut self) {
         if self.wave.released.load(Ordering::Acquire) {
             return;
@@ -134,16 +136,19 @@ impl<T> Drop for WaiterGuard<T> {
     }
 }
 
-enum FlightEntry<T> {
-    Leader(ActiveGuard<T>),
+enum FlightEntry<K: Eq + std::hash::Hash + Clone, T> {
+    Leader(ActiveGuard<K, T>),
     Waiter {
         wave: Arc<PendingWave<T>>,
         rx: watch::Receiver<bool>,
-        _guard: WaiterGuard<T>,
+        _guard: WaiterGuard<K, T>,
     },
 }
 
-fn advance_or_clear_locked<T>(flights: &mut HashMap<IndexId, CoalesceState<T>>, id: &IndexId) {
+fn advance_or_clear_locked<K: Eq + std::hash::Hash, T>(
+    flights: &mut HashMap<K, CoalesceState<T>>,
+    id: &K,
+) {
     let Some(state) = flights.get_mut(id) else {
         return;
     };
@@ -158,8 +163,10 @@ fn advance_or_clear_locked<T>(flights: &mut HashMap<IndexId, CoalesceState<T>>, 
     }
 }
 
-impl<T: Clone + Send + Sync + 'static> LinearizableCoalescer<T> {
-    pub(super) async fn coalesce<F, Fut>(&self, id: &IndexId, mut fetch: F) -> Result<T>
+impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
+    LinearizableKeyCoalescer<K, T>
+{
+    pub(crate) async fn coalesce<F, Fut>(&self, id: &K, mut fetch: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -208,7 +215,7 @@ impl<T: Clone + Send + Sync + 'static> LinearizableCoalescer<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn pending_waiters(&self, id: &IndexId) -> usize {
+    pub(super) fn pending_waiters(&self, id: &K) -> usize {
         self.flights
             .lock()
             .expect("coalescer flights lock")
@@ -218,7 +225,7 @@ impl<T: Clone + Send + Sync + 'static> LinearizableCoalescer<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn is_active(&self, id: &IndexId) -> bool {
+    pub(super) fn is_active(&self, id: &K) -> bool {
         self.flights
             .lock()
             .expect("coalescer flights lock")

@@ -16,7 +16,7 @@ use crate::{
     model::{IndexId, MAX_MUTATIONS, Mutation, Snapshot, VersionedDocument},
     query::{Filter, SearchHit},
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -256,35 +256,75 @@ async fn probe_vector_shards(
     u64,
 )> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
-    let per_shard_rerank = if filter.is_none() {
-        sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k)
-    } else {
-        None
-    };
-    let mut stream = futures::stream::iter(targets.into_iter().map(|shard_id| async move {
-        let mut local_stage = VectorReadStage::default();
-        let query_fut = engine.query_vector_documents(
-            principal,
-            &shard_id,
-            vector,
-            top_k,
-            filter,
-            &mut local_stage,
-        );
-        let (result, records) = match per_shard_rerank {
-            Some(rerank) => {
-                s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+    let fanout = shard_op_fanout(engine);
+    let results = if filter.is_none() && targets.len() > 2 && targets.len() <= fanout {
+        let global_rerank_budget = engine
+            .compact_rerank()
+            .unwrap_or(96)
+            .max(top_k.saturating_mul(4));
+        let per_shard_gather = (global_rerank_budget / 2)
+            .max(top_k.saturating_mul(2))
+            .min(global_rerank_budget);
+        let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
+            targets.len(),
+            global_rerank_budget,
+        ));
+        futures::future::try_join_all(targets.into_iter().enumerate().map(|(slot, shard_id)| {
+            let coordinator = Arc::clone(&coordinator);
+            async move {
+                let mut local_stage = VectorReadStage::default();
+                let query_fut = engine
+                    .query_vector_documents(
+                        principal,
+                        &shard_id,
+                        vector,
+                        top_k,
+                        filter,
+                        &mut local_stage,
+                    )
+                    .boxed();
+                let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
+                    per_shard_gather,
+                    s3v_query::snapshot::with_global_rerank_shard(coordinator, slot, query_fut),
+                )
+                .await?;
+                Ok::<_, Error>((result.hits, records, local_stage))
             }
-            None => query_fut.await?,
+        }))
+        .await?
+    } else {
+        let per_shard_rerank = if filter.is_none() {
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k)
+        } else {
+            None
         };
-        Ok::<_, Error>((result.hits, records, local_stage))
-    }))
-    .buffer_unordered(shard_op_fanout(engine));
+        futures::stream::iter(targets.into_iter().map(|shard_id| async move {
+            let mut local_stage = VectorReadStage::default();
+            let query_fut = engine.query_vector_documents(
+                principal,
+                &shard_id,
+                vector,
+                top_k,
+                filter,
+                &mut local_stage,
+            );
+            let (result, records) = match per_shard_rerank {
+                Some(rerank) => {
+                    s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+                }
+                None => query_fut.await?,
+            };
+            Ok::<_, Error>((result.hits, records, local_stage))
+        }))
+        .buffer_unordered(fanout)
+        .try_collect::<Vec<_>>()
+        .await?
+    };
 
     let mut all_hits = Vec::new();
     let mut shard_maps = Vec::with_capacity(indices.len());
     let mut scanned = 0u64;
-    while let Some((hits, records, local_stage)) = stream.try_next().await? {
+    for (hits, records, local_stage) in results {
         *stage = local_stage;
         scanned = scanned.saturating_add(records.len().max(hits.len()) as u64);
         all_hits.extend(hits);
@@ -562,29 +602,67 @@ async fn probe_vector_snapshots(
     u64,
 )> {
     let target_len = targets.len();
-    let per_shard_rerank = if filter.is_none() {
-        sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
+    let fanout = shard_cpu_fanout(engine);
+    let results = if filter.is_none() && target_len > 2 && target_len <= fanout {
+        let global_rerank_budget = engine
+            .compact_rerank()
+            .unwrap_or(96)
+            .max(top_k.saturating_mul(4));
+        let per_shard_gather = (global_rerank_budget / 2)
+            .max(top_k.saturating_mul(2))
+            .min(global_rerank_budget);
+        let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
+            target_len,
+            global_rerank_budget,
+        ));
+        futures::future::try_join_all(targets.into_iter().enumerate().map(
+            |(slot, (shard_id, cut))| {
+                let coordinator = Arc::clone(&coordinator);
+                async move {
+                    let mut stage = VectorReadStage::default();
+                    let query_fut = engine
+                        .query_vector_documents_on_snapshot(
+                            &shard_id, cut, vector, top_k, filter, &mut stage,
+                        )
+                        .boxed();
+                    let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
+                        per_shard_gather,
+                        s3v_query::snapshot::with_global_rerank_shard(coordinator, slot, query_fut),
+                    )
+                    .await?;
+                    Ok::<_, Error>((result.hits, records))
+                }
+            },
+        ))
+        .await?
     } else {
-        None
-    };
-    let mut stream = futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| async move {
-        let mut stage = VectorReadStage::default();
-        let query_fut = engine
-            .query_vector_documents_on_snapshot(&shard_id, cut, vector, top_k, filter, &mut stage);
-        let (result, records) = match per_shard_rerank {
-            Some(rerank) => {
-                s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
-            }
-            None => query_fut.await?,
+        let per_shard_rerank = if filter.is_none() {
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
+        } else {
+            None
         };
-        Ok::<_, Error>((result.hits, records))
-    }))
-    .buffer_unordered(shard_cpu_fanout(engine));
+        futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| async move {
+            let mut stage = VectorReadStage::default();
+            let query_fut = engine.query_vector_documents_on_snapshot(
+                &shard_id, cut, vector, top_k, filter, &mut stage,
+            );
+            let (result, records) = match per_shard_rerank {
+                Some(rerank) => {
+                    s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+                }
+                None => query_fut.await?,
+            };
+            Ok::<_, Error>((result.hits, records))
+        }))
+        .buffer_unordered(fanout)
+        .try_collect::<Vec<_>>()
+        .await?
+    };
 
     let mut all_hits = Vec::new();
     let mut shard_maps = Vec::with_capacity(target_len);
     let mut scanned_vectors = 0u64;
-    while let Some((shard_hits, records)) = stream.try_next().await? {
+    for (shard_hits, records) in results {
         scanned_vectors =
             scanned_vectors.saturating_add(records.len().max(shard_hits.len()) as u64);
         all_hits.extend(shard_hits);

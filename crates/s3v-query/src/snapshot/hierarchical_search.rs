@@ -4,7 +4,7 @@ use super::{
     SnapshotReadRef, compact_search, compact_workspace, replay_cache::ReplayOverlay, route_plan,
 };
 use crate::{CentroidQuery, Result, SearchHit, snapshot::MaterializationTiming};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_index::centroid_blocks::Cluster;
 use s3v_proto::{IndexId, Snapshot};
 use std::{
@@ -115,12 +115,6 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     };
     cache.metrics.observe_centroid_query_route(route);
 
-    let wal_overlay = cache
-        .ann_overlay(blobs, key, snapshot, budget, timing.as_deref_mut())
-        .await?;
-    let overlay =
-        compact_search::merge_delta_and_wal_overlay(blobs, cache, key, directory, wal_overlay)
-            .await?;
     let l0_order = if l0_centers.is_empty() {
         Vec::new()
     } else {
@@ -132,9 +126,17 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         )
     };
     let initial_l0 = active_l0_probes(l0_probes_override).min(l0_order.len());
-    let initial_partitions =
-        load_l1_partitions(blobs, cache, directory, key, &l0_order[..initial_l0]).await?;
     let mut next_l0 = initial_l0;
+    let overlay_fut = async {
+        let wal_overlay = cache
+            .ann_overlay(blobs, key, snapshot, budget, timing.as_deref_mut())
+            .await?;
+        compact_search::merge_delta_and_wal_overlay(blobs, cache, key, directory, wal_overlay).await
+    };
+    let (overlay, initial_partitions) = tokio::try_join!(
+        overlay_fut.boxed(),
+        load_l1_partitions(blobs, cache, directory, key, &l0_order[..initial_l0]).boxed(),
+    )?;
 
     let encoding = directory.compact_encoding().or_else(|| {
         initial_partitions

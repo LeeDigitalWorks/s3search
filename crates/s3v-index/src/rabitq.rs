@@ -65,13 +65,30 @@ impl NibbleTables {
                 code_bytes.len()
             )));
         }
-        let mut dot = 0.0_f64;
-        for (byte_idx, &byte) in code_bytes.iter().enumerate() {
-            let lo = usize::from(byte & 0x0f);
-            let hi = usize::from(byte >> 4);
-            dot += self.tables[byte_idx * 2][lo] + self.tables[byte_idx * 2 + 1][hi];
+        let mut dot0 = 0.0_f64;
+        let mut dot1 = 0.0_f64;
+        let mut dot2 = 0.0_f64;
+        let mut dot3 = 0.0_f64;
+        let mut byte_chunks = code_bytes.chunks_exact(4);
+        let mut table_chunks = self.tables.chunks_exact(8);
+        for (bytes, tables) in (&mut byte_chunks).zip(&mut table_chunks) {
+            let b0 = bytes[0];
+            let b1 = bytes[1];
+            let b2 = bytes[2];
+            let b3 = bytes[3];
+            dot0 += tables[0][usize::from(b0 & 0x0f)] + tables[1][usize::from(b0 >> 4)];
+            dot1 += tables[2][usize::from(b1 & 0x0f)] + tables[3][usize::from(b1 >> 4)];
+            dot2 += tables[4][usize::from(b2 & 0x0f)] + tables[5][usize::from(b2 >> 4)];
+            dot3 += tables[6][usize::from(b3 & 0x0f)] + tables[7][usize::from(b3 >> 4)];
         }
-        Ok(dot)
+        for (&byte, pair) in byte_chunks
+            .remainder()
+            .iter()
+            .zip(table_chunks.remainder().chunks_exact(2))
+        {
+            dot0 += pair[0][usize::from(byte & 0x0f)] + pair[1][usize::from(byte >> 4)];
+        }
+        Ok((dot0 + dot1) + (dot2 + dot3))
     }
 
     /// Estimates `||x - q||^2` against precomputed query tables and `||q||^2`.

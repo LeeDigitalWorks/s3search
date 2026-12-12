@@ -189,11 +189,12 @@ impl SnapshotCache {
                     MAX_DIRECTORY_CACHE_ENTRIES,
                 ),
             ),
+            centroid_directory_loads: CoalescedLoads::default(),
             centroid_pages: ReadCache::new(wal_budget - 2 * (wal_budget / 16)),
             compact_candidates: ReadCache::with_capacity(
-                canonical_budget / 4,
+                canonical_budget / 2,
                 scaled_cache_entries(
-                    canonical_budget / 4,
+                    canonical_budget / 2,
                     COMPACT_CACHE_BYTES_PER_ENTRY,
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
@@ -916,18 +917,28 @@ impl SnapshotCache {
         if let Some(directory) = self.centroid_directories.get(key) {
             return Ok(directory);
         }
-        let directory = match view {
-            Some(view) => view.with_centroid_coordinates(store).await?.unwrap_or(view),
-            None => {
-                self.factory
+        if let Some(view) = view {
+            let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
+            let charge = centroid_directory_charge(key, &directory);
+            return Ok(self
+                .centroid_directories
+                .remember(key.clone(), directory, charge));
+        }
+        self.centroid_directory_loads
+            .get_or_init(key.clone(), || {}, async {
+                if let Some(directory) = self.centroid_directories.get(key) {
+                    return Ok(directory);
+                }
+                let directory = self
+                    .factory
                     .open_view(store, &key.index, &key.schema, &key.manifest)
-                    .await?
-            }
-        };
-        let charge = centroid_directory_charge(key, &directory);
-        Ok(self
-            .centroid_directories
-            .remember(key.clone(), directory, charge))
+                    .await?;
+                let charge = centroid_directory_charge(key, &directory);
+                Ok(self
+                    .centroid_directories
+                    .remember(key.clone(), directory, charge))
+            })
+            .await
     }
 
     pub(super) fn cached_centroid_page(
