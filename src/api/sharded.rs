@@ -225,6 +225,26 @@ pub(super) async fn resolve_global_tree_routes(
     Ok(Some(routed))
 }
 
+pub(super) fn global_rerank_limits(
+    configured_rerank: Option<usize>,
+    top_k: usize,
+) -> (usize, usize) {
+    let base = configured_rerank.unwrap_or(96);
+    // Explicit per-shard configs (e.g. Some(64)) expect single-shard headroom; grant 2x
+    // across multi-shard pools before global pruning so recall stays high while capping
+    // total rerank work far below `targets.len() * base`.
+    let global_budget = if configured_rerank.is_some() {
+        base.saturating_mul(2)
+    } else {
+        base
+    }
+    .max(top_k.saturating_mul(4));
+    let per_shard_gather = (global_budget / 2)
+        .max(top_k.saturating_mul(2))
+        .min(global_budget);
+    (global_budget, per_shard_gather)
+}
+
 pub(super) fn sharded_per_shard_rerank(
     global_rerank: usize,
     probed_shards: usize,
@@ -258,13 +278,8 @@ async fn probe_vector_shards(
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
     let fanout = shard_op_fanout(engine);
     let results = if filter.is_none() && targets.len() > 2 && targets.len() <= fanout {
-        let global_rerank_budget = engine
-            .compact_rerank()
-            .unwrap_or(96)
-            .max(top_k.saturating_mul(4));
-        let per_shard_gather = (global_rerank_budget / 2)
-            .max(top_k.saturating_mul(2))
-            .min(global_rerank_budget);
+        let (global_rerank_budget, per_shard_gather) =
+            global_rerank_limits(engine.compact_rerank(), top_k);
         let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
             targets.len(),
             global_rerank_budget,
@@ -604,13 +619,8 @@ async fn probe_vector_snapshots(
     let target_len = targets.len();
     let fanout = shard_cpu_fanout(engine);
     let results = if filter.is_none() && target_len > 2 && target_len <= fanout {
-        let global_rerank_budget = engine
-            .compact_rerank()
-            .unwrap_or(96)
-            .max(top_k.saturating_mul(4));
-        let per_shard_gather = (global_rerank_budget / 2)
-            .max(top_k.saturating_mul(2))
-            .min(global_rerank_budget);
+        let (global_rerank_budget, per_shard_gather) =
+            global_rerank_limits(engine.compact_rerank(), top_k);
         let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
             target_len,
             global_rerank_budget,
@@ -1475,5 +1485,9 @@ mod tests {
                 case.expected
             );
         }
+        assert_eq!(global_rerank_limits(None, 10), (96, 48));
+        assert_eq!(global_rerank_limits(Some(64), 10), (128, 64));
+        assert_eq!(global_rerank_limits(Some(128), 10), (256, 128));
+        assert_eq!(global_rerank_limits(None, 50), (200, 100));
     }
 }
