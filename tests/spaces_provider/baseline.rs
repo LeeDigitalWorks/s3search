@@ -511,7 +511,7 @@ async fn subbench2_encrypted_packed_lookup(
         cfg.cpu_tasks,
     );
     let api = Arc::new(api);
-    let bucket = "p2-b2";
+    let bucket = "bench-b2";
     let index = "idx-b2";
     create_bucket_and_index(&api, &principal, bucket, index).await;
 
@@ -952,7 +952,7 @@ async fn subbench3_g4_group_commit(
         G4RunConfig {
             spaces_etags: cfg.spaces_etags,
             writer_owner: "spaces-g4",
-            bucket: "p2-b3",
+            bucket: "bench-b3",
             index: "idx-b3",
             conditional_permits: None,
             immutable_concurrency: None,
@@ -980,7 +980,7 @@ async fn subbench3b_g4_wide_128(
         G4RunConfig {
             spaces_etags: cfg.spaces_etags,
             writer_owner: "spaces-g4-wide",
-            bucket: "p2-b3b",
+            bucket: "bench-b3b",
             index: "idx-b3b",
             conditional_permits: Some(256),
             immutable_concurrency: Some(32),

@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_filter_hints_prune_lower_bounds_and_tighten_cardinality_estimates() {
+    fn filter_hints_prune_lower_bounds_and_tighten_cardinality_estimates() {
         use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
         use std::collections::BTreeMap;
 

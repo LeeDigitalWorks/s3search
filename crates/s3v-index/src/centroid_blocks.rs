@@ -699,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_filter_hints_prune_ranges_existence_and_overflow_with_zero_false_negatives() {
+    fn filter_hints_prune_ranges_existence_and_overflow_with_zero_false_negatives() {
         let records: Vec<_> = (0..140)
             .map(|i| {
                 let mut metadata = BTreeMap::from([

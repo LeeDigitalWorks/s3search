@@ -14,9 +14,9 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 mod append;
-#[cfg(test)]
-mod c1_frontier_tests;
 mod claim;
+#[cfg(test)]
+mod collapsed_frontier_tests;
 mod compaction;
 mod lifecycle;
 mod load;

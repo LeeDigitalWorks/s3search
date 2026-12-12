@@ -56,7 +56,7 @@ fn api_config() -> ApiConfig {
     ApiConfig {
         region: "us-west-2".into(),
         account_id: "123456789012".into(),
-        writer_owner: "wave_n4_test_writer".into(),
+        writer_owner: "sharded_test_writer".into(),
     }
 }
 
@@ -699,7 +699,7 @@ async fn global_read_tree_64_shard_prunes_to_8_probes_with_high_recall_and_hybri
         let principal = principal.clone();
         async move {
             let writer = engine
-                .ensure_api_writer(&principal, &shard_id, "wave_n4_test_writer")
+                .ensure_api_writer(&principal, &shard_id, "sharded_test_writer")
                 .await
                 .unwrap();
             engine

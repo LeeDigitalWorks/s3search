@@ -1291,7 +1291,7 @@ mod tests {
         assert!(cached.is_disk_backed());
         assert!(cached.has_persistent_field_postings());
 
-        // Weighted field query exercises F2 BaseFieldPostings end-to-end on disk-backed pack.
+        // Weighted field query exercises BaseFieldPostings end-to-end on disk-backed pack.
         let fields = BTreeMap::from([("title".into(), 2.0), ("text".into(), 1.0)]);
         let hyb = engine
             .hybrid_search_documents_with_fusion(

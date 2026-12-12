@@ -1884,7 +1884,7 @@ async fn unencrypted_engine_with_disabled_protected_ram_cache_blocks_lexical_dis
     let metadata = Arc::new(
         native_metadata(
             backend.clone(),
-            "p2_1_unencrypted_ram_cache_off",
+            "unencrypted_ram_cache_off",
             None,
             &ConditionalOperationBudget::default(),
         )
@@ -1892,7 +1892,7 @@ async fn unencrypted_engine_with_disabled_protected_ram_cache_blocks_lexical_dis
     );
     let store = Arc::new(ObjectStoreBlob::new(backend));
     let mut cfg = crate::config::server::ServerConfig::default();
-    cfg.cache.disk_dir = Some("/tmp/s3search-p2-1-disk".into());
+    cfg.cache.disk_dir = Some("/tmp/s3search-cache-disk".into());
     let disabled_env = BTreeMap::from([(
         String::from("S3SEARCH_PROTECTED_RAM_CACHE"),
         String::from("0"),
@@ -1921,7 +1921,7 @@ async fn unencrypted_engine_with_disabled_protected_ram_cache_blocks_lexical_dis
     drop(engine);
 
     // Explicit lexical_dir fails closed when S3SEARCH_PROTECTED_RAM_CACHE=0 even if protected = false.
-    cfg.cache.lexical_dir = Some("/tmp/s3search-p2-1-lex".into());
+    cfg.cache.lexical_dir = Some("/tmp/s3search-cache-lex".into());
     let err = match configured_engine_with_resolver(
         &ConfigResolver::new(Some(&cfg), &disabled_env),
         metadata,

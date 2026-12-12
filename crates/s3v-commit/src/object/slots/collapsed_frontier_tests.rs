@@ -90,18 +90,20 @@ async fn collapsed_direct_wal_blocks_65th_unsealed_slot_on_rollup_failure_and_re
         inner: Arc::new(InMemory::new()),
         fail_control_puts: AtomicBool::new(false),
     });
-    let mut writer_runtime = SlotRuntime::new(shared.clone(), "c1_cap", None, false).unwrap();
+    let mut writer_runtime =
+        SlotRuntime::new(shared.clone(), "collapsed_frontier_cap", None, false).unwrap();
     writer_runtime.create_first = true;
     writer_runtime.collapsed_direct_wal = true;
     // Even an adversarial interval above 32 must still respect the 64-slot reader horizon.
     writer_runtime.collapsed_rollup_interval = 64;
 
-    let mut reader_runtime = SlotRuntime::new(shared.clone(), "c1_cap", None, false).unwrap();
+    let mut reader_runtime =
+        SlotRuntime::new(shared.clone(), "collapsed_frontier_cap", None, false).unwrap();
     reader_runtime.collapsed_direct_wal = true;
 
     let id = IndexId {
         tenant: "tenant".into(),
-        index: "c1-frontier".into(),
+        index: "collapsed-frontier".into(),
     };
     let schema = IndexSchema {
         version: FORMAT_VERSION,
@@ -155,18 +157,18 @@ async fn collapsed_direct_wal_blocks_65th_unsealed_slot_on_rollup_failure_and_re
 async fn collapsed_tail_reader_rejects_unsealed_slot_beyond_64_slot_horizon_after_reload() {
     let shared = Arc::new(InMemory::new());
     let mut writer_runtime =
-        SlotRuntime::new(shared.clone(), "c1_reader_bound", None, false).unwrap();
+        SlotRuntime::new(shared.clone(), "collapsed_reader_bound", None, false).unwrap();
     writer_runtime.create_first = true;
     writer_runtime.collapsed_direct_wal = true;
     writer_runtime.collapsed_rollup_interval = 64;
 
     let mut reader_runtime =
-        SlotRuntime::new(shared.clone(), "c1_reader_bound", None, false).unwrap();
+        SlotRuntime::new(shared.clone(), "collapsed_reader_bound", None, false).unwrap();
     reader_runtime.collapsed_direct_wal = true;
 
     let id = IndexId {
         tenant: "tenant".into(),
-        index: "c1-reader".into(),
+        index: "collapsed-reader".into(),
     };
     let schema = IndexSchema {
         version: FORMAT_VERSION,

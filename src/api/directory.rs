@@ -393,14 +393,14 @@ mod tests {
 
     #[tokio::test]
     async fn nested_directory_prefix_does_not_change_native_namespace_rules() {
-        let directory = DirectorySource::new(Arc::new(InMemory::new()), "p0/scope").unwrap();
+        let directory = DirectorySource::new(Arc::new(InMemory::new()), "dir/scope").unwrap();
         put(
             &directory,
             "tenants",
             "tenant-a",
             json!({
                 "format_version": 1, "tenant": "tenant-a", "bucket": "private-bucket",
-                "namespace": "p0-scope", "enabled": true, "revision": 1,
+                "namespace": "dir-scope", "enabled": true, "revision": 1,
             }),
         )
         .await;
@@ -409,7 +409,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(assignment.namespace, "p0-scope");
+        assert_eq!(assignment.namespace, "dir-scope");
         assert_eq!(assignment.bucket, "private-bucket");
 
         put(
@@ -418,7 +418,7 @@ mod tests {
             "tenant-a",
             json!({
                 "format_version": 1, "tenant": "tenant-a", "bucket": "private-bucket",
-                "namespace": "p0/scope", "enabled": true, "revision": 1,
+                "namespace": "dir/scope", "enabled": true, "revision": 1,
             }),
         )
         .await;
