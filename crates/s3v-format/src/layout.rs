@@ -133,6 +133,31 @@ fn canonical_roundtrip(key: &str, path: Path) -> Result<Path, LayoutError> {
     Ok(path)
 }
 
+fn validate_key_path_only(key: &str) -> Result<(), LayoutError> {
+    if key.is_empty()
+        || key.len() > MAX_OBJECT_KEY_BYTES
+        || key.starts_with('/')
+        || key.ends_with('/')
+        || key
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        || key
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b'\\')
+    {
+        return Err(invalid("invalid immutable object key"));
+    }
+    if key
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Ok(());
+    }
+    let path = Path::parse(key).map_err(|_| invalid("invalid immutable object key"))?;
+    canonical_roundtrip(key, path)?;
+    Ok(())
+}
+
 /// Validate an immutable key with the pinned `object_store` parser and canonical roundtrip.
 ///
 /// The provider parser deliberately remains authoritative for UTF-8 and percent
@@ -156,16 +181,29 @@ pub fn checked_path(key: &str) -> Result<Path, LayoutError> {
 }
 
 pub(crate) fn canonical_uuid(value: &str) -> bool {
-    Uuid::parse_str(value)
-        .ok()
-        .is_some_and(|uuid| uuid.to_string() == value)
+    Uuid::parse_str(value).ok().is_some_and(|uuid| {
+        let mut buf = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+        uuid.as_hyphenated().encode_lower(&mut buf) == value
+    })
 }
 
 fn canonical_number(value: &str, limit: usize) -> bool {
-    value
-        .parse::<usize>()
-        .ok()
-        .is_some_and(|number| number < limit && number.to_string() == value)
+    !value.is_empty()
+        && (value == "0" || (!value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit())))
+        && value.parse::<usize>().is_ok_and(|number| number < limit)
+}
+
+fn split_fixed<const N: usize>(value: &str) -> Option<([&str; N], usize)> {
+    let mut out = [""; N];
+    let mut count = 0;
+    for part in value.split('/') {
+        if count >= N {
+            return None;
+        }
+        out[count] = part;
+        count += 1;
+    }
+    Some((out, count))
 }
 
 pub fn valid_sha256(value: &str) -> bool {
@@ -175,22 +213,11 @@ pub fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Validate one immutable object reference for the exact tenant/index scope.
-///
-/// This is the pure equivalent of root `storage::deletion_path`. Its successful
-/// result carries no retirement authority; a valid ticket and lifecycle ordering
-/// remain mandatory in the root caller. Error precedence is intentional:
-/// index ID, canonical path, cross-scope `Unauthorized`, then grammar/reference.
-pub fn scoped_retirement_path(id: &IndexId, reference: &ObjectRef) -> Result<Path, LayoutError> {
-    validate_index_id(id)?;
-    let path = checked_path(&reference.key)?;
-    let prefix = format!("v1/tenants/{}/indexes/{}/", id.tenant, id.index);
-    let relative = reference
-        .key
-        .strip_prefix(&prefix)
-        .ok_or(LayoutError::Unauthorized)?;
-    let parts: Vec<_> = relative.split('/').collect();
-    let valid = match parts.as_slice() {
+fn valid_scoped_relative_key(relative: &str) -> bool {
+    let Some((parts, len)) = split_fixed::<8>(relative) else {
+        return false;
+    };
+    match &parts[..len] {
         ["wal", uuid] => canonical_uuid(uuid),
         ["wal", "slots", ordinal] => canonical_slot_ordinal(ordinal).is_some(),
         ["slot-cuts", terminal_slot, cut] => {
@@ -328,7 +355,27 @@ pub fn scoped_retirement_path(id: &IndexId, reference: &ObjectRef) -> Result<Pat
             canonical_uuid(uuid) && canonical_number(segment, MAX_L1_DELTA_SEGMENTS)
         }
         _ => false,
-    };
+    }
+}
+
+/// Validate one immutable object reference for the exact tenant/index scope.
+///
+/// This is the pure equivalent of root `storage::deletion_path`. Its successful
+/// result carries no retirement authority; a valid ticket and lifecycle ordering
+/// remain mandatory in the root caller. Error precedence is intentional:
+/// index ID, canonical path, cross-scope `Unauthorized`, then grammar/reference.
+pub fn scoped_retirement_path(id: &IndexId, reference: &ObjectRef) -> Result<Path, LayoutError> {
+    validate_index_id(id)?;
+    let path = checked_path(&reference.key)?;
+    let relative = reference
+        .key
+        .strip_prefix("v1/tenants/")
+        .and_then(|s| s.strip_prefix(id.tenant.as_str()))
+        .and_then(|s| s.strip_prefix("/indexes/"))
+        .and_then(|s| s.strip_prefix(id.index.as_str()))
+        .and_then(|s| s.strip_prefix('/'))
+        .ok_or(LayoutError::Unauthorized)?;
+    let valid = valid_scoped_relative_key(relative);
     if !valid
         || reference.bytes < ENVELOPE_HEADER_BYTES as u64
         || reference.bytes > MAX_OBJECT_BYTES as u64
@@ -337,6 +384,34 @@ pub fn scoped_retirement_path(id: &IndexId, reference: &ObjectRef) -> Result<Pat
         return Err(invalid("invalid scoped retirement object reference"));
     }
     Ok(path)
+}
+
+/// Zero-allocation equivalent of [`KeyContext::validate`](../../s3search/crypto/struct.KeyContext.html)
+/// for envelope encryption/decryption validation, preserving exact error precedence.
+pub fn validate_encryption_object_key(id: &IndexId, key: &str) -> Result<(), LayoutError> {
+    if valid_coordination_context(id, key) {
+        return Ok(());
+    }
+    if let Some((tenant, logical_index)) = global_read_tree_key_scope(key) {
+        validate_key_path_only(key)?;
+        if tenant == id.tenant && logical_index == id.index {
+            return Ok(());
+        }
+        return Err(LayoutError::Unauthorized);
+    }
+    validate_index_id(id)?;
+    validate_key_path_only(key)?;
+    let relative = key
+        .strip_prefix("v1/tenants/")
+        .and_then(|s| s.strip_prefix(id.tenant.as_str()))
+        .and_then(|s| s.strip_prefix("/indexes/"))
+        .and_then(|s| s.strip_prefix(id.index.as_str()))
+        .and_then(|s| s.strip_prefix('/'))
+        .ok_or(LayoutError::Unauthorized)?;
+    if !valid_scoped_relative_key(relative) {
+        return Err(invalid("invalid scoped retirement object reference"));
+    }
+    Ok(())
 }
 
 /// The scoped identity bound into encryption recipes and envelope authentication.
@@ -427,11 +502,13 @@ impl CoordinationKind {
 
 /// Match root `storage::conditional::valid_context` without constructing a descriptor.
 pub fn valid_coordination_context(id: &IndexId, object_key: &str) -> bool {
-    if validate_index_id(id).is_err() || checked_path(object_key).is_err() {
+    if validate_index_id(id).is_err() || validate_key_path_only(object_key).is_err() {
         return false;
     }
-    let parts: Vec<_> = object_key.split('/').collect();
-    match parts.as_slice() {
+    let Some((parts, len)) = split_fixed::<8>(object_key) else {
+        return false;
+    };
+    match &parts[..len] {
         [
             "s3search-coordination",
             "v1",
@@ -1083,11 +1160,9 @@ pub fn global_read_tree_object_key(
     Ok(key)
 }
 
-/// Validate a canonical global read tree key (`head`, `manifest`, `l0-centers/{page}`, or `shard-reps/{page}`).
-pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
-    checked_path(key)?;
-    let parts: Vec<_> = key.split('/').collect();
-    let valid = match parts.as_slice() {
+fn global_read_tree_key_scope(key: &str) -> Option<(&str, &str)> {
+    let (parts, len) = split_fixed::<8>(key)?;
+    match &parts[..len] {
         [
             "v1",
             "tenants",
@@ -1095,7 +1170,11 @@ pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
             "global-trees",
             logical_index,
             "head",
-        ] => validate_resource_id(tenant).is_ok() && validate_resource_id(logical_index).is_ok(),
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok() =>
+        {
+            Some((tenant, logical_index))
+        }
         [
             "v1",
             "tenants",
@@ -1104,10 +1183,11 @@ pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
             logical_index,
             tree_uuid,
             "manifest",
-        ] => {
-            validate_resource_id(tenant).is_ok()
-                && validate_resource_id(logical_index).is_ok()
-                && canonical_uuid(tree_uuid)
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok()
+            && canonical_uuid(tree_uuid) =>
+        {
+            Some((tenant, logical_index))
         }
         [
             "v1",
@@ -1118,11 +1198,12 @@ pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
             tree_uuid,
             "l0-centers",
             page,
-        ] => {
-            validate_resource_id(tenant).is_ok()
-                && validate_resource_id(logical_index).is_ok()
-                && canonical_uuid(tree_uuid)
-                && canonical_number(page, MAX_HIERARCHICAL_L0_CENTER_OBJECTS)
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok()
+            && canonical_uuid(tree_uuid)
+            && canonical_number(page, MAX_HIERARCHICAL_L0_CENTER_OBJECTS) =>
+        {
+            Some((tenant, logical_index))
         }
         [
             "v1",
@@ -1133,15 +1214,21 @@ pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
             tree_uuid,
             "shard-reps",
             page,
-        ] => {
-            validate_resource_id(tenant).is_ok()
-                && validate_resource_id(logical_index).is_ok()
-                && canonical_uuid(tree_uuid)
-                && canonical_number(page, MAX_GLOBAL_TREE_SHARD_REP_OBJECTS)
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok()
+            && canonical_uuid(tree_uuid)
+            && canonical_number(page, MAX_GLOBAL_TREE_SHARD_REP_OBJECTS) =>
+        {
+            Some((tenant, logical_index))
         }
-        _ => false,
-    };
-    if !valid {
+        _ => None,
+    }
+}
+
+/// Validate a canonical global read tree key (`head`, `manifest`, `l0-centers/{page}`, or `shard-reps/{page}`).
+pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
+    validate_key_path_only(key)?;
+    if global_read_tree_key_scope(key).is_none() {
         return Err(invalid("invalid global read tree object key"));
     }
     Ok(())

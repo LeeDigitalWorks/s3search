@@ -14,11 +14,6 @@ use std::{sync::Arc, time::Duration};
 mod compat_tests;
 pub(crate) mod conditional {
     //! Conditional key-context validation; CAS and reconciliation live in the core crate.
-
-    /// Preserve the root key-management validation boundary without moving KeyContext.
-    pub(crate) fn valid_context(context: &crate::crypto::KeyContext) -> bool {
-        s3v_format::layout::valid_coordination_context(&context.index, &context.object_key)
-    }
 }
 pub(crate) mod deletion_guard;
 #[cfg(test)]

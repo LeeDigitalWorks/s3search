@@ -25,6 +25,9 @@ pub type Records = BTreeMap<String, VersionedDocument>;
 #[doc(hidden)]
 pub type RotatedCenterCache = Arc<std::sync::OnceLock<Option<Vec<Arc<[f64]>>>>>;
 
+#[doc(hidden)]
+pub type SharedCenterCache = Arc<std::sync::OnceLock<Vec<Arc<[f64]>>>>;
+
 /// One lazily fetched L1 partition directory belonging to a Format 16 hierarchical IVF checkpoint.
 #[derive(Clone)]
 pub struct HierarchicalL1Partition {
@@ -34,6 +37,8 @@ pub struct HierarchicalL1Partition {
     pub local_rerank: bool,
     #[doc(hidden)]
     pub rotated_centers: RotatedCenterCache,
+    #[doc(hidden)]
+    pub shared_centers: SharedCenterCache,
 }
 
 impl HierarchicalL1Partition {
@@ -50,7 +55,17 @@ impl HierarchicalL1Partition {
             compact_encoding,
             local_rerank,
             rotated_centers: Arc::default(),
+            shared_centers: Arc::default(),
         }
+    }
+
+    pub(crate) fn shared_centers(&self) -> &[Arc<[f64]>] {
+        self.shared_centers.get_or_init(|| {
+            self.clusters
+                .iter()
+                .map(|cluster| Arc::from(cluster.center.as_slice()))
+                .collect()
+        })
     }
 
     pub(crate) fn rotated_centers(&self, dimension: usize) -> Option<&[Arc<[f64]>]> {
@@ -233,27 +248,52 @@ impl<'a> CandidateFrame<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn score_prepared(
+    pub(crate) fn score_threshold_prepared<F, V>(
         &self,
-        center: &[f64],
+        center: Option<&[f64]>,
         metric: Metric,
         vector: &[f32],
         q_rot: Option<&[f64]>,
         c_rot: Option<&[f64]>,
+        precomputed_q_rel_norm_sq: Option<f64>,
         page_count: usize,
         cursor: u64,
-        visit: impl FnMut(u32, u64, &str, f64),
-    ) -> Result<()> {
+        cutoff: &mut f64,
+        has_changed: bool,
+        mut is_changed: F,
+        mut visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u64, &str, f64, &mut f64),
+    {
         match self.inner {
             CandidateFrameInner::Plaintext { payload, encoding } => {
+                let center = center.ok_or_else(|| corrupt("missing compact candidate center"))?;
                 let page = s3v_index::compact_candidates::decode(payload, encoding, vector.len())?;
                 if page.rows().any(|(ordinal, sequence, _)| {
                     ordinal as usize >= page_count || sequence == 0 || sequence > cursor
                 }) {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                page.score_with_metric(center, metric, vector, visit)?;
-                Ok(())
+                let mut eligible = false;
+                page.score_with_metric(
+                    center,
+                    metric,
+                    vector,
+                    |ordinal, sequence, key, distance| {
+                        if distance <= *cutoff {
+                            if has_changed && is_changed(key) {
+                                return;
+                            }
+                            eligible = true;
+                            visit(ordinal, sequence, key, distance, cutoff);
+                        } else if !eligible && has_changed && !is_changed(key) {
+                            eligible = true;
+                        }
+                    },
+                )?;
+                Ok(eligible)
             }
             CandidateFrameInner::Decoded(page) => {
                 if page.dimension() != vector.len() {
@@ -262,8 +302,18 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                page.score_with_metric_prepared(center, metric, vector, q_rot, c_rot, visit)?;
-                Ok(())
+                Ok(page.score_with_threshold_prepared::<5, _, _>(
+                    center,
+                    metric,
+                    vector,
+                    q_rot,
+                    c_rot,
+                    precomputed_q_rel_norm_sq,
+                    cutoff,
+                    has_changed,
+                    is_changed,
+                    visit,
+                )?)
             }
         }
     }
@@ -274,6 +324,10 @@ impl<'a> CandidateFrame<'a> {
 /// changed-key handling, member selection and canonical disagreement checks.
 pub trait ProtectedCandidateBatch: Send + Sync {
     fn frames(&self, single_member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>>;
+
+    fn supports_prepared_rabitq(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -305,6 +359,10 @@ pub trait ProtectedCheckpointView: Send + Sync {
         false
     }
     fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+        None
+    }
+
+    fn hierarchical_l0_centers_f32(&self) -> Option<&s3v_index::FlatCentersF32> {
         None
     }
     fn hierarchical_l0_count(&self) -> usize {

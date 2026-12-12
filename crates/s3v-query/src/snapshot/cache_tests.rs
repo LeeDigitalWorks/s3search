@@ -2019,3 +2019,107 @@ fn snapshot_cache_scales_compact_and_directory_entry_caps_with_budget() {
     }
     assert!(small.centroid_directories.bytes() <= small.centroid_directories.budget);
 }
+
+#[test]
+#[ignore = "Wave 5 ReadCache hit throughput microbenchmark"]
+fn wave5_read_cache_hit_microbench() {
+    use std::hash::{Hash, Hasher};
+
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 768,
+        metric: Metric::Cosine,
+    };
+    let make_keys = |count: usize| -> Vec<CheckpointPageKey> {
+        (0..count)
+            .map(|i| CheckpointPageKey {
+                checkpoint: CheckpointKey::new(
+                    IndexId {
+                        tenant: format!("tenant-{}", i % 4),
+                        index: format!("idx-{:04}", i % 16),
+                    },
+                    schema.clone(),
+                    ManifestRef {
+                        format_version: FORMAT_VERSION,
+                        generation: 1,
+                        indexed_through: 100,
+                        object: ObjectRef {
+                            key: format!(
+                                "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/manifest",
+                                i % 4,
+                                i % 16,
+                                i
+                            ),
+                            sha256: "a".repeat(64),
+                            bytes: 4096,
+                        },
+                    },
+                ),
+                object: ObjectRef {
+                    key: format!(
+                        "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
+                        i % 4,
+                        i % 16,
+                        i
+                    ),
+                    sha256: "b".repeat(64),
+                    bytes: 65536,
+                },
+            })
+            .collect()
+    };
+
+    let keys = make_keys(64);
+    let shared_cache = ReadCache::<CheckpointPageKey, u64>::with_capacity(64 * 1024 * 1024, 1024);
+    let mut per_tenant_cache =
+        ReadCache::<CheckpointPageKey, u64>::with_capacity(64 * 1024 * 1024, 1024);
+    per_tenant_cache.set_per_tenant_budget(Some(32 * 1024 * 1024));
+    for (i, k) in keys.iter().enumerate() {
+        shared_cache.remember(k.clone(), i as u64, 1024);
+        per_tenant_cache.remember(k.clone(), i as u64, 1024);
+    }
+
+    let iters = 200_000_usize;
+    let t_sip = std::time::Instant::now();
+    let mut sip_acc = 0_u64;
+    for i in 0..iters {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        keys[i & 63].hash(&mut h);
+        sip_acc ^= h.finish();
+    }
+    let sip_dt = t_sip.elapsed();
+
+    let t_fast = std::time::Instant::now();
+    let mut fast_acc = 0_usize;
+    for i in 0..iters {
+        fast_acc ^= cache_stripe_index(&keys[i & 63]);
+    }
+    let fast_dt = t_fast.elapsed();
+
+    let t_shared = std::time::Instant::now();
+    let mut shared_acc = 0_u64;
+    for i in 0..iters {
+        if let Some(v) = shared_cache.get(&keys[i & 63]) {
+            shared_acc += *v;
+        }
+    }
+    let shared_dt = t_shared.elapsed();
+
+    let t_tenant = std::time::Instant::now();
+    let mut tenant_acc = 0_u64;
+    for i in 0..iters {
+        if let Some(v) = per_tenant_cache.get(&keys[i & 63]) {
+            tenant_acc += *v;
+        }
+    }
+    let tenant_dt = t_tenant.elapsed();
+
+    std::hint::black_box((sip_acc, fast_acc, shared_acc, tenant_acc));
+    println!(
+        "wave5_read_cache_hit_microbench ({iters} ops, CheckpointPageKey): siphash_only={:.1} ns/op | fasthash_only={:.1} ns/op | shared_get={:.1} ns/hit | per_tenant_get={:.1} ns/hit",
+        sip_dt.as_nanos() as f64 / iters as f64,
+        fast_dt.as_nanos() as f64 / iters as f64,
+        shared_dt.as_nanos() as f64 / iters as f64,
+        tenant_dt.as_nanos() as f64 / iters as f64,
+    );
+}

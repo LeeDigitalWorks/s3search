@@ -1,4 +1,4 @@
-use super::{Error, Result, WalKey, wal_batch_budget};
+use super::{Error, Result, WalKey, read_cache::FastBuildHasher, wal_batch_budget};
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::sync::{OnceCell, Semaphore};
 
-type Loads<K, V> = Mutex<HashMap<K, Weak<OnceCell<Arc<V>>>>>;
+type Loads<K, V> = Mutex<HashMap<K, Weak<OnceCell<Arc<V>>>, FastBuildHasher>>;
 
 // Size for multi-shard query fanout + concurrent clients (shards x L0/rerank fanout)
 // while underlying `centroid_reads` and `ImmutableIoBudget` enforce storage backpressure.
@@ -127,7 +127,9 @@ fn checkpoint_flight<K: Eq + Hash, V>(
     key: K,
 ) -> (Arc<OnceCell<Arc<V>>>, bool) {
     let mut loads = loads.lock().expect("checkpoint loads");
-    loads.retain(|_, flight| flight.strong_count() != 0);
+    if loads.len() >= 32 {
+        loads.retain(|_, flight| flight.strong_count() != 0);
+    }
     let entry = loads.entry(key).or_default();
     if let Some(flight) = entry.upgrade() {
         (flight, true)

@@ -23,25 +23,27 @@ fn unit_vector(vector: &[f32]) -> Vec<f64> {
 pub(crate) fn dot_unrolled(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut s4, mut s5, mut s6, mut s7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut acc0 = [0.0_f64; 4];
+    let mut acc1 = [0.0_f64; 4];
     let mut a_chunks = a.chunks_exact(8);
     let mut b_chunks = b.chunks_exact(8);
     for (ac, bc) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
-        s0 += ac[0] * bc[0];
-        s1 += ac[1] * bc[1];
-        s2 += ac[2] * bc[2];
-        s3 += ac[3] * bc[3];
-        s4 += ac[4] * bc[4];
-        s5 += ac[5] * bc[5];
-        s6 += ac[6] * bc[6];
-        s7 += ac[7] * bc[7];
+        for lane in 0..4 {
+            acc0[lane] = ac[lane].mul_add(bc[lane], acc0[lane]);
+            acc1[lane] = ac[lane + 4].mul_add(bc[lane + 4], acc1[lane]);
+        }
     }
     let mut rem = 0.0_f64;
     for (&x, &y) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
         rem += x * y;
     }
-    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem
+    let sum = [
+        acc0[0] + acc1[0],
+        acc0[1] + acc1[1],
+        acc0[2] + acc1[2],
+        acc0[3] + acc1[3],
+    ];
+    ((sum[0] + sum[1]) + (sum[2] + sum[3])) + rem
 }
 
 pub(crate) fn flat_center_norms_sq(centers_flat: &[f64], dimension: usize) -> Vec<f64> {
@@ -72,34 +74,284 @@ pub(crate) fn flat_squared_distance(
 pub fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut s4, mut s5, mut s6, mut s7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut acc0 = [0.0_f64; 4];
+    let mut acc1 = [0.0_f64; 4];
     let mut a_chunks = a.chunks_exact(8);
     let mut b_chunks = b.chunks_exact(8);
     for (ac, bc) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
-        let d0 = ac[0] - bc[0];
-        let d1 = ac[1] - bc[1];
-        let d2 = ac[2] - bc[2];
-        let d3 = ac[3] - bc[3];
-        let d4 = ac[4] - bc[4];
-        let d5 = ac[5] - bc[5];
-        let d6 = ac[6] - bc[6];
-        let d7 = ac[7] - bc[7];
-        s0 += d0 * d0;
-        s1 += d1 * d1;
-        s2 += d2 * d2;
-        s3 += d3 * d3;
-        s4 += d4 * d4;
-        s5 += d5 * d5;
-        s6 += d6 * d6;
-        s7 += d7 * d7;
+        for lane in 0..4 {
+            let d0 = ac[lane] - bc[lane];
+            let d1 = ac[lane + 4] - bc[lane + 4];
+            acc0[lane] = d0.mul_add(d0, acc0[lane]);
+            acc1[lane] = d1.mul_add(d1, acc1[lane]);
+        }
     }
     let mut rem = 0.0_f64;
     for (&x, &y) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
         let d = x - y;
         rem += d * d;
     }
-    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem
+    let sum = [
+        acc0[0] + acc1[0],
+        acc0[1] + acc1[1],
+        acc0[2] + acc1[2],
+        acc0[3] + acc1[3],
+    ];
+    ((sum[0] + sum[1]) + (sum[2] + sum[3])) + rem
+}
+
+#[inline]
+fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0_f32; 8];
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        for lane in 0..8 {
+            acc[lane] = x[lane].mul_add(y[lane], acc[lane]);
+        }
+    }
+    let mut rem = 0.0_f32;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder()) {
+        rem = x.mul_add(y, rem);
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+}
+
+#[inline]
+fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f32; 4] {
+    let n = q.len();
+    let (c0, c1, c2, c3, q) = (&c0[..n], &c1[..n], &c2[..n], &c3[..n], &q[..n]);
+    let mut a0 = [0.0_f32; 8];
+    let mut a1 = [0.0_f32; 8];
+    let mut a2 = [0.0_f32; 8];
+    let mut a3 = [0.0_f32; 8];
+    let mut qc = q.chunks_exact(8);
+    let mut c0c = c0.chunks_exact(8);
+    let mut c1c = c1.chunks_exact(8);
+    let mut c2c = c2.chunks_exact(8);
+    let mut c3c = c3.chunks_exact(8);
+    for ((((qv, v0), v1), v2), v3) in qc
+        .by_ref()
+        .zip(c0c.by_ref())
+        .zip(c1c.by_ref())
+        .zip(c2c.by_ref())
+        .zip(c3c.by_ref())
+    {
+        for lane in 0..8 {
+            let ql = qv[lane];
+            a0[lane] = v0[lane].mul_add(ql, a0[lane]);
+            a1[lane] = v1[lane].mul_add(ql, a1[lane]);
+            a2[lane] = v2[lane].mul_add(ql, a2[lane]);
+            a3[lane] = v3[lane].mul_add(ql, a3[lane]);
+        }
+    }
+    let (mut r0, mut r1, mut r2, mut r3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for ((((&qv, &v0), &v1), &v2), &v3) in qc
+        .remainder()
+        .iter()
+        .zip(c0c.remainder())
+        .zip(c1c.remainder())
+        .zip(c2c.remainder())
+        .zip(c3c.remainder())
+    {
+        r0 = v0.mul_add(qv, r0);
+        r1 = v1.mul_add(qv, r1);
+        r2 = v2.mul_add(qv, r2);
+        r3 = v3.mul_add(qv, r3);
+    }
+    let hsum = |acc: [f32; 8], rem: f32| -> f32 {
+        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+    };
+    [hsum(a0, r0), hsum(a1, r1), hsum(a2, r2), hsum(a3, r3)]
+}
+
+#[inline]
+fn squared_distance_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0_f32; 8];
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        for lane in 0..8 {
+            let d = x[lane] - y[lane];
+            acc[lane] = d.mul_add(d, acc[lane]);
+        }
+    }
+    let mut rem = 0.0_f32;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder()) {
+        let d = x - y;
+        rem = d.mul_add(d, rem);
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+}
+
+/// Contiguous flat `f32` centroid matrix with precomputed squared norms for fast
+/// SIMD-friendly 4-center batched ranking (`vmovups`/`vfmadd231ps %ymm`) and partial `top_k` selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatCentersF32 {
+    dimension: usize,
+    count: usize,
+    centers_flat: Vec<f32>,
+    center_norm_sq: Vec<f32>,
+}
+
+impl FlatCentersF32 {
+    /// Builds a contiguous `f32` matrix from existing `f64` center rows, returning `None`
+    /// if empty, jagged, or if any coordinate/norm overflows finite `f32`.
+    pub fn from_f64_rows(rows: &[Vec<f64>]) -> Option<Self> {
+        let count = rows.len();
+        let dimension = rows.first()?.len();
+        if count == 0 || dimension == 0 {
+            return None;
+        }
+        let total = count.checked_mul(dimension)?;
+        let mut centers_flat = Vec::with_capacity(total);
+        let mut center_norm_sq = Vec::with_capacity(count);
+        for row in rows {
+            if row.len() != dimension {
+                return None;
+            }
+            let start = centers_flat.len();
+            for &v in row {
+                let f = v as f32;
+                if !v.is_finite() || !f.is_finite() {
+                    return None;
+                }
+                centers_flat.push(f);
+            }
+            let norm_sq = dot_f32_8(&centers_flat[start..], &centers_flat[start..]);
+            if !norm_sq.is_finite() {
+                return None;
+            }
+            center_norm_sq.push(norm_sq);
+        }
+        Some(Self {
+            dimension,
+            count,
+            centers_flat,
+            center_norm_sq,
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.centers_flat.capacity() * size_of::<f32>()
+            + self.center_norm_sq.capacity() * size_of::<f32>()
+    }
+
+    /// Ranks centers against `vector`, returning up to `top_k` ordinals sorted by `(dist, ordinal)`.
+    /// Returns `None` if `vector` length/values or any intermediate `f32` arithmetic overflows,
+    /// allowing callers to fall back seamlessly to `f64` ranking.
+    pub fn rank(&self, metric: Metric, vector: &[f32], top_k: usize) -> Option<Vec<usize>> {
+        if self.count == 0 || top_k == 0 {
+            return Some(Vec::new());
+        }
+        if vector.len() != self.dimension || vector.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        if metric == Metric::Cosine {
+            let norm = vector
+                .iter()
+                .map(|&x| {
+                    let d = f64::from(x);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt();
+            if !norm.is_finite() || norm <= 0.0 {
+                return None;
+            }
+            if self.dimension <= 1024 {
+                let mut q_buf = [0.0_f32; 1024];
+                for (dst, &x) in q_buf[..self.dimension].iter_mut().zip(vector) {
+                    let v = (f64::from(x) / norm) as f32;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    *dst = v;
+                }
+                return self.rank_prepared(&q_buf[..self.dimension], top_k);
+            }
+            let mut q_vec = Vec::with_capacity(self.dimension);
+            for &x in vector {
+                let v = (f64::from(x) / norm) as f32;
+                if !v.is_finite() {
+                    return None;
+                }
+                q_vec.push(v);
+            }
+            return self.rank_prepared(&q_vec, top_k);
+        }
+        self.rank_prepared(vector, top_k)
+    }
+
+    fn rank_prepared(&self, q: &[f32], top_k: usize) -> Option<Vec<usize>> {
+        let dim = self.dimension;
+        let q_norm_sq = dot_f32_8(q, q);
+        if !q_norm_sq.is_finite() {
+            return None;
+        }
+        let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(self.count);
+        let mut i = 0;
+        while i + 4 <= self.count {
+            let b0 = i * dim;
+            let c0 = &self.centers_flat[b0..b0 + dim];
+            let c1 = &self.centers_flat[b0 + dim..b0 + 2 * dim];
+            let c2 = &self.centers_flat[b0 + 2 * dim..b0 + 3 * dim];
+            let c3 = &self.centers_flat[b0 + 3 * dim..b0 + 4 * dim];
+            let dots = dot_f32_4x8(c0, c1, c2, c3, q);
+            let slices = [c0, c1, c2, c3];
+            for (lane, &dot) in dots.iter().enumerate() {
+                let idx = i + lane;
+                let sum_sq = self.center_norm_sq[idx] + q_norm_sq;
+                let approx = sum_sq - 2.0_f32 * dot;
+                let dist = if approx.is_finite() && sum_sq.is_finite() && approx >= sum_sq * 1e-3 {
+                    approx
+                } else {
+                    squared_distance_f32(slices[lane], q)
+                };
+                if !dist.is_finite() {
+                    return None;
+                }
+                ranked.push((idx, dist));
+            }
+            i += 4;
+        }
+        while i < self.count {
+            let center = &self.centers_flat[i * dim..(i + 1) * dim];
+            let sum_sq = self.center_norm_sq[i] + q_norm_sq;
+            let approx = sum_sq - 2.0_f32 * dot_f32_8(center, q);
+            let dist = if approx.is_finite() && sum_sq.is_finite() && approx >= sum_sq * 1e-3 {
+                approx
+            } else {
+                squared_distance_f32(center, q)
+            };
+            if !dist.is_finite() {
+                return None;
+            }
+            ranked.push((i, dist));
+            i += 1;
+        }
+        let keep = top_k.min(ranked.len());
+        if keep < ranked.len() {
+            ranked.select_nth_unstable_by(keep, |a, b| {
+                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+            });
+            ranked.truncate(keep);
+        }
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Some(ranked.into_iter().map(|(idx, _)| idx).collect())
+    }
 }
 
 pub fn coordinates(metric: Metric, vector: &[f32]) -> Vec<f64> {
@@ -253,6 +505,36 @@ mod tests {
             assert_eq!(out_keys.len(), k);
             for (c_idx, row) in rows.iter().enumerate() {
                 assert_eq!(row.as_slice(), &flat[c_idx * dim..][..dim]);
+            }
+        }
+    }
+
+    #[test]
+    fn flat_centers_f32_rank_matches_f64_and_selects_top_k_deterministically() {
+        for dim in [1_usize, 9, 128, 768] {
+            let count = 32;
+            let rows: Vec<Vec<f64>> = (0..count)
+                .map(|c| {
+                    (0..dim)
+                        .map(|d| (((c * 17 + d * 11) % 37) as f64 - 18.0) * 0.05)
+                        .collect()
+                })
+                .collect();
+            let flat = FlatCentersF32::from_f64_rows(&rows).unwrap();
+            let query: Vec<f32> = (0..dim)
+                .map(|d| (((d * 7 + 3) % 29) as f32 - 14.0) * 0.07)
+                .collect();
+            for metric in [Metric::Euclidean, Metric::Cosine] {
+                let q_coord = coordinates(metric, &query);
+                let mut ref_ranked: Vec<(usize, f64)> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, squared_distance(c, &q_coord)))
+                    .collect();
+                ref_ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let got = flat.rank(metric, &query, 4).unwrap();
+                let exp: Vec<usize> = ref_ranked.into_iter().take(4).map(|(i, _)| i).collect();
+                assert_eq!(got, exp, "dim={dim} metric={metric:?}");
             }
         }
     }

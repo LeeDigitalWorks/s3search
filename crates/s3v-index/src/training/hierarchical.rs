@@ -251,12 +251,13 @@ pub fn rank_centers(
             (idx, dist)
         })
         .collect();
+    let keep = top_k.min(centers.len());
+    if keep < ranked.len() {
+        ranked.select_nth_unstable_by(keep, |a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(keep);
+    }
     ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    ranked
-        .into_iter()
-        .take(top_k.min(centers.len()))
-        .map(|(idx, _)| idx)
-        .collect()
+    ranked.into_iter().map(|(idx, _)| idx).collect()
 }
 
 fn push_sample_coordinates(

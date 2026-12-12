@@ -67,6 +67,7 @@ pub struct GlobalReadTreeHead {
 pub struct LoadedGlobalReadTree {
     pub manifest: GlobalReadTreeManifest,
     pub l0_centers: Vec<Vec<f64>>,
+    pub l0_centers_f32: Option<s3v_index::FlatCentersF32>,
 }
 
 impl LoadedGlobalReadTree {
@@ -79,8 +80,13 @@ impl LoadedGlobalReadTree {
             return Vec::new();
         }
         let cap = max_shards.min(shard_count);
-        let ranked =
-            s3v_index::rank_centers(metric, &self.l0_centers, query, self.l0_centers.len());
+        let ranked = self
+            .l0_centers_f32
+            .as_ref()
+            .and_then(|flat| flat.rank(metric, query, flat.count()))
+            .unwrap_or_else(|| {
+                s3v_index::rank_centers(metric, &self.l0_centers, query, self.l0_centers.len())
+            });
         let mut out = Vec::with_capacity(cap);
         let mut seen = vec![false; shard_count];
         for group in ranked {
@@ -1013,9 +1019,11 @@ pub async fn load_global_read_tree(
     validate_tree_manifest(&manifest, tenant, logical_index, &head.tree_uuid)?;
     let l0_centers =
         fetch_and_decode_global_centers(blobs, &manifest.l0_centers, manifest.l0_count).await?;
+    let l0_centers_f32 = s3v_index::FlatCentersF32::from_f64_rows(&l0_centers);
     Ok(Some(LoadedGlobalReadTree {
         manifest,
         l0_centers,
+        l0_centers_f32,
     }))
 }
 

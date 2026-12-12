@@ -917,6 +917,8 @@ struct ServingScaleProfile {
     shard_probes: usize,
     l0_probes: usize,
     centroid_probes: usize,
+    cold_cpu_ms: f64,
+    warm_cpu_ms: f64,
 }
 
 struct CalibratedPerfRow {
@@ -973,7 +975,7 @@ fn simulate_serving_scale(
 
     let shard_count_overhead_ms = ((total_shards as f64 / 128.0) - 1.0).max(0.0) * 140.0;
     let strong_head_check_ms = 240.0 + 68.0 * p.shard_probes as f64 + shard_count_overhead_ms;
-    let cold_eventual_ms = cold_l1_dir_ms + cold_cand_ms + cold_rerank_ms + 32.0;
+    let cold_eventual_ms = cold_l1_dir_ms + cold_cand_ms + cold_rerank_ms + p.cold_cpu_ms;
     let cold_strong_p50_ms = cold_eventual_ms + strong_head_check_ms;
 
     // Hot working set spans rotated probes across shards: dir entries + hot L1/candidate/rerank pages.
@@ -992,7 +994,8 @@ fn simulate_serving_scale(
     let warm_l1_dir_ms = 12.0 + cold_l1_dir_ms * (1.0 - dir_hit_rate);
     let warm_cand_ms = cold_cand_ms * (1.0 - data_hit_rate);
     let warm_rerank_ms = cold_rerank_ms * (1.0 - data_hit_rate);
-    let warm_eventual_p50_ms = (warm_l1_dir_ms + warm_cand_ms + warm_rerank_ms + 18.0).max(22.0);
+    let warm_eventual_p50_ms =
+        (warm_l1_dir_ms + warm_cand_ms + warm_rerank_ms + p.warm_cpu_ms).max(8.0);
     let warm_strong_p50_ms = warm_eventual_p50_ms + strong_head_check_ms;
 
     let cold_gets_per_query = p.shard_probes
@@ -1038,6 +1041,8 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             shard_probes: 8,
             l0_probes: 8,
             centroid_probes: 24,
+            cold_cpu_ms: 32.0,
+            warm_cpu_ms: 18.0,
         },
         ServingScaleProfile {
             label: "Stage 1 (Wave2 fixes, 4x4GiB)",
@@ -1053,6 +1058,8 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             shard_probes: 8,
             l0_probes: 8,
             centroid_probes: 24,
+            cold_cpu_ms: 32.0,
+            warm_cpu_ms: 18.0,
         },
         ServingScaleProfile {
             label: "Stage 1b (Wave3 GlobalRerank)",
@@ -1068,6 +1075,8 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             shard_probes: 8,
             l0_probes: 8,
             centroid_probes: 24,
+            cold_cpu_ms: 32.0,
+            warm_cpu_ms: 18.0,
         },
         ServingScaleProfile {
             label: "Stage 2 (Wave3+4x4x12, 4x4GiB)",
@@ -1083,6 +1092,8 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             shard_probes: 4,
             l0_probes: 4,
             centroid_probes: 12,
+            cold_cpu_ms: 32.0,
+            warm_cpu_ms: 18.0,
         },
         ServingScaleProfile {
             label: "Stage 3 (8x32GiB/256G, 4x4x12)",
@@ -1098,6 +1109,25 @@ fn suite_e_calibrated_100m_1b_2b_serving_perf_simulation() {
             shard_probes: 4,
             l0_probes: 4,
             centroid_probes: 12,
+            cold_cpu_ms: 32.0,
+            warm_cpu_ms: 18.0,
+        },
+        ServingScaleProfile {
+            label: "Stage 4 (Wave5 CPU+Cache,8x32G)",
+            readers: 8,
+            ram_gib_per_reader: 32.0,
+            nvme_gib_per_reader: 256.0,
+            dir_entry_cap: 4096,
+            data_entry_cap: 65536,
+            centroid_reads: 64,
+            l1_fetch_width: 8,
+            rerank_per_shard: 96,
+            use_global_rerank: true,
+            shard_probes: 4,
+            l0_probes: 4,
+            centroid_probes: 12,
+            cold_cpu_ms: 8.0,
+            warm_cpu_ms: 4.0,
         },
     ];
 

@@ -5,7 +5,7 @@ use crate::{
 };
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload, inout::InOutBuf},
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -75,23 +75,8 @@ pub struct KeyContext {
 }
 impl KeyContext {
     pub fn validate(&self) -> Result<()> {
-        if crate::storage::conditional::valid_context(self) {
-            return Ok(());
-        }
-        if s3v_format::layout::valid_global_read_tree_key(&self.object_key) {
-            let scoped = s3v_format::layout::encryption_context(&self.object_key)?;
-            if scoped.index == self.index {
-                return Ok(());
-            }
-            return Err(Error::Unauthorized);
-        }
-        let reference = crate::model::ObjectRef {
-            key: self.object_key.clone(),
-            sha256: "0".repeat(64),
-            bytes: crate::storage::ENVELOPE_HEADER_BYTES as u64,
-        };
-        crate::storage::deletion_path(&self.index, &reference)?;
-        Ok(())
+        s3v_format::layout::validate_encryption_object_key(&self.index, &self.object_key)
+            .map_err(Error::from)
     }
 }
 pub type TenantChangeHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -685,39 +670,69 @@ fn seal(context: &KeyContext, plaintext: &[u8], key: DataKey) -> Result<Bytes> {
 }
 fn open(info: &EnvelopeInfo, header: &[u8], body: &[u8], key: SecretKey) -> Result<Bytes> {
     let aes = cipher(&key)?;
-    let mut output = Zeroizing::new(Vec::with_capacity(info.plaintext_bytes as usize));
+    let mut output = Zeroizing::new(vec![0_u8; info.plaintext_bytes as usize]);
+    let mut scratch = Zeroizing::new(Vec::new());
+    let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
+    let mut aad_buf = Vec::with_capacity(header.len() + 32);
+    aad_buf.extend_from_slice(b"s3search-object-envelope-v2\0");
+    aad_buf.extend_from_slice(header);
+    let aad_pos_offset = aad_buf.len();
+    aad_buf.extend_from_slice(&0_u32.to_le_bytes());
+
+    let mut out_offset = 0_usize;
     for (position, chunk) in info.chunks.iter().enumerate() {
         let begin = chunk.offset as usize;
         let end = begin + chunk.ciphertext_bytes as usize;
         let encrypted = body.get(begin..end).ok_or_else(|| corrupt("chunk range"))?;
-        let nonce = nonce(&header[32..40], position)?;
-        let decrypted = Zeroizing::new(
-            aes.decrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: encrypted,
-                    aad: &aad(header, position),
-                },
-            )
-            .map_err(|_| corrupt("encrypted chunk authentication"))?,
-        );
+        let cipher_len = encrypted
+            .len()
+            .checked_sub(TAG_BYTES)
+            .ok_or_else(|| corrupt("encrypted chunk authentication"))?;
+        let (msg, tag_bytes) = encrypted.split_at(cipher_len);
+        let tag = aes_gcm::aead::Tag::<Aes256Gcm>::try_from(tag_bytes)
+            .map_err(|_| corrupt("encrypted chunk authentication"))?;
+        let chunk_nonce = nonce(&header[32..40], position)?;
+        aad_buf[aad_pos_offset..].copy_from_slice(&(position as u32).to_le_bytes());
+
+        let plain_len = chunk.plaintext_bytes as usize;
+        let out_end = out_offset
+            .checked_add(plain_len)
+            .ok_or_else(|| corrupt("plaintext object length"))?;
+        let out_slice = output
+            .get_mut(out_offset..out_end)
+            .ok_or_else(|| corrupt("plaintext object length"))?;
+
         if chunk.compressed {
-            let plain = Zeroizing::new(
-                zstd::bulk::decompress(&decrypted, chunk.plaintext_bytes as usize)
-                    .map_err(|_| corrupt("compressed chunk invalid"))?,
-            );
-            if plain.len() != chunk.plaintext_bytes as usize {
+            scratch.resize(cipher_len, 0);
+            let inout = InOutBuf::new(msg, &mut scratch[..cipher_len])
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+            aes.decrypt_inout_detached(&Nonce::from(chunk_nonce), &aad_buf, inout, &tag)
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+            let dec = match decompressor.as_mut() {
+                Some(dec) => dec,
+                None => decompressor.insert(
+                    zstd::bulk::Decompressor::new()
+                        .map_err(|_| corrupt("compressed chunk invalid"))?,
+                ),
+            };
+            let written = dec
+                .decompress_to_buffer(&scratch[..cipher_len], out_slice)
+                .map_err(|_| corrupt("compressed chunk invalid"))?;
+            if written != plain_len {
                 return Err(corrupt("compressed chunk length"));
             }
-            output.extend_from_slice(&plain);
         } else {
-            if decrypted.len() != chunk.plaintext_bytes as usize {
+            if cipher_len != plain_len {
                 return Err(corrupt("chunk plaintext length"));
             }
-            output.extend_from_slice(&decrypted);
+            let inout = InOutBuf::new(msg, out_slice)
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+            aes.decrypt_inout_detached(&Nonce::from(chunk_nonce), &aad_buf, inout, &tag)
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
         }
+        out_offset = out_end;
     }
-    if output.len() != info.plaintext_bytes as usize {
+    if out_offset != info.plaintext_bytes as usize {
         return Err(corrupt("plaintext object length"));
     }
     // Returned plaintext is authorized application memory; scratch is zeroized.

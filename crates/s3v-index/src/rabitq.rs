@@ -13,6 +13,9 @@ const RABITQ_MIX_B: u64 = 0x94D0_49BB_1331_11EB;
 /// Maximum unpadded vector dimension accepted by RaBitQ rotation and coding.
 pub const MAX_DIMENSION: usize = s3v_format::MAX_DIMENSION;
 
+/// Maximum number of `u64` words required to store `MAX_DIMENSION` 1-bit sign codes.
+pub const MAX_WORDS: usize = MAX_DIMENSION.div_ceil(64);
+
 /// Number of header bytes prepended to each RaBitQ row (`norm: f32` + `inner_corr: f32`).
 pub const CODE_HEADER_BYTES: usize = 2 * size_of::<f32>();
 
@@ -91,6 +94,33 @@ impl NibbleTables {
         Ok((dot0 + dot1) + (dot2 + dot3))
     }
 
+    /// Computes `<s, q_rot>` from packed little-endian `u64` sign words (`words = padded_dim.div_ceil(64)`).
+    #[inline]
+    pub fn sign_dot_u64(&self, code_words: &[u64]) -> Result<f64> {
+        let expected_bytes = self.padded_dim.div_ceil(8);
+        let expected_words = self.padded_dim.div_ceil(64);
+        if code_words.len() != expected_words {
+            return Err(corrupt(&format!(
+                "invalid RaBitQ code word length: expected {expected_words}, got {}",
+                code_words.len()
+            )));
+        }
+        let mut dot = 0.0_f64;
+        let mut table_pairs = self.tables.chunks_exact(2);
+        let mut rem_bytes = expected_bytes;
+        for &word in code_words {
+            let bytes = word.to_le_bytes();
+            let take = rem_bytes.min(8);
+            for &byte in &bytes[..take] {
+                if let Some(pair) = table_pairs.next() {
+                    dot += pair[0][usize::from(byte & 0x0f)] + pair[1][usize::from(byte >> 4)];
+                }
+            }
+            rem_bytes -= take;
+        }
+        Ok(dot)
+    }
+
     /// Estimates `||x - q||^2` against precomputed query tables and `||q||^2`.
     #[inline]
     pub fn estimate_squared_distance(
@@ -135,15 +165,27 @@ impl NibbleTablesF32 {
                 "invalid RaBitQ padded dimension {padded_dim}"
             )));
         }
-        let mut q_f32 = [0.0_f32; MAX_DIMENSION];
-        for (dst, &src) in q_f32[..padded_dim].iter_mut().zip(q_rot) {
-            let narrowed = src as f32;
-            if !narrowed.is_finite() {
-                return Ok(None);
+        if padded_dim <= 1024 {
+            let mut q_f32 = [0.0_f32; 1024];
+            for (dst, &src) in q_f32[..padded_dim].iter_mut().zip(q_rot) {
+                let narrowed = src as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                *dst = narrowed;
             }
-            *dst = narrowed;
+            Ok(Some(Self::from_f32_rotated_slice(&q_f32[..padded_dim])))
+        } else {
+            let mut q_f32 = Vec::with_capacity(padded_dim);
+            for &src in q_rot {
+                let narrowed = src as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                q_f32.push(narrowed);
+            }
+            Ok(Some(Self::from_f32_rotated_slice(&q_f32)))
         }
-        Ok(Some(Self::from_f32_rotated_slice(&q_f32[..padded_dim])))
     }
 
     /// Builds `f32` nibble lookup tables for `R(q - c) = R(q) - R(c)` using pre-rotated vectors,
@@ -161,15 +203,27 @@ impl NibbleTablesF32 {
                 c_rot.len()
             )));
         }
-        let mut diff_f32 = [0.0_f32; MAX_DIMENSION];
-        for ((dst, &q), &c) in diff_f32[..padded_dim].iter_mut().zip(q_rot).zip(c_rot) {
-            let narrowed = (q - c) as f32;
-            if !narrowed.is_finite() {
-                return Ok(None);
+        if padded_dim <= 1024 {
+            let mut diff_f32 = [0.0_f32; 1024];
+            for ((dst, &q), &c) in diff_f32[..padded_dim].iter_mut().zip(q_rot).zip(c_rot) {
+                let narrowed = (q - c) as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                *dst = narrowed;
             }
-            *dst = narrowed;
+            Ok(Some(Self::from_f32_rotated_slice(&diff_f32[..padded_dim])))
+        } else {
+            let mut diff_f32 = Vec::with_capacity(padded_dim);
+            for (&q, &c) in q_rot.iter().zip(c_rot) {
+                let narrowed = (q - c) as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                diff_f32.push(narrowed);
+            }
+            Ok(Some(Self::from_f32_rotated_slice(&diff_f32)))
         }
-        Ok(Some(Self::from_f32_rotated_slice(&diff_f32[..padded_dim])))
     }
 
     fn from_f32_rotated_slice(q_rot: &[f32]) -> Self {
@@ -217,9 +271,95 @@ impl NibbleTablesF32 {
         Ok((dot0 + dot1) + (dot2 + dot3))
     }
 
+    /// Computes `<s_i, q_rot>` across 4 rows simultaneously from `u64` packed sign words.
+    #[inline(always)]
+    pub fn sign_dot_4_u64(&self, c0: &[u64], c1: &[u64], c2: &[u64], c3: &[u64]) -> [f32; 4] {
+        let words = self.padded_dim.div_ceil(64);
+        let expected_bytes = self.padded_dim.div_ceil(8);
+        let (mut d0_lo, mut d0_hi) = (0.0_f32, 0.0_f32);
+        let (mut d1_lo, mut d1_hi) = (0.0_f32, 0.0_f32);
+        let (mut d2_lo, mut d2_hi) = (0.0_f32, 0.0_f32);
+        let (mut d3_lo, mut d3_hi) = (0.0_f32, 0.0_f32);
+        let full_words = expected_bytes / 8;
+        let table_len = full_words * 16;
+        for ((((&w0, &w1), &w2), &w3), word_tables) in c0[..full_words]
+            .iter()
+            .zip(&c1[..full_words])
+            .zip(&c2[..full_words])
+            .zip(&c3[..full_words])
+            .zip(self.tables[..table_len].chunks_exact(16))
+        {
+            for byte_idx in 0..8 {
+                let shift = byte_idx * 8;
+                let lo = &word_tables[byte_idx * 2];
+                let hi = &word_tables[byte_idx * 2 + 1];
+                let b0 = (w0 >> shift) as usize;
+                let b1 = (w1 >> shift) as usize;
+                let b2 = (w2 >> shift) as usize;
+                let b3 = (w3 >> shift) as usize;
+                d0_lo += lo[b0 & 0x0f];
+                d0_hi += hi[(b0 >> 4) & 0x0f];
+                d1_lo += lo[b1 & 0x0f];
+                d1_hi += hi[(b1 >> 4) & 0x0f];
+                d2_lo += lo[b2 & 0x0f];
+                d2_hi += hi[(b2 >> 4) & 0x0f];
+                d3_lo += lo[b3 & 0x0f];
+                d3_hi += hi[(b3 >> 4) & 0x0f];
+            }
+        }
+        if full_words < words {
+            let rem_bytes = expected_bytes - full_words * 8;
+            let (w0, w1, w2, w3) = (
+                c0[full_words],
+                c1[full_words],
+                c2[full_words],
+                c3[full_words],
+            );
+            let rem_tables = &self.tables[table_len..];
+            for byte_idx in 0..rem_bytes {
+                let shift = byte_idx * 8;
+                let lo = &rem_tables[byte_idx * 2];
+                let hi = &rem_tables[byte_idx * 2 + 1];
+                let b0 = (w0 >> shift) as usize;
+                let b1 = (w1 >> shift) as usize;
+                let b2 = (w2 >> shift) as usize;
+                let b3 = (w3 >> shift) as usize;
+                d0_lo += lo[b0 & 0x0f];
+                d0_hi += hi[(b0 >> 4) & 0x0f];
+                d1_lo += lo[b1 & 0x0f];
+                d1_hi += hi[(b1 >> 4) & 0x0f];
+                d2_lo += lo[b2 & 0x0f];
+                d2_hi += hi[(b2 >> 4) & 0x0f];
+                d3_lo += lo[b3 & 0x0f];
+                d3_hi += hi[(b3 >> 4) & 0x0f];
+            }
+        }
+        [d0_lo + d0_hi, d1_lo + d1_hi, d2_lo + d2_hi, d3_lo + d3_hi]
+    }
+
+    /// Computes `<s, q_rot>` in `f32` from packed `u64` sign words.
+    #[inline(always)]
+    pub fn sign_dot_u64(&self, code_words: &[u64]) -> f32 {
+        let expected_bytes = self.padded_dim.div_ceil(8);
+        let mut dot = 0.0_f32;
+        let mut pairs = self.tables.chunks_exact(2);
+        let mut rem = expected_bytes;
+        for &word in code_words {
+            let take = rem.min(8);
+            for byte_idx in 0..take {
+                let b = ((word >> (byte_idx * 8)) & 0xff) as usize;
+                if let Some(pair) = pairs.next() {
+                    dot += pair[0][b & 0x0f] + pair[1][b >> 4];
+                }
+            }
+            rem -= take;
+        }
+        dot
+    }
+
     /// Computes `<s_i, q_rot>` across 4 rows simultaneously, reusing each pair of `[f32; 16]`
     /// lookup tables across all 4 sign bytes while keeping 8 independent FP accumulators.
-    #[inline]
+    #[inline(always)]
     pub fn sign_dot_4(&self, c0: &[u8], c1: &[u8], c2: &[u8], c3: &[u8]) -> Result<[f32; 4]> {
         let expected = self.padded_dim.div_ceil(8);
         if c0.len() != expected
@@ -252,6 +392,243 @@ impl NibbleTablesF32 {
             d3_hi += hi[usize::from(b3 >> 4)];
         }
         Ok([d0_lo + d0_hi, d1_lo + d1_hi, d2_lo + d2_hi, d3_lo + d3_hi])
+    }
+}
+
+/// Safe-Rust `BITS`-bitplane `POPCNT` query representation for RaBitQ scoring.
+/// Packs quantized rotated query residual coordinates into `BITS` `u64` planes
+/// (`<= 384 B` for `768d` at `4` bits, `<= 576 B` at `6` bits), scoring 4 rows
+/// simultaneously via `(word & plane).count_ones()`.
+#[derive(Clone, Debug)]
+pub struct BitPlaneTables<const BITS: usize> {
+    padded_dim: usize,
+    words: usize,
+    c0: f64,
+    two_v_min: f64,
+    two_delta: f64,
+    planes: [[u64; MAX_WORDS]; BITS],
+}
+
+impl<const BITS: usize> BitPlaneTables<BITS> {
+    /// Builds `BITS`-bit bit-plane tables from a rotated query residual `q_rot`.
+    /// Returns `Ok(None)` if any entry overflows finite `f32` so callers can fall back to `f64`.
+    pub fn from_rotated(q_rot: &[f64]) -> Result<Option<Self>> {
+        let padded_dim = q_rot.len();
+        if padded_dim == 0
+            || !padded_dim.is_power_of_two()
+            || padded_dim > MAX_DIMENSION
+            || !(1..=8).contains(&BITS)
+        {
+            return Err(Error::Invalid(format!(
+                "invalid RaBitQ bit-plane parameters: dim={padded_dim}, bits={BITS}"
+            )));
+        }
+        if padded_dim <= 1024 {
+            let mut buf = [0.0_f32; 1024];
+            let mut v_min = f32::INFINITY;
+            let mut v_max = f32::NEG_INFINITY;
+            for (dst, &src) in buf[..padded_dim].iter_mut().zip(q_rot) {
+                let narrowed = src as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                v_min = v_min.min(narrowed);
+                v_max = v_max.max(narrowed);
+                *dst = narrowed;
+            }
+            Ok(Self::from_f32_slice_with_range(
+                &buf[..padded_dim],
+                v_min,
+                v_max,
+            ))
+        } else {
+            let mut buf = Vec::with_capacity(padded_dim);
+            let mut v_min = f32::INFINITY;
+            let mut v_max = f32::NEG_INFINITY;
+            for &src in q_rot {
+                let narrowed = src as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                v_min = v_min.min(narrowed);
+                v_max = v_max.max(narrowed);
+                buf.push(narrowed);
+            }
+            Ok(Self::from_f32_slice_with_range(&buf, v_min, v_max))
+        }
+    }
+
+    /// Builds `BITS`-bit bit-plane tables for `R(q - c) = R(q) - R(c)` using pre-rotated vectors.
+    pub fn from_rotated_diff(q_rot: &[f64], c_rot: &[f64]) -> Result<Option<Self>> {
+        let padded_dim = q_rot.len();
+        if padded_dim == 0
+            || c_rot.len() != padded_dim
+            || !padded_dim.is_power_of_two()
+            || padded_dim > MAX_DIMENSION
+            || !(1..=8).contains(&BITS)
+        {
+            return Err(Error::Invalid(format!(
+                "invalid RaBitQ rotated pair dimensions ({}, {})",
+                q_rot.len(),
+                c_rot.len()
+            )));
+        }
+        if padded_dim <= 1024 {
+            let mut buf = [0.0_f32; 1024];
+            let mut v_min = f32::INFINITY;
+            let mut v_max = f32::NEG_INFINITY;
+            for ((dst, &q), &c) in buf[..padded_dim].iter_mut().zip(q_rot).zip(c_rot) {
+                let narrowed = (q - c) as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                v_min = v_min.min(narrowed);
+                v_max = v_max.max(narrowed);
+                *dst = narrowed;
+            }
+            Ok(Self::from_f32_slice_with_range(
+                &buf[..padded_dim],
+                v_min,
+                v_max,
+            ))
+        } else {
+            let mut buf = Vec::with_capacity(padded_dim);
+            let mut v_min = f32::INFINITY;
+            let mut v_max = f32::NEG_INFINITY;
+            for (&q, &c) in q_rot.iter().zip(c_rot) {
+                let narrowed = (q - c) as f32;
+                if !narrowed.is_finite() {
+                    return Ok(None);
+                }
+                v_min = v_min.min(narrowed);
+                v_max = v_max.max(narrowed);
+                buf.push(narrowed);
+            }
+            Ok(Self::from_f32_slice_with_range(&buf, v_min, v_max))
+        }
+    }
+
+    fn from_f32_slice_with_range(values: &[f32], v_min: f32, v_max: f32) -> Option<Self> {
+        let padded_dim = values.len();
+        let words = padded_dim.div_ceil(64);
+        let span = f64::from(v_max) - f64::from(v_min);
+        if !span.is_finite() {
+            return None;
+        }
+        let mut planes = [[0_u64; MAX_WORDS]; BITS];
+        if span == 0.0 {
+            let v_min_f64 = f64::from(v_min);
+            return Some(Self {
+                padded_dim,
+                words,
+                c0: -v_min_f64 * (padded_dim as f64),
+                two_v_min: 2.0 * v_min_f64,
+                two_delta: 0.0,
+                planes,
+            });
+        }
+        let levels = (1_u32 << BITS) - 1;
+        let delta = span / f64::from(levels);
+        let inv_delta = (levels as f32) / (span as f32);
+        if !inv_delta.is_finite() || delta == 0.0 {
+            return None;
+        }
+        let mut plane_popcnt = [0_u64; BITS];
+        for (word_idx, chunk) in values.chunks(64).enumerate() {
+            let mut word_planes = [0_u64; BITS];
+            for (bit_idx, &val) in chunk.iter().enumerate() {
+                let q = (((val - v_min) * inv_delta + 0.5) as u32).min(levels);
+                for (p, wp) in word_planes.iter_mut().enumerate() {
+                    *wp |= u64::from((q >> p) & 1) << bit_idx;
+                }
+            }
+            for p in 0..BITS {
+                planes[p][word_idx] = word_planes[p];
+                plane_popcnt[p] += u64::from(word_planes[p].count_ones());
+            }
+        }
+        let mut weighted_plane_sum = 0.0_f64;
+        for (p, &cnt) in plane_popcnt.iter().enumerate() {
+            weighted_plane_sum += ((1_u64 << p) as f64) * (cnt as f64);
+        }
+        let v_min_f64 = f64::from(v_min);
+        let c0 = -v_min_f64 * (padded_dim as f64) - delta * weighted_plane_sum;
+        Some(Self {
+            padded_dim,
+            words,
+            c0,
+            two_v_min: 2.0 * v_min_f64,
+            two_delta: 2.0 * delta,
+            planes,
+        })
+    }
+
+    #[inline]
+    pub fn padded_dim(&self) -> usize {
+        self.padded_dim
+    }
+
+    /// Approximates `<s, q_rot>` for one row using precomputed `row_popcnt` and `u64` words.
+    #[inline]
+    pub fn sign_dot(&self, code_words: &[u64], row_popcnt: u16) -> f64 {
+        let words = self.words;
+        let code_words = &code_words[..words];
+        let mut ip = 0_u32;
+        if self.two_delta != 0.0 {
+            for (p, plane) in self.planes.iter().enumerate() {
+                let plane = &plane[..words];
+                let mut s = 0_u32;
+                for (&w, &pw) in code_words.iter().zip(plane) {
+                    s += (w & pw).count_ones();
+                }
+                ip += s << p;
+            }
+        }
+        self.c0 + self.two_v_min * f64::from(row_popcnt) + self.two_delta * f64::from(ip)
+    }
+
+    /// Approximates `<s_i, q_rot>` across 4 rows simultaneously via `u64::count_ones()`.
+    #[inline]
+    pub fn sign_dot_4(
+        &self,
+        c0: &[u64],
+        c1: &[u64],
+        c2: &[u64],
+        c3: &[u64],
+        popcnts: [u16; 4],
+    ) -> [f64; 4] {
+        let words = self.words;
+        let c0 = &c0[..words];
+        let c1 = &c1[..words];
+        let c2 = &c2[..words];
+        let c3 = &c3[..words];
+        let mut ip0 = 0_u32;
+        let mut ip1 = 0_u32;
+        let mut ip2 = 0_u32;
+        let mut ip3 = 0_u32;
+        if self.two_delta != 0.0 {
+            for (p, plane) in self.planes.iter().enumerate() {
+                let plane = &plane[..words];
+                let (mut s0, mut s1, mut s2, mut s3) = (0_u32, 0_u32, 0_u32, 0_u32);
+                for ((((&w0, &w1), &w2), &w3), &pw) in c0.iter().zip(c1).zip(c2).zip(c3).zip(plane)
+                {
+                    s0 += (w0 & pw).count_ones();
+                    s1 += (w1 & pw).count_ones();
+                    s2 += (w2 & pw).count_ones();
+                    s3 += (w3 & pw).count_ones();
+                }
+                ip0 += s0 << p;
+                ip1 += s1 << p;
+                ip2 += s2 << p;
+                ip3 += s3 << p;
+            }
+        }
+        [
+            self.c0 + self.two_v_min * f64::from(popcnts[0]) + self.two_delta * f64::from(ip0),
+            self.c0 + self.two_v_min * f64::from(popcnts[1]) + self.two_delta * f64::from(ip1),
+            self.c0 + self.two_v_min * f64::from(popcnts[2]) + self.two_delta * f64::from(ip2),
+            self.c0 + self.two_v_min * f64::from(popcnts[3]) + self.two_delta * f64::from(ip3),
+        ]
     }
 }
 
@@ -649,6 +1026,82 @@ mod tests {
                 .abs()
                     <= 1e-4
             );
+        }
+    }
+
+    #[test]
+    fn bit_plane_tables_match_f64_sign_dot_across_dimensions() {
+        for dim in [1_usize, 3, 7, 128, 768, 1536, MAX_DIMENSION] {
+            let q: Vec<f64> = (0..dim)
+                .map(|i| (((i * 29 + 7) % 19) as f64 - 9.0) * 0.17)
+                .collect();
+            let c: Vec<f64> = (0..dim)
+                .map(|i| (((i * 13 + 5) % 17) as f64 - 8.0) * 0.11)
+                .collect();
+            let q_rot = rotate(dim, &q).unwrap();
+            let c_rot = rotate(dim, &c).unwrap();
+            let diff: Vec<f64> = q_rot.iter().zip(&c_rot).map(|(a, b)| a - b).collect();
+            let t64 = NibbleTables::from_rotated(&diff).unwrap();
+            let bp4 = BitPlaneTables::<4>::from_rotated_diff(&q_rot, &c_rot)
+                .unwrap()
+                .unwrap();
+            let bp6 = BitPlaneTables::<6>::from_rotated_diff(&q_rot, &c_rot)
+                .unwrap()
+                .unwrap();
+            let words = diff.len().div_ceil(64);
+            let mut word_rows = Vec::new();
+            let mut popcnts = [0_u16; 4];
+            for (row, popcnt_slot) in popcnts.iter_mut().enumerate() {
+                let x: Vec<f64> = (0..dim)
+                    .map(|i| (((i * (row + 11) + row * 7) % 23) as f64 - 11.0) * 0.19)
+                    .collect();
+                let code = quantize_residual(dim, &x).unwrap().code_bytes;
+                let mut row_words = vec![0_u64; words];
+                let mut pcnt = 0_u32;
+                for (w_idx, chunk) in code.chunks(8).enumerate() {
+                    let mut buf = [0_u8; 8];
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    let w = u64::from_le_bytes(buf);
+                    pcnt += w.count_ones();
+                    row_words[w_idx] = w;
+                }
+                *popcnt_slot = pcnt as u16;
+                word_rows.push(row_words);
+            }
+            let d4 = bp4.sign_dot_4(
+                &word_rows[0],
+                &word_rows[1],
+                &word_rows[2],
+                &word_rows[3],
+                popcnts,
+            );
+            let d6 = bp6.sign_dot_4(
+                &word_rows[0],
+                &word_rows[1],
+                &word_rows[2],
+                &word_rows[3],
+                popcnts,
+            );
+            for row in 0..4 {
+                let exact = t64.sign_dot_u64(&word_rows[row]).unwrap();
+                let s4 = bp4.sign_dot(&word_rows[row], popcnts[row]);
+                let s6 = bp6.sign_dot(&word_rows[row], popcnts[row]);
+                assert!((s4 - d4[row]).abs() <= 1e-10);
+                assert!((s6 - d6[row]).abs() <= 1e-10);
+                let l1: f64 = diff.iter().map(|v| v.abs()).sum();
+                let max_err_4 = l1 * 0.05 + 1.0;
+                let max_err_6 = l1 * 0.015 + 1.0;
+                assert!(
+                    (exact - d4[row]).abs() <= max_err_4,
+                    "dim={dim} row={row}: exact={exact} d4={}",
+                    d4[row]
+                );
+                assert!(
+                    (exact - d6[row]).abs() <= max_err_6,
+                    "dim={dim} row={row}: exact={exact} d6={}",
+                    d6[row]
+                );
+            }
         }
     }
 }

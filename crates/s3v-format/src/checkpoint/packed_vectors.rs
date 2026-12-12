@@ -279,6 +279,42 @@ pub fn decode_packed_records(
     Ok(records)
 }
 
+/// Extract the raw unescaped `"key"` field from a canonical `RecordHeader` JSON slice
+/// (`{"sequence":<u64>,"key":"<KEY>",...}`) without invoking `serde_json`.
+/// Returns `None` when whitespace, custom field order, escapes (`\`), or non-standard JSON
+/// appears so callers fall back cleanly to `serde_json::from_slice`.
+#[inline]
+fn fast_extract_record_key(header: &[u8]) -> Option<&str> {
+    let rest = header.strip_prefix(b"{\"sequence\":")?;
+    let mut seq_len = 0_usize;
+    while seq_len < rest.len() && rest[seq_len].is_ascii_digit() {
+        seq_len += 1;
+    }
+    if seq_len == 0 {
+        return None;
+    }
+    let after_key_prefix = rest[seq_len..].strip_prefix(b",\"key\":\"")?;
+    let mut end = 0_usize;
+    while end < after_key_prefix.len() {
+        let byte = after_key_prefix[end];
+        if byte == b'"' {
+            let after_quote = after_key_prefix.get(end + 1).copied()?;
+            if after_quote != b',' && after_quote != b'}' {
+                return None;
+            }
+            if !header.ends_with(b"}") {
+                return None;
+            }
+            return std::str::from_utf8(&after_key_prefix[..end]).ok();
+        }
+        if byte == b'\\' || byte < 0x20 {
+            return None;
+        }
+        end += 1;
+    }
+    None
+}
+
 /// Stream a packed page and decode full documents/vectors only for `selected_keys`.
 /// Validates every frame boundary and vector length across the entire page.
 pub fn decode_packed_selected_keys(
@@ -296,8 +332,14 @@ pub fn decode_packed_selected_keys(
             .split_at_checked(vector_bytes)
             .ok_or_else(|| super::corrupt("truncated packed vector"))?;
         rest = remaining;
-        let peek: SelectedKeyHeader<'_> = decode(header)?;
-        if selected_keys.contains(peek.key.as_ref()) {
+        let is_selected = match fast_extract_record_key(header) {
+            Some(key) => selected_keys.contains(key),
+            None => {
+                let peek: SelectedKeyHeader<'_> = decode(header)?;
+                selected_keys.contains(peek.key.as_ref())
+            }
+        };
+        if is_selected {
             records.push(decode_record_header(
                 header,
                 decode_coordinates(vector).collect(),
@@ -999,5 +1041,33 @@ mod tests {
         let from_offset =
             super::decode_packed_selected_keys(subslice, &id, &schema, 5, &selected).unwrap();
         assert_eq!(from_offset, filtered);
+
+        // Non-canonical JSON field ordering or escaped keys fall back cleanly to serde_json.
+        assert_eq!(
+            super::fast_extract_record_key(br#"{"sequence":7,"key":"doc-1","text":null}"#),
+            Some("doc-1")
+        );
+        assert_eq!(
+            super::fast_extract_record_key(br#"{"key":"doc-1","sequence":7}"#),
+            None
+        );
+        assert_eq!(
+            super::fast_extract_record_key(br#"{"sequence":7,"key":"doc-\"1\"","text":null}"#),
+            None
+        );
+        let prefix = super::packed_page_prefix(&id, &schema, 5).unwrap();
+        let custom_header = br#"{"key":"custom-key","sequence":42,"text":null,"metadata":{}}"#;
+        let mut custom_page = prefix;
+        custom_page.extend_from_slice(&(custom_header.len() as u32).to_le_bytes());
+        custom_page.extend_from_slice(custom_header);
+        for v in [9.0_f32; 4] {
+            custom_page.extend_from_slice(&v.to_le_bytes());
+        }
+        let sel_custom = std::collections::BTreeSet::from(["custom-key"]);
+        let got_custom =
+            super::decode_packed_selected_keys(&custom_page, &id, &schema, 5, &sel_custom).unwrap();
+        assert_eq!(got_custom.len(), 1);
+        assert_eq!(got_custom[0].document.key, "custom-key");
+        assert_eq!(got_custom[0].sequence, 42);
     }
 }

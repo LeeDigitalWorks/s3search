@@ -33,19 +33,13 @@ fn lookup_shard_doc<'a>(
 
 pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 64;
 
+#[cfg(feature = "lexical-search")]
 fn shard_cpu_fanout(engine: &Engine) -> usize {
     engine.cpu_tasks().clamp(1, SHARD_FANOUT_CONCURRENCY)
 }
 
 fn shard_engine_op_fanout(engine: &Engine) -> usize {
     engine.max_operations().clamp(1, SHARD_FANOUT_CONCURRENCY)
-}
-
-fn shard_op_fanout(engine: &Engine) -> usize {
-    engine
-        .max_operations()
-        .min(engine.cpu_tasks())
-        .clamp(1, SHARD_FANOUT_CONCURRENCY)
 }
 
 fn shard_target_indices(shard_count: usize, allowed_shards: Option<&[usize]>) -> Vec<usize> {
@@ -276,7 +270,7 @@ async fn probe_vector_shards(
     u64,
 )> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
-    let fanout = shard_op_fanout(engine);
+    let fanout = shard_engine_op_fanout(engine);
     let results = if filter.is_none() && targets.len() > 2 && targets.len() <= fanout {
         let (global_rerank_budget, per_shard_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);
@@ -627,7 +621,7 @@ async fn probe_vector_snapshots(
     u64,
 )> {
     let target_len = targets.len();
-    let fanout = shard_cpu_fanout(engine);
+    let fanout = SHARD_FANOUT_CONCURRENCY;
     let results = if filter.is_none() && target_len > 2 && target_len <= fanout {
         let (global_rerank_budget, per_shard_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);

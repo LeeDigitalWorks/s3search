@@ -25,10 +25,93 @@ pub trait CacheScope {
     fn index_id(&self) -> &IndexId;
 }
 
-pub(super) const READ_CACHE_STRIPES: usize = 16;
+pub(super) const READ_CACHE_STRIPES: usize = 64;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct FastBuildHasher;
+
+#[derive(Default)]
+pub(super) struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline(always)]
+    fn mix_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v)
+            .wrapping_mul(0x517c_c1b7_2722_0a95)
+            .rotate_left(5);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while rest.len() >= 8 {
+            let chunk = u64::from_le_bytes(rest[..8].try_into().expect("8 bytes"));
+            self.mix_u64(chunk);
+            rest = &rest[8..];
+        }
+        if rest.len() >= 4 {
+            let chunk = u64::from(u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")));
+            self.mix_u64(chunk);
+            rest = &rest[4..];
+        }
+        if !rest.is_empty() {
+            let mut tail = 0_u64;
+            for (i, &b) in rest.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix_u64(tail);
+        }
+        self.mix_u64(bytes.len() as u64);
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_u64(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let mut z = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0x9e37_79b9_7f4a_7c15)
+    }
+}
+
+#[inline]
 pub(super) fn cache_stripe_index<K: Hash>(key: &K) -> usize {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = FastHasher(0x9e37_79b9_7f4a_7c15);
     key.hash(&mut hasher);
     (hasher.finish() as usize) & (READ_CACHE_STRIPES - 1)
 }
@@ -71,13 +154,14 @@ impl<K, V> Clone for ReadCache<K, V> {
 
 pub(super) struct CacheStripe<K, V> {
     pub(super) bytes: usize,
-    tenant_bytes: HashMap<String, usize>,
-    tenant_counts: HashMap<String, usize>,
-    pub(super) tenant_order: HashMap<String, VecDeque<(u64, K)>>,
-    pub(super) entries: LruCache<K, CacheEntry<V>>,
+    tenant_bytes: HashMap<String, usize, FastBuildHasher>,
+    tenant_counts: HashMap<String, usize, FastBuildHasher>,
+    pub(super) tenant_order: HashMap<String, VecDeque<(u64, Arc<K>)>, FastBuildHasher>,
+    pub(super) entries: LruCache<Arc<K>, CacheEntry<K, V>, FastBuildHasher>,
 }
 
-pub(super) struct CacheEntry<V> {
+pub(super) struct CacheEntry<K, V> {
+    key: Arc<K>,
     value: Arc<V>,
     charge: usize,
     access_seq: u64,
@@ -301,10 +385,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let stripes = std::array::from_fn(|_| {
             Mutex::new(CacheStripe {
                 bytes: 0,
-                tenant_bytes: HashMap::new(),
-                tenant_counts: HashMap::new(),
-                tenant_order: HashMap::new(),
-                entries: LruCache::unbounded(),
+                tenant_bytes: HashMap::with_hasher(FastBuildHasher),
+                tenant_counts: HashMap::with_hasher(FastBuildHasher),
+                tenant_order: HashMap::with_hasher(FastBuildHasher),
+                entries: LruCache::unbounded_with_hasher(FastBuildHasher),
             })
         });
         Self {
@@ -395,15 +479,20 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     pub(super) fn set_per_tenant_budget(&mut self, bytes: Option<usize>) {
+        let was_none = self.per_tenant_budget.is_none();
         self.per_tenant_budget = bytes;
         if let Some(cap) = bytes {
             let _evict = self.evict_lock.lock().expect("snapshot cache evict");
             self.evicting.store(true, SeqCst);
             let _reset = ResetEvictingFlag(&self.evicting);
             let mut over: BTreeSet<String> = BTreeSet::new();
-            let mut totals: HashMap<String, usize> = HashMap::new();
+            let mut totals: HashMap<String, usize, FastBuildHasher> =
+                HashMap::with_hasher(FastBuildHasher);
             for stripe_lock in self.stripes.iter() {
-                let stripe = stripe_lock.lock().expect("snapshot cache");
+                let mut stripe = stripe_lock.lock().expect("snapshot cache");
+                if was_none && !stripe.entries.is_empty() {
+                    stripe.rebuild_tenant_order();
+                }
                 for (tenant, used) in &stripe.tenant_bytes {
                     *totals.entry(tenant.clone()).or_default() += *used;
                 }
@@ -434,14 +523,14 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let mut total_freed = 0usize;
         for stripe_lock in self.stripes.iter() {
             let mut stripe = stripe_lock.lock().expect("snapshot cache");
-            let keys: Vec<K> = stripe
+            let keys: Vec<Arc<K>> = stripe
                 .entries
                 .iter()
-                .filter(|(k, _)| predicate(k))
-                .map(|(k, _)| k.clone())
+                .filter(|(k, _)| predicate(k.as_ref()))
+                .map(|(k, _)| Arc::clone(k))
                 .collect();
             for key in keys {
-                if let Some(charge) = stripe.remove_key(&key) {
+                if let Some(charge) = stripe.remove_key(key.as_ref()) {
                     total_removed += 1;
                     total_freed += charge;
                 }
@@ -460,14 +549,21 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
 
     pub(super) fn get_charged(&self, key: &K) -> Option<(Arc<V>, usize)> {
         let idx = cache_stripe_index(key);
+        let track_tenant = self.per_tenant_budget.is_some();
         let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
         let seq = self.next_seq();
-        let (value, charge) = {
+        let (value, charge, key_arc) = {
             let entry = stripe.entries.get_mut(key)?;
             entry.access_seq = seq;
-            (Arc::clone(&entry.value), entry.charge)
+            (
+                Arc::clone(&entry.value),
+                entry.charge,
+                track_tenant.then(|| Arc::clone(&entry.key)),
+            )
         };
-        stripe.record_tenant_access(key.tenant(), key, seq);
+        if let Some(key_arc) = key_arc {
+            stripe.record_tenant_access(key.tenant(), &key_arc, seq);
+        }
         Some((value, charge))
     }
 
@@ -597,23 +693,27 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             return value;
         }
         let idx = cache_stripe_index(&key);
+        let track_tenant = self.per_tenant_budget.is_some();
         {
             let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
             let seq = self.next_seq();
             if let Some(existing) = stripe.entries.get_mut(&key) {
                 existing.access_seq = seq;
                 let existing_val = Arc::clone(&existing.value);
-                stripe.record_tenant_access(key.tenant(), &key, seq);
+                let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
+                if let Some(key_arc) = key_arc {
+                    stripe.record_tenant_access(key.tenant(), &key_arc, seq);
+                }
                 if let Some(t) = trace {
                     t.already_present += 1;
                 }
                 return existing_val;
             }
             if !self.evicting.load(Acquire)
-                && self.per_tenant_budget.is_none()
+                && !track_tenant
                 && self.try_reserve_under_stripe_lock(charge, budget)
             {
-                stripe.insert_prepared(key, Arc::clone(&value), charge, seq);
+                stripe.insert_prepared(key, Arc::clone(&value), charge, seq, false);
                 if let Some(t) = trace {
                     t.inserted += 1;
                 }
@@ -636,13 +736,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         trace: Option<&mut WalRetentionTiming>,
     ) -> Arc<V> {
         let idx = cache_stripe_index(&key);
+        let track_tenant = self.per_tenant_budget.is_some();
         {
             let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
             let seq = self.next_seq();
             if let Some(existing) = stripe.entries.get_mut(&key) {
                 existing.access_seq = seq;
                 let existing_val = Arc::clone(&existing.value);
-                stripe.record_tenant_access(key.tenant(), &key, seq);
+                let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
+                if let Some(key_arc) = key_arc {
+                    stripe.record_tenant_access(key.tenant(), &key_arc, seq);
+                }
                 if let Some(t) = trace {
                     t.already_present += 1;
                 }
@@ -683,7 +787,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
         let seq = self.next_seq();
         let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-        stripe.insert_prepared(key, Arc::clone(&value), charge, seq);
+        stripe.insert_prepared(key, Arc::clone(&value), charge, seq, track_tenant);
         value
     }
 }
@@ -712,15 +816,35 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         }
     }
 
-    fn record_tenant_access(&mut self, tenant: &str, key: &K, seq: u64) {
+    fn rebuild_tenant_order(&mut self) {
+        self.tenant_order.clear();
+        let mut items: Vec<(u64, Arc<K>)> = self
+            .entries
+            .iter()
+            .map(|(k, entry)| (entry.access_seq, Arc::clone(k)))
+            .collect();
+        items.sort_by_key(|(seq, _)| *seq);
+        for (seq, key) in items {
+            self.tenant_order
+                .entry(key.tenant().to_owned())
+                .or_default()
+                .push_back((seq, key));
+        }
+    }
+
+    fn record_tenant_access(&mut self, tenant: &str, key: &Arc<K>, seq: u64) {
         let live_count = self.tenant_counts.get(tenant).copied().unwrap_or(0);
-        let queue = self.tenant_order.entry(tenant.to_owned()).or_default();
-        queue.push_back((seq, key.clone()));
+        let queue = if let Some(existing) = self.tenant_order.get_mut(tenant) {
+            existing
+        } else {
+            self.tenant_order.entry(tenant.to_owned()).or_default()
+        };
+        queue.push_back((seq, Arc::clone(key)));
         if queue.len() > 2 * live_count.max(1) && queue.len() > 32 {
             let entries = &self.entries;
             queue.retain(|(entry_seq, entry_key)| {
                 entries
-                    .peek(entry_key)
+                    .peek(entry_key.as_ref())
                     .is_some_and(|entry| entry.access_seq == *entry_seq)
             });
         }
@@ -731,7 +855,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         while let Some((seq, key)) = queue.front() {
             if self
                 .entries
-                .peek(key)
+                .peek(key.as_ref())
                 .is_some_and(|entry| entry.access_seq == *seq)
             {
                 return Some(*seq);
@@ -752,10 +876,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         while let Some((seq, key)) = queue.pop_front() {
             if self
                 .entries
-                .peek(&key)
+                .peek(key.as_ref())
                 .is_some_and(|entry| entry.access_seq == seq)
             {
-                return self.remove_key(&key);
+                return self.remove_key(key.as_ref());
             }
         }
         None
@@ -767,18 +891,29 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         Some(entry.charge)
     }
 
-    fn insert_prepared(&mut self, key: K, value: Arc<V>, charge: usize, seq: u64) {
+    fn insert_prepared(
+        &mut self,
+        key: K,
+        value: Arc<V>,
+        charge: usize,
+        seq: u64,
+        track_tenant: bool,
+    ) {
         debug_assert!(self.entries.peek(&key).is_none());
         let tenant = key.tenant().to_owned();
+        let key_arc = Arc::new(key);
         self.add_charge(&tenant, charge);
         self.entries.put(
-            key.clone(),
+            Arc::clone(&key_arc),
             CacheEntry {
+                key: Arc::clone(&key_arc),
                 value,
                 charge,
                 access_seq: seq,
             },
         );
-        self.record_tenant_access(&tenant, &key, seq);
+        if track_tenant {
+            self.record_tenant_access(&tenant, &key_arc, seq);
+        }
     }
 }

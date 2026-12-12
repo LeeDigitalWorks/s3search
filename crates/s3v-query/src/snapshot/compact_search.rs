@@ -617,6 +617,7 @@ pub async fn search_compact_pages(
         encoding,
         clusters,
         &[],
+        &[],
         request,
         rerank,
         overlay,
@@ -636,6 +637,7 @@ pub(super) async fn search_compact_pages_timed(
     encoding: s3v_index::Encoding,
     clusters: &[&s3v_index::centroid_blocks::Cluster],
     cluster_rotations: &[Option<Arc<[f64]>>],
+    cluster_centers: &[Arc<[f64]>],
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
     overlay: Arc<replay_cache::ReplayOverlay>,
@@ -657,10 +659,16 @@ pub(super) async fn search_compact_pages_timed(
         .then(|| s3v_index::rabitq::rotate(key.schema.dimension, &coordinates).ok())
         .flatten()
         .map(Arc::from);
-    let mut ranked: Vec<_> = clusters.iter().copied().enumerate().collect();
-    ranked.sort_by_cached_key(|(_, cluster)| {
-        squared_distance(&cluster.center, &coordinates).to_bits()
-    });
+    let mut ranked: Vec<(usize, &s3v_index::centroid_blocks::Cluster, f64)> = clusters
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(orig_idx, cluster)| {
+            let dist_sq = squared_distance(&cluster.center, &coordinates);
+            (orig_idx, cluster, dist_sq)
+        })
+        .collect();
+    ranked.sort_by_key(|a| a.2.to_bits());
     let max_candidates =
         compact_workspace::max_selected_candidates_for_budget(workspace, key.schema.dimension);
     let limit = rerank
@@ -684,7 +692,7 @@ pub(super) async fn search_compact_pages_timed(
         let cursor = key.manifest.indexed_through;
         let mut positions = HashMap::new();
         let mut refs: Vec<(ObjectRef, Vec<usize>)> = Vec::new();
-        for (index, (_, cluster)) in ranked.iter().enumerate().take(end).skip(next) {
+        for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
             for reference in &cluster.pages {
                 let position = *positions.entry(reference).or_insert_with(|| {
                     let position = refs.len();
@@ -758,11 +766,28 @@ pub(super) async fn search_compact_pages_timed(
 
         let mut nonempty = vec![false; end - next];
         if !batch_items.is_empty() {
+            enum ClusterCenter {
+                None,
+                Shared(Arc<[f64]>),
+                Owned(Vec<f64>),
+            }
+
+            impl ClusterCenter {
+                fn as_deref(&self) -> Option<&[f64]> {
+                    match self {
+                        Self::None => None,
+                        Self::Shared(arc) => Some(arc.as_ref()),
+                        Self::Owned(vec) => Some(vec.as_slice()),
+                    }
+                }
+            }
+
             struct SelectedClusterTarget {
                 index: usize,
                 member: usize,
-                center: Vec<f64>,
+                center: ClusterCenter,
                 c_rot: Option<Arc<[f64]>>,
+                q_rel_norm_sq: f64,
                 local: bool,
                 page_count: usize,
             }
@@ -791,24 +816,38 @@ pub(super) async fn search_compact_pages_timed(
             let scored_batches: Vec<ScoredBatchItem> = batch_items
                 .into_iter()
                 .map(|(indexes, batch)| {
+                    let can_omit_center = q_rot.is_some() && batch.supports_prepared_rabitq();
                     let clusters = indexes
                         .into_iter()
                         .map(|index| {
-                            let (orig_idx, cluster) = ranked[index];
+                            let (orig_idx, cluster, dist_sq) = ranked[index];
                             let local = !cluster.rerank_pages.is_empty();
                             let page_count = if local {
                                 cluster.rerank_pages.len()
                             } else {
                                 checkpoint.page_count()
                             };
+                            let c_rot = cluster_rotations
+                                .get(orig_idx)
+                                .and_then(|rot| rot.as_ref())
+                                .cloned();
+                            let center = if can_omit_center
+                                && c_rot.is_some()
+                                && dist_sq.is_finite()
+                                && cluster.center.len() == key.schema.dimension
+                            {
+                                ClusterCenter::None
+                            } else if let Some(shared) = cluster_centers.get(orig_idx) {
+                                ClusterCenter::Shared(Arc::clone(shared))
+                            } else {
+                                ClusterCenter::Owned(cluster.center.clone())
+                            };
                             SelectedClusterTarget {
                                 index,
                                 member: orig_idx,
-                                center: cluster.center.clone(),
-                                c_rot: cluster_rotations
-                                    .get(orig_idx)
-                                    .and_then(|rot| rot.as_ref())
-                                    .cloned(),
+                                center,
+                                c_rot,
+                                q_rel_norm_sq: dist_sq,
                                 local,
                                 page_count,
                             }
@@ -829,48 +868,72 @@ pub(super) async fn search_compact_pages_timed(
                 let _permit = permit;
                 let result = (|| {
                     let mut nonempty = Vec::new();
+                    let mut cutoff = if candidates.values.len() == limit {
+                        candidates.values.peek().expect("non-empty heap").distance
+                    } else {
+                        f64::INFINITY
+                    };
                     for item in scored_batches {
                         let frames = item.batch.frames(item.clusters[0].member)?;
                         for target in item.clusters {
                             let mut found = false;
                             for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
                                 found = true;
-                                let mut eligible = false;
-                                frame.score_prepared(
-                                    &target.center,
+                                let target_cluster = target.local.then_some(target.index);
+                                let eligible = frame.score_threshold_prepared(
+                                    target.center.as_deref(),
                                     metric,
                                     &vector,
                                     q_rot.as_deref(),
                                     target.c_rot.as_deref(),
+                                    Some(target.q_rel_norm_sq),
                                     target.page_count,
                                     cursor,
-                                    |ordinal, sequence, key, distance| {
-                                        if has_changed && overlay_ref.changed.contains(key) {
+                                    &mut cutoff,
+                                    has_changed,
+                                    |key| overlay_ref.changed.contains(key),
+                                    |ordinal, sequence, key, distance, cutoff_ref| {
+                                        if candidates.values.len() < limit {
+                                            candidates.values.push(CompactCandidate {
+                                                distance,
+                                                key: key.to_owned(),
+                                                ordinal,
+                                                cluster: target_cluster,
+                                                sequence,
+                                            });
+                                            if candidates.values.len() == limit {
+                                                *cutoff_ref = candidates
+                                                    .values
+                                                    .peek()
+                                                    .expect("non-empty heap")
+                                                    .distance;
+                                            }
                                             return;
                                         }
-                                        eligible = true;
-                                        if candidates.values.len() == limit
-                                            && candidates.values.peek().is_some_and(
-                                                |worst: &CompactCandidate| {
-                                                    distance
-                                                        .total_cmp(&worst.distance)
-                                                        .then_with(|| key.cmp(&worst.key))
-                                                        .is_ge()
-                                                },
-                                            )
-                                        {
-                                            return;
+                                        if let Some(mut worst) = candidates.values.peek_mut() {
+                                            if distance > worst.distance {
+                                                return;
+                                            }
+                                            if distance == worst.distance
+                                                && distance
+                                                    .total_cmp(&worst.distance)
+                                                    .then_with(|| key.cmp(&worst.key))
+                                                    .is_ge()
+                                            {
+                                                return;
+                                            }
+                                            worst.distance = distance;
+                                            worst.key.clear();
+                                            worst.key.push_str(key);
+                                            worst.ordinal = ordinal;
+                                            worst.cluster = target_cluster;
+                                            worst.sequence = sequence;
                                         }
-                                        if candidates.values.len() == limit {
-                                            candidates.values.pop();
-                                        }
-                                        candidates.values.push(CompactCandidate {
-                                            distance,
-                                            key: key.to_owned(),
-                                            ordinal,
-                                            cluster: target.local.then_some(target.index),
-                                            sequence,
-                                        });
+                                        *cutoff_ref = candidates
+                                            .values
+                                            .peek()
+                                            .expect("non-empty heap")
+                                            .distance;
                                     },
                                 )?;
                                 if eligible {
@@ -1443,6 +1506,7 @@ pub async fn search_centroid_snapshot_observed(
                 directory,
                 encoding,
                 &clusters,
+                &[],
                 &[],
                 request,
                 compact_rerank,

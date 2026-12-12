@@ -115,17 +115,23 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     };
     cache.metrics.observe_centroid_query_route(route);
 
+    let initial_l0 = active_l0_probes(l0_probes_override).min(l0_centers.len());
+    let l0_rank_cap = if request.filter.is_some() {
+        l0_centers.len()
+    } else {
+        initial_l0
+    };
     let l0_order = if l0_centers.is_empty() {
         Vec::new()
     } else {
-        s3v_index::rank_centers(
-            key.schema.metric,
-            l0_centers,
-            request.vector,
-            l0_centers.len(),
-        )
+        directory
+            .hierarchical_l0_centers_f32()
+            .and_then(|flat| flat.rank(key.schema.metric, request.vector, l0_rank_cap))
+            .unwrap_or_else(|| {
+                s3v_index::rank_centers(key.schema.metric, l0_centers, request.vector, l0_rank_cap)
+            })
     };
-    let initial_l0 = active_l0_probes(l0_probes_override).min(l0_order.len());
+    let initial_l0 = initial_l0.min(l0_order.len());
     let mut next_l0 = initial_l0;
     let overlay_fut = async {
         let wal_overlay = cache
@@ -150,7 +156,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         } else {
             0
         };
-        let (initial_clusters, initial_rotations) =
+        let (initial_clusters, initial_rotations, initial_centers) =
             collect_eligible_clusters_with_rotations(&initial_partitions, rot_dim, request.filter);
         let max_candidates = compact_workspace::max_selected_candidates_for_budget(
             workspace,
@@ -190,6 +196,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             encoding,
             &initial_clusters,
             &initial_rotations,
+            &initial_centers,
             request,
             rerank_limit,
             Arc::clone(&overlay),
@@ -217,6 +224,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     encoding,
                     &initial_clusters,
                     &initial_rotations,
+                    &initial_centers,
                     request,
                     expanded_rerank,
                     Arc::clone(&overlay),
@@ -247,11 +255,12 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     )
                     .await?;
                     next_l0 = end_l0;
-                    let (wave_clusters, wave_rotations) = collect_eligible_clusters_with_rotations(
-                        &wave_partitions,
-                        rot_dim,
-                        request.filter,
-                    );
+                    let (wave_clusters, wave_rotations, wave_centers) =
+                        collect_eligible_clusters_with_rotations(
+                            &wave_partitions,
+                            rot_dim,
+                            request.filter,
+                        );
                     if wave_clusters.is_empty() {
                         continue;
                     }
@@ -269,6 +278,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                         encoding,
                         &wave_clusters,
                         &wave_rotations,
+                        &wave_centers,
                         wave_request,
                         expanded_rerank,
                         Arc::clone(&empty_overlay),
@@ -375,13 +385,21 @@ async fn load_l1_partitions(
         .await
 }
 
-type EligibleClusterSelection<'a> = (Vec<&'a Cluster>, Vec<Option<Arc<[f64]>>>);
+type EligibleClusterSelection<'a> = (Vec<&'a Cluster>, Vec<Option<Arc<[f64]>>>, Vec<Arc<[f64]>>);
 
 fn collect_eligible_clusters<'a>(
     partitions: &'a [Arc<HierarchicalL1Partition>],
     filter: Option<&s3v_filter::Filter>,
 ) -> Vec<&'a Cluster> {
-    collect_eligible_clusters_with_rotations(partitions, 0, filter).0
+    let mut clusters = Vec::new();
+    for partition in partitions {
+        for cluster in &partition.clusters {
+            if filter.is_none_or(|f| cluster.may_match(f)) {
+                clusters.push(cluster);
+            }
+        }
+    }
+    clusters
 }
 
 fn collect_eligible_clusters_with_rotations<'a>(
@@ -391,20 +409,24 @@ fn collect_eligible_clusters_with_rotations<'a>(
 ) -> EligibleClusterSelection<'a> {
     let mut clusters = Vec::new();
     let mut rotations = Vec::new();
+    let mut centers = Vec::new();
     for partition in partitions {
         let rots = (rotation_dim > 0)
             .then(|| partition.rotated_centers(rotation_dim))
             .flatten();
+        let shared = (rotation_dim == 0).then(|| partition.shared_centers());
         for (idx, cluster) in partition.clusters.iter().enumerate() {
             if filter.is_none_or(|f| cluster.may_match(f)) {
                 clusters.push(cluster);
                 if rotation_dim > 0 {
                     rotations.push(rots.and_then(|slice| slice.get(idx).cloned()));
+                } else if let Some(shared_slice) = shared {
+                    centers.push(Arc::clone(&shared_slice[idx]));
                 }
             }
         }
     }
-    (clusters, rotations)
+    (clusters, rotations, centers)
 }
 
 fn merge_search_results(

@@ -32,9 +32,16 @@ use std::{collections::BTreeSet, ops::Range, sync::Arc};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RootCheckpointFactory;
 
-struct RootCheckpointView(Checkpoint);
+struct RootCheckpointView(
+    Checkpoint,
+    std::sync::OnceLock<Option<s3v_index::FlatCentersF32>>,
+);
 
 impl RootCheckpointView {
+    fn new(checkpoint: Checkpoint) -> Self {
+        Self(checkpoint, std::sync::OnceLock::new())
+    }
+
     fn needs_coordinates(&self) -> bool {
         if self.0.hierarchical_ivf.is_some() {
             return self.0.l0_centers_cache.is_none();
@@ -169,7 +176,7 @@ impl ProtectedCheckpointFactory for RootCheckpointFactory {
             .load_scaled_centers(&store)
             .await
             .map_err(QueryError::backend)?;
-        Ok(Arc::new(RootCheckpointView(checkpoint)))
+        Ok(Arc::new(RootCheckpointView::new(checkpoint)))
     }
 
     async fn open_canonical_view(
@@ -188,7 +195,7 @@ impl ProtectedCheckpointFactory for RootCheckpointFactory {
         )
         .await
         .map_err(QueryError::backend)?;
-        Ok(Arc::new(RootCheckpointView(checkpoint)))
+        Ok(Arc::new(RootCheckpointView::new(checkpoint)))
     }
 }
 
@@ -246,7 +253,7 @@ macro_rules! impl_protected_view {
                     .load_scaled_centers(&QueryStore::new(store))
                     .await
                     .map_err(QueryError::backend)?;
-                Ok(Some(Arc::new(RootCheckpointView(checkpoint))))
+                Ok(Some(Arc::new(RootCheckpointView::new(checkpoint))))
             }
 
             fn external_centroid_bytes(&self) -> usize {
@@ -276,6 +283,13 @@ macro_rules! impl_protected_view {
 
             fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
                 self.0.l0_centers_cache.as_deref()
+            }
+
+            fn hierarchical_l0_centers_f32(&self) -> Option<&s3v_index::FlatCentersF32> {
+                let rows = self.0.l0_centers_cache.as_deref()?;
+                self.1
+                    .get_or_init(|| s3v_index::FlatCentersF32::from_f64_rows(rows))
+                    .as_ref()
             }
 
             fn hierarchical_l0_count(&self) -> usize {
@@ -601,6 +615,10 @@ struct RootCandidateBatch {
 }
 
 impl ProtectedCandidateBatch for RootCandidateBatch {
+    fn supports_prepared_rabitq(&self) -> bool {
+        self.encoding == s3v_index::Encoding::RaBitQ && self.dimension > 0
+    }
+
     fn frames(&self, single_member: usize) -> QueryResult<Vec<(usize, CandidateFrame<'_>)>> {
         // This synchronous entry point runs under the query's existing CPU permit.
         // Cache decoded & validated OwnedPages after the first load while keeping malformed
@@ -929,7 +947,7 @@ mod tests {
             }
         }
         assert!(!held.is_empty());
-        let view = RootCheckpointView(checkpoint);
+        let view = RootCheckpointView::new(checkpoint);
         let error = match view.read_page_with_workspace(&store, 0, &workspace).await {
             Ok(_) => panic!("a fully occupied page budget must reject"),
             Err(error) => error,
@@ -1010,7 +1028,7 @@ mod tests {
                 .unwrap();
             assert_eq!(checkpoint.records_pages.len(), 1);
             checkpoint.records_pages[0] = replacement;
-            let mut view = RootCheckpointView(checkpoint);
+            let mut view = RootCheckpointView::new(checkpoint);
             let tiny = crate::query::snapshot::compact_workspace_budget(
                 1,
                 Arc::new(crate::metrics::Metrics::default()),
@@ -1244,7 +1262,7 @@ mod tests {
             filter_terms: None,
             filter_hints: None,
         };
-        let mut view = RootCheckpointView(base);
+        let mut view = RootCheckpointView::new(base);
         view.0.centroids = Some(vec![cluster(vec![reference.clone()])]);
 
         let (metrics, budget) = decoded_centroid_test_budget(8192, shared_owner);
@@ -1329,7 +1347,7 @@ mod tests {
                 .await
                 .unwrap();
             checkpoint.centroids = Some(vec![cluster(vec![replacement.clone()])]);
-            let view = RootCheckpointView(checkpoint);
+            let view = RootCheckpointView::new(checkpoint);
             let (metrics, tiny) = decoded_centroid_test_budget(1, shared_owner);
             let error = expect_decoded_error(
                 view.read_centroid_page_with_budget(&store, &replacement, &tiny)
