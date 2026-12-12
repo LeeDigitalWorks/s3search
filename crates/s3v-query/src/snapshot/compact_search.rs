@@ -619,7 +619,7 @@ pub(super) async fn search_compact_pages_timed(
             #[cfg(test)]
             let workspace = workspace.clone();
             let (reply, receive) = tokio::sync::oneshot::channel();
-            let _worker = tokio::task::spawn_blocking(move || {
+            let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let result = (|| {
                     let mut nonempty = Vec::new();
@@ -699,9 +699,15 @@ pub(super) async fn search_compact_pages_timed(
                 #[cfg(test)]
                 workspace.after_worker_for_test();
             });
-            let (updated, eligible) = receive
+            let result = receive
                 .await
-                .map_err(|_| Error::Dependency("compact candidate scoring failed".into()))??;
+                .map_err(|_| Error::Dependency("compact candidate scoring failed".into()));
+            // Join the worker after receiving its reply so its CPU permit is dropped
+            // before the next window or subsequent query tries to acquire CPU.
+            // Caller cancellation before `receive.await` resolves still relies on the
+            // detached worker's failed-send cleanup path.
+            let _ = worker.await;
+            let (updated, eligible) = result??;
             candidates = updated;
             for index in eligible {
                 nonempty[index - next] = true;

@@ -734,6 +734,7 @@ async fn candidate_and_selected_rerank_pressure_are_bounded_and_recover() {
     assert_eq!(fixture.checkpoint.candidate_reads.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.checkpoint.rerank_reads.load(Ordering::SeqCst), 0);
     assert_eq!(selected_short.reserved_bytes(), 0);
+    assert_eq!(fixture.cpu.available_permits(), 1);
 
     let source_short = fixture.budget(Fixture::full_charge() - 1);
     assert!(matches!(
@@ -750,6 +751,7 @@ async fn candidate_and_selected_rerank_pressure_are_bounded_and_recover() {
         0
     );
     assert_eq!(source_short.reserved_bytes(), 0);
+    assert_eq!(fixture.cpu.available_permits(), 1);
 
     let budget = fixture.budget(Fixture::full_charge());
     let held = budget.try_reserve(Fixture::full_charge()).unwrap();
@@ -758,6 +760,7 @@ async fn candidate_and_selected_rerank_pressure_are_bounded_and_recover() {
         Err(Error::Capacity(message)) if message == COMPACT_WORKSPACE_ERROR
     ));
     assert_eq!(fixture.checkpoint.candidate_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.cpu.available_permits(), 1);
     drop(held);
     let (hits, _) = fixture.work(&budget).await.unwrap();
     assert_eq!(
@@ -766,6 +769,7 @@ async fn candidate_and_selected_rerank_pressure_are_bounded_and_recover() {
     );
     assert_eq!(budget.reserved_bytes(), 0);
     assert_eq!(fixture.observer.reserved.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.cpu.available_permits(), 1);
 }
 
 #[tokio::test]
