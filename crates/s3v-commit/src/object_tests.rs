@@ -528,3 +528,62 @@ async fn object_metadata_seed_bulk_manifest_persists_advances_wal_and_rejects_co
         ));
     }
 }
+
+#[tokio::test]
+async fn cold_collapsed_snapshots_bound_speculative_slot_probes_under_tight_io_budget() {
+    let backend = Arc::new(object_store::memory::InMemory::new());
+    let writer_meta = ObjectMetadata::new(backend.clone(), "tight_collapsed_ns", None)
+        .unwrap()
+        .with_collapsed_direct_wal(true);
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+
+    let mut shard_ids = Vec::with_capacity(4);
+    for shard in 0..4 {
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: format!("collapsed-tight-{shard}"),
+        };
+        writer_meta.create_index(&id, &schema).await.unwrap();
+        let writer = writer_meta.claim_writer(&id, "writer").await.unwrap();
+        for seq in 0..3 {
+            let batch = WalBatch {
+                format_version: FORMAT_VERSION,
+                index: id.clone(),
+                schema_version: FORMAT_VERSION,
+                request_id: format!("req-{shard}-{seq}"),
+                mutations: vec![Mutation::Delete {
+                    key: format!("k-{seq}"),
+                }],
+            };
+            let digest =
+                s3v_format::encode_hex_lower(&Sha256::digest(serde_json::to_vec(&batch).unwrap()));
+            writer_meta
+                .commit_slot(&id, &writer, &batch, &digest)
+                .await
+                .unwrap();
+        }
+        shard_ids.push(id);
+    }
+
+    // With concurrency=2 -> pending_capacity=4, opening 4 cold shards at once must
+    // skip speculative lookahead probes once headroom drops instead of starving required reads.
+    for _ in 0..5 {
+        let tight_budget = s3v_objstore::ImmutableIoBudget::with_concurrency(2).unwrap();
+        let cold_reader = ObjectMetadata::new(backend.clone(), "tight_collapsed_ns", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true)
+            .with_shared_immutable_io_budget(&tight_budget);
+        let snapshots =
+            futures::future::try_join_all(shard_ids.iter().map(|id| cold_reader.snapshot(id)))
+                .await
+                .expect("concurrent cold snapshots must not fail with storage pending capacity");
+        for snap in snapshots {
+            assert_eq!(snap.cursor, 3);
+            assert_eq!(snap.wal.len(), 3);
+        }
+    }
+}

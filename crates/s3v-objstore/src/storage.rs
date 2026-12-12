@@ -427,6 +427,11 @@ impl ObjectStoreBlob {
         self.timeout
     }
 
+    /// Configured pending immutable-I/O admission capacity across active and queued calls.
+    pub fn pending_capacity(&self) -> usize {
+        self.io_capacity.1
+    }
+
     fn used_io(&self) -> (usize, usize) {
         let available = self.admission.available_permits()
             + self

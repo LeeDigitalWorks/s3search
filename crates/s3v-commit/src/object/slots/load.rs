@@ -470,6 +470,7 @@ impl SlotRuntime {
 
                 let mut hit_gap = false;
                 let mut wave = if cached_hits > 0 { 1 } else { 4 };
+                let min_speculative_headroom = (self.claims.blobs.pending_capacity() / 2).max(1);
                 while consumed < MAX_COLLAPSED_TAIL_PROBE {
                     let budget = MAX_COLLAPSED_TAIL_PROBE - consumed;
                     let batch_len = wave.min(budget);
@@ -486,14 +487,30 @@ impl SlotRuntime {
                     let blobs = &self.claims.blobs;
                     let mut observed: futures::stream::FuturesOrdered<_> = targets
                         .iter()
-                        .map(|&target| async move {
-                            let entry = blobs.observe_slot(id, target).await?;
+                        .enumerate()
+                        .map(|(offset, &target)| async move {
+                            let entry = if offset == 0 {
+                                blobs.observe_slot(id, target).await.map(Some)?
+                            } else {
+                                blobs
+                                    .try_observe_slot_speculative(
+                                        id,
+                                        target,
+                                        min_speculative_headroom,
+                                    )
+                                    .await?
+                            };
                             Ok::<_, CommitError>((target, entry))
                         })
                         .collect();
                     hit_gap = false;
+                    let mut speculative_skipped = false;
                     while let Some(step) = observed.next().await {
                         let (target_ordinal, entry) = step?;
+                        let Some(entry) = entry else {
+                            speculative_skipped = true;
+                            break;
+                        };
                         let Some((object, body)) = entry else {
                             hit_gap = true;
                             break;
@@ -533,7 +550,9 @@ impl SlotRuntime {
                     if hit_gap || saw_fence_or_newer_epoch {
                         break;
                     }
-                    wave = if wave == 1 {
+                    wave = if speculative_skipped {
+                        1
+                    } else if wave == 1 {
                         4
                     } else {
                         COLLAPSED_TAIL_PROBE_WIDTH

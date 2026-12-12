@@ -386,6 +386,32 @@ impl ObjectStoreBlob {
             .await
     }
 
+    /// Probe a speculative lookahead slot only when sufficient pending admission
+    /// headroom remains so lookahead cannot starve required reads.
+    pub async fn try_observe_slot_speculative(
+        &self,
+        id: &IndexId,
+        ordinal: u64,
+        min_headroom: usize,
+    ) -> Result<Option<Option<(ObjectRef, Bytes)>>> {
+        let key = s3v_format::layout::slot_key(id, ordinal)?;
+        let path = checked_path(&key)?;
+        if self.admission.available_permits() <= min_headroom {
+            return Ok(None);
+        }
+        let Ok(admission) = self.try_pending_no_refusal() else {
+            return Ok(None);
+        };
+        if self.admission.available_permits() < min_headroom {
+            drop(admission);
+            return Ok(None);
+        }
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        self.observe_claim_object_admitted(key, path, deadline, admission)
+            .await
+            .map(Some)
+    }
+
     pub async fn observe_origin(
         &self,
         id: &IndexId,
@@ -404,7 +430,18 @@ impl ObjectStoreBlob {
     async fn observe_claim_object(&self, key: String) -> Result<Option<(ObjectRef, Bytes)>> {
         let path = checked_path(&key)?;
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let _admission = self.get_admission(deadline, &key).await?;
+        let admission = self.get_admission(deadline, &key).await?;
+        self.observe_claim_object_admitted(key, path, deadline, admission)
+            .await
+    }
+
+    async fn observe_claim_object_admitted(
+        &self,
+        key: String,
+        path: Path,
+        deadline: tokio::time::Instant,
+        _admission: Tracked<PendingPermit>,
+    ) -> Result<Option<(ObjectRef, Bytes)>> {
         tokio::time::timeout_at(deadline, async {
             let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
                 error.into_error(|| Error::Dependency("slot object read deadline exceeded".into()))
