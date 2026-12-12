@@ -360,7 +360,7 @@ fn wave6_dek_cache_and_tree_routing_microbench() {
             .unwrap(),
         );
         let uncached = EnvelopeCodec::new(km.clone()).with_dek_cache(0, Duration::ZERO);
-        let cached = EnvelopeCodec::new(km);
+        let cached = EnvelopeCodec::new(km).with_dek_cache(4096, Duration::from_secs(60));
         let ctx = KeyContext {
             index: IndexId {
                 tenant: "tenant-w6".into(),

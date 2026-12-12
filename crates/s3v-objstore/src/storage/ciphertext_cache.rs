@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 
 const BUDGET: u64 = 256 * 1024 * 1024;
 pub(super) const DEFAULT_DISK_CONCURRENCY: usize = 8;
-pub(super) const MAX_DISK_CONCURRENCY: usize = 64;
+pub(super) const MAX_DISK_CONCURRENCY: usize = 128;
 // A logical charge for small objects and the in-memory index; this is not
 // actual filesystem allocation, scratch consumption, or a disk reservation.
 pub(super) const MIN_ENTRY_CHARGE: u64 = 4096;

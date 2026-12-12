@@ -921,16 +921,20 @@ impl EnvelopeCodec {
             cpu,
             encryption_cpu_wait: Duration::ZERO,
             checkpoint_encryption_cpu_wait: None,
-            dek_cache: Arc::new(DekCache::new(
-                DEFAULT_DEK_CACHE_ENTRIES,
-                DEFAULT_DEK_CACHE_TTL,
-            )),
+            dek_cache: Arc::new(DekCache::new(0, Duration::ZERO)),
             #[cfg(test)]
             encryption_cpu_contention: None,
         }
     }
 
-    /// Configure the bounded unwrapped-DEK cache (`capacity == 0` or `ttl == 0` disables caching).
+    /// Explicitly opt into the bounded, zeroizing unwrapped-DEK cache (`capacity == 0`
+    /// or `ttl == 0` disables caching).
+    ///
+    /// Security tradeoff: caching skips per-read `KeyManager::unwrap_data_key` RPCs until
+    /// `ttl` expires, `evict_tenant` / `clear_dek_cache` runs, or `unwrap_epoch` bumps, so
+    /// key revocation or unavailability does not fail closed during that window. Keep
+    /// disabled (the default) when live key availability or immediate revocation checks are
+    /// required on every object read.
     pub fn with_dek_cache(mut self, capacity: usize, ttl: Duration) -> Self {
         self.dek_cache = Arc::new(DekCache::new(capacity, ttl));
         self
