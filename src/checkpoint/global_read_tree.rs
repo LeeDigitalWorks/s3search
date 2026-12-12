@@ -30,7 +30,7 @@ pub const MAX_GLOBAL_READ_TREE_L0_CLUSTERS: usize = MAX_HIERARCHICAL_L0_CLUSTERS
 pub const DEFAULT_GLOBAL_TREE_L0_CLUSTERS: usize = 64;
 pub const DEFAULT_GLOBAL_TREE_MULTI_ASSIGN: usize = 2;
 
-const SHARD_SAMPLE_CONCURRENCY: usize = 32;
+const SHARD_SAMPLE_CONCURRENCY: usize = 16;
 const MAX_SAMPLES_PER_SHARD: usize = 64;
 const MAX_GLOBAL_TRAIN_SAMPLES: usize = 32_768;
 
@@ -1465,5 +1465,96 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.route_shards(Metric::Cosine, &shifted, 1), vec![3]);
+    }
+
+    #[tokio::test]
+    async fn global_read_tree_24_shards_succeeds_under_default_immutable_io_budget() {
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        assert_eq!(blobs.io_budget().capacity(), (8, 16));
+        let metadata = Arc::new(MemoryMetadata::default());
+        let tenant = "tenant-24s";
+        let logical_index = "idx-24s";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..24)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("shard-{i:02}"),
+            })
+            .collect();
+        let engine =
+            Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+
+        for (shard_ord, shard_id) in shard_ids.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "writer-24s")
+                .await
+                .unwrap();
+            let mut vec = vec![0.02_f32; 8];
+            vec[shard_ord % 8] = 1.0;
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("init-{shard_ord}"),
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: format!("k-{shard_ord}"),
+                            vector: vec,
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+
+        let head1 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            8,
+            1,
+        )
+        .await
+        .expect("initial 24-shard global read tree build must fit default IO budget");
+
+        let head2 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            8,
+            1,
+        )
+        .await
+        .expect("cached incremental 24-shard global read tree rebuild must fit default IO budget");
+        assert_ne!(head1.tree_uuid, head2.tree_uuid);
+
+        let loaded = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.manifest.shard_count, 24);
     }
 }

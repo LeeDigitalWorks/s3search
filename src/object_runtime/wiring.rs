@@ -643,6 +643,19 @@ pub(crate) fn configured_store_without_disk_with_placement_env(
     )
 }
 
+pub(super) fn resolve_immutable_io_budget<E: EnvLookup>(
+    resolver: &ConfigResolver<'_, E>,
+) -> Result<s3v_objstore::ImmutableIoBudget> {
+    let concurrency = resolver.usize_in(
+        "S3SEARCH_MAX_IMMUTABLE_IO",
+        1..=s3v_objstore::ImmutableIoBudget::MAX_CONCURRENCY,
+        resolver.config().engine.max_immutable_io,
+    )?;
+    Ok(s3v_objstore::ImmutableIoBudget::with_concurrency(
+        concurrency,
+    )?)
+}
+
 pub(super) fn configured_store_without_disk_with_placement<E: EnvLookup>(
     resolver: &ConfigResolver<'_, E>,
     codec: Option<Arc<EnvelopeCodec>>,
@@ -654,8 +667,12 @@ pub(super) fn configured_store_without_disk_with_placement<E: EnvLookup>(
 )> {
     let buckets = resolve_bucket_pool(resolver)?;
     let settings = resolve_provider_store_settings(resolver)?;
+    let immutable_io = resolve_immutable_io_budget(resolver)?;
     let (store, placement) = open_provider_bucket_pool_with_placement(&settings, &buckets)?;
-    let mut store = store.with_metrics(metrics).with_conditional_blobs();
+    let mut store = store
+        .with_shared_io_budget(&immutable_io)
+        .with_metrics(metrics)
+        .with_conditional_blobs();
     if let Some(codec) = codec {
         store = store.with_encryption(codec);
     }
@@ -1402,6 +1419,29 @@ mod tests {
             resolve_bucket_pool(&missing_env),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn resolve_immutable_io_budget_honors_env_and_validates_bounds() {
+        let empty = BTreeMap::<String, String>::new();
+        let default_budget =
+            resolve_immutable_io_budget(&ConfigResolver::new(None, &empty)).unwrap();
+        assert_eq!(default_budget.capacity(), (8, 16));
+
+        let env_48 = BTreeMap::from([("S3SEARCH_MAX_IMMUTABLE_IO".into(), "48".into())]);
+        let configured = resolve_immutable_io_budget(&ConfigResolver::new(None, &env_48)).unwrap();
+        assert_eq!(configured.capacity(), (48, 96));
+
+        for invalid in ["0", "257", "not-a-number"] {
+            let bad_env = BTreeMap::from([("S3SEARCH_MAX_IMMUTABLE_IO".into(), invalid.into())]);
+            assert!(
+                matches!(
+                    resolve_immutable_io_budget(&ConfigResolver::new(None, &bad_env)),
+                    Err(Error::Invalid(_))
+                ),
+                "expected Error::Invalid for S3SEARCH_MAX_IMMUTABLE_IO={invalid}"
+            );
+        }
     }
 
     #[test]
