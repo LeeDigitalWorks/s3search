@@ -70,26 +70,90 @@ pub struct LoadedGlobalReadTree {
     pub l0_centers_f32: Option<s3v_index::FlatCentersF32>,
 }
 
+pub const DEFAULT_ROUTE_DISTANCE_RATIO: f64 = 1.6;
+
 impl LoadedGlobalReadTree {
     /// Score global coarse `L0` centroids against `query` in RAM and collect the
     /// union of `coarse_shard_routing[g]` in ascending centroid distance order
-    /// until `max_shards` unique shard ordinals are gathered.
+    /// until `max_shards` unique shard ordinals are gathered, applying adaptive
+    /// distance-ratio pruning past bounded min-probes so separated clusters
+    /// avoid tail-shard fanout while tight clusters preserve recall.
     pub fn route_shards(&self, metric: Metric, query: &[f32], max_shards: usize) -> Vec<usize> {
+        self.route_shards_with_ratio(metric, query, max_shards, DEFAULT_ROUTE_DISTANCE_RATIO)
+    }
+
+    /// Adaptive distance-ratio variant of [`Self::route_shards`]; pass
+    /// `f64::INFINITY` to disable pruning and always fill up to `max_shards`.
+    pub fn route_shards_with_ratio(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        max_shards: usize,
+        distance_ratio: f64,
+    ) -> Vec<usize> {
         let shard_count = self.manifest.shard_count;
         if max_shards == 0 || shard_count == 0 || self.l0_centers.is_empty() {
             return Vec::new();
         }
         let cap = max_shards.min(shard_count);
-        let ranked = self
-            .l0_centers_f32
+        let top_l0_bound = (cap * 4).max(16).min(self.l0_centers.len());
+        let ranked = self.rank_l0_groups(metric, query, top_l0_bound);
+        let Some(&(_, best_dist)) = ranked.first() else {
+            return Vec::new();
+        };
+        let min_probes = if cap >= 4 { 2 } else { 1 };
+        let cutoff = if distance_ratio.is_finite() && distance_ratio >= 1.0 && best_dist.is_finite()
+        {
+            Some(if best_dist <= 1e-6 {
+                1e-4 * distance_ratio
+            } else {
+                best_dist * distance_ratio
+            })
+        } else {
+            None
+        };
+        if let Some(out) = self.collect_routed_shards(&ranked, shard_count, cap, min_probes, cutoff)
+        {
+            return out;
+        }
+        // Only if partial top_l0_bound had high shard overlap and did not hit cap or cutoff,
+        // rank all remaining L0 centroids cleanly.
+        let full = self.rank_l0_groups(metric, query, self.l0_centers.len());
+        self.collect_routed_shards(&full, shard_count, cap, min_probes, cutoff)
+            .unwrap_or_default()
+    }
+
+    fn rank_l0_groups(&self, metric: Metric, query: &[f32], top_k: usize) -> Vec<(usize, f64)> {
+        self.l0_centers_f32
             .as_ref()
-            .and_then(|flat| flat.rank(metric, query, flat.count()))
+            .and_then(|flat| flat.rank_with_distances(metric, query, top_k.min(flat.count())))
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(idx, dist)| (idx, f64::from(dist)))
+                    .collect()
+            })
             .unwrap_or_else(|| {
-                s3v_index::rank_centers(metric, &self.l0_centers, query, self.l0_centers.len())
-            });
+                s3v_index::rank_centers_with_distances(metric, &self.l0_centers, query, top_k)
+            })
+    }
+
+    fn collect_routed_shards(
+        &self,
+        ranked: &[(usize, f64)],
+        shard_count: usize,
+        cap: usize,
+        min_probes: usize,
+        cutoff: Option<f64>,
+    ) -> Option<Vec<usize>> {
         let mut out = Vec::with_capacity(cap);
         let mut seen = vec![false; shard_count];
-        for group in ranked {
+        for &(group, dist) in ranked {
+            if out.len() >= min_probes
+                && let Some(limit) = cutoff
+                && dist > limit
+            {
+                return Some(out);
+            }
             let Some(shards) = self.manifest.coarse_shard_routing.get(group) else {
                 continue;
             };
@@ -98,12 +162,16 @@ impl LoadedGlobalReadTree {
                     seen[shard_idx] = true;
                     out.push(shard_idx);
                     if out.len() == cap {
-                        return out;
+                        return Some(out);
                     }
                 }
             }
         }
-        out
+        if ranked.len() >= self.l0_centers.len() {
+            Some(out)
+        } else {
+            None
+        }
     }
 }
 
@@ -1854,5 +1922,60 @@ mod tests {
         let mut q = vec![0.02_f32; 8];
         q[2] = 1.0;
         assert_eq!(loaded2.route_shards(Metric::Cosine, &q, 1), vec![2]);
+    }
+
+    #[test]
+    fn route_shards_adaptive_prunes_distant_shards_and_preserves_tight_clusters() {
+        let mut centers = Vec::with_capacity(6);
+        let mut routing = Vec::with_capacity(6);
+        for shard in 0..6usize {
+            let mut center = vec![0.0_f64; 8];
+            center[shard] = 1.0;
+            centers.push(center);
+            routing.push(vec![shard]);
+        }
+        // Group 1 sits close to group 0 so tight clusters keep >= min-probes + neighbors.
+        centers[1] = vec![0.98, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let tree = LoadedGlobalReadTree {
+            manifest: GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: "t".into(),
+                logical_index: "i".into(),
+                shard_count: 6,
+                shard_ids: (0..6)
+                    .map(|i| IndexId {
+                        tenant: "t".into(),
+                        index: format!("s{i}"),
+                    })
+                    .collect(),
+                l0_count: 6,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: routing,
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            },
+            l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers,
+        };
+
+        // Well-separated query around center 4 prunes down to min_probes (=2 for cap>=4).
+        let mut separated = vec![0.0_f32; 8];
+        separated[4] = 1.0;
+        let pruned = tree.route_shards(Metric::Euclidean, &separated, 6);
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(pruned[0], 4);
+        assert_eq!(
+            tree.route_shards_with_ratio(Metric::Euclidean, &separated, 6, f64::INFINITY)
+                .len(),
+            6
+        );
+
+        // Tight-cluster query between shard 0 and shard 1 preserves both shards within ratio.
+        let tight = vec![0.99_f32, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let kept = tree.route_shards(Metric::Euclidean, &tight, 6);
+        assert!(kept.len() >= 2 && kept.len() < 6);
+        assert!(kept.contains(&0) && kept.contains(&1));
     }
 }

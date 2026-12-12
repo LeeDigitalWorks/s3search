@@ -38,6 +38,10 @@ impl ObjectCipher for EnvelopeCodec {
             .map_err(cipher)
     }
 
+    fn evict_tenant(&self, tenant: &str) {
+        let _ = EnvelopeCodec::evict_tenant(self, tenant);
+    }
+
     fn inspect(encoded: &[u8]) -> ObjectResult<CipherIdentity> {
         super::inspect_envelope(encoded)
             .map(|info| CipherIdentity {

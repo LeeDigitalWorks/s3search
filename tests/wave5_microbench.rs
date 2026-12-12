@@ -334,3 +334,141 @@ fn wave5_cpu_and_codec_microbench() {
         );
     }
 }
+
+#[test]
+#[ignore = "Wave 6 release microbenchmark covering S3SE DEK unwrap cache and adaptive GlobalReadTree pruning"]
+fn wave6_dek_cache_and_tree_routing_microbench() {
+    use s3search::checkpoint::global_read_tree::{
+        GLOBAL_READ_TREE_FORMAT_VERSION, GlobalReadTreeManifest, LoadedGlobalReadTree,
+    };
+    use std::time::Duration;
+
+    println!("\n=== WAVE 6 RELEASE MICROBENCHMARKS ===");
+
+    // (a) S3SE small-object decrypt: DEK cache disabled vs bounded Zeroizing DEK cache
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let km = Arc::new(
+            LocalKeyManager::new(
+                "tenant-w6".into(),
+                "kek-w1".into(),
+                SecretKey::new([0x5A_u8; 32]),
+            )
+            .unwrap(),
+        );
+        let uncached = EnvelopeCodec::new(km.clone()).with_dek_cache(0, Duration::ZERO);
+        let cached = EnvelopeCodec::new(km);
+        let ctx = KeyContext {
+            index: IndexId {
+                tenant: "tenant-w6".into(),
+                index: "idx-w6".into(),
+            },
+            object_key:
+                "v1/tenants/tenant-w6/indexes/idx-w6/wal/11111111-2222-4333-8444-555555555555"
+                    .into(),
+        };
+        let payload = vec![0x3C_u8; 2048];
+        let sealed = rt
+            .block_on(async { cached.encrypt(&ctx, &payload).await })
+            .unwrap();
+        // Warm cache once
+        let _ = rt
+            .block_on(async { cached.decrypt(&ctx, &sealed).await })
+            .unwrap();
+
+        let iters = 2000usize;
+        let t_uncached = Instant::now();
+        let mut bytes_u = 0usize;
+        rt.block_on(async {
+            for _ in 0..iters {
+                bytes_u += uncached.decrypt(&ctx, &sealed).await.unwrap().len();
+            }
+        });
+        let dt_uncached = t_uncached.elapsed();
+
+        let t_cached = Instant::now();
+        let mut bytes_c = 0usize;
+        rt.block_on(async {
+            for _ in 0..iters {
+                bytes_c += cached.decrypt(&ctx, &sealed).await.unwrap().len();
+            }
+        });
+        let dt_cached = t_cached.elapsed();
+        black_box((bytes_u, bytes_c));
+
+        println!(
+            "(a) S3SE 2 KiB decrypt (LocalKeyManager): uncached={:.2} us/op | dek_cache_hit={:.2} us/op | speedup={:.2}x",
+            dt_uncached.as_secs_f64() * 1e6 / iters as f64,
+            dt_cached.as_secs_f64() * 1e6 / iters as f64,
+            dt_uncached.as_secs_f64() / dt_cached.as_secs_f64(),
+        );
+    }
+
+    // (b) GlobalReadTree 64 shards x 768d: unpruned max_shards=16 vs adaptive distance-ratio pruning
+    {
+        let dim = 768;
+        let shards = 64usize;
+        let centers: Vec<Vec<f64>> = (0..shards)
+            .map(|s| {
+                let mut v = vec![0.0_f64; dim];
+                v[s * (dim / shards)] = 1.0;
+                v
+            })
+            .collect();
+        let tree = LoadedGlobalReadTree {
+            manifest: GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: "tenant-w6".into(),
+                logical_index: "idx-w6".into(),
+                shard_count: shards,
+                shard_ids: (0..shards)
+                    .map(|i| IndexId {
+                        tenant: "tenant-w6".into(),
+                        index: format!("s{i:03}"),
+                    })
+                    .collect(),
+                l0_count: shards,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: (0..shards).map(|i| vec![i]).collect(),
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            },
+            l0_centers_f32: FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers,
+        };
+        let mut query = vec![0.0_f32; dim];
+        query[7 * (dim / shards)] = 1.0;
+        let iters = 2000usize;
+
+        let t_full = Instant::now();
+        let mut probes_full = 0usize;
+        for _ in 0..iters {
+            probes_full += tree
+                .route_shards_with_ratio(Metric::Cosine, &query, 16, f64::INFINITY)
+                .len();
+        }
+        let dt_full = t_full.elapsed();
+
+        let t_adapt = Instant::now();
+        let mut probes_adapt = 0usize;
+        for _ in 0..iters {
+            probes_adapt += tree.route_shards(Metric::Cosine, &query, 16).len();
+        }
+        let dt_adapt = t_adapt.elapsed();
+        black_box((probes_full, probes_adapt));
+
+        println!(
+            "(b) GlobalReadTree 64sh x 768d (cap=16): unpruned_probes={} ({:.1} us/q) | adaptive_probes={} ({:.1} us/q) | fanout_reduction={:.1}x",
+            probes_full / iters,
+            dt_full.as_secs_f64() * 1e6 / iters as f64,
+            probes_adapt / iters,
+            dt_adapt.as_secs_f64() * 1e6 / iters as f64,
+            probes_full as f64 / probes_adapt.max(1) as f64,
+        );
+    }
+}

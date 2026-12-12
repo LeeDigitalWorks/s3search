@@ -298,6 +298,7 @@ impl Engine {
     pub fn evict_tenant_cache(&self, tenant: &str) -> usize {
         self.eviction_epochs.bump_tenant(tenant);
         self.prewarm_tracker.invalidate_tenant(tenant);
+        self.blobs.evict_tenant_cipher_cache(tenant);
         {
             let mut flights = self
                 .eventual_snapshot_flights

@@ -384,6 +384,30 @@ pub(crate) async fn read_rerank_page(
     Ok(records)
 }
 
+fn validate_rerank_records_unique(
+    schema: &IndexSchema,
+    cursor: u64,
+    records: &[VersionedDocument],
+) -> Result<()> {
+    let mut strictly_increasing = true;
+    let mut prev_sequence = 0u64;
+    for (idx, record) in records.iter().enumerate() {
+        validate_record(schema, cursor, record).map_err(|_| corrupt("invalid rerank record"))?;
+        if idx > 0 && record.sequence <= prev_sequence {
+            strictly_increasing = false;
+        }
+        prev_sequence = record.sequence;
+    }
+    if !strictly_increasing {
+        let mut sequences: Vec<u64> = records.iter().map(|record| record.sequence).collect();
+        sequences.sort_unstable();
+        if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(corrupt("duplicate rerank record sequence"));
+        }
+    }
+    Ok(())
+}
+
 async fn read_rerank_page_impl(
     store: &dyn BlobStore,
     id: &IndexId,
@@ -411,13 +435,7 @@ async fn read_rerank_page_impl(
     {
         return Err(corrupt("rerank records are not unique and ordered"));
     }
-    let mut sequences = BTreeSet::new();
-    for record in &records {
-        validate_record(schema, cursor, record).map_err(|_| corrupt("invalid rerank record"))?;
-        if !sequences.insert(record.sequence) {
-            return Err(corrupt("duplicate rerank record sequence"));
-        }
-    }
+    validate_rerank_records_unique(schema, cursor, &records)?;
     Ok((records, reservation))
 }
 
@@ -466,13 +484,7 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     {
         return Err(corrupt("rerank records are not unique and ordered"));
     }
-    let mut sequences = BTreeSet::new();
-    for record in &records {
-        validate_record(schema, cursor, record).map_err(|_| corrupt("invalid rerank record"))?;
-        if !sequences.insert(record.sequence) {
-            return Err(corrupt("duplicate rerank record sequence"));
-        }
-    }
+    validate_rerank_records_unique(schema, cursor, &records)?;
     let records = records
         .into_iter()
         .map(|record| (record.document.key.clone(), record))

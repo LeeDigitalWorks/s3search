@@ -2120,3 +2120,185 @@ async fn persistent_disk_cache_survives_store_restart_and_falls_back_on_corrupti
     assert_eq!(read_count(&obs4, "disk"), 1);
     assert_eq!(read_count(&obs4, "object"), 0);
 }
+
+#[tokio::test]
+async fn immutable_get_hedge_gates_on_payload_size_and_permit_headroom() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+        PutPayload, PutResult, memory::InMemory, path::Path,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct PlannedDelayStore {
+        inner: InMemory,
+        gets: AtomicUsize,
+        plan: std::sync::Mutex<VecDeque<Duration>>,
+    }
+
+    impl std::fmt::Display for PlannedDelayStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("PlannedDelayStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PlannedDelayStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let delay = self
+                .plan
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Duration::ZERO);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Default)]
+    struct HedgeCounter(std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>);
+
+    impl StorageObserver for HedgeCounter {
+        fn observe_checkpoint_upload(&self, _bytes: u64) {}
+        fn observe_checkpoint_storage_read(&self, _source: &'static str, _bytes: u64) {}
+        fn observe_immutable_hedge(&self, outcome: HedgeOutcome) {
+            *self.0.lock().unwrap().entry(outcome.label()).or_insert(0) += 1;
+        }
+    }
+
+    tokio::time::pause();
+    let backend = Arc::new(PlannedDelayStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+        plan: std::sync::Mutex::new(VecDeque::new()),
+    });
+    let observer = Arc::new(HedgeCounter::default());
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 4, Duration::from_secs(10))
+        .unwrap()
+        .with_metrics(observer.clone())
+        .with_immutable_get_hedge(Some(Duration::from_millis(20)));
+
+    let id = IndexId {
+        tenant: "synthetic".into(),
+        index: "hedge-size-headroom".into(),
+    };
+    let large_key = s3v_format::layout::wal_key(
+        &id,
+        uuid::Uuid::parse_str("12d85177-a661-4a3a-9419-b734aa207093").unwrap(),
+    )
+    .unwrap();
+    let large_payload = Bytes::from(vec![0xAB; 300 * 1024]);
+    let large_ref = store.put(&large_key, large_payload.clone()).await.unwrap();
+
+    // 1. Oversize (>256 KiB) objects bypass speculative hedging cleanly.
+    backend.gets.store(0, Ordering::SeqCst);
+    *backend.plan.lock().unwrap() = VecDeque::from([Duration::from_millis(200)]);
+    assert_eq!(
+        with_io_owner(IoOwner::HotQuery, store.get(&large_ref))
+            .await
+            .unwrap(),
+        large_payload
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 1);
+
+    // 2. Small objects suppress hedging as SuppressedPermit without burning budget when
+    //    only 1 permit remains on a 4-permit store (2 permits held externally + 1 primary = 1 free).
+    let small_key = s3v_format::layout::wal_key(
+        &id,
+        uuid::Uuid::parse_str("12d85177-a661-4a3a-9419-b734aa207094").unwrap(),
+    )
+    .unwrap();
+    let small_payload = Bytes::from_static(b"small-hedge-payload");
+    let small_ref = store.put(&small_key, small_payload.clone()).await.unwrap();
+
+    let held1 = store.permits.clone().acquire_owned().await.unwrap();
+    let held2 = store.permits.clone().acquire_owned().await.unwrap();
+    backend.gets.store(0, Ordering::SeqCst);
+    *backend.plan.lock().unwrap() = VecDeque::from([Duration::from_millis(100)]);
+    assert_eq!(
+        with_io_owner(IoOwner::HotQuery, store.get(&small_ref))
+            .await
+            .unwrap(),
+        small_payload
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        observer
+            .0
+            .lock()
+            .unwrap()
+            .get("suppressed_permit")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+    drop((held1, held2));
+
+    // Confirm budget was refunded when SuppressedPermit occurred: full 2-burst still fires!
+    for _ in 0..2 {
+        backend.gets.store(0, Ordering::SeqCst);
+        *backend.plan.lock().unwrap() =
+            VecDeque::from([Duration::from_millis(200), Duration::ZERO]);
+        assert_eq!(
+            with_io_owner(IoOwner::HotQuery, store.get(&small_ref))
+                .await
+                .unwrap(),
+            small_payload
+        );
+        assert_eq!(backend.gets.load(Ordering::SeqCst), 2);
+    }
+    assert_eq!(
+        observer.0.lock().unwrap().get("won").copied().unwrap_or(0),
+        2
+    );
+}

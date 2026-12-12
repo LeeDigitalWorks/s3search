@@ -17,6 +17,9 @@ pub trait ObjectCipher: Send + Sync {
     async fn encrypt(&self, context: &ScopedContext, plaintext: &[u8]) -> Result<Bytes>;
     async fn decrypt(&self, context: &ScopedContext, encoded: Bytes) -> Result<Bytes>;
 
+    /// Evict any cached unwrapped key material scoped to `tenant`.
+    fn evict_tenant(&self, _tenant: &str) {}
+
     /// Inspect only structural identity, without key access or mutation authorization.
     /// The static entry point permits read-only inspection without an encryption profile.
     fn inspect(encoded: &[u8]) -> Result<CipherIdentity>

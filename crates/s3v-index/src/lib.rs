@@ -20,5 +20,6 @@ pub use error::{Error, Result};
 pub use s3v_format::layout::{MAX_CLUSTERS, MAX_PACKED_CENTROID_PAGES};
 pub use training::{
     FlatCentroids, FlatSample, FlatTrainingOptions, FlatTrainingPlan, HierarchicalCentroids,
-    HierarchicalTrainingOptions, TrainingPass, rank_centers, training_charge,
+    HierarchicalTrainingOptions, TrainingPass, rank_centers, rank_centers_with_distances,
+    training_charge,
 };

@@ -3,7 +3,6 @@ use super::{
     SharedWalBatchBudget, VerifiedWalFlight, WalFlightParticipant, WalRef, WalRetentionTiming,
     wal_batch_budget,
 };
-use lru::LruCache;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
@@ -109,11 +108,17 @@ impl std::hash::BuildHasher for FastBuildHasher {
     }
 }
 
-#[inline]
-pub(super) fn cache_stripe_index<K: Hash>(key: &K) -> usize {
+#[inline(always)]
+pub(super) fn cache_key_hash<K: Hash + ?Sized>(key: &K) -> u64 {
     let mut hasher = FastHasher(0x9e37_79b9_7f4a_7c15);
     key.hash(&mut hasher);
-    (hasher.finish() as usize) & (READ_CACHE_STRIPES - 1)
+    hasher.finish()
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn cache_stripe_index<K: Hash>(key: &K) -> usize {
+    (cache_key_hash(key) as usize) & (READ_CACHE_STRIPES - 1)
 }
 
 pub(super) struct ResetEvictingFlag<'a>(pub(super) &'a AtomicBool);
@@ -152,12 +157,273 @@ impl<K, V> Clone for ReadCache<K, V> {
     }
 }
 
+const LRU_NONE: u32 = u32::MAX;
+
+pub(super) struct LruSlot<K, V> {
+    hash: u64,
+    prev: u32,
+    next: u32,
+    entry: CacheEntry<K, V>,
+}
+
+/// Safe open-addressed intrusive-LRU map keyed by precomputed 64-bit `cache_key_hash`,
+/// avoiding redundant key hashing and per-node heap allocations inside each cache stripe.
+pub(super) struct PrehashedLru<K, V> {
+    slots: Vec<Option<LruSlot<K, V>>>,
+    free: Vec<u32>,
+    buckets: Vec<u32>, // 0 = empty; otherwise slot_idx + 1
+    head: u32,
+    tail: u32,
+    len: usize,
+}
+
+impl<K, V> Default for PrehashedLru<K, V> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            buckets: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            len: 0,
+        }
+    }
+}
+
+impl<K: Eq, V> PrehashedLru<K, V> {
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn bucket_start(hash: u64, mask: usize) -> usize {
+        // Skip the low 6 bits already consumed by stripe selection.
+        ((hash >> 6) as usize) & mask
+    }
+
+    fn find_slot_pos(&self, hash: u64, key: &K) -> Option<(usize, usize)> {
+        if self.buckets.is_empty() || self.len == 0 {
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut pos = Self::bucket_start(hash, mask);
+        loop {
+            let encoded = self.buckets[pos];
+            if encoded == 0 {
+                return None;
+            }
+            let slot_idx = (encoded - 1) as usize;
+            let slot = self.slots[slot_idx].as_ref().expect("live bucket slot");
+            if slot.hash == hash && slot.entry.key.as_ref() == key {
+                return Some((pos, slot_idx));
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn ensure_capacity(&mut self) {
+        if self.buckets.is_empty() {
+            self.buckets = vec![0; 16];
+            return;
+        }
+        if (self.len + 1) * 4 <= self.buckets.len() * 3 {
+            return;
+        }
+        let new_cap = self.buckets.len() * 2;
+        self.buckets = vec![0; new_cap];
+        let mask = new_cap - 1;
+        for (slot_idx, maybe_slot) in self.slots.iter().enumerate() {
+            let Some(slot) = maybe_slot else {
+                continue;
+            };
+            let mut pos = Self::bucket_start(slot.hash, mask);
+            while self.buckets[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            self.buckets[pos] = (slot_idx + 1) as u32;
+        }
+    }
+
+    #[inline]
+    fn link_front(&mut self, slot_idx: u32) {
+        let old_head = self.head;
+        let slot = self.slots[slot_idx as usize].as_mut().expect("live slot");
+        slot.prev = LRU_NONE;
+        slot.next = old_head;
+        if old_head != LRU_NONE {
+            self.slots[old_head as usize]
+                .as_mut()
+                .expect("old head")
+                .prev = slot_idx;
+        } else {
+            self.tail = slot_idx;
+        }
+        self.head = slot_idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, slot_idx: u32) {
+        if self.head == slot_idx {
+            return;
+        }
+        let (prev, next) = {
+            let slot = self.slots[slot_idx as usize].as_ref().expect("live slot");
+            (slot.prev, slot.next)
+        };
+        if prev != LRU_NONE {
+            self.slots[prev as usize].as_mut().expect("prev slot").next = next;
+        }
+        if next != LRU_NONE {
+            self.slots[next as usize].as_mut().expect("next slot").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.link_front(slot_idx);
+    }
+
+    fn remove_at(&mut self, mut pos: usize, slot_idx: usize) -> CacheEntry<K, V> {
+        let slot = self.slots[slot_idx].take().expect("removing live slot");
+        let prev = slot.prev;
+        let next = slot.next;
+        if prev != LRU_NONE {
+            self.slots[prev as usize].as_mut().expect("prev").next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.slots[next as usize].as_mut().expect("next").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut scan = (pos + 1) & mask;
+        loop {
+            let encoded = self.buckets[scan];
+            if encoded == 0 {
+                self.buckets[pos] = 0;
+                break;
+            }
+            let scan_slot = (encoded - 1) as usize;
+            let home = Self::bucket_start(
+                self.slots[scan_slot].as_ref().expect("live scan slot").hash,
+                mask,
+            );
+            if (pos.wrapping_sub(home) & mask) < (scan.wrapping_sub(home) & mask) {
+                self.buckets[pos] = encoded;
+                pos = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        self.free.push(slot_idx as u32);
+        self.len -= 1;
+        slot.entry
+    }
+
+    #[inline]
+    pub(super) fn peek_hashed(&self, hash: u64, key: &K) -> Option<&CacheEntry<K, V>> {
+        let (_, slot_idx) = self.find_slot_pos(hash, key)?;
+        self.slots[slot_idx].as_ref().map(|slot| &slot.entry)
+    }
+
+    #[inline]
+    pub(super) fn get_mut_hashed(&mut self, hash: u64, key: &K) -> Option<&mut CacheEntry<K, V>> {
+        let (_, slot_idx) = self.find_slot_pos(hash, key)?;
+        self.move_to_front(slot_idx as u32);
+        self.slots[slot_idx].as_mut().map(|slot| &mut slot.entry)
+    }
+
+    #[inline]
+    pub(super) fn peek_lru(&self) -> Option<(&Arc<K>, &CacheEntry<K, V>)> {
+        if self.tail == LRU_NONE {
+            return None;
+        }
+        self.slots[self.tail as usize]
+            .as_ref()
+            .map(|slot| (&slot.entry.key, &slot.entry))
+    }
+
+    pub(super) fn pop_lru(&mut self) -> Option<(Arc<K>, CacheEntry<K, V>)> {
+        if self.tail == LRU_NONE {
+            return None;
+        }
+        let tail_idx = self.tail as usize;
+        let (hash, mask) = {
+            let slot = self.slots[tail_idx].as_ref().expect("live tail");
+            (slot.hash, self.buckets.len() - 1)
+        };
+        let mut pos = Self::bucket_start(hash, mask);
+        while self.buckets[pos] != (tail_idx + 1) as u32 {
+            pos = (pos + 1) & mask;
+        }
+        let entry = self.remove_at(pos, tail_idx);
+        let key = Arc::clone(&entry.key);
+        Some((key, entry))
+    }
+
+    pub(super) fn pop_hashed(&mut self, hash: u64, key: &K) -> Option<CacheEntry<K, V>> {
+        let (pos, slot_idx) = self.find_slot_pos(hash, key)?;
+        Some(self.remove_at(pos, slot_idx))
+    }
+
+    pub(super) fn put_hashed(&mut self, hash: u64, entry: CacheEntry<K, V>) {
+        self.ensure_capacity();
+        let mask = self.buckets.len() - 1;
+        let mut pos = Self::bucket_start(hash, mask);
+        while self.buckets[pos] != 0 {
+            let slot_idx = (self.buckets[pos] - 1) as usize;
+            let slot = self.slots[slot_idx].as_mut().expect("live bucket slot");
+            if slot.hash == hash && slot.entry.key == entry.key {
+                slot.entry = entry;
+                self.move_to_front(slot_idx as u32);
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+        let new_idx = if let Some(free_idx) = self.free.pop() {
+            let idx = free_idx as usize;
+            self.slots[idx] = Some(LruSlot {
+                hash,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                entry,
+            });
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(LruSlot {
+                hash,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                entry,
+            }));
+            idx
+        };
+        self.buckets[pos] = (new_idx + 1) as u32;
+        self.len += 1;
+        self.link_front(new_idx as u32);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&Arc<K>, &CacheEntry<K, V>)> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|slot| (&slot.entry.key, &slot.entry))
+    }
+}
+
 pub(super) struct CacheStripe<K, V> {
     pub(super) bytes: usize,
     tenant_bytes: HashMap<String, usize, FastBuildHasher>,
     tenant_counts: HashMap<String, usize, FastBuildHasher>,
     pub(super) tenant_order: HashMap<String, VecDeque<(u64, Arc<K>)>, FastBuildHasher>,
-    pub(super) entries: LruCache<Arc<K>, CacheEntry<K, V>, FastBuildHasher>,
+    pub(super) entries: PrehashedLru<K, V>,
 }
 
 pub(super) struct CacheEntry<K, V> {
@@ -388,7 +654,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 tenant_bytes: HashMap::with_hasher(FastBuildHasher),
                 tenant_counts: HashMap::with_hasher(FastBuildHasher),
                 tenant_order: HashMap::with_hasher(FastBuildHasher),
-                entries: LruCache::unbounded_with_hasher(FastBuildHasher),
+                entries: PrehashedLru::default(),
             })
         });
         Self {
@@ -438,22 +704,24 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     pub(super) fn peek(&self, key: &K) -> bool {
-        let idx = cache_stripe_index(key);
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         self.stripes[idx]
             .lock()
             .expect("snapshot cache")
             .entries
-            .peek(key)
+            .peek_hashed(hash, key)
             .is_some()
     }
 
     pub(super) fn peek_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
-        let idx = cache_stripe_index(key);
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         self.stripes[idx]
             .lock()
             .expect("snapshot cache")
             .entries
-            .peek(key)
+            .peek_hashed(hash, key)
             .map(|entry| f(entry.value.as_ref()))
     }
 
@@ -548,12 +816,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     pub(super) fn get_charged(&self, key: &K) -> Option<(Arc<V>, usize)> {
-        let idx = cache_stripe_index(key);
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-        let seq = self.next_seq();
+        let seq = if track_tenant {
+            self.next_seq()
+        } else {
+            self.access_clock.load(Relaxed)
+        };
         let (value, charge, key_arc) = {
-            let entry = stripe.entries.get_mut(key)?;
+            let entry = stripe.entries.get_mut_hashed(hash, key)?;
             entry.access_seq = seq;
             (
                 Arc::clone(&entry.value),
@@ -692,12 +965,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             }
             return value;
         }
-        let idx = cache_stripe_index(&key);
+        let hash = cache_key_hash(&key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-            let seq = self.next_seq();
-            if let Some(existing) = stripe.entries.get_mut(&key) {
+            if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
+                let seq = if track_tenant {
+                    self.next_seq()
+                } else {
+                    self.access_clock.load(Relaxed)
+                };
                 existing.access_seq = seq;
                 let existing_val = Arc::clone(&existing.value);
                 let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
@@ -713,7 +991,8 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 && !track_tenant
                 && self.try_reserve_under_stripe_lock(charge, budget)
             {
-                stripe.insert_prepared(key, Arc::clone(&value), charge, seq, false);
+                let seq = self.next_seq();
+                stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, false);
                 if let Some(t) = trace {
                     t.inserted += 1;
                 }
@@ -735,12 +1014,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         budget: usize,
         trace: Option<&mut WalRetentionTiming>,
     ) -> Arc<V> {
-        let idx = cache_stripe_index(&key);
+        let hash = cache_key_hash(&key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-            let seq = self.next_seq();
-            if let Some(existing) = stripe.entries.get_mut(&key) {
+            if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
+                let seq = if track_tenant {
+                    self.next_seq()
+                } else {
+                    self.access_clock.load(Relaxed)
+                };
                 existing.access_seq = seq;
                 let existing_val = Arc::clone(&existing.value);
                 let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
@@ -787,7 +1071,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
         let seq = self.next_seq();
         let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-        stripe.insert_prepared(key, Arc::clone(&value), charge, seq, track_tenant);
+        stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, track_tenant);
         value
     }
 }
@@ -843,8 +1127,9 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         if queue.len() > 2 * live_count.max(1) && queue.len() > 32 {
             let entries = &self.entries;
             queue.retain(|(entry_seq, entry_key)| {
+                let hash = cache_key_hash(entry_key.as_ref());
                 entries
-                    .peek(entry_key.as_ref())
+                    .peek_hashed(hash, entry_key.as_ref())
                     .is_some_and(|entry| entry.access_seq == *entry_seq)
             });
         }
@@ -853,9 +1138,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
     fn peek_oldest_for_tenant(&mut self, tenant: &str) -> Option<u64> {
         let queue = self.tenant_order.get_mut(tenant)?;
         while let Some((seq, key)) = queue.front() {
+            let hash = cache_key_hash(key.as_ref());
             if self
                 .entries
-                .peek(key.as_ref())
+                .peek_hashed(hash, key.as_ref())
                 .is_some_and(|entry| entry.access_seq == *seq)
             {
                 return Some(*seq);
@@ -874,9 +1160,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
     fn evict_oldest_for_tenant(&mut self, tenant: &str) -> Option<usize> {
         let queue = self.tenant_order.get_mut(tenant)?;
         while let Some((seq, key)) = queue.pop_front() {
+            let hash = cache_key_hash(key.as_ref());
             if self
                 .entries
-                .peek(key.as_ref())
+                .peek_hashed(hash, key.as_ref())
                 .is_some_and(|entry| entry.access_seq == seq)
             {
                 return self.remove_key(key.as_ref());
@@ -886,25 +1173,27 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
     }
 
     fn remove_key(&mut self, key: &K) -> Option<usize> {
-        let entry = self.entries.pop(key)?;
+        let hash = cache_key_hash(key);
+        let entry = self.entries.pop_hashed(hash, key)?;
         self.release_charge(key.tenant(), entry.charge);
         Some(entry.charge)
     }
 
     fn insert_prepared(
         &mut self,
+        hash: u64,
         key: K,
         value: Arc<V>,
         charge: usize,
         seq: u64,
         track_tenant: bool,
     ) {
-        debug_assert!(self.entries.peek(&key).is_none());
+        debug_assert!(self.entries.peek_hashed(hash, &key).is_none());
         let tenant = key.tenant().to_owned();
         let key_arc = Arc::new(key);
         self.add_charge(&tenant, charge);
-        self.entries.put(
-            Arc::clone(&key_arc),
+        self.entries.put_hashed(
+            hash,
             CacheEntry {
                 key: Arc::clone(&key_arc),
                 value,

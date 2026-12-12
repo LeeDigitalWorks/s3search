@@ -101,60 +101,82 @@ pub fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
 }
 
 #[inline]
+fn accum_f32_8(acc: &mut [f32; 8], x: &[f32; 8], y: &[f32; 8]) {
+    for lane in 0..8 {
+        acc[lane] = x[lane].mul_add(y[lane], acc[lane]);
+    }
+}
+
+#[inline]
 fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let mut acc = [0.0_f32; 8];
-    let mut ac = a.chunks_exact(8);
-    let mut bc = b.chunks_exact(8);
-    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
-        for lane in 0..8 {
-            acc[lane] = x[lane].mul_add(y[lane], acc[lane]);
-        }
+    let (ac, a_rem) = a[..n].as_chunks::<8>();
+    let (bc, b_rem) = b[..n].as_chunks::<8>();
+    let mut acc0 = [0.0_f32; 8];
+    let mut acc1 = [0.0_f32; 8];
+    let pairs = ac.len() / 2;
+    for i in 0..pairs {
+        let base = i * 2;
+        accum_f32_8(&mut acc0, &ac[base], &bc[base]);
+        accum_f32_8(&mut acc1, &ac[base + 1], &bc[base + 1]);
+    }
+    if ac.len() & 1 != 0 {
+        let last = ac.len() - 1;
+        accum_f32_8(&mut acc0, &ac[last], &bc[last]);
     }
     let mut rem = 0.0_f32;
-    for (&x, &y) in ac.remainder().iter().zip(bc.remainder()) {
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
         rem = x.mul_add(y, rem);
     }
+    let acc = [
+        acc0[0] + acc1[0],
+        acc0[1] + acc1[1],
+        acc0[2] + acc1[2],
+        acc0[3] + acc1[3],
+        acc0[4] + acc1[4],
+        acc0[5] + acc1[5],
+        acc0[6] + acc1[6],
+        acc0[7] + acc1[7],
+    ];
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
 }
 
 #[inline]
 fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f32; 4] {
     let n = q.len();
-    let (c0, c1, c2, c3, q) = (&c0[..n], &c1[..n], &c2[..n], &c3[..n], &q[..n]);
+    let (qc, q_rem) = q[..n].as_chunks::<8>();
+    let (c0c, c0_rem) = c0[..n].as_chunks::<8>();
+    let (c1c, c1_rem) = c1[..n].as_chunks::<8>();
+    let (c2c, c2_rem) = c2[..n].as_chunks::<8>();
+    let (c3c, c3_rem) = c3[..n].as_chunks::<8>();
+    // Tile across rows sequentially per L1-resident block of `q` so LLVM emits
+    // independent 256-bit `%ymm` FMA chains per row rather than cross-row `%xmm` shuffles.
+    const TILE_CHUNKS: usize = 32; // 256 floats = 1 KiB of `q` pinned in L1d
     let mut a0 = [0.0_f32; 8];
     let mut a1 = [0.0_f32; 8];
     let mut a2 = [0.0_f32; 8];
     let mut a3 = [0.0_f32; 8];
-    let mut qc = q.chunks_exact(8);
-    let mut c0c = c0.chunks_exact(8);
-    let mut c1c = c1.chunks_exact(8);
-    let mut c2c = c2.chunks_exact(8);
-    let mut c3c = c3.chunks_exact(8);
-    for ((((qv, v0), v1), v2), v3) in qc
-        .by_ref()
-        .zip(c0c.by_ref())
-        .zip(c1c.by_ref())
-        .zip(c2c.by_ref())
-        .zip(c3c.by_ref())
-    {
-        for lane in 0..8 {
-            let ql = qv[lane];
-            a0[lane] = v0[lane].mul_add(ql, a0[lane]);
-            a1[lane] = v1[lane].mul_add(ql, a1[lane]);
-            a2[lane] = v2[lane].mul_add(ql, a2[lane]);
-            a3[lane] = v3[lane].mul_add(ql, a3[lane]);
+    let mut start = 0usize;
+    while start < qc.len() {
+        let end = (start + TILE_CHUNKS).min(qc.len());
+        let qt = &qc[start..end];
+        for (x, y) in c0c[start..end].iter().zip(qt) {
+            accum_f32_8(&mut a0, x, y);
         }
+        for (x, y) in c1c[start..end].iter().zip(qt) {
+            accum_f32_8(&mut a1, x, y);
+        }
+        for (x, y) in c2c[start..end].iter().zip(qt) {
+            accum_f32_8(&mut a2, x, y);
+        }
+        for (x, y) in c3c[start..end].iter().zip(qt) {
+            accum_f32_8(&mut a3, x, y);
+        }
+        start = end;
     }
     let (mut r0, mut r1, mut r2, mut r3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    for ((((&qv, &v0), &v1), &v2), &v3) in qc
-        .remainder()
-        .iter()
-        .zip(c0c.remainder())
-        .zip(c1c.remainder())
-        .zip(c2c.remainder())
-        .zip(c3c.remainder())
+    for ((((&qv, &v0), &v1), &v2), &v3) in
+        q_rem.iter().zip(c0_rem).zip(c1_rem).zip(c2_rem).zip(c3_rem)
     {
         r0 = v0.mul_add(qv, r0);
         r1 = v1.mul_add(qv, r1);
@@ -253,6 +275,18 @@ impl FlatCentersF32 {
     /// Returns `None` if `vector` length/values or any intermediate `f32` arithmetic overflows,
     /// allowing callers to fall back seamlessly to `f64` ranking.
     pub fn rank(&self, metric: Metric, vector: &[f32], top_k: usize) -> Option<Vec<usize>> {
+        self.rank_with_distances(metric, vector, top_k)
+            .map(|rows| rows.into_iter().map(|(idx, _)| idx).collect())
+    }
+
+    /// Ranks centers against `vector`, returning up to `top_k` `(ordinal, squared_distance)`
+    /// pairs sorted by ascending distance then ordinal.
+    pub fn rank_with_distances(
+        &self,
+        metric: Metric,
+        vector: &[f32],
+        top_k: usize,
+    ) -> Option<Vec<(usize, f32)>> {
         if self.count == 0 || top_k == 0 {
             return Some(Vec::new());
         }
@@ -280,7 +314,7 @@ impl FlatCentersF32 {
                     }
                     *dst = v;
                 }
-                return self.rank_prepared(&q_buf[..self.dimension], top_k);
+                return self.rank_prepared_scored(&q_buf[..self.dimension], top_k);
             }
             let mut q_vec = Vec::with_capacity(self.dimension);
             for &x in vector {
@@ -290,12 +324,12 @@ impl FlatCentersF32 {
                 }
                 q_vec.push(v);
             }
-            return self.rank_prepared(&q_vec, top_k);
+            return self.rank_prepared_scored(&q_vec, top_k);
         }
-        self.rank_prepared(vector, top_k)
+        self.rank_prepared_scored(vector, top_k)
     }
 
-    fn rank_prepared(&self, q: &[f32], top_k: usize) -> Option<Vec<usize>> {
+    fn rank_prepared_scored(&self, q: &[f32], top_k: usize) -> Option<Vec<(usize, f32)>> {
         let dim = self.dimension;
         let q_norm_sq = dot_f32_8(q, q);
         if !q_norm_sq.is_finite() {
@@ -350,7 +384,7 @@ impl FlatCentersF32 {
             ranked.truncate(keep);
         }
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        Some(ranked.into_iter().map(|(idx, _)| idx).collect())
+        Some(ranked)
     }
 }
 

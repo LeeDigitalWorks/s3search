@@ -5,7 +5,9 @@ mod hierarchical;
 
 pub use emeans::TrainingPass;
 pub use flat::{FlatCentroids, FlatSample, FlatTrainingOptions, FlatTrainingPlan};
-pub use hierarchical::{HierarchicalCentroids, HierarchicalTrainingOptions, rank_centers};
+pub use hierarchical::{
+    HierarchicalCentroids, HierarchicalTrainingOptions, rank_centers, rank_centers_with_distances,
+};
 
 use crate::{
     Centroids, Error, MAX_CLUSTERS, Result,

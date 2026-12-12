@@ -66,6 +66,9 @@ pub trait BlobStore: Send + Sync {
         ))
     }
 
+    /// Evict any cached unwrapped cipher keys scoped to `tenant`.
+    fn evict_tenant_cipher_cache(&self, _tenant: &str) {}
+
     /// Reads an optional mutable global read tree head payload plus its current provider ETag.
     async fn read_global_tree_head(&self, _key: &str) -> Result<Option<(Bytes, Option<String>)>> {
         Ok(None)
@@ -300,6 +303,10 @@ impl ObjectStoreBlob {
 
 #[async_trait]
 impl BlobStore for ObjectStoreBlob {
+    fn evict_tenant_cipher_cache(&self, tenant: &str) {
+        self.inner.evict_tenant_cipher_cache(tenant);
+    }
+
     async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
         Ok(s3v_objstore::BlobStore::put(&self.inner, key, bytes).await?)
     }

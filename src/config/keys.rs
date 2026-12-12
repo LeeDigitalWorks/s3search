@@ -128,6 +128,7 @@ impl KeyManager for ScopedKeys {
 pub struct ReloadableKeyManager {
     inner: Arc<std::sync::RwLock<Arc<dyn KeyManager>>>,
     required_tenants: BTreeSet<String>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ReloadableKeyManager {
@@ -135,6 +136,7 @@ impl ReloadableKeyManager {
         Self {
             inner: Arc::new(std::sync::RwLock::new(Arc::new(initial))),
             required_tenants,
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -154,12 +156,17 @@ impl ReloadableKeyManager {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = updated;
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 }
 
 #[async_trait]
 impl KeyManager for ReloadableKeyManager {
+    fn unwrap_epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
         let manager = self
             .inner
@@ -239,7 +246,9 @@ impl KeyProfile {
         self.keys.clone()
     }
     pub async fn reload_from_json(&self, bytes: &[u8]) -> Result<()> {
-        self.keys.reload_from_json(bytes).await
+        self.keys.reload_from_json(bytes).await?;
+        self.codec.clear_dek_cache();
+        Ok(())
     }
     pub fn codec_for_cpu(
         keys: Arc<dyn KeyManager>,

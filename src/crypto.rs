@@ -11,9 +11,15 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
+use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use zeroize::Zeroizing;
 
@@ -89,6 +95,11 @@ pub trait KeyManager: Send + Sync {
         context: &KeyContext,
         wrapped: &WrappedKey,
     ) -> Result<SecretKey>;
+
+    /// Monotonic epoch bumped on reload/rotation so callers invalidate cached DEKs.
+    fn unwrap_epoch(&self) -> u64 {
+        0
+    }
 }
 
 #[async_trait]
@@ -743,6 +754,149 @@ fn open(info: &EnvelopeInfo, header: &[u8], body: &[u8], key: SecretKey) -> Resu
 pub(crate) type EncryptionCpuContention =
     Arc<dyn Fn(&KeyContext) -> Option<OwnedSemaphorePermit> + Send + Sync>;
 
+pub(crate) const ENVELOPE_CPU_CONCURRENCY: usize = 4;
+pub const DEFAULT_ENVELOPE_OPERATIONS: usize = 16;
+pub const MAX_ENVELOPE_OPERATIONS: usize = 512;
+pub const DEFAULT_DEK_CACHE_ENTRIES: usize = 4096;
+pub const DEFAULT_DEK_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedDek {
+    tenant: String,
+    index: String,
+    object_key: String,
+    key_id: String,
+    wrapped_len: usize,
+    epoch: u64,
+    key: Zeroizing<[u8; 32]>,
+    expires: tokio::time::Instant,
+}
+
+struct DekCache {
+    ttl: Duration,
+    entries: Mutex<Option<LruCache<[u8; 32], CachedDek>>>,
+}
+
+impl DekCache {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        let entries = NonZeroUsize::new(capacity)
+            .filter(|_| !ttl.is_zero())
+            .map(LruCache::new);
+        Self {
+            ttl,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn key_digest(context: &KeyContext, wrapped: &WrappedKey) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"s3search-dek-cache-v1\0");
+        for part in [
+            context.index.tenant.as_bytes(),
+            context.index.index.as_bytes(),
+            context.object_key.as_bytes(),
+            wrapped.key_id.as_bytes(),
+            wrapped.bytes.as_slice(),
+        ] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+
+    fn get(
+        &self,
+        digest: &[u8; 32],
+        context: &KeyContext,
+        wrapped: &WrappedKey,
+        epoch: u64,
+    ) -> Option<SecretKey> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = guard.as_mut()?;
+        let entry = cache.peek(digest)?;
+        let invalidate = now >= entry.expires
+            || entry.epoch != epoch
+            || entry.tenant != context.index.tenant
+            || entry.index != context.index.index
+            || entry.object_key != context.object_key
+            || entry.key_id != wrapped.key_id
+            || entry.wrapped_len != wrapped.bytes.len();
+        if invalidate {
+            cache.pop(digest);
+            return None;
+        }
+        cache.get(digest).map(|entry| SecretKey::new(*entry.key))
+    }
+
+    fn insert(
+        &self,
+        digest: [u8; 32],
+        context: &KeyContext,
+        wrapped: &WrappedKey,
+        epoch: u64,
+        key: &SecretKey,
+    ) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let Some(expires) = tokio::time::Instant::now().checked_add(self.ttl) else {
+            return;
+        };
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(cache) = guard.as_mut() else {
+            return;
+        };
+        cache.put(
+            digest,
+            CachedDek {
+                tenant: context.index.tenant.clone(),
+                index: context.index.index.clone(),
+                object_key: context.object_key.clone(),
+                key_id: wrapped.key_id.clone(),
+                wrapped_len: wrapped.bytes.len(),
+                epoch,
+                key: Zeroizing::new(*key.as_bytes()),
+                expires,
+            },
+        );
+    }
+
+    fn evict_tenant(&self, tenant: &str) -> usize {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(cache) = guard.as_mut() else {
+            return 0;
+        };
+        let victims: Vec<[u8; 32]> = cache
+            .iter()
+            .filter(|(_, entry)| entry.tenant == tenant)
+            .map(|(digest, _)| *digest)
+            .collect();
+        let mut evicted = 0usize;
+        for victim in victims {
+            if cache.pop(&victim).is_some() {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cache) = guard.as_mut() {
+            cache.clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map_or(0, LruCache::len)
+    }
+}
+
 pub struct EnvelopeCodec {
     #[cfg(test)]
     pub(crate) encryption_cpu_contention: Option<EncryptionCpuContention>,
@@ -751,10 +905,8 @@ pub struct EnvelopeCodec {
     cpu: Arc<Semaphore>,
     encryption_cpu_wait: Duration,
     checkpoint_encryption_cpu_wait: Option<Duration>,
+    dek_cache: Arc<DekCache>,
 }
-pub(crate) const ENVELOPE_CPU_CONCURRENCY: usize = 4;
-pub const DEFAULT_ENVELOPE_OPERATIONS: usize = 16;
-pub const MAX_ENVELOPE_OPERATIONS: usize = 512;
 
 impl EnvelopeCodec {
     pub fn new(keys: Arc<dyn KeyManager>) -> Self {
@@ -769,8 +921,66 @@ impl EnvelopeCodec {
             cpu,
             encryption_cpu_wait: Duration::ZERO,
             checkpoint_encryption_cpu_wait: None,
+            dek_cache: Arc::new(DekCache::new(
+                DEFAULT_DEK_CACHE_ENTRIES,
+                DEFAULT_DEK_CACHE_TTL,
+            )),
             #[cfg(test)]
             encryption_cpu_contention: None,
+        }
+    }
+
+    /// Configure the bounded unwrapped-DEK cache (`capacity == 0` or `ttl == 0` disables caching).
+    pub fn with_dek_cache(mut self, capacity: usize, ttl: Duration) -> Self {
+        self.dek_cache = Arc::new(DekCache::new(capacity, ttl));
+        self
+    }
+
+    /// Immediately evict and zeroize all cached unwrapped DEKs scoped to `tenant`.
+    pub fn evict_tenant(&self, tenant: &str) -> usize {
+        self.dek_cache.evict_tenant(tenant)
+    }
+
+    /// Immediately clear and zeroize all cached unwrapped DEKs.
+    pub fn clear_dek_cache(&self) {
+        self.dek_cache.clear();
+    }
+
+    async fn unwrap_data_key_cached(
+        &self,
+        context: &KeyContext,
+        wrapped: &WrappedKey,
+    ) -> Result<(SecretKey, Option<(u64, [u8; 32], Zeroizing<[u8; 32]>)>)> {
+        let epoch = self.keys.unwrap_epoch();
+        let digest = DekCache::key_digest(context, wrapped);
+        if let Some(cached) = self.dek_cache.get(&digest, context, wrapped, epoch) {
+            return Ok((cached, None));
+        }
+        let unwrapped = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.keys.unwrap_data_key(context, wrapped),
+        )
+        .await
+        .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
+        let pending_cache = self
+            .dek_cache
+            .entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+            .then(|| (epoch, digest, Zeroizing::new(*unwrapped.as_bytes())));
+        Ok((unwrapped, pending_cache))
+    }
+
+    fn cache_authenticated_dek(
+        &self,
+        context: &KeyContext,
+        wrapped: &WrappedKey,
+        pending: Option<(u64, [u8; 32], Zeroizing<[u8; 32]>)>,
+    ) {
+        if let Some((epoch, digest, raw_key)) = pending {
+            let key = SecretKey::new(*raw_key);
+            self.dek_cache.insert(digest, context, wrapped, epoch, &key);
         }
     }
 
@@ -887,12 +1097,9 @@ impl EnvelopeCodec {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity("recipe operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let key = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.keys.unwrap_data_key(context, &parsed.wrapped),
-            )
-            .await
-            .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
+            let (key, pending_cache) = self
+                .unwrap_data_key_cached(context, &parsed.wrapped)
+                .await?;
             let cpu = self
                 .cpu
                 .clone()
@@ -903,15 +1110,17 @@ impl EnvelopeCodec {
                 "recipe",
                 s3v_objstore::cpu_owner_label,
             );
-            let context = context.clone();
+            let worker_context = context.clone();
             let plaintext = Zeroizing::new(plaintext.to_vec());
             let encoded = Bytes::copy_from_slice(encoded);
-            tokio::task::spawn_blocking(move || {
+            let minted = tokio::task::spawn_blocking(move || {
                 let _cpu = cpu;
-                mint_recipe(&context, &plaintext, &encoded, key)
+                mint_recipe(&worker_context, &plaintext, &encoded, key)
             })
             .await
-            .map_err(|_| Error::Dependency("recipe worker failed".into()))?
+            .map_err(|_| Error::Dependency("recipe worker failed".into()))??;
+            self.cache_authenticated_dek(context, &parsed.wrapped, pending_cache);
+            Ok(minted)
         })
         .await
         .map_err(|_| Error::Dependency("recipe deadline exceeded".into()))?
@@ -943,12 +1152,9 @@ impl EnvelopeCodec {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity("recipe operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let key = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.keys.unwrap_data_key(context, &parsed.wrapped),
-            )
-            .await
-            .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
+            let (key, pending_cache) = self
+                .unwrap_data_key_cached(context, &parsed.wrapped)
+                .await?;
             let cpu = self
                 .cpu
                 .clone()
@@ -961,12 +1167,14 @@ impl EnvelopeCodec {
             );
             let recipe = recipe.clone();
             let plaintext = Zeroizing::new(plaintext.to_vec());
-            tokio::task::spawn_blocking(move || {
+            let reconstructed = tokio::task::spawn_blocking(move || {
                 let _cpu = cpu;
                 reconstruct_with_key(&recipe, &plaintext, key)
             })
             .await
-            .map_err(|_| Error::Dependency("recipe worker failed".into()))?
+            .map_err(|_| Error::Dependency("recipe worker failed".into()))??;
+            self.cache_authenticated_dek(context, &parsed.wrapped, pending_cache);
+            Ok(reconstructed)
         })
         .await
         .map_err(|_| Error::Dependency("recipe deadline exceeded".into()))?
@@ -1052,12 +1260,7 @@ impl EnvelopeCodec {
         }
         let Parsed { info, wrapped, .. } = parsed;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let key = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.keys.unwrap_data_key(context, &wrapped),
-            )
-            .await
-            .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
+            let (key, pending_cache) = self.unwrap_data_key_cached(context, &wrapped).await?;
             // The operation permit bounds this queue, and the read deadline
             // includes the time spent waiting for a CPU slot.
             let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
@@ -1072,19 +1275,22 @@ impl EnvelopeCodec {
                 "decrypt",
                 s3v_objstore::cpu_owner_label,
             );
-            if encoded.len().saturating_sub(info.header_bytes as usize)
+            let opened = if encoded.len().saturating_sub(info.header_bytes as usize)
                 <= SMALL_PAYLOAD_INLINE_BYTES
             {
                 let _cpu = cpu;
-                return open_encoded(&info, encoded, key);
-            }
-            let encoded = worker_buffer();
-            tokio::task::spawn_blocking(move || {
-                let _cpu = cpu;
-                open_encoded(&info, &encoded, key)
-            })
-            .await
-            .map_err(|_| Error::Dependency("decryption worker failed".into()))?
+                open_encoded(&info, encoded, key)?
+            } else {
+                let encoded = worker_buffer();
+                tokio::task::spawn_blocking(move || {
+                    let _cpu = cpu;
+                    open_encoded(&info, &encoded, key)
+                })
+                .await
+                .map_err(|_| Error::Dependency("decryption worker failed".into()))??
+            };
+            self.cache_authenticated_dek(context, &wrapped, pending_cache);
+            Ok(opened)
         })
         .await
         .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))?
@@ -1852,5 +2058,128 @@ mod tests {
         concrete.rotate("tenant-a", "vault:transit/tenant-a:v2", [0x22; 32]);
         assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
         assert!(codec.decrypt(&ctx_a, &sealed).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dek_cache_reuses_valid_scope_enforces_isolation_and_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingKeyManager {
+            inner: LocalKeyManager,
+            unwraps: AtomicUsize,
+            epoch: std::sync::atomic::AtomicU64,
+        }
+
+        #[async_trait]
+        impl KeyManager for CountingKeyManager {
+            async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+                self.inner.generate_data_key(context).await
+            }
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.unwraps.fetch_add(1, Ordering::SeqCst);
+                self.inner.unwrap_data_key(context, wrapped).await
+            }
+            fn unwrap_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::Acquire)
+            }
+        }
+
+        tokio::time::pause();
+        let keys_a = Arc::new(CountingKeyManager {
+            inner: LocalKeyManager::new("tenant-a".into(), "k1".into(), SecretKey::new([0x11; 32]))
+                .unwrap(),
+            unwraps: AtomicUsize::new(0),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        let codec = EnvelopeCodec::new(keys_a.clone()).with_dek_cache(2, Duration::from_secs(30));
+        let ctx1 = KeyContext {
+            index: IndexId {
+                tenant: "tenant-a".into(),
+                index: "idx".into(),
+            },
+            object_key: "v1/tenants/tenant-a/indexes/idx/wal/11111111-1111-4111-8111-111111111111"
+                .into(),
+        };
+        let ctx2 = KeyContext {
+            index: ctx1.index.clone(),
+            object_key: "v1/tenants/tenant-a/indexes/idx/wal/22222222-2222-4222-8222-222222222222"
+                .into(),
+        };
+        let ctx3 = KeyContext {
+            index: ctx1.index.clone(),
+            object_key: "v1/tenants/tenant-a/indexes/idx/wal/33333333-3333-4333-8333-333333333333"
+                .into(),
+        };
+        let wrong_ctx = KeyContext {
+            index: IndexId {
+                tenant: "tenant-b".into(),
+                index: "idx".into(),
+            },
+            object_key: "v1/tenants/tenant-b/indexes/idx/wal/11111111-1111-4111-8111-111111111111"
+                .into(),
+        };
+
+        let s1 = codec.encrypt(&ctx1, b"payload-1").await.unwrap();
+        let s2 = codec.encrypt(&ctx2, b"payload-2").await.unwrap();
+        let s3 = codec.encrypt(&ctx3, b"payload-3").await.unwrap();
+
+        // First decrypt misses and caches; repeated decrypts hit without calling KeyManager.
+        assert_eq!(
+            codec.decrypt(&ctx1, &s1).await.unwrap().as_ref(),
+            b"payload-1"
+        );
+        assert_eq!(
+            codec.decrypt(&ctx1, &s1).await.unwrap().as_ref(),
+            b"payload-1"
+        );
+        assert_eq!(keys_a.unwraps.load(Ordering::SeqCst), 1);
+
+        // Wrong context never hits cache and fails closed without bumping unwrap count if mismatch.
+        assert!(codec.decrypt(&wrong_ctx, &s1).await.is_err());
+        assert_eq!(keys_a.unwraps.load(Ordering::SeqCst), 1);
+
+        // LRU capacity = 2 evicts ctx1 once ctx2 and ctx3 enter.
+        assert_eq!(
+            codec.decrypt(&ctx2, &s2).await.unwrap().as_ref(),
+            b"payload-2"
+        );
+        assert_eq!(
+            codec.decrypt(&ctx3, &s3).await.unwrap().as_ref(),
+            b"payload-3"
+        );
+        assert_eq!(codec.dek_cache.len(), 2);
+        assert_eq!(keys_a.unwraps.load(Ordering::SeqCst), 3);
+
+        // ctx1 was evicted -> triggers fresh unwrap.
+        assert_eq!(
+            codec.decrypt(&ctx1, &s1).await.unwrap().as_ref(),
+            b"payload-1"
+        );
+        assert_eq!(keys_a.unwraps.load(Ordering::SeqCst), 4);
+
+        // Advancing past TTL expires entry -> triggers fresh unwrap.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(
+            codec.decrypt(&ctx1, &s1).await.unwrap().as_ref(),
+            b"payload-1"
+        );
+        assert_eq!(keys_a.unwraps.load(Ordering::SeqCst), 5);
+
+        // Epoch bump immediately invalidates cached DEKs.
+        keys_a.epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            codec.decrypt(&ctx1, &s1).await.unwrap().as_ref(),
+            b"payload-1"
+        );
+        assert_eq!(keys_a.unwraps.load(Ordering::SeqCst), 6);
+
+        // Tenant eviction purges cached DEKs for tenant-a.
+        assert!(codec.evict_tenant("tenant-b") == 0);
+        assert!(codec.evict_tenant("tenant-a") >= 1);
+        assert_eq!(codec.dek_cache.len(), 0);
     }
 }

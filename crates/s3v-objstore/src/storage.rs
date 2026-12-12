@@ -318,6 +318,8 @@ pub trait BlobStore: Send + Sync {
             "deletion unsupported by this storage adapter".into(),
         ))
     }
+    /// Evict any cached unwrapped cipher keys scoped to `tenant`.
+    fn evict_tenant_cipher_cache(&self, _tenant: &str) {}
 }
 
 /// Holds the exact ciphertext, cancellation-safe pending admission, and
@@ -696,6 +698,13 @@ impl ObjectStoreBlob {
         self.admission_trace = budget.admission_trace.clone();
         self.wait_observation = budget.wait_observation.clone();
         self
+    }
+
+    /// Evict cached unwrapped cipher keys scoped to `tenant`.
+    pub fn evict_tenant_cipher_cache(&self, tenant: &str) {
+        if let Some(codec) = &self.codec {
+            codec.evict_tenant(tenant);
+        }
     }
 
     pub fn shares_io_budget(&self, budget: &ImmutableIoBudget) -> bool {

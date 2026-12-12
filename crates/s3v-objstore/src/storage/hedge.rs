@@ -5,6 +5,10 @@ const HEDGE_BUCKET_SCALE: u64 = 10;
 const HEDGE_INITIAL_BURST_UNITS: u64 = 20;
 const HEDGE_MAX_UNITS: u64 = 20;
 pub(super) const SLOWDOWN_COOLDOWN: Duration = Duration::from_secs(5);
+/// Skip speculative hedges for large objects (>256 KiB) to avoid duplicate tail bandwidth saturation.
+pub(super) const MAX_HEDGE_OBJECT_BYTES: u64 = 256 * 1024;
+/// Delay slightly longer and require >= 50% active pool headroom for medium objects (>64 KiB).
+pub(super) const HEDGE_LARGE_OBJECT_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HedgeOutcome {
@@ -50,6 +54,40 @@ impl Default for ImmutableHedgePolicy {
 }
 
 impl ImmutableHedgePolicy {
+    pub(super) fn effective_delay(
+        &self,
+        base_delay: Duration,
+        expected_bytes: Option<u64>,
+    ) -> Option<Duration> {
+        if let Some(bytes) = expected_bytes {
+            if bytes > MAX_HEDGE_OBJECT_BYTES {
+                return None;
+            }
+            if bytes > HEDGE_LARGE_OBJECT_BYTES {
+                return Some(base_delay.saturating_mul(2));
+            }
+        }
+        Some(base_delay)
+    }
+
+    pub(super) fn has_permit_headroom(
+        &self,
+        available_permits: usize,
+        io_capacity: usize,
+        expected_bytes: Option<u64>,
+    ) -> bool {
+        let min_headroom = if io_capacity >= 4 { 2 } else { 1 };
+        if available_permits < min_headroom {
+            return false;
+        }
+        if expected_bytes.is_some_and(|bytes| bytes > HEDGE_LARGE_OBJECT_BYTES)
+            && available_permits.saturating_mul(2) < io_capacity
+        {
+            return false;
+        }
+        true
+    }
+
     pub(super) fn record_eligible(&self) {
         let mut state = self.state.lock().unwrap();
         state.budget_units = (state.budget_units + 1).min(HEDGE_MAX_UNITS);
@@ -68,6 +106,11 @@ impl ImmutableHedgePolicy {
         }
         state.budget_units -= HEDGE_BUCKET_SCALE;
         Ok(())
+    }
+
+    pub(super) fn refund_hedge(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.budget_units = (state.budget_units + HEDGE_BUCKET_SCALE).min(HEDGE_MAX_UNITS);
     }
 
     pub(super) fn trigger_slowdown(&self, cooldown: Duration) {

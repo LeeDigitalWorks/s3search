@@ -569,7 +569,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     }
 
     /// Approximates `<s, q_rot>` for one row using precomputed `row_popcnt` and `u64` words.
-    #[inline]
+    #[inline(always)]
     pub fn sign_dot(&self, code_words: &[u64], row_popcnt: u16) -> f64 {
         let words = self.words;
         let code_words = &code_words[..words];
@@ -588,7 +588,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     }
 
     /// Approximates `<s_i, q_rot>` across 4 rows simultaneously via `u64::count_ones()`.
-    #[inline]
+    #[inline(always)]
     pub fn sign_dot_4(
         &self,
         c0: &[u64],

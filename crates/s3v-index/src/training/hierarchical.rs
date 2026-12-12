@@ -231,12 +231,27 @@ pub fn rank_centers(
     vector: &[f32],
     top_k: usize,
 ) -> Vec<usize> {
+    rank_centers_with_distances(metric, centers, vector, top_k)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Rank `centers` against `vector`, returning `(ordinal, squared_distance)` pairs.
+pub fn rank_centers_with_distances(
+    metric: Metric,
+    centers: &[Vec<f64>],
+    vector: &[f32],
+    top_k: usize,
+) -> Vec<(usize, f64)> {
     if centers.is_empty() || top_k == 0 {
         return Vec::new();
     }
     let dimension = centers[0].len();
     if dimension == 0 || vector.len() != dimension || vector.iter().any(|x| !x.is_finite()) {
-        return (0..centers.len().min(top_k)).collect();
+        return (0..centers.len().min(top_k))
+            .map(|idx| (idx, f64::INFINITY))
+            .collect();
     }
     let query = safe_query_coordinates(metric, vector);
     let mut ranked: Vec<(usize, f64)> = centers
@@ -257,7 +272,7 @@ pub fn rank_centers(
         ranked.truncate(keep);
     }
     ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.into_iter().map(|(idx, _)| idx).collect()
+    ranked
 }
 
 fn push_sample_coordinates(

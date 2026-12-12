@@ -275,12 +275,20 @@ impl ObjectStoreBlob {
         }
     }
 
-    async fn read_encoded(&self, path: &Path) -> Result<Option<Bytes>> {
+    async fn read_encoded(
+        &self,
+        path: &Path,
+        expected_bytes: Option<u64>,
+    ) -> Result<Option<Bytes>> {
         let foreground_query = matches!(
             current_io_owner(),
             Some(IoOwner::HotQuery | IoOwner::QuietQuery | IoOwner::PointRead)
         );
-        let Some(delay) = self.immutable_get_hedge.filter(|_| foreground_query) else {
+        let Some(delay) = self
+            .immutable_get_hedge
+            .filter(|_| foreground_query)
+            .and_then(|delay| self.hedge_policy.effective_delay(delay, expected_bytes))
+        else {
             return self.read_encoded_once(path).await;
         };
         self.hedge_policy.record_eligible();
@@ -294,7 +302,17 @@ impl ObjectStoreBlob {
             self.observe_hedge(suppressed);
             return primary.await;
         }
+        if !self.hedge_policy.has_permit_headroom(
+            self.permits.available_permits(),
+            self.io_capacity.0,
+            expected_bytes,
+        ) {
+            self.hedge_policy.refund_hedge();
+            self.observe_hedge(HedgeOutcome::SuppressedPermit);
+            return primary.await;
+        }
         let Ok(hedge_permit) = self.permits.clone().try_acquire_owned() else {
+            self.hedge_policy.refund_hedge();
             self.observe_hedge(HedgeOutcome::SuppressedPermit);
             return primary.await;
         };
@@ -484,7 +502,7 @@ impl ObjectStoreBlob {
             return Ok(encoded);
         }
         let encoded = self
-            .read_encoded(path)
+            .read_encoded(path, Some(reference.bytes))
             .await?
             .ok_or_else(|| Error::Corrupt("committed object is missing".into()))?;
         if encoded.len() as u64 != reference.bytes || checksum(&encoded) != reference.sha256 {
@@ -720,6 +738,10 @@ impl ObjectStoreBlob {
 
 #[async_trait]
 impl BlobStore for ObjectStoreBlob {
+    fn evict_tenant_cipher_cache(&self, tenant: &str) {
+        ObjectStoreBlob::evict_tenant_cipher_cache(self, tenant);
+    }
+
     async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
         let path = deletion_path(id, reference)?;
         let deadline = tokio::time::Instant::now() + self.timeout;
