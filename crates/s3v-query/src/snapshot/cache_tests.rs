@@ -1743,11 +1743,11 @@ async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_
 
     assert!(cache.bytes() <= 4_000);
     assert!(cache.len() <= 32);
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.lock().unwrap().bytes).sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
     let stripe_entries: usize = cache
         .stripes
         .iter()
-        .map(|s| s.lock().unwrap().entries.len())
+        .map(|s| s.read().unwrap().entries.len())
         .sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
@@ -1781,7 +1781,7 @@ async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_
     assert_eq!(compact_cache.tenant_bytes("noisy"), 250);
     let hot_stripe = &compact_cache.stripes[cache_stripe_index(&hot_key)];
     let queue_len = hot_stripe
-        .lock()
+        .read()
         .unwrap()
         .tenant_order
         .get("noisy")
@@ -1834,11 +1834,11 @@ fn read_cache_concurrent_fast_path_and_eviction_inserts_converge_under_tight_bud
     });
     assert!(cache.bytes() <= 600);
     assert!(cache.len() <= 8);
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.lock().unwrap().bytes).sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
     let stripe_entries: usize = cache
         .stripes
         .iter()
-        .map(|s| s.lock().unwrap().entries.len())
+        .map(|s| s.read().unwrap().entries.len())
         .sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
@@ -2336,11 +2336,11 @@ fn read_cache_scan_resistant_per_tenant_invariants_remain_exact() {
     assert!(cache.tenant_bytes("tenant-a") <= 500);
     assert_eq!(cache.tenant_bytes("tenant-b"), 300);
 
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.lock().unwrap().bytes).sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
     let stripe_entries: usize = cache
         .stripes
         .iter()
-        .map(|s| s.lock().unwrap().entries.len())
+        .map(|s| s.read().unwrap().entries.len())
         .sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
@@ -2355,6 +2355,12 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
         Arc::new(UnitObserver),
         false,
     );
+    assert!(!cache.checkpoints.scan_resistant);
+    assert!(cache.compact_candidates.scan_resistant);
+    assert!(cache.compact_rerank_pages.scan_resistant);
+    assert!(cache.centroid_directories.scan_resistant);
+    assert!(cache.hierarchical_l1_partitions.scan_resistant);
+    assert!(!ReadCache::<usize, usize>::new(1024).scan_resistant);
     let canonical_budget = budget - (budget / 8) - (budget / 4);
     assert_eq!(cache.compact_candidates.budget, canonical_budget / 4);
     assert_eq!(cache.compact_rerank_pages.budget, canonical_budget * 3 / 4);
@@ -2439,5 +2445,349 @@ fn wave7_read_cache_scan_resistant_microbench() {
         lru_dt.as_secs_f64() * 1e3,
         clock_hits as f64 * 100.0 / clock_lookups as f64,
         clock_dt.as_secs_f64() * 1e3,
+    );
+}
+
+#[test]
+fn read_cache_scan_resistant_concurrent_shared_reads_promotions_evictions_and_budget_transitions() {
+    use super::read_cache::cache_key_hash;
+
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let make_key = |tenant: &str, index: &str, seq: u64| ScopedKey {
+        id: IndexId {
+            tenant: tenant.into(),
+            index: index.into(),
+        },
+        seq,
+    };
+    let assert_accounting =
+        |cache: &ReadCache<ScopedKey, u64>, max_bytes: usize, max_len: usize| {
+            assert!(cache.bytes() <= max_bytes);
+            assert!(cache.len() <= max_len);
+            let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
+            let stripe_entries: usize = cache
+                .stripes
+                .iter()
+                .map(|s| s.read().unwrap().entries.len())
+                .sum();
+            assert_eq!(cache.bytes(), stripe_bytes);
+            assert_eq!(cache.len(), stripe_entries);
+        };
+
+    let budget = 3_200usize;
+    let max_entries = 32usize;
+    let cache =
+        ReadCache::<ScopedKey, u64>::with_capacity(budget, max_entries).with_scan_resistance(true);
+    assert!(cache.scan_resistant);
+    assert!(cache.per_tenant_budget.is_none());
+
+    // Preload 12 hot keys and saturate them to f == 3 so concurrent readers hit the zero-atomic-write fast path.
+    let hot_keys: Vec<ScopedKey> = (0..12u64)
+        .map(|seq| make_key("tenant-hot", "idx-hot", seq))
+        .collect();
+    for (i, key) in hot_keys.iter().enumerate() {
+        cache.remember(key.clone(), i as u64, 100);
+        for _ in 0..3 {
+            assert_eq!(*cache.get(key).unwrap(), i as u64);
+        }
+        let hash = cache_key_hash(key);
+        let stripe = cache.stripes[cache_stripe_index(key)].read().unwrap();
+        let (freq, _) = stripe.entries.peek_hashed_with_freq(hash, key).unwrap();
+        assert_eq!(freq, 3, "hot key must saturate at freq == 3");
+    }
+
+    // Insert 8 cold keys (freq == 0) that concurrent readers will promote from f=0 -> f=1+.
+    let cold_keys: Vec<ScopedKey> = (100..108u64)
+        .map(|seq| make_key("tenant-cold", "idx-cold", seq))
+        .collect();
+    for (i, key) in cold_keys.iter().enumerate() {
+        cache.remember(key.clone(), 100 + i as u64, 100);
+        let hash = cache_key_hash(key);
+        let stripe = cache.stripes[cache_stripe_index(key)].read().unwrap();
+        let (freq, _) = stripe.entries.peek_hashed_with_freq(hash, key).unwrap();
+        assert_eq!(freq, 0, "fresh key must start cold (freq == 0)");
+    }
+
+    // Multi-threaded phase: hot f=3 shared reads, misses, cold->hot promotions, eviction inserts, and evict_tenant/evict_index.
+    let shared_cache = Arc::new(cache);
+    let threads = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    std::thread::scope(|scope| {
+        for tid in 0..threads {
+            let cache = Arc::clone(&shared_cache);
+            let barrier = Arc::clone(&barrier);
+            let hot_keys = &hot_keys;
+            let cold_keys = &cold_keys;
+            let make_key = &make_key;
+            scope.spawn(move || {
+                barrier.wait();
+                for step in 0..400u64 {
+                    // Shared-read hot hit (f=3)
+                    let hot_idx = (step as usize + tid) % hot_keys.len();
+                    if let Some(val) = cache.get(&hot_keys[hot_idx]) {
+                        assert_eq!(*val, hot_idx as u64);
+                    }
+                    // Shared-read miss
+                    let miss_key = make_key("tenant-miss", "idx-miss", 9_000_000 + step);
+                    assert!(cache.get(&miss_key).is_none());
+
+                    // Cold->hot promotions
+                    let cold_idx = (step as usize + tid) % cold_keys.len();
+                    if let Some(val) = cache.get(&cold_keys[cold_idx]) {
+                        assert_eq!(*val, 100 + cold_idx as u64);
+                    }
+
+                    // Scan inserts forcing evictions
+                    if step % 4 == 0 {
+                        let tenant = if tid % 2 == 0 {
+                            "tenant-scan-a"
+                        } else {
+                            "tenant-scan-b"
+                        };
+                        let idx_name = if step % 8 == 0 {
+                            "idx-drop"
+                        } else {
+                            "idx-keep"
+                        };
+                        let scan_key = make_key(tenant, idx_name, (tid as u64) * 10_000 + step);
+                        let val = cache.remember(scan_key, step, 100);
+                        assert_eq!(*val, step);
+                    }
+
+                    if step % 80 == 40 && tid == 0 {
+                        let _ = cache.evict_tenant("tenant-scan-a");
+                    }
+                    if step % 80 == 60 && tid == 1 {
+                        let _ = cache.evict_index(&IndexId {
+                            tenant: "tenant-scan-b".into(),
+                            index: "idx-drop".into(),
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cache =
+        Arc::try_unwrap(shared_cache).unwrap_or_else(|_| panic!("all worker handles joined"));
+    assert_accounting(&cache, budget, max_entries);
+
+    // Transition None -> Some(cap): must rebuild tenant_order and trim over-budget tenants cleanly.
+    cache.remember(make_key("tenant-burst", "idx-1", 1), 1, 600);
+    cache.remember(make_key("tenant-burst", "idx-1", 2), 2, 600);
+    cache.set_per_tenant_budget(Some(700));
+    assert!(cache.tenant_bytes("tenant-burst") <= 700);
+    assert_accounting(&cache, budget, max_entries);
+
+    // Exercise per-tenant write-locked reads + evictions under Some(cap), then transition back to None.
+    for seq in 10..30u64 {
+        let key = make_key("tenant-burst", "idx-1", seq);
+        cache.remember(key.clone(), seq, 200);
+        let _ = cache.get(&key);
+    }
+    assert!(cache.tenant_bytes("tenant-burst") <= 700);
+    assert_accounting(&cache, budget, max_entries);
+
+    cache.set_per_tenant_budget(None);
+    assert!(cache.per_tenant_budget.is_none());
+    let resumed_key = make_key("tenant-resumed", "idx-1", 777);
+    cache.remember(resumed_key.clone(), 777, 100);
+    assert_eq!(*cache.get(&resumed_key).unwrap(), 777); // f=0 -> 1
+    assert_eq!(*cache.get(&resumed_key).unwrap(), 777); // f=1 -> 2
+    assert_eq!(*cache.get(&resumed_key).unwrap(), 777); // f=2 -> 3
+    assert_eq!(*cache.get(&resumed_key).unwrap(), 777); // f=3 shared read hit
+    assert_accounting(&cache, budget, max_entries);
+}
+
+#[test]
+fn cached_rerank_page_precomputes_inv_norms_and_prevalidated_flag() {
+    let make_doc = |key: &str, vec: Vec<f32>, seq: u64| VersionedDocument {
+        sequence: seq,
+        document: Document {
+            key: key.into(),
+            vector: vec,
+            metadata: BTreeMap::new(),
+            text: None,
+        },
+    };
+
+    let d1 = make_doc("doc-a", vec![3.0, 4.0], 1);
+    let d2 = make_doc("doc-b", vec![0.0, 5.0, 12.0], 2);
+
+    // Cosine validated sorted vec: inv_norms populated, prevalidated = true.
+    let cosine_page =
+        CachedRerankPage::from_validated_sorted_vec(vec![d1.clone(), d2.clone()], Metric::Cosine);
+    assert_eq!(
+        cosine_page.inv_norms_bytes(),
+        2 * std::mem::size_of::<f64>()
+    );
+    let (doc_a, inv_a, pre_a) = cosine_page.get_with_inv_norm("doc-a").unwrap();
+    assert_eq!(doc_a.sequence, 1);
+    assert!(pre_a);
+    assert!((inv_a.unwrap() - (1.0 / 5.0)).abs() < 1e-12);
+    let (doc_b, inv_b, pre_b) = cosine_page.get_with_inv_norm("doc-b").unwrap();
+    assert_eq!(doc_b.sequence, 2);
+    assert!(pre_b);
+    assert!((inv_b.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+    assert!(cosine_page.get_with_inv_norm("missing").is_none());
+
+    // Euclidean validated sorted vec: inv_norms = None, inv_norms_bytes = 0, prevalidated = true.
+    let euclid_page = CachedRerankPage::from_validated_sorted_vec(
+        vec![d1.clone(), d2.clone()],
+        Metric::Euclidean,
+    );
+    assert_eq!(euclid_page.inv_norms_bytes(), 0);
+    let (_, inv_euc, pre_euc) = euclid_page.get_with_inv_norm("doc-a").unwrap();
+    assert!(inv_euc.is_none());
+    assert!(pre_euc);
+
+    // Validated records (BTreeMap -> sorted).
+    let mut records = Records::new();
+    records.insert("doc-b".into(), d2.clone());
+    records.insert("doc-a".into(), d1.clone());
+    let validated_records_page =
+        CachedRerankPage::from_validated_records(records.clone(), Metric::Cosine);
+    assert_eq!(
+        validated_records_page.inv_norms_bytes(),
+        2 * std::mem::size_of::<f64>()
+    );
+    let (_, rec_inv, rec_pre) = validated_records_page.get_with_inv_norm("doc-b").unwrap();
+    assert!(rec_pre);
+    assert!((rec_inv.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+
+    // Unvalidated constructors remain compatible with inv_norms = None, prevalidated = false.
+    let unval_records = CachedRerankPage::from_records(records);
+    assert_eq!(unval_records.inv_norms_bytes(), 0);
+    let (u_doc, u_inv, u_pre) = unval_records.get_with_inv_norm("doc-a").unwrap();
+    assert_eq!(u_doc.sequence, 1);
+    assert!(u_inv.is_none());
+    assert!(!u_pre);
+
+    let unval_vec = CachedRerankPage::from_sorted_vec(vec![d1, d2]);
+    assert_eq!(unval_vec.inv_norms_bytes(), 0);
+    let (_, uv_inv, uv_pre) = unval_vec.get_with_inv_norm("doc-b").unwrap();
+    assert!(uv_inv.is_none());
+    assert!(!uv_pre);
+}
+
+#[test]
+#[ignore = "Wave 8 concurrent ReadCache shared RwLock vs write-lock hits microbenchmark"]
+fn wave8_read_cache_concurrent_hits_microbench() {
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 768,
+        metric: Metric::Cosine,
+    };
+    let keys: Vec<CheckpointPageKey> = (0..64usize)
+        .map(|i| CheckpointPageKey {
+            checkpoint: CheckpointKey::new(
+                IndexId {
+                    tenant: format!("tenant-{}", i % 4),
+                    index: format!("idx-{:04}", i % 16),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 100,
+                    object: ObjectRef {
+                        key: format!(
+                            "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/manifest",
+                            i % 4,
+                            i % 16,
+                            i
+                        ),
+                        sha256: "a".repeat(64),
+                        bytes: 4096,
+                    },
+                },
+            ),
+            object: ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
+                    i % 4,
+                    i % 16,
+                    i
+                ),
+                sha256: "b".repeat(64),
+                bytes: 65536,
+            },
+        })
+        .collect();
+
+    let shared_cache = ReadCache::<CheckpointPageKey, u64>::with_capacity(64 * 1024 * 1024, 1024)
+        .with_scan_resistance(true);
+    let mut per_tenant_cache =
+        ReadCache::<CheckpointPageKey, u64>::with_capacity(64 * 1024 * 1024, 1024)
+            .with_scan_resistance(true);
+    per_tenant_cache.set_per_tenant_budget(Some(32 * 1024 * 1024));
+
+    for (i, k) in keys.iter().enumerate() {
+        shared_cache.remember(k.clone(), i as u64, 1024);
+        per_tenant_cache.remember(k.clone(), i as u64, 1024);
+        for _ in 0..3 {
+            assert!(shared_cache.get(k).is_some());
+            assert!(per_tenant_cache.get(k).is_some());
+        }
+    }
+
+    let threads = 8usize;
+    let ops_per_thread = 200_000usize;
+    let run_bench = |cache: &ReadCache<CheckpointPageKey, u64>| -> (std::time::Duration, u64) {
+        let barrier = std::sync::Barrier::new(threads);
+        let t0 = std::time::Instant::now();
+        let total_acc: u64 = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let barrier = &barrier;
+                let keys = &keys;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut acc = 0_u64;
+                    let start = tid * 7;
+                    for i in 0..ops_per_thread {
+                        if let Some(v) = cache.get(&keys[(start + i) & 63]) {
+                            acc = acc.wrapping_add(*v);
+                        }
+                    }
+                    acc
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .fold(0_u64, u64::wrapping_add)
+        });
+        (t0.elapsed(), total_acc)
+    };
+
+    let (shared_dt, shared_acc) = run_bench(&shared_cache);
+    let (tenant_dt, tenant_acc) = run_bench(&per_tenant_cache);
+    std::hint::black_box((shared_acc, tenant_acc));
+    let total_ops = (threads * ops_per_thread) as f64;
+    let shared_mops = total_ops / shared_dt.as_secs_f64() / 1e6;
+    let tenant_mops = total_ops / tenant_dt.as_secs_f64() / 1e6;
+    println!(
+        "wave8_read_cache_concurrent_hits_microbench ({threads}x{ops_per_thread}={total_ops:.0} hot hits): shared_rwlock_read={:.2} ms ({:.1} ns/hit, {:.2} M hits/s) | per_tenant_write_lock={:.2} ms ({:.1} ns/hit, {:.2} M hits/s) | speedup={:.2}x",
+        shared_dt.as_secs_f64() * 1e3,
+        shared_dt.as_nanos() as f64 / total_ops,
+        shared_mops,
+        tenant_dt.as_secs_f64() * 1e3,
+        tenant_dt.as_nanos() as f64 / total_ops,
+        tenant_mops,
+        tenant_dt.as_secs_f64() / shared_dt.as_secs_f64(),
     );
 }

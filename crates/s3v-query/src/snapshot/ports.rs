@@ -17,16 +17,16 @@ use s3v_index::{Encoding, centroid_blocks::Cluster};
 use s3v_proto::{IndexId, IndexSchema, ManifestRef, Metric, ObjectRef, VersionedDocument};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 pub type Records = BTreeMap<String, VersionedDocument>;
 
 #[doc(hidden)]
-pub type RotatedCenterCache = Arc<std::sync::OnceLock<Option<Vec<Arc<[f64]>>>>>;
+pub type RotatedCenterCache = Arc<OnceLock<Option<Vec<Arc<[f64]>>>>>;
 
 #[doc(hidden)]
-pub type SharedCenterCache = Arc<std::sync::OnceLock<Vec<Arc<[f64]>>>>;
+pub type SharedCenterCache = Arc<OnceLock<Vec<Arc<[f64]>>>>;
 
 /// One lazily fetched L1 partition directory belonging to a Format 16 hierarchical IVF checkpoint.
 #[derive(Clone)]
@@ -39,6 +39,8 @@ pub struct HierarchicalL1Partition {
     pub rotated_centers: RotatedCenterCache,
     #[doc(hidden)]
     pub shared_centers: SharedCenterCache,
+    #[doc(hidden)]
+    pub flat_centers: Arc<OnceLock<Option<s3v_index::FlatCentersF32>>>,
 }
 
 impl HierarchicalL1Partition {
@@ -56,7 +58,18 @@ impl HierarchicalL1Partition {
             local_rerank,
             rotated_centers: Arc::default(),
             shared_centers: Arc::default(),
+            flat_centers: Arc::default(),
         }
+    }
+
+    pub(crate) fn flat_centers(&self) -> Option<&s3v_index::FlatCentersF32> {
+        self.flat_centers
+            .get_or_init(|| {
+                s3v_index::FlatCentersF32::from_f64_slices(
+                    self.clusters.iter().map(|c| c.center.as_slice()),
+                )
+            })
+            .as_ref()
     }
 
     pub(crate) fn shared_centers(&self) -> &[Arc<[f64]>] {

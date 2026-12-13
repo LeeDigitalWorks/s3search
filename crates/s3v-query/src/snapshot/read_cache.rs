@@ -8,9 +8,9 @@ use std::{
     hash::{Hash, Hasher},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -133,12 +133,13 @@ pub(super) struct ReadCache<K, V> {
     pub(super) budget: usize,
     max_entries: usize,
     pub(super) per_tenant_budget: Option<usize>,
+    pub(super) scan_resistant: bool,
     total_bytes: Arc<AtomicUsize>,
     total_entries: Arc<AtomicUsize>,
     access_clock: Arc<AtomicU64>,
     pub(super) evicting: Arc<AtomicBool>,
     pub(super) evict_lock: Arc<Mutex<()>>,
-    pub(super) stripes: Arc<[Mutex<CacheStripe<K, V>>; READ_CACHE_STRIPES]>,
+    pub(super) stripes: Arc<[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES]>,
 }
 
 impl<K, V> Clone for ReadCache<K, V> {
@@ -147,6 +148,7 @@ impl<K, V> Clone for ReadCache<K, V> {
             budget: self.budget,
             max_entries: self.max_entries,
             per_tenant_budget: self.per_tenant_budget,
+            scan_resistant: self.scan_resistant,
             total_bytes: Arc::clone(&self.total_bytes),
             total_entries: Arc::clone(&self.total_entries),
             access_clock: Arc::clone(&self.access_clock),
@@ -163,7 +165,7 @@ pub(super) struct LruSlot<K, V> {
     hash: u64,
     prev: u32,
     next: u32,
-    freq: u8,
+    freq: AtomicU8,
     entry: CacheEntry<K, V>,
 }
 
@@ -355,8 +357,8 @@ impl<K: Eq, V> PrehashedLru<K, V> {
 
     fn remove_at(&mut self, mut pos: usize, slot_idx: usize) -> CacheEntry<K, V> {
         self.unlink(slot_idx as u32);
-        let slot = self.slots[slot_idx].take().expect("removing live slot");
-        if slot.freq == 0 {
+        let mut slot = self.slots[slot_idx].take().expect("removing live slot");
+        if *slot.freq.get_mut() == 0 {
             self.cold_len -= 1;
         }
         let mask = self.buckets.len() - 1;
@@ -390,6 +392,12 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
+    pub(super) fn peek_slot_hashed(&self, hash: u64, key: &K) -> Option<&LruSlot<K, V>> {
+        let (_, slot_idx) = self.find_slot_pos(hash, key)?;
+        self.slots[slot_idx].as_ref()
+    }
+
+    #[inline]
     pub(super) fn peek_hashed_with_freq(
         &self,
         hash: u64,
@@ -398,7 +406,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
         self.slots[slot_idx]
             .as_ref()
-            .map(|slot| (slot.freq, &slot.entry))
+            .map(|slot| (slot.freq.load(Relaxed), &slot.entry))
     }
 
     #[inline]
@@ -406,8 +414,9 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
         if self.scan_resistant {
             let slot = self.slots[slot_idx].as_mut().expect("live slot");
-            let was_cold = slot.freq == 0;
-            slot.freq = slot.freq.saturating_add(1).min(3);
+            let freq = slot.freq.get_mut();
+            let was_cold = *freq == 0;
+            *freq = (*freq).saturating_add(1).min(3);
             if was_cold {
                 self.cold_len -= 1;
                 self.unlink(slot_idx as u32);
@@ -425,11 +434,12 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         };
         let new_freq = {
             let slot = self.slots[slot_idx].as_mut().expect("live slot");
-            if slot.freq > 0 {
-                slot.freq -= 1;
+            let freq = slot.freq.get_mut();
+            if *freq > 0 {
+                *freq -= 1;
             }
             slot.entry.access_seq = new_seq;
-            slot.freq
+            *freq
         };
         self.unlink(slot_idx as u32);
         if new_freq == 0 {
@@ -447,7 +457,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         }
         self.slots[self.tail as usize]
             .as_ref()
-            .map(|slot| (slot.freq, &slot.entry))
+            .map(|slot| (slot.freq.load(Relaxed), &slot.entry))
     }
 
     pub(super) fn pop_lru_with_clock(
@@ -460,7 +470,11 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         if self.scan_resistant {
             loop {
                 let tail_idx = self.tail as usize;
-                let freq = self.slots[tail_idx].as_ref().expect("live tail").freq;
+                let freq = self.slots[tail_idx]
+                    .as_ref()
+                    .expect("live tail")
+                    .freq
+                    .load(Relaxed);
                 if freq == 0 {
                     break;
                 }
@@ -471,7 +485,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
                 let new_freq = freq - 1;
                 {
                     let slot = self.slots[tail_idx].as_mut().expect("live tail");
-                    slot.freq = new_freq;
+                    *slot.freq.get_mut() = new_freq;
                     slot.entry.access_seq = new_seq;
                 }
                 self.unlink(tail_idx as u32);
@@ -512,8 +526,9 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             if slot.hash == hash && slot.entry.key == entry.key {
                 slot.entry = entry;
                 if self.scan_resistant {
-                    let was_cold = slot.freq == 0;
-                    slot.freq = slot.freq.saturating_add(1).min(3);
+                    let freq = slot.freq.get_mut();
+                    let was_cold = *freq == 0;
+                    *freq = (*freq).saturating_add(1).min(3);
                     if was_cold {
                         self.cold_len -= 1;
                         self.unlink(slot_idx as u32);
@@ -532,7 +547,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
                 hash,
                 prev: LRU_NONE,
                 next: LRU_NONE,
-                freq: 0,
+                freq: AtomicU8::new(0),
                 entry,
             });
             idx
@@ -542,7 +557,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
                 hash,
                 prev: LRU_NONE,
                 next: LRU_NONE,
-                freq: 0,
+                freq: AtomicU8::new(0),
                 entry,
             }));
             idx
@@ -780,25 +795,82 @@ pub(super) struct FilteredPage {
 
 pub(super) struct CachedCandidateBatch(pub(super) Arc<dyn ProtectedCandidateBatch>);
 
+pub(super) struct CachedRerankMeta {
+    pub(super) inv_norms: Option<Vec<f64>>,
+    pub(super) prevalidated: bool,
+}
+
 /// Sorted vector of shared canonical rerank documents loaded into `compact_rerank_pages`.
 /// Binary search avoids `BTreeMap` key duplication while returning `Arc` references with zero vector cloning.
-pub(super) struct CachedRerankPage(pub(super) Vec<Arc<s3v_proto::VersionedDocument>>);
+pub(super) struct CachedRerankPage(
+    pub(super) Vec<Arc<s3v_proto::VersionedDocument>>,
+    pub(super) CachedRerankMeta,
+);
 
 impl CachedRerankPage {
+    #[cfg(test)]
+    fn unvalidated(docs: Vec<Arc<s3v_proto::VersionedDocument>>) -> Self {
+        Self(
+            docs,
+            CachedRerankMeta {
+                inv_norms: None,
+                prevalidated: false,
+            },
+        )
+    }
+
+    fn validated(docs: Vec<Arc<s3v_proto::VersionedDocument>>, metric: s3v_proto::Metric) -> Self {
+        let inv_norms = (metric == s3v_proto::Metric::Cosine).then(|| {
+            docs.iter()
+                .map(|r| 1.0 / crate::vector_l2_norm(&r.document.vector))
+                .collect()
+        });
+        Self(
+            docs,
+            CachedRerankMeta {
+                inv_norms,
+                prevalidated: true,
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn from_sorted_vec(records: Vec<s3v_proto::VersionedDocument>) -> Self {
-        Self(records.into_iter().map(Arc::new).collect())
+        Self::unvalidated(records.into_iter().map(Arc::new).collect())
     }
 
+    #[cfg(test)]
     pub(super) fn from_records(records: Records) -> Self {
-        Self(records.into_values().map(Arc::new).collect())
+        Self::unvalidated(records.into_values().map(Arc::new).collect())
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<&Arc<s3v_proto::VersionedDocument>> {
+    pub(super) fn from_validated_sorted_vec(
+        records: Vec<s3v_proto::VersionedDocument>,
+        metric: s3v_proto::Metric,
+    ) -> Self {
+        Self::validated(records.into_iter().map(Arc::new).collect(), metric)
+    }
+
+    pub(super) fn from_validated_records(records: Records, metric: s3v_proto::Metric) -> Self {
+        Self::validated(records.into_values().map(Arc::new).collect(), metric)
+    }
+
+    pub(super) fn get_with_inv_norm(
+        &self,
+        key: &str,
+    ) -> Option<(&Arc<s3v_proto::VersionedDocument>, Option<f64>, bool)> {
         let idx = self
             .0
             .binary_search_by(|record| record.document.key.as_str().cmp(key))
             .ok()?;
-        Some(&self.0[idx])
+        let inv_norm = self.1.inv_norms.as_ref().map(|norms| norms[idx]);
+        Some((&self.0[idx], inv_norm, self.1.prevalidated))
+    }
+
+    pub(super) fn inv_norms_bytes(&self) -> usize {
+        self.1.inv_norms.as_ref().map_or(0, |norms| {
+            norms.len().saturating_mul(std::mem::size_of::<f64>())
+        })
     }
 }
 
@@ -812,7 +884,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             .expect("cache entry limit")
             .get();
         let stripes = std::array::from_fn(|_| {
-            Mutex::new(CacheStripe {
+            RwLock::new(CacheStripe {
                 bytes: 0,
                 tenant_bytes: HashMap::with_hasher(FastBuildHasher),
                 tenant_counts: HashMap::with_hasher(FastBuildHasher),
@@ -824,6 +896,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             budget,
             max_entries,
             per_tenant_budget: None,
+            scan_resistant: false,
             total_bytes: Arc::new(AtomicUsize::new(0)),
             total_entries: Arc::new(AtomicUsize::new(0)),
             access_clock: Arc::new(AtomicU64::new(1)),
@@ -833,10 +906,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
     }
 
-    pub(super) fn with_scan_resistance(self, enabled: bool) -> Self {
+    pub(super) fn with_scan_resistance(mut self, enabled: bool) -> Self {
+        self.scan_resistant = enabled;
         for stripe in self.stripes.iter() {
             stripe
-                .lock()
+                .write()
                 .expect("snapshot cache")
                 .entries
                 .set_scan_resistance(enabled);
@@ -867,7 +941,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             .iter()
             .map(|stripe| {
                 stripe
-                    .lock()
+                    .read()
                     .expect("snapshot cache")
                     .tenant_bytes
                     .get(tenant)
@@ -881,7 +955,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         self.stripes[idx]
-            .lock()
+            .read()
             .expect("snapshot cache")
             .entries
             .peek_hashed(hash, key)
@@ -892,7 +966,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         self.stripes[idx]
-            .lock()
+            .read()
             .expect("snapshot cache")
             .entries
             .peek_hashed(hash, key)
@@ -907,7 +981,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     ) -> Option<T> {
         let mut best: Option<(B, T)> = None;
         for stripe_lock in self.stripes.iter() {
-            let stripe = stripe_lock.lock().expect("snapshot cache");
+            let stripe = stripe_lock.read().expect("snapshot cache");
             for (k, entry) in stripe.entries.iter() {
                 if predicate(k, entry.value.as_ref()) {
                     let s = score(k);
@@ -931,7 +1005,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             let mut totals: HashMap<String, usize, FastBuildHasher> =
                 HashMap::with_hasher(FastBuildHasher);
             for stripe_lock in self.stripes.iter() {
-                let mut stripe = stripe_lock.lock().expect("snapshot cache");
+                let mut stripe = stripe_lock.write().expect("snapshot cache");
                 if was_none && !stripe.entries.is_empty() {
                     stripe.rebuild_tenant_order();
                 }
@@ -964,7 +1038,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let mut total_removed = 0usize;
         let mut total_freed = 0usize;
         for stripe_lock in self.stripes.iter() {
-            let mut stripe = stripe_lock.lock().expect("snapshot cache");
+            let mut stripe = stripe_lock.write().expect("snapshot cache");
             let keys: Vec<Arc<K>> = stripe
                 .entries
                 .iter()
@@ -993,7 +1067,18 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
-        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        if self.scan_resistant && !track_tenant {
+            let stripe = self.stripes[idx].read().expect("snapshot cache");
+            let slot = stripe.entries.peek_slot_hashed(hash, key)?;
+            let f = slot.freq.load(Relaxed);
+            if f > 0 {
+                if f < 3 {
+                    let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
+                }
+                return Some((Arc::clone(&slot.entry.value), slot.entry.charge));
+            }
+        }
+        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
         let seq = if track_tenant {
             self.next_seq()
         } else {
@@ -1051,7 +1136,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     fn evict_oldest_across_stripes_locked(&self) -> bool {
         let mut best: Option<((bool, u8, u64), usize)> = None;
         for (idx, stripe_lock) in self.stripes.iter().enumerate() {
-            let stripe = stripe_lock.lock().expect("snapshot cache");
+            let stripe = stripe_lock.read().expect("snapshot cache");
             let has_cold = stripe.entries.has_cold();
             if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
                 let candidate = (!has_cold, tail_freq, entry.access_seq);
@@ -1064,7 +1149,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             return false;
         };
         let track_tenant = self.per_tenant_budget.is_some();
-        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
         let Some(charge) = stripe.evict_oldest(track_tenant, &self.access_clock) else {
             return false;
         };
@@ -1076,7 +1161,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     fn evict_oldest_for_tenant_across_stripes_locked(&self, tenant: &str) -> bool {
         let mut oldest: Option<((u8, u64), usize)> = None;
         for (idx, stripe_lock) in self.stripes.iter().enumerate() {
-            let mut stripe = stripe_lock.lock().expect("snapshot cache");
+            let mut stripe = stripe_lock.write().expect("snapshot cache");
             if let Some((freq, seq)) = stripe.peek_oldest_for_tenant(tenant)
                 && oldest.is_none_or(|(best_key, _)| (freq, seq) < best_key)
             {
@@ -1086,7 +1171,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let Some((_, idx)) = oldest else {
             return false;
         };
-        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
         let Some(charge) = stripe.evict_oldest_for_tenant(tenant, &self.access_clock) else {
             return false;
         };
@@ -1146,7 +1231,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
-            let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+            let mut stripe = self.stripes[idx].write().expect("snapshot cache");
             if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
                 let seq = if track_tenant {
                     self.next_seq()
@@ -1195,7 +1280,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
-            let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+            let mut stripe = self.stripes[idx].write().expect("snapshot cache");
             if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
                 let seq = if track_tenant {
                     self.next_seq()
@@ -1247,7 +1332,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             t.evicted_on_insert += evicted;
         }
         let seq = self.next_seq();
-        let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
+        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
         stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, track_tenant);
         value
     }

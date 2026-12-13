@@ -219,6 +219,27 @@ fn squared_distance_f32(a: &[f32], b: &[f32]) -> f32 {
     hsum_f32_8(acc, rem)
 }
 
+#[inline]
+fn squared_dist_from_dot_f32(
+    center: &[f32],
+    center_norm_sq: f32,
+    q: &[f32],
+    q_norm_sq: f32,
+    dot: f32,
+) -> Option<f64> {
+    let sum_sq = center_norm_sq + q_norm_sq;
+    let approx = sum_sq - 2.0_f32 * dot;
+    let dist = if approx.is_finite() && sum_sq.is_finite() && approx > sum_sq * 1e-4_f32 {
+        approx.max(0.0_f32)
+    } else {
+        squared_distance_f32(center, q)
+    };
+    if !dist.is_finite() {
+        return None;
+    }
+    Some(f64::from(dist))
+}
+
 /// Contiguous flat `f32` centroid matrix with precomputed squared norms for fast
 /// SIMD-friendly 4-center batched ranking (`vmovups`/`vfmadd231ps %ymm`) and partial `top_k` selection.
 #[derive(Clone, Debug, PartialEq)]
@@ -230,18 +251,23 @@ pub struct FlatCentersF32 {
 }
 
 impl FlatCentersF32 {
-    /// Builds a contiguous `f32` matrix from existing `f64` center rows, returning `None`
-    /// if empty, jagged, or if any coordinate/norm overflows finite `f32`.
-    pub fn from_f64_rows(rows: &[Vec<f64>]) -> Option<Self> {
+    fn from_f64_row_iter<'a, I>(mut rows: I) -> Option<Self>
+    where
+        I: ExactSizeIterator<Item = &'a [f64]>,
+    {
         let count = rows.len();
-        let dimension = rows.first()?.len();
-        if count == 0 || dimension == 0 {
+        if count == 0 {
+            return None;
+        }
+        let first = rows.next()?;
+        let dimension = first.len();
+        if dimension == 0 {
             return None;
         }
         let total = count.checked_mul(dimension)?;
         let mut centers_flat = Vec::with_capacity(total);
         let mut center_norm_sq = Vec::with_capacity(count);
-        for row in rows {
+        for row in std::iter::once(first).chain(rows) {
             if row.len() != dimension {
                 return None;
             }
@@ -265,6 +291,21 @@ impl FlatCentersF32 {
             centers_flat,
             center_norm_sq,
         })
+    }
+
+    /// Builds a contiguous `f32` matrix from existing `f64` center rows, returning `None`
+    /// if empty, jagged, or if any coordinate/norm overflows finite `f32`.
+    pub fn from_f64_rows(rows: &[Vec<f64>]) -> Option<Self> {
+        Self::from_f64_row_iter(rows.iter().map(Vec::as_slice))
+    }
+
+    /// Builds a contiguous `f32` matrix from an exact-size iterator of `f64` center slices,
+    /// returning `None` if empty, jagged, or if any coordinate/norm overflows finite `f32`.
+    pub fn from_f64_slices<'a, I>(rows: I) -> Option<Self>
+    where
+        I: ExactSizeIterator<Item = &'a [f64]>,
+    {
+        Self::from_f64_row_iter(rows)
     }
 
     pub fn count(&self) -> usize {
@@ -394,6 +435,80 @@ impl FlatCentersF32 {
         }
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         Some(ranked)
+    }
+
+    /// Computes squared Euclidean distances from `coords` to every stored center, returning `None`
+    /// on dimension mismatch, non-finite inputs, or `f32` arithmetic overflow.
+    pub fn squared_distances_for_coordinates(&self, coords: &[f64]) -> Option<Vec<f64>> {
+        if coords.len() != self.dimension {
+            return None;
+        }
+        if self.count == 0 {
+            return Some(Vec::new());
+        }
+        if self.dimension <= 1024 {
+            let mut q_buf = [0.0_f32; 1024];
+            for (dst, &v) in q_buf[..self.dimension].iter_mut().zip(coords) {
+                let f = v as f32;
+                if !v.is_finite() || !f.is_finite() {
+                    return None;
+                }
+                *dst = f;
+            }
+            return self.squared_distances_prepared(&q_buf[..self.dimension]);
+        }
+        let mut q_vec = Vec::with_capacity(self.dimension);
+        for &v in coords {
+            let f = v as f32;
+            if !v.is_finite() || !f.is_finite() {
+                return None;
+            }
+            q_vec.push(f);
+        }
+        self.squared_distances_prepared(&q_vec)
+    }
+
+    fn squared_distances_prepared(&self, q: &[f32]) -> Option<Vec<f64>> {
+        let dim = self.dimension;
+        let q_norm_sq = dot_f32_8(q, q);
+        if !q_norm_sq.is_finite() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.count);
+        let mut i = 0;
+        while i + 4 <= self.count {
+            let b0 = i * dim;
+            let c0 = &self.centers_flat[b0..b0 + dim];
+            let c1 = &self.centers_flat[b0 + dim..b0 + 2 * dim];
+            let c2 = &self.centers_flat[b0 + 2 * dim..b0 + 3 * dim];
+            let c3 = &self.centers_flat[b0 + 3 * dim..b0 + 4 * dim];
+            let dots = dot_f32_4x8(c0, c1, c2, c3, q);
+            let slices = [c0, c1, c2, c3];
+            for (lane, &dot) in dots.iter().enumerate() {
+                let idx = i + lane;
+                out.push(squared_dist_from_dot_f32(
+                    slices[lane],
+                    self.center_norm_sq[idx],
+                    q,
+                    q_norm_sq,
+                    dot,
+                )?);
+            }
+            i += 4;
+        }
+        while i < self.count {
+            let center = &self.centers_flat[i * dim..(i + 1) * dim];
+            let dot = dot_f32_8(center, q);
+            out.push(squared_dist_from_dot_f32(
+                center,
+                self.center_norm_sq[i],
+                q,
+                q_norm_sq,
+                dot,
+            )?);
+            i += 1;
+        }
+        Some(out)
     }
 }
 
@@ -614,5 +729,82 @@ mod tests {
             assert!(got[0].1 <= 1e-6);
             assert_eq!(got[1].0, 5);
         }
+    }
+
+    #[test]
+    fn from_f64_slices_and_squared_distances_for_coordinates_match_f64_and_reject_overflow() {
+        for (dim, count) in [(9_usize, 7_usize), (771, 13), (1536, 15)] {
+            let mut rows: Vec<Vec<f64>> = (0..count)
+                .map(|c| {
+                    (0..dim)
+                        .map(|d| 100.0 + (((c * 13 + d * 5) % 29) as f64 - 14.0) * 0.05)
+                        .collect()
+                })
+                .collect();
+            let coords = rows[2].clone();
+            // Near-zero cancellation row close to `coords`.
+            rows[5] = coords.clone();
+            rows[5][0] += 1e-3;
+            rows[5][dim - 1] -= 5e-4;
+
+            let from_rows = FlatCentersF32::from_f64_rows(&rows).unwrap();
+            let from_slices =
+                FlatCentersF32::from_f64_slices(rows.iter().map(Vec::as_slice)).unwrap();
+            assert_eq!(from_slices, from_rows);
+
+            let got = from_slices
+                .squared_distances_for_coordinates(&coords)
+                .unwrap();
+            assert_eq!(got.len(), count);
+            for (idx, (row, dist)) in rows.iter().zip(&got).enumerate() {
+                let expected = squared_distance(row, &coords);
+                if idx == 2 || idx == 5 {
+                    assert!(
+                        (dist - expected).abs() < 1e-7,
+                        "dim={dim} idx={idx} cancellation fallback missed: got={dist} expected={expected}"
+                    );
+                } else {
+                    let denom = expected.abs().max(1e-6);
+                    assert!(
+                        (dist - expected).abs() / denom < 1e-4,
+                        "dim={dim} idx={idx} got={dist} expected={expected}"
+                    );
+                }
+            }
+
+            // Length mismatch and non-finite coordinates return None.
+            assert!(
+                from_slices
+                    .squared_distances_for_coordinates(&coords[..dim - 1])
+                    .is_none()
+            );
+            let mut nan_coords = coords.clone();
+            nan_coords[dim / 2] = f64::NAN;
+            assert!(
+                from_slices
+                    .squared_distances_for_coordinates(&nan_coords)
+                    .is_none()
+            );
+        }
+
+        // Overflow cases return None for both construction and distance evaluation.
+        let empty: Vec<&[f64]> = Vec::new();
+        assert!(FlatCentersF32::from_f64_slices(empty.into_iter()).is_none());
+
+        let too_large = [vec![1e20_f64; 9]];
+        assert!(FlatCentersF32::from_f64_slices(too_large.iter().map(Vec::as_slice)).is_none());
+
+        // Finite center_norm_sq (1e38) and finite q_norm_sq (1e38), but squared distance 4e38 > f32::MAX.
+        let mut row = vec![0.0_f64; 9];
+        row[0] = -1e19;
+        let rows = [row];
+        let flat = FlatCentersF32::from_f64_slices(rows.iter().map(Vec::as_slice)).unwrap();
+        let mut q = vec![0.0_f64; 9];
+        q[0] = 1e19;
+        assert!(flat.squared_distances_for_coordinates(&q).is_none());
+        assert!(
+            flat.squared_distances_for_coordinates(&[1e20_f64; 9])
+                .is_none()
+        );
     }
 }

@@ -473,45 +473,64 @@ pub fn score_records<'a>(
         .collect())
 }
 
-fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
+#[inline]
+fn accum_f32_8(acc: &mut [f32; 8], x: &[f32; 8], y: &[f32; 8]) {
+    for lane in 0..8 {
+        acc[lane] = x[lane].mul_add(y[lane], acc[lane]);
+    }
+}
+
+#[inline]
+fn accum_sq_diff_f32_8(acc: &mut [f32; 8], x: &[f32; 8], y: &[f32; 8]) {
+    for lane in 0..8 {
+        let d = x[lane] - y[lane];
+        acc[lane] = d.mul_add(d, acc[lane]);
+    }
+}
+
+#[inline]
+fn hsum_f32_8(acc0: [f32; 8], acc1: [f32; 8], rem: f32) -> f32 {
+    let acc: [f32; 8] = core::array::from_fn(|lane| acc0[lane] + acc1[lane]);
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+}
+
+#[inline]
+fn reduce_f32_2x8(
+    a: &[f32],
+    b: &[f32],
+    accum8: impl Fn(&mut [f32; 8], &[f32; 8], &[f32; 8]),
+    accum1: impl Fn(f32, f32, f32) -> f32,
+) -> f32 {
     let n = a.len().min(b.len());
-    let mut ca = a[..n].chunks_exact(8);
-    let mut cb = b[..n].chunks_exact(8);
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    let (mut s4, mut s5, mut s6, mut s7) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    for (xa, xb) in (&mut ca).zip(&mut cb) {
-        let &[a0, a1, a2, a3, a4, a5, a6, a7] = xa else {
-            unreachable!();
-        };
-        let &[b0, b1, b2, b3, b4, b5, b6, b7] = xb else {
-            unreachable!();
-        };
-        let d0 = a0 - b0;
-        let d1 = a1 - b1;
-        let d2 = a2 - b2;
-        let d3 = a3 - b3;
-        let d4 = a4 - b4;
-        let d5 = a5 - b5;
-        let d6 = a6 - b6;
-        let d7 = a7 - b7;
-        s0 = d0.mul_add(d0, s0);
-        s1 = d1.mul_add(d1, s1);
-        s2 = d2.mul_add(d2, s2);
-        s3 = d3.mul_add(d3, s3);
-        s4 = d4.mul_add(d4, s4);
-        s5 = d5.mul_add(d5, s5);
-        s6 = d6.mul_add(d6, s6);
-        s7 = d7.mul_add(d7, s7);
+    let (ac, a_rem) = a[..n].as_chunks::<8>();
+    let (bc, b_rem) = b[..n].as_chunks::<8>();
+    let (ac_pairs, ac_tail) = ac.as_chunks::<2>();
+    let (bc_pairs, bc_tail) = bc.as_chunks::<2>();
+    let mut acc0 = [0.0_f32; 8];
+    let mut acc1 = [0.0_f32; 8];
+    for ([a0, a1], [b0, b1]) in ac_pairs.iter().zip(bc_pairs) {
+        accum8(&mut acc0, a0, b0);
+        accum8(&mut acc1, a1, b1);
+    }
+    for (x, y) in ac_tail.iter().zip(bc_tail) {
+        accum8(&mut acc0, x, y);
     }
     let mut rem = 0.0_f32;
-    for (&va, &vb) in ca.remainder().iter().zip(cb.remainder()) {
-        let d = va - vb;
-        rem = d.mul_add(d, rem);
+    for (&va, &vb) in a_rem.iter().zip(b_rem) {
+        rem = accum1(va, vb, rem);
     }
-    let sum_f32 = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem;
+    hsum_f32_8(acc0, acc1, rem)
+}
+
+fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
+    let sum_f32 = reduce_f32_2x8(a, b, accum_sq_diff_f32_8, |va, vb, rem| {
+        let d = va - vb;
+        d.mul_add(d, rem)
+    });
     if sum_f32.is_finite() && (sum_f32 == 0.0 || (1e-5..=1e30).contains(&sum_f32)) {
         return f64::from(sum_f32);
     }
+    let n = a.len().min(b.len());
     euclidean_squared_f64(&a[..n], &b[..n])
 }
 
@@ -555,43 +574,31 @@ fn euclidean_squared_f64(a: &[f32], b: &[f32]) -> f64 {
 
 fn cosine_dot_and_norm_unrolled(query: &[f32], candidate: &[f32]) -> (f64, f64) {
     let n = query.len().min(candidate.len());
-    let mut cq = query[..n].chunks_exact(8);
-    let mut cc = candidate[..n].chunks_exact(8);
-    let (mut d0, mut d1, mut d2, mut d3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    let (mut d4, mut d5, mut d6, mut d7) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    let (mut n0, mut n1, mut n2, mut n3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    let (mut n4, mut n5, mut n6, mut n7) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    for (xq, xc) in (&mut cq).zip(&mut cc) {
-        let &[q0, q1, q2, q3, q4, q5, q6, q7] = xq else {
-            unreachable!();
-        };
-        let &[c0, c1, c2, c3, c4, c5, c6, c7] = xc else {
-            unreachable!();
-        };
-        d0 = q0.mul_add(c0, d0);
-        d1 = q1.mul_add(c1, d1);
-        d2 = q2.mul_add(c2, d2);
-        d3 = q3.mul_add(c3, d3);
-        d4 = q4.mul_add(c4, d4);
-        d5 = q5.mul_add(c5, d5);
-        d6 = q6.mul_add(c6, d6);
-        d7 = q7.mul_add(c7, d7);
-        n0 = c0.mul_add(c0, n0);
-        n1 = c1.mul_add(c1, n1);
-        n2 = c2.mul_add(c2, n2);
-        n3 = c3.mul_add(c3, n3);
-        n4 = c4.mul_add(c4, n4);
-        n5 = c5.mul_add(c5, n5);
-        n6 = c6.mul_add(c6, n6);
-        n7 = c7.mul_add(c7, n7);
+    let (qc, q_rem) = query[..n].as_chunks::<8>();
+    let (cc, c_rem) = candidate[..n].as_chunks::<8>();
+    let (qc_pairs, qc_tail) = qc.as_chunks::<2>();
+    let (cc_pairs, cc_tail) = cc.as_chunks::<2>();
+    let mut d0 = [0.0_f32; 8];
+    let mut d1 = [0.0_f32; 8];
+    let mut n0 = [0.0_f32; 8];
+    let mut n1 = [0.0_f32; 8];
+    for ([q0, q1], [c0, c1]) in qc_pairs.iter().zip(cc_pairs) {
+        accum_f32_8(&mut d0, q0, c0);
+        accum_f32_8(&mut d1, q1, c1);
+        accum_f32_8(&mut n0, c0, c0);
+        accum_f32_8(&mut n1, c1, c1);
+    }
+    for (xq, xc) in qc_tail.iter().zip(cc_tail) {
+        accum_f32_8(&mut d0, xq, xc);
+        accum_f32_8(&mut n0, xc, xc);
     }
     let (mut d_rem, mut n_rem) = (0.0_f32, 0.0_f32);
-    for (&vq, &vc) in cq.remainder().iter().zip(cc.remainder()) {
+    for (&vq, &vc) in q_rem.iter().zip(c_rem) {
         d_rem = vq.mul_add(vc, d_rem);
         n_rem = vc.mul_add(vc, n_rem);
     }
-    let dot_f32 = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7)) + d_rem;
-    let norm_sq_f32 = ((n0 + n1) + (n2 + n3)) + ((n4 + n5) + (n6 + n7)) + n_rem;
+    let dot_f32 = hsum_f32_8(d0, d1, d_rem);
+    let norm_sq_f32 = hsum_f32_8(n0, n1, n_rem);
     if dot_f32.is_finite()
         && norm_sq_f32.is_finite()
         && norm_sq_f32 > 1e-12
@@ -687,13 +694,12 @@ fn push_top_k_hit<'a>(
     hits.insert(position, (record, score));
 }
 
-fn rank_records<'a>(
+fn prepare_query_ranking(
     schema: &IndexSchema,
-    records: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
     vector: &[f32],
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
-) -> Result<(usize, Vec<(&'a VersionedDocument, f64)>)> {
+) -> Result<f64> {
     validate_vector(schema, vector)?;
     if !(1..=MAX_TOP_K).contains(&top_k) {
         return Err(invalid("top_k must be 1..=100"));
@@ -701,11 +707,44 @@ fn rank_records<'a>(
     if let Some(filter) = filter {
         validate_filter(filter)?;
     }
-    let inv_query_norm = if schema.metric == Metric::Cosine {
+    Ok(if schema.metric == Metric::Cosine {
         1.0 / vector_l2_norm(vector)
     } else {
         1.0
-    };
+    })
+}
+
+#[inline]
+fn score_candidate(
+    metric: Metric,
+    vector: &[f32],
+    inv_query_norm: f64,
+    candidate: &[f32],
+    inv_norm: Option<f64>,
+) -> f64 {
+    match metric {
+        Metric::Euclidean => euclidean_squared_unrolled(vector, candidate),
+        Metric::Cosine => match inv_norm {
+            Some(inv_norm) => {
+                let dot = cosine_dot_unrolled(vector, candidate);
+                1.0 - (dot * inv_query_norm * inv_norm).clamp(-1.0, 1.0)
+            }
+            None => {
+                let (dot, norm_sq) = cosine_dot_and_norm_unrolled(vector, candidate);
+                1.0 - (dot * inv_query_norm / norm_sq.sqrt()).clamp(-1.0, 1.0)
+            }
+        },
+    }
+}
+
+fn rank_records<'a>(
+    schema: &IndexSchema,
+    records: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> Result<(usize, Vec<(&'a VersionedDocument, f64)>)> {
+    let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
     let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
     let mut eligible = 0;
     for (key, record) in records {
@@ -718,14 +757,13 @@ fn rank_records<'a>(
             continue;
         }
         eligible += 1;
-        let candidate = &record.document.vector;
-        let score = match schema.metric {
-            Metric::Euclidean => euclidean_squared_unrolled(vector, candidate),
-            Metric::Cosine => {
-                let (dot, norm_sq) = cosine_dot_and_norm_unrolled(vector, candidate);
-                1.0 - (dot * inv_query_norm / norm_sq.sqrt()).clamp(-1.0, 1.0)
-            }
-        };
+        let score = score_candidate(
+            schema.metric,
+            vector,
+            inv_query_norm,
+            &record.document.vector,
+            None,
+        );
         push_top_k_hit(&mut hits, top_k, key, record, score);
     }
     if schema.metric == Metric::Euclidean {
@@ -734,6 +772,63 @@ fn rank_records<'a>(
         }
     }
     Ok((eligible, hits))
+}
+
+#[doc(hidden)]
+pub fn score_prevalidated_and_overlay_records<'a>(
+    schema: &IndexSchema,
+    prevalidated: impl IntoIterator<Item = (&'a VersionedDocument, Option<f64>)>,
+    unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> Result<Vec<SearchHit>> {
+    let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
+    let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
+    for (record, inv_norm) in prevalidated {
+        if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
+            continue;
+        }
+        let score = score_candidate(
+            schema.metric,
+            vector,
+            inv_query_norm,
+            &record.document.vector,
+            inv_norm,
+        );
+        push_top_k_hit(&mut hits, top_k, &record.document.key, record, score);
+    }
+    for (key, record) in unvalidated {
+        // Fail closed even when a corrupt record would be excluded by the filter.
+        validate_document(schema, &record.document).map_err(|_| corrupt("invalid query record"))?;
+        if key != &record.document.key {
+            return Err(corrupt("record key mismatch"));
+        }
+        if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
+            continue;
+        }
+        let score = score_candidate(
+            schema.metric,
+            vector,
+            inv_query_norm,
+            &record.document.vector,
+            None,
+        );
+        push_top_k_hit(&mut hits, top_k, key, record, score);
+    }
+    if schema.metric == Metric::Euclidean {
+        for (_, score) in &mut hits {
+            *score = score.sqrt();
+        }
+    }
+    Ok(hits
+        .into_iter()
+        .map(|(record, distance)| SearchHit {
+            key: record.document.key.clone(),
+            distance,
+            sequence: record.sequence,
+        })
+        .collect())
 }
 
 pub(crate) fn vector_l2_norm(vector: &[f32]) -> f64 {
@@ -769,7 +864,17 @@ pub(crate) fn vector_l2_norm(vector: &[f32]) -> f64 {
     (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem).sqrt()
 }
 
-fn cosine_dot_unrolled(a: &[f32], b: &[f32]) -> f64 {
+fn cosine_dot_unrolled(query: &[f32], candidate: &[f32]) -> f64 {
+    let dot_f32 = reduce_f32_2x8(query, candidate, accum_f32_8, |vq, vc, rem| {
+        vq.mul_add(vc, rem)
+    });
+    if dot_f32.is_finite() && dot_f32.abs() <= 1e30 {
+        return f64::from(dot_f32);
+    }
+    cosine_dot_f64(query, candidate)
+}
+
+fn cosine_dot_f64(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let mut ca = a[..n].chunks_exact(8);
     let mut cb = b[..n].chunks_exact(8);
@@ -807,18 +912,7 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<(usize, Vec<(&'a VersionedDocument, f64)>)> {
-    validate_vector(schema, vector)?;
-    if !(1..=MAX_TOP_K).contains(&top_k) {
-        return Err(invalid("top_k must be 1..=100"));
-    }
-    if let Some(filter) = filter {
-        validate_filter(filter)?;
-    }
-    let inv_query_norm = if schema.metric == Metric::Cosine {
-        1.0 / vector_l2_norm(vector)
-    } else {
-        1.0
-    };
+    let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
     let prevalidated =
         precomputed_norms.filter(|norms| norms.is_none_or(|n| n.len() == records.len()));
     let skip_empty = skip_keys.is_empty();
@@ -1168,5 +1262,332 @@ mod original_wal_association_tests {
         let refs = docs.iter().map(|(k, v)| (k, v));
         let err = rank_records(&schema, refs, &[0.0, 0.0], 1, None).unwrap_err();
         assert!(matches!(err, QueryError::Corrupt(m) if m == "invalid query record"));
+    }
+
+    #[test]
+    fn score_prevalidated_and_overlay_records_matches_score_records_across_metrics_and_filters() {
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("keep".into()),
+        };
+        let make_doc = |key: &str, seq: u64, vector: Vec<f32>, tag: &str| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector,
+                metadata: BTreeMap::from([("tag".into(), serde_json::Value::String(tag.into()))]),
+                text: None,
+            },
+        };
+
+        for metric in [Metric::Euclidean, Metric::Cosine] {
+            for dim in [19_usize, 771_usize] {
+                let schema = IndexSchema {
+                    version: 1,
+                    dimension: dim,
+                    metric,
+                };
+                let query: Vec<f32> = (0..dim).map(|i| ((i % 7) as f32) * 0.25 + 0.5).collect();
+                let tied_vec: Vec<f32> = (0..dim).map(|i| ((i % 5) as f32) * 0.5 + 1.0).collect();
+
+                let prevalidated_docs = [
+                    make_doc("doc-b", 2, tied_vec.clone(), "keep"),
+                    make_doc("doc-a", 1, tied_vec.clone(), "keep"),
+                    make_doc(
+                        "doc-c",
+                        3,
+                        (0..dim).map(|i| ((i % 9) as f32) * 0.3 + 0.2).collect(),
+                        "drop",
+                    ),
+                    make_doc(
+                        "doc-d",
+                        4,
+                        (0..dim).map(|i| ((i % 11) as f32) * 0.15 + 0.7).collect(),
+                        "keep",
+                    ),
+                ];
+                let overlay_docs: BTreeMap<String, VersionedDocument> = [
+                    make_doc("doc-ov-b", 6, tied_vec.clone(), "keep"),
+                    make_doc("doc-ov-a", 5, tied_vec.clone(), "keep"),
+                    make_doc(
+                        "doc-ov-near",
+                        7,
+                        query.iter().map(|&v| v + 0.01).collect(),
+                        "keep",
+                    ),
+                    make_doc("doc-ov-drop", 8, query.clone(), "drop"),
+                ]
+                .into_iter()
+                .map(|d| (d.document.key.clone(), d))
+                .collect();
+
+                let mut combined: BTreeMap<String, VersionedDocument> = prevalidated_docs
+                    .iter()
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                combined.extend(overlay_docs.clone());
+
+                for use_inv_norms in [true, false] {
+                    let prevalidated_iter = prevalidated_docs.iter().enumerate().map(|(i, d)| {
+                        let inv_norm = (use_inv_norms && metric == Metric::Cosine && i % 2 == 0)
+                            .then(|| 1.0 / vector_l2_norm(&d.document.vector));
+                        (d, inv_norm)
+                    });
+                    for use_filter in [None, Some(&filter)] {
+                        let expected =
+                            score_records(&schema, &combined, &query, 4, use_filter).unwrap();
+                        let actual = score_prevalidated_and_overlay_records(
+                            &schema,
+                            prevalidated_iter.clone(),
+                            overlay_docs.iter(),
+                            &query,
+                            4,
+                            use_filter,
+                        )
+                        .unwrap();
+                        assert_eq!(actual.len(), expected.len());
+                        for (a, e) in actual.iter().zip(&expected) {
+                            assert_eq!(a.key, e.key, "metric={metric:?} dim={dim}");
+                            assert_eq!(a.sequence, e.sequence, "metric={metric:?} dim={dim}");
+                            assert!(
+                                (a.distance - e.distance).abs() < 1e-5,
+                                "metric={metric:?} dim={dim} key={}: {} vs {}",
+                                a.key,
+                                a.distance,
+                                e.distance
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn score_prevalidated_and_overlay_records_handles_extreme_and_cancellation_vectors() {
+        let dim = 27;
+        for metric in [Metric::Euclidean, Metric::Cosine] {
+            let schema = IndexSchema {
+                version: 1,
+                dimension: dim,
+                metric,
+            };
+            let query = vec![100.0_f32; dim];
+            let mut close = vec![100.0_f32; dim];
+            close[0] += 1e-3;
+            let mut close_ov = vec![100.0_f32; dim];
+            close_ov[1] += 2e-3;
+            let mut large = vec![1e16_f32; dim];
+            large[0] = 3e16;
+            let mut large_tilted = vec![1e16_f32; dim];
+            large_tilted[dim - 1] = -1e16;
+            let mut tiny = vec![1e-8_f32; dim];
+            tiny[0] = 2e-8;
+
+            let prevalidated_docs = [
+                VersionedDocument {
+                    sequence: 1,
+                    document: Document {
+                        key: "close-pre".into(),
+                        vector: close.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+                VersionedDocument {
+                    sequence: 2,
+                    document: Document {
+                        key: "large-pre".into(),
+                        vector: large.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+                VersionedDocument {
+                    sequence: 3,
+                    document: Document {
+                        key: "tiny-pre".into(),
+                        vector: tiny.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ];
+            let overlay_docs: BTreeMap<String, VersionedDocument> = [
+                VersionedDocument {
+                    sequence: 4,
+                    document: Document {
+                        key: "close-ov".into(),
+                        vector: close_ov,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+                VersionedDocument {
+                    sequence: 5,
+                    document: Document {
+                        key: "large-tilted-ov".into(),
+                        vector: large_tilted,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ]
+            .into_iter()
+            .map(|d| (d.document.key.clone(), d))
+            .collect();
+
+            let mut combined: BTreeMap<String, VersionedDocument> = prevalidated_docs
+                .iter()
+                .map(|d| (d.document.key.clone(), d.clone()))
+                .collect();
+            combined.extend(overlay_docs.clone());
+
+            let prevalidated_iter = prevalidated_docs.iter().map(|d| {
+                let inv_norm =
+                    (metric == Metric::Cosine).then(|| 1.0 / vector_l2_norm(&d.document.vector));
+                (d, inv_norm)
+            });
+
+            let expected = score_records(&schema, &combined, &query, 5, None).unwrap();
+            let actual = score_prevalidated_and_overlay_records(
+                &schema,
+                prevalidated_iter,
+                overlay_docs.iter(),
+                &query,
+                5,
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!(a.key, e.key, "metric={metric:?}");
+                assert_eq!(a.sequence, e.sequence, "metric={metric:?}");
+                assert!(
+                    (a.distance - e.distance).abs() <= e.distance.abs().max(1.0) * 1e-6,
+                    "metric={metric:?} key={}: {} vs {}",
+                    a.key,
+                    a.distance,
+                    e.distance
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn score_prevalidated_and_overlay_records_fails_closed_on_corrupt_unvalidated_and_invalid_inputs()
+     {
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("keep".into()),
+        };
+        let prevalidated_doc = VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "good-pre".into(),
+                vector: vec![0.0, 0.0],
+                metadata: BTreeMap::from([(
+                    "tag".into(),
+                    serde_json::Value::String("keep".into()),
+                )]),
+                text: None,
+            },
+        };
+
+        // Corrupt vector in unvalidated fails closed even when excluded by filter and top_k is full.
+        let bad_dim_doc = VersionedDocument {
+            sequence: 2,
+            document: Document {
+                key: "bad-dim".into(),
+                vector: vec![1.0],
+                metadata: BTreeMap::from([(
+                    "tag".into(),
+                    serde_json::Value::String("drop".into()),
+                )]),
+                text: None,
+            },
+        };
+        let bad_key = "bad-dim".to_string();
+        let err = score_prevalidated_and_overlay_records(
+            &schema,
+            std::iter::once((&prevalidated_doc, None)),
+            std::iter::once((&bad_key, &bad_dim_doc)),
+            &[0.0, 0.0],
+            1,
+            Some(&filter),
+        )
+        .unwrap_err();
+        assert!(matches!(err, QueryError::Corrupt(m) if m == "invalid query record"));
+
+        // Non-finite vector in unvalidated fails closed.
+        let nan_doc = VersionedDocument {
+            sequence: 3,
+            document: Document {
+                key: "nan-doc".into(),
+                vector: vec![f32::NAN, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let nan_key = "nan-doc".to_string();
+        let err = score_prevalidated_and_overlay_records(
+            &schema,
+            std::iter::empty(),
+            std::iter::once((&nan_key, &nan_doc)),
+            &[0.0, 0.0],
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, QueryError::Corrupt(m) if m == "invalid query record"));
+
+        // Key mismatch in unvalidated fails closed.
+        let good_ov = VersionedDocument {
+            sequence: 4,
+            document: Document {
+                key: "actual-key".into(),
+                vector: vec![1.0, 2.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let wrong_key = "different-key".to_string();
+        let err = score_prevalidated_and_overlay_records(
+            &schema,
+            std::iter::empty(),
+            std::iter::once((&wrong_key, &good_ov)),
+            &[0.0, 0.0],
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, QueryError::Corrupt(m) if m == "record key mismatch"));
+
+        // Up-front validation of top_k and query vector.
+        let err = score_prevalidated_and_overlay_records(
+            &schema,
+            std::iter::empty(),
+            std::iter::empty(),
+            &[0.0, 0.0],
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, QueryError::Invalid(_)));
+        let err = score_prevalidated_and_overlay_records(
+            &schema,
+            std::iter::empty(),
+            std::iter::empty(),
+            &[f32::NAN, 0.0],
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, QueryError::Invalid(_)));
     }
 }

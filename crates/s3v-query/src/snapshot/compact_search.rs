@@ -771,6 +771,7 @@ pub async fn search_compact_pages(
         clusters,
         &[],
         &[],
+        &[],
         request,
         rerank,
         overlay,
@@ -791,6 +792,7 @@ pub(super) async fn search_compact_pages_timed(
     clusters: &[&s3v_index::centroid_blocks::Cluster],
     cluster_rotations: &[Option<Arc<[f64]>>],
     cluster_centers: &[Arc<[f64]>],
+    cluster_distances: &[f64],
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
     overlay: Arc<replay_cache::ReplayOverlay>,
@@ -812,15 +814,27 @@ pub(super) async fn search_compact_pages_timed(
         .then(|| s3v_index::rabitq::rotate(key.schema.dimension, &coordinates).ok())
         .flatten()
         .map(Arc::from);
-    let mut ranked: Vec<(usize, &s3v_index::centroid_blocks::Cluster, f64)> = clusters
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(orig_idx, cluster)| {
-            let dist_sq = squared_distance(&cluster.center, &coordinates);
-            (orig_idx, cluster, dist_sq)
-        })
-        .collect();
+    let use_precomputed_dists = cluster_distances.len() == clusters.len();
+    let mut ranked: Vec<(usize, &s3v_index::centroid_blocks::Cluster, f64)> =
+        if use_precomputed_dists {
+            clusters
+                .iter()
+                .copied()
+                .zip(cluster_distances.iter().copied())
+                .enumerate()
+                .map(|(orig_idx, (cluster, dist_sq))| (orig_idx, cluster, dist_sq))
+                .collect()
+        } else {
+            clusters
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(orig_idx, cluster)| {
+                    let dist_sq = squared_distance(&cluster.center, &coordinates);
+                    (orig_idx, cluster, dist_sq)
+                })
+                .collect()
+        };
     ranked.sort_by_key(|a| a.2.to_bits());
     let max_candidates =
         compact_workspace::max_selected_candidates_for_budget(workspace, key.schema.dimension);
@@ -978,7 +992,12 @@ pub(super) async fn search_compact_pages_timed(
                     let clusters = indexes
                         .into_iter()
                         .map(|index| {
-                            let (orig_idx, cluster, dist_sq) = ranked[index];
+                            let (orig_idx, cluster, ranked_dist_sq) = ranked[index];
+                            let dist_sq = if use_precomputed_dists {
+                                squared_distance(&cluster.center, &coordinates)
+                            } else {
+                                ranked_dist_sq
+                            };
                             let local = !cluster.rerank_pages.is_empty();
                             let page_count = if local {
                                 cluster.rerank_pages.len()
@@ -1245,7 +1264,10 @@ pub(super) async fn search_compact_pages_timed(
         })
         .collect();
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
-    let mut page_records: BTreeMap<String, Arc<VersionedDocument>> = BTreeMap::new();
+    let mut prevalidated_records: Vec<(Arc<VersionedDocument>, Option<f64>)> =
+        Vec::with_capacity(selected_count);
+    let mut unvalidated_records: Vec<Arc<VersionedDocument>> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(selected_count);
     let mut cache_misses = Vec::new();
     for (ordinal, local, candidates) in requests {
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
@@ -1258,19 +1280,23 @@ pub(super) async fn search_compact_pages_timed(
             };
             if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
                 for candidate in candidates {
-                    let record = cached
-                        .get(&candidate.key)
-                        .filter(|record| record.sequence == candidate.sequence)
-                        .cloned()
-                        .ok_or_else(|| {
-                            Error::Corrupt(
-                                "compact candidate disagrees with canonical record".into(),
-                            )
-                        })?;
+                    let Some((record, inv_norm, prevalidated)) = cached
+                        .get_with_inv_norm(&candidate.key)
+                        .filter(|(record, _, _)| record.sequence == candidate.sequence)
+                    else {
+                        return Err(Error::Corrupt(
+                            "compact candidate disagrees with canonical record".into(),
+                        ));
+                    };
                     if overlay.records.contains_key(&candidate.key)
-                        || page_records.insert(candidate.key, record).is_some()
+                        || !seen_keys.insert(candidate.key)
                     {
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
+                    }
+                    if prevalidated {
+                        prevalidated_records.push((Arc::clone(record), inv_norm));
+                    } else {
+                        unvalidated_records.push(Arc::clone(record));
                     }
                 }
                 continue;
@@ -1281,6 +1307,7 @@ pub(super) async fn search_compact_pages_timed(
         }
     }
     if !cache_misses.is_empty() {
+        type DecodedRerankEntry = (String, Arc<VersionedDocument>, Option<f64>, bool);
         let mut pages = futures::stream::iter(cache_misses)
             .map(|(ordinal, local, cache_object, candidates)| async move {
                 if let Some(rerank_object) = cache_object {
@@ -1309,10 +1336,14 @@ pub(super) async fn search_compact_pages_timed(
                                         ));
                                     }
                                 }
-                                super::CachedRerankPage::from_sorted_vec(list)
+                                super::CachedRerankPage::from_validated_sorted_vec(
+                                    list,
+                                    key.schema.metric,
+                                )
                             } else {
-                                super::CachedRerankPage::from_records(
+                                super::CachedRerankPage::from_validated_records(
                                     checkpoint.read_page(blobs, ordinal).await?,
+                                    key.schema.metric,
                                 )
                             };
                             cache.metrics.observe_compact_page_read("rerank");
@@ -1325,18 +1356,17 @@ pub(super) async fn search_compact_pages_timed(
                     candidates
                         .into_iter()
                         .map(|candidate| {
-                            let record = cached
-                                .get(&candidate.key)
-                                .filter(|record| record.sequence == candidate.sequence)
-                                .cloned()
-                                .ok_or_else(|| {
-                                    Error::Corrupt(
-                                        "compact candidate disagrees with canonical record".into(),
-                                    )
-                                })?;
-                            Ok((candidate.key, record))
+                            let Some((record, inv_norm, prevalidated)) = cached
+                                .get_with_inv_norm(&candidate.key)
+                                .filter(|(record, _, _)| record.sequence == candidate.sequence)
+                            else {
+                                return Err(Error::Corrupt(
+                                    "compact candidate disagrees with canonical record".into(),
+                                ));
+                            };
+                            Ok((candidate.key, Arc::clone(record), inv_norm, prevalidated))
                         })
-                        .collect::<Result<Vec<_>>>()
+                        .collect::<Result<Vec<DecodedRerankEntry>>>()
                 } else {
                     let selected_keys: BTreeSet<&str> =
                         candidates.iter().map(|c| c.key.as_str()).collect();
@@ -1370,45 +1400,79 @@ pub(super) async fn search_compact_pages_timed(
                                         "compact candidate disagrees with canonical record".into(),
                                     )
                                 })?;
-                            Ok((candidate.key, Arc::new(record)))
+                            Ok((candidate.key, Arc::new(record), None, false))
                         })
-                        .collect::<Result<Vec<_>>>()
+                        .collect::<Result<Vec<DecodedRerankEntry>>>()
                 }
             })
             .buffer_unordered(cache.centroid_read_window);
         let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
         while let Some(page) = pages.try_next().await? {
-            for (key, record) in page {
-                if overlay.records.contains_key(&key) || page_records.insert(key, record).is_some()
-                {
+            for (doc_key, record, inv_norm, prevalidated) in page {
+                if overlay.records.contains_key(&doc_key) || !seen_keys.insert(doc_key) {
                     return Err(Error::Corrupt("duplicate compact candidate key".into()));
+                }
+                if prevalidated {
+                    prevalidated_records.push((record, inv_norm));
+                } else {
+                    unvalidated_records.push(record);
                 }
             }
         }
         drop(fetch);
     }
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
-    let hits = crate::score_records(
+    let hits = crate::score_prevalidated_and_overlay_records(
         &key.schema,
-        page_records
+        prevalidated_records
             .iter()
-            .map(|(k, v)| (k, v.as_ref()))
+            .map(|(record, inv_norm)| (record.as_ref(), *inv_norm)),
+        unvalidated_records
+            .iter()
+            .map(|record| (&record.document.key, record.as_ref()))
             .chain(overlay.records.iter()),
         request.vector,
         request.top_k,
         request.filter,
     )?;
-    let matched = hits
-        .iter()
-        .map(|hit| {
-            let record = page_records
-                .remove(&hit.key)
-                .map(Arc::unwrap_or_clone)
-                .or_else(|| overlay.records.get(&hit.key).cloned())
-                .expect("scored compact candidate");
-            (hit.key.clone(), record)
-        })
-        .collect();
+    let matched: Records = if prevalidated_records.len() + unvalidated_records.len() <= 128 {
+        hits.iter()
+            .map(|hit| {
+                let record = prevalidated_records
+                    .iter()
+                    .find(|(r, _)| r.document.key == hit.key)
+                    .map(|(r, _)| Arc::unwrap_or_clone(Arc::clone(r)))
+                    .or_else(|| {
+                        unvalidated_records
+                            .iter()
+                            .find(|r| r.document.key == hit.key)
+                            .map(|r| Arc::unwrap_or_clone(Arc::clone(r)))
+                    })
+                    .or_else(|| overlay.records.get(&hit.key).cloned())
+                    .expect("scored compact candidate");
+                (hit.key.clone(), record)
+            })
+            .collect()
+    } else {
+        let mut by_key: HashMap<&str, &Arc<VersionedDocument>> =
+            HashMap::with_capacity(prevalidated_records.len() + unvalidated_records.len());
+        for (r, _) in &prevalidated_records {
+            by_key.insert(r.document.key.as_str(), r);
+        }
+        for r in &unvalidated_records {
+            by_key.insert(r.document.key.as_str(), r);
+        }
+        hits.iter()
+            .map(|hit| {
+                let record = by_key
+                    .get(hit.key.as_str())
+                    .map(|r| Arc::unwrap_or_clone(Arc::clone(r)))
+                    .or_else(|| overlay.records.get(&hit.key).cloned())
+                    .expect("scored compact candidate");
+                (hit.key.clone(), record)
+            })
+            .collect()
+    };
     Ok((hits, Arc::new(matched)))
 }
 
@@ -1437,7 +1501,7 @@ pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize 
             .saturating_add(record.document.text.as_deref().map_or(0, str::len));
         total = total.saturating_add(doc_bytes.saturating_add(64));
     }
-    total.max(1024)
+    total.saturating_add(records.inv_norms_bytes()).max(1024)
 }
 
 fn search_centroids_overlay(
@@ -1678,6 +1742,7 @@ pub async fn search_centroid_snapshot_observed(
                 directory,
                 encoding,
                 &clusters,
+                &[],
                 &[],
                 &[],
                 request,

@@ -553,3 +553,147 @@ fn wave7_pure_vector_decode_microbench() {
         pure_sel_dt.as_secs_f64() * 1e6 / iters as f64,
     );
 }
+
+#[test]
+#[ignore = "Wave 8 release microbenchmark covering L1 FlatCentersF32 distance ranking and warm prevalidated rerank scoring"]
+fn wave8_l1_flat_centers_and_rerank_microbench() {
+    println!("\n=== WAVE 8 RELEASE MICROBENCHMARKS ===");
+
+    // (a) 256 x 768d L1 cluster distance eval: scalar f64 squared_distance vs FlatCentersF32
+    {
+        let dim = 768usize;
+        let clusters = 256usize;
+        let rows: Vec<Vec<f64>> = (0..clusters)
+            .map(|c| {
+                (0..dim)
+                    .map(|d| (((c * 31 + d * 17) % 101) as f64 - 50.0) * 0.01)
+                    .collect()
+            })
+            .collect();
+        let flat = FlatCentersF32::from_f64_rows(&rows).expect("flat centers");
+        let query: Vec<f32> = (0..dim)
+            .map(|d| (((d * 13 + 7) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let coords = coordinates(Metric::Cosine, &query);
+        let iters = 2000usize;
+
+        let t_f64 = Instant::now();
+        let mut f64_sum = 0.0_f64;
+        for _ in 0..iters {
+            let mut best = f64::INFINITY;
+            for row in &rows {
+                best = best.min(squared_distance(row, &coords));
+            }
+            f64_sum += best;
+        }
+        let dt_f64 = t_f64.elapsed();
+
+        let t_f32 = Instant::now();
+        let mut f32_sum = 0.0_f64;
+        for _ in 0..iters {
+            let dists = flat
+                .squared_distances_for_coordinates(&coords)
+                .expect("f32 dists");
+            f32_sum += dists.iter().copied().fold(f64::INFINITY, f64::min);
+        }
+        let dt_f32 = t_f32.elapsed();
+        black_box((f64_sum, f32_sum));
+
+        println!(
+            "(a) L1 256x768d squared distances: f64_scalar={:.1} us/q | FlatCentersF32={:.1} us/q | speedup={:.2}x",
+            dt_f64.as_secs_f64() * 1e6 / iters as f64,
+            dt_f32.as_secs_f64() * 1e6 / iters as f64,
+            dt_f64.as_secs_f64() / dt_f32.as_secs_f64(),
+        );
+    }
+
+    // (b) 96 x 768d warm Cosine rerank scoring: BTreeMap + score_records vs flat Vec + prevalidated score_rerank_slice
+    {
+        let dim = 768usize;
+        let cand_count = 96usize;
+        let schema = IndexSchema {
+            version: 1,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let docs: Vec<VersionedDocument> = (0..cand_count)
+            .map(|i| {
+                let vec: Vec<f32> = (0..dim)
+                    .map(|d| ((((i + 1) * 19 + d * 7) % 89) as f32 - 44.0) * 0.02)
+                    .collect();
+                make_doc(format!("cand-{i:04}"), (i + 1) as u64, vec, false)
+            })
+            .collect();
+        let inv_norms: Vec<f64> = docs
+            .iter()
+            .map(|doc| {
+                let norm_sq: f64 = doc
+                    .document
+                    .vector
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum();
+                1.0 / norm_sq.sqrt()
+            })
+            .collect();
+        let query: Vec<f32> = (0..dim)
+            .map(|d| (((d * 11 + 3) % 73) as f32 - 36.0) * 0.02)
+            .collect();
+        let iters = 2000usize;
+
+        let t_legacy = Instant::now();
+        let mut legacy_acc = 0usize;
+        for _ in 0..iters {
+            let mut map: BTreeMap<String, &VersionedDocument> = BTreeMap::new();
+            for doc in &docs {
+                map.insert(doc.document.key.clone(), doc);
+            }
+            let hits = s3v_query::score_records(
+                &schema,
+                map.iter().map(|(k, &v)| (k, v)),
+                &query,
+                10,
+                None,
+            )
+            .unwrap();
+            legacy_acc += hits.len();
+        }
+        let dt_legacy = t_legacy.elapsed();
+
+        let shared_docs: Vec<(Arc<VersionedDocument>, Option<f64>)> = docs
+            .iter()
+            .cloned()
+            .zip(inv_norms.into_iter().map(Some))
+            .map(|(doc, inv)| (Arc::new(doc), inv))
+            .collect();
+
+        let t_fast = Instant::now();
+        let mut fast_acc = 0usize;
+        for _ in 0..iters {
+            let mut batch: Vec<(Arc<VersionedDocument>, Option<f64>)> =
+                Vec::with_capacity(cand_count);
+            for (doc, inv) in &shared_docs {
+                batch.push((Arc::clone(doc), *inv));
+            }
+            let hits = s3v_query::score_prevalidated_and_overlay_records(
+                &schema,
+                batch.iter().map(|(doc, inv)| (doc.as_ref(), *inv)),
+                std::iter::empty(),
+                &query,
+                10,
+                None,
+            )
+            .unwrap();
+            fast_acc += hits.len();
+        }
+        let dt_fast = t_fast.elapsed();
+        black_box((legacy_acc, fast_acc));
+
+        println!(
+            "(b) Warm 96x768d Cosine Rerank: btreemap+score_records={:.1} us/q | prevalidated+inv_norm={:.1} us/q | speedup={:.2}x",
+            dt_legacy.as_secs_f64() * 1e6 / iters as f64,
+            dt_fast.as_secs_f64() * 1e6 / iters as f64,
+            dt_legacy.as_secs_f64() / dt_fast.as_secs_f64(),
+        );
+    }
+}
