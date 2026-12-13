@@ -37,7 +37,7 @@ mod text_cache;
 pub const DEFAULT_EVENTUAL_MAX_STALENESS_MS: u64 = 2_000;
 pub const MIN_EVENTUAL_MAX_STALENESS_MS: u64 = 100;
 pub const MAX_EVENTUAL_MAX_STALENESS_MS: u64 = 30_000;
-const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 256;
+const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistency {

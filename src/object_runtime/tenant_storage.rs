@@ -581,6 +581,7 @@ impl TenantStorage {
                 }
                 .map_err(|_| LookupError::Unavailable)?;
                 metadata
+                    .with_read_backend(Arc::clone(&reads))
                     .with_shared_immutable_io_budget(&self.budgets.1)
                     .verify_slot_namespace(&a.tenant)
                     .await

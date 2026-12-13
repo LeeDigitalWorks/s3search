@@ -1,10 +1,11 @@
 use super::{
     CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, Error,
     FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming, PhaseTimer,
-    ProtectedCandidateBatch, ProtectedCheckpointView, Records, Result,
+    PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView, Records, Result,
     SharedCentroidPageScratchBudget, SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot,
-    SnapshotCache, SnapshotReadRef, bounded_read_cpu_permit, centroid_page_budget,
-    compact_workspace, json_value_charge, read_cpu_permit, replay_cache, route_plan,
+    SnapshotCache, SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit,
+    centroid_page_budget, compact_workspace, json_value_charge, read_cpu_permit, replay_cache,
+    route_plan,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
@@ -809,11 +810,25 @@ pub(super) async fn search_compact_pages_timed(
         None => overlay.records.len(),
     };
     let vector = Arc::new(request.vector.to_vec());
-    let coordinates = coordinates(key.schema.metric, &vector);
-    let q_rot: Option<Arc<[f64]>> = (encoding == s3v_index::Encoding::RaBitQ)
-        .then(|| s3v_index::rabitq::rotate(key.schema.dimension, &coordinates).ok())
-        .flatten()
-        .map(Arc::from);
+    let prepared = active_prepared_query(key.schema.metric, key.schema.dimension, vector.len());
+    let owned_coordinates;
+    let coordinates: &[f64] = match prepared.as_deref() {
+        Some(prepared) => prepared.coordinates(),
+        None => {
+            owned_coordinates = coordinates(key.schema.metric, &vector);
+            &owned_coordinates
+        }
+    };
+    let q_rot: Option<Arc<[f64]>> = if encoding == s3v_index::Encoding::RaBitQ {
+        match prepared.as_deref() {
+            Some(prepared) => prepared.rotated_query_arc(),
+            None => s3v_index::rabitq::rotate(key.schema.dimension, coordinates)
+                .ok()
+                .map(Arc::from),
+        }
+    } else {
+        None
+    };
     let use_precomputed_dists = cluster_distances.len() == clusters.len();
     let mut ranked: Vec<(usize, &s3v_index::centroid_blocks::Cluster, f64)> =
         if use_precomputed_dists {
@@ -830,7 +845,7 @@ pub(super) async fn search_compact_pages_timed(
                 .copied()
                 .enumerate()
                 .map(|(orig_idx, cluster)| {
-                    let dist_sq = squared_distance(&cluster.center, &coordinates);
+                    let dist_sq = squared_distance(&cluster.center, coordinates);
                     (orig_idx, cluster, dist_sq)
                 })
                 .collect()
@@ -994,7 +1009,7 @@ pub(super) async fn search_compact_pages_timed(
                         .map(|index| {
                             let (orig_idx, cluster, ranked_dist_sq) = ranked[index];
                             let dist_sq = if use_precomputed_dists {
-                                squared_distance(&cluster.center, &coordinates)
+                                squared_distance(&cluster.center, coordinates)
                             } else {
                                 ranked_dist_sq
                             };
@@ -1511,6 +1526,7 @@ fn search_centroids_overlay(
     overlay: &Records,
     changed: &BTreeSet<String>,
     query: crate::CentroidQuery<'_>,
+    prepared: Option<&PreparedVectorQuery>,
 ) -> Result<(Vec<crate::SearchHit>, Records)> {
     let crate::CentroidQuery {
         vector,
@@ -1518,8 +1534,17 @@ fn search_centroids_overlay(
         probes,
         ..
     } = query;
-    let vector_coordinates = s3v_index::coordinates(schema.metric, vector);
-    let ranked = centroids.rank(&vector_coordinates);
+    let prepared =
+        prepared.filter(|prepared| prepared.matches(schema.metric, schema.dimension, vector.len()));
+    let owned_coordinates;
+    let vector_coordinates: &[f64] = match prepared {
+        Some(prepared) => prepared.coordinates(),
+        None => {
+            owned_coordinates = s3v_index::coordinates(schema.metric, vector);
+            &owned_coordinates
+        }
+    };
+    let ranked = centroids.rank(vector_coordinates);
     let mut candidates = Vec::new();
     let mut nonempty = 0;
     for (i, _) in ranked {
@@ -1781,6 +1806,11 @@ pub async fn search_centroid_snapshot_observed(
     let permit = read_cpu_permit(cpu, timing.as_deref_mut(), "centroid_scoring")?;
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
     let vector = request.vector.to_vec();
+    let prepared = active_prepared_query(
+        snapshot.schema.metric,
+        snapshot.schema.dimension,
+        vector.len(),
+    );
     let (top_k, probes) = (request.top_k, request.probes);
     let existing = cache.centroids.get(&key);
     let build_base = Arc::clone(&base);
@@ -1807,6 +1837,7 @@ pub async fn search_centroid_snapshot_observed(
                 probes,
                 filter: None,
             },
+            prepared.as_deref(),
         )?;
         Ok::<_, Error>((built, hits, candidates))
     })

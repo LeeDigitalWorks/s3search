@@ -187,6 +187,12 @@ impl ObjectCatalog {
         self
     }
 
+    /// Route unconditional coordination GETs through a retry-enabled read backend.
+    pub fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.inner = self.inner.with_read_backend(read_backend);
+        self
+    }
+
     pub async fn resume_retirements(&self, tenant: &str, limit: usize) -> CatalogResult<usize> {
         adapt(self.inner.resume_retirements(tenant, limit)).await
     }

@@ -71,7 +71,7 @@ const COMPACTION_CLAIM_MS: u64 = 60_000;
 const DISCOVERY_PAGE_SLOTS: usize = 64;
 pub(super) const CLOSURE_REQUEST_READS: usize = 4;
 
-const MAX_PUBLISHED_WRITER_BASE_CACHE: usize = 128;
+const MAX_PUBLISHED_WRITER_BASE_CACHE: usize = 2048;
 const MAX_COLLAPSED_WRITERS: usize = 128;
 const MAX_SLOT_HEADER_CACHE: usize = 4096;
 const MAX_COLLAPSED_TAIL_PROBE: usize = 64;
@@ -129,7 +129,7 @@ pub(super) struct SlotRuntime {
     active_attempts: Mutex<BTreeMap<IndexId, WriterAttempt>>,
     api_claims: Mutex<BTreeMap<IndexId, ApiClaim>>,
     discoveries: Mutex<BTreeMap<IndexId, DiscoveryCursor>>,
-    published_bases: Mutex<HashMap<IndexId, Box<CachedPublishedBase>>>,
+    published_bases: Mutex<HashMap<IndexId, Arc<CachedPublishedBase>>>,
     collapsed_writers: Mutex<HashMap<IndexId, Box<CollapsedWriterState>>>,
     collapsed_rollup_inflight: std::sync::Mutex<HashSet<IndexId>>,
     slot_header_cache: Mutex<HashMap<(IndexId, u64), (ObjectRef, SlotPlan)>>,
@@ -242,6 +242,12 @@ impl SlotRuntime {
     pub(super) fn with_spaces_etags(mut self, enabled: bool) -> Self {
         self.claims = self.claims.with_spaces_etags(enabled);
         self.state = self.state.with_spaces_etags(enabled);
+        self
+    }
+
+    pub(super) fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.state = self.state.with_read_backend(read_backend.clone());
+        self.claims = self.claims.with_read_backend(read_backend);
         self
     }
 

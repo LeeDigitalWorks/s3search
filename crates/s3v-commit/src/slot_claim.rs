@@ -151,6 +151,11 @@ impl SlotClaims {
         self
     }
 
+    pub fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.state = self.state.with_read_backend(read_backend);
+        self
+    }
+
     pub async fn release_writer_lease(
         &self,
         id: &IndexId,

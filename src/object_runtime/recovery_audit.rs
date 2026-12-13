@@ -19,13 +19,14 @@ async fn read_rehearsal_frontiers() -> Result<()> {
     let codec = encryption_profile_with_cpu(&tenants, None, Duration::ZERO).await?;
     let store = configured_store_without_disk(codec.clone(), Arc::new(Metrics::default()))?;
     let backend = store.conditional_backend();
+    let read_backend = store.read_backend();
     let namespace = required("S3SEARCH_NAMESPACE")?;
-    let metadata = Arc::new(ObjectMetadata::new(
-        backend.clone(),
-        &namespace,
-        codec.clone(),
-    )?);
-    let catalog = ObjectCatalog::new(backend.clone(), &namespace, codec.clone(), metadata.clone())?;
+    let metadata = Arc::new(
+        ObjectMetadata::new(backend.clone(), &namespace, codec.clone())?
+            .with_read_backend(read_backend.clone()),
+    );
+    let catalog = ObjectCatalog::new(backend.clone(), &namespace, codec.clone(), metadata.clone())?
+        .with_read_backend(read_backend);
     let receipt_index = optional("S3SEARCH_AUDIT_REQUEST_INDEX")?;
     let member_file = optional("S3SEARCH_AUDIT_MEMBER_FILE")?;
     let mut audited_members = false;

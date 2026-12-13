@@ -5520,3 +5520,290 @@ async fn strong_snapshot_and_resource_retirement_reuse_published_base_and_invali
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn collapsed_tail_uncached_empty_probes_single_slot_and_published_base_cache_holds_over_128()
+{
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct SlotGetCounter {
+        inner: Arc<InMemory>,
+        slot_gets: AtomicUsize,
+    }
+
+    impl std::fmt::Display for SlotGetCounter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SlotGetCounter")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlotGetCounter {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if location.as_ref().contains("/wal/slots/") {
+                self.slot_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    assert_eq!(MAX_PUBLISHED_WRITER_BASE_CACHE, 2048);
+
+    let shared = Arc::new(InMemory::new());
+    let mut writer_runtime = SlotRuntime::new(shared.clone(), "wave_empty", None, false).unwrap();
+    writer_runtime.create_first = true;
+    writer_runtime.collapsed_direct_wal = true;
+
+    let reader_store = Arc::new(SlotGetCounter {
+        inner: shared,
+        slot_gets: AtomicUsize::new(0),
+    });
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "wave_empty", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "empty-tail".into(),
+    };
+    writer_runtime.create_index(&id, &schema).await.unwrap();
+    let _writer = writer_runtime.claim_writer(&id, "writer").await.unwrap();
+
+    // Uncached empty collapsed-tail probe issues 1 slot GET (not 4).
+    let snap = remote_reader.snapshot(&id).await.unwrap();
+    assert_eq!(snap.cursor, 0);
+    assert_eq!(reader_store.slot_gets.load(Ordering::SeqCst), 1);
+
+    // Cache holds > 128 published bases without evicting.
+    let template = remote_reader.load_published_base(&id).await.unwrap();
+    let base = SlotRuntime::build_published_base_from_loaded(&template).unwrap();
+    for i in 0..200usize {
+        let extra = IndexId {
+            tenant: "tenant".into(),
+            index: format!("idx-{i}"),
+        };
+        remote_reader
+            .insert_published_base(&extra, Arc::clone(&base))
+            .await;
+    }
+    assert_eq!(remote_reader.published_bases.lock().await.len(), 201);
+}
+
+#[tokio::test]
+async fn with_read_backend_routes_reads_and_preserves_inventory_reader() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: Arc<InMemory>,
+        gets: AtomicUsize,
+        puts: AtomicUsize,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let shared = Arc::new(InMemory::new());
+    let write_backend = Arc::new(CountingStore {
+        inner: shared.clone(),
+        gets: AtomicUsize::new(0),
+        puts: AtomicUsize::new(0),
+    });
+    let read_backend = Arc::new(CountingStore {
+        inner: shared,
+        gets: AtomicUsize::new(0),
+        puts: AtomicUsize::new(0),
+    });
+
+    let metadata = crate::ObjectMetadata::new(write_backend.clone(), "read_backend_ns", None)
+        .unwrap()
+        .with_read_backend(read_backend.clone());
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    metadata.create_index(&id, &schema).await.unwrap();
+    assert!(write_backend.puts.load(Ordering::SeqCst) > 0);
+    assert_eq!(read_backend.puts.load(Ordering::SeqCst), 0);
+
+    write_backend.gets.store(0, Ordering::SeqCst);
+    read_backend.gets.store(0, Ordering::SeqCst);
+    let snap = metadata.snapshot(&id).await.unwrap();
+    assert_eq!(snap.cursor, 0);
+    assert_eq!(read_backend.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(write_backend.gets.load(Ordering::SeqCst), 2);
+
+    // SlotClaims::with_read_backend routes lease reads through read_backend and writes to write_backend.
+    let claims = crate::SlotClaims::new(write_backend.clone(), "read_backend_ns", None)
+        .unwrap()
+        .with_read_backend(read_backend.clone());
+    write_backend.gets.store(0, Ordering::SeqCst);
+    read_backend.gets.store(0, Ordering::SeqCst);
+    let _ = claims
+        .acquire_writer_lease(&id, "w", "ep", 10, 1000)
+        .await
+        .unwrap();
+    assert_eq!(read_backend.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(write_backend.gets.load(Ordering::SeqCst), 0);
+    write_backend.gets.store(0, Ordering::SeqCst);
+    read_backend.gets.store(0, Ordering::SeqCst);
+    assert!(claims.read_writer_lease(&id).await.unwrap().is_some());
+    assert_eq!(read_backend.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(write_backend.gets.load(Ordering::SeqCst), 0);
+
+    // inventory_reader preserves read_backend on both state and claims.state.
+    let reader = metadata
+        .slots
+        .inventory_reader(Arc::new(
+            super::super::inventory::InventoryBudget::new_for_test(),
+        ))
+        .unwrap();
+    write_backend.gets.store(0, Ordering::SeqCst);
+    read_backend.gets.store(0, Ordering::SeqCst);
+    assert!(reader.state.read(&id, CONTROL).await.unwrap().is_some());
+    assert!(
+        reader
+            .claims
+            .state
+            .read(&id, CONTROL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(read_backend.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(write_backend.gets.load(Ordering::SeqCst), 0);
+}

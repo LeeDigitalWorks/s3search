@@ -33,6 +33,7 @@ mod flights;
 mod hierarchical_search;
 mod packed_search;
 mod ports;
+mod prepared_query;
 mod read_cache;
 mod read_cpu_trace;
 pub use read_cpu_trace::{ReadCpuEvent, ReadCpuPermit, with_read_cpu_trace};
@@ -84,6 +85,8 @@ pub use packed_search::{search_packed_snapshot, search_packed_snapshot_planned};
 #[cfg(test)]
 pub(crate) use ports::UnitObserver;
 pub use ports::*;
+pub(in crate::snapshot) use prepared_query::active_prepared_query;
+pub use prepared_query::{PreparedVectorQuery, with_prepared_vector_query};
 pub use read_cache::{CacheScope, CheckpointKey};
 pub(in crate::snapshot) use read_cache::{
     CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, FilteredPage, FilteredPageKey,
@@ -172,6 +175,8 @@ mod centroid_page_scratch_tests;
 mod compact_workspace_tests;
 #[cfg(test)]
 mod decoded_centroid_page_tests;
+#[cfg(test)]
+mod prepared_query_tests;
 #[cfg(test)]
 mod replay_cache_tests;
 #[cfg(test)]

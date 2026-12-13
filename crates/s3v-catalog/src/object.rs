@@ -412,6 +412,11 @@ impl ObjectCatalog {
         self
     }
 
+    pub fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.state = self.state.with_read_backend(read_backend);
+        self
+    }
+
     /// Retry a bounded number of delete fences left by interrupted requests.
     pub async fn resume_retirements(&self, tenant: &str, limit: usize) -> CatalogResult<usize> {
         let state = self.read(tenant).await?;
@@ -2472,5 +2477,59 @@ mod tests {
                 .unwrap();
             assert_eq!(rec.shard_count(), 512);
         }
+    }
+
+    #[tokio::test]
+    async fn with_read_backend_routes_catalog_reads_and_keeps_writes_on_primary_backend() {
+        let write_backend = Arc::new(InMemory::new());
+        let read_backend = Arc::new(InMemory::new());
+
+        let write_meta = Arc::new(
+            s3v_commit::ObjectMetadata::new(write_backend.clone(), "cat_rb", None).unwrap(),
+        );
+        let read_meta = Arc::new(
+            s3v_commit::ObjectMetadata::new(read_backend.clone(), "cat_rb", None).unwrap(),
+        );
+
+        let catalog = ObjectCatalog::new(write_backend.clone(), "cat_rb", None, write_meta.clone())
+            .unwrap()
+            .with_read_backend(read_backend.clone());
+
+        // Conditional write lands on write_backend while read_backend is still empty.
+        catalog
+            .create_bucket("tenant-rb", "only-in-write")
+            .await
+            .unwrap();
+        // Seed a distinct bucket directly into read_backend to distinguish read vs write stores.
+        let read_seeder =
+            ObjectCatalog::new(read_backend.clone(), "cat_rb", None, read_meta).unwrap();
+        read_seeder
+            .create_bucket("tenant-rb", "only-in-read")
+            .await
+            .unwrap();
+
+        let primary_reader = ObjectCatalog::new(write_backend, "cat_rb", None, write_meta).unwrap();
+        assert_eq!(
+            primary_reader
+                .get_bucket("tenant-rb", "only-in-write")
+                .await
+                .unwrap()
+                .name,
+            "only-in-write"
+        );
+
+        // Catalog reads go to read_backend.
+        assert_eq!(
+            catalog
+                .get_bucket("tenant-rb", "only-in-read")
+                .await
+                .unwrap()
+                .name,
+            "only-in-read"
+        );
+        assert!(matches!(
+            catalog.get_bucket("tenant-rb", "only-in-write").await,
+            Err(CatalogError::NotFound)
+        ));
     }
 }

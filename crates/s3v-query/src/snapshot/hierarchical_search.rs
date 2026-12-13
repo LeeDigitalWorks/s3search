@@ -151,7 +151,19 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     });
 
     if let Some(encoding) = encoding {
-        let coordinates = s3v_index::coordinates(key.schema.metric, request.vector);
+        let prepared = super::active_prepared_query(
+            key.schema.metric,
+            snapshot.schema.dimension,
+            request.vector.len(),
+        );
+        let owned_coordinates;
+        let coordinates: &[f64] = match prepared.as_deref() {
+            Some(prepared) => prepared.coordinates(),
+            None => {
+                owned_coordinates = s3v_index::coordinates(key.schema.metric, request.vector);
+                &owned_coordinates
+            }
+        };
         let rot_dim = if encoding == s3v_index::Encoding::RaBitQ {
             snapshot.schema.dimension
         } else {
@@ -161,7 +173,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             collect_eligible_clusters_with_rotations(
                 &initial_partitions,
                 rot_dim,
-                &coordinates,
+                coordinates,
                 request.filter,
             );
         let max_candidates = compact_workspace::max_selected_candidates_for_budget(
@@ -267,7 +279,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                         collect_eligible_clusters_with_rotations(
                             &wave_partitions,
                             rot_dim,
-                            &coordinates,
+                            coordinates,
                             request.filter,
                         );
                     if wave_clusters.is_empty() {

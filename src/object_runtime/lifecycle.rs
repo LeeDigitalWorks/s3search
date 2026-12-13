@@ -727,7 +727,7 @@ pub(super) async fn run_with_role_and_protocol_args(
     // The startup capability probe races two conditional operations on one key.
     let conditional_limit = resolver.usize_in(
         "S3SEARCH_MAX_CONDITIONAL_OPERATIONS",
-        2..=256,
+        2..=1024,
         cfg.engine.max_conditional_operations,
     )?;
     let coordination_operations = Arc::new(Semaphore::new(conditional_limit));
@@ -769,6 +769,7 @@ pub(super) async fn run_with_role_and_protocol_args(
                 None,
                 &conditional_budget,
             )?
+            .with_read_backend(control.read_backend())
             .with_shared_immutable_io_budget(&immutable_io)
             .with_spaces_etags(control.uses_spaces_etags())
             .verify_provider("directory-probe")
@@ -848,6 +849,7 @@ pub(super) async fn run_with_role_and_protocol_args(
             (store.clone(), None, store, buckets, observer)
         };
     let backend = store.conditional_backend();
+    let read_backend = store.read_backend();
     let metadata = Arc::new(
         native_metadata_with_resolver(
             &resolver,
@@ -856,12 +858,14 @@ pub(super) async fn run_with_role_and_protocol_args(
             codec.clone(),
             &conditional_budget,
         )?
+        .with_read_backend(read_backend.clone())
         .with_shared_immutable_io_budget(&immutable_io)
         .with_reader_pin_observer(metrics.clone())
         .with_checkpoint_retention_store(store.clone())
         .with_spaces_etags(store.uses_spaces_etags()),
     );
     let mut catalog = ObjectCatalog::new(backend, &namespace, codec.clone(), metadata.clone())?
+        .with_read_backend(read_backend)
         .with_spaces_etags(store.uses_spaces_etags())
         .with_shared_conditional_budget(&conditional_budget);
     if let Some((_, storage, _, _)) = &directory {

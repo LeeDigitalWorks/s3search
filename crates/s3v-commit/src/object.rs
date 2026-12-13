@@ -439,6 +439,10 @@ impl ObjectMetadata {
         self.map_slots(|slots| slots.with_spaces_etags(enabled))
     }
 
+    pub fn with_read_backend(self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.map_slots(|slots| slots.with_read_backend(read_backend))
+    }
+
     pub async fn verify_provider(&self, tenant: &str) -> Result<()> {
         self.slots.state.verify_provider(tenant).await?;
         Ok(())

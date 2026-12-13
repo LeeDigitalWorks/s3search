@@ -609,7 +609,7 @@ impl EngineSection {
         validate_usize_range(
             "engine.max_conditional_operations",
             self.max_conditional_operations,
-            2..=256,
+            2..=1024,
         )?;
         if let Some(crypto_ops) = self.max_crypto_operations {
             validate_usize_range(

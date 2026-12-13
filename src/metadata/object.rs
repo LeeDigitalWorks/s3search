@@ -410,6 +410,12 @@ impl ObjectMetadata {
         self
     }
 
+    /// Route unconditional coordination GETs through a retry-enabled read backend.
+    pub fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.inner = self.inner.with_read_backend(read_backend);
+        self
+    }
+
     pub async fn verify_provider(&self, tenant: &str) -> Result<()> {
         self.inner.verify_provider(tenant).await.map_err(Into::into)
     }

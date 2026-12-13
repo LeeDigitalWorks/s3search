@@ -220,12 +220,13 @@ pub(super) async fn run_cli(command: RecoveryCommand) -> Result<()> {
     let store = Arc::new(configured_store_without_disk(codec.clone(), metrics)?);
     let conditional_limit = integer(
         "S3SEARCH_MAX_CONDITIONAL_OPERATIONS",
-        2..=256,
+        2..=1024,
         CONDITIONAL_OPERATION_PERMITS,
     )?;
     let conditional_budget = ConditionalOperationBudget::from_shared_operations(Arc::new(
         Semaphore::new(conditional_limit),
     ));
+    let read_backend = store.read_backend();
     let metadata = Arc::new(
         native_metadata(
             store.conditional_backend(),
@@ -233,6 +234,7 @@ pub(super) async fn run_cli(command: RecoveryCommand) -> Result<()> {
             codec.clone(),
             &conditional_budget,
         )?
+        .with_read_backend(read_backend.clone())
         .with_spaces_etags(store.uses_spaces_etags()),
     );
     let catalog = Arc::new(
@@ -242,6 +244,7 @@ pub(super) async fn run_cli(command: RecoveryCommand) -> Result<()> {
             codec,
             metadata.clone() as Arc<dyn Metadata>,
         )?
+        .with_read_backend(read_backend)
         .with_spaces_etags(store.uses_spaces_etags())
         .with_shared_conditional_budget(&conditional_budget),
     );

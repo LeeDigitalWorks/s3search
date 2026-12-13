@@ -153,6 +153,7 @@ impl ConditionalOperationBudget {
 
 pub struct ConditionalState {
     backend: Arc<dyn ObjectStore>,
+    read_backend: Arc<dyn ObjectStore>,
     namespace: String,
     codec: Option<Arc<dyn ObjectCipher>>,
     operations: ConditionalOperationBudget,
@@ -234,6 +235,7 @@ impl ConditionalState {
     {
         s3v_format::layout::validate_coordination_namespace(namespace).map_err(Error::from)?;
         Ok(Self {
+            read_backend: Arc::clone(&backend),
             backend,
             namespace: namespace.into(),
             codec: codec.map(|codec| codec as Arc<dyn ObjectCipher>),
@@ -282,6 +284,18 @@ impl ConditionalState {
             .is_some_and(|current| current.shares_with(budget))
     }
 
+    /// Route unconditional coordination GETs through a separate backend (for
+    /// example, a read client with SDK retries) while keeping conditional
+    /// writes, deletes, and backend identity on the non-retrying `backend`.
+    pub fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        self.read_backend = read_backend;
+        self
+    }
+
+    pub fn read_backend(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.read_backend)
+    }
+
     pub fn with_spaces_etags(mut self, enabled: bool) -> Self {
         self.spaces_etags = enabled;
         self
@@ -325,7 +339,7 @@ impl ConditionalState {
         let _permit = self.operations.try_acquire(ConditionalOperation::Read)?;
         let result = tokio::time::timeout(DEADLINE, async {
             let mut timer = ProviderTimer::at(ProviderCall::ConditionalRead, path.as_ref());
-            let response = match self.backend.get(&path).await {
+            let response = match self.read_backend.get(&path).await {
                 Ok(response) => response,
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
                 Err(source) => {
@@ -784,5 +798,180 @@ mod tests {
         ] {
             assert!(conditional_etag(invalid, true).is_err());
         }
+    }
+
+    struct CountingStore {
+        inner: Arc<object_store::memory::InMemory>,
+        gets: std::sync::atomic::AtomicUsize,
+        puts: std::sync::atomic::AtomicUsize,
+        deletes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new(inner: Arc<object_store::memory::InMemory>) -> Self {
+            Self {
+                inner,
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                puts: std::sync::atomic::AtomicUsize::new(0),
+                deletes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            use std::sync::atomic::Ordering;
+            (
+                self.gets.load(Ordering::SeqCst),
+                self.puts.load(Ordering::SeqCst),
+                self.deletes.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl std::fmt::Debug for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingStore")
+        }
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn with_read_backend_routes_reads_to_read_backend_and_mutations_to_backend() {
+        let shared = Arc::new(object_store::memory::InMemory::new());
+        let conditional_spy = Arc::new(CountingStore::new(Arc::clone(&shared)));
+        let read_spy = Arc::new(CountingStore::new(Arc::clone(&shared)));
+        let conditional_store: Arc<dyn ObjectStore> = conditional_spy.clone();
+        let read_store: Arc<dyn ObjectStore> = read_spy.clone();
+
+        let default_state = ConditionalState::new(
+            Arc::clone(&conditional_store),
+            "test",
+            None::<Arc<UnusedCipher>>,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &default_state.read_backend(),
+            &conditional_store
+        ));
+
+        let state = ConditionalState::new(
+            Arc::clone(&conditional_store),
+            "test",
+            None::<Arc<UnusedCipher>>,
+        )
+        .unwrap()
+        .with_read_backend(Arc::clone(&read_store));
+        assert!(Arc::ptr_eq(&state.read_backend(), &read_store));
+        assert!(state.shares_local_backend(&default_state));
+
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "index".into(),
+        };
+        assert!(state.read(&id, "head").await.unwrap().is_none());
+        assert_eq!(read_spy.counts(), (1, 0, 0));
+        assert_eq!(conditional_spy.counts(), (0, 0, 0));
+
+        assert!(
+            state
+                .write(&id, "head", None, Bytes::from_static(b"v1"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_spy.counts(), (1, 0, 0));
+        assert_eq!(conditional_spy.counts(), (0, 1, 0));
+
+        let v1 = state.read(&id, "head").await.unwrap().unwrap();
+        assert_eq!(v1.bytes, Bytes::from_static(b"v1"));
+        let (_, context) = state.location(&id, "head").unwrap();
+        let v1_ctx = state.read_context(&context).await.unwrap().unwrap();
+        assert_eq!(v1_ctx.bytes, Bytes::from_static(b"v1"));
+        assert_eq!(read_spy.counts(), (3, 0, 0));
+        assert_eq!(conditional_spy.counts(), (0, 1, 0));
+
+        assert!(
+            state
+                .write(&id, "head", Some(&v1), Bytes::from_static(b"v2"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_spy.counts(), (3, 0, 0));
+        assert_eq!(conditional_spy.counts(), (0, 2, 0));
+
+        state.verify_provider("synthetic").await.unwrap();
+        let (read_gets, read_puts, read_deletes) = read_spy.counts();
+        let (cond_gets, cond_puts, cond_deletes) = conditional_spy.counts();
+        assert!(read_gets > 3);
+        assert_eq!((read_puts, read_deletes), (0, 0));
+        assert_eq!(cond_gets, 0);
+        assert!(cond_puts > 2);
+        assert_eq!(cond_deletes, 1);
     }
 }

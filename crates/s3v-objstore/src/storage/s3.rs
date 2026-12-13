@@ -1,5 +1,5 @@
 use super::{Error, ObjectStoreBlob, Result, dependency};
-use object_store::{ClientOptions, RetryConfig, aws::AmazonS3Builder};
+use object_store::{BackoffConfig, ClientOptions, RetryConfig, aws::AmazonS3Builder};
 use std::{sync::Arc, time::Duration};
 
 /// Explicit credentials avoid incidental cloud metadata/credential discovery calls.
@@ -194,9 +194,13 @@ impl ObjectStoreBlob {
             .with_virtual_hosted_style_request(config.virtual_hosted_style)
             .with_client_options(client_options)
             .with_retry(RetryConfig {
-                max_retries: 2,
+                max_retries: 3,
                 retry_timeout: Duration::from_secs(5),
-                ..Default::default()
+                backoff: BackoffConfig {
+                    init_backoff: Duration::from_millis(25),
+                    max_backoff: Duration::from_millis(250),
+                    base: 2.0,
+                },
             });
         drop(config);
         let conditional_builder = builder.clone();

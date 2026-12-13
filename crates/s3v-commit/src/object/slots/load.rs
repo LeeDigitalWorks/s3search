@@ -81,11 +81,11 @@ impl SlotRuntime {
 
     pub(super) fn build_published_base_from_loaded(
         loaded: &Loaded,
-    ) -> Option<Box<CachedPublishedBase>> {
+    ) -> Option<Arc<CachedPublishedBase>> {
         let raw = loaded.selected.raw.as_ref()?;
         let root_identity = loaded.selected.control.root.clone()?;
         let root_bytes = loaded.root_bytes.clone()?;
-        Some(Box::new(CachedPublishedBase {
+        Some(Arc::new(CachedPublishedBase {
             control_bytes: raw.bytes.clone(),
             cut_identity: loaded.selected.control.sealed_cut.clone(),
             cut: loaded.selected.cut.clone(),
@@ -111,8 +111,8 @@ impl SlotRuntime {
         retirement_pages: Vec<ObjectRef>,
         recovery: Option<SlotRecoveryProjection>,
         state: IndexState,
-    ) -> Box<CachedPublishedBase> {
-        Box::new(CachedPublishedBase {
+    ) -> Arc<CachedPublishedBase> {
+        Arc::new(CachedPublishedBase {
             control_bytes,
             cut_identity,
             cut,
@@ -130,9 +130,9 @@ impl SlotRuntime {
         id: &IndexId,
         raw: Versioned,
         control: SlotControl,
-        cached: Box<CachedPublishedBase>,
+        cached: Arc<CachedPublishedBase>,
     ) -> Loaded {
-        let cached = *cached;
+        let cached = Arc::try_unwrap(cached).unwrap_or_else(|arc| (*arc).clone());
         Loaded {
             id: id.clone(),
             selected: SelectedSlot {
@@ -149,7 +149,7 @@ impl SlotRuntime {
         }
     }
 
-    pub(super) async fn insert_published_base(&self, id: &IndexId, base: Box<CachedPublishedBase>) {
+    pub(super) async fn insert_published_base(&self, id: &IndexId, base: Arc<CachedPublishedBase>) {
         let mut cache = self.published_bases.lock().await;
         if !cache.contains_key(id)
             && cache.len() >= MAX_PUBLISHED_WRITER_BASE_CACHE
@@ -441,7 +441,6 @@ impl SlotRuntime {
                 let mut expected_seq = loaded.selected.frontier.next_sequence;
                 let mut saw_fence_or_newer_epoch = false;
                 let mut consumed = 0usize;
-                let mut cached_hits = 0usize;
 
                 while consumed < MAX_COLLAPSED_TAIL_PROBE {
                     if let Some((object, plan)) = self
@@ -461,7 +460,6 @@ impl SlotRuntime {
                             object,
                             plan,
                         )?;
-                        cached_hits += 1;
                         consumed += 1;
                         continue;
                     }
@@ -469,7 +467,7 @@ impl SlotRuntime {
                 }
 
                 let mut hit_gap = false;
-                let mut wave = if cached_hits > 0 { 1 } else { 4 };
+                let mut wave = 1;
                 let min_speculative_headroom = (self.claims.blobs.pending_capacity() / 2).max(1);
                 while consumed < MAX_COLLAPSED_TAIL_PROBE {
                     let budget = MAX_COLLAPSED_TAIL_PROBE - consumed;
@@ -813,11 +811,13 @@ impl SlotRuntime {
         // independently; raw semaphore-only sharing would lose their observer.
         reader.state = reader
             .state
-            .with_shared_conditional_budget(&self.state.conditional_budget());
+            .with_shared_conditional_budget(&self.state.conditional_budget())
+            .with_read_backend(self.state.read_backend());
         reader.claims.state = reader
             .claims
             .state
-            .with_shared_conditional_budget(&self.claims.state.conditional_budget());
+            .with_shared_conditional_budget(&self.claims.state.conditional_budget())
+            .with_read_backend(self.claims.state.read_backend());
         reader.clock = self.clock.clone();
         Ok(reader)
     }

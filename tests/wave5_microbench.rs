@@ -697,3 +697,50 @@ fn wave8_l1_flat_centers_and_rerank_microbench() {
         );
     }
 }
+
+#[test]
+#[ignore = "Wave 9 release microbenchmark for shared PreparedVectorQuery FWHT across 8 shards"]
+fn wave9_prepared_query_fwht_microbench() {
+    println!("\n=== WAVE 9 RELEASE MICROBENCHMARK ===");
+    let dim = 768usize;
+    let shards = 8usize;
+    let iters = 2000usize;
+    let query: Vec<f32> = (0..dim)
+        .map(|d| (((d * 17 + 5) % 61) as f32 - 30.0) * 0.03)
+        .collect();
+
+    let t_legacy = Instant::now();
+    let mut legacy_sum = 0.0f64;
+    for _ in 0..iters {
+        for _ in 0..shards {
+            let coords = coordinates(Metric::Cosine, black_box(&query));
+            let rot = rabitq::rotate(dim, &coords).unwrap();
+            legacy_sum += rot[0];
+        }
+    }
+    let dt_legacy = t_legacy.elapsed();
+
+    let t_shared = Instant::now();
+    let mut shared_sum = 0.0f64;
+    for _ in 0..iters {
+        let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
+            Metric::Cosine,
+            dim,
+            black_box(&query),
+        ));
+        for _ in 0..shards {
+            let rot = prepared.rotated_query_arc().unwrap();
+            shared_sum += rot[0];
+        }
+    }
+    let dt_shared = t_shared.elapsed();
+    assert!((legacy_sum - shared_sum).abs() < 1e-12);
+    black_box((legacy_sum, shared_sum));
+
+    println!(
+        "8-shard 768d Cosine FWHT prepare: per_shard={:.2} us/q | shared_prepared={:.2} us/q | speedup={:.2}x",
+        dt_legacy.as_secs_f64() * 1e6 / iters as f64,
+        dt_shared.as_secs_f64() * 1e6 / iters as f64,
+        dt_legacy.as_secs_f64() / dt_shared.as_secs_f64(),
+    );
+}
