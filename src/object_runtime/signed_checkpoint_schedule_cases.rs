@@ -2028,11 +2028,12 @@ async fn signed_sealed_cut_refusal_recovers_the_original_bulk_put() {
             let (samples, dropped) = io.admission_refusals().unwrap();
             assert_eq!((samples.len(), dropped), (1, 0));
             assert_eq!(samples[0].pending_used, io.capacity().1);
-            reload.release();
             let (id, status, response) = if transient {
                 drop(held);
+                reload.release();
                 writing.await
             } else {
+                reload.release();
                 let response = writing.await;
                 drop(held);
                 response
