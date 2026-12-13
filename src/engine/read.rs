@@ -130,9 +130,15 @@ impl Engine {
             }
             let observed = timing.as_mut();
             let result = tokio::time::timeout_at(deadline, async {
-                let (snapshot, _) = self
-                    .select_query_snapshot_admitted(principal, id, super::ReadConsistency::Strong)
-                    .await?;
+                let (snapshot, _) = s3v_objstore::with_snapshot_pending_wait(
+                    self.snapshot_pending_wait,
+                    self.select_query_snapshot_admitted(
+                        principal,
+                        id,
+                        super::ReadConsistency::Strong,
+                    ),
+                )
+                .await?;
                 drop(selection);
                 read_trace::selected(&snapshot);
                 s3v_query::snapshot::with_materialized_read_cpu_wait(
@@ -463,9 +469,24 @@ impl Engine {
             let mut scoring = Duration::ZERO;
             let mut search_finished = None;
             let result = tokio::time::timeout_at(deadline, async {
-                let (snapshot, _) = self
-                    .select_query_snapshot_admitted(principal, id, super::ReadConsistency::Strong)
+                let snapshot = if api_stage.is_some() {
+                    let (snapshot, _) = s3v_objstore::with_snapshot_pending_wait(
+                        self.snapshot_pending_wait,
+                        self.select_query_snapshot_admitted(
+                            principal,
+                            id,
+                            super::ReadConsistency::Strong,
+                        ),
+                    )
                     .await?;
+                    snapshot
+                } else {
+                    s3v_objstore::with_snapshot_pending_wait(
+                        self.snapshot_pending_wait,
+                        self.metadata.snapshot(id),
+                    )
+                    .await?
+                };
                 drop(selection);
                 read_trace::selected(&snapshot);
                 self.metrics.observe_query_wal_batches(snapshot.wal.len());
