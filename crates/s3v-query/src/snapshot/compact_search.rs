@@ -736,12 +736,105 @@ pub(super) async fn search_centroid_pages_overlay(
 
 pub(super) const CLUSTER_NONE: u32 = u32::MAX;
 
+/// Small-string optimized document key for compact ANN candidates.
+/// Stores keys up to 22 UTF-8 bytes inline to avoid heap allocation while
+/// keeping `size_of::<CandidateKey>() == 24` and `CompactCandidate <= 48`.
+#[derive(Debug)]
+pub(super) enum CandidateKey {
+    Inline { len: u8, buf: [u8; 22] },
+    Heap(Box<str>),
+}
+
+impl CandidateKey {
+    const INLINE_CAP: usize = 22;
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub(super) fn from_str(s: &str) -> Self {
+        if s.len() <= Self::INLINE_CAP {
+            let mut buf = [0u8; Self::INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(Box::from(s))
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)])
+                .expect("inline candidate key is valid UTF-8"),
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub(super) fn assign(&mut self, s: &str) {
+        if s.len() <= Self::INLINE_CAP {
+            match self {
+                Self::Inline { len, buf } => {
+                    buf[..s.len()].copy_from_slice(s.as_bytes());
+                    *len = s.len() as u8;
+                }
+                Self::Heap(_) => {
+                    *self = Self::from_str(s);
+                }
+            }
+        } else {
+            *self = Self::Heap(Box::from(s));
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::Inline { .. } => self.as_str().to_owned(),
+            Self::Heap(s) => s.into_string(),
+        }
+    }
+}
+
+impl Clone for CandidateKey {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::from_str(self.as_str())
+    }
+}
+
+impl PartialEq for CandidateKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CandidateKey {}
+
+impl PartialOrd for CandidateKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CandidateKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
 // Distances can be negative for the one-bit estimator. Use total_cmp to
 // keep the max heap ordered by worst candidate, including the tie-break.
 #[derive(Clone)]
 pub(super) struct CompactCandidate {
     pub(super) distance: f64,
-    pub(super) key: String,
+    pub(super) key: CandidateKey,
     ordinal: u32,
     cluster: u32,
     sequence: u64,
@@ -1227,7 +1320,7 @@ pub(super) async fn search_compact_pages_timed(
                                 if candidates_in.values.len() < limit {
                                     candidates_in.values.push(CompactCandidate {
                                         distance,
-                                        key: key.to_owned(),
+                                        key: CandidateKey::from_str(key),
                                         ordinal,
                                         cluster: target_cluster,
                                         sequence,
@@ -1248,14 +1341,13 @@ pub(super) async fn search_compact_pages_timed(
                                     if distance == worst.distance
                                         && distance
                                             .total_cmp(&worst.distance)
-                                            .then_with(|| key.cmp(&worst.key))
+                                            .then_with(|| key.cmp(worst.key.as_str()))
                                             .is_ge()
                                     {
                                         return;
                                     }
                                     worst.distance = distance;
-                                    worst.key.clear();
-                                    worst.key.push_str(key);
+                                    worst.key.assign(key);
                                     worst.ordinal = ordinal;
                                     worst.cluster = target_cluster;
                                     worst.sequence = sequence;
@@ -1510,14 +1602,14 @@ pub(super) async fn search_compact_pages_timed(
             if let Some(cached) = cache.compact_rerank_pages.get_ref(&rerank_key) {
                 for candidate in group {
                     let Some((record, inv_norm, prevalidated)) = cached
-                        .get_with_inv_norm(&candidate.key)
+                        .get_with_inv_norm(candidate.key.as_str())
                         .filter(|(record, _, _)| record.sequence == candidate.sequence)
                     else {
                         return Err(Error::Corrupt(
                             "compact candidate disagrees with canonical record".into(),
                         ));
                     };
-                    if has_overlay_records && overlay.records.contains_key(&candidate.key) {
+                    if has_overlay_records && overlay.records.contains_key(candidate.key.as_str()) {
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
                     }
                     if prevalidated {
@@ -1599,7 +1691,7 @@ pub(super) async fn search_compact_pages_timed(
                         .into_iter()
                         .map(|candidate| {
                             let Some((record, inv_norm, prevalidated)) = cached
-                                .get_with_inv_norm(&candidate.key)
+                                .get_with_inv_norm(candidate.key.as_str())
                                 .filter(|(record, _, _)| record.sequence == candidate.sequence)
                             else {
                                 return Err(Error::Corrupt(
@@ -1638,7 +1730,7 @@ pub(super) async fn search_compact_pages_timed(
                         .into_iter()
                         .map(|candidate| {
                             let record = page
-                                .select_record(&candidate.key, candidate.sequence)
+                                .select_record(candidate.key.as_str(), candidate.sequence)
                                 .ok_or_else(|| {
                                     Error::Corrupt(
                                         "compact candidate disagrees with canonical record".into(),
@@ -2454,7 +2546,7 @@ mod compact_candidate_tests {
     ) -> CompactCandidate {
         CompactCandidate {
             distance,
-            key: key.to_owned(),
+            key: CandidateKey::from_str(key),
             ordinal,
             cluster: CompactCandidate::from_cluster(cluster),
             sequence,
@@ -2463,6 +2555,12 @@ mod compact_candidate_tests {
 
     #[test]
     fn compact_candidate_layout_is_at_most_48_bytes_and_round_trips_cluster() {
+        assert_eq!(
+            size_of::<CandidateKey>(),
+            24,
+            "expected CandidateKey == 24 bytes, got {}",
+            size_of::<CandidateKey>()
+        );
         assert!(
             size_of::<CompactCandidate>() <= 48,
             "expected CompactCandidate <= 48 bytes, got {}",
@@ -2472,6 +2570,72 @@ mod compact_candidate_tests {
         for cluster in [None, Some(0), Some(1), Some(CLUSTER_NONE as usize - 1)] {
             let item = candidate(0.5, "doc", cluster, 7, 9);
             assert_eq!(item.cluster(), cluster);
+        }
+    }
+
+    #[test]
+    fn candidate_key_round_trips_and_assign_transitions() {
+        let k22 = "a".repeat(22);
+        let k23 = "b".repeat(23);
+        let utf8_inline = format!("{}ab", "🦀".repeat(5)); // 5 * 4 + 2 = 22 bytes
+        let utf8_heap = "🦀".repeat(6); // 24 bytes
+
+        for (raw, expect_inline) in [
+            ("", true),
+            ("x", true),
+            (k22.as_str(), true),
+            (k23.as_str(), false),
+            (utf8_inline.as_str(), true),
+            (utf8_heap.as_str(), false),
+        ] {
+            let key = CandidateKey::from_str(raw);
+            assert_eq!(matches!(key, CandidateKey::Inline { .. }), expect_inline);
+            assert_eq!(key.as_str(), raw);
+            let cloned = key.clone();
+            assert_eq!(cloned, key);
+            assert_eq!(cloned.as_str(), raw);
+            assert_eq!(key.into_string(), raw);
+        }
+
+        // Inline -> Inline (shrink and grow without leaking stale tail bytes)
+        let mut key = CandidateKey::from_str(&k22);
+        assert!(matches!(key, CandidateKey::Inline { .. }));
+        key.assign("short");
+        assert!(matches!(key, CandidateKey::Inline { .. }));
+        assert_eq!(key.as_str(), "short");
+        assert_eq!(key, CandidateKey::from_str("short"));
+        key.assign(&utf8_inline);
+        assert!(matches!(key, CandidateKey::Inline { .. }));
+        assert_eq!(key.as_str(), utf8_inline);
+        key.assign("");
+        assert!(matches!(key, CandidateKey::Inline { .. }));
+        assert_eq!(key.as_str(), "");
+
+        // Inline -> Heap
+        key.assign(&k23);
+        assert!(matches!(key, CandidateKey::Heap(_)));
+        assert_eq!(key.as_str(), k23);
+
+        // Heap -> Heap
+        key.assign(&utf8_heap);
+        assert!(matches!(key, CandidateKey::Heap(_)));
+        assert_eq!(key.as_str(), utf8_heap);
+
+        // Heap -> Inline
+        key.assign(&k22);
+        assert!(matches!(key, CandidateKey::Inline { .. }));
+        assert_eq!(key.as_str(), k22);
+        assert_eq!(key.clone().into_string(), k22);
+
+        // Ordering across Inline and Heap variants matches &str ordering
+        let ordered = ["", "a", "aa", &k22, &k23, &utf8_inline, &utf8_heap];
+        for (i, lhs_raw) in ordered.iter().enumerate() {
+            let lhs = CandidateKey::from_str(lhs_raw);
+            for (j, rhs_raw) in ordered.iter().enumerate() {
+                let rhs = CandidateKey::from_str(rhs_raw);
+                assert_eq!(lhs.cmp(&rhs), lhs_raw.cmp(rhs_raw), "pair ({i}, {j})");
+                assert_eq!(lhs == rhs, lhs_raw == rhs_raw, "eq ({i}, {j})");
+            }
         }
     }
 

@@ -2577,6 +2577,7 @@ dependencies = [
  "bytes",
  "futures",
  "object_store",
+ "parking_lot",
  "s3v-format",
  "s3v-objstore",
  "s3v-proto",

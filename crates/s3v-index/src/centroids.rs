@@ -121,21 +121,31 @@ fn hsum_f32_8(acc: [f32; 8], rem: f32) -> f32 {
 }
 
 #[inline]
+fn accum_tile_f32_8x2(
+    acc0: &mut [f32; 8],
+    acc1: &mut [f32; 8],
+    c_tile: &[[f32; 8]],
+    q_tile: &[[f32; 8]],
+) {
+    let (c_pairs, c_tail) = c_tile.as_chunks::<2>();
+    let (q_pairs, q_tail) = q_tile.as_chunks::<2>();
+    for ([c0, c1], [q0, q1]) in c_pairs.iter().zip(q_pairs) {
+        accum_f32_8(acc0, c0, q0);
+        accum_f32_8(acc1, c1, q1);
+    }
+    for (x, y) in c_tail.iter().zip(q_tail) {
+        accum_f32_8(acc0, x, y);
+    }
+}
+
+#[inline]
 fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (ac, a_rem) = a[..n].as_chunks::<8>();
     let (bc, b_rem) = b[..n].as_chunks::<8>();
-    let (ac_pairs, ac_tail) = ac.as_chunks::<2>();
-    let (bc_pairs, bc_tail) = bc.as_chunks::<2>();
     let mut acc0 = [0.0_f32; 8];
     let mut acc1 = [0.0_f32; 8];
-    for ([a0, a1], [b0, b1]) in ac_pairs.iter().zip(bc_pairs) {
-        accum_f32_8(&mut acc0, a0, b0);
-        accum_f32_8(&mut acc1, a1, b1);
-    }
-    for (x, y) in ac_tail.iter().zip(bc_tail) {
-        accum_f32_8(&mut acc0, x, y);
-    }
+    accum_tile_f32_8x2(&mut acc0, &mut acc1, ac, bc);
     let mut rem = 0.0_f32;
     for (&x, &y) in a_rem.iter().zip(b_rem) {
         rem = x.mul_add(y, rem);
@@ -152,29 +162,21 @@ fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f3
     let (c1c, c1_rem) = c1[..n].as_chunks::<8>();
     let (c2c, c2_rem) = c2[..n].as_chunks::<8>();
     let (c3c, c3_rem) = c3[..n].as_chunks::<8>();
-    // Tile across rows sequentially per L1-resident block of `q` so LLVM emits
-    // independent 256-bit `%ymm` FMA chains per row rather than cross-row `%xmm` shuffles.
-    const TILE_CHUNKS: usize = 32; // 256 floats = 1 KiB of `q` pinned in L1d
-    let mut a0 = [0.0_f32; 8];
-    let mut a1 = [0.0_f32; 8];
-    let mut a2 = [0.0_f32; 8];
-    let mut a3 = [0.0_f32; 8];
+    // Tile across rows sequentially per L1-resident block of `q` with dual accumulators
+    // per row so LLVM emits two independent 256-bit `%ymm` FMA chains per row.
+    const TILE_CHUNKS: usize = 64; // 512 floats = 2 KiB of `q` pinned in L1d
+    let (mut a00, mut a01) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let (mut a10, mut a11) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let (mut a20, mut a21) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let (mut a30, mut a31) = ([0.0_f32; 8], [0.0_f32; 8]);
     let mut start = 0usize;
     while start < qc.len() {
         let end = (start + TILE_CHUNKS).min(qc.len());
         let qt = &qc[start..end];
-        for (x, y) in c0c[start..end].iter().zip(qt) {
-            accum_f32_8(&mut a0, x, y);
-        }
-        for (x, y) in c1c[start..end].iter().zip(qt) {
-            accum_f32_8(&mut a1, x, y);
-        }
-        for (x, y) in c2c[start..end].iter().zip(qt) {
-            accum_f32_8(&mut a2, x, y);
-        }
-        for (x, y) in c3c[start..end].iter().zip(qt) {
-            accum_f32_8(&mut a3, x, y);
-        }
+        accum_tile_f32_8x2(&mut a00, &mut a01, &c0c[start..end], qt);
+        accum_tile_f32_8x2(&mut a10, &mut a11, &c1c[start..end], qt);
+        accum_tile_f32_8x2(&mut a20, &mut a21, &c2c[start..end], qt);
+        accum_tile_f32_8x2(&mut a30, &mut a31, &c3c[start..end], qt);
         start = end;
     }
     let (mut r0, mut r1, mut r2, mut r3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
@@ -187,10 +189,10 @@ fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f3
         r3 = v3.mul_add(qv, r3);
     }
     [
-        hsum_f32_8(a0, r0),
-        hsum_f32_8(a1, r1),
-        hsum_f32_8(a2, r2),
-        hsum_f32_8(a3, r3),
+        hsum_f32_8(core::array::from_fn(|l| a00[l] + a01[l]), r0),
+        hsum_f32_8(core::array::from_fn(|l| a10[l] + a11[l]), r1),
+        hsum_f32_8(core::array::from_fn(|l| a20[l] + a21[l]), r2),
+        hsum_f32_8(core::array::from_fn(|l| a30[l] + a31[l]), r3),
     ]
 }
 
@@ -831,5 +833,43 @@ mod tests {
             flat.squared_distances_for_coordinates(&[1e20_f64; 9])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dot_f32_4x8_matches_dot_f32_8_and_f64_across_tile_and_tail_boundaries() {
+        for dim in [
+            1_usize, 7, 8, 9, 15, 16, 17, 255, 256, 257, 512, 513, 520, 768, 771, 1536,
+        ] {
+            let q: Vec<f32> = (0..dim)
+                .map(|d| (((d * 13 + 5) % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let rows: Vec<Vec<f32>> = (0..4)
+                .map(|r| {
+                    (0..dim)
+                        .map(|d| (((r * 19 + d * 7 + 3) % 37) as f32 - 18.0) * 0.05)
+                        .collect()
+                })
+                .collect();
+            let got = dot_f32_4x8(&rows[0], &rows[1], &rows[2], &rows[3], &q);
+            for (r, row) in rows.iter().enumerate() {
+                let single = dot_f32_8(row, &q);
+                let expected: f64 = row
+                    .iter()
+                    .zip(&q)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let tol = expected.abs().max(1.0) * 1e-5;
+                assert!(
+                    (f64::from(got[r]) - expected).abs() <= tol,
+                    "dim={dim} row={r}: got={} expected={expected}",
+                    got[r]
+                );
+                assert!(
+                    (got[r] - single).abs() <= single.abs().max(1.0) * 1e-6,
+                    "dim={dim} row={r}: got={} single={single}",
+                    got[r]
+                );
+            }
+        }
     }
 }

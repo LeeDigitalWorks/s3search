@@ -619,7 +619,8 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         let levels = (1_u32 << BITS) - 1;
         let delta = span / f64::from(levels);
         let inv_delta = (levels as f32) / (span as f32);
-        if !inv_delta.is_finite() || delta == 0.0 {
+        let bias = (-v_min).mul_add(inv_delta, 0.5);
+        if inv_delta == 0.0 || !inv_delta.is_finite() || !bias.is_finite() || delta == 0.0 {
             return false;
         }
         const SWAR_MSB_PACK: u64 = 0x0102_0408_1020_4080_u64;
@@ -632,26 +633,29 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         for (word_idx, chunk) in full_chunks.iter().enumerate() {
             let mut q_bytes = [0_u8; 64];
             for (dst, &val) in q_bytes.iter_mut().zip(chunk) {
-                let mut z = (val - v_min) * inv_delta + 0.5;
-                z = if z >= 0.0 { z } else { 0.0 };
-                z = if z <= max_f { z } else { max_f };
+                let z = val.mul_add(inv_delta, bias);
+                let z = if z >= 0.0 { z } else { 0.0 };
+                let z = if z <= max_f { z } else { max_f };
                 let rounded = z + MAGIC;
                 let q_exact = (rounded.to_bits() & 0xff) - u32::from((rounded - MAGIC) > z);
                 *dst = q_exact as u8;
             }
             let (q8, _) = q_bytes.as_chunks::<8>();
             let lane_words: [u64; 8] = core::array::from_fn(|i| u64::from_le_bytes(q8[i]));
-            for ((plane, popcnt), p) in self
+            let mut word_planes = [0_u64; BITS];
+            for (sub_idx, &lanes) in lane_words.iter().enumerate() {
+                let shift = sub_idx * 8;
+                for (p, wp) in word_planes.iter_mut().enumerate() {
+                    let byte_bits = ((lanes >> p) & SWAR_LOW_BIT).wrapping_mul(SWAR_MSB_PACK) >> 56;
+                    *wp |= byte_bits << shift;
+                }
+            }
+            for ((plane, popcnt), wp) in self
                 .planes
                 .iter_mut()
                 .zip(self.plane_popcnt.iter_mut())
-                .zip(0..BITS)
+                .zip(word_planes)
             {
-                let mut wp = 0_u64;
-                for (sub_idx, &lanes) in lane_words.iter().enumerate() {
-                    let byte_bits = ((lanes >> p) & SWAR_LOW_BIT).wrapping_mul(SWAR_MSB_PACK) >> 56;
-                    wp |= byte_bits << (sub_idx * 8);
-                }
                 plane[word_idx] = wp;
                 *popcnt += wp.count_ones();
             }
@@ -660,7 +664,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
             let word_idx = full_chunks.len();
             let mut word_planes = [0_u64; BITS];
             for (bit_idx, &val) in tail_chunk.iter().enumerate() {
-                let q = (((val - v_min) * inv_delta + 0.5) as u32).min(levels);
+                let q = (val.mul_add(inv_delta, bias).max(0.0).min(max_f) as u32).min(levels);
                 for (p, wp) in word_planes.iter_mut().enumerate() {
                     *wp |= u64::from((q >> p) & 1) << bit_idx;
                 }
@@ -828,15 +832,47 @@ fn narrow_diff_slice_min_max(q_rot: &[f64], c_rot: &[f64], dst: &mut [f32]) -> O
     if n == 0 {
         return None;
     }
+    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
+    let (q_chunks, q_rem) = q_rot[..n].as_chunks::<8>();
+    let (c_chunks, c_rem) = c_rot[..n].as_chunks::<8>();
+    let mut min_v = [f32::INFINITY; 8];
+    let mut max_v = [f32::NEG_INFINITY; 8];
+    let mut nf_v = [0_u32; 8];
+    for ((out, q), c) in dst_chunks.iter_mut().zip(q_chunks).zip(c_chunks) {
+        for i in 0..8 {
+            let narrowed = (q[i] - c[i]) as f32;
+            out[i] = narrowed;
+            nf_v[i] |= (narrowed.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+            if narrowed < min_v[i] {
+                min_v[i] = narrowed;
+            }
+            if narrowed > max_v[i] {
+                max_v[i] = narrowed;
+            }
+        }
+    }
     let mut v_min = f32::INFINITY;
     let mut v_max = f32::NEG_INFINITY;
     let mut non_finite_mask = 0_u32;
-    for ((out, &qv), &cv) in dst[..n].iter_mut().zip(&q_rot[..n]).zip(&c_rot[..n]) {
+    for i in 0..8 {
+        if min_v[i] < v_min {
+            v_min = min_v[i];
+        }
+        if max_v[i] > v_max {
+            v_max = max_v[i];
+        }
+        non_finite_mask |= nf_v[i];
+    }
+    for ((out, &qv), &cv) in dst_rem.iter_mut().zip(q_rem).zip(c_rem) {
         let narrowed = (qv - cv) as f32;
-        non_finite_mask |= (narrowed.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-        v_min = v_min.min(narrowed);
-        v_max = v_max.max(narrowed);
         *out = narrowed;
+        non_finite_mask |= (narrowed.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+        if narrowed < v_min {
+            v_min = narrowed;
+        }
+        if narrowed > v_max {
+            v_max = narrowed;
+        }
     }
     if (non_finite_mask & 0x8000_0000) != 0 {
         return None;
@@ -850,15 +886,47 @@ fn diff_f32_slice_min_max(q_rot: &[f32], c_rot: &[f32], dst: &mut [f32]) -> Opti
     if n == 0 {
         return None;
     }
+    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
+    let (q_chunks, q_rem) = q_rot[..n].as_chunks::<8>();
+    let (c_chunks, c_rem) = c_rot[..n].as_chunks::<8>();
+    let mut min_v = [f32::INFINITY; 8];
+    let mut max_v = [f32::NEG_INFINITY; 8];
+    let mut nf_v = [0_u32; 8];
+    for ((out, q), c) in dst_chunks.iter_mut().zip(q_chunks).zip(c_chunks) {
+        for i in 0..8 {
+            let diff = q[i] - c[i];
+            out[i] = diff;
+            nf_v[i] |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+            if diff < min_v[i] {
+                min_v[i] = diff;
+            }
+            if diff > max_v[i] {
+                max_v[i] = diff;
+            }
+        }
+    }
     let mut v_min = f32::INFINITY;
     let mut v_max = f32::NEG_INFINITY;
     let mut non_finite_mask = 0_u32;
-    for ((out, &qv), &cv) in dst[..n].iter_mut().zip(&q_rot[..n]).zip(&c_rot[..n]) {
+    for i in 0..8 {
+        if min_v[i] < v_min {
+            v_min = min_v[i];
+        }
+        if max_v[i] > v_max {
+            v_max = max_v[i];
+        }
+        non_finite_mask |= nf_v[i];
+    }
+    for ((out, &qv), &cv) in dst_rem.iter_mut().zip(q_rem).zip(c_rem) {
         let diff = qv - cv;
-        non_finite_mask |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-        v_min = v_min.min(diff);
-        v_max = v_max.max(diff);
         *out = diff;
+        non_finite_mask |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+        if diff < v_min {
+            v_min = diff;
+        }
+        if diff > v_max {
+            v_max = diff;
+        }
     }
     if (non_finite_mask & 0x8000_0000) != 0 {
         return None;
@@ -1476,9 +1544,19 @@ mod tests {
             let levels = 15_u32;
             let delta = span / f64::from(levels);
             let inv_delta = (levels as f32) / (span as f32);
+            let bias = (-v_min).mul_add(inv_delta, 0.5);
+            let max_f = levels as f32;
+            let mut unfused_bin_diffs = 0_usize;
             for (wi, chunk) in vals.chunks(64).enumerate() {
                 for (bi, &val) in chunk.iter().enumerate() {
-                    let q = (((val - v_min) * inv_delta + 0.5) as u32).min(levels);
+                    let q = (val.mul_add(inv_delta, bias).max(0.0).min(max_f) as u32).min(levels);
+                    let q_unfused = (((val - v_min) * inv_delta + 0.5) as u32).min(levels);
+                    let bin_diff = q.abs_diff(q_unfused);
+                    assert!(
+                        bin_diff <= 1,
+                        "dim={padded_dim} wi={wi} bi={bi}: q={q} q_unfused={q_unfused}"
+                    );
+                    unfused_bin_diffs += bin_diff as usize;
                     for (p, plane) in planes[wi].iter_mut().enumerate() {
                         *plane |= u64::from((q >> p) & 1) << bi;
                     }
@@ -1493,6 +1571,10 @@ mod tests {
                 .map(|(p, &c)| ((1_u64 << p) as f64) * f64::from(c))
                 .sum();
             let c0 = -f64::from(v_min) * (padded_dim as f64) - delta * weighted;
+            assert!(
+                unfused_bin_diffs <= padded_dim / 64 + 2,
+                "dim={padded_dim}: excessive FMA boundary drift {unfused_bin_diffs}"
+            );
             Some(ScalarRef {
                 padded_dim,
                 words,
@@ -1807,5 +1889,149 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn bit_plane_tables_swar_pack_handles_all_bit_widths_and_non_finite_ranges() {
+        fn check_bits<const B: usize>() {
+            let levels = (1_u32 << B) - 1;
+            let max_f = levels as f32;
+            for padded_dim in [16_usize, 64, 256, 1024] {
+                let values: Vec<f32> = (0..padded_dim)
+                    .map(|i| (((i * 23 + 11) % 79) as f32 - 39.0) * 0.125)
+                    .collect();
+                let v_min = values.iter().copied().fold(f32::INFINITY, f32::min);
+                let v_max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut bp = BitPlaneTables::<B>::empty();
+                assert!(bp.fill_f32_slice_with_range(&values, v_min, v_max));
+
+                let span = f64::from(v_max) - f64::from(v_min);
+                let inv_delta = (levels as f32) / (span as f32);
+                let bias = (-v_min).mul_add(inv_delta, 0.5);
+                let words = padded_dim.div_ceil(64);
+                let mut ref_planes = vec![[0_u64; B]; words];
+                let mut ref_popcnt = [0_u32; B];
+                for (wi, chunk) in values.chunks(64).enumerate() {
+                    for (bi, &val) in chunk.iter().enumerate() {
+                        let q =
+                            (val.mul_add(inv_delta, bias).max(0.0).min(max_f) as u32).min(levels);
+                        for (p, plane) in ref_planes[wi].iter_mut().enumerate() {
+                            *plane |= u64::from((q >> p) & 1) << bi;
+                        }
+                    }
+                    for (cnt, &plane) in ref_popcnt.iter_mut().zip(&ref_planes[wi]) {
+                        *cnt += plane.count_ones();
+                    }
+                }
+                assert_eq!(bp.padded_dim, padded_dim);
+                assert_eq!(bp.words, words);
+                assert_eq!(bp.plane_popcnt, ref_popcnt, "B={B} dim={padded_dim}");
+                for (wi, ref_word) in ref_planes.iter().enumerate() {
+                    for (p, &ref_plane) in ref_word.iter().enumerate() {
+                        assert_eq!(
+                            bp.planes[p][wi], ref_plane,
+                            "B={B} dim={padded_dim} wi={wi} p={p}"
+                        );
+                    }
+                }
+            }
+        }
+
+        check_bits::<1>();
+        check_bits::<2>();
+        check_bits::<3>();
+        check_bits::<4>();
+        check_bits::<5>();
+        check_bits::<6>();
+        check_bits::<7>();
+        check_bits::<8>();
+
+        // Span overflowing f32::MAX yields inv_delta == 0.0 and fails closed (returns false).
+        let mut bp4 = BitPlaneTables::<4>::empty();
+        let mut wide = vec![0.0_f32; 64];
+        wide[0] = -2.0e38_f32;
+        wide[1] = 2.0e38_f32;
+        assert!(!bp4.fill_f32_slice_with_range(&wide, -2.0e38_f32, 2.0e38_f32));
+        assert!(!bp4.fill_f32_slice_with_range(&wide, f32::NAN, 1.0));
+
+        // Direct call with an out-of-range NaN coordinate clamps cleanly to 0 without exceeding `levels`.
+        let mut with_nan = vec![0.5_f32; 64];
+        with_nan[0] = -1.0_f32;
+        with_nan[1] = 1.0_f32;
+        with_nan[7] = f32::NAN;
+        assert!(bp4.fill_f32_slice_with_range(&with_nan, -1.0_f32, 1.0_f32));
+        assert_eq!(
+            (0..4)
+                .map(|p| ((bp4.planes[p][0] >> 7) & 1) << p)
+                .sum::<u64>(),
+            0
+        );
+    }
+
+    #[test]
+    fn diff_min_max_helpers_match_scalar_across_lengths_and_reject_non_finite() {
+        for n in [0_usize, 1, 7, 8, 9, 16, 768, 1024] {
+            let q64: Vec<f64> = (0..n).map(|i| ((i % 29) as f64 - 14.0) * 0.25).collect();
+            let c64: Vec<f64> = (0..n).map(|i| ((i % 17) as f64 - 8.0) * 0.5).collect();
+            let q32: Vec<f32> = q64.iter().map(|&v| v as f32).collect();
+            let c32: Vec<f32> = c64.iter().map(|&v| v as f32).collect();
+            let mut out64 = vec![0.0_f32; n];
+            let mut out32 = vec![0.0_f32; n];
+
+            let got64 = narrow_diff_slice_min_max(&q64, &c64, &mut out64);
+            let got32 = diff_f32_slice_min_max(&q32, &c32, &mut out32);
+
+            if n == 0 {
+                assert_eq!(got64, None);
+                assert_eq!(got32, None);
+                continue;
+            }
+
+            let expected: Vec<f32> = q64
+                .iter()
+                .zip(&c64)
+                .map(|(&q, &c)| (q - c) as f32)
+                .collect();
+            let exp_min = expected.iter().copied().fold(f32::INFINITY, f32::min);
+            let exp_max = expected.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(out64, expected, "n={n}");
+            assert_eq!(out32, expected, "n={n}");
+            assert_eq!(got64, Some((exp_min, exp_max)), "n={n}");
+            assert_eq!(got32, Some((exp_min, exp_max)), "n={n}");
+
+            // Identical vectors yield zero span and matching (0.0, 0.0).
+            let mut same32 = vec![-1.0_f32; n];
+            assert_eq!(
+                diff_f32_slice_min_max(&q32, &q32, &mut same32),
+                Some((0.0, 0.0)),
+                "identical n={n}"
+            );
+            assert!(same32.iter().all(|&v| v == 0.0));
+        }
+
+        // Reject +Inf, -Inf, and NaN in both AVX2-aligned (0..8) and remainder tail positions.
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for (len, bad_idx) in [(16_usize, 3_usize), (13_usize, 11_usize)] {
+                let mut q32 = vec![1.0_f32; len];
+                let c32 = vec![0.5_f32; len];
+                let mut dst32 = vec![0.0_f32; len];
+                q32[bad_idx] = bad;
+                assert_eq!(
+                    diff_f32_slice_min_max(&q32, &c32, &mut dst32),
+                    None,
+                    "f32 bad={bad} len={len} idx={bad_idx}"
+                );
+
+                let mut q64 = vec![1.0_f64; len];
+                let c64 = vec![0.5_f64; len];
+                let mut dst64 = vec![0.0_f32; len];
+                q64[bad_idx] = f64::from(bad);
+                assert_eq!(
+                    narrow_diff_slice_min_max(&q64, &c64, &mut dst64),
+                    None,
+                    "f64 bad={bad} len={len} idx={bad_idx}"
+                );
+            }
+        }
     }
 }

@@ -182,7 +182,7 @@ impl Default for EngineLimits {
     }
 }
 
-type DeferredFailures = std::sync::Mutex<lru::LruCache<IndexId, (JobToken, JobFailure)>>;
+type DeferredFailures = parking_lot::Mutex<lru::LruCache<IndexId, (JobToken, JobFailure)>>;
 
 pub struct Engine {
     deferred_failures: Option<DeferredFailures>,
@@ -212,13 +212,13 @@ pub struct Engine {
     bounded_wal_retirement: bool,
     delegated_maintenance: std::collections::BTreeSet<IndexId>,
     checkpoint_cache: Option<query::snapshot::SnapshotCache>,
-    eventual_snapshot_cache: Arc<std::sync::RwLock<EventualSnapshotCache>>,
+    eventual_snapshot_cache: Arc<parking_lot::RwLock<EventualSnapshotCache>>,
     eventual_snapshot_flights: EventualSnapshotFlights,
-    eventual_snapshot_bg_inflight: Arc<std::sync::Mutex<HashSet<IndexId>>>,
+    eventual_snapshot_bg_inflight: Arc<parking_lot::Mutex<HashSet<IndexId>>>,
     eventual_snapshot_bg_sem: Arc<Semaphore>,
     strong_snapshot_coalescer: LinearizableCoalescer<Snapshot>,
     strong_open_coalescer: LinearizableCoalescer<bool>,
-    wal_debt_first_seen: std::sync::Mutex<lru::LruCache<IndexId, (u64, tokio::time::Instant)>>,
+    wal_debt_first_seen: parking_lot::Mutex<lru::LruCache<IndexId, (u64, tokio::time::Instant)>>,
     ram_cache_enabled: bool,
     prewarm_on_publish: bool,
     prewarm_tracker: PrewarmLifecycle,
@@ -338,13 +338,15 @@ impl Engine {
             bounded_wal_retirement: false,
             delegated_maintenance: Default::default(),
             checkpoint_cache: None,
-            eventual_snapshot_cache: Arc::new(std::sync::RwLock::new(EventualSnapshotCache::new())),
-            eventual_snapshot_flights: std::sync::Mutex::new(HashMap::new()),
-            eventual_snapshot_bg_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            eventual_snapshot_cache: Arc::new(parking_lot::RwLock::new(
+                EventualSnapshotCache::new(),
+            )),
+            eventual_snapshot_flights: parking_lot::Mutex::new(HashMap::new()),
+            eventual_snapshot_bg_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             eventual_snapshot_bg_sem: Arc::new(Semaphore::new(EVENTUAL_SNAPSHOT_BG_CONCURRENCY)),
             strong_snapshot_coalescer: LinearizableCoalescer::default(),
             strong_open_coalescer: LinearizableCoalescer::default(),
-            wal_debt_first_seen: std::sync::Mutex::new(lru::LruCache::new(
+            wal_debt_first_seen: parking_lot::Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
                     .expect("wal debt cache entry cap must be non-zero"),
             )),

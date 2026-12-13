@@ -116,22 +116,19 @@ impl EventualSnapshotCache {
 }
 
 struct EventualBgRefreshGuard {
-    inflight: Arc<std::sync::Mutex<HashSet<IndexId>>>,
+    inflight: Arc<parking_lot::Mutex<HashSet<IndexId>>>,
     id: IndexId,
 }
 
 impl Drop for EventualBgRefreshGuard {
     fn drop(&mut self) {
-        let mut inflight = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inflight = self.inflight.lock();
         inflight.remove(&self.id);
     }
 }
 
 pub(super) type EventualSnapshotFlights =
-    std::sync::Mutex<HashMap<IndexId, Weak<OnceCell<(std::time::Instant, CachedSnapshot)>>>>;
+    parking_lot::Mutex<HashMap<IndexId, Weak<OnceCell<(std::time::Instant, CachedSnapshot)>>>>;
 
 struct PendingWave<T> {
     start_tx: watch::Sender<bool>,
@@ -394,10 +391,7 @@ impl Engine {
         } else {
             self.prewarm_tracker.invalidate_all();
             self.checkpoint_cache = None;
-            self.eventual_snapshot_cache
-                .write()
-                .expect("eventual snapshot cache lock")
-                .clear();
+            self.eventual_snapshot_cache.write().clear();
             self.ram_cache_enabled = false;
             #[cfg(feature = "lexical-search")]
             {
@@ -431,10 +425,7 @@ impl Engine {
         self.prewarm_tracker.invalidate_tenant(tenant);
         self.blobs.evict_tenant_cipher_cache(tenant);
         {
-            let mut flights = self
-                .eventual_snapshot_flights
-                .lock()
-                .expect("eventual snapshot flights lock");
+            let mut flights = self.eventual_snapshot_flights.lock();
             flights.retain(|id, _| id.tenant != tenant);
         }
         let mut evicted = self
@@ -444,7 +435,6 @@ impl Engine {
         evicted += self
             .eventual_snapshot_cache
             .write()
-            .expect("eventual snapshot cache lock")
             .retain_evict_tenant(tenant);
         if let Some(dir) = &self.lexical_cache_dir {
             crate::text::purge_tenant_lexical_cache(dir, tenant);
@@ -470,23 +460,14 @@ impl Engine {
         self.eviction_epochs.bump_tenant(&id.tenant);
         self.prewarm_tracker.invalidate_index(id);
         {
-            let mut flights = self
-                .eventual_snapshot_flights
-                .lock()
-                .expect("eventual snapshot flights lock");
+            let mut flights = self.eventual_snapshot_flights.lock();
             flights.remove(id);
         }
         let mut evicted = self
             .checkpoint_cache
             .as_ref()
             .map_or(0, |cache| cache.evict_index(id));
-        if self
-            .eventual_snapshot_cache
-            .write()
-            .expect("eventual snapshot cache lock")
-            .pop(id)
-            .is_some()
-        {
+        if self.eventual_snapshot_cache.write().pop(id).is_some() {
             evicted += 1;
         }
         #[cfg(feature = "lexical-search")]
@@ -859,15 +840,9 @@ impl Engine {
             cache.set_per_tenant_budget(per_tenant);
         }
         self.eviction_epochs.bump_all();
-        self.eventual_snapshot_flights
-            .lock()
-            .expect("eventual snapshot flights lock")
-            .clear();
+        self.eventual_snapshot_flights.lock().clear();
         self.checkpoint_cache = Some(cache);
-        self.eventual_snapshot_cache
-            .write()
-            .expect("eventual snapshot cache lock")
-            .clear();
+        self.eventual_snapshot_cache.write().clear();
         self.ram_cache_enabled = false;
         #[cfg(feature = "lexical-search")]
         {
@@ -1159,10 +1134,7 @@ impl Engine {
                 if self.ram_cache_enabled {
                     let max_age = Duration::from_millis(max_staleness_ms);
                     let hit = {
-                        let cache = self
-                            .eventual_snapshot_cache
-                            .read()
-                            .expect("eventual snapshot cache lock");
+                        let cache = self.eventual_snapshot_cache.read();
                         cache.get(id).and_then(|(fetched_at, snapshot)| {
                             let elapsed = fetched_at.elapsed();
                             (elapsed <= max_age).then(|| (elapsed, snapshot.clone()))
@@ -1175,10 +1147,7 @@ impl Engine {
                                 self.eventual_snapshot_bg_sem.clone().try_acquire_owned()
                         {
                             let inserted = {
-                                let mut inflight = self
-                                    .eventual_snapshot_bg_inflight
-                                    .lock()
-                                    .expect("eventual snapshot bg inflight lock");
+                                let mut inflight = self.eventual_snapshot_bg_inflight.lock();
                                 inflight.insert(id.clone())
                             };
                             if inserted {
@@ -1203,8 +1172,7 @@ impl Engine {
                                     .await
                                     {
                                         let fresh = CachedSnapshot::new(fresh);
-                                        let mut cache =
-                                            cache.write().expect("eventual snapshot cache lock");
+                                        let mut cache = cache.write();
                                         if eviction_epochs.epoch_of(&id.tenant) == fill_epoch
                                             && cache.peek(&id).is_none_or(|(_, existing)| {
                                                 fresh.cursor >= existing.cursor
@@ -1223,10 +1191,7 @@ impl Engine {
                     }
                 }
                 let flight = {
-                    let mut flights = self
-                        .eventual_snapshot_flights
-                        .lock()
-                        .expect("eventual snapshot flights lock");
+                    let mut flights = self.eventual_snapshot_flights.lock();
                     flights.retain(|_, weak| weak.strong_count() != 0);
                     let entry = flights.entry(id.clone()).or_default();
                     if let Some(flight) = entry.upgrade() {
@@ -1250,10 +1215,7 @@ impl Engine {
                         let fetched_at = std::time::Instant::now();
                         let snapshot = CachedSnapshot::new(snapshot);
                         if self.ram_cache_enabled {
-                            let mut cache = self
-                                .eventual_snapshot_cache
-                                .write()
-                                .expect("eventual snapshot cache lock");
+                            let mut cache = self.eventual_snapshot_cache.write();
                             let epoch_current =
                                 self.eviction_epochs.epoch_of(&id.tenant) == fill_epoch;
                             let should_store = epoch_current
@@ -1274,7 +1236,7 @@ impl Engine {
     }
 
     pub(super) fn observe_wal_debt_age(&self, id: &IndexId, indexed: u64, lag: u64) -> Duration {
-        let mut debt = self.wal_debt_first_seen.lock().expect("wal debt age lock");
+        let mut debt = self.wal_debt_first_seen.lock();
         if lag == 0 {
             debt.pop(id);
             return Duration::ZERO;

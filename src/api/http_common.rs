@@ -387,10 +387,40 @@ pub(in crate::api) fn resolver_unavailable(
     )
 }
 
-pub(in crate::api) fn validate_and_collect_headers(
-    parts: &Parts,
+pub(in crate::api) struct ValidatedHeaders<'a> {
+    headers: &'a axum::http::HeaderMap,
+    extra_host: Option<&'a str>,
+}
+
+impl<'a> ValidatedHeaders<'a> {
+    pub(in crate::api) fn headers(&self) -> &'a axum::http::HeaderMap {
+        self.headers
+    }
+
+    pub(in crate::api) fn extra_host(&self) -> Option<&'a str> {
+        self.extra_host
+    }
+
+    pub(in crate::api) fn to_owned_pairs(&self) -> Vec<(String, String)> {
+        let mut headers =
+            Vec::with_capacity(self.headers.len() + usize::from(self.extra_host.is_some()));
+        for (name, value) in self.headers.iter() {
+            headers.push((
+                name.as_str().to_owned(),
+                value.to_str().expect("validated header value").to_owned(),
+            ));
+        }
+        if let Some(host) = self.extra_host {
+            headers.push(("host".to_owned(), host.to_owned()));
+        }
+        headers
+    }
+}
+
+pub(in crate::api) fn validate_request_headers<'a>(
+    parts: &'a Parts,
     request_id: &str,
-) -> std::result::Result<Vec<(String, String)>, Box<Response<Body>>> {
+) -> std::result::Result<ValidatedHeaders<'a>, Box<Response<Body>>> {
     let authority = if parts.version == Version::HTTP_2 {
         match (parts.uri.scheme(), parts.uri.authority()) {
             (Some(scheme), Some(authority))
@@ -421,10 +451,7 @@ pub(in crate::api) fn validate_and_collect_headers(
         None
     };
 
-    let has_host_header = parts
-        .headers
-        .iter()
-        .any(|(name, _)| name.as_str().eq_ignore_ascii_case("host"));
+    let has_host_header = parts.headers.contains_key(axum::http::header::HOST);
     let extra_host = authority.filter(|_| !has_host_header);
     let header_count = parts.headers.len() + usize::from(extra_host.is_some());
     let header_bytes = parts
@@ -448,44 +475,49 @@ pub(in crate::api) fn validate_and_collect_headers(
         )));
     }
 
-    let Some(mut headers) = parts
-        .headers
-        .iter()
-        .map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_owned(), value.to_owned()))
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    if parts.headers.values().any(|value| value.to_str().is_err()) {
         return Err(Box::new(failure_with_id(
             400,
             "ValidationException",
             "invalid header encoding",
             request_id,
         )));
-    };
+    }
 
-    if let Some(authority) = authority {
-        if has_host_header {
-            let mismatch = headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("host") && !value.eq_ignore_ascii_case(authority)
+    if let Some(authority) = authority
+        && has_host_header
+    {
+        let mismatch = parts
+            .headers
+            .get_all(axum::http::header::HOST)
+            .iter()
+            .any(|value| {
+                !value
+                    .to_str()
+                    .expect("validated header value")
+                    .eq_ignore_ascii_case(authority)
             });
-            if mismatch {
-                return Err(Box::new(failure_with_id(
-                    403,
-                    "AccessDeniedException",
-                    "request authentication denied",
-                    request_id,
-                )));
-            }
-        } else {
-            headers.push(("host".to_owned(), authority.to_owned()));
+        if mismatch {
+            return Err(Box::new(failure_with_id(
+                403,
+                "AccessDeniedException",
+                "request authentication denied",
+                request_id,
+            )));
         }
     }
 
-    Ok(headers)
+    Ok(ValidatedHeaders {
+        headers: &parts.headers,
+        extra_host,
+    })
+}
+
+pub(in crate::api) fn validate_and_collect_headers(
+    parts: &Parts,
+    request_id: &str,
+) -> std::result::Result<Vec<(String, String)>, Box<Response<Body>>> {
+    validate_request_headers(parts, request_id).map(|validated| validated.to_owned_pairs())
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -811,12 +811,7 @@ impl SigV4Verifier {
         &self,
         headers: &[(String, String)],
     ) -> Result<Authenticated, AuthError> {
-        let now_unix_seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-            .ok_or(AuthError::Expired)?;
-        self.verify_native_bearer_at(headers, now_unix_seconds)
+        self.verify_native_bearer_at(headers, current_unix_seconds()?)
     }
     pub fn verify_native_bearer_at(
         &self,
@@ -832,7 +827,42 @@ impl SigV4Verifier {
         if authorization.len() < 7 || !authorization[..7].eq_ignore_ascii_case("bearer ") {
             return Err(AuthError::Unauthenticated);
         }
-        let presented = Zeroizing::new(authorization[7..].to_owned());
+        self.verify_bearer_token(&authorization[7..], now_unix_seconds)
+    }
+    pub fn verify_native_bearer_headers(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Authenticated, AuthError> {
+        self.verify_native_bearer_headers_at(headers, current_unix_seconds()?)
+    }
+    pub fn verify_native_bearer_headers_at(
+        &self,
+        headers: &axum::http::HeaderMap,
+        now_unix_seconds: i64,
+    ) -> Result<Authenticated, AuthError> {
+        self.verify_native_bearer_headers_with_extra_host_at(headers, None, now_unix_seconds)
+    }
+    pub(in crate::api) fn verify_native_bearer_headers_with_extra_host_at(
+        &self,
+        headers: &axum::http::HeaderMap,
+        extra_host: Option<&str>,
+        now_unix_seconds: i64,
+    ) -> Result<Authenticated, AuthError> {
+        let raw_auth = validate_and_extract_authorization_header_map(headers, extra_host)?
+            .ok_or(AuthError::Unauthenticated)?;
+        let mut parts = raw_auth.split_ascii_whitespace();
+        let scheme = parts.next().ok_or(AuthError::Unauthenticated)?;
+        let presented = parts.next().ok_or(AuthError::Unauthenticated)?;
+        if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() {
+            return Err(AuthError::Unauthenticated);
+        }
+        self.verify_bearer_token(presented, now_unix_seconds)
+    }
+    fn verify_bearer_token(
+        &self,
+        presented: &str,
+        now_unix_seconds: i64,
+    ) -> Result<Authenticated, AuthError> {
         if !(16..=512).contains(&presented.len())
             || !presented.bytes().all(|b| (33..=126).contains(&b))
         {
@@ -847,14 +877,14 @@ impl SigV4Verifier {
             return Err(AuthError::Unauthenticated);
         }
         let (key_id, secret) =
-            split_structured_bearer(&presented).ok_or(AuthError::Unauthenticated)?;
+            split_structured_bearer(presented).ok_or(AuthError::Unauthenticated)?;
         let (candidate, secret) = match roster.by_id.get(key_id) {
             Some(entry) => (entry, secret),
             None => {
                 // Control-plane minted keys use `k_<12hex>` IDs containing one `_`
                 // paired with an underscore-free secret (`s3s_live_k_<12hex>_<secret>`).
                 let (alt_id, alt_secret) =
-                    split_structured_bearer_last(&presented).ok_or(AuthError::Unauthenticated)?;
+                    split_structured_bearer_last(presented).ok_or(AuthError::Unauthenticated)?;
                 let entry = roster.by_id.get(alt_id).ok_or(AuthError::Unauthenticated)?;
                 (entry, alt_secret)
             }
@@ -1350,12 +1380,81 @@ fn parse_authorization(value: &str) -> Result<Authorization<'_>, AuthError> {
             .ok_or(AuthError::Malformed)?,
     })
 }
+fn current_unix_seconds() -> Result<i64, AuthError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or(AuthError::Expired)
+}
 fn header_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+fn validate_and_extract_authorization_header_map<'a>(
+    headers: &'a axum::http::HeaderMap,
+    extra_host: Option<&str>,
+) -> Result<Option<&'a str>, AuthError> {
+    let header_count = headers.len() + usize::from(extra_host.is_some());
+    if header_count > MAX_HEADERS {
+        return Err(AuthError::TooLarge);
+    }
+    let has_duplicates = headers.keys_len() != headers.len();
+    let mut seen = [""; MAX_HEADERS];
+    let mut size = 0usize;
+    let mut auth_raw: Option<&'a str> = None;
+    for (i, (name, value)) in headers.iter().enumerate() {
+        let name_str = name.as_str();
+        let value_bytes = value.as_bytes();
+        size = size
+            .checked_add(name_str.len())
+            .and_then(|n| n.checked_add(value_bytes.len()))
+            .ok_or(AuthError::TooLarge)?;
+        if size > MAX_HEADER_BYTES || value_bytes.len() > 4096 {
+            return Err(AuthError::TooLarge);
+        }
+        let Ok(value_str) = value.to_str() else {
+            return Err(AuthError::Malformed);
+        };
+        if !header_name(name_str)
+            || value_bytes
+                .iter()
+                .any(|&b| !(32..=126).contains(&b) && b != b'\t')
+        {
+            return Err(AuthError::Malformed);
+        }
+        if has_duplicates {
+            if seen[..i]
+                .iter()
+                .any(|prev| prev.eq_ignore_ascii_case(name_str))
+            {
+                return Err(AuthError::Malformed);
+            }
+            seen[i] = name_str;
+        }
+        if name_str.eq_ignore_ascii_case("authorization") {
+            auth_raw = Some(value_str);
+        }
+    }
+    if let Some(host) = extra_host {
+        size = size
+            .checked_add("host".len())
+            .and_then(|n| n.checked_add(host.len()))
+            .ok_or(AuthError::TooLarge)?;
+        if size > MAX_HEADER_BYTES || host.len() > 4096 {
+            return Err(AuthError::TooLarge);
+        }
+        if host.bytes().any(|b| !(32..=126).contains(&b) && b != b'\t') {
+            return Err(AuthError::Malformed);
+        }
+        if headers.contains_key(axum::http::header::HOST) {
+            return Err(AuthError::Malformed);
+        }
+    }
+    Ok(auth_raw)
 }
 fn validate_and_extract_authorization(
     input: &[(String, String)],
@@ -1796,6 +1895,204 @@ mod bearer_header_tests {
                 .verify_native_bearer_at(&too_many, 1_700_000_000)
                 .err(),
             Some(AuthError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn verify_native_bearer_headers_matches_pair_auth_and_rejects_invalid_headers() {
+        use axum::http::{HeaderMap, HeaderName, HeaderValue};
+
+        let token = "s3s_live_kid1_secretvalue123456";
+        let sigv4_secret = "0123456789abcdef0123456789abcdef";
+        let verifier = SigV4Verifier::new(
+            "us-west-2".into(),
+            vec![LocalCredential {
+                access_key: "ak-test".into(),
+                secret_key: sigv4_secret.into(),
+                tenant: "tenant-a".into(),
+            }],
+        )
+        .unwrap()
+        .with_bearer_credentials(vec![BearerCredential::new(
+            "kid1".into(),
+            token.into(),
+            "tenant-a".into(),
+        )])
+        .unwrap();
+
+        let build_map = |pairs: &[(&str, &[u8])]| {
+            let mut map = HeaderMap::new();
+            for (k, v) in pairs {
+                let name = HeaderName::from_bytes(k.as_bytes()).unwrap();
+                let val = HeaderValue::from_bytes(v).unwrap();
+                map.append(name, val);
+            }
+            map
+        };
+        let to_string_pairs = |map: &HeaderMap| -> Vec<(String, String)> {
+            map.iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+                .collect()
+        };
+
+        let parity_cases: Vec<(&str, HeaderMap, Result<(), AuthError>)> = vec![
+            (
+                "mixed_case_and_whitespace",
+                build_map(&[
+                    ("Host", b"localhost"),
+                    (
+                        "AuThOrIzAtIoN",
+                        format!("  \t bearer   {token} \t ").as_bytes(),
+                    ),
+                ]),
+                Ok(()),
+            ),
+            (
+                "missing_authorization",
+                build_map(&[("Host", b"localhost")]),
+                Err(AuthError::Unauthenticated),
+            ),
+            (
+                "duplicate_other_header",
+                build_map(&[
+                    ("X-Custom", b"one"),
+                    ("x-custom", b"two"),
+                    ("Authorization", format!("Bearer {token}").as_bytes()),
+                ]),
+                Err(AuthError::Malformed),
+            ),
+            (
+                "duplicate_authorization",
+                build_map(&[
+                    ("Authorization", format!("Bearer {token}").as_bytes()),
+                    ("authorization", format!("Bearer {token}").as_bytes()),
+                ]),
+                Err(AuthError::Malformed),
+            ),
+            (
+                "extra_bearer_tokens_rejected",
+                build_map(&[("Authorization", format!("Bearer {token} extra").as_bytes())]),
+                Err(AuthError::Unauthenticated),
+            ),
+            (
+                "oversized_single_value",
+                build_map(&[
+                    ("X-Big", "a".repeat(4097).as_bytes()),
+                    ("Authorization", format!("Bearer {token}").as_bytes()),
+                ]),
+                Err(AuthError::TooLarge),
+            ),
+            (
+                "oversized_total_headers",
+                build_map(&[
+                    ("X-1", "a".repeat(4096).as_bytes()),
+                    ("X-2", "b".repeat(4096).as_bytes()),
+                    ("X-3", "c".repeat(4096).as_bytes()),
+                    ("X-4", "d".repeat(4096).as_bytes()),
+                    ("Authorization", format!("Bearer {token}").as_bytes()),
+                ]),
+                Err(AuthError::TooLarge),
+            ),
+            (
+                "duplicate_before_oversized_preserves_malformed_order",
+                build_map(&[
+                    ("X-Dup", b"a"),
+                    ("x-dup", b"b"),
+                    ("X-Big", "c".repeat(4097).as_bytes()),
+                ]),
+                Err(AuthError::Malformed),
+            ),
+            (
+                "oversized_before_duplicate_preserves_too_large_order",
+                build_map(&[
+                    ("X-Big", "c".repeat(4097).as_bytes()),
+                    ("X-Dup", b"a"),
+                    ("x-dup", b"b"),
+                ]),
+                Err(AuthError::TooLarge),
+            ),
+        ];
+
+        for (name, map, expected) in &parity_cases {
+            let pairs = to_string_pairs(map);
+            let pair_res = verifier.verify_native_bearer_at(&pairs, 1_700_000_000);
+            let map_res = verifier.verify_native_bearer_headers_at(map, 1_700_000_000);
+            match expected {
+                Ok(()) => {
+                    let a = pair_res.unwrap_or_else(|e| panic!("case {name} pair: {e:?}"));
+                    let b = map_res.unwrap_or_else(|e| panic!("case {name} map: {e:?}"));
+                    assert_eq!(a.tenant, b.tenant, "case {name}");
+                    assert_eq!(a.access_key, b.access_key, "case {name}");
+                    assert_eq!(a.scope, b.scope, "case {name}");
+                }
+                Err(err) => {
+                    assert_eq!(pair_res.err(), Some(*err), "case {name}: pair error");
+                    assert_eq!(map_res.err(), Some(*err), "case {name}: map error");
+                }
+            }
+        }
+
+        // Non-UTF-8 / obs-text header values in HeaderMap must be rejected as Malformed.
+        let bad_bytes_map = build_map(&[
+            ("X-Obs", b"ok\x80nope"),
+            ("Authorization", format!("Bearer {token}").as_bytes()),
+        ]);
+        assert_eq!(
+            verifier
+                .verify_native_bearer_headers_at(&bad_bytes_map, 1_700_000_000)
+                .err(),
+            Some(AuthError::Malformed)
+        );
+        let bad_auth_map = build_map(&[("Authorization", b"Bearer \xff\xfe\xfd")]);
+        assert_eq!(
+            verifier
+                .verify_native_bearer_headers_at(&bad_auth_map, 1_700_000_000)
+                .err(),
+            Some(AuthError::Malformed)
+        );
+
+        // MAX_HEADERS and extra_host limits.
+        let mut at_limit = HeaderMap::new();
+        at_limit.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        for i in 1..MAX_HEADERS {
+            at_limit.insert(
+                HeaderName::from_bytes(format!("x-h-{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("v"),
+            );
+        }
+        assert!(
+            verifier
+                .verify_native_bearer_headers_with_extra_host_at(&at_limit, None, 1_700_000_000)
+                .is_ok()
+        );
+        assert_eq!(
+            verifier
+                .verify_native_bearer_headers_with_extra_host_at(
+                    &at_limit,
+                    Some("example.com"),
+                    1_700_000_000
+                )
+                .err(),
+            Some(AuthError::TooLarge)
+        );
+
+        // SigV4 header is rejected by bearer verifier so callers can fall back to SigV4.
+        let sigv4_map = build_map(&[
+            ("Host", b"localhost"),
+            ("X-Amz-Date", b"20231114T221320Z"),
+            (
+                "Authorization",
+                b"AWS4-HMAC-SHA256 Credential=ak-test/20231114/us-west-2/s3search/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ]);
+        assert_eq!(
+            verifier
+                .verify_native_bearer_headers_at(&sigv4_map, 1_700_000_000)
+                .err(),
+            Some(AuthError::Unauthenticated)
         );
     }
 }

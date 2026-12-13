@@ -78,7 +78,7 @@ async fn dedicated_background_cpu_budget_isolates_checkpoint_builds_and_startup_
 
 #[tokio::test]
 async fn prewarm_uses_background_cpu_and_indexing_visit_io_owner_and_cancels_on_invalidation() {
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
     use tokio::sync::Notify;
 
     struct IoSpyBlobStore {
@@ -96,10 +96,7 @@ async fn prewarm_uses_background_cpu_and_indexing_visit_io_owner_and_cancels_on_
         }
 
         async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
-            self.owners
-                .lock()
-                .unwrap()
-                .push(s3v_objstore::current_io_owner());
+            self.owners.lock().push(s3v_objstore::current_io_owner());
             if self
                 .pause_key_substr
                 .is_some_and(|sub| reference.key.contains(sub))
@@ -207,7 +204,7 @@ async fn prewarm_uses_background_cpu_and_indexing_visit_io_owner_and_cancels_on_
     )
     .await;
     assert!(warmed);
-    let owners = spy_blobs.owners.lock().unwrap().clone();
+    let owners = spy_blobs.owners.lock().clone();
     assert!(!owners.is_empty());
     assert!(
         owners
@@ -243,11 +240,11 @@ async fn prewarm_uses_background_cpu_and_indexing_visit_io_owner_and_cancels_on_
         bg_publish_engine.maybe_prewarm_published(&id, &schema, &manifest);
     })
     .await;
-    while blocking_blobs.owners.lock().unwrap().is_empty() {
+    while blocking_blobs.owners.lock().is_empty() {
         tokio::task::yield_now().await;
     }
     assert_eq!(bg_publish_engine.prewarm_tracker.active_count(), 1);
-    let owners = blocking_blobs.owners.lock().unwrap().clone();
+    let owners = blocking_blobs.owners.lock().clone();
     assert!(
         owners
             .iter()
@@ -405,7 +402,7 @@ async fn upsert_single_doc(
 }
 
 fn backdate_eventual_cache(engine: &Engine, id: &IndexId, age: Duration) {
-    let mut cache = engine.eventual_snapshot_cache.write().unwrap();
+    let mut cache = engine.eventual_snapshot_cache.write();
     let (_, existing) = cache.peek(id).unwrap().clone();
     cache.put(id.clone(), (std::time::Instant::now() - age, existing));
 }
@@ -490,7 +487,6 @@ async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_mono
     while engine
         .eventual_snapshot_flights
         .lock()
-        .unwrap()
         .get(&id)
         .and_then(std::sync::Weak::upgrade)
         .is_none_or(|flight| Arc::strong_count(&flight) < 5)
@@ -511,7 +507,7 @@ async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_mono
     metadata.forced_cursor.store(5, Ordering::SeqCst);
     metadata.pause_snapshot.store(true, Ordering::SeqCst);
     {
-        let mut cache = engine.eventual_snapshot_cache.write().unwrap();
+        let mut cache = engine.eventual_snapshot_cache.write();
         let (_, existing) = cache.peek(&id).unwrap().clone();
         cache.put(
             id.clone(),
@@ -541,7 +537,7 @@ async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_mono
         tokio::task::yield_now().await;
     }
     {
-        let mut cache = engine.eventual_snapshot_cache.write().unwrap();
+        let mut cache = engine.eventual_snapshot_cache.write();
         let mut newer = cache.peek(&id).unwrap().1.clone();
         newer.cursor = 9;
         cache.put(id.clone(), (std::time::Instant::now(), newer));
@@ -623,11 +619,7 @@ async fn eventual_snapshot_soft_refresh_updates_cache_in_background_at_half_ttl(
 
     wait_within_deadline("background soft refresh completes", || {
         metadata.snapshot_calls.load(Ordering::SeqCst) == 2
-            && engine
-                .eventual_snapshot_bg_inflight
-                .lock()
-                .unwrap()
-                .is_empty()
+            && engine.eventual_snapshot_bg_inflight.lock().is_empty()
     })
     .await;
 
@@ -702,22 +694,12 @@ async fn eventual_snapshot_soft_refresh_coalesces_concurrent_triggers() {
     })
     .await;
     assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
-    assert!(
-        engine
-            .eventual_snapshot_bg_inflight
-            .lock()
-            .unwrap()
-            .contains(&id)
-    );
+    assert!(engine.eventual_snapshot_bg_inflight.lock().contains(&id));
 
     metadata.pause_snapshot.store(false, Ordering::SeqCst);
     metadata.snapshot_release.notify_waiters();
     wait_within_deadline("coalesced background soft refresh completes", || {
-        engine
-            .eventual_snapshot_bg_inflight
-            .lock()
-            .unwrap()
-            .is_empty()
+        engine.eventual_snapshot_bg_inflight.lock().is_empty()
     })
     .await;
     assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
@@ -783,20 +765,16 @@ async fn eventual_snapshot_soft_refresh_discarded_after_tenant_or_index_eviction
     .await;
 
     engine.evict_tenant_cache(&id.tenant);
-    assert_eq!(engine.eventual_snapshot_cache.read().unwrap().len(), 0);
+    assert_eq!(engine.eventual_snapshot_cache.read().len(), 0);
 
     metadata.pause_snapshot.store(false, Ordering::SeqCst);
     metadata.snapshot_release.notify_waiters();
     wait_within_deadline("bg refresh finishes after tenant eviction", || {
-        engine
-            .eventual_snapshot_bg_inflight
-            .lock()
-            .unwrap()
-            .is_empty()
+        engine.eventual_snapshot_bg_inflight.lock().is_empty()
     })
     .await;
     assert_eq!(
-        engine.eventual_snapshot_cache.read().unwrap().len(),
+        engine.eventual_snapshot_cache.read().len(),
         0,
         "in-flight SWR must not repopulate cache after evict_tenant_cache"
     );
@@ -840,32 +818,16 @@ async fn eventual_snapshot_soft_refresh_discarded_after_tenant_or_index_eviction
     .await;
 
     engine.evict_index_cache(&id);
-    assert!(
-        engine
-            .eventual_snapshot_cache
-            .read()
-            .unwrap()
-            .peek(&id)
-            .is_none()
-    );
+    assert!(engine.eventual_snapshot_cache.read().peek(&id).is_none());
 
     metadata.pause_snapshot.store(false, Ordering::SeqCst);
     metadata.snapshot_release.notify_waiters();
     wait_within_deadline("bg refresh finishes after index eviction", || {
-        engine
-            .eventual_snapshot_bg_inflight
-            .lock()
-            .unwrap()
-            .is_empty()
+        engine.eventual_snapshot_bg_inflight.lock().is_empty()
     })
     .await;
     assert!(
-        engine
-            .eventual_snapshot_cache
-            .read()
-            .unwrap()
-            .peek(&id)
-            .is_none(),
+        engine.eventual_snapshot_cache.read().peek(&id).is_none(),
         "in-flight SWR must not repopulate cache after evict_index_cache"
     );
 }
@@ -915,7 +877,7 @@ async fn eventual_snapshot_soft_refresh_never_regresses_newer_cursor() {
     .await;
 
     {
-        let mut cache = engine.eventual_snapshot_cache.write().unwrap();
+        let mut cache = engine.eventual_snapshot_cache.write();
         let mut newer = cache.peek(&id).unwrap().1.clone();
         newer.cursor = 9;
         cache.put(id.clone(), (std::time::Instant::now(), newer));
@@ -924,11 +886,7 @@ async fn eventual_snapshot_soft_refresh_never_regresses_newer_cursor() {
     metadata.pause_snapshot.store(false, Ordering::SeqCst);
     metadata.snapshot_release.notify_waiters();
     wait_within_deadline("stale bg refresh completes", || {
-        engine
-            .eventual_snapshot_bg_inflight
-            .lock()
-            .unwrap()
-            .is_empty()
+        engine.eventual_snapshot_bg_inflight.lock().is_empty()
     })
     .await;
 
@@ -1188,11 +1146,7 @@ async fn eviction_epoch_fence_blocks_stale_eventual_and_lexical_cache_fills() {
     metadata.snapshot_release.notify_waiters();
     assert!(inflight_eventual.await.unwrap().is_ok());
     assert_eq!(
-        eventual_engine
-            .eventual_snapshot_cache
-            .read()
-            .unwrap()
-            .len(),
+        eventual_engine.eventual_snapshot_cache.read().len(),
         0,
         "stale pre-eviction eventual read must not populate eventual_snapshot_cache"
     );
@@ -1208,14 +1162,7 @@ async fn eviction_epoch_fence_blocks_stale_eventual_and_lexical_cache_fills() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        eventual_engine
-            .eventual_snapshot_cache
-            .read()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(eventual_engine.eventual_snapshot_cache.read().len(), 1);
 
     // 2. Pre-eviction in-flight lexical load cannot repopulate TextIndexCache,
     //    BaseTextIndexCache, or staged disk directory after evict_tenant_cache.

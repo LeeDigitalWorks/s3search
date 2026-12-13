@@ -118,8 +118,22 @@ impl<'a> MembershipChecks<'a> {
 }
 
 #[derive(Default)]
+pub(in super::super) struct ProofEntriesLock(parking_lot::Mutex<ProofEntries>);
+
+impl ProofEntriesLock {
+    /// Compatibility shim for callers in `slots::tests` that invoke `.lock().unwrap()`.
+    #[cfg(test)]
+    pub(super) fn lock(
+        &self,
+    ) -> std::result::Result<parking_lot::MutexGuard<'_, ProofEntries>, std::convert::Infallible>
+    {
+        Ok(self.0.lock())
+    }
+}
+
+#[derive(Default)]
 pub(in super::super) struct CompactionProofs {
-    pub(super) entries: std::sync::Mutex<ProofEntries>,
+    pub(super) entries: ProofEntriesLock,
     pub(super) next_visit: std::sync::atomic::AtomicU64,
 }
 
@@ -138,8 +152,8 @@ impl CompactionProofs {
         cut: &SlotCutIdentity,
     ) -> Option<u64> {
         self.entries
+            .0
             .lock()
-            .expect("compaction proofs")
             .by_slot
             .get(&(plan.header.index.clone(), plan.token.first_sequence))
             .filter(|proof| {
@@ -159,7 +173,7 @@ impl CompactionProofs {
         slot: &ObjectRef,
         cut: &SlotCutIdentity,
     ) {
-        let mut proofs = self.entries.lock().expect("compaction proofs");
+        let mut proofs = self.entries.0.lock();
         // Only a process-local optimization. Mutable receipt and exact plan are
         // checked on every visit, including index/owner/epoch in the plan header.
         let key = (plan.header.index.clone(), plan.token.first_sequence);

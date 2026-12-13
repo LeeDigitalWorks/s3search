@@ -16,7 +16,7 @@ use crate::{
             DEFAULT_WAITING_QUERIES, HttpAdmission, HttpBind, HttpLimits, MAX_BODY_BYTES,
             REQUEST_DEADLINE, WireResponse, auth_clock_now, await_with_request_deadline,
             failure_with_id, observe_traced_dispatch, read_bounded_body, request_timeout_response,
-            resolve_credential, resolve_serving_context, validate_and_collect_headers, wire_error,
+            resolve_credential, resolve_serving_context, validate_request_headers, wire_error,
             wire_response,
         },
         memory::{
@@ -283,7 +283,7 @@ async fn dispatch_inner(
             .path()
             .strip_prefix('/')
             .unwrap_or(parts.uri.path());
-        let headers = match validate_and_collect_headers(&parts, &request_id) {
+        let validated_headers = match validate_request_headers(&parts, &request_id) {
             Ok(headers) => headers,
             Err(response) => return *response,
         };
@@ -321,58 +321,69 @@ async fn dispatch_inner(
             .path_and_query()
             .map_or("/", |target| target.as_str());
         let mut cold = state.admission.cold();
-        let auth_headers: Vec<&str> = headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.as_str())
-            .collect();
-        let authenticated = if auth_headers.is_empty() {
-            return unauthorized_bearer(&request_id);
-        } else if auth_headers.len() == 1 && is_bearer_authorization(auth_headers[0]) {
-            let Ok(authenticated) = state.verifier.verify_native_bearer_at(&headers, now) else {
-                return unauthorized_bearer(&request_id);
-            };
-            authenticated
-        } else {
-            let signing = state.verifier.prepare_native(
-                SignedRequest {
-                    method: parts.method.as_str(),
-                    target,
-                    headers: &headers,
-                    body: &body,
-                },
-                now,
-            );
-            let Ok(signing) = signing else {
-                return failure_with_id(
-                    403,
-                    "AccessDeniedException",
-                    "request authentication denied",
-                    &request_id,
+        let mut auth_headers = parts
+            .headers
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter();
+        let first_auth = auth_headers.next();
+        let second_auth = auth_headers.next();
+        let authenticated = match (first_auth, second_auth) {
+            (None, _) => return unauthorized_bearer(&request_id),
+            (Some(auth_value), None) if auth_value.to_str().is_ok_and(is_bearer_authorization) => {
+                let Ok(authenticated) = state
+                    .verifier
+                    .verify_native_bearer_headers_with_extra_host_at(
+                        validated_headers.headers(),
+                        validated_headers.extra_host(),
+                        now,
+                    )
+                else {
+                    return unauthorized_bearer(&request_id);
+                };
+                authenticated
+            }
+            _ => {
+                let headers = validated_headers.to_owned_pairs();
+                let signing = state.verifier.prepare_native(
+                    SignedRequest {
+                        method: parts.method.as_str(),
+                        target,
+                        headers: &headers,
+                        body: &body,
+                    },
+                    now,
                 );
-            };
-            let binding = match resolve_credential(
-                state.resolver.as_ref(),
-                &mut cold,
-                &signing.access_key,
-                operation,
-                &request_id,
-            )
-            .await
-            {
-                Ok(binding) => binding,
-                Err(response) => return *response,
-            };
-            let Ok(authenticated) = state.verifier.authenticate(&signing, binding.as_deref())
-            else {
-                return failure_with_id(
-                    403,
-                    "AccessDeniedException",
-                    "request authentication denied",
+                let Ok(signing) = signing else {
+                    return failure_with_id(
+                        403,
+                        "AccessDeniedException",
+                        "request authentication denied",
+                        &request_id,
+                    );
+                };
+                let binding = match resolve_credential(
+                    state.resolver.as_ref(),
+                    &mut cold,
+                    &signing.access_key,
+                    operation,
                     &request_id,
-                );
-            };
-            authenticated
+                )
+                .await
+                {
+                    Ok(binding) => binding,
+                    Err(response) => return *response,
+                };
+                let Ok(authenticated) = state.verifier.authenticate(&signing, binding.as_deref())
+                else {
+                    return failure_with_id(
+                        403,
+                        "AccessDeniedException",
+                        "request authentication denied",
+                        &request_id,
+                    );
+                };
+                authenticated
+            }
         };
         let route = match parse_native_route(&parts.method, &parts.uri, state.native_limits) {
             Ok(route) => route,
@@ -463,11 +474,11 @@ async fn dispatch_inner(
                 return wire_response(admission_response(err, request_id.clone()).into());
             }
         };
-        let idempotency_key = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("idempotency-key"))
-            .map(|(_, value)| value.as_str());
-        let shard_hint = resolve_shard_hint(&headers, &principal, &route);
+        let idempotency_key = parts
+            .headers
+            .get("idempotency-key")
+            .and_then(|value| value.to_str().ok());
+        let shard_hint = resolve_shard_hint(&parts.headers, &principal, &route);
         let native = NativeApi::new(serving.shared_api()).with_limits(state.native_limits);
         let result = Box::pin(execute_route(
             native,
@@ -2083,17 +2094,17 @@ fn is_valid_shard_hint(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-fn resolve_shard_hint(
-    headers: &[(String, String)],
+fn resolve_shard_hint<'a>(
+    headers: &'a axum::http::HeaderMap,
     principal: &Principal,
     route: &NativeRoute,
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("x-s3search-shard-hint"))
-        .map(|(_, value)| value.as_str().to_owned())
+        .get("x-s3search-shard-hint")
+        .and_then(|value| value.to_str().ok())
         .filter(|value| is_valid_shard_hint(value))
-        .or_else(|| shard_hint_for_route(principal, route))
+        .map(Cow::Borrowed)
+        .or_else(|| shard_hint_for_route(principal, route).map(Cow::Owned))
 }
 
 fn shard_hint_for_route(principal: &Principal, route: &NativeRoute) -> Option<String> {
@@ -2808,12 +2819,18 @@ mod tests {
 
     #[test]
     fn resolve_shard_hint_accepts_safe_hints_and_rejects_untrusted_characters_or_oversized() {
+        use axum::http::{HeaderMap, HeaderName, HeaderValue};
+
         let principal = Principal::local("tenant-a".into()).unwrap();
         let route = NativeRoute::QueryNamespace("ns-1".into());
 
         let valid_cases = ["tenant-a:ns-1:index_0.main", &"a".repeat(128)];
         for hint in valid_cases {
-            let headers = vec![("X-S3Search-Shard-Hint".to_owned(), hint.to_owned())];
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("x-s3search-shard-hint"),
+                HeaderValue::from_str(hint).unwrap(),
+            );
             assert_eq!(
                 resolve_shard_hint(&headers, &principal, &route).as_deref(),
                 Some(hint),
@@ -2828,11 +2845,14 @@ mod tests {
             "<script>alert(1)</script>",
             "tenant-a ns-1",
             "tenant-a/ns-1",
-            "tenant-a\nns-1",
             &"a".repeat(129),
         ];
         for hint in rejected_cases {
-            let headers = vec![("x-s3search-shard-hint".to_owned(), hint.to_owned())];
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("x-s3search-shard-hint"),
+                HeaderValue::from_str(hint).unwrap(),
+            );
             assert_eq!(
                 resolve_shard_hint(&headers, &principal, &route).as_deref(),
                 Some("tenant-a:ns-1"),
@@ -2840,12 +2860,27 @@ mod tests {
             );
         }
 
+        let mut non_utf8_headers = HeaderMap::new();
+        non_utf8_headers.insert(
+            HeaderName::from_static("x-s3search-shard-hint"),
+            HeaderValue::from_bytes(b"tenant-a\xffns-1").unwrap(),
+        );
+        assert_eq!(
+            resolve_shard_hint(&non_utf8_headers, &principal, &route).as_deref(),
+            Some("tenant-a:ns-1"),
+            "expected non-UTF-8 hint to fall back to computed route hint"
+        );
+
         let list_route = NativeRoute::ListNamespaces {
             prefix: None,
             max_results: 10,
             next_token: None,
         };
-        let bad_headers = vec![("x-s3search-shard-hint".to_owned(), "bad;hint".to_owned())];
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(
+            HeaderName::from_static("x-s3search-shard-hint"),
+            HeaderValue::from_static("bad;hint"),
+        );
         assert_eq!(
             resolve_shard_hint(&bad_headers, &principal, &list_route),
             None
@@ -3047,5 +3082,195 @@ mod tests {
             }
         }
         assert_eq!(logged, vec![1, 2, 3, 4, 5, 256, 512]);
+    }
+
+    #[tokio::test]
+    async fn borrowed_header_map_auth_handles_bearer_duplicates_oversized_and_sigv4_fallback() {
+        use crate::{
+            api::{
+                ApiConfig,
+                auth::{BearerCredential, LocalCredential},
+            },
+            catalog::MemoryCatalog,
+            engine::Engine,
+            metadata::memory::MemoryMetadata,
+            storage::ObjectStoreBlob,
+        };
+        use axum::http::HeaderValue;
+        use hmac::{Hmac, KeyInit, Mac};
+        use object_store::memory::InMemory;
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let token = "s3s_live_kid1_secretvalue123456";
+        let access_key = "ak-native-fallback";
+        let secret_key = "0123456789abcdef0123456789abcdef";
+        let region = "us-west-2";
+
+        let verifier = Arc::new(
+            SigV4Verifier::new(
+                region.into(),
+                vec![LocalCredential {
+                    access_key: access_key.into(),
+                    secret_key: secret_key.into(),
+                    tenant: "tenant-a".into(),
+                }],
+            )
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "kid1".into(),
+                token.into(),
+                "tenant-a".into(),
+            )])
+            .unwrap(),
+        );
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metadata = Arc::new(MemoryMetadata::new());
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let catalog = Arc::new(MemoryCatalog::new(metadata));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: region.into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let app = router(api, verifier);
+
+        // 1. Valid Bearer request succeeds with borrowed HeaderMap auth.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // 2. Invalid Bearer token -> 401.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("authorization", "Bearer s3s_live_kid1_wrongsecret12345")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 401);
+
+        // 3. Duplicate non-auth header with Bearer -> 401 (Bearer verifier rejects Malformed).
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("x-dup", "a")
+            .header("x-dup", "b")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 401);
+
+        // 4. Duplicate Authorization header falls through to SigV4 and is rejected with 403.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+
+        // 5. Oversized headers -> 400 ValidationException.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("x-1", "a".repeat(4096))
+            .header("x-2", "b".repeat(4096))
+            .header("x-3", "c".repeat(4096))
+            .header("x-4", "d".repeat(4096))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 6. Non-UTF-8 header value -> 400 ValidationException.
+        let mut req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        req.headers_mut()
+            .insert("x-bad", HeaderValue::from_bytes(b"bad\xffval").unwrap());
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 7. Valid SigV4 fallback request succeeds with 200.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let dt = time::OffsetDateTime::from_unix_timestamp(now_secs).unwrap();
+        let amz_date = format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            dt.year(),
+            dt.month() as u8,
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        );
+        let day = &amz_date[..8];
+        let payload_hash: String = Sha256::digest(b"")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let canonical_request = format!(
+            "GET\n/v1/namespaces\n\nhost:localhost\nx-amz-date:{amz_date}\n\nhost;x-amz-date\n{payload_hash}"
+        );
+        let canonical_hash: String = Sha256::digest(canonical_request.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let scope = format!("{day}/{region}/s3search/aws4_request");
+        let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
+        let hmac = |key: &[u8], data: &[u8]| -> [u8; 32] {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+            mac.update(data);
+            mac.finalize().into_bytes().into()
+        };
+        let k_date = hmac(format!("AWS4{secret_key}").as_bytes(), day.as_bytes());
+        let k_region = hmac(&k_date, region.as_bytes());
+        let k_service = hmac(&k_region, b"s3search");
+        let k_signing = hmac(&k_service, b"aws4_request");
+        let sig: String = hmac(&k_signing, to_sign.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let auth_header = format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders=host;x-amz-date, Signature={sig}"
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("host", "localhost")
+            .header("x-amz-date", &amz_date)
+            .header("authorization", auth_header)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
     }
 }

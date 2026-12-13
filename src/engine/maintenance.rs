@@ -25,7 +25,7 @@ impl Engine {
         self.deferred_failures = enabled.then(|| {
             let capacity = std::num::NonZeroUsize::new(self.background.available_permits())
                 .expect("validated background operation limit");
-            std::sync::Mutex::new(lru::LruCache::new(capacity))
+            parking_lot::Mutex::new(lru::LruCache::new(capacity))
         });
         self
     }
@@ -40,7 +40,7 @@ impl Engine {
 
     pub(super) fn remember_checkpoint_failure(&self, token: &JobToken, failure: JobFailure) {
         if let Some(cache) = &self.deferred_failures {
-            let mut cache = cache.lock().unwrap();
+            let mut cache = cache.lock();
             if cache.peek(&token.index).is_some_and(|(current, _)| {
                 current.job_id == token.job_id && current.epoch > token.epoch
             }) {
@@ -52,7 +52,7 @@ impl Engine {
 
     pub(super) fn forget_checkpoint_failure(&self, token: &JobToken) {
         if let Some(cache) = &self.deferred_failures {
-            let mut cache = cache.lock().unwrap();
+            let mut cache = cache.lock();
             if cache
                 .peek(&token.index)
                 .is_some_and(|(current, _)| current == token)
@@ -66,7 +66,7 @@ impl Engine {
         let Some(cache) = &self.deferred_failures else {
             return Ok(());
         };
-        let pending = cache.lock().unwrap().peek(id).cloned();
+        let pending = cache.lock().peek(id).cloned();
         let Some((token, failure)) = pending else {
             return Ok(());
         };

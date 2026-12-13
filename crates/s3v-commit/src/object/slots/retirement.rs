@@ -1,8 +1,8 @@
 //! Immutable evidence selected by the lifecycle root. A page alone grants no
 //! deletion authority. Keep the original tickets and retirement fences intact.
 use super::*;
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Mutex as StdMutex;
 
 const PAGED_ROOT: u32 = 3;
 const PAGED_RECOVERY_ROOT: u32 = 4;
@@ -92,7 +92,7 @@ pub(in crate::object) fn validate_retirement_page(
 // Cache only previously authenticated, exact physical references. The page
 // byte and entry bounds apply across tenants on this runtime.
 #[derive(Default)]
-pub(super) struct PageCache(StdMutex<CachedPages>);
+pub(super) struct PageCache(Mutex<CachedPages>);
 
 #[derive(Default)]
 struct CachedPages {
@@ -104,7 +104,6 @@ impl PageCache {
     fn get(&self, reference: &ObjectRef) -> Option<(usize, Arc<Page>)> {
         self.0
             .lock()
-            .expect("retirement cache")
             .pages
             .iter()
             .find(|(cached, _, _)| cached == reference)
@@ -112,7 +111,7 @@ impl PageCache {
     }
 
     fn insert(&self, reference: ObjectRef, bytes: usize, page: Arc<Page>) {
-        let mut cache = self.0.lock().expect("retirement cache");
+        let mut cache = self.0.lock();
         if cache
             .pages
             .iter()
@@ -133,14 +132,14 @@ impl PageCache {
 // inherited from a serving runtime or reused for a later inventory.
 pub(super) struct InventoryPages {
     budget: Arc<crate::object::inventory::InventoryBudget>,
-    pages: StdMutex<HashMap<ObjectRef, (usize, Arc<Page>)>>,
+    pages: Mutex<HashMap<ObjectRef, (usize, Arc<Page>)>>,
 }
 
 impl InventoryPages {
     pub(super) fn new(budget: Arc<crate::object::inventory::InventoryBudget>) -> Self {
         Self {
             budget,
-            pages: StdMutex::new(HashMap::new()),
+            pages: Mutex::new(HashMap::new()),
         }
     }
 
@@ -150,12 +149,7 @@ impl InventoryPages {
         id: &IndexId,
         reference: &ObjectRef,
     ) -> Result<(usize, Arc<Page>)> {
-        let cached = self
-            .pages
-            .lock()
-            .expect("inventory page cache")
-            .get(reference)
-            .cloned();
+        let cached = self.pages.lock().get(reference).cloned();
         let (bytes, page) = match cached {
             Some(hit) => hit,
             None => {
@@ -176,7 +170,6 @@ impl InventoryPages {
         self.budget.charge_expansion(rows, bytes)?;
         self.pages
             .lock()
-            .expect("inventory page cache")
             .entry(reference.clone())
             .or_insert_with(|| (bytes, page.clone()));
         Ok((bytes, page))
