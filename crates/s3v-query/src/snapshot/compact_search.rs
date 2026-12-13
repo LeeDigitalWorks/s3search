@@ -10,7 +10,7 @@ use super::{
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,22 +20,6 @@ const DEFAULT_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(5);
 
 pub(super) static EMPTY_RECORDS: std::sync::LazyLock<Arc<Records>> =
     std::sync::LazyLock::new(|| Arc::new(Records::new()));
-
-struct SeenCandidateKey(Arc<VersionedDocument>);
-
-impl PartialEq for SeenCandidateKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.document.key == other.0.document.key
-    }
-}
-
-impl Eq for SeenCandidateKey {}
-
-impl std::hash::Hash for SeenCandidateKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.document.key.hash(state);
-    }
-}
 
 tokio::task_local! {
     static GLOBAL_RERANK_SLOT: (Arc<GlobalRerankCoordinator>, usize);
@@ -225,7 +209,10 @@ impl GlobalRerankCoordinator {
 
     fn leave(&self, slot: usize) {
         let notify = {
-            let mut inner = self.inner.lock().expect("global rerank lock");
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(slot_state) = inner.slots.get_mut(slot) else {
                 return;
             };
@@ -566,7 +553,7 @@ pub(super) async fn search_centroid_pages_overlay(
     let schema = Arc::new(key.schema.clone());
     let vector: Arc<[f32]> = request.vector.into();
     let filter = request.filter.cloned().map(Arc::new);
-    let scores = Arc::new(Mutex::new(PostingScores::default()));
+    let mut scores = PostingScores::default();
     let top_k = request.top_k;
     let mut posting_wait = cache.posting_cpu_wait_budget;
     let mut remaining = request.probes.min(ranked.len());
@@ -641,8 +628,7 @@ pub(super) async fn search_centroid_pages_overlay(
             )
             .await?;
             let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
-            let (state, schema, vector, filter, overlay_ref, scratch) = (
-                scores.clone(),
+            let (schema, vector, filter, overlay_ref, scratch) = (
                 schema.clone(),
                 vector.clone(),
                 filter.clone(),
@@ -651,10 +637,11 @@ pub(super) async fn search_centroid_pages_overlay(
             );
             #[cfg(test)]
             let mut scoring_gate = cache.centroid_scoring_gate.clone();
-            let counts = tokio::task::spawn_blocking(move || {
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                let mut scores = scores;
                 let result = (|| {
-                    let mut scores = state.lock().expect("posting scoring state");
                     let mut counts = Vec::with_capacity(fetched.len());
                     for (last, page) in fetched {
                         let page = RetainedCentroidPage::new(page, &scratch)?;
@@ -677,13 +664,25 @@ pub(super) async fn search_centroid_pages_overlay(
                     }
                     Ok::<_, Error>(counts)
                 })();
-                // A cancelled waiter can leave this worker as the last owner.
-                // Release its pages and identity scratch before releasing CPU.
-                drop(state);
-                result
-            })
-            .await
-            .map_err(|_| Error::Dependency("centroid scoring failed".into()))??;
+                // A cancelled or failing waiter owns `scores` exclusively here;
+                // ensure its pages and identity scratch drop before releasing CPU.
+                match result {
+                    Ok(counts) => {
+                        let _ = reply.send(Ok((scores, counts)));
+                    }
+                    Err(err) => {
+                        drop(scores);
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            });
+            let worker_result = receive
+                .await
+                .map_err(|_| Error::Dependency("centroid scoring failed".into()));
+            // Join worker before propagating errors or returning CPU capacity to callers.
+            let _ = worker.await;
+            let (updated_scores, counts) = worker_result??;
+            scores = updated_scores;
             for (last, count) in counts {
                 eligible += count;
                 group_matches += count;
@@ -699,10 +698,6 @@ pub(super) async fn search_centroid_pages_overlay(
         next = end;
     }
 
-    let mut scores = Arc::into_inner(scores)
-        .expect("no pending scorer")
-        .into_inner()
-        .expect("posting scoring state");
     // Once all selected pages pass integrity checks, their identities can drain.
     scores.sequences.clear();
     scores.keys.clear();
@@ -741,6 +736,7 @@ pub(super) async fn search_centroid_pages_overlay(
 
 // Distances can be negative for the one-bit estimator. Use total_cmp to
 // keep the max heap ordered by worst candidate, including the tie-break.
+#[derive(Clone)]
 pub(super) struct CompactCandidate {
     pub(super) distance: f64,
     pub(super) key: String,
@@ -939,16 +935,30 @@ pub(super) async fn search_compact_pages_timed(
             sorted_prefix = ranked.len();
         }
         let cursor = key.manifest.indexed_through;
-        let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
-        let mut refs: Vec<(&ObjectRef, Vec<usize>)> = Vec::new();
-        for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
-            for reference in &cluster.pages {
-                let position = *positions.entry(reference).or_insert_with(|| {
-                    let position = refs.len();
-                    refs.push((reference, Vec::new()));
-                    position
-                });
-                refs[position].1.push(index);
+        let mut refs: Vec<(&ObjectRef, Vec<usize>)> = Vec::with_capacity((end - next).min(32));
+        if end - next <= 32 {
+            for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
+                for reference in &cluster.pages {
+                    if let Some((_, list)) =
+                        refs.iter_mut().find(|(existing, _)| *existing == reference)
+                    {
+                        list.push(index);
+                    } else {
+                        refs.push((reference, vec![index]));
+                    }
+                }
+            }
+        } else {
+            let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
+            for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
+                for reference in &cluster.pages {
+                    let position = *positions.entry(reference).or_insert_with(|| {
+                        let position = refs.len();
+                        refs.push((reference, Vec::new()));
+                        position
+                    });
+                    refs[position].1.push(index);
+                }
             }
         }
         let cache_candidates = cache.cache_packed_pages && cache.compact_candidates.budget > 0;
@@ -1213,22 +1223,42 @@ pub(super) async fn search_compact_pages_timed(
                             },
                         )
                     };
-                    let build_tables = |target: &SelectedClusterTarget| -> Result<
-                        Option<s3v_index::compact_candidates::PreparedRaBitQTables<4>>,
-                    > {
+                    fn fill_tables<'a>(
+                        scratch: &'a mut Option<
+                            Box<s3v_index::compact_candidates::PreparedRaBitQTables<4>>,
+                        >,
+                        f32_scratch: &mut Vec<f32>,
+                        encoding: s3v_index::Encoding,
+                        dimension: usize,
+                        q_rot: Option<&[f64]>,
+                        c_rot: Option<&[f64]>,
+                    ) -> Result<Option<&'a s3v_index::compact_candidates::PreparedRaBitQTables<4>>>
+                    {
                         if encoding == s3v_index::Encoding::RaBitQ
-                            && let (Some(qr), Some(cr)) =
-                                (q_rot.as_deref(), target.c_rot.as_deref())
+                            && let (Some(qr), Some(cr)) = (q_rot, c_rot)
+                            && let Some(tables) = scratch.as_deref_mut()
+                            && tables.fill_rotated_diff_with_scratch(
+                                dimension,
+                                qr,
+                                cr,
+                                f32_scratch,
+                            )?
                         {
-                            return Ok(
-                                s3v_index::compact_candidates::PreparedRaBitQTables::<4>::from_rotated_diff(
-                                    vector.len(),
-                                    qr,
-                                    cr,
-                                )?,
-                            );
+                            return Ok(scratch.as_deref());
                         }
                         Ok(None)
+                    }
+                    let mut tables_scratch = if encoding == s3v_index::Encoding::RaBitQ
+                        && q_rot.is_some()
+                    {
+                        Some(s3v_index::compact_candidates::PreparedRaBitQTables::<4>::boxed_empty_bitplane())
+                    } else {
+                        None
+                    };
+                    let mut f32_scratch = if tables_scratch.is_some() {
+                        Vec::with_capacity(vector.len().next_power_of_two())
+                    } else {
+                        Vec::new()
                     };
                     for item in scored_batches {
                         if item.clusters.len() == 1 {
@@ -1238,28 +1268,37 @@ pub(super) async fn search_compact_pages_timed(
                                     "candidate bundle missing selected centroid".into(),
                                 ));
                             };
-                            let tables = build_tables(target)?;
-                            if score_frame(
-                                target,
-                                &frame,
-                                tables.as_ref(),
-                                &mut cutoff,
-                                &mut candidates_in,
-                            )? {
+                            let tables = fill_tables(
+                                &mut tables_scratch,
+                                &mut f32_scratch,
+                                encoding,
+                                vector.len(),
+                                q_rot.as_deref(),
+                                target.c_rot.as_deref(),
+                            )?;
+                            if score_frame(target, &frame, tables, &mut cutoff, &mut candidates_in)?
+                            {
                                 wave_nonempty.push(target.index);
                             }
                             continue;
                         }
                         let frames = item.batch.frames(item.clusters[0].member)?;
                         for target in item.clusters {
-                            let tables = build_tables(&target)?;
+                            let tables = fill_tables(
+                                &mut tables_scratch,
+                                &mut f32_scratch,
+                                encoding,
+                                vector.len(),
+                                q_rot.as_deref(),
+                                target.c_rot.as_deref(),
+                            )?;
                             let mut found = false;
                             for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
                                 found = true;
                                 if score_frame(
                                     &target,
                                     frame,
-                                    tables.as_ref(),
+                                    tables,
                                     &mut cutoff,
                                     &mut candidates_in,
                                 )? {
@@ -1381,6 +1420,7 @@ pub(super) async fn search_compact_pages_timed(
     #[cfg(test)]
     workspace.before_rerank_read_for_test().await;
     let (candidates, _candidate_reservation) = candidates.into_parts();
+    let mut candidates = candidates.into_vec();
     let mut strictly_increasing = true;
     let mut prev_sequence = 0u64;
     for (idx, candidate) in candidates.iter().enumerate() {
@@ -1402,38 +1442,28 @@ pub(super) async fn search_compact_pages_timed(
             ));
         }
     }
-    let mut groups: BTreeMap<(Option<usize>, usize), Vec<CompactCandidate>> = BTreeMap::new();
-    for candidate in candidates {
-        groups
-            .entry((candidate.cluster, candidate.ordinal as usize))
-            .or_default()
-            .push(candidate);
-    }
-    let requests: Vec<_> = groups
-        .into_iter()
-        .map(|((cluster, ordinal), candidates)| {
-            let local = cluster.map(|cluster| ranked[cluster].1.rerank_pages[ordinal].clone());
-            (ordinal, local, candidates)
-        })
-        .collect();
+    candidates.sort_unstable_by_key(|c| (c.cluster, c.ordinal));
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
     let mut prevalidated_records: Vec<(Arc<VersionedDocument>, Option<f64>)> =
         Vec::with_capacity(selected_count);
     let mut unvalidated_records: Vec<Arc<VersionedDocument>> = Vec::new();
-    let mut seen_keys: HashSet<SeenCandidateKey> = HashSet::with_capacity(selected_count);
     let mut cache_misses = Vec::new();
     let has_overlay_records = !overlay.records.is_empty();
-    for (ordinal, local, candidates) in requests {
+    for group in candidates.chunk_by(|a, b| (a.cluster, a.ordinal) == (b.cluster, b.ordinal)) {
+        let first = &group[0];
+        let ordinal = first.ordinal as usize;
+        let local: Option<&ObjectRef> = first
+            .cluster
+            .map(|cluster| &ranked[cluster].1.rerank_pages[ordinal]);
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
-            let rerank_object: &ObjectRef = local
-                .as_ref()
-                .unwrap_or_else(|| checkpoint.page_identity(ordinal).object);
+            let rerank_object: &ObjectRef =
+                local.unwrap_or_else(|| checkpoint.page_identity(ordinal).object);
             let rerank_key = CheckpointPageKeyRef {
                 checkpoint: key,
                 object: rerank_object,
             };
             if let Some(cached) = cache.compact_rerank_pages.get_ref(&rerank_key) {
-                for candidate in candidates {
+                for candidate in group {
                     let Some((record, inv_norm, prevalidated)) = cached
                         .get_with_inv_norm(&candidate.key)
                         .filter(|(record, _, _)| record.sequence == candidate.sequence)
@@ -1442,9 +1472,7 @@ pub(super) async fn search_compact_pages_timed(
                             "compact candidate disagrees with canonical record".into(),
                         ));
                     };
-                    if (has_overlay_records && overlay.records.contains_key(&candidate.key))
-                        || !seen_keys.insert(SeenCandidateKey(Arc::clone(record)))
-                    {
+                    if has_overlay_records && overlay.records.contains_key(&candidate.key) {
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
                     }
                     if prevalidated {
@@ -1457,12 +1485,12 @@ pub(super) async fn search_compact_pages_timed(
             }
             cache_misses.push((
                 ordinal,
-                local.clone(),
+                local.cloned(),
                 Some(rerank_object.clone()),
-                candidates,
+                group.to_vec(),
             ));
         } else {
-            cache_misses.push((ordinal, local, None, candidates));
+            cache_misses.push((ordinal, local.cloned(), None, group.to_vec()));
         }
     }
     if !cache_misses.is_empty() {
@@ -1580,9 +1608,7 @@ pub(super) async fn search_compact_pages_timed(
         let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
         while let Some(page) = pages.try_next().await? {
             for (record, inv_norm, prevalidated) in page {
-                if (has_overlay_records && overlay.records.contains_key(&record.document.key))
-                    || !seen_keys.insert(SeenCandidateKey(Arc::clone(&record)))
-                {
+                if has_overlay_records && overlay.records.contains_key(&record.document.key) {
                     return Err(Error::Corrupt("duplicate compact candidate key".into()));
                 }
                 if prevalidated {
@@ -1594,7 +1620,24 @@ pub(super) async fn search_compact_pages_timed(
         }
         drop(fetch);
     }
-    drop(seen_keys);
+    let total_resolved = prevalidated_records.len() + unvalidated_records.len();
+    if total_resolved > 1 {
+        let mut resolved_keys: Vec<&str> = Vec::with_capacity(total_resolved);
+        resolved_keys.extend(
+            prevalidated_records
+                .iter()
+                .map(|(record, _)| record.document.key.as_str()),
+        );
+        resolved_keys.extend(
+            unvalidated_records
+                .iter()
+                .map(|record| record.document.key.as_str()),
+        );
+        resolved_keys.sort_unstable();
+        if resolved_keys.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(Error::Corrupt("duplicate compact candidate key".into()));
+        }
+    }
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
     let hits = crate::score_prevalidated_and_overlay_records(
         &key.schema,

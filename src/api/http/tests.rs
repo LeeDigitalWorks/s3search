@@ -103,7 +103,8 @@ async fn connection_age_drains_an_active_response() {
         .await
         .unwrap();
     entered.notified().await;
-    tokio::time::advance(CONNECTION_MAX_AGE + Duration::from_millis(1)).await;
+    tokio::time::advance(super::http_common::CONNECTION_MAX_AGE_MAX + Duration::from_millis(1))
+        .await;
     tokio::task::yield_now().await;
     assert!(!server.is_finished(), "active request was interrupted");
     finish.notify_one();
@@ -533,5 +534,30 @@ fn http2_authority_uri_validation_and_virtual_host_injection_contract() {
             .unwrap_err()
             .status(),
         403
+    );
+}
+
+#[test]
+fn jittered_connection_max_age_stays_within_bounds() {
+    assert_eq!(CONNECTION_MAX_AGE, Duration::from_secs(300));
+    assert!(super::http_common::CONNECTION_MAX_AGE_MIN < CONNECTION_MAX_AGE);
+    assert!(CONNECTION_MAX_AGE < super::http_common::CONNECTION_MAX_AGE_MAX);
+    let mut samples = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        let age = super::http_common::jittered_connection_max_age();
+        assert!(
+            age >= super::http_common::CONNECTION_MAX_AGE_MIN
+                && age <= super::http_common::CONNECTION_MAX_AGE_MAX,
+            "jittered connection max age {age:?} outside [255s, 345s]"
+        );
+        assert!(
+            age >= Duration::from_secs(255) && age <= Duration::from_secs(345),
+            "jittered connection max age {age:?} outside [255s, 345s]"
+        );
+        samples.insert(age);
+    }
+    assert!(
+        samples.len() > 1,
+        "jittered max age must vary across samples"
     );
 }

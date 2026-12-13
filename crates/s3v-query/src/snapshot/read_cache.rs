@@ -724,6 +724,53 @@ impl KeyEquivalent<CheckpointPageKey> for CheckpointPageKeyRef<'_> {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct CheckpointPointKey {
+    pub(super) checkpoint: CheckpointKey,
+    pub(super) object: ObjectRef,
+    pub(super) key: Arc<str>,
+}
+
+impl CacheScope for CheckpointPointKey {
+    fn tenant(&self) -> &str {
+        &self.checkpoint.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.checkpoint.index
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CheckpointPointKeyRef<'a> {
+    pub(super) checkpoint: &'a CheckpointKey,
+    pub(super) object: &'a ObjectRef,
+    pub(super) key: &'a str,
+}
+
+impl Hash for CheckpointPointKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.checkpoint.hash(state);
+        self.object.hash(state);
+        self.key.hash(state);
+    }
+}
+
+impl KeyEquivalent<CheckpointPointKey> for CheckpointPointKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &CheckpointPointKey) -> bool {
+        self.checkpoint == &key.checkpoint
+            && self.object == &key.object
+            && self.key == key.key.as_ref()
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        CacheScope::tenant(self.checkpoint)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct WalKey {
     pub(super) index: IndexId,
     pub(super) schema: IndexSchema,

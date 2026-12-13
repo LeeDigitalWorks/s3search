@@ -91,8 +91,9 @@ pub use prepared_query::{
 };
 pub use read_cache::{CacheScope, CheckpointKey};
 pub(in crate::snapshot) use read_cache::{
-    CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, CheckpointPageKeyRef, FilteredPage,
-    FilteredPageKey, LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey,
+    CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, CheckpointPageKeyRef,
+    CheckpointPointKey, CheckpointPointKeyRef, FilteredPage, FilteredPageKey, LiveWalBatches,
+    ReadCache, ResetEvictingFlag, WalKey,
 };
 #[cfg(test)]
 pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
@@ -133,6 +134,7 @@ pub struct SnapshotCache {
     packed_manifest_loads: CoalescedLoads<CheckpointKey, Option<ProtectedView>>,
     packed_pages: ReadCache<CheckpointPageKey, Records>,
     packed_page_loads: CoalescedLoads<CheckpointPageKey, Records>,
+    packed_point_records: ReadCache<CheckpointPointKey, Option<Arc<VersionedDocument>>>,
     wal_loads: Option<WalLoads>,
     live_wal: Option<LiveWalBatches>,
     wal_decode_flights: Option<(SharedWalBatchBudget, Arc<Semaphore>)>,

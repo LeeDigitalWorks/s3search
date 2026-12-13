@@ -1807,3 +1807,277 @@ fn suite_f_live_engine_sharded_latency_and_get_count_simulation() {
         );
     });
 }
+
+#[test]
+#[ignore = "Wave 14 multi-thread 768d RaBitQ H-IVF saturation & perf CPU profile benchmark"]
+fn wave14_saturated_query_cpu_profile() {
+    use s3search::{
+        api::{
+            Api, ApiConfig, NativeApi,
+            native::{
+                NamespaceRef, NativeGetRequest, NativeQueryMode, NativeQueryOptions,
+                NativeQueryRequest,
+            },
+        },
+        catalog::MemoryCatalog,
+        checkpoint::{
+            BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement,
+            build_and_publish_global_read_tree, bulk_load_shards,
+        },
+        engine::{Engine, EngineLimits, Principal, ReadConsistency},
+        metadata::memory::MemoryMetadata,
+        metrics::Metrics,
+        model::{IndexSchema, Metric},
+        storage::ObjectStoreBlob,
+    };
+    use s3v_format::ShardRouting;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .expect("tokio multi_thread runtime");
+
+    rt.block_on(async {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let blobs = Arc::new(
+            ObjectStoreBlob::with_limits(store.clone(), 256, std::time::Duration::from_secs(30))
+                .unwrap(),
+        );
+        let metadata = Arc::new(MemoryMetadata::default());
+        let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+        let setup_engine = Arc::new(
+            Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true),
+        );
+        let setup_api = Arc::new(
+            Api::new(
+                setup_engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "sim-writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let setup_native = NativeApi::new(setup_api);
+        let principal = Principal::local("sim-tenant".into()).unwrap();
+        let ns = NamespaceRef {
+            namespace: "sim-w14-768d".into(),
+            index: "default".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 768,
+            metric: Metric::Cosine,
+        };
+        let record = setup_native
+            .create_namespace_with_options(
+                &principal,
+                &ns,
+                &schema,
+                Vec::new(),
+                Some(16),
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+
+        let seed = 42u64;
+        let hier_opts = HierarchicalTrainingOptions {
+            target_posting_bytes: 32_768,
+            l0_clusters: 4,
+            l1_per_l0: 8,
+            samples_per_centroid: 32,
+            seed,
+            ..HierarchicalTrainingOptions::default()
+        };
+        let bulk_cfg = BulkLoadConfig {
+            encoding: BulkEncoding::RaBitQ,
+            placement: BulkPlacement::ClusterAffinity,
+            local_rerank: true,
+            seed,
+            writer_owner: "sim-writer".into(),
+            hierarchical_options: hier_opts,
+            ..BulkLoadConfig::default()
+        };
+        let bulk_report = bulk_load_shards(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            16,
+            &BulkInputSource::Synthetic { count: 8_192 },
+            &bulk_cfg,
+            Arc::new(Semaphore::new(8)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bulk_report.total_records_loaded, 8_192);
+
+        let tree_head = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            principal.tenant(),
+            &record.id.index,
+            &record.schema,
+            record.effective_shards(),
+            16,
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tree_head.shard_count, 16);
+
+        let probe_keys: Vec<String> = (0..16)
+            .map(|s| format!("s{s}__bulk-{seed:016x}-{:012}", 0))
+            .collect();
+        let fetched_docs = setup_native
+            .get(
+                &principal,
+                NativeGetRequest {
+                    namespace: ns.clone(),
+                    keys: probe_keys.clone(),
+                    include_vector: true,
+                    include_metadata: false,
+                    include_text: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut rng = XorShift64(2026);
+        let probes: Vec<Vec<f32>> = fetched_docs
+            .into_iter()
+            .map(|doc| {
+                let mut v = doc.vector;
+                for slot in &mut v {
+                    *slot += rng.next_signed_f32() * 0.015;
+                }
+                normalize_l2(&mut v);
+                v
+            })
+            .collect();
+
+        let engine = Arc::new(
+            Engine::with_limits(
+                metadata,
+                blobs,
+                EngineLimits {
+                    operations: 512,
+                    cpu_tasks: 16,
+                    background_operations: 8,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache(256 * 1024 * 1024)
+            .with_shared_checkpoint_loads(true)
+            .with_centroid_probes(12)
+            .with_hierarchical_l0_probes(4)
+            .unwrap()
+            .with_centroid_scoring_cpu_wait(std::time::Duration::from_secs(5))
+            .unwrap()
+            .with_protected_posting_cpu_wait(std::time::Duration::from_secs(5))
+            .unwrap()
+            .with_protected_ann_reads(64),
+        );
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "sim-reader".into(),
+                },
+            )
+            .unwrap()
+            .with_operation_limit(256)
+            .with_global_tree_shard_probes(8),
+        );
+        let native = Arc::new(NativeApi::new(api));
+        let ev_opts = NativeQueryOptions {
+            consistency: ReadConsistency::Eventual {
+                max_staleness_ms: 5_000,
+            },
+            ..NativeQueryOptions::default()
+        };
+
+        // Warm all 16 shards across GlobalReadTree & SnapshotCache before profiling.
+        for qvec in &probes {
+            let _ = native
+                .query_with_options(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: ns.clone(),
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(qvec.clone()),
+                        text_query: None,
+                        top_k: 10,
+                        filter: None,
+                        fusion: Default::default(),
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                    ev_opts.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        let tasks = 32usize;
+        let per_task = 400usize;
+        let total_queries = tasks * per_task;
+        let t0 = std::time::Instant::now();
+        let mut handles = Vec::with_capacity(tasks);
+        for tid in 0..tasks {
+            let native = Arc::clone(&native);
+            let principal = principal.clone();
+            let ns = ns.clone();
+            let probes = probes.clone();
+            let ev_opts = ev_opts.clone();
+            handles.push(tokio::spawn(async move {
+                let mut sum = 0usize;
+                for i in 0..per_task {
+                    let qvec = probes[(tid + i) % probes.len()].clone();
+                    let res = native
+                        .query_with_options(
+                            &principal,
+                            NativeQueryRequest {
+                                namespace: ns.clone(),
+                                mode: NativeQueryMode::Vector,
+                                vector: Some(qvec),
+                                text_query: None,
+                                top_k: 10,
+                                filter: None,
+                                fusion: Default::default(),
+                                include_vector: false,
+                                include_metadata: false,
+                                include_text: false,
+                            },
+                            ev_opts.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    sum = sum.wrapping_add(res.hits.len());
+                }
+                sum
+            }));
+        }
+        let mut total_hits = 0usize;
+        for h in handles {
+            total_hits = total_hits.wrapping_add(h.await.unwrap());
+        }
+        let dt = t0.elapsed();
+        println!(
+            "wave14_saturated_query_cpu_profile: {tasks} tasks x {per_task} = {total_queries} 768d RaBitQ H-IVF queries in {:.3}s => {:.2} QPS ({:.2} ms/q), total_hits={total_hits}",
+            dt.as_secs_f64(),
+            total_queries as f64 / dt.as_secs_f64(),
+            dt.as_secs_f64() * 1000.0 / total_queries as f64,
+        );
+    });
+}

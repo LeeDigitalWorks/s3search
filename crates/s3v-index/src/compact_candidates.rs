@@ -553,6 +553,75 @@ pub enum PreparedRaBitQTables<const BITS: usize> {
 }
 
 impl<const BITS: usize> PreparedRaBitQTables<BITS> {
+    /// Allocates a boxed reusable `BitPlane` buffer to fill in place across clusters.
+    #[must_use]
+    pub fn boxed_empty_bitplane() -> Box<Self> {
+        Box::new(Self::BitPlane(rabitq::BitPlaneTables::empty()))
+    }
+
+    /// Rebuilds `self` in place when possible so large cluster scans avoid copying 2 KiB tables.
+    pub fn fill_rotated_diff(
+        &mut self,
+        dimension: usize,
+        q_rot: &[f64],
+        c_rot: &[f64],
+    ) -> Result<bool> {
+        self.fill_rotated_diff_inner(dimension, q_rot, c_rot, None)
+    }
+
+    /// Rebuilds `self` in place using a caller-owned `f32` scratch buffer so large cluster scans
+    /// avoid repeated stack zeroing and heap allocations.
+    pub fn fill_rotated_diff_with_scratch(
+        &mut self,
+        dimension: usize,
+        q_rot: &[f64],
+        c_rot: &[f64],
+        scratch: &mut Vec<f32>,
+    ) -> Result<bool> {
+        self.fill_rotated_diff_inner(dimension, q_rot, c_rot, Some(scratch))
+    }
+
+    fn fill_rotated_diff_inner(
+        &mut self,
+        dimension: usize,
+        q_rot: &[f64],
+        c_rot: &[f64],
+        scratch: Option<&mut Vec<f32>>,
+    ) -> Result<bool> {
+        let Some(padded_dim) = dimension.checked_next_power_of_two() else {
+            return Ok(false);
+        };
+        if padded_dim == 0 || q_rot.len() != padded_dim || c_rot.len() != padded_dim {
+            return Ok(false);
+        }
+        let use_bitplanes = BITS > 0 && padded_dim >= 256;
+        if use_bitplanes {
+            if !matches!(self, Self::BitPlane(_)) {
+                *self = Self::BitPlane(rabitq::BitPlaneTables::empty());
+            }
+            if let Self::BitPlane(bp) = self {
+                let built = match scratch {
+                    Some(scratch) => bp.fill_rotated_diff_with_scratch(q_rot, c_rot, scratch)?,
+                    None => bp.fill_rotated_diff(q_rot, c_rot)?,
+                };
+                if built {
+                    return Ok(true);
+                }
+            }
+            let diff: Vec<f64> = q_rot.iter().zip(c_rot).map(|(&q, &c)| q - c).collect();
+            *self = Self::FallbackF64(rabitq::NibbleTables::from_rotated(&diff)?);
+            return Ok(true);
+        }
+        *self = match rabitq::NibbleTablesF32::from_rotated_diff(q_rot, c_rot)? {
+            Some(t) => Self::NibbleF32(t),
+            None => {
+                let diff: Vec<f64> = q_rot.iter().zip(c_rot).map(|(&q, &c)| q - c).collect();
+                Self::FallbackF64(rabitq::NibbleTables::from_rotated(&diff)?)
+            }
+        };
+        Ok(true)
+    }
+
     /// Prebuilds RaBitQ scoring tables once per cluster from pre-rotated query and center vectors.
     pub fn from_rotated_diff(
         dimension: usize,

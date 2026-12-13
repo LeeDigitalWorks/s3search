@@ -105,13 +105,56 @@ pub(super) fn s3_endpoint(config: &S3Config) -> Result<String> {
     Ok(endpoint.as_str().trim_end_matches('/').into())
 }
 
+const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 64;
+const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const S3_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+const S3_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
+const S3_CONDITIONAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn build_client_options(
+    allow_http: bool,
+    attempt_timeout: Duration,
+    pool_max_idle_per_host: Option<usize>,
+    pool_idle_timeout: Option<Duration>,
+) -> ClientOptions {
+    ClientOptions::new()
+        .with_allow_http(allow_http)
+        .with_timeout(attempt_timeout)
+        .with_connect_timeout(S3_CONNECT_TIMEOUT)
+        .with_pool_max_idle_per_host(
+            pool_max_idle_per_host.unwrap_or(DEFAULT_POOL_MAX_IDLE_PER_HOST),
+        )
+        .with_pool_idle_timeout(pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT))
+}
+
+fn ordinary_retry_config() -> RetryConfig {
+    RetryConfig {
+        max_retries: 4,
+        retry_timeout: S3_RETRY_TIMEOUT,
+        backoff: BackoffConfig {
+            init_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_millis(250),
+            base: 2.0,
+        },
+    }
+}
+
+fn conditional_retry_config() -> RetryConfig {
+    RetryConfig {
+        max_retries: 0,
+        retry_timeout: S3_CONDITIONAL_TIMEOUT,
+        ..Default::default()
+    }
+}
+
 impl ObjectStoreBlob {
     pub fn s3(config: S3Config) -> Result<Self> {
         Self::s3_with_pool_limit(config, None)
     }
 
     /// Limit idle connections per host in each S3 HTTP client. Zero disables
-    /// idle reuse and `None` uses the client's default pool behavior.
+    /// idle reuse and `None` uses the bounded pool default (64).
     pub fn s3_with_pool_limit(
         config: S3Config,
         pool_max_idle_per_host: Option<usize>,
@@ -173,48 +216,101 @@ impl ObjectStoreBlob {
                 ));
             }
         }
-        let builder = AmazonS3Builder::new();
-        let mut client_options = ClientOptions::new()
-            .with_allow_http(config.allow_http)
-            .with_timeout(Duration::from_secs(5))
-            .with_connect_timeout(Duration::from_secs(2));
-        if let Some(limit) = pool_max_idle_per_host {
-            client_options = client_options.with_pool_max_idle_per_host(limit);
-        }
-        if let Some(timeout) = pool_idle_timeout {
-            client_options = client_options.with_pool_idle_timeout(timeout);
-        }
-        let builder = builder
+        let allow_http = config.allow_http;
+        let ordinary_options = build_client_options(
+            allow_http,
+            S3_ATTEMPT_TIMEOUT,
+            pool_max_idle_per_host,
+            pool_idle_timeout,
+        );
+        let conditional_options = build_client_options(
+            allow_http,
+            S3_CONDITIONAL_TIMEOUT,
+            pool_max_idle_per_host,
+            pool_idle_timeout,
+        );
+        let builder = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_region(config.region.clone())
             .with_bucket_name(config.bucket.clone())
             .with_access_key_id(config.access_key_id.clone())
             .with_secret_access_key(config.secret_access_key.clone())
-            .with_allow_http(config.allow_http)
-            .with_virtual_hosted_style_request(config.virtual_hosted_style)
-            .with_client_options(client_options)
-            .with_retry(RetryConfig {
-                max_retries: 4,
-                retry_timeout: Duration::from_secs(5),
-                backoff: BackoffConfig {
-                    init_backoff: Duration::from_millis(25),
-                    max_backoff: Duration::from_millis(250),
-                    base: 2.0,
-                },
-            });
+            .with_allow_http(allow_http)
+            .with_virtual_hosted_style_request(config.virtual_hosted_style);
         drop(config);
-        let conditional_builder = builder.clone();
-        let conditional_backend = conditional_builder
-            .with_retry(RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
+        let conditional_backend = builder
+            .clone()
+            .with_client_options(conditional_options)
+            .with_retry(conditional_retry_config())
             .build()
             .map_err(dependency)?;
-        let backend = builder.build().map_err(dependency)?;
+        let backend = builder
+            .with_client_options(ordinary_options)
+            .with_retry(ordinary_retry_config())
+            .build()
+            .map_err(dependency)?;
         let mut store = Self::new(Arc::new(backend));
         store.conditional_backend = Arc::new(conditional_backend);
         store.spaces_etags = spaces_host_prefix(&normalized).is_some();
         Ok(store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_and_timeout_layering_separates_ordinary_and_conditional_clients() {
+        let ordinary = ordinary_retry_config();
+        assert_eq!(ordinary.max_retries, 4);
+        assert_eq!(ordinary.retry_timeout, Duration::from_secs(8));
+        assert_eq!(S3_ATTEMPT_TIMEOUT, Duration::from_secs(3));
+        assert!(ordinary.retry_timeout > S3_ATTEMPT_TIMEOUT);
+
+        let conditional = conditional_retry_config();
+        assert_eq!(conditional.max_retries, 0);
+        assert_eq!(conditional.retry_timeout, Duration::from_secs(5));
+        assert_eq!(S3_CONDITIONAL_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(DEFAULT_POOL_MAX_IDLE_PER_HOST, 64);
+        assert_eq!(DEFAULT_POOL_IDLE_TIMEOUT, Duration::from_secs(25));
+    }
+
+    #[test]
+    fn client_options_apply_bounded_pool_defaults_when_omitted() {
+        let opts = build_client_options(false, S3_ATTEMPT_TIMEOUT, None, None);
+        let debug = format!("{opts:?}");
+        assert!(
+            debug.contains("64"),
+            "expected default pool limit 64: {debug}"
+        );
+        assert!(
+            debug.contains("25s"),
+            "expected default idle timeout 25s: {debug}"
+        );
+        assert!(
+            debug.contains("3s"),
+            "expected 3s per-attempt timeout: {debug}"
+        );
+
+        let custom = build_client_options(
+            true,
+            S3_CONDITIONAL_TIMEOUT,
+            Some(8),
+            Some(Duration::from_secs(12)),
+        );
+        let custom_debug = format!("{custom:?}");
+        assert!(
+            custom_debug.contains("8"),
+            "expected custom pool limit 8: {custom_debug}"
+        );
+        assert!(
+            custom_debug.contains("12s"),
+            "expected custom idle timeout 12s: {custom_debug}"
+        );
+        assert!(
+            custom_debug.contains("5s"),
+            "expected 5s conditional timeout: {custom_debug}"
+        );
     }
 }

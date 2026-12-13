@@ -2,13 +2,14 @@
 use super::CentroidScoringGate;
 use super::{
     CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey,
-    CheckpointPageKeyRef, CoalescedLoads, DEFAULT_ANN_WAL_GROUP_SLOTS, Error, FilteredPage,
-    FilteredPageKey, HierarchicalL1Partition, HierarchicalPartitionKey,
-    HierarchicalPartitionKeyRef, IndexId, ObjectRef, ProtectedCheckpointFactory,
-    ProtectedCheckpointView, ProtectedView, ReadCache, Records, ResetEvictingFlag, Result,
-    SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget, SharedWalBatchBudget,
-    Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef, VersionedDocument, WalKey,
-    WalLoads, ann_wal_blocks, centroid_page_budget, replay_cache, same_cut_replay,
+    CheckpointPageKeyRef, CheckpointPointKey, CheckpointPointKeyRef, CoalescedLoads,
+    DEFAULT_ANN_WAL_GROUP_SLOTS, Error, FilteredPage, FilteredPageKey, HierarchicalL1Partition,
+    HierarchicalPartitionKey, HierarchicalPartitionKeyRef, IndexId, ObjectRef,
+    ProtectedCheckpointFactory, ProtectedCheckpointView, ProtectedView, ReadCache, Records,
+    ResetEvictingFlag, Result, SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget,
+    SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef,
+    VersionedDocument, WalKey, WalLoads, ann_wal_blocks, centroid_page_budget, replay_cache,
+    same_cut_replay,
 };
 use std::{
     num::NonZeroUsize,
@@ -24,6 +25,8 @@ const COMPACT_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
 const MAX_SCALED_CACHE_ENTRIES: usize = 65_536;
 const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4_096;
 const WAL_CACHE_MAX_ENTRIES: usize = 1024;
+const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
+const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 
 fn scaled_cache_entries(
     sub_budget: usize,
@@ -168,6 +171,16 @@ impl SnapshotCache {
                 ),
             ),
             packed_page_loads: CoalescedLoads::default(),
+            packed_point_records: ReadCache::with_capacity(
+                canonical_budget / 8,
+                scaled_cache_entries(
+                    canonical_budget / 8,
+                    POINT_RECORD_CACHE_BYTES_PER_ENTRY,
+                    1024,
+                    MAX_SCALED_CACHE_ENTRIES,
+                ),
+            )
+            .with_scan_resistance(true),
             // A sequential scan longer than the entry limit evicts the next
             // entries it needs. Fit one full legal WAL within the byte budget.
             wal_loads: None,
@@ -611,6 +624,8 @@ impl SnapshotCache {
         self.packed_manifests.set_per_tenant_budget(cap);
         let cap = sub_cap(self.packed_pages.budget);
         self.packed_pages.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.packed_point_records.budget);
+        self.packed_point_records.set_per_tenant_budget(cap);
         let cap = sub_cap(self.centroids.budget);
         self.centroids.set_per_tenant_budget(cap);
         let cap = sub_cap(self.centroid_directories.budget);
@@ -649,6 +664,7 @@ impl SnapshotCache {
         evicted += self.checkpoints.evict_tenant(tenant);
         evicted += self.packed_manifests.evict_tenant(tenant);
         evicted += self.packed_pages.evict_tenant(tenant);
+        evicted += self.packed_point_records.evict_tenant(tenant);
         evicted += self.centroids.evict_tenant(tenant);
         evicted += self.centroid_directories.evict_tenant(tenant);
         evicted += self.centroid_pages.evict_tenant(tenant);
@@ -676,6 +692,7 @@ impl SnapshotCache {
         evicted += self.checkpoints.evict_index(id);
         evicted += self.packed_manifests.evict_index(id);
         evicted += self.packed_pages.evict_index(id);
+        evicted += self.packed_point_records.evict_index(id);
         evicted += self.centroids.evict_index(id);
         evicted += self.centroid_directories.evict_index(id);
         evicted += self.centroid_pages.evict_index(id);
@@ -914,14 +931,57 @@ impl SnapshotCache {
         if let Some(page) = self.cached_packed_page(key, checkpoint, ordinal) {
             return Ok(page);
         }
-        if self.cache_packed_pages {
+        if !self.cache_packed_pages {
+            self.metrics.observe_checkpoint_load("packed_page_fetch");
+            return checkpoint
+                .read_page_keys(store, ordinal, keys)
+                .await
+                .map(Arc::new);
+        }
+        if keys.len() > MAX_POINT_RECORD_CACHE_KEYS || self.packed_point_records.budget == 0 {
             return self.packed_page(store, key, checkpoint, ordinal).await;
         }
+        let object = checkpoint.page_identity(ordinal).object;
+        let mut records = Records::new();
+        let mut missing = std::collections::BTreeSet::new();
+        for &record_key in keys {
+            let lookup = CheckpointPointKeyRef {
+                checkpoint: key,
+                object,
+                key: record_key,
+            };
+            if let Some(entry) = self.packed_point_records.get_ref(&lookup) {
+                if let Some(doc) = &*entry {
+                    records.insert(doc.document.key.clone(), doc.as_ref().clone());
+                }
+            } else {
+                missing.insert(record_key);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(Arc::new(records));
+        }
         self.metrics.observe_checkpoint_load("packed_page_fetch");
-        checkpoint
-            .read_page_keys(store, ordinal, keys)
-            .await
-            .map(Arc::new)
+        let mut fetched = checkpoint.read_page_keys(store, ordinal, &missing).await?;
+        for record_key in missing {
+            let doc = fetched.remove(record_key).map(Arc::new);
+            let charge = doc.as_deref().map_or(256 + record_key.len(), |d| {
+                256 + record_key.len() + record_charge(d)
+            });
+            let cached = self.packed_point_records.remember(
+                CheckpointPointKey {
+                    checkpoint: key.clone(),
+                    object: object.clone(),
+                    key: record_key.into(),
+                },
+                doc,
+                charge,
+            );
+            if let Some(doc) = &*cached {
+                records.insert(doc.document.key.clone(), doc.as_ref().clone());
+            }
+        }
+        Ok(Arc::new(records))
     }
 
     pub async fn packed_page(
@@ -1621,5 +1681,233 @@ mod slice2_cache_tests {
             .await
             .unwrap();
         assert_eq!(view.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn packed_page_keys_caches_narrow_point_lookups_and_honors_eviction() {
+        struct SelectivePageView {
+            object: ObjectRef,
+            page_reads: AtomicUsize,
+            key_reads: AtomicUsize,
+            last_requested_keys: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for SelectivePageView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.object,
+                    watermark: 1,
+                    first: "a",
+                    last: "z",
+                    bytes: self.object.bytes,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                self.page_reads.fetch_add(1, Ordering::SeqCst);
+                Ok((0..12)
+                    .map(|idx| {
+                        let k = format!("k{idx:02}");
+                        (
+                            k.clone(),
+                            VersionedDocument {
+                                sequence: 1,
+                                document: Document {
+                                    key: k,
+                                    vector: vec![1.0, idx as f32],
+                                    metadata: BTreeMap::new(),
+                                    text: None,
+                                },
+                            },
+                        )
+                    })
+                    .collect())
+            }
+            async fn read_page_keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                keys: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                self.key_reads.fetch_add(1, Ordering::SeqCst);
+                *self.last_requested_keys.lock().unwrap() =
+                    keys.iter().map(|k| (*k).to_owned()).collect();
+                let mut out = Records::new();
+                for idx in 0..12 {
+                    let k = format!("k{idx:02}");
+                    if keys.contains(k.as_str()) {
+                        out.insert(
+                            k.clone(),
+                            VersionedDocument {
+                                sequence: 1,
+                                document: Document {
+                                    key: k,
+                                    vector: vec![1.0, idx as f32],
+                                    metadata: BTreeMap::new(),
+                                    text: None,
+                                },
+                            },
+                        );
+                    }
+                }
+                Ok(out)
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+        let store = EmptyStore;
+        let view = SelectivePageView {
+            object: ObjectRef {
+                key: "page-0".into(),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            },
+            page_reads: AtomicUsize::new(0),
+            key_reads: AtomicUsize::new(0),
+            last_requested_keys: Mutex::new(Vec::new()),
+        };
+        let key = CheckpointKey::new(
+            IndexId {
+                tenant: "t".into(),
+                index: "i".into(),
+            },
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "manifest".into(),
+                    sha256: "c".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+
+        // Cold narrow point lookup (<= 8 keys) reads selectively without loading the full page.
+        let req1 = BTreeSet::from(["k01", "absent"]);
+        let res1 = cache
+            .packed_page_keys(&store, &key, &view, 0, &req1)
+            .await
+            .unwrap();
+        assert_eq!(view.page_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(view.key_reads.load(Ordering::SeqCst), 1);
+        assert!(res1.contains_key("k01"));
+        assert!(!res1.contains_key("absent"));
+
+        // Repeated lookup hits both positive and negative point-record entries in RAM.
+        let res2 = cache
+            .packed_page_keys(&store, &key, &view, 0, &req1)
+            .await
+            .unwrap();
+        assert_eq!(view.key_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(res2.len(), 1);
+        assert!(res2.contains_key("k01"));
+
+        // Partial overlap only requests the missing key from storage.
+        let req3 = BTreeSet::from(["k01", "k02", "absent"]);
+        let res3 = cache
+            .packed_page_keys(&store, &key, &view, 0, &req3)
+            .await
+            .unwrap();
+        assert_eq!(view.key_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            view.last_requested_keys.lock().unwrap().as_slice(),
+            &["k02"]
+        );
+        assert_eq!(res3.len(), 2);
+        assert!(res3.contains_key("k01"));
+        assert!(res3.contains_key("k02"));
+
+        // Wide key lookup (> 8 keys) falls back to full packed-page caching.
+        let req_wide = BTreeSet::from([
+            "k00", "k01", "k02", "k03", "k04", "k05", "k06", "k07", "k08",
+        ]);
+        let res_wide = cache
+            .packed_page_keys(&store, &key, &view, 0, &req_wide)
+            .await
+            .unwrap();
+        assert_eq!(view.page_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(res_wide.len(), 12);
+
+        // Tenant eviction clears both packed_pages and packed_point_records.
+        assert!(cache.evict_tenant("t") >= 4);
+        cache
+            .packed_page_keys(&store, &key, &view, 0, &req1)
+            .await
+            .unwrap();
+        assert_eq!(view.page_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(view.key_reads.load(Ordering::SeqCst), 3);
     }
 }

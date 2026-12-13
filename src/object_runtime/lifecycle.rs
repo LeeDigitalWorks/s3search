@@ -1461,25 +1461,16 @@ pub(super) async fn run_with_role_and_protocol_args(
         Some(server) => server.shutdown().await,
         None => Ok(()),
     };
-    shutdown?;
-    trigger?;
-    metrics_shutdown?;
-    maintenance_shutdown?;
-    if let Some(meter) = usage_meter
-        && let Err(error) = meter.shutdown().await
-    {
-        crate::observability::emit_operational_log(
-            "warn",
-            "usage_meter_shutdown_error",
-            error.to_string(),
-            serde_json::json!({}),
-        );
-    }
-    observability.shutdown().await;
-    if let Some((lease_stop, lease_task)) = writer_lease {
-        let _ = lease_stop.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(5), lease_task).await;
-    }
+    shutdown_runtime_resources(
+        usage_meter,
+        observability,
+        writer_lease,
+        shutdown,
+        trigger,
+        metrics_shutdown,
+        maintenance_shutdown,
+    )
+    .await?;
     println!(
         "{}",
         serde_json::json!({"api_version": 1, "event": "shutdown_complete"})
@@ -1495,6 +1486,37 @@ pub(super) async fn run_with_role_and_protocol_args(
             server.shutdown().await?;
         }
     }
+    Ok(())
+}
+
+async fn shutdown_runtime_resources(
+    usage_meter: Option<Arc<crate::metering::UsageMeter>>,
+    observability: Arc<crate::observability::ObservabilityPipeline>,
+    writer_lease: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    shutdown: Result<()>,
+    trigger: Result<()>,
+    metrics_shutdown: Result<()>,
+    maintenance_shutdown: Result<()>,
+) -> Result<()> {
+    if let Some(meter) = usage_meter
+        && let Err(error) = meter.shutdown().await
+    {
+        crate::observability::emit_operational_log(
+            "warn",
+            "usage_meter_shutdown_error",
+            error.to_string(),
+            serde_json::json!({}),
+        );
+    }
+    observability.shutdown().await;
+    if let Some((lease_stop, lease_task)) = writer_lease {
+        let _ = lease_stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), lease_task).await;
+    }
+    shutdown?;
+    trigger?;
+    metrics_shutdown?;
+    maintenance_shutdown?;
     Ok(())
 }
 
@@ -1975,6 +1997,151 @@ pub(super) async fn run_cleanup(
         tokio::select! {
             _ = stopped.changed() => return,
             _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metering::{MeteringSink, UsageEvent, UsageMeter};
+    use crate::observability::{ObservabilityEvent, ObservabilityPipeline, ObservabilitySink};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingMeterSink(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl MeteringSink for CountingMeterSink {
+        async fn emit_batch(&self, events: &[UsageEvent]) -> Result<()> {
+            self.0.fetch_add(events.len(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct CountingObsSink(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ObservabilitySink for CountingObsSink {
+        async fn emit_batch(&self, events: &[ObservabilityEvent]) -> Result<()> {
+            self.0.fetch_add(events.len(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_runtime_resources_tears_down_telemetry_and_lease_before_propagating_errors() {
+        for (name, shutdown, trigger, metrics_shutdown, maintenance_shutdown, expected_msg) in [
+            (
+                "shutdown_err",
+                Err(Error::Dependency("shutdown failed".into())),
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                "shutdown failed",
+            ),
+            (
+                "trigger_err",
+                Ok(()),
+                Err(Error::Dependency("trigger failed".into())),
+                Ok(()),
+                Ok(()),
+                "trigger failed",
+            ),
+            (
+                "metrics_err",
+                Ok(()),
+                Ok(()),
+                Err(Error::Dependency("metrics failed".into())),
+                Ok(()),
+                "metrics failed",
+            ),
+            (
+                "maintenance_err",
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                Err(Error::Dependency("maintenance failed".into())),
+                "maintenance failed",
+            ),
+        ] {
+            let metrics = Arc::new(Metrics::default());
+            let meter_batches = Arc::new(AtomicUsize::new(0));
+            let meter = Arc::new(
+                UsageMeter::new(
+                    Arc::new(CountingMeterSink(Arc::clone(&meter_batches))),
+                    Arc::clone(&metrics),
+                    16,
+                    16,
+                    Duration::from_secs(60),
+                )
+                .unwrap(),
+            );
+            meter.record(UsageEvent {
+                event_id: format!("evt-{name}"),
+                timestamp_ms: 1,
+                tenant_id: "tenant-a".into(),
+                index_id: None,
+                api_surface: "s3vectors",
+                operation: "QueryVectors",
+                status_code: 200,
+                written_bytes: 0,
+                written_vectors: 0,
+                queried_bytes: 1,
+                scanned_vectors: 1,
+                lexical_docs_scored: 0,
+                consistency: "eventual",
+                storage_logical_bytes: None,
+            });
+
+            let obs_batches = Arc::new(AtomicUsize::new(0));
+            let observability = Arc::new(
+                ObservabilityPipeline::new(
+                    Arc::new(CountingObsSink(Arc::clone(&obs_batches))),
+                    metrics,
+                    16,
+                    16,
+                    Duration::from_secs(60),
+                )
+                .unwrap(),
+            );
+            observability.record(ObservabilityEvent::info(
+                "s3search",
+                "shutdown_test",
+                "flush check",
+            ));
+
+            let (lease_stop, mut lease_rx) = watch::channel(false);
+            let lease_exited = Arc::new(AtomicBool::new(false));
+            let lease_exited_flag = Arc::clone(&lease_exited);
+            let lease_task = tokio::spawn(async move {
+                while !*lease_rx.borrow() {
+                    if lease_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                lease_exited_flag.store(true, Ordering::SeqCst);
+            });
+
+            let err = shutdown_runtime_resources(
+                Some(meter),
+                observability,
+                Some((lease_stop, lease_task)),
+                shutdown,
+                trigger,
+                metrics_shutdown,
+                maintenance_shutdown,
+            )
+            .await
+            .expect_err(name);
+
+            assert!(
+                matches!(err, Error::Dependency(ref msg) if msg == expected_msg),
+                "{name}: unexpected error {err:?}"
+            );
+            assert_eq!(meter_batches.load(Ordering::SeqCst), 1, "{name}");
+            assert_eq!(obs_batches.load(Ordering::SeqCst), 1, "{name}");
+            assert!(lease_exited.load(Ordering::SeqCst), "{name}");
         }
     }
 }

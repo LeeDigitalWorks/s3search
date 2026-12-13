@@ -72,7 +72,6 @@ pub struct FilteredQueryReport {
 #[doc(hidden)]
 pub type FilteredQueryObserver = Arc<dyn Fn(FilteredQueryReport) + Send + Sync>;
 
-#[derive(Clone)]
 pub(super) struct FilteredQueryMetrics {
     results: [[IntCounter; FilteredQueryOutcome::LABELS.len()]; FilteredQueryRoute::LABELS.len()],
     packed: RouteHistograms,
@@ -80,7 +79,6 @@ pub(super) struct FilteredQueryMetrics {
     observer: Arc<RwLock<Option<FilteredQueryObserver>>>,
 }
 
-#[derive(Clone)]
 struct RouteHistograms {
     probe_groups: Histogram,
     pages: Histogram,
@@ -153,14 +151,17 @@ impl FilteredQueryMetrics {
     }
 
     pub(super) fn set_observer(&self, observer: Option<FilteredQueryObserver>) {
-        *self.observer.write().expect("filtered query observer") = observer;
+        *self
+            .observer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
     }
 
     pub(super) fn start(&self, filtered: bool) -> Option<FilteredQueryObservation<'_>> {
         let observer = self
             .observer
             .read()
-            .expect("filtered query observer")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         (filtered || observer.is_some()).then(|| FilteredQueryObservation {
             metrics: self,

@@ -30,8 +30,35 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio::sync::{OnceCell, watch};
 
+#[derive(Clone, Debug)]
+pub(crate) struct CachedSnapshot(pub(crate) Arc<Snapshot>);
+
+impl CachedSnapshot {
+    pub(crate) fn new(snapshot: Snapshot) -> Self {
+        Self(Arc::new(snapshot))
+    }
+
+    pub(crate) fn into_snapshot(self) -> Snapshot {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl std::ops::Deref for CachedSnapshot {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CachedSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 pub(crate) struct EventualSnapshotCache {
-    entries: HashMap<IndexId, (std::time::Instant, Snapshot)>,
+    entries: HashMap<IndexId, (std::time::Instant, CachedSnapshot)>,
     cap: usize,
 }
 
@@ -43,15 +70,15 @@ impl EventualSnapshotCache {
         }
     }
 
-    pub(crate) fn get(&self, id: &IndexId) -> Option<&(std::time::Instant, Snapshot)> {
+    pub(crate) fn get(&self, id: &IndexId) -> Option<&(std::time::Instant, CachedSnapshot)> {
         self.entries.get(id)
     }
 
-    pub(crate) fn peek(&self, id: &IndexId) -> Option<&(std::time::Instant, Snapshot)> {
+    pub(crate) fn peek(&self, id: &IndexId) -> Option<&(std::time::Instant, CachedSnapshot)> {
         self.entries.get(id)
     }
 
-    pub(crate) fn put(&mut self, id: IndexId, value: (std::time::Instant, Snapshot)) {
+    pub(crate) fn put(&mut self, id: IndexId, value: (std::time::Instant, CachedSnapshot)) {
         if self.cap == 0 {
             return;
         }
@@ -68,7 +95,7 @@ impl EventualSnapshotCache {
         self.entries.insert(id, value);
     }
 
-    pub(crate) fn pop(&mut self, id: &IndexId) -> Option<(std::time::Instant, Snapshot)> {
+    pub(crate) fn pop(&mut self, id: &IndexId) -> Option<(std::time::Instant, CachedSnapshot)> {
         self.entries.remove(id)
     }
 
@@ -104,14 +131,14 @@ impl Drop for EventualBgRefreshGuard {
 }
 
 pub(super) type EventualSnapshotFlights =
-    std::sync::Mutex<HashMap<IndexId, Weak<OnceCell<(std::time::Instant, Snapshot)>>>>;
+    std::sync::Mutex<HashMap<IndexId, Weak<OnceCell<(std::time::Instant, CachedSnapshot)>>>>;
 
 struct PendingWave<T> {
     start_tx: watch::Sender<bool>,
     start_rx: watch::Receiver<bool>,
     waiters: AtomicUsize,
     released: AtomicBool,
-    cell: OnceCell<std::result::Result<T, Arc<Error>>>,
+    cell: OnceCell<std::result::Result<Arc<T>, Arc<Error>>>,
 }
 
 fn clone_coalesced_error(error: &Error) -> Error {
@@ -199,7 +226,10 @@ struct ActiveGuard<K: Eq + std::hash::Hash + Clone, T> {
 
 impl<K: Eq + std::hash::Hash + Clone, T> Drop for ActiveGuard<K, T> {
     fn drop(&mut self) {
-        let mut flights = self.flights.lock().expect("coalescer flights lock");
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         advance_or_clear_locked(&mut flights, &self.id);
     }
 }
@@ -215,7 +245,10 @@ impl<K: Eq + std::hash::Hash + Clone, T> Drop for WaiterGuard<K, T> {
         if self.wave.released.load(Ordering::Acquire) {
             return;
         }
-        let mut flights = self.flights.lock().expect("coalescer flights lock");
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remaining = self.wave.waiters.fetch_sub(1, Ordering::AcqRel) - 1;
         let is_active_wave = flights
             .get(&self.id)
@@ -312,10 +345,10 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
                 let _ = rx.wait_for(|&started| started).await;
                 let outcome = wave
                     .cell
-                    .get_or_init(|| async { fetch().await.map_err(Arc::new) })
+                    .get_or_init(|| async { fetch().await.map(Arc::new).map_err(Arc::new) })
                     .await;
                 match outcome {
-                    Ok(value) => Ok(value.clone()),
+                    Ok(value) => Ok(T::clone(value)),
                     Err(err) => Err(clone_coalesced_error(err)),
                 }
             }
@@ -1179,6 +1212,7 @@ impl Engine {
                                     )
                                     .await
                                     {
+                                        let fresh = CachedSnapshot::new(fresh);
                                         let mut cache =
                                             cache.write().expect("eventual snapshot cache lock");
                                         if eviction_epochs.epoch_of(&id.tenant) == fill_epoch
@@ -1195,7 +1229,7 @@ impl Engine {
                                 });
                             }
                         }
-                        return Ok((snapshot, elapsed.as_millis() as u64));
+                        return Ok((snapshot.into_snapshot(), elapsed.as_millis() as u64));
                     }
                 }
                 let flight = {
@@ -1224,6 +1258,7 @@ impl Engine {
                         .await?;
                         drop(selection);
                         let fetched_at = std::time::Instant::now();
+                        let snapshot = CachedSnapshot::new(snapshot);
                         if self.ram_cache_enabled {
                             let mut cache = self
                                 .eventual_snapshot_cache
@@ -1243,7 +1278,7 @@ impl Engine {
                     })
                     .await?;
                 let age_ms = fetched_at.elapsed().as_millis() as u64;
-                Ok((snapshot.clone(), age_ms))
+                Ok((snapshot.clone().into_snapshot(), age_ms))
             }
         }
     }
@@ -1931,5 +1966,63 @@ mod tests {
         }
         assert_eq!(wave2_calls.load(Ordering::SeqCst), 1);
         assert!(!coalescer.is_active(&id));
+    }
+
+    #[test]
+    fn eventual_snapshot_cache_shares_arc_and_guards_survive_poisoned_lock() {
+        let mut cache = EventualSnapshotCache::new();
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "i".into(),
+        };
+        let snap = Snapshot {
+            wal_floor: 0,
+            cursor: 7,
+            manifest: None,
+            slot_cut: None,
+            wal: Vec::new(),
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            },
+        };
+        let stored = CachedSnapshot::new(snap);
+        let stored_arc = Arc::clone(&stored.0);
+        cache.put(id.clone(), (std::time::Instant::now(), stored));
+        let (_, hit) = cache.get(&id).unwrap().clone();
+        assert!(Arc::ptr_eq(&hit.0, &stored_arc));
+        let mut mutated = hit;
+        mutated.cursor = 9;
+        assert_eq!(cache.peek(&id).unwrap().1.cursor, 7);
+        assert_eq!(mutated.cursor, 9);
+
+        let coalescer = LinearizableKeyCoalescer::<IndexId, u64>::default();
+        let flights = Arc::clone(&coalescer.flights);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = flights.lock().unwrap();
+            panic!("poison coalescer lock");
+        }));
+        let active = ActiveGuard {
+            id: id.clone(),
+            flights: Arc::clone(&coalescer.flights),
+        };
+        drop(active);
+
+        let wave = Arc::new(PendingWave::new());
+        wave.waiters.store(1, Ordering::Release);
+        let waiter = WaiterGuard {
+            id: id.clone(),
+            wave,
+            flights: Arc::clone(&coalescer.flights),
+        };
+        drop(waiter);
+        assert!(
+            !coalescer
+                .flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&id)
+        );
     }
 }

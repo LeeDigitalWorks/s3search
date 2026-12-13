@@ -13,7 +13,7 @@ use crate::{
 use axum::{
     Router,
     body::{Body, HttpBody},
-    http::{Request, Response, StatusCode, Version, request::Parts},
+    http::{HeaderValue, Request, Response, StatusCode, Version, request::Parts},
     response::IntoResponse,
 };
 use bytes::Bytes;
@@ -30,7 +30,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpSocket, TcpStream},
     sync::{Semaphore, SemaphorePermit, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
@@ -50,8 +50,34 @@ pub(in crate::api) const QUERY_ADMISSION_WAIT: Duration = Duration::from_millis(
 pub(in crate::api) const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 pub(super) const HEADER_DEADLINE: Duration = Duration::from_secs(5);
 pub(super) const CONNECTION_MAX_AGE: Duration = Duration::from_secs(300);
+pub(super) const CONNECTION_MAX_AGE_MIN: Duration =
+    Duration::from_millis(CONNECTION_MAX_AGE.as_millis() as u64 * 85 / 100);
+pub(super) const CONNECTION_MAX_AGE_MAX: Duration =
+    Duration::from_millis(CONNECTION_MAX_AGE.as_millis() as u64 * 115 / 100);
 const CONNECTION_DRAIN_DEADLINE: Duration = Duration::from_secs(35);
 const ACCEPT_RETRY_MS: [u64; 5] = [25, 50, 100, 200, 400];
+
+fn random_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    let mut x = FALLBACK_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+pub(super) fn jittered_connection_max_age() -> Duration {
+    let min_ms = CONNECTION_MAX_AGE_MIN.as_millis() as u64;
+    let max_ms = CONNECTION_MAX_AGE_MAX.as_millis() as u64;
+    let span_ms = max_ms - min_ms + 1;
+    let offset_ms = ((u128::from(random_u64()) * u128::from(span_ms)) >> 64) as u64;
+    Duration::from_millis(min_ms + offset_ms)
+}
 
 pub(super) async fn accept_with_retry<T, F: Future<Output = io::Result<T>>>(
     mut accept: impl FnMut() -> F,
@@ -228,12 +254,14 @@ pub(super) async fn serve_connection(
         .http1()
         .keep_alive(keep_alive)
         .max_headers(MAX_HEADERS)
-        .max_buf_size(32 * 1024)
+        .max_buf_size(128 * 1024)
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_DEADLINE);
     builder
         .http2()
         .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .max_frame_size(32 * 1024)
         .max_header_list_size(MAX_HEADER_BYTES as u32)
         .keep_alive_interval(Some(Duration::from_secs(15)))
         .keep_alive_timeout(Duration::from_secs(10));
@@ -243,11 +271,12 @@ pub(super) async fn serve_connection(
         service.call(request)
     });
     let connection = builder.serve_connection(TokioIo::new(socket), service);
+    let max_age = jittered_connection_max_age();
     tokio::pin!(connection);
     tokio::select! {
         _ = &mut connection => return true,
         _ = draining.changed() => {},
-        _ = tokio::time::sleep(CONNECTION_MAX_AGE) => {},
+        _ = tokio::time::sleep(max_age) => {},
     }
     // Stop accepting requests on this socket and give any active response time to finish.
     connection.as_mut().graceful_shutdown();
@@ -272,10 +301,7 @@ pub(in crate::api) fn wire_response(result: WireResponse) -> Response<Body> {
     )
         .into_response();
     let headers = response.headers_mut();
-    headers.insert(
-        "content-type",
-        "application/json".parse().expect("static header"),
-    );
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
     if let Ok(value) = result.request_id.parse() {
         headers.insert("x-amzn-requestid", value);
     }
@@ -291,7 +317,7 @@ pub(in crate::api) fn wire_response(result: WireResponse) -> Response<Body> {
         }
     }
     if let Some(code) = result.error_code {
-        headers.insert("x-amzn-errortype", code.parse().expect("static error code"));
+        headers.insert("x-amzn-errortype", HeaderValue::from_static(code));
     }
     response
 }
@@ -335,11 +361,7 @@ pub(in crate::api) fn failure_with_id(
     message: &str,
     request_id: &str,
 ) -> Response<Body> {
-    let mut failure = wire_response(wire_error(status, code, message, request_id.to_owned()));
-    failure
-        .headers_mut()
-        .insert("connection", "close".parse().expect("static header"));
-    failure
+    wire_response(wire_error(status, code, message, request_id.to_owned()))
 }
 
 pub(in crate::api) fn cold_overload(request_id: &str) -> Response<Body> {
@@ -728,8 +750,19 @@ impl ApiServer {
                 "API HTTP requires explicit loopback development opt-in".into(),
             ));
         }
-        let listener = TcpListener::bind(address)
-            .await
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .map_err(|_| Error::Dependency("API listen failed".into()))?;
+        socket
+            .set_reuseaddr(true)
+            .map_err(|_| Error::Dependency("API listen failed".into()))?;
+        socket
+            .bind(address)
+            .map_err(|_| Error::Dependency("API listen failed".into()))?;
+        let listener = socket
+            .listen(1024)
             .map_err(|_| Error::Dependency("API listen failed".into()))?;
         let address = listener
             .local_addr()
@@ -761,7 +794,7 @@ impl ApiServer {
                 let Ok(permit) = capacity.clone().try_acquire_owned() else {
                     continue;
                 };
-                if keep_alive && socket.set_nodelay(true).is_err() {
+                if socket.set_nodelay(true).is_err() {
                     continue;
                 }
                 let app = app.clone();

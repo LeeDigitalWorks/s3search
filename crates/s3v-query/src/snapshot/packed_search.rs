@@ -158,6 +158,9 @@ pub async fn search_packed_snapshot_planned(
         } else {
             1
         });
+    let schema = Arc::new(snapshot.schema.clone());
+    let vector: Arc<[f32]> = vector.into();
+    let filter = filter.cloned().map(Arc::new);
     for ordinal in 0..=page_count {
         let records = if ordinal == page_count {
             Arc::new(overlay.take().expect("score WAL overlay once"))
@@ -178,9 +181,9 @@ pub async fn search_packed_snapshot_planned(
             records
         };
         let started = timing.is_some().then(Instant::now);
-        let schema = snapshot.schema.clone();
-        let vector = vector.to_vec();
-        let filter = filter.cloned();
+        let schema = schema.clone();
+        let vector = vector.clone();
+        let filter = filter.clone();
         let permit = read_cpu_permit(cpu.clone(), timing.as_deref_mut(), "packed_scoring")?;
         let superseded = (ordinal != page_count).then(|| changed.clone());
         let (page_hits, page_matches) = tokio::task::spawn_blocking(move || {
@@ -188,7 +191,7 @@ pub async fn search_packed_snapshot_planned(
             let live = records
                 .iter()
                 .filter(|(key, _)| superseded.as_ref().is_none_or(|keys| !keys.contains(*key)));
-            let page_hits = crate::score_records(&schema, live, &vector, top_k, filter.as_ref())?;
+            let page_hits = crate::score_records(&schema, live, &vector, top_k, filter.as_deref())?;
             let page_matches = page_hits
                 .iter()
                 .filter_map(|hit| records.get_key_value(&hit.key))
