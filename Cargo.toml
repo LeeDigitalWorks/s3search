@@ -47,6 +47,7 @@ lru = "=0.19.2"
 bytes = "1"
 futures = "0.3"
 object_store = { version = "=0.14.2", features = ["aws"] }
+parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 s3v-filter = { path = "crates/s3v-filter" }

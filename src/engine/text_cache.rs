@@ -20,13 +20,13 @@ struct EvictionEpochState {
 
 #[derive(Clone)]
 pub(super) struct TenantEvictionEpochs {
-    state: Arc<std::sync::Mutex<EvictionEpochState>>,
+    state: Arc<parking_lot::Mutex<EvictionEpochState>>,
 }
 
 impl TenantEvictionEpochs {
     pub(super) fn new() -> Self {
         Self {
-            state: Arc::new(std::sync::Mutex::new(EvictionEpochState {
+            state: Arc::new(parking_lot::Mutex::new(EvictionEpochState {
                 by_tenant: lru::LruCache::new(
                     std::num::NonZeroUsize::new(EVICTION_EPOCH_CACHE_ENTRIES)
                         .expect("eviction epoch cache entry cap must be non-zero"),
@@ -38,12 +38,12 @@ impl TenantEvictionEpochs {
     }
 
     pub(super) fn epoch_of(&self, tenant: &str) -> u64 {
-        let state = self.state.lock().expect("eviction epoch lock");
+        let state = self.state.lock();
         state.by_tenant.peek(tenant).copied().unwrap_or(state.floor)
     }
 
     pub(super) fn bump_tenant(&self, tenant: &str) -> u64 {
-        let mut state = self.state.lock().expect("eviction epoch lock");
+        let mut state = self.state.lock();
         let epoch = state.next;
         state.next = state.next.saturating_add(1);
         if let Some((_, evicted_epoch)) = state.by_tenant.push(tenant.to_owned(), epoch) {
@@ -53,7 +53,7 @@ impl TenantEvictionEpochs {
     }
 
     pub(super) fn bump_all(&self) -> u64 {
-        let mut state = self.state.lock().expect("eviction epoch lock");
+        let mut state = self.state.lock();
         let epoch = state.next;
         state.next = state.next.saturating_add(1);
         state.by_tenant.clear();
@@ -151,7 +151,7 @@ struct CachedTextIndex {
 #[cfg(feature = "lexical-search")]
 #[derive(Clone)]
 pub(crate) struct TextIndexCache<K> {
-    state: Arc<std::sync::Mutex<TextIndexCacheState<K>>>,
+    state: Arc<parking_lot::Mutex<TextIndexCacheState<K>>>,
     epochs: TenantEvictionEpochs,
 }
 
@@ -170,7 +170,7 @@ struct TextIndexCacheState<K> {
 impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     pub(super) fn with_epochs(epochs: TenantEvictionEpochs) -> Self {
         Self {
-            state: Arc::new(std::sync::Mutex::new(TextIndexCacheState {
+            state: Arc::new(parking_lot::Mutex::new(TextIndexCacheState {
                 entries: lru::LruCache::new(
                     std::num::NonZeroUsize::new(TEXT_INDEX_CACHE_MAX_ENTRIES)
                         .expect("text index cache entry cap must be non-zero"),
@@ -184,7 +184,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     }
 
     pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
-        let mut state = self.state.lock().expect("text index cache lock");
+        let mut state = self.state.lock();
         state.max_bytes = max_bytes.max(1);
         while state.used_bytes > state.max_bytes {
             let Some((_, evicted)) = state.entries.pop_lru() else {
@@ -205,7 +205,6 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     pub(crate) fn get(&self, key: &K) -> Option<Arc<TextIndex>> {
         self.state
             .lock()
-            .expect("text index cache lock")
             .entries
             .get(key)
             .map(|entry| entry.index.clone())
@@ -213,7 +212,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
 
     /// Return a per-key singleflight mutex shared by concurrent cold opens of the same cut.
     pub(crate) fn inflight_gate(&self, key: &K) -> Arc<tokio::sync::Mutex<()>> {
-        let mut state = self.state.lock().expect("text index cache lock");
+        let mut state = self.state.lock();
         if let Some(gate) = state.inflight.get(key).and_then(std::sync::Weak::upgrade) {
             return gate;
         }
@@ -230,7 +229,6 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     pub(crate) fn has_inflight(&self, key: &K) -> bool {
         self.state
             .lock()
-            .expect("text index cache lock")
             .inflight
             .get(key)
             .is_some_and(|weak| weak.strong_count() > 0)
@@ -243,7 +241,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
         expected_epoch: u64,
     ) -> bool {
         let bytes = index.estimated_bytes();
-        let mut state = self.state.lock().expect("text index cache lock");
+        let mut state = self.state.lock();
         if bytes > state.max_bytes {
             return false;
         }
@@ -268,7 +266,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     }
 
     fn evict_matching(&self, predicate: impl Fn(&K) -> bool) -> usize {
-        let mut state = self.state.lock().expect("text index cache lock");
+        let mut state = self.state.lock();
         let keys: Vec<_> = state
             .entries
             .iter()
@@ -294,7 +292,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     }
 
     pub(super) fn clear(&self) {
-        let mut state = self.state.lock().expect("text index cache lock");
+        let mut state = self.state.lock();
         state.entries.clear();
         state.used_bytes = 0;
         state.inflight.retain(|_, weak| weak.strong_count() > 0);
@@ -302,21 +300,17 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.state
-            .lock()
-            .expect("text index cache lock")
-            .entries
-            .len()
+        self.state.lock().entries.len()
     }
 
     #[cfg(test)]
     pub(crate) fn max_bytes(&self) -> usize {
-        self.state.lock().expect("text index cache lock").max_bytes
+        self.state.lock().max_bytes
     }
 
     #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> usize {
-        self.state.lock().expect("text index cache lock").used_bytes
+        self.state.lock().used_bytes
     }
 }
 

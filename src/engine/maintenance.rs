@@ -1829,10 +1829,8 @@ mod tests {
     use crate::metadata::{Metadata, object::ObjectMetadata};
     use crate::storage::{BlobStore, ObjectStoreBlob};
     use bytes::Bytes;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    };
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::Barrier;
 
     struct TestClock(AtomicU64);
@@ -1870,7 +1868,7 @@ mod tests {
         }
 
         async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
-            let barrier = self.barrier.lock().unwrap().clone();
+            let barrier = self.barrier.lock().clone();
             if let Some(barrier) = barrier {
                 tokio::time::timeout(Duration::from_secs(5), barrier.wait())
                     .await
@@ -1879,7 +1877,6 @@ mod tests {
             if self
                 .fail_key
                 .lock()
-                .unwrap()
                 .as_deref()
                 .is_some_and(|target| target == reference.key)
             {
@@ -1991,7 +1988,7 @@ mod tests {
             setup_retired_fixture("retire_partial_prefix", 4, 4).await;
 
         // Inject failure on object #2 while #0, #1, and #3 succeed in the same wave.
-        *faulty_blobs.fail_key.lock().unwrap() = Some(objects[2].key.clone());
+        *faulty_blobs.fail_key.lock() = Some(objects[2].key.clone());
         let err = engine
             .delete_retired(&principal, &id, &ticket_id)
             .await
@@ -2006,8 +2003,8 @@ mod tests {
         );
 
         // Clear fault and barrier (retry has 2 remaining objects) and verify clean completion.
-        *faulty_blobs.fail_key.lock().unwrap() = None;
-        *faulty_blobs.barrier.lock().unwrap() = None;
+        *faulty_blobs.fail_key.lock() = None;
+        *faulty_blobs.barrier.lock() = None;
         let completed = engine
             .delete_retired(&principal, &id, &ticket_id)
             .await
@@ -2035,7 +2032,7 @@ mod tests {
 
         // Fail #2 in the 4-object wave while #0, #1, and #3 return Ok(()). Only #0 and #1 are
         // committed into prefix_ok, so #3 (which will be retried) must not double-count.
-        *faulty_blobs.fail_key.lock().unwrap() = Some(objects[2].key.clone());
+        *faulty_blobs.fail_key.lock() = Some(objects[2].key.clone());
         let err = engine
             .delete_retired(&principal, &id, &ticket_id)
             .await
@@ -2047,8 +2044,8 @@ mod tests {
             "partial wave must only count contiguous prefix deletions (2), not post-failure Ok deletes (3)"
         );
 
-        *faulty_blobs.fail_key.lock().unwrap() = None;
-        *faulty_blobs.barrier.lock().unwrap() = None;
+        *faulty_blobs.fail_key.lock() = None;
+        *faulty_blobs.barrier.lock() = None;
         let completed = engine
             .delete_retired(&principal, &id, &ticket_id)
             .await

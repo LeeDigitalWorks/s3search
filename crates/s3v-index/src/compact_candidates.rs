@@ -581,6 +581,53 @@ impl<const BITS: usize> PreparedRaBitQTables<BITS> {
         self.fill_rotated_diff_inner(dimension, q_rot, c_rot, Some(scratch))
     }
 
+    /// Rebuilds `self` in place directly from pre-rotated `f32` vectors using a caller-owned
+    /// `f32` scratch buffer, avoiding per-cluster `f64 -> f32` narrowing on the hot path.
+    pub fn fill_rotated_diff_f32_with_scratch(
+        &mut self,
+        dimension: usize,
+        q_rot: &[f32],
+        c_rot: &[f32],
+        scratch: &mut Vec<f32>,
+    ) -> Result<bool> {
+        let Some(padded_dim) = dimension.checked_next_power_of_two() else {
+            return Ok(false);
+        };
+        if padded_dim == 0 || q_rot.len() != padded_dim || c_rot.len() != padded_dim {
+            return Ok(false);
+        }
+        let use_bitplanes = BITS > 0 && padded_dim >= 256;
+        if use_bitplanes {
+            if !matches!(self, Self::BitPlane(_)) {
+                *self = Self::BitPlane(rabitq::BitPlaneTables::empty());
+            }
+            if let Self::BitPlane(bp) = self
+                && bp.fill_rotated_diff_f32_with_scratch(q_rot, c_rot, scratch)?
+            {
+                return Ok(true);
+            }
+            let diff: Vec<f64> = q_rot
+                .iter()
+                .zip(c_rot)
+                .map(|(&q, &c)| f64::from(q) - f64::from(c))
+                .collect();
+            *self = Self::FallbackF64(rabitq::NibbleTables::from_rotated(&diff)?);
+            return Ok(true);
+        }
+        *self = match rabitq::NibbleTablesF32::from_rotated_diff_f32(q_rot, c_rot)? {
+            Some(t) => Self::NibbleF32(t),
+            None => {
+                let diff: Vec<f64> = q_rot
+                    .iter()
+                    .zip(c_rot)
+                    .map(|(&q, &c)| f64::from(q) - f64::from(c))
+                    .collect();
+                Self::FallbackF64(rabitq::NibbleTables::from_rotated(&diff)?)
+            }
+        };
+        Ok(true)
+    }
+
     fn fill_rotated_diff_inner(
         &mut self,
         dimension: usize,
@@ -3140,6 +3187,153 @@ mod tests {
                     .unwrap();
                 assert_eq!(got, expected);
             }
+        }
+    }
+
+    #[test]
+    fn prepared_rabitq_tables_fill_rotated_diff_f32_with_scratch_covers_nibble_bitplane_and_fallback()
+     {
+        let mut tables = PreparedRaBitQTables::<4>::boxed_empty_bitplane();
+        let mut tables_f64 = PreparedRaBitQTables::<4>::boxed_empty_bitplane();
+        let mut scratch = Vec::new();
+        let mut scratch_f64 = Vec::new();
+
+        for metric in [Metric::Cosine, Metric::Euclidean] {
+            for dim in [128_usize, 384] {
+                let row_count = 29_usize;
+                let center: Vec<f64> = (0..dim).map(|i| ((i % 9) as f64 - 4.0) * 0.05).collect();
+                let mut docs = Vec::with_capacity(row_count);
+                for r in 0..row_count {
+                    let mut vec_vals = Vec::with_capacity(dim);
+                    for (i, &c) in center.iter().enumerate().take(dim) {
+                        let d = (((r * 13 + i * 7) % 23) as f32 - 11.0) * 0.04;
+                        vec_vals.push(c as f32 + d);
+                    }
+                    let mut doc = record(&format!("k-{r:03}"), vec_vals);
+                    doc.sequence = (r + 1) as u64;
+                    docs.push(doc);
+                }
+                let payload = encode_with_metric(
+                    Encoding::RaBitQ,
+                    metric,
+                    &center,
+                    dim,
+                    docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+                )
+                .unwrap();
+                let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+                let query: Vec<f32> = (0..dim)
+                    .map(|i| center[i] as f32 + (((i * 5 + 3) % 19) as f32 - 9.0) * 0.02)
+                    .collect();
+                let q_coord = crate::centroids::coordinates(metric, &query);
+                let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
+                let c_rot = rabitq::rotate(dim, &center).unwrap();
+                let q_rot_f32: Vec<f32> = q_rot.iter().map(|&v| v as f32).collect();
+                let c_rot_f32: Vec<f32> = c_rot.iter().map(|&v| v as f32).collect();
+                let q_rot_round: Vec<f64> = q_rot_f32.iter().map(|&v| f64::from(v)).collect();
+                let c_rot_round: Vec<f64> = c_rot_f32.iter().map(|&v| f64::from(v)).collect();
+                let q_norm = (metric == Metric::Cosine).then(|| l2_norm(&query));
+                let q_rel_norm_sq: f64 = residual_with_norm(&query, &center, q_norm)
+                    .map(|v| v * v)
+                    .sum();
+
+                assert!(
+                    tables
+                        .fill_rotated_diff_f32_with_scratch(
+                            dim,
+                            &q_rot_f32,
+                            &c_rot_f32,
+                            &mut scratch
+                        )
+                        .unwrap()
+                );
+                assert!(
+                    tables_f64
+                        .fill_rotated_diff_with_scratch(
+                            dim,
+                            &q_rot_round,
+                            &c_rot_round,
+                            &mut scratch_f64,
+                        )
+                        .unwrap()
+                );
+                if dim < 256 {
+                    assert!(matches!(
+                        tables.as_ref(),
+                        PreparedRaBitQTables::NibbleF32(_)
+                    ));
+                } else {
+                    assert!(matches!(tables.as_ref(), PreparedRaBitQTables::BitPlane(_)));
+                }
+
+                let mut c_expected = f64::INFINITY;
+                let mut expected = Vec::new();
+                owned
+                    .score_with_threshold_prepared_with_tables::<4, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(q_norm),
+                        Some(&q_rot_round),
+                        Some(&c_rot_round),
+                        Some(q_rel_norm_sq),
+                        Some(tables_f64.as_ref()),
+                        &mut c_expected,
+                        false,
+                        |_| false,
+                        |p, s, k, d, _| expected.push((p, s, k.to_string(), d)),
+                    )
+                    .unwrap();
+
+                let mut c_got = f64::INFINITY;
+                let mut got = Vec::new();
+                owned
+                    .score_with_threshold_prepared_with_tables::<4, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(q_norm),
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        Some(tables.as_ref()),
+                        &mut c_got,
+                        false,
+                        |_| false,
+                        |p, s, k, d, _| got.push((p, s, k.to_string(), d)),
+                    )
+                    .unwrap();
+                assert_eq!(got, expected);
+            }
+        }
+
+        // Dimension mismatch returns Ok(false).
+        assert!(
+            !tables
+                .fill_rotated_diff_f32_with_scratch(
+                    256,
+                    &[0.0_f32; 128],
+                    &[0.0_f32; 128],
+                    &mut scratch
+                )
+                .unwrap()
+        );
+
+        // Overflowing f32 subtraction falls back to FallbackF64 cleanly for both <256 and >=256.
+        for dim in [128_usize, 256] {
+            let mut q_ovf = vec![0.0_f32; dim];
+            let mut c_ovf = vec![0.0_f32; dim];
+            q_ovf[0] = 3.0e38_f32;
+            c_ovf[0] = -3.0e38_f32;
+            assert!(
+                tables
+                    .fill_rotated_diff_f32_with_scratch(dim, &q_ovf, &c_ovf, &mut scratch)
+                    .unwrap()
+            );
+            assert!(matches!(
+                tables.as_ref(),
+                PreparedRaBitQTables::FallbackF64(_)
+            ));
         }
     }
 }

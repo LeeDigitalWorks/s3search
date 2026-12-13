@@ -734,6 +734,8 @@ pub(super) async fn search_centroid_pages_overlay(
     Ok((hits, Arc::new(records)))
 }
 
+pub(super) const CLUSTER_NONE: u32 = u32::MAX;
+
 // Distances can be negative for the one-bit estimator. Use total_cmp to
 // keep the max heap ordered by worst candidate, including the tie-break.
 #[derive(Clone)]
@@ -741,8 +743,31 @@ pub(super) struct CompactCandidate {
     pub(super) distance: f64,
     pub(super) key: String,
     ordinal: u32,
-    cluster: Option<usize>,
+    cluster: u32,
     sequence: u64,
+}
+
+impl CompactCandidate {
+    #[inline]
+    pub(super) fn cluster(&self) -> Option<usize> {
+        (self.cluster != CLUSTER_NONE).then_some(self.cluster as usize)
+    }
+
+    #[inline]
+    pub(super) fn from_cluster(cluster: Option<usize>) -> u32 {
+        match cluster {
+            None => CLUSTER_NONE,
+            Some(index) => {
+                let compact =
+                    u32::try_from(index).expect("compact candidate cluster index must fit in u32");
+                assert!(
+                    compact != CLUSTER_NONE,
+                    "compact candidate cluster index collides with CLUSTER_NONE"
+                );
+                compact
+            }
+        }
+    }
 }
 
 impl PartialEq for CompactCandidate {
@@ -764,7 +789,7 @@ impl Ord for CompactCandidate {
         self.distance
             .total_cmp(&other.distance)
             .then_with(|| self.key.cmp(&other.key))
-            .then_with(|| self.cluster.cmp(&other.cluster))
+            .then_with(|| self.cluster().cmp(&other.cluster()))
             .then_with(|| self.ordinal.cmp(&other.ordinal))
             .then_with(|| self.sequence.cmp(&other.sequence))
     }
@@ -842,7 +867,7 @@ pub(super) async fn search_compact_pages_timed(
     checkpoint: &dyn ProtectedCheckpointView,
     encoding: s3v_index::Encoding,
     clusters: &[&s3v_index::centroid_blocks::Cluster],
-    cluster_rotations: &[Option<&Arc<[f64]>>],
+    cluster_rotations: &[Option<&Arc<[f32]>>],
     cluster_centers: &[&Arc<[f64]>],
     cluster_distances: &[f64],
     request: crate::CentroidQuery<'_>,
@@ -883,6 +908,24 @@ pub(super) async fn search_compact_pages_timed(
             None => s3v_index::rabitq::rotate(key.schema.dimension, coordinates)
                 .ok()
                 .map(Arc::from),
+        }
+    } else {
+        None
+    };
+    let q_rot_f32: Option<Arc<[f32]>> = if encoding == s3v_index::Encoding::RaBitQ {
+        match prepared.as_deref() {
+            Some(prepared) => prepared.rotated_query_f32_arc(),
+            None => q_rot.as_deref().and_then(|qr| {
+                let mut narrowed = Vec::with_capacity(qr.len());
+                for &v in qr {
+                    let f = v as f32;
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    narrowed.push(f);
+                }
+                Some(Arc::from(narrowed))
+            }),
         }
     } else {
         None
@@ -1050,7 +1093,7 @@ pub(super) async fn search_compact_pages_timed(
                 index: usize,
                 member: usize,
                 center: ClusterCenter,
-                c_rot: Option<Arc<[f64]>>,
+                c_rot: Option<Arc<[f32]>>,
                 q_rel_norm_sq: f64,
                 local: bool,
                 page_count: usize,
@@ -1082,7 +1125,7 @@ pub(super) async fn search_compact_pages_timed(
             let scored_batches: Vec<ScoredBatchItem> = wave
                 .into_iter()
                 .map(|(indexes, batch)| {
-                    let can_omit_center = q_rot.is_some() && batch.supports_prepared_rabitq();
+                    let can_omit_center = q_rot_f32.is_some() && batch.supports_prepared_rabitq();
                     let clusters = indexes
                         .into_iter()
                         .map(|index| {
@@ -1135,6 +1178,7 @@ pub(super) async fn search_compact_pages_timed(
                 .filter(|p| p.is_valid_query())
                 .map(|p| p.query_norm());
             let q_rot = q_rot.clone();
+            let q_rot_f32 = q_rot_f32.clone();
             let metric = key.schema.metric;
             let overlay_ref = overlay.clone();
             let has_changed = !overlay_ref.changed.is_empty();
@@ -1163,14 +1207,15 @@ pub(super) async fn search_compact_pages_timed(
                                        cutoff: &mut f64,
                                        candidates_in: &mut compact_workspace::CompactCandidates|
                      -> Result<bool> {
-                        let target_cluster = target.local.then_some(target.index);
+                        let target_cluster =
+                            CompactCandidate::from_cluster(target.local.then_some(target.index));
                         frame.score_threshold_prepared_with_tables(
                             target.center.as_deref(),
                             metric,
                             &vector,
                             prevalidated_query_norm,
                             q_rot.as_deref(),
-                            target.c_rot.as_deref(),
+                            None,
                             Some(target.q_rel_norm_sq),
                             tables,
                             target.page_count,
@@ -1230,14 +1275,14 @@ pub(super) async fn search_compact_pages_timed(
                         f32_scratch: &mut Vec<f32>,
                         encoding: s3v_index::Encoding,
                         dimension: usize,
-                        q_rot: Option<&[f64]>,
-                        c_rot: Option<&[f64]>,
+                        q_rot: Option<&[f32]>,
+                        c_rot: Option<&[f32]>,
                     ) -> Result<Option<&'a s3v_index::compact_candidates::PreparedRaBitQTables<4>>>
                     {
                         if encoding == s3v_index::Encoding::RaBitQ
                             && let (Some(qr), Some(cr)) = (q_rot, c_rot)
                             && let Some(tables) = scratch.as_deref_mut()
-                            && tables.fill_rotated_diff_with_scratch(
+                            && tables.fill_rotated_diff_f32_with_scratch(
                                 dimension,
                                 qr,
                                 cr,
@@ -1249,7 +1294,7 @@ pub(super) async fn search_compact_pages_timed(
                         Ok(None)
                     }
                     let mut tables_scratch = if encoding == s3v_index::Encoding::RaBitQ
-                        && q_rot.is_some()
+                        && q_rot_f32.is_some()
                     {
                         Some(s3v_index::compact_candidates::PreparedRaBitQTables::<4>::boxed_empty_bitplane())
                     } else {
@@ -1273,7 +1318,7 @@ pub(super) async fn search_compact_pages_timed(
                                 &mut f32_scratch,
                                 encoding,
                                 vector.len(),
-                                q_rot.as_deref(),
+                                q_rot_f32.as_deref(),
                                 target.c_rot.as_deref(),
                             )?;
                             if score_frame(target, &frame, tables, &mut cutoff, &mut candidates_in)?
@@ -1289,7 +1334,7 @@ pub(super) async fn search_compact_pages_timed(
                                 &mut f32_scratch,
                                 encoding,
                                 vector.len(),
-                                q_rot.as_deref(),
+                                q_rot_f32.as_deref(),
                                 target.c_rot.as_deref(),
                             )?;
                             let mut found = false;
@@ -1453,7 +1498,7 @@ pub(super) async fn search_compact_pages_timed(
         let first = &group[0];
         let ordinal = first.ordinal as usize;
         let local: Option<&ObjectRef> = first
-            .cluster
+            .cluster()
             .map(|cluster| &ranked[cluster].1.rerank_pages[ordinal]);
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
             let rerank_object: &ObjectRef =
@@ -1721,7 +1766,7 @@ pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize 
             .saturating_add(record.document.text.as_deref().map_or(0, str::len));
         total = total.saturating_add(doc_bytes.saturating_add(64));
     }
-    total.saturating_add(records.inv_norms_bytes()).max(1024)
+    total.saturating_add(records.meta_bytes()).max(1024)
 }
 
 fn search_centroids_overlay(
@@ -2392,6 +2437,64 @@ mod global_rerank_tests {
                 full_pairs, expected_pairs,
                 "expanded full order mismatch for partial_probes={partial_probes:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod compact_candidate_tests {
+    use super::*;
+
+    fn candidate(
+        distance: f64,
+        key: &str,
+        cluster: Option<usize>,
+        ordinal: u32,
+        sequence: u64,
+    ) -> CompactCandidate {
+        CompactCandidate {
+            distance,
+            key: key.to_owned(),
+            ordinal,
+            cluster: CompactCandidate::from_cluster(cluster),
+            sequence,
+        }
+    }
+
+    #[test]
+    fn compact_candidate_layout_is_at_most_48_bytes_and_round_trips_cluster() {
+        assert!(
+            size_of::<CompactCandidate>() <= 48,
+            "expected CompactCandidate <= 48 bytes, got {}",
+            size_of::<CompactCandidate>()
+        );
+        assert_eq!(CompactCandidate::from_cluster(None), CLUSTER_NONE);
+        for cluster in [None, Some(0), Some(1), Some(CLUSTER_NONE as usize - 1)] {
+            let item = candidate(0.5, "doc", cluster, 7, 9);
+            assert_eq!(item.cluster(), cluster);
+        }
+    }
+
+    #[test]
+    fn compact_candidate_ord_preserves_exact_deterministic_tie_breaking() {
+        let ordered = [
+            candidate(-0.0, "a", None, 0, 0),
+            candidate(0.0, "a", None, 0, 0),
+            candidate(0.0, "a", None, 0, 1),
+            candidate(0.0, "a", None, 1, 0),
+            candidate(0.0, "a", Some(0), 0, 0),
+            candidate(0.0, "a", Some(1), 0, 0),
+            candidate(0.0, "b", None, 0, 0),
+        ];
+        for (i, lhs) in ordered.iter().enumerate() {
+            assert_eq!(lhs.cmp(lhs), std::cmp::Ordering::Equal);
+            assert!(lhs == lhs);
+            for (j, rhs) in ordered.iter().enumerate() {
+                let expected = i.cmp(&j);
+                assert_eq!(lhs.cmp(rhs), expected, "pair ({i}, {j})");
+                assert_eq!(lhs.partial_cmp(rhs), Some(expected), "pair ({i}, {j})");
+                assert_eq!(lhs == rhs, expected.is_eq(), "pair ({i}, {j})");
+            }
         }
     }
 }

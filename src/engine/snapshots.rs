@@ -206,7 +206,7 @@ impl<T> Default for CoalesceState<T> {
 /// next pending wave and runs (or shares) a fresh `fetch()` started only after
 /// the active wave completes or is cancelled.
 pub(crate) struct LinearizableKeyCoalescer<K, T> {
-    flights: Arc<std::sync::Mutex<HashMap<K, CoalesceState<T>>>>,
+    flights: Arc<parking_lot::Mutex<HashMap<K, CoalesceState<T>>>>,
 }
 
 pub(super) type LinearizableCoalescer<T> = LinearizableKeyCoalescer<IndexId, T>;
@@ -214,22 +214,19 @@ pub(super) type LinearizableCoalescer<T> = LinearizableKeyCoalescer<IndexId, T>;
 impl<K, T> Default for LinearizableKeyCoalescer<K, T> {
     fn default() -> Self {
         Self {
-            flights: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            flights: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
 }
 
 struct ActiveGuard<K: Eq + std::hash::Hash + Clone, T> {
     id: K,
-    flights: Arc<std::sync::Mutex<HashMap<K, CoalesceState<T>>>>,
+    flights: Arc<parking_lot::Mutex<HashMap<K, CoalesceState<T>>>>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, T> Drop for ActiveGuard<K, T> {
     fn drop(&mut self) {
-        let mut flights = self
-            .flights
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut flights = self.flights.lock();
         advance_or_clear_locked(&mut flights, &self.id);
     }
 }
@@ -237,7 +234,7 @@ impl<K: Eq + std::hash::Hash + Clone, T> Drop for ActiveGuard<K, T> {
 struct WaiterGuard<K: Eq + std::hash::Hash + Clone, T> {
     id: K,
     wave: Arc<PendingWave<T>>,
-    flights: Arc<std::sync::Mutex<HashMap<K, CoalesceState<T>>>>,
+    flights: Arc<parking_lot::Mutex<HashMap<K, CoalesceState<T>>>>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, T> Drop for WaiterGuard<K, T> {
@@ -245,10 +242,7 @@ impl<K: Eq + std::hash::Hash + Clone, T> Drop for WaiterGuard<K, T> {
         if self.wave.released.load(Ordering::Acquire) {
             return;
         }
-        let mut flights = self
-            .flights
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut flights = self.flights.lock();
         let remaining = self.wave.waiters.fetch_sub(1, Ordering::AcqRel) - 1;
         let is_active_wave = flights
             .get(&self.id)
@@ -307,7 +301,7 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
         Fut: std::future::Future<Output = Result<T>>,
     {
         let entry = {
-            let mut flights = self.flights.lock().expect("coalescer flights lock");
+            let mut flights = self.flights.lock();
             let state = flights.entry(id.clone()).or_default();
             if !state.active {
                 state.active = true;
@@ -359,7 +353,6 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
     pub(super) fn pending_waiters(&self, id: &K) -> usize {
         self.flights
             .lock()
-            .expect("coalescer flights lock")
             .get(id)
             .and_then(|s| s.pending.as_ref())
             .map_or(0, |w| w.waiters.load(Ordering::Acquire))
@@ -367,10 +360,7 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
 
     #[cfg(test)]
     pub(super) fn is_active(&self, id: &K) -> bool {
-        self.flights
-            .lock()
-            .expect("coalescer flights lock")
-            .contains_key(id)
+        self.flights.lock().contains_key(id)
     }
 }
 
@@ -2000,7 +1990,7 @@ mod tests {
         let coalescer = LinearizableKeyCoalescer::<IndexId, u64>::default();
         let flights = Arc::clone(&coalescer.flights);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = flights.lock().unwrap();
+            let _guard = flights.lock();
             panic!("poison coalescer lock");
         }));
         let active = ActiveGuard {
@@ -2017,12 +2007,6 @@ mod tests {
             flights: Arc::clone(&coalescer.flights),
         };
         drop(waiter);
-        assert!(
-            !coalescer
-                .flights
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&id)
-        );
+        assert!(!coalescer.flights.lock().contains_key(&id));
     }
 }

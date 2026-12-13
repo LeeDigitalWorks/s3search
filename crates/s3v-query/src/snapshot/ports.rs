@@ -26,6 +26,9 @@ pub type Records = BTreeMap<String, VersionedDocument>;
 pub type RotatedCenterCache = Arc<OnceLock<Option<Vec<Arc<[f64]>>>>>;
 
 #[doc(hidden)]
+pub type RotatedCenterF32Cache = Arc<OnceLock<Option<Vec<Arc<[f32]>>>>>;
+
+#[doc(hidden)]
 pub type SharedCenterCache = Arc<OnceLock<Vec<Arc<[f64]>>>>;
 
 /// One lazily fetched L1 partition directory belonging to a Format 16 hierarchical IVF checkpoint.
@@ -37,6 +40,8 @@ pub struct HierarchicalL1Partition {
     pub local_rerank: bool,
     #[doc(hidden)]
     pub rotated_centers: RotatedCenterCache,
+    #[doc(hidden)]
+    pub rotated_centers_f32: RotatedCenterF32Cache,
     #[doc(hidden)]
     pub shared_centers: SharedCenterCache,
     #[doc(hidden)]
@@ -57,6 +62,7 @@ impl HierarchicalL1Partition {
             compact_encoding,
             local_rerank,
             rotated_centers: Arc::default(),
+            rotated_centers_f32: Arc::default(),
             shared_centers: Arc::default(),
             flat_centers: Arc::default(),
         }
@@ -81,6 +87,7 @@ impl HierarchicalL1Partition {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn rotated_centers(&self, dimension: usize) -> Option<&[Arc<[f64]>]> {
         if self.compact_encoding != Some(Encoding::RaBitQ) || dimension == 0 {
             return None;
@@ -93,6 +100,31 @@ impl HierarchicalL1Partition {
                         s3v_index::rabitq::rotate(dimension, &cluster.center)
                             .ok()
                             .map(Arc::from)
+                    })
+                    .collect()
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn rotated_centers_f32(&self, dimension: usize) -> Option<&[Arc<[f32]>]> {
+        if self.compact_encoding != Some(Encoding::RaBitQ) || dimension == 0 {
+            return None;
+        }
+        self.rotated_centers_f32
+            .get_or_init(|| {
+                self.clusters
+                    .iter()
+                    .map(|cluster| {
+                        let rot = s3v_index::rabitq::rotate(dimension, &cluster.center).ok()?;
+                        let mut out = Vec::with_capacity(rot.len());
+                        for v in rot {
+                            let f = v as f32;
+                            if !f.is_finite() {
+                                return None;
+                            }
+                            out.push(f);
+                        }
+                        Some(Arc::from(out))
                     })
                     .collect()
             })
@@ -616,5 +648,64 @@ impl QueryError {
     /// Retain a concrete root/backend error as a downcastable typed source.
     pub fn backend(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Backend(Box::new(source))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cluster(center: Vec<f64>) -> Cluster {
+        Cluster {
+            center,
+            pages: Vec::new(),
+            encoding: Some(Encoding::RaBitQ),
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: None,
+        }
+    }
+
+    #[test]
+    fn hierarchical_l1_partition_rotated_centers_f32_lazily_caches_without_f64_cache() {
+        let dim = 12;
+        let c0: Vec<f64> = (0..dim).map(|i| (i as f64 - 5.0) * 0.25).collect();
+        let c1: Vec<f64> = (0..dim).map(|i| ((i * 3) as f64 - 7.0) * 0.125).collect();
+        let partition = HierarchicalL1Partition::new(
+            0,
+            vec![test_cluster(c0.clone()), test_cluster(c1.clone())],
+            Some(Encoding::RaBitQ),
+            false,
+        );
+
+        let f32_centers = partition
+            .rotated_centers_f32(dim)
+            .expect("valid f32 rotated centers");
+        assert_eq!(f32_centers.len(), 2);
+        // Must not populate the f64 rotated_centers cache when only f32 is requested.
+        assert!(partition.rotated_centers.get().is_none());
+
+        let f64_centers = partition
+            .rotated_centers(dim)
+            .expect("valid f64 rotated centers");
+        assert_eq!(f32_centers.len(), f64_centers.len());
+        for (got, expected_f64) in f32_centers.iter().zip(f64_centers) {
+            let expected_f32: Vec<f32> = expected_f64.iter().map(|&v| v as f32).collect();
+            assert_eq!(got.as_ref(), expected_f32.as_slice());
+        }
+
+        // Non-RaBitQ, zero dimension, and f32-overflowing center return None.
+        let int8_partition =
+            HierarchicalL1Partition::new(1, vec![test_cluster(c0)], Some(Encoding::Int8), false);
+        assert!(int8_partition.rotated_centers_f32(dim).is_none());
+        assert!(partition.rotated_centers_f32(0).is_none());
+
+        let overflow_partition = HierarchicalL1Partition::new(
+            2,
+            vec![test_cluster(vec![f64::from(f32::MAX) * 2.0; 4])],
+            Some(Encoding::RaBitQ),
+            false,
+        );
+        assert!(overflow_partition.rotated_centers_f32(4).is_none());
     }
 }

@@ -191,37 +191,38 @@ impl NibbleTablesF32 {
     /// Builds `f32` nibble lookup tables for `R(q - c) = R(q) - R(c)` using pre-rotated vectors,
     /// avoiding a repeat `O(D log D)` FWHT transform on cached cluster centers.
     pub fn from_rotated_diff(q_rot: &[f64], c_rot: &[f64]) -> Result<Option<Self>> {
-        let padded_dim = q_rot.len();
-        if padded_dim == 0
-            || c_rot.len() != padded_dim
-            || !padded_dim.is_power_of_two()
-            || padded_dim > MAX_DIMENSION
-        {
-            return Err(Error::Invalid(format!(
-                "invalid RaBitQ rotated pair dimensions ({}, {})",
-                q_rot.len(),
-                c_rot.len()
-            )));
-        }
+        let padded_dim = validate_rotated_pair_len(q_rot.len(), c_rot.len())?;
         if padded_dim <= 1024 {
             let mut diff_f32 = [0.0_f32; 1024];
-            for ((dst, &q), &c) in diff_f32[..padded_dim].iter_mut().zip(q_rot).zip(c_rot) {
-                let narrowed = (q - c) as f32;
-                if !narrowed.is_finite() {
-                    return Ok(None);
-                }
-                *dst = narrowed;
-            }
+            let Some(_) = narrow_diff_slice_min_max(q_rot, c_rot, &mut diff_f32[..padded_dim])
+            else {
+                return Ok(None);
+            };
             Ok(Some(Self::from_f32_rotated_slice(&diff_f32[..padded_dim])))
         } else {
-            let mut diff_f32 = Vec::with_capacity(padded_dim);
-            for (&q, &c) in q_rot.iter().zip(c_rot) {
-                let narrowed = (q - c) as f32;
-                if !narrowed.is_finite() {
-                    return Ok(None);
-                }
-                diff_f32.push(narrowed);
-            }
+            let mut diff_f32 = vec![0.0_f32; padded_dim];
+            let Some(_) = narrow_diff_slice_min_max(q_rot, c_rot, &mut diff_f32) else {
+                return Ok(None);
+            };
+            Ok(Some(Self::from_f32_rotated_slice(&diff_f32)))
+        }
+    }
+
+    /// Builds `f32` nibble lookup tables for `R(q - c) = R(q) - R(c)` directly from pre-rotated
+    /// `f32` vectors without `f64 -> f32` narrowing on the hot path.
+    pub fn from_rotated_diff_f32(q_rot: &[f32], c_rot: &[f32]) -> Result<Option<Self>> {
+        let padded_dim = validate_rotated_pair_len(q_rot.len(), c_rot.len())?;
+        if padded_dim <= 1024 {
+            let mut diff_f32 = [0.0_f32; 1024];
+            let Some(_) = diff_f32_slice_min_max(q_rot, c_rot, &mut diff_f32[..padded_dim]) else {
+                return Ok(None);
+            };
+            Ok(Some(Self::from_f32_rotated_slice(&diff_f32[..padded_dim])))
+        } else {
+            let mut diff_f32 = vec![0.0_f32; padded_dim];
+            let Some(_) = diff_f32_slice_min_max(q_rot, c_rot, &mut diff_f32) else {
+                return Ok(None);
+            };
             Ok(Some(Self::from_f32_rotated_slice(&diff_f32)))
         }
     }
@@ -519,18 +520,53 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         Ok(self.fill_rotated_diff_with_buf(q_rot, c_rot, &mut scratch[..padded_dim]))
     }
 
+    /// Builds `BITS`-bit bit-plane tables for `R(q - c) = R(q) - R(c)` using pre-rotated `f32`
+    /// vectors.
+    pub fn from_rotated_diff_f32(q_rot: &[f32], c_rot: &[f32]) -> Result<Option<Self>> {
+        let mut out = Self::empty();
+        if out.fill_rotated_diff_f32(q_rot, c_rot)? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Rebuilds `self` in place for `R(q - c) = R(q) - R(c)` from pre-rotated `f32` vectors.
+    pub fn fill_rotated_diff_f32(&mut self, q_rot: &[f32], c_rot: &[f32]) -> Result<bool> {
+        let padded_dim = Self::validate_rotated_pair_len(q_rot.len(), c_rot.len())?;
+        if padded_dim <= 1024 {
+            let mut buf = [0.0_f32; 1024];
+            Ok(self.fill_rotated_diff_f32_with_buf(q_rot, c_rot, &mut buf[..padded_dim]))
+        } else {
+            let mut buf = vec![0.0_f32; padded_dim];
+            Ok(self.fill_rotated_diff_f32_with_buf(q_rot, c_rot, &mut buf))
+        }
+    }
+
+    /// Rebuilds `self` in place for `R(q - c) = R(q) - R(c)` directly from pre-rotated `f32`
+    /// vectors using a caller-owned `f32` scratch buffer.
+    pub fn fill_rotated_diff_f32_with_scratch(
+        &mut self,
+        q_rot: &[f32],
+        c_rot: &[f32],
+        scratch: &mut Vec<f32>,
+    ) -> Result<bool> {
+        let padded_dim = Self::validate_rotated_pair_len(q_rot.len(), c_rot.len())?;
+        if scratch.len() != padded_dim {
+            scratch.resize(padded_dim, 0.0);
+        }
+        Ok(self.fill_rotated_diff_f32_with_buf(q_rot, c_rot, &mut scratch[..padded_dim]))
+    }
+
     fn validate_rotated_pair(q_rot: &[f64], c_rot: &[f64]) -> Result<usize> {
-        let padded_dim = q_rot.len();
-        if padded_dim == 0
-            || c_rot.len() != padded_dim
-            || !padded_dim.is_power_of_two()
-            || padded_dim > MAX_DIMENSION
-            || !(1..=8).contains(&BITS)
-        {
+        Self::validate_rotated_pair_len(q_rot.len(), c_rot.len())
+    }
+
+    fn validate_rotated_pair_len(q_len: usize, c_len: usize) -> Result<usize> {
+        let padded_dim = validate_rotated_pair_len(q_len, c_len)?;
+        if !(1..=8).contains(&BITS) {
             return Err(Error::Invalid(format!(
-                "invalid RaBitQ rotated pair dimensions ({}, {})",
-                q_rot.len(),
-                c_rot.len()
+                "invalid RaBitQ rotated pair dimensions ({q_len}, {c_len})"
             )));
         }
         Ok(padded_dim)
@@ -543,6 +579,18 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         buf: &mut [f32],
     ) -> bool {
         let Some((v_min, v_max)) = narrow_diff_slice_min_max(q_rot, c_rot, buf) else {
+            return false;
+        };
+        self.fill_f32_slice_with_range(buf, v_min, v_max)
+    }
+
+    fn fill_rotated_diff_f32_with_buf(
+        &mut self,
+        q_rot: &[f32],
+        c_rot: &[f32],
+        buf: &mut [f32],
+    ) -> bool {
+        let Some((v_min, v_max)) = diff_f32_slice_min_max(q_rot, c_rot, buf) else {
             return false;
         };
         self.fill_f32_slice_with_range(buf, v_min, v_max)
@@ -765,8 +813,21 @@ fn narrow_slice_min_max(src: &[f64], dst: &mut [f32]) -> Option<(f32, f32)> {
 }
 
 #[inline]
+fn validate_rotated_pair_len(q_len: usize, c_len: usize) -> Result<usize> {
+    if q_len == 0 || c_len != q_len || !q_len.is_power_of_two() || q_len > MAX_DIMENSION {
+        return Err(Error::Invalid(format!(
+            "invalid RaBitQ rotated pair dimensions ({q_len}, {c_len})"
+        )));
+    }
+    Ok(q_len)
+}
+
+#[inline]
 fn narrow_diff_slice_min_max(q_rot: &[f64], c_rot: &[f64], dst: &mut [f32]) -> Option<(f32, f32)> {
     let n = dst.len().min(q_rot.len()).min(c_rot.len());
+    if n == 0 {
+        return None;
+    }
     let mut v_min = f32::INFINITY;
     let mut v_max = f32::NEG_INFINITY;
     let mut non_finite_mask = 0_u32;
@@ -776,6 +837,28 @@ fn narrow_diff_slice_min_max(q_rot: &[f64], c_rot: &[f64], dst: &mut [f32]) -> O
         v_min = v_min.min(narrowed);
         v_max = v_max.max(narrowed);
         *out = narrowed;
+    }
+    if (non_finite_mask & 0x8000_0000) != 0 {
+        return None;
+    }
+    Some((v_min, v_max))
+}
+
+#[inline]
+fn diff_f32_slice_min_max(q_rot: &[f32], c_rot: &[f32], dst: &mut [f32]) -> Option<(f32, f32)> {
+    let n = dst.len().min(q_rot.len()).min(c_rot.len());
+    if n == 0 {
+        return None;
+    }
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    let mut non_finite_mask = 0_u32;
+    for ((out, &qv), &cv) in dst[..n].iter_mut().zip(&q_rot[..n]).zip(&c_rot[..n]) {
+        let diff = qv - cv;
+        non_finite_mask |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+        v_min = v_min.min(diff);
+        v_max = v_max.max(diff);
+        *out = diff;
     }
     if (non_finite_mask & 0x8000_0000) != 0 {
         return None;
@@ -1509,6 +1592,220 @@ mod tests {
             !reusable_scratch
                 .fill_rotated_with_scratch(&nan_q, &mut scratch)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn bit_plane_tables_f32_diff_matches_f64_numerical_and_ranking_parity() {
+        fn assert_tables_equal<const B: usize>(a: &BitPlaneTables<B>, b: &BitPlaneTables<B>) {
+            assert_eq!(a.padded_dim, b.padded_dim);
+            assert_eq!(a.words, b.words);
+            assert_eq!(a.c0.to_bits(), b.c0.to_bits());
+            assert_eq!(a.two_v_min.to_bits(), b.two_v_min.to_bits());
+            assert_eq!(a.two_delta.to_bits(), b.two_delta.to_bits());
+            assert_eq!(a.plane_popcnt, b.plane_popcnt);
+            for wi in 0..a.words {
+                for p in 0..B {
+                    assert_eq!(a.planes[p][wi], b.planes[p][wi], "word={wi} plane={p}");
+                }
+            }
+        }
+
+        let mut scratch_f64 = Vec::new();
+        let mut scratch_f32 = vec![f32::NAN; 19];
+        let mut bp4_f64 = BitPlaneTables::<4>::empty();
+        let mut bp4_f32 = BitPlaneTables::<4>::empty();
+        let mut bp5_f64 = BitPlaneTables::<5>::empty();
+        let mut bp5_f32 = BitPlaneTables::<5>::empty();
+        let mut bp6_f64 = BitPlaneTables::<6>::empty();
+        let mut bp6_f32 = BitPlaneTables::<6>::empty();
+        bp4_f32.planes[0].fill(u64::MAX);
+
+        for dim in [16_usize, 128, 256, 768, 1024, 1536, MAX_DIMENSION] {
+            let q: Vec<f64> = (0..dim)
+                .map(|i| (((i * 29 + 7) % 19) as f64 - 9.0) * 0.17)
+                .collect();
+            let c: Vec<f64> = (0..dim)
+                .map(|i| (((i * 13 + 5) % 17) as f64 - 8.0) * 0.11)
+                .collect();
+            let q_rot = rotate(dim, &q).unwrap();
+            let c_rot = rotate(dim, &c).unwrap();
+            let q_rot_f32: Vec<f32> = q_rot.iter().map(|&v| v as f32).collect();
+            let c_rot_f32: Vec<f32> = c_rot.iter().map(|&v| v as f32).collect();
+
+            // Exact table equality when inputs are representable as f32 (round-trip f32 -> f64).
+            let q_round: Vec<f64> = q_rot_f32.iter().map(|&v| f64::from(v)).collect();
+            let c_round: Vec<f64> = c_rot_f32.iter().map(|&v| f64::from(v)).collect();
+            assert!(
+                bp4_f64
+                    .fill_rotated_diff_with_scratch(&q_round, &c_round, &mut scratch_f64)
+                    .unwrap()
+            );
+            assert!(
+                bp4_f32
+                    .fill_rotated_diff_f32_with_scratch(&q_rot_f32, &c_rot_f32, &mut scratch_f32)
+                    .unwrap()
+            );
+            assert_tables_equal(&bp4_f64, &bp4_f32);
+            let built_f32 = BitPlaneTables::<4>::from_rotated_diff_f32(&q_rot_f32, &c_rot_f32)
+                .unwrap()
+                .unwrap();
+            assert_tables_equal(&bp4_f32, &built_f32);
+
+            // Numerical & ranking parity against true f64 rotated vectors.
+            assert!(
+                bp4_f64
+                    .fill_rotated_diff_with_scratch(&q_rot, &c_rot, &mut scratch_f64)
+                    .unwrap()
+            );
+            assert!(
+                bp5_f64
+                    .fill_rotated_diff_with_scratch(&q_rot, &c_rot, &mut scratch_f64)
+                    .unwrap()
+            );
+            assert!(
+                bp5_f32
+                    .fill_rotated_diff_f32_with_scratch(&q_rot_f32, &c_rot_f32, &mut scratch_f32)
+                    .unwrap()
+            );
+            assert!(
+                bp6_f64
+                    .fill_rotated_diff_with_scratch(&q_rot, &c_rot, &mut scratch_f64)
+                    .unwrap()
+            );
+            assert!(
+                bp6_f32
+                    .fill_rotated_diff_f32_with_scratch(&q_rot_f32, &c_rot_f32, &mut scratch_f32)
+                    .unwrap()
+            );
+
+            let words = q_rot.len().div_ceil(64);
+            let row_count = 16_usize;
+            let mut row_words = Vec::with_capacity(row_count);
+            let mut popcnts = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                // Bias rows from negative to positive alignment with (q - c) so ranking gaps are well separated.
+                let alpha = (r as f64 - 7.5) * 0.2;
+                let x: Vec<f64> = (0..dim)
+                    .map(|i| {
+                        let base = (((i * (r + 11) + r * 7) % 23) as f64 - 11.0) * 0.05;
+                        alpha * (q[i] - c[i]) + base
+                    })
+                    .collect();
+                let code = quantize_residual(dim, &x).unwrap().code_bytes;
+                let mut rw = vec![0_u64; words];
+                let mut pcnt = 0_u32;
+                for (wi, chunk) in code.chunks(8).enumerate() {
+                    let mut buf = [0_u8; 8];
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    let w = u64::from_le_bytes(buf);
+                    pcnt += w.count_ones();
+                    rw[wi] = w;
+                }
+                row_words.push(rw);
+                popcnts.push(pcnt as u16);
+            }
+
+            let l1_norm: f64 = q_rot.iter().zip(&c_rot).map(|(a, b)| (a - b).abs()).sum();
+            let tol = l1_norm * 0.005 + 0.5;
+            let mut ranked_f64 = Vec::with_capacity(row_count);
+            let mut ranked_f32 = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                let d4_64 = bp4_f64.sign_dot(&row_words[r], popcnts[r]);
+                let d4_32 = bp4_f32.sign_dot(&row_words[r], popcnts[r]);
+                let d5_64 = bp5_f64.sign_dot(&row_words[r], popcnts[r]);
+                let d5_32 = bp5_f32.sign_dot(&row_words[r], popcnts[r]);
+                let d6_64 = bp6_f64.sign_dot(&row_words[r], popcnts[r]);
+                let d6_32 = bp6_f32.sign_dot(&row_words[r], popcnts[r]);
+                assert!(
+                    (d4_64 - d4_32).abs() <= tol,
+                    "dim={dim} row={r}: d4_64={d4_64} d4_32={d4_32}"
+                );
+                assert!(
+                    (d5_64 - d5_32).abs() <= tol,
+                    "dim={dim} row={r}: d5_64={d5_64} d5_32={d5_32}"
+                );
+                assert!(
+                    (d6_64 - d6_32).abs() <= tol,
+                    "dim={dim} row={r}: d6_64={d6_64} d6_32={d6_32}"
+                );
+                ranked_f64.push((r, d4_64));
+                ranked_f32.push((r, d4_32));
+            }
+            ranked_f64.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ranked_f32.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top4_f64: Vec<usize> = ranked_f64.iter().take(4).map(|x| x.0).collect();
+            let top4_f32: Vec<usize> = ranked_f32.iter().take(4).map(|x| x.0).collect();
+            assert_eq!(top4_f64, top4_f32, "dim={dim} top-4 ranking mismatch");
+
+            let nib_f64 = NibbleTablesF32::from_rotated_diff(&q_round, &c_round)
+                .unwrap()
+                .unwrap();
+            let nib_f32 = NibbleTablesF32::from_rotated_diff_f32(&q_rot_f32, &c_rot_f32)
+                .unwrap()
+                .unwrap();
+            let nib_d64 = nib_f64.sign_dot_u64(&row_words[0]);
+            let nib_d32 = nib_f32.sign_dot_u64(&row_words[0]);
+            assert_eq!(nib_d64.to_bits(), nib_d32.to_bits());
+        }
+
+        // Constant diff (span == 0.0), invalid dims, and non-finite / overflow inputs.
+        let const_q = vec![0.25_f32; 256];
+        let const_c = vec![0.125_f32; 256];
+        assert!(
+            bp4_f32
+                .fill_rotated_diff_f32_with_scratch(&const_q, &const_c, &mut scratch_f32)
+                .unwrap()
+        );
+        assert_eq!(bp4_f32.two_delta, 0.0);
+
+        let mut nan_q = vec![0.1_f32; 256];
+        nan_q[123] = f32::NAN;
+        let zero_c = vec![0.0_f32; 256];
+        assert!(
+            !bp4_f32
+                .fill_rotated_diff_f32_with_scratch(&nan_q, &zero_c, &mut scratch_f32)
+                .unwrap()
+        );
+        assert!(
+            BitPlaneTables::<4>::from_rotated_diff_f32(&nan_q, &zero_c)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut overflow_q = vec![0.0_f32; 256];
+        overflow_q[0] = 3.0e38_f32;
+        let mut overflow_c = vec![0.0_f32; 256];
+        overflow_c[0] = -3.0e38_f32;
+        assert!(
+            !bp4_f32
+                .fill_rotated_diff_f32_with_scratch(&overflow_q, &overflow_c, &mut scratch_f32)
+                .unwrap()
+        );
+        assert!(
+            NibbleTablesF32::from_rotated_diff_f32(&overflow_q, &overflow_c)
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(
+            bp4_f32
+                .fill_rotated_diff_f32_with_scratch(&[], &[], &mut scratch_f32)
+                .is_err()
+        );
+        assert!(
+            bp4_f32
+                .fill_rotated_diff_f32_with_scratch(&const_q, &const_c[..128], &mut scratch_f32)
+                .is_err()
+        );
+        assert!(
+            bp4_f32
+                .fill_rotated_diff_f32_with_scratch(
+                    &const_q[..192],
+                    &const_c[..192],
+                    &mut scratch_f32
+                )
+                .is_err()
         );
     }
 }

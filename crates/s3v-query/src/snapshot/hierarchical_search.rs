@@ -426,7 +426,7 @@ async fn load_l1_partitions(
 
 type EligibleClusterSelection<'a> = (
     Vec<&'a Cluster>,
-    Vec<Option<&'a Arc<[f64]>>>,
+    Vec<Option<&'a Arc<[f32]>>>,
     Vec<&'a Arc<[f64]>>,
     Option<Vec<f64>>,
 );
@@ -460,7 +460,7 @@ fn collect_eligible_clusters_with_rotations<'a>(
     let mut all_flat_ok = true;
     for partition in partitions {
         let rots = (rotation_dim > 0)
-            .then(|| partition.rotated_centers(rotation_dim))
+            .then(|| partition.rotated_centers_f32(rotation_dim))
             .flatten();
         let shared = (rotation_dim == 0).then(|| partition.shared_centers());
         let part_dists = if all_flat_ok && !partition.clusters.is_empty() {

@@ -133,6 +133,18 @@ pub(super) fn cache_key_hash<K: Hash + ?Sized>(key: &K) -> u64 {
     hasher.finish()
 }
 
+/// Fast `Hash` helper for `ObjectRef` that avoids iterating the full path `key` and 64-byte `sha256`.
+/// Consistent with `ObjectRef`'s `(key, sha256, bytes)` equality for both owned keys and `*KeyRef` lookups.
+#[inline(always)]
+pub(super) fn hash_object_ref_fast<H: Hasher>(object: &ObjectRef, state: &mut H) {
+    object.bytes.hash(state);
+    object.key.len().hash(state);
+    let sha_bytes = object.sha256.as_bytes();
+    let prefix_len = sha_bytes.len().min(16);
+    state.write(&sha_bytes[..prefix_len]);
+    sha_bytes.len().hash(state);
+}
+
 #[cfg(test)]
 #[inline]
 pub(super) fn cache_stripe_index<K: Hash>(key: &K) -> usize {
@@ -684,11 +696,23 @@ impl<K, V> CacheEntry<K, V> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CheckpointKey {
     pub(super) index: IndexId,
     pub(super) schema: IndexSchema,
     pub(super) manifest: ManifestRef,
+}
+
+impl Hash for CheckpointKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.schema.hash(state);
+        self.manifest.format_version.hash(state);
+        self.manifest.generation.hash(state);
+        self.manifest.indexed_through.hash(state);
+        hash_object_ref_fast(&self.manifest.object, state);
+    }
 }
 
 impl CacheScope for CheckpointKey {
@@ -715,10 +739,18 @@ impl CheckpointKey {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct CheckpointPageKey {
     pub(super) checkpoint: CheckpointKey,
     pub(super) object: ObjectRef,
+}
+
+impl Hash for CheckpointPageKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.checkpoint.hash(state);
+        hash_object_ref_fast(&self.object, state);
+    }
 }
 
 impl CacheScope for CheckpointPageKey {
@@ -741,7 +773,7 @@ impl Hash for CheckpointPageKeyRef<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.checkpoint.hash(state);
-        self.object.hash(state);
+        hash_object_ref_fast(self.object, state);
     }
 }
 
@@ -757,11 +789,20 @@ impl KeyEquivalent<CheckpointPageKey> for CheckpointPageKeyRef<'_> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct CheckpointPointKey {
     pub(super) checkpoint: CheckpointKey,
     pub(super) object: ObjectRef,
     pub(super) key: Arc<str>,
+}
+
+impl Hash for CheckpointPointKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.checkpoint.hash(state);
+        hash_object_ref_fast(&self.object, state);
+        self.key.hash(state);
+    }
 }
 
 impl CacheScope for CheckpointPointKey {
@@ -785,7 +826,7 @@ impl Hash for CheckpointPointKeyRef<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.checkpoint.hash(state);
-        self.object.hash(state);
+        hash_object_ref_fast(self.object, state);
         self.key.hash(state);
     }
 }
@@ -804,11 +845,24 @@ impl KeyEquivalent<CheckpointPointKey> for CheckpointPointKeyRef<'_> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct WalKey {
     pub(super) index: IndexId,
     pub(super) schema: IndexSchema,
     pub(super) reference: WalRef,
+}
+
+impl Hash for WalKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.schema.hash(state);
+        hash_object_ref_fast(&self.reference.object, state);
+        self.reference.token.hash(state);
+        self.reference.request_id.hash(state);
+        self.reference.digest.hash(state);
+        self.reference.slot.hash(state);
+    }
 }
 
 impl CacheScope for WalKey {
@@ -884,7 +938,7 @@ impl LiveWalBatches {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct FilteredPageKey {
     pub(super) index: IndexId,
     pub(super) object: ObjectRef,
@@ -895,6 +949,21 @@ pub(super) struct FilteredPageKey {
     pub(super) bytes: u64,
     pub(super) summary: Option<[u64; 4]>,
     pub(super) filter: Arc<str>,
+}
+
+impl Hash for FilteredPageKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        hash_object_ref_fast(&self.object, state);
+        self.schema.hash(state);
+        self.watermark.hash(state);
+        self.first.hash(state);
+        self.last.hash(state);
+        self.bytes.hash(state);
+        self.summary.hash(state);
+        self.filter.hash(state);
+    }
 }
 
 impl CacheScope for FilteredPageKey {
@@ -942,13 +1011,68 @@ pub(super) struct FilteredPage {
 
 pub(super) struct CachedCandidateBatch(pub(super) Arc<dyn ProtectedCandidateBatch>);
 
+const RERANK_KEY_INDEX_MIN_DOCS: usize = 16;
+
+/// Open-addressed `u32` hash index mapping document keys to indices in `CachedRerankPage::0`.
+/// Capacity is a power of two at <= 50% load factor; `0` means empty and `1 + idx` encodes `idx`.
+pub(super) struct RerankKeyIndex {
+    buckets: Vec<u32>,
+}
+
+impl RerankKeyIndex {
+    fn build(docs: &[Arc<s3v_proto::VersionedDocument>]) -> Option<Self> {
+        if docs.len() < RERANK_KEY_INDEX_MIN_DOCS || docs.len() >= u32::MAX as usize {
+            return None;
+        }
+        let cap = docs
+            .len()
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)?;
+        let mut buckets = vec![0_u32; cap];
+        let mask = cap - 1;
+        for (idx, doc) in docs.iter().enumerate() {
+            let mut pos = (cache_key_hash(doc.document.key.as_str()) as usize) & mask;
+            while buckets[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            buckets[pos] = (idx + 1) as u32;
+        }
+        Some(Self { buckets })
+    }
+
+    #[inline]
+    fn lookup(&self, docs: &[Arc<s3v_proto::VersionedDocument>], key: &str) -> Option<usize> {
+        let mask = self.buckets.len() - 1;
+        let mut pos = (cache_key_hash(key) as usize) & mask;
+        loop {
+            let encoded = self.buckets[pos];
+            if encoded == 0 {
+                return None;
+            }
+            let idx = (encoded - 1) as usize;
+            if docs[idx].document.key == key {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.buckets
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
+    }
+}
+
 pub(super) struct CachedRerankMeta {
     pub(super) inv_norms: Option<Vec<f64>>,
     pub(super) prevalidated: bool,
+    pub(super) key_index: Option<RerankKeyIndex>,
 }
 
 /// Sorted vector of shared canonical rerank documents loaded into `compact_rerank_pages`.
-/// Binary search avoids `BTreeMap` key duplication while returning `Arc` references with zero vector cloning.
+/// Uses an open-addressed `u32` hash index for pages with `>= 16` docs and binary search for smaller pages.
 pub(super) struct CachedRerankPage(
     pub(super) Vec<Arc<s3v_proto::VersionedDocument>>,
     pub(super) CachedRerankMeta,
@@ -957,11 +1081,13 @@ pub(super) struct CachedRerankPage(
 impl CachedRerankPage {
     #[cfg(test)]
     fn unvalidated(docs: Vec<Arc<s3v_proto::VersionedDocument>>) -> Self {
+        let key_index = RerankKeyIndex::build(&docs);
         Self(
             docs,
             CachedRerankMeta {
                 inv_norms: None,
                 prevalidated: false,
+                key_index,
             },
         )
     }
@@ -972,11 +1098,13 @@ impl CachedRerankPage {
                 .map(|r| 1.0 / crate::vector_l2_norm(&r.document.vector))
                 .collect()
         });
+        let key_index = RerankKeyIndex::build(&docs);
         Self(
             docs,
             CachedRerankMeta {
                 inv_norms,
                 prevalidated: true,
+                key_index,
             },
         )
     }
@@ -1006,10 +1134,13 @@ impl CachedRerankPage {
         &self,
         key: &str,
     ) -> Option<(&Arc<s3v_proto::VersionedDocument>, Option<f64>, bool)> {
-        let idx = self
-            .0
-            .binary_search_by(|record| record.document.key.as_str().cmp(key))
-            .ok()?;
+        let idx = if let Some(key_index) = self.1.key_index.as_ref() {
+            key_index.lookup(&self.0, key)?
+        } else {
+            self.0
+                .binary_search_by(|record| record.document.key.as_str().cmp(key))
+                .ok()?
+        };
         let inv_norm = self.1.inv_norms.as_ref().map(|norms| norms[idx]);
         Some((&self.0[idx], inv_norm, self.1.prevalidated))
     }
@@ -1018,6 +1149,11 @@ impl CachedRerankPage {
         self.1.inv_norms.as_ref().map_or(0, |norms| {
             norms.len().saturating_mul(std::mem::size_of::<f64>())
         })
+    }
+
+    pub(super) fn meta_bytes(&self) -> usize {
+        self.inv_norms_bytes()
+            .saturating_add(self.1.key_index.as_ref().map_or(0, RerankKeyIndex::bytes))
     }
 }
 

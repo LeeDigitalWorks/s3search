@@ -14,6 +14,7 @@ pub struct PreparedVectorQuery {
     query_norm: Option<f64>,
     valid_query: bool,
     q_rot: OnceLock<Option<Arc<[f64]>>>,
+    q_rot_f32: OnceLock<Option<Arc<[f32]>>>,
 }
 
 impl PreparedVectorQuery {
@@ -56,6 +57,7 @@ impl PreparedVectorQuery {
             query_norm,
             valid_query,
             q_rot: OnceLock::new(),
+            q_rot_f32: OnceLock::new(),
         }
     }
 
@@ -101,6 +103,16 @@ impl PreparedVectorQuery {
         self.q_rot_slot().as_ref().map(Arc::clone)
     }
 
+    /// Return the lazily rotated RaBitQ query vector narrowed to `f32`, computing FWHT at most once.
+    pub fn rotated_query_f32(&self) -> Option<&[f32]> {
+        self.q_rot_f32_slot().as_deref()
+    }
+
+    /// Return a shared handle to the lazily rotated RaBitQ query vector narrowed to `f32`.
+    pub fn rotated_query_f32_arc(&self) -> Option<Arc<[f32]>> {
+        self.q_rot_f32_slot().as_ref().map(Arc::clone)
+    }
+
     pub(crate) fn matches(&self, metric: Metric, dimension: usize, vector_len: usize) -> bool {
         self.metric == metric && self.dimension == dimension && self.coordinates.len() == vector_len
     }
@@ -115,6 +127,21 @@ impl PreparedVectorQuery {
             s3v_index::rabitq::rotate(self.dimension, &self.coordinates)
                 .ok()
                 .map(Arc::from)
+        })
+    }
+
+    fn q_rot_f32_slot(&self) -> &Option<Arc<[f32]>> {
+        self.q_rot_f32.get_or_init(|| {
+            let q = self.rotated_query()?;
+            let mut out = Vec::with_capacity(q.len());
+            for &v in q {
+                let f = v as f32;
+                if !f.is_finite() {
+                    return None;
+                }
+                out.push(f);
+            }
+            Some(Arc::from(out))
         })
     }
 }
@@ -165,4 +192,42 @@ pub(crate) fn active_prepared_query(
         })
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_query_f32_caches_narrowed_rotation_and_handles_overflow() {
+        let query: Vec<f32> = (0..12).map(|i| ((i as f32) - 5.0) * 0.25).collect();
+        let prepared = PreparedVectorQuery::new(Metric::Euclidean, 12, &query);
+        assert!(prepared.q_rot_f32.get().is_none());
+        assert!(!prepared.is_rotated_initialized());
+
+        let rot_f32_arc_1 = prepared
+            .rotated_query_f32_arc()
+            .expect("valid f32 rotation");
+        let rot_f32_arc_2 = prepared
+            .rotated_query_f32_arc()
+            .expect("cached f32 rotation");
+        assert!(Arc::ptr_eq(&rot_f32_arc_1, &rot_f32_arc_2));
+        assert!(prepared.is_rotated_initialized());
+
+        let rot_f64 = prepared.rotated_query().expect("f64 rotation initialized");
+        let rot_f32 = prepared.rotated_query_f32().expect("f32 rotation slice");
+        let expected: Vec<f32> = rot_f64.iter().map(|&v| v as f32).collect();
+        assert_eq!(rot_f32, expected.as_slice());
+
+        // Non-finite f32 narrowing returns None cleanly (dim=8 guarantees |max(q_rot)| >= sqrt(2) * f32::MAX).
+        let huge = vec![f32::MAX; 8];
+        let huge_prepared = PreparedVectorQuery::new(Metric::Euclidean, 8, &huge);
+        assert!(huge_prepared.rotated_query().is_some());
+        assert!(huge_prepared.rotated_query_f32().is_none());
+        assert!(huge_prepared.rotated_query_f32_arc().is_none());
+
+        // Invalid dimension returns None cleanly.
+        let invalid = PreparedVectorQuery::new(Metric::Euclidean, 0, &[]);
+        assert!(invalid.rotated_query_f32().is_none());
+    }
 }

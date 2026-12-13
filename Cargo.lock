@@ -2518,6 +2518,7 @@ dependencies = [
  "lru 0.19.2",
  "mimalloc",
  "object_store",
+ "parking_lot",
  "prometheus",
  "proptest",
  "reqwest",

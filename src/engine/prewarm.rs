@@ -71,7 +71,7 @@ impl PrewarmState {
 
 #[derive(Default)]
 pub(super) struct PrewarmTracker {
-    state: std::sync::Mutex<PrewarmState>,
+    state: parking_lot::Mutex<PrewarmState>,
 }
 
 pub(super) struct PrewarmFlightGuard {
@@ -96,10 +96,7 @@ impl PrewarmTracker {
         id: &IndexId,
         generation: u64,
     ) -> Option<(u64, PrewarmFlightGuard)> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         if let Some(active) = state.in_flight.get(id)
             && active.generation >= generation
         {
@@ -136,10 +133,7 @@ impl PrewarmTracker {
     }
 
     pub(super) fn attach_abort(&self, id: &IndexId, epoch: u64, abort: tokio::task::AbortHandle) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.epoch_of(id) != epoch {
             abort.abort();
             return;
@@ -152,18 +146,11 @@ impl PrewarmTracker {
     }
 
     pub(super) fn is_current(&self, id: &IndexId, epoch: u64) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .epoch_of(id)
-            == epoch
+        self.state.lock().epoch_of(id) == epoch
     }
 
     pub(super) fn finish(&self, id: &IndexId, epoch: u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state
             .in_flight
             .get(id)
@@ -174,10 +161,7 @@ impl PrewarmTracker {
     }
 
     pub(super) fn invalidate_index(&self, id: &IndexId) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         state.bump_index(id);
         if let Some(flight) = state.in_flight.remove(id)
             && let Some(abort) = flight.abort
@@ -187,10 +171,7 @@ impl PrewarmTracker {
     }
 
     pub(super) fn invalidate_tenant(&self, tenant: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         state.bump_tenant(tenant);
         let matching: Vec<IndexId> = state
             .in_flight
@@ -208,10 +189,7 @@ impl PrewarmTracker {
     }
 
     pub(super) fn invalidate_all(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         state.bump_all();
         for (_, flight) in state.in_flight.drain() {
             if let Some(abort) = flight.abort {
@@ -224,7 +202,6 @@ impl PrewarmTracker {
     pub(super) fn flight_done(&self, id: &IndexId) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .in_flight
             .get(id)
             .map(|flight| flight.done.clone())
@@ -232,11 +209,7 @@ impl PrewarmTracker {
 
     #[cfg(test)]
     pub(super) fn active_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .in_flight
-            .len()
+        self.state.lock().in_flight.len()
     }
 }
 
@@ -295,7 +268,7 @@ mod tests {
         }
 
         {
-            let state = tracker.state.lock().unwrap();
+            let state = tracker.state.lock();
             assert_eq!(state.epochs.len(), PREWARM_EPOCH_CACHE_ENTRIES);
             assert!(state.epoch_floor > first_epoch);
         }
@@ -306,13 +279,13 @@ mod tests {
         assert!(tracker.is_current(&survivor_id, survivor_epoch));
 
         let evicted_epoch = {
-            let state = tracker.state.lock().unwrap();
+            let state = tracker.state.lock();
             state.epoch_floor
         };
         tracker.invalidate_tenant("tenant-b");
         assert!(!tracker.is_current(&survivor_id, survivor_epoch));
         {
-            let state = tracker.state.lock().unwrap();
+            let state = tracker.state.lock();
             assert!(state.epoch_floor > evicted_epoch);
         }
 
@@ -321,7 +294,7 @@ mod tests {
         assert!(tracker.is_current(&survivor_id, fresh_epoch));
         tracker.invalidate_all();
         assert!(!tracker.is_current(&survivor_id, fresh_epoch));
-        assert_eq!(tracker.state.lock().unwrap().epochs.len(), 0);
+        assert_eq!(tracker.state.lock().epochs.len(), 0);
     }
 
     #[test]
@@ -341,7 +314,7 @@ mod tests {
 
         let tracker_clone = Arc::clone(&tracker);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _lock = tracker_clone.state.lock().unwrap();
+            let _lock = tracker_clone.state.lock();
             panic!("poison prewarm tracker");
         }));
 

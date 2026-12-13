@@ -3619,3 +3619,359 @@ fn read_cache_strict_lru_read_lock_paths_do_not_take_write_lock_on_misses_or_cur
     assert_eq!(cache.get(&keys[0]).as_deref(), Some(&10));
     assert_eq!(*cache.remember(keys[0], 999, 100), 10);
 }
+
+#[test]
+fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
+    use super::read_cache::cache_key_hash;
+
+    let make_doc = |key: String, vec: Vec<f32>, seq: u64| VersionedDocument {
+        sequence: seq,
+        document: Document {
+            key,
+            vector: vec,
+            metadata: BTreeMap::new(),
+            text: None,
+        },
+    };
+
+    // Below threshold (< 16): binary-search fallback, no key_index allocated, meta_bytes == inv_norms_bytes.
+    for count in [0usize, 1, 15] {
+        let docs: Vec<VersionedDocument> = (0..count)
+            .map(|i| make_doc(format!("small-{i:02}"), vec![3.0, 4.0], i as u64 + 1))
+            .collect();
+        let cosine_page = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Cosine);
+        assert!(cosine_page.1.key_index.is_none());
+        assert_eq!(
+            cosine_page.inv_norms_bytes(),
+            count * std::mem::size_of::<f64>()
+        );
+        assert_eq!(cosine_page.meta_bytes(), cosine_page.inv_norms_bytes());
+
+        let euclid_page =
+            CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Euclidean);
+        assert!(euclid_page.1.key_index.is_none());
+        assert_eq!(euclid_page.inv_norms_bytes(), 0);
+        assert_eq!(euclid_page.meta_bytes(), 0);
+
+        let unval_page = CachedRerankPage::from_sorted_vec(docs);
+        assert!(unval_page.1.key_index.is_none());
+        assert_eq!(unval_page.meta_bytes(), 0);
+
+        for i in 0..count {
+            let key = format!("small-{i:02}");
+            let (doc, inv, pre) = cosine_page.get_with_inv_norm(&key).unwrap();
+            assert_eq!(doc.document.key, key);
+            assert_eq!(doc.sequence, i as u64 + 1);
+            assert!((inv.unwrap() - 0.2).abs() < 1e-12);
+            assert!(pre);
+
+            let (edoc, einv, epre) = euclid_page.get_with_inv_norm(&key).unwrap();
+            assert_eq!(edoc.document.key, key);
+            assert!(einv.is_none());
+            assert!(epre);
+
+            let (udoc, uinv, upre) = unval_page.get_with_inv_norm(&key).unwrap();
+            assert_eq!(udoc.document.key, key);
+            assert!(uinv.is_none());
+            assert!(!upre);
+        }
+        assert!(cosine_page.get_with_inv_norm("small-missing").is_none());
+        assert!(euclid_page.get_with_inv_norm("small-missing").is_none());
+    }
+
+    // At and above threshold (>= 16): u32 hash index enabled, power-of-two <= 50% load,
+    // inv_norms_bytes unchanged and meta_bytes > inv_norms_bytes.
+    for count in [16usize, 17, 33] {
+        let expected_cap = (count * 2).next_power_of_two();
+        let expected_index_bytes = expected_cap * std::mem::size_of::<u32>();
+        let docs: Vec<VersionedDocument> = (0..count)
+            .map(|i| make_doc(format!("doc-{i:04}"), vec![0.0, 5.0, 12.0], i as u64 + 10))
+            .collect();
+        let records: Records = docs
+            .iter()
+            .cloned()
+            .map(|d| (d.document.key.clone(), d))
+            .collect();
+
+        let cos_vec = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Cosine);
+        assert!(cos_vec.1.key_index.is_some());
+        assert_eq!(
+            cos_vec.inv_norms_bytes(),
+            count * std::mem::size_of::<f64>()
+        );
+        assert_eq!(
+            cos_vec.meta_bytes(),
+            cos_vec.inv_norms_bytes() + expected_index_bytes
+        );
+        assert!(cos_vec.meta_bytes() > cos_vec.inv_norms_bytes());
+
+        let euc_vec = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Euclidean);
+        assert_eq!(euc_vec.inv_norms_bytes(), 0);
+        assert_eq!(euc_vec.meta_bytes(), expected_index_bytes);
+
+        let cos_rec = CachedRerankPage::from_validated_records(records.clone(), Metric::Cosine);
+        assert_eq!(
+            cos_rec.meta_bytes(),
+            cos_rec.inv_norms_bytes() + expected_index_bytes
+        );
+
+        let unval_rec = CachedRerankPage::from_records(records);
+        assert_eq!(unval_rec.inv_norms_bytes(), 0);
+        assert_eq!(unval_rec.meta_bytes(), expected_index_bytes);
+
+        for i in 0..count {
+            let key = format!("doc-{i:04}");
+            let (doc, inv, pre) = cos_vec.get_with_inv_norm(&key).unwrap();
+            assert_eq!(doc.document.key, key);
+            assert_eq!(doc.sequence, i as u64 + 10);
+            assert!((inv.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+            assert!(pre);
+
+            let (rdoc, rinv, rpre) = cos_rec.get_with_inv_norm(&key).unwrap();
+            assert_eq!(rdoc.document.key, key);
+            assert!((rinv.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+            assert!(rpre);
+
+            let (udoc, uinv, upre) = unval_rec.get_with_inv_norm(&key).unwrap();
+            assert_eq!(udoc.document.key, key);
+            assert!(uinv.is_none());
+            assert!(!upre);
+        }
+        assert!(cos_vec.get_with_inv_norm("doc-missing").is_none());
+        assert!(euc_vec.get_with_inv_norm("").is_none());
+    }
+
+    // Explicit bucket collisions: find 4 keys that all map to bucket 0 in a 32-slot index,
+    // insert 3 of them into a 16-doc page, and verify all 3 hit while the 4th misses cleanly.
+    let mask = 32usize - 1;
+    let colliding: Vec<String> = (0usize..)
+        .map(|i| format!("collide-{i:04}"))
+        .filter(|k| (cache_key_hash(k.as_str()) as usize) & mask == 0)
+        .take(4)
+        .collect();
+    let mut records = Records::new();
+    for (seq, key) in colliding[..3].iter().enumerate() {
+        records.insert(
+            key.clone(),
+            make_doc(key.clone(), vec![3.0, 4.0], seq as u64 + 1),
+        );
+    }
+    for i in 0..13usize {
+        let key = format!("filler-{i:02}");
+        records.insert(key.clone(), make_doc(key, vec![3.0, 4.0], 100 + i as u64));
+    }
+    let page = CachedRerankPage::from_validated_records(records, Metric::Cosine);
+    assert_eq!(page.0.len(), 16);
+    assert!(page.1.key_index.is_some());
+    assert_eq!(
+        page.meta_bytes(),
+        page.inv_norms_bytes() + 32 * std::mem::size_of::<u32>()
+    );
+    for (seq, key) in colliding[..3].iter().enumerate() {
+        let (doc, inv, pre) = page.get_with_inv_norm(key).unwrap();
+        assert_eq!(doc.document.key, *key);
+        assert_eq!(doc.sequence, seq as u64 + 1);
+        assert!((inv.unwrap() - 0.2).abs() < 1e-12);
+        assert!(pre);
+    }
+    assert!(page.get_with_inv_norm(&colliding[3]).is_none());
+}
+
+#[test]
+fn object_ref_fast_hash_preserves_owned_and_borrowed_key_contracts() {
+    use super::read_cache::{KeyEquivalent, cache_key_hash, hash_object_ref_fast};
+
+    let hash_obj = |obj: &ObjectRef| -> u64 {
+        let mut h = super::read_cache::FastHasher::default();
+        hash_object_ref_fast(obj, &mut h);
+        std::hash::Hasher::finish(&h)
+    };
+
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 32,
+        metric: Metric::Cosine,
+    };
+    let manifest_obj = ObjectRef {
+        key: "v1/tenants/t/indexes/i/checkpoints/1/manifest".into(),
+        sha256: "0123456789abcdef".repeat(4),
+        bytes: 4096,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t".into(),
+            index: "i".into(),
+        },
+        schema.clone(),
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: manifest_obj,
+        },
+    );
+
+    let obj_base = ObjectRef {
+        key: "v1/tenants/t/indexes/i/checkpoints/1/page-0001".into(),
+        sha256: "fedcba9876543210".repeat(4),
+        bytes: 8192,
+    };
+    let obj_same_prefix_diff_tail = ObjectRef {
+        key: obj_base.key.clone(),
+        sha256: format!("{}{}", &obj_base.sha256[..16], "0".repeat(48)),
+        bytes: obj_base.bytes,
+    };
+    let obj_diff_key_same_len = ObjectRef {
+        key: "v1/tenants/t/indexes/i/checkpoints/1/page-0002".into(),
+        sha256: obj_base.sha256.clone(),
+        bytes: obj_base.bytes,
+    };
+    let obj_diff_sha_prefix = ObjectRef {
+        key: obj_base.key.clone(),
+        sha256: format!("aa{}", &obj_base.sha256[2..]),
+        bytes: obj_base.bytes,
+    };
+    let obj_diff_bytes = ObjectRef {
+        key: obj_base.key.clone(),
+        sha256: obj_base.sha256.clone(),
+        bytes: obj_base.bytes + 1,
+    };
+    let obj_diff_key_len = ObjectRef {
+        key: format!("{}-extra", obj_base.key),
+        sha256: obj_base.sha256.clone(),
+        bytes: obj_base.bytes,
+    };
+
+    assert_ne!(hash_obj(&obj_base), hash_obj(&obj_diff_sha_prefix));
+    assert_ne!(hash_obj(&obj_base), hash_obj(&obj_diff_bytes));
+    assert_ne!(hash_obj(&obj_base), hash_obj(&obj_diff_key_len));
+    // Intentional fast-hash invariant: hashes agree when only key bytes or sha256 tail differ,
+    // while Eq/KeyEquivalent distinguishes every distinct ObjectRef.
+    assert_eq!(hash_obj(&obj_base), hash_obj(&obj_same_prefix_diff_tail));
+    assert_eq!(hash_obj(&obj_base), hash_obj(&obj_diff_key_same_len));
+
+    // Owned vs borrowed hash parity for CheckpointPageKey / CheckpointPageKeyRef and
+    // CheckpointPointKey / CheckpointPointKeyRef, even under colliding fast hashes.
+    let page_cache = ReadCache::<CheckpointPageKey, String>::with_capacity(64 * 1024, 32);
+    let owned_page = CheckpointPageKey {
+        checkpoint: ckpt.clone(),
+        object: obj_base.clone(),
+    };
+    let borrowed_page = CheckpointPageKeyRef {
+        checkpoint: &ckpt,
+        object: &obj_base,
+    };
+    assert_eq!(cache_key_hash(&owned_page), cache_key_hash(&borrowed_page));
+    assert!(borrowed_page.equivalent(&owned_page));
+    page_cache.remember(owned_page.clone(), "base-page".into(), 64);
+
+    assert_eq!(
+        page_cache.get_ref(&borrowed_page).as_deref(),
+        Some(&"base-page".to_owned())
+    );
+    for distinct_obj in [
+        &obj_same_prefix_diff_tail,
+        &obj_diff_key_same_len,
+        &obj_diff_sha_prefix,
+        &obj_diff_bytes,
+        &obj_diff_key_len,
+    ] {
+        let distinct_ref = CheckpointPageKeyRef {
+            checkpoint: &ckpt,
+            object: distinct_obj,
+        };
+        assert!(!distinct_ref.equivalent(&owned_page));
+        assert!(page_cache.get_ref(&distinct_ref).is_none());
+    }
+
+    let point_cache = ReadCache::<CheckpointPointKey, String>::with_capacity(64 * 1024, 32);
+    let owned_point = CheckpointPointKey {
+        checkpoint: ckpt.clone(),
+        object: obj_base.clone(),
+        key: Arc::from("doc-42"),
+    };
+    let borrowed_point = CheckpointPointKeyRef {
+        checkpoint: &ckpt,
+        object: &obj_base,
+        key: "doc-42",
+    };
+    assert_eq!(
+        cache_key_hash(&owned_point),
+        cache_key_hash(&borrowed_point)
+    );
+    assert!(borrowed_point.equivalent(&owned_point));
+    point_cache.remember(owned_point.clone(), "point-val".into(), 64);
+    assert_eq!(
+        point_cache.get_ref(&borrowed_point).as_deref(),
+        Some(&"point-val".to_owned())
+    );
+    assert!(
+        point_cache
+            .get_ref(&CheckpointPointKeyRef {
+                checkpoint: &ckpt,
+                object: &obj_same_prefix_diff_tail,
+                key: "doc-42",
+            })
+            .is_none()
+    );
+    assert!(
+        point_cache
+            .get_ref(&CheckpointPointKeyRef {
+                checkpoint: &ckpt,
+                object: &obj_base,
+                key: "doc-99",
+            })
+            .is_none()
+    );
+
+    // Owned vs borrowed parity for HierarchicalPartitionKey / HierarchicalPartitionKeyRef.
+    let owned_part = HierarchicalPartitionKey {
+        checkpoint: ckpt.clone(),
+        l0: 7,
+    };
+    let borrowed_part = HierarchicalPartitionKeyRef {
+        checkpoint: &ckpt,
+        l0: 7,
+    };
+    assert_eq!(cache_key_hash(&owned_part), cache_key_hash(&borrowed_part));
+    assert!(borrowed_part.equivalent(&owned_part));
+
+    // WalKey and FilteredPageKey exercise hash_object_ref_fast without panics and preserve Eq.
+    let wal_key = WalKey {
+        index: ckpt.index.clone(),
+        schema: schema.clone(),
+        reference: WalRef {
+            object: obj_base.clone(),
+            token: CommitToken {
+                first_sequence: 1,
+                last_sequence: 2,
+            },
+            request_id: "req-1".into(),
+            digest: "d".repeat(64),
+            slot: Some(1),
+        },
+    };
+    let mut wal_key_diff_tail = wal_key.clone();
+    wal_key_diff_tail.reference.object = obj_same_prefix_diff_tail.clone();
+    assert_eq!(cache_key_hash(&wal_key), cache_key_hash(&wal_key_diff_tail));
+    assert!(wal_key != wal_key_diff_tail);
+
+    let filtered_key = FilteredPageKey {
+        index: ckpt.index.clone(),
+        object: obj_base,
+        schema,
+        watermark: 5,
+        first: "a".into(),
+        last: "z".into(),
+        bytes: 128,
+        summary: Some([1, 2, 3, 4]),
+        filter: Arc::from("true"),
+    };
+    let mut filtered_key_diff_tail = filtered_key.clone();
+    filtered_key_diff_tail.object = obj_same_prefix_diff_tail;
+    assert_eq!(
+        cache_key_hash(&filtered_key),
+        cache_key_hash(&filtered_key_diff_tail)
+    );
+    assert!(filtered_key != filtered_key_diff_tail);
+}
