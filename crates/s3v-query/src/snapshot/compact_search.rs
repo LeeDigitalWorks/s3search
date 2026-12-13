@@ -1,9 +1,9 @@
 use super::{
-    CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, Error,
-    FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming, PhaseTimer,
-    PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView, Records, Result,
-    SharedCentroidPageScratchBudget, SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot,
-    SnapshotCache, SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit,
+    CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, CheckpointPageKeyRef,
+    Error, FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming,
+    PhaseTimer, PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView, Records,
+    Result, SharedCentroidPageScratchBudget, SharedCompactWorkspaceBudget, SharedWalBatchBudget,
+    Snapshot, SnapshotCache, SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit,
     centroid_page_budget, compact_workspace, json_value_charge, read_cpu_permit, replay_cache,
     route_plan,
 };
@@ -65,7 +65,7 @@ struct GlobalRerankInner {
     quorum_deadline: Option<tokio::time::Instant>,
     quorum_watermark: Option<QuorumWatermark>,
     skip_pruning: bool,
-    selection: Option<HashMap<usize, BTreeSet<usize>>>,
+    selection: Option<Vec<Vec<usize>>>,
 }
 
 /// Coordinates global top-`global_budget` compact-rerank selection across concurrent shards
@@ -162,20 +162,33 @@ impl GlobalRerankCoordinator {
             inner.quorum_deadline = None;
             return;
         }
-        combined.sort_by(|a, b| {
+        let cmp = |a: &(f64, u64, usize, usize), b: &(f64, u64, usize, usize)| {
             a.0.total_cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
-        });
-        let cutoff_distance = (combined.len() >= global_budget && global_budget > 0)
-            .then(|| combined[global_budget - 1].0);
-        combined.truncate(global_budget);
-        let mut map: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+        };
+        let cutoff_distance = if global_budget == 0 {
+            combined.clear();
+            None
+        } else if combined.len() > global_budget {
+            combined.select_nth_unstable_by(global_budget - 1, cmp);
+            let cutoff = combined[global_budget - 1].0;
+            combined.truncate(global_budget);
+            Some(cutoff)
+        } else if combined.len() == global_budget {
+            combined
+                .iter()
+                .map(|(distance, ..)| *distance)
+                .max_by(f64::total_cmp)
+        } else {
+            None
+        };
+        let mut selection = vec![Vec::new(); inner.slots.len()];
         for (_, _, slot, local_idx) in combined {
-            map.entry(slot).or_default().insert(local_idx);
+            selection[slot].push(local_idx);
         }
-        inner.selection = Some(map);
+        inner.selection = Some(selection);
         if is_quorum && let Some(encoding) = expected_encoding {
             inner.quorum_watermark = Some(QuorumWatermark {
                 encoding,
@@ -189,7 +202,7 @@ impl GlobalRerankCoordinator {
         watermark: &QuorumWatermark,
         encoding: s3v_index::Encoding,
         mut scores: Vec<(f64, u64, usize)>,
-    ) -> Option<BTreeSet<usize>> {
+    ) -> Option<Vec<usize>> {
         if encoding != watermark.encoding {
             return None;
         }
@@ -198,14 +211,14 @@ impl GlobalRerankCoordinator {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let mut kept = BTreeSet::new();
+        let mut kept = Vec::new();
         for (distance, _, local_idx) in scores.into_iter().take(watermark.global_budget) {
             if let Some(limit) = watermark.cutoff_distance
                 && distance > limit
             {
                 break;
             }
-            kept.insert(local_idx);
+            kept.push(local_idx);
         }
         Some(kept)
     }
@@ -245,10 +258,10 @@ impl GlobalRerankCoordinator {
         slot: usize,
         encoding: s3v_index::Encoding,
         scores: Vec<(f64, u64, usize)>,
-    ) -> Option<BTreeSet<usize>> {
+    ) -> Option<Vec<usize>> {
         enum ImmediateOutcome {
             Wait { notify: bool },
-            Ready(Option<BTreeSet<usize>>),
+            Ready(Option<Vec<usize>>),
         }
 
         let immediate = {
@@ -296,7 +309,7 @@ impl GlobalRerankCoordinator {
         }
         loop {
             let (deadline, notified) = {
-                let inner = self.inner.lock().expect("global rerank lock");
+                let mut inner = self.inner.lock().expect("global rerank lock");
                 if inner.pending_count == 0 || inner.quorum_watermark.is_some() {
                     if inner.skip_pruning {
                         return None;
@@ -304,8 +317,9 @@ impl GlobalRerankCoordinator {
                     return Some(
                         inner
                             .selection
-                            .as_ref()
-                            .and_then(|map| map.get(&slot).cloned())
+                            .as_mut()
+                            .and_then(|map| map.get_mut(slot))
+                            .map(std::mem::take)
                             .unwrap_or_default(),
                     );
                 }
@@ -800,6 +814,28 @@ pub async fn search_compact_pages(
     .await
 }
 
+type RankedCluster<'a> = (usize, &'a s3v_index::centroid_blocks::Cluster, f64);
+
+fn cmp_ranked_cluster(a: &RankedCluster<'_>, b: &RankedCluster<'_>) -> std::cmp::Ordering {
+    a.2.to_bits()
+        .cmp(&b.2.to_bits())
+        .then_with(|| a.0.cmp(&b.0))
+}
+
+fn prepare_ranked_clusters(
+    ranked: &mut [RankedCluster<'_>],
+    partial_probes: Option<usize>,
+) -> usize {
+    if let Some(k) = partial_probes.filter(|&k| k > 0 && k < ranked.len()) {
+        ranked.select_nth_unstable_by(k - 1, cmp_ranked_cluster);
+        ranked[..k].sort_by(cmp_ranked_cluster);
+        k
+    } else {
+        ranked.sort_by(cmp_ranked_cluster);
+        ranked.len()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_compact_pages_timed(
     blobs: SnapshotReadRef<'_>,
@@ -810,8 +846,8 @@ pub(super) async fn search_compact_pages_timed(
     checkpoint: &dyn ProtectedCheckpointView,
     encoding: s3v_index::Encoding,
     clusters: &[&s3v_index::centroid_blocks::Cluster],
-    cluster_rotations: &[Option<Arc<[f64]>>],
-    cluster_centers: &[Arc<[f64]>],
+    cluster_rotations: &[Option<&Arc<[f64]>>],
+    cluster_centers: &[&Arc<[f64]>],
     cluster_distances: &[f64],
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
@@ -828,8 +864,15 @@ pub(super) async fn search_compact_pages_timed(
             .count(),
         None => overlay.records.len(),
     };
-    let vector = Arc::new(request.vector.to_vec());
-    let prepared = active_prepared_query(key.schema.metric, key.schema.dimension, vector.len());
+    let prepared = active_prepared_query(
+        key.schema.metric,
+        key.schema.dimension,
+        request.vector.len(),
+    );
+    let vector: Arc<[f32]> = prepared.as_deref().map_or_else(
+        || Arc::from(request.vector),
+        PreparedVectorQuery::vector_arc,
+    );
     let owned_coordinates;
     let coordinates: &[f64] = match prepared.as_deref() {
         Some(prepared) => prepared.coordinates(),
@@ -869,7 +912,8 @@ pub(super) async fn search_compact_pages_timed(
                 })
                 .collect()
         };
-    ranked.sort_by_key(|a| a.2.to_bits());
+    let partial_probes = request.filter.is_none().then_some(request.probes);
+    let mut sorted_prefix = prepare_ranked_clusters(&mut ranked, partial_probes);
     let max_candidates =
         compact_workspace::max_selected_candidates_for_budget(workspace, key.schema.dimension);
     let limit = rerank
@@ -890,14 +934,18 @@ pub(super) async fn search_compact_pages_timed(
         && (remaining > 0 || candidates.values.len() + overlay_eligible < request.top_k)
     {
         let end = (next + remaining.max(1)).min(ranked.len());
+        if end > sorted_prefix {
+            ranked[sorted_prefix..].sort_by(cmp_ranked_cluster);
+            sorted_prefix = ranked.len();
+        }
         let cursor = key.manifest.indexed_through;
-        let mut positions = HashMap::new();
-        let mut refs: Vec<(ObjectRef, Vec<usize>)> = Vec::new();
+        let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
+        let mut refs: Vec<(&ObjectRef, Vec<usize>)> = Vec::new();
         for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
             for reference in &cluster.pages {
                 let position = *positions.entry(reference).or_insert_with(|| {
                     let position = refs.len();
-                    refs.push((reference.clone(), Vec::new()));
+                    refs.push((reference, Vec::new()));
                     position
                 });
                 refs[position].1.push(index);
@@ -909,16 +957,16 @@ pub(super) async fn search_compact_pages_timed(
         let mut misses: Vec<(ObjectRef, Vec<usize>)> = Vec::new();
         for (reference, indexes) in refs {
             if cache_candidates {
-                let page_key = CheckpointPageKey {
-                    checkpoint: key.clone(),
-                    object: reference.clone(),
+                let page_key = CheckpointPageKeyRef {
+                    checkpoint: key,
+                    object: reference,
                 };
-                if let Some(cached) = cache.compact_candidates.get(&page_key) {
+                if let Some(cached) = cache.compact_candidates.get_ref(&page_key) {
                     batch_items.push((indexes, Arc::clone(&cached.0)));
                     continue;
                 }
             }
-            misses.push((reference, indexes));
+            misses.push((reference.clone(), indexes));
         }
 
         if !misses.is_empty() {
@@ -1040,8 +1088,8 @@ pub(super) async fn search_compact_pages_timed(
                             };
                             let c_rot = cluster_rotations
                                 .get(orig_idx)
-                                .and_then(|rot| rot.as_ref())
-                                .cloned();
+                                .and_then(|rot| *rot)
+                                .map(Arc::clone);
                             let center = if can_omit_center
                                 && c_rot.is_some()
                                 && dist_sq.is_finite()
@@ -1049,7 +1097,7 @@ pub(super) async fn search_compact_pages_timed(
                             {
                                 ClusterCenter::None
                             } else if let Some(shared) = cluster_centers.get(orig_idx) {
-                                ClusterCenter::Shared(Arc::clone(shared))
+                                ClusterCenter::Shared(Arc::clone(*shared))
                             } else {
                                 ClusterCenter::Owned(cluster.center.clone())
                             };
@@ -1205,7 +1253,7 @@ pub(super) async fn search_compact_pages_timed(
         && let Ok((coordinator, slot)) =
             GLOBAL_RERANK_SLOT.try_with(|pair| (Arc::clone(&pair.0), pair.1))
     {
-        let mut all: Vec<CompactCandidate> = candidates.values.drain().collect();
+        let all: Vec<CompactCandidate> = candidates.values.drain().collect();
         let scores: Vec<(f64, u64, usize)> = all
             .iter()
             .enumerate()
@@ -1214,8 +1262,14 @@ pub(super) async fn search_compact_pages_timed(
         let selection = coordinator.submit_and_wait(slot, encoding, scores).await;
         match selection {
             Some(keep) => {
-                for (idx, item) in all.drain(..).enumerate() {
-                    if keep.contains(&idx) {
+                let mut keep_mask = vec![false; all.len()];
+                for idx in keep {
+                    if let Some(flag) = keep_mask.get_mut(idx) {
+                        *flag = true;
+                    }
+                }
+                for (item, keep_item) in all.into_iter().zip(keep_mask) {
+                    if keep_item {
                         candidates.values.push(item);
                     }
                 }
@@ -1308,14 +1362,14 @@ pub(super) async fn search_compact_pages_timed(
     let mut cache_misses = Vec::new();
     for (ordinal, local, candidates) in requests {
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
-            let rerank_object = local
-                .clone()
-                .unwrap_or_else(|| checkpoint.page_identity(ordinal).object.clone());
-            let rerank_key = CheckpointPageKey {
-                checkpoint: key.clone(),
-                object: rerank_object.clone(),
+            let rerank_object: &ObjectRef = local
+                .as_ref()
+                .unwrap_or_else(|| checkpoint.page_identity(ordinal).object);
+            let rerank_key = CheckpointPageKeyRef {
+                checkpoint: key,
+                object: rerank_object,
             };
-            if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
+            if let Some(cached) = cache.compact_rerank_pages.get_ref(&rerank_key) {
                 for candidate in candidates {
                     let Some((record, inv_norm, prevalidated)) = cached
                         .get_with_inv_norm(&candidate.key)
@@ -1338,7 +1392,12 @@ pub(super) async fn search_compact_pages_timed(
                 }
                 continue;
             }
-            cache_misses.push((ordinal, local, Some(rerank_object), candidates));
+            cache_misses.push((
+                ordinal,
+                local.clone(),
+                Some(rerank_object.clone()),
+                candidates,
+            ));
         } else {
             cache_misses.push((ordinal, local, None, candidates));
         }
@@ -1883,6 +1942,13 @@ mod global_rerank_tests {
     use super::*;
     use std::time::Duration;
 
+    fn sorted_opt(opt: Option<Vec<usize>>) -> Option<Vec<usize>> {
+        opt.map(|mut indices| {
+            indices.sort_unstable();
+            indices
+        })
+    }
+
     #[tokio::test]
     async fn global_rerank_prunes_weak_shards_to_zero_candidates() {
         let coord = Arc::new(GlobalRerankCoordinator::new(3, 3));
@@ -1915,9 +1981,9 @@ mod global_rerank_tests {
                     .await
             }),
         );
-        assert_eq!(r0, Some(BTreeSet::from([0, 1])));
-        assert_eq!(r1, Some(BTreeSet::from([0])));
-        assert_eq!(r2, Some(BTreeSet::new()));
+        assert_eq!(sorted_opt(r0), Some(vec![0, 1]));
+        assert_eq!(sorted_opt(r1), Some(vec![0]));
+        assert_eq!(sorted_opt(r2), Some(vec![]));
     }
 
     #[tokio::test]
@@ -1938,7 +2004,7 @@ mod global_rerank_tests {
         .await
         .expect("early-exit sibling must unblock waiting shard immediately");
         assert_eq!(exited, 42);
-        assert_eq!(kept, Some(BTreeSet::from([0])));
+        assert_eq!(sorted_opt(kept), Some(vec![0]));
     }
 
     #[tokio::test]
@@ -2013,14 +2079,199 @@ mod global_rerank_tests {
         let (r0, r1, r2) = tokio::time::timeout(Duration::from_secs(1), quorum_fut)
             .await
             .expect("quorum shards must release ahead of straggler");
-        assert_eq!(r0, Some(BTreeSet::from([0])));
-        assert_eq!(r1, Some(BTreeSet::from([0])));
-        assert_eq!(r2, Some(BTreeSet::new()));
+        assert_eq!(sorted_opt(r0), Some(vec![0]));
+        assert_eq!(sorted_opt(r1), Some(vec![0]));
+        assert_eq!(sorted_opt(r2), Some(vec![]));
 
         // Now release straggler shard 3: its 0.1 candidate <= watermark (0.5) is kept,
         // while its 0.9 candidate > 0.5 is pruned immediately!
         tx_straggler.send(()).unwrap();
         let r3 = straggler_fut.await.unwrap();
-        assert_eq!(r3, Some(BTreeSet::from([0])));
+        assert_eq!(sorted_opt(r3), Some(vec![0]));
+    }
+
+    #[tokio::test]
+    async fn global_rerank_quorum_watermark_exact_cutoff_parity() {
+        tokio::time::pause();
+
+        // Case 1: combined.len() == global_budget (max distance in unsorted combined sets cutoff).
+        let coord_eq = Arc::new(GlobalRerankCoordinator::with_quorum_grace(
+            4,
+            4,
+            Duration::from_millis(5),
+        ));
+        let (tx_eq, rx_eq) = tokio::sync::oneshot::channel::<()>();
+        let (c0, c1, c2, c3) = (
+            Arc::clone(&coord_eq),
+            Arc::clone(&coord_eq),
+            Arc::clone(&coord_eq),
+            Arc::clone(&coord_eq),
+        );
+        let quorum_eq = async move {
+            tokio::join!(
+                with_global_rerank_shard(c0.clone(), 0, async {
+                    c0.submit_and_wait(
+                        0,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(0.8, 1, 0), (0.2, 2, 1)],
+                    )
+                    .await
+                }),
+                with_global_rerank_shard(c1.clone(), 1, async {
+                    c1.submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.5, 3, 0)])
+                        .await
+                }),
+                with_global_rerank_shard(c2.clone(), 2, async {
+                    c2.submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(0.8, 4, 0)])
+                        .await
+                }),
+            )
+        };
+        let straggler_eq = tokio::spawn(with_global_rerank_shard(c3.clone(), 3, async move {
+            let _ = rx_eq.await;
+            c3.submit_and_wait(
+                3,
+                s3v_index::Encoding::RaBitQ,
+                vec![(0.800001, 12, 0), (0.8, 11, 1), (0.1, 10, 2)],
+            )
+            .await
+        }));
+        let (r0, r1, r2) = tokio::time::timeout(Duration::from_secs(1), quorum_eq)
+            .await
+            .expect("quorum shards release for == budget");
+        assert_eq!(sorted_opt(r0), Some(vec![0, 1]));
+        assert_eq!(sorted_opt(r1), Some(vec![0]));
+        assert_eq!(sorted_opt(r2), Some(vec![0]));
+        tx_eq.send(()).unwrap();
+        let r3 = straggler_eq.await.unwrap();
+        assert_eq!(sorted_opt(r3), Some(vec![1, 2]));
+
+        // Case 2: combined.len() > global_budget with ties at the cutoff boundary.
+        let coord_gt = Arc::new(GlobalRerankCoordinator::with_quorum_grace(
+            4,
+            3,
+            Duration::from_millis(5),
+        ));
+        let (tx_gt, rx_gt) = tokio::sync::oneshot::channel::<()>();
+        let (c0, c1, c2, c3) = (
+            Arc::clone(&coord_gt),
+            Arc::clone(&coord_gt),
+            Arc::clone(&coord_gt),
+            Arc::clone(&coord_gt),
+        );
+        let quorum_gt = async move {
+            tokio::join!(
+                with_global_rerank_shard(c0.clone(), 0, async {
+                    c0.submit_and_wait(
+                        0,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(0.9, 5, 0), (0.3, 2, 1), (0.5, 8, 2)],
+                    )
+                    .await
+                }),
+                with_global_rerank_shard(c1.clone(), 1, async {
+                    c1.submit_and_wait(
+                        1,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(0.5, 4, 0), (0.1, 1, 1)],
+                    )
+                    .await
+                }),
+                with_global_rerank_shard(c2.clone(), 2, async {
+                    c2.submit_and_wait(
+                        2,
+                        s3v_index::Encoding::RaBitQ,
+                        vec![(0.5, 3, 0), (1.2, 6, 1)],
+                    )
+                    .await
+                }),
+            )
+        };
+        let straggler_gt = tokio::spawn(with_global_rerank_shard(c3.clone(), 3, async move {
+            let _ = rx_gt.await;
+            c3.submit_and_wait(
+                3,
+                s3v_index::Encoding::RaBitQ,
+                vec![(0.5001, 22, 0), (0.5, 21, 1), (0.4, 20, 2)],
+            )
+            .await
+        }));
+        let (r0, r1, r2) = tokio::time::timeout(Duration::from_secs(1), quorum_gt)
+            .await
+            .expect("quorum shards release for > budget");
+        assert_eq!(sorted_opt(r0), Some(vec![1]));
+        assert_eq!(sorted_opt(r1), Some(vec![1]));
+        assert_eq!(sorted_opt(r2), Some(vec![0]));
+        tx_gt.send(()).unwrap();
+        let r3 = straggler_gt.await.unwrap();
+        assert_eq!(sorted_opt(r3), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn compact_cluster_partial_selection_matches_full_sort_with_ties_and_expansion() {
+        let distances = [0.75_f64, 0.25, 0.5, 0.25, 0.9, 0.5, 0.1, 0.5, 0.25];
+        let clusters: Vec<s3v_index::centroid_blocks::Cluster> = distances
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| s3v_index::centroid_blocks::Cluster {
+                center: vec![idx as f64],
+                pages: Vec::new(),
+                encoding: Some(s3v_index::Encoding::RaBitQ),
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            })
+            .collect();
+        let make_ranked = || {
+            clusters
+                .iter()
+                .zip(distances.iter().copied())
+                .enumerate()
+                .map(|(orig_idx, (cluster, dist))| (orig_idx, cluster, dist))
+                .collect::<Vec<_>>()
+        };
+
+        let mut expected = make_ranked();
+        expected.sort_by_key(|a| a.2.to_bits());
+        let expected_pairs: Vec<(usize, u64)> =
+            expected.iter().map(|(i, _, d)| (*i, d.to_bits())).collect();
+
+        for partial_probes in [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(5),
+            Some(clusters.len() - 1),
+            Some(clusters.len()),
+            Some(clusters.len() + 3),
+        ] {
+            let mut ranked = make_ranked();
+            let mut sorted_prefix = prepare_ranked_clusters(&mut ranked, partial_probes);
+            let prefix_pairs: Vec<(usize, u64)> = ranked[..sorted_prefix]
+                .iter()
+                .map(|(i, _, d)| (*i, d.to_bits()))
+                .collect();
+            assert_eq!(
+                prefix_pairs,
+                expected_pairs[..sorted_prefix],
+                "prefix mismatch for partial_probes={partial_probes:?}"
+            );
+
+            // Simulate empty-cluster expansion past `sorted_prefix`.
+            let expand_end = (sorted_prefix + 1).min(ranked.len());
+            if expand_end > sorted_prefix {
+                ranked[sorted_prefix..].sort_by(cmp_ranked_cluster);
+                sorted_prefix = ranked.len();
+            }
+            assert_eq!(sorted_prefix, ranked.len());
+            let full_pairs: Vec<(usize, u64)> =
+                ranked.iter().map(|(i, _, d)| (*i, d.to_bits())).collect();
+            assert_eq!(
+                full_pairs, expected_pairs,
+                "expanded full order mismatch for partial_probes={partial_probes:?}"
+            );
+        }
     }
 }

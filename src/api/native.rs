@@ -1359,17 +1359,21 @@ impl NativeApi {
                     .as_deref()
                     .expect("validated vector query input");
                 let mut stage = VectorReadStage::default();
-                let (result, records) = self
-                    .engine
-                    .query_vector_documents_on_snapshot(
-                        &record.id,
-                        snapshot,
-                        vector,
-                        request.top_k,
-                        request.filter.as_ref(),
-                        &mut stage,
-                    )
-                    .await?;
+                let (result, records) = s3v_query::snapshot::with_skip_matched_records(
+                    !need_docs,
+                    self.engine
+                        .query_vector_documents_on_snapshot(
+                            &record.id,
+                            snapshot,
+                            vector,
+                            request.top_k,
+                            request.filter.as_ref(),
+                            &mut stage,
+                        )
+                        .boxed(),
+                )
+                .boxed()
+                .await?;
                 let scanned_vectors = records.len().max(result.hits.len()) as u64;
                 let mut returned_bytes = 0u64;
                 let mut hits = Vec::with_capacity(result.hits.len());
@@ -1528,10 +1532,14 @@ impl NativeApi {
                         fusion: request.fusion,
                         text_fields: text_fields.as_ref(),
                     };
-                    let (result, hydrated) = self
-                        .engine
-                        .hybrid_snapshot_observed(&record.id, snapshot, opts, need_docs)
-                        .await?;
+                    let (result, hydrated) = s3v_query::snapshot::with_skip_matched_records(
+                        !need_docs,
+                        self.engine
+                            .hybrid_snapshot_observed(&record.id, snapshot, opts, need_docs)
+                            .boxed(),
+                    )
+                    .boxed()
+                    .await?;
                     let doc_bytes: u64 = hydrated
                         .values()
                         .map(|entry| crate::quota::document_bytes(&entry.document).unwrap_or(0))

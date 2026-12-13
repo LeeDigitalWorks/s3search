@@ -1,9 +1,10 @@
 #[cfg(test)]
 use super::CentroidScoringGate;
 use super::{
-    CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey, CoalescedLoads,
-    DEFAULT_ANN_WAL_GROUP_SLOTS, Error, FilteredPage, FilteredPageKey, HierarchicalL1Partition,
-    HierarchicalPartitionKey, IndexId, MAX_WAL_BATCHES, ObjectRef, ProtectedCheckpointFactory,
+    CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey,
+    CheckpointPageKeyRef, CoalescedLoads, DEFAULT_ANN_WAL_GROUP_SLOTS, Error, FilteredPage,
+    FilteredPageKey, HierarchicalL1Partition, HierarchicalPartitionKey,
+    HierarchicalPartitionKeyRef, IndexId, MAX_WAL_BATCHES, ObjectRef, ProtectedCheckpointFactory,
     ProtectedCheckpointView, ProtectedView, ReadCache, Records, ResetEvictingFlag, Result,
     SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget, SharedWalBatchBudget,
     Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef, VersionedDocument, WalKey,
@@ -849,11 +850,10 @@ impl SnapshotCache {
         ordinal: usize,
     ) -> Result<Arc<Records>> {
         let object = checkpoint.page_identity(ordinal).object;
-        let key = CheckpointPageKey {
-            checkpoint: key.clone(),
-            object: object.clone(),
-        };
-        if let Some(page) = self.packed_pages.get(&key) {
+        if let Some(page) = self.packed_pages.get_ref(&CheckpointPageKeyRef {
+            checkpoint: key,
+            object,
+        }) {
             return Ok(page);
         }
         if !self.cache_packed_pages {
@@ -861,12 +861,16 @@ impl SnapshotCache {
             let result = checkpoint.read_page(store, ordinal).await;
             return result.map(Arc::new);
         }
+        let page_key = CheckpointPageKey {
+            checkpoint: key.clone(),
+            object: object.clone(),
+        };
         self.packed_page_loads
             .get_or_init(
-                key.clone(),
+                page_key.clone(),
                 || self.metrics.observe_checkpoint_load("packed_page_overlap"),
                 async {
-                    if let Some(page) = self.packed_pages.get(&key) {
+                    if let Some(page) = self.packed_pages.get(&page_key) {
                         return Ok(page);
                     }
                     self.metrics.observe_checkpoint_load("packed_page_fetch");
@@ -874,7 +878,7 @@ impl SnapshotCache {
                     let charge = 1024
                         + object.bytes as usize
                         + records.values().map(record_charge).sum::<usize>();
-                    Ok::<_, Error>(self.packed_pages.remember(key, records, charge))
+                    Ok::<_, Error>(self.packed_pages.remember(page_key, records, charge))
                 },
             )
             .await
@@ -954,11 +958,10 @@ impl SnapshotCache {
         key: &CheckpointKey,
         reference: &ObjectRef,
     ) -> Option<Arc<CentroidPageData>> {
-        let cache_key = CheckpointPageKey {
-            checkpoint: key.clone(),
-            object: reference.clone(),
-        };
-        let page = self.centroid_pages.get(&cache_key);
+        let page = self.centroid_pages.get_ref(&CheckpointPageKeyRef {
+            checkpoint: key,
+            object: reference,
+        });
         if page.is_some() {
             self.metrics.observe_centroid_page_lookup(true);
         }
@@ -972,11 +975,10 @@ impl SnapshotCache {
         key: &CheckpointKey,
         reference: ObjectRef,
     ) -> Result<Arc<CentroidPageData>> {
-        let cache_key = CheckpointPageKey {
-            checkpoint: key.clone(),
-            object: reference,
-        };
-        if let Some(page) = self.centroid_pages.get(&cache_key) {
+        if let Some(page) = self.centroid_pages.get_ref(&CheckpointPageKeyRef {
+            checkpoint: key,
+            object: &reference,
+        }) {
             self.metrics.observe_centroid_page_lookup(true);
             return Ok(page);
         }
@@ -985,13 +987,16 @@ impl SnapshotCache {
             .acquire()
             .await
             .expect("cache owns semaphore");
-        if let Some(page) = self.centroid_pages.get(&cache_key) {
+        if let Some(page) = self.centroid_pages.get_ref(&CheckpointPageKeyRef {
+            checkpoint: key,
+            object: &reference,
+        }) {
             self.metrics.observe_centroid_page_lookup(true);
             return Ok(page);
         }
         self.metrics.observe_centroid_page_lookup(false);
         let mut page = view
-            .read_centroid_page_with_budget(store, &cache_key.object, &self.decoded_centroid_pages)
+            .read_centroid_page_with_budget(store, &reference, &self.decoded_centroid_pages)
             .await?;
         page.prevalidate_for(&key.schema);
         self.metrics.observe_centroid_page_read(page.encoded_bytes);
@@ -999,7 +1004,23 @@ impl SnapshotCache {
             + page
                 .scratch_charge
                 .saturating_sub(centroid_page_budget::CENTROID_PAGE_SCRATCH_OVERHEAD);
+        let cache_key = CheckpointPageKey {
+            checkpoint: key.clone(),
+            object: reference,
+        };
         Ok(self.centroid_pages.remember(cache_key, page, charge))
+    }
+
+    pub(super) fn cached_hierarchical_l1_partition(
+        &self,
+        key: &CheckpointKey,
+        l0: usize,
+    ) -> Option<Arc<HierarchicalL1Partition>> {
+        self.hierarchical_l1_partitions
+            .get_ref(&HierarchicalPartitionKeyRef {
+                checkpoint: key,
+                l0,
+            })
     }
 
     pub(super) async fn hierarchical_l1_partition(
@@ -1009,13 +1030,13 @@ impl SnapshotCache {
         key: &CheckpointKey,
         l0: usize,
     ) -> Result<Arc<HierarchicalL1Partition>> {
+        if let Some(partition) = self.cached_hierarchical_l1_partition(key, l0) {
+            return Ok(partition);
+        }
         let cache_key = HierarchicalPartitionKey {
             checkpoint: key.clone(),
             l0,
         };
-        if let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key) {
-            return Ok(partition);
-        }
         let cache_enabled = self.hierarchical_l1_partitions.budget > 0;
         self.hierarchical_l1_partition_loads
             .get_or_init(cache_key.clone(), || {}, async {

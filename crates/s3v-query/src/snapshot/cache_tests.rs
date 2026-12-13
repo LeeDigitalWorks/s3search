@@ -2791,3 +2791,540 @@ fn wave8_read_cache_concurrent_hits_microbench() {
         tenant_dt.as_secs_f64() / shared_dt.as_secs_f64(),
     );
 }
+
+#[test]
+#[ignore = "Wave 11 release microbenchmark for zero-alloc borrowed CheckpointPageKeyRef ReadCache lookups"]
+fn wave11_read_cache_borrowed_key_microbench() {
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 768,
+        metric: Metric::Cosine,
+    };
+    let keys: Vec<CheckpointPageKey> = (0..64usize)
+        .map(|i| CheckpointPageKey {
+            checkpoint: CheckpointKey::new(
+                IndexId {
+                    tenant: format!("tenant-{}", i % 4),
+                    index: format!("idx-{:04}", i % 16),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 100,
+                    object: ObjectRef {
+                        key: format!(
+                            "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/manifest",
+                            i % 4,
+                            i % 16,
+                            i
+                        ),
+                        sha256: "a".repeat(64),
+                        bytes: 4096,
+                    },
+                },
+            ),
+            object: ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
+                    i % 4,
+                    i % 16,
+                    i
+                ),
+                sha256: "b".repeat(64),
+                bytes: 65536,
+            },
+        })
+        .collect();
+    let cache = ReadCache::<CheckpointPageKey, u64>::with_capacity(64 * 1024 * 1024, 1024)
+        .with_scan_resistance(true);
+    for (i, k) in keys.iter().enumerate() {
+        cache.remember(k.clone(), i as u64, 1024);
+        assert!(cache.get(k).is_some());
+    }
+
+    let iters = 200_000usize;
+    let t_owned = std::time::Instant::now();
+    let mut acc_owned = 0u64;
+    for i in 0..iters {
+        let base = &keys[i & 63];
+        let owned = CheckpointPageKey {
+            checkpoint: base.checkpoint.clone(),
+            object: base.object.clone(),
+        };
+        if let Some(v) = cache.get(&owned) {
+            acc_owned = acc_owned.wrapping_add(*v);
+        }
+    }
+    let dt_owned = t_owned.elapsed();
+
+    let t_borrowed = std::time::Instant::now();
+    let mut acc_borrowed = 0u64;
+    for i in 0..iters {
+        let base = &keys[i & 63];
+        let borrowed = CheckpointPageKeyRef {
+            checkpoint: &base.checkpoint,
+            object: &base.object,
+        };
+        if let Some(v) = cache.get_ref(&borrowed) {
+            acc_borrowed = acc_borrowed.wrapping_add(*v);
+        }
+    }
+    let dt_borrowed = t_borrowed.elapsed();
+    assert_eq!(acc_owned, acc_borrowed);
+    std::hint::black_box((acc_owned, acc_borrowed));
+
+    println!(
+        "wave11_read_cache_borrowed_key_microbench ({iters} ops, CheckpointPageKey): owned_clone_get={:.1} ns/hit | borrowed_get_ref={:.1} ns/hit | speedup={:.2}x",
+        dt_owned.as_nanos() as f64 / iters as f64,
+        dt_borrowed.as_nanos() as f64 / iters as f64,
+        dt_owned.as_secs_f64() / dt_borrowed.as_secs_f64(),
+    );
+}
+
+#[test]
+fn borrowed_cache_keys_match_owned_hashes_and_equivalence() {
+    use super::read_cache::{KeyEquivalent, cache_key_hash};
+
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 64,
+        metric: Metric::Cosine,
+    };
+    let make_checkpoint = |tenant: &str, index: &str, generation: u64| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation,
+                indexed_through: 100 + generation,
+                object: ObjectRef {
+                    key: format!(
+                        "v1/tenants/{tenant}/indexes/{index}/checkpoints/{generation}/manifest"
+                    ),
+                    sha256: format!("{generation:064x}"),
+                    bytes: 4096,
+                },
+            },
+        )
+    };
+    let make_object = |name: &str, byte_len: u64| ObjectRef {
+        key: format!("objects/{name}"),
+        sha256: "b".repeat(64),
+        bytes: byte_len,
+    };
+
+    let ckpt_a = make_checkpoint("tenant-a", "idx-1", 1);
+    let ckpt_b = make_checkpoint("tenant-b", "idx-2", 2);
+    let obj_1 = make_object("page-1", 1024);
+    let obj_2 = make_object("page-2", 2048);
+
+    for (ckpt, obj, other_ckpt, other_obj) in [
+        (&ckpt_a, &obj_1, &ckpt_b, &obj_2),
+        (&ckpt_b, &obj_2, &ckpt_a, &obj_1),
+    ] {
+        let owned_page = CheckpointPageKey {
+            checkpoint: ckpt.clone(),
+            object: obj.clone(),
+        };
+        let borrowed_page = CheckpointPageKeyRef {
+            checkpoint: ckpt,
+            object: obj,
+        };
+        assert_eq!(cache_key_hash(&owned_page), cache_key_hash(&borrowed_page));
+        assert!(borrowed_page.equivalent(&owned_page));
+        assert_eq!(borrowed_page.tenant(), CacheScope::tenant(&owned_page));
+        assert_eq!(borrowed_page.tenant(), KeyEquivalent::tenant(&owned_page));
+        assert!(
+            !CheckpointPageKeyRef {
+                checkpoint: other_ckpt,
+                object: obj,
+            }
+            .equivalent(&owned_page)
+        );
+        assert!(
+            !CheckpointPageKeyRef {
+                checkpoint: ckpt,
+                object: other_obj,
+            }
+            .equivalent(&owned_page)
+        );
+    }
+
+    for (ckpt, l0, other_ckpt, other_l0) in [
+        (&ckpt_a, 0usize, &ckpt_b, 1usize),
+        (&ckpt_b, 42usize, &ckpt_a, 7usize),
+    ] {
+        let owned_part = HierarchicalPartitionKey {
+            checkpoint: ckpt.clone(),
+            l0,
+        };
+        let borrowed_part = HierarchicalPartitionKeyRef {
+            checkpoint: ckpt,
+            l0,
+        };
+        assert_eq!(cache_key_hash(&owned_part), cache_key_hash(&borrowed_part));
+        assert!(borrowed_part.equivalent(&owned_part));
+        assert_eq!(borrowed_part.tenant(), CacheScope::tenant(&owned_part));
+        assert_eq!(borrowed_part.tenant(), KeyEquivalent::tenant(&owned_part));
+        assert!(
+            !HierarchicalPartitionKeyRef {
+                checkpoint: other_ckpt,
+                l0,
+            }
+            .equivalent(&owned_part)
+        );
+        assert!(
+            !HierarchicalPartitionKeyRef {
+                checkpoint: ckpt,
+                l0: other_l0,
+            }
+            .equivalent(&owned_part)
+        );
+    }
+}
+
+#[test]
+fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes() {
+    use super::read_cache::cache_key_hash;
+
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 32,
+        metric: Metric::Euclidean,
+    };
+    let make_checkpoint = |tenant: &str, index: &str, generation: u64| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation,
+                indexed_through: generation,
+                object: ObjectRef {
+                    key: format!(
+                        "v1/tenants/{tenant}/indexes/{index}/checkpoints/{generation}/manifest"
+                    ),
+                    sha256: format!("{generation:064x}"),
+                    bytes: 2048,
+                },
+            },
+        )
+    };
+    let make_object = |name: &str| ObjectRef {
+        key: format!("pages/{name}"),
+        sha256: "c".repeat(64),
+        bytes: 4096,
+    };
+
+    let ckpt_a = make_checkpoint("tenant-a", "idx-a", 1);
+    let ckpt_b = make_checkpoint("tenant-b", "idx-b", 2);
+
+    // 1. CheckpointPageKey / CheckpointPageKeyRef under both shared and per-tenant modes.
+    for per_tenant in [None, Some(300usize)] {
+        let mut cache = ReadCache::<CheckpointPageKey, String>::with_capacity(1_000, 32)
+            .with_scan_resistance(true);
+        cache.set_per_tenant_budget(per_tenant);
+
+        let obj_hot = make_object("hot");
+        let obj_cold = make_object("cold");
+        let obj_miss = make_object("miss");
+
+        let owned_hot = CheckpointPageKey {
+            checkpoint: ckpt_a.clone(),
+            object: obj_hot.clone(),
+        };
+        let borrowed_hot = CheckpointPageKeyRef {
+            checkpoint: &ckpt_a,
+            object: &obj_hot,
+        };
+        let owned_cold = CheckpointPageKey {
+            checkpoint: ckpt_a.clone(),
+            object: obj_cold.clone(),
+        };
+        let borrowed_cold = CheckpointPageKeyRef {
+            checkpoint: &ckpt_a,
+            object: &obj_cold,
+        };
+        let owned_miss = CheckpointPageKey {
+            checkpoint: ckpt_a.clone(),
+            object: obj_miss.clone(),
+        };
+        let borrowed_miss = CheckpointPageKeyRef {
+            checkpoint: &ckpt_a,
+            object: &obj_miss,
+        };
+
+        assert!(cache.get(&owned_miss).is_none());
+        assert!(cache.get_ref(&borrowed_miss).is_none());
+        assert!(cache.get_charged(&owned_miss).is_none());
+        assert!(cache.get_charged_ref(&borrowed_miss).is_none());
+
+        cache.remember(owned_hot.clone(), "val-hot".into(), 100);
+        cache.remember(owned_cold.clone(), "val-cold".into(), 100);
+
+        // Cold hit (freq 0 -> 1 via write-lock path), then warm hits (freq 1 -> 2 -> 3 via read-lock path in shared mode).
+        let (v1, c1) = cache.get_charged_ref(&borrowed_hot).unwrap();
+        assert_eq!(c1, 100);
+        {
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
+                .read()
+                .unwrap();
+            let (freq, _) = stripe
+                .entries
+                .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
+                .unwrap();
+            assert_eq!(freq, 1);
+        }
+        let v2 = cache.get_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&v1, &v2));
+        {
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
+                .read()
+                .unwrap();
+            let (freq, _) = stripe
+                .entries
+                .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
+                .unwrap();
+            assert_eq!(freq, 2);
+        }
+        let v3 = cache.get_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&v1, &v3));
+        {
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
+                .read()
+                .unwrap();
+            let (freq, _) = stripe
+                .entries
+                .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
+                .unwrap();
+            assert_eq!(freq, 3);
+        }
+        let owned_val = cache.get(&owned_hot).unwrap();
+        let borrowed_val = cache.get_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&owned_val, &borrowed_val));
+        let (owned_c_val, owned_charge) = cache.get_charged(&owned_hot).unwrap();
+        let (borrowed_c_val, borrowed_charge) = cache.get_charged_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&owned_c_val, &borrowed_c_val));
+        assert_eq!(owned_charge, 100);
+        assert_eq!(borrowed_charge, 100);
+
+        // Cross-tenant isolation and eviction behavior when per_tenant_budget is active.
+        if per_tenant.is_some() {
+            let obj_b = make_object("tenant-b");
+            let owned_b = CheckpointPageKey {
+                checkpoint: ckpt_b.clone(),
+                object: obj_b.clone(),
+            };
+            let borrowed_b = CheckpointPageKeyRef {
+                checkpoint: &ckpt_b,
+                object: &obj_b,
+            };
+            cache.remember(owned_b.clone(), "val-b".into(), 200);
+            assert_eq!(
+                cache
+                    .get_charged_ref(&borrowed_b)
+                    .map(|(v, c)| ((*v).clone(), c)),
+                cache.get_charged(&owned_b).map(|(v, c)| ((*v).clone(), c))
+            );
+
+            // Pushing tenant-a over 300 bytes must evict cold `owned_cold` (freq=0) while keeping `owned_hot` (freq=3).
+            let obj_new = make_object("new");
+            cache.remember(
+                CheckpointPageKey {
+                    checkpoint: ckpt_a.clone(),
+                    object: obj_new,
+                },
+                "val-new".into(),
+                200,
+            );
+            assert!(cache.get_ref(&borrowed_cold).is_none());
+            assert!(cache.get(&owned_cold).is_none());
+            assert!(cache.get_ref(&borrowed_hot).is_some());
+            assert!(cache.get_ref(&borrowed_b).is_some());
+        }
+    }
+
+    // 2. HierarchicalPartitionKey / HierarchicalPartitionKeyRef under both shared and per-tenant modes.
+    for per_tenant in [None, Some(300usize)] {
+        let mut cache = ReadCache::<HierarchicalPartitionKey, String>::with_capacity(1_000, 32)
+            .with_scan_resistance(true);
+        cache.set_per_tenant_budget(per_tenant);
+
+        let owned_hot = HierarchicalPartitionKey {
+            checkpoint: ckpt_a.clone(),
+            l0: 3,
+        };
+        let borrowed_hot = HierarchicalPartitionKeyRef {
+            checkpoint: &ckpt_a,
+            l0: 3,
+        };
+        let owned_cold = HierarchicalPartitionKey {
+            checkpoint: ckpt_a.clone(),
+            l0: 9,
+        };
+        let borrowed_cold = HierarchicalPartitionKeyRef {
+            checkpoint: &ckpt_a,
+            l0: 9,
+        };
+        let owned_miss = HierarchicalPartitionKey {
+            checkpoint: ckpt_a.clone(),
+            l0: 99,
+        };
+        let borrowed_miss = HierarchicalPartitionKeyRef {
+            checkpoint: &ckpt_a,
+            l0: 99,
+        };
+
+        assert!(cache.get(&owned_miss).is_none());
+        assert!(cache.get_ref(&borrowed_miss).is_none());
+        assert!(cache.get_charged(&owned_miss).is_none());
+        assert!(cache.get_charged_ref(&borrowed_miss).is_none());
+
+        cache.remember(owned_hot.clone(), "part-3".into(), 100);
+        cache.remember(owned_cold.clone(), "part-9".into(), 100);
+
+        let (v1, c1) = cache.get_charged_ref(&borrowed_hot).unwrap();
+        assert_eq!(c1, 100);
+        {
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
+                .read()
+                .unwrap();
+            let (freq, _) = stripe
+                .entries
+                .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
+                .unwrap();
+            assert_eq!(freq, 1);
+        }
+        let v2 = cache.get_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&v1, &v2));
+        {
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
+                .read()
+                .unwrap();
+            let (freq, _) = stripe
+                .entries
+                .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
+                .unwrap();
+            assert_eq!(freq, 2);
+        }
+        let v3 = cache.get_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&v1, &v3));
+        {
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
+                .read()
+                .unwrap();
+            let (freq, _) = stripe
+                .entries
+                .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
+                .unwrap();
+            assert_eq!(freq, 3);
+        }
+        let owned_val = cache.get(&owned_hot).unwrap();
+        let borrowed_val = cache.get_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&owned_val, &borrowed_val));
+        let (owned_c_val, owned_charge) = cache.get_charged(&owned_hot).unwrap();
+        let (borrowed_c_val, borrowed_charge) = cache.get_charged_ref(&borrowed_hot).unwrap();
+        assert!(Arc::ptr_eq(&owned_c_val, &borrowed_c_val));
+        assert_eq!(owned_charge, 100);
+        assert_eq!(borrowed_charge, 100);
+
+        if per_tenant.is_some() {
+            let owned_b = HierarchicalPartitionKey {
+                checkpoint: ckpt_b.clone(),
+                l0: 1,
+            };
+            let borrowed_b = HierarchicalPartitionKeyRef {
+                checkpoint: &ckpt_b,
+                l0: 1,
+            };
+            cache.remember(owned_b.clone(), "part-b".into(), 200);
+            assert_eq!(
+                cache
+                    .get_charged_ref(&borrowed_b)
+                    .map(|(v, c)| ((*v).clone(), c)),
+                cache.get_charged(&owned_b).map(|(v, c)| ((*v).clone(), c))
+            );
+
+            cache.remember(
+                HierarchicalPartitionKey {
+                    checkpoint: ckpt_a.clone(),
+                    l0: 10,
+                },
+                "part-10".into(),
+                200,
+            );
+            assert!(cache.get_ref(&borrowed_cold).is_none());
+            assert!(cache.get(&owned_cold).is_none());
+            assert!(cache.get_ref(&borrowed_hot).is_some());
+            assert!(cache.get_ref(&borrowed_b).is_some());
+        }
+    }
+}
+
+#[test]
+fn snapshot_cache_borrowed_probe_helpers_hit_cached_entries() {
+    let cache = SnapshotCache::new(
+        4 * 1024 * 1024,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+    );
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Euclidean,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "tenant".into(),
+            index: "idx".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "checkpoints/1/manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 512,
+            },
+        },
+    );
+    let page_ref = ObjectRef {
+        key: "checkpoints/1/centroid-page-0".into(),
+        sha256: "b".repeat(64),
+        bytes: 1024,
+    };
+
+    assert!(cache.cached_hierarchical_l1_partition(&ckpt, 5).is_none());
+    let inserted_part = cache.hierarchical_l1_partitions.remember(
+        HierarchicalPartitionKey {
+            checkpoint: ckpt.clone(),
+            l0: 5,
+        },
+        HierarchicalL1Partition::new(5, Vec::new(), None, false),
+        1024,
+    );
+    let hit_part = cache.cached_hierarchical_l1_partition(&ckpt, 5).unwrap();
+    assert!(Arc::ptr_eq(&inserted_part, &hit_part));
+
+    assert!(cache.cached_centroid_page(&ckpt, &page_ref).is_none());
+    let inserted_page = cache.centroid_pages.remember(
+        CheckpointPageKey {
+            checkpoint: ckpt.clone(),
+            object: page_ref.clone(),
+        },
+        CentroidPageData::from_records(Vec::new(), 128),
+        1024,
+    );
+    let hit_page = cache.cached_centroid_page(&ckpt, &page_ref).unwrap();
+    assert!(Arc::ptr_eq(&inserted_page, &hit_page));
+}

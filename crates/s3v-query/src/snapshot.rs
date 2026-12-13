@@ -6,13 +6,13 @@ use ports::*;
 use s3v_proto::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex, Weak, atomic::Ordering::Relaxed},
     time::Duration,
 };
 #[cfg(test)]
 use std::{
     collections::{HashMap, VecDeque},
-    hash::Hash,
     sync::atomic::AtomicU64,
 };
 use tokio::sync::{OnceCell, Semaphore};
@@ -91,8 +91,8 @@ pub use prepared_query::{
 };
 pub use read_cache::{CacheScope, CheckpointKey};
 pub(in crate::snapshot) use read_cache::{
-    CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, FilteredPage, FilteredPageKey,
-    LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey,
+    CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, CheckpointPageKeyRef, FilteredPage,
+    FilteredPageKey, LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey,
 };
 #[cfg(test)]
 pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
@@ -197,5 +197,31 @@ impl CacheScope for HierarchicalPartitionKey {
 
     fn index_id(&self) -> &IndexId {
         &self.checkpoint.index
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HierarchicalPartitionKeyRef<'a> {
+    pub(super) checkpoint: &'a CheckpointKey,
+    pub(super) l0: usize,
+}
+
+impl Hash for HierarchicalPartitionKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.checkpoint.hash(state);
+        self.l0.hash(state);
+    }
+}
+
+impl read_cache::KeyEquivalent<HierarchicalPartitionKey> for HierarchicalPartitionKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &HierarchicalPartitionKey) -> bool {
+        self.checkpoint == &key.checkpoint && self.l0 == key.l0
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        CacheScope::tenant(self.checkpoint)
     }
 }

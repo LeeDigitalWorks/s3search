@@ -310,6 +310,11 @@ fn prepared_vector_query_computes_coordinates_eagerly_and_rotates_lazily() {
 
     for metric in [Metric::Euclidean, Metric::Cosine] {
         let prepared = PreparedVectorQuery::new(metric, dim, &query);
+        let vec_arc_1 = prepared.vector_arc();
+        let vec_arc_2 = prepared.vector_arc();
+        assert!(Arc::ptr_eq(&vec_arc_1, &vec_arc_2));
+        assert_eq!(vec_arc_1.as_ref(), query.as_slice());
+
         let expected_coords = s3v_index::coordinates(metric, &query);
         let actual_bits: Vec<u64> = prepared.coordinates().iter().map(|v| v.to_bits()).collect();
         let expected_bits: Vec<u64> = expected_coords.iter().map(|v| v.to_bits()).collect();
@@ -1400,4 +1405,162 @@ async fn compact_search_rejects_duplicate_candidate_key() {
             "unexpected error: {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn compact_search_partial_ranking_expands_past_probes_on_empty_clusters_with_ties() {
+    let dim = 8;
+    let id = IndexId {
+        tenant: "t-expand".into(),
+        index: "idx-expand".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: dim,
+        metric: Metric::Euclidean,
+    };
+    let query_vec = vec![0.0_f32; dim];
+
+    let close_center = vec![1.0_f64; dim];
+    let far_center = vec![5.0_f64; dim];
+
+    // c0 and c1 tie at close_center; c2 and c3 tie at far_center.
+    // Deleting c0's only key forces probes=1 to expand past sorted_prefix=1 to c1.
+    let doc_c0 = make_doc("k-c0".into(), vec![0.5_f32; dim], 1);
+    let doc_c1 = make_doc("k-c1".into(), vec![1.0_f32; dim], 2);
+    let doc_c2 = make_doc("k-c2".into(), vec![5.0_f32; dim], 3);
+    let doc_c3 = make_doc("k-c3".into(), vec![6.0_f32; dim], 4);
+
+    let encode_one = |center: &[f64], doc: &VersionedDocument| {
+        let payload = encode_with_metric(
+            Encoding::Int8,
+            Metric::Euclidean,
+            center,
+            dim,
+            std::iter::once((0u32, doc)),
+        )
+        .unwrap();
+        let batch = Arc::new(DecodedCandidateBatch {
+            page: decode_owned(&payload, Encoding::Int8, dim).unwrap(),
+            supports_prepared: false,
+        }) as Arc<dyn ProtectedCandidateBatch>;
+        (payload.len() as u64, batch)
+    };
+
+    let (b0_len, b0) = encode_one(&close_center, &doc_c0);
+    let (b1_len, b1) = encode_one(&close_center, &doc_c1);
+    let (b2_len, b2) = encode_one(&far_center, &doc_c2);
+    let (b3_len, b3) = encode_one(&far_center, &doc_c3);
+
+    let make_cluster = |center: Vec<f64>, cand: &str, bytes: u64, rerank: &str| Cluster {
+        center,
+        pages: vec![object_ref(cand, bytes)],
+        encoding: Some(Encoding::Int8),
+        rerank_pages: vec![object_ref(rerank, 128)],
+        filter_terms: None,
+        filter_hints: None,
+    };
+
+    // Place c2/c3 before c1 in input slice so partial selection must separate tied close vs far clusters.
+    let c0 = make_cluster(close_center.clone(), "cand-0", b0_len, "rerank-0");
+    let c2 = make_cluster(far_center.clone(), "cand-2", b2_len, "rerank-2");
+    let c1 = make_cluster(close_center, "cand-1", b1_len, "rerank-1");
+    let c3 = make_cluster(far_center, "cand-3", b3_len, "rerank-3");
+
+    let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(4));
+    let view = TestCheckpointView {
+        id,
+        schema,
+        packed_flag: true,
+        encoding: Some(Encoding::Int8),
+        clusters_list: Some(vec![c0.clone(), c2.clone(), c1.clone(), c3.clone()]),
+        l0_centers: None,
+        l1_partitions: HashMap::new(),
+        candidate_batches: HashMap::from([
+            ("cand-0".into(), b0),
+            ("cand-1".into(), b1),
+            ("cand-2".into(), b2),
+            ("cand-3".into(), b3),
+        ]),
+        rerank_pages: HashMap::from([
+            ("rerank-0".into(), vec![doc_c0]),
+            ("rerank-1".into(), vec![doc_c1]),
+            ("rerank-2".into(), vec![doc_c2]),
+            ("rerank-3".into(), vec![doc_c3]),
+        ]),
+        page_count: 1,
+    };
+
+    let cache = SnapshotCache::new(
+        8 * 1024 * 1024,
+        Arc::new(StubFactory {
+            base_records: Records::new(),
+        }),
+        Arc::new(UnitObserver),
+    );
+    let cpu = Arc::new(Semaphore::new(2));
+    let workspace =
+        SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+            .unwrap();
+    let clusters = [&c0, &c2, &c1, &c3];
+    let changed = BTreeSet::from(["k-c0"]);
+
+    let (partial_hits, _) = search_compact_pages(
+        &NoopRead,
+        &cache,
+        cpu.clone(),
+        &workspace,
+        &key,
+        &view,
+        Encoding::Int8,
+        &clusters,
+        crate::CentroidQuery {
+            vector: &query_vec,
+            top_k: 1,
+            probes: 1,
+            filter: None,
+        },
+        Some(8),
+        Records::new(),
+        &changed,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partial_hits
+            .iter()
+            .map(|h| h.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["k-c1"]
+    );
+
+    // Expanding all the way to top_k=3 also visits c2 before c3 due to tie-break on orig_idx.
+    let (expanded_hits, _) = search_compact_pages(
+        &NoopRead,
+        &cache,
+        cpu,
+        &workspace,
+        &key,
+        &view,
+        Encoding::Int8,
+        &clusters,
+        crate::CentroidQuery {
+            vector: &query_vec,
+            top_k: 3,
+            probes: 1,
+            filter: None,
+        },
+        Some(8),
+        Records::new(),
+        &changed,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        expanded_hits
+            .iter()
+            .map(|h| h.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["k-c1", "k-c2", "k-c3"]
+    );
 }

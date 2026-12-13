@@ -129,7 +129,7 @@ pub(super) struct SlotRuntime {
     active_attempts: Mutex<BTreeMap<IndexId, WriterAttempt>>,
     api_claims: Mutex<BTreeMap<IndexId, ApiClaim>>,
     discoveries: Mutex<BTreeMap<IndexId, DiscoveryCursor>>,
-    published_bases: Mutex<HashMap<IndexId, Arc<CachedPublishedBase>>>,
+    published_bases: std::sync::RwLock<HashMap<IndexId, Arc<CachedPublishedBase>>>,
     collapsed_writers: Mutex<HashMap<IndexId, Box<CollapsedWriterState>>>,
     collapsed_rollup_inflight: std::sync::Mutex<HashSet<IndexId>>,
     slot_header_cache: Mutex<HashMap<(IndexId, u64), (ObjectRef, SlotPlan)>>,
@@ -202,7 +202,7 @@ impl SlotRuntime {
             active_attempts: Mutex::new(BTreeMap::new()),
             api_claims: Mutex::new(BTreeMap::new()),
             discoveries: Mutex::new(BTreeMap::new()),
-            published_bases: Mutex::new(HashMap::new()),
+            published_bases: std::sync::RwLock::new(HashMap::new()),
             collapsed_writers: Mutex::new(HashMap::new()),
             collapsed_rollup_inflight: std::sync::Mutex::new(HashSet::new()),
             slot_header_cache: Mutex::new(HashMap::new()),
@@ -308,7 +308,10 @@ impl SlotRuntime {
             self.active_attempts.lock().await.remove(id);
             self.api_claims.lock().await.remove(id);
             self.discoveries.lock().await.remove(id);
-            self.published_bases.lock().await.remove(id);
+            self.published_bases
+                .write()
+                .expect("published_bases write")
+                .remove(id);
             self.evict_collapsed_index_caches(id).await;
         }
     }
@@ -320,7 +323,10 @@ impl SlotRuntime {
         self.active_attempts.lock().await.remove(id);
         self.api_claims.lock().await.remove(id);
         self.discoveries.lock().await.remove(id);
-        self.published_bases.lock().await.remove(id);
+        self.published_bases
+            .write()
+            .expect("published_bases write")
+            .remove(id);
         self.evict_collapsed_index_caches(id).await;
     }
 

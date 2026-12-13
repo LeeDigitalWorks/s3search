@@ -400,6 +400,19 @@ async fn load_l1_partitions(
     if ordinals.is_empty() {
         return Ok(Vec::new());
     }
+    let mut cached = Vec::with_capacity(ordinals.len());
+    let mut all_hit = true;
+    for &l0 in ordinals {
+        if let Some(partition) = cache.cached_hierarchical_l1_partition(key, l0) {
+            cached.push(partition);
+        } else {
+            all_hit = false;
+            break;
+        }
+    }
+    if all_hit {
+        return Ok(cached);
+    }
     futures::stream::iter(ordinals.iter().copied())
         .map(|l0| cache.hierarchical_l1_partition(blobs, directory, key, l0))
         .buffered(L1_PARTITION_FETCH_WIDTH)
@@ -409,8 +422,8 @@ async fn load_l1_partitions(
 
 type EligibleClusterSelection<'a> = (
     Vec<&'a Cluster>,
-    Vec<Option<Arc<[f64]>>>,
-    Vec<Arc<[f64]>>,
+    Vec<Option<&'a Arc<[f64]>>>,
+    Vec<&'a Arc<[f64]>>,
     Option<Vec<f64>>,
 );
 
@@ -466,9 +479,9 @@ fn collect_eligible_clusters_with_rotations<'a>(
                     flat_distances.push(dists[idx]);
                 }
                 if rotation_dim > 0 {
-                    rotations.push(rots.and_then(|slice| slice.get(idx).cloned()));
+                    rotations.push(rots.and_then(|slice| slice.get(idx)));
                 } else if let Some(shared_slice) = shared {
-                    centers.push(Arc::clone(&shared_slice[idx]));
+                    centers.push(&shared_slice[idx]);
                 }
             }
         }

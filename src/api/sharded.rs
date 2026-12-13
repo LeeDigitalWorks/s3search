@@ -18,7 +18,7 @@ use crate::{
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -447,10 +447,31 @@ fn merge_vector_hits(mut hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
             .total_cmp(&b.distance)
             .then_with(|| a.key.cmp(&b.key))
     });
-    let mut seen = BTreeSet::new();
-    hits.retain(|hit| seen.insert(hit.key.clone()));
-    hits.truncate(top_k);
-    hits
+    let mut out = Vec::with_capacity(top_k.min(hits.len()));
+    if top_k <= 32 {
+        for hit in hits {
+            if !out
+                .iter()
+                .any(|existing: &SearchHit| existing.key == hit.key)
+            {
+                out.push(hit);
+                if out.len() == top_k {
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(top_k);
+        for hit in hits {
+            if seen.insert(hit.key.clone()) {
+                out.push(hit);
+                if out.len() == top_k {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Stateless merged lexicographical pagination across all `K` shards using `after_key`.
@@ -797,57 +818,74 @@ pub(super) async fn execute_native_vector_query_sharded(
         .into_iter()
         .map(|(idx, cut)| (shards[idx].clone(), cut))
         .collect();
-    let (all_hits, mut shard_maps, mut scanned_vectors) = {
-        let _engine_permit = engine.admit_operation()?;
-        probe_vector_snapshots(
-            engine,
-            targets,
-            vector,
-            request.top_k,
-            request.filter.as_ref(),
-        )
-        .boxed()
-        .await?
-    };
-    let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
+    let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
+        record.schema.metric,
+        record.schema.dimension,
+        vector,
+    ));
+    let (merged_hits, shard_maps, scanned_vectors) =
+        s3v_query::snapshot::with_skip_matched_records(
+            !need_docs,
+            s3v_query::snapshot::with_prepared_vector_query(
+                Arc::clone(&prepared),
+                async {
+                    let (all_hits, mut shard_maps, mut scanned_vectors) = {
+                        let _engine_permit = engine.admit_operation()?;
+                        probe_vector_snapshots(
+                            engine,
+                            targets,
+                            vector,
+                            request.top_k,
+                            request.filter.as_ref(),
+                        )
+                        .boxed()
+                        .await?
+                    };
+                    let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
-    if request.filter.is_some()
-        && merged_hits.len() < request.top_k
-        && let Some(routed) = routed_indices.as_deref()
-    {
-        let remaining = remaining_shard_indices(shards.len(), routed);
-        if !remaining.is_empty() {
-            let (extra_snapshots, _) = select_sharded_query_snapshots_for(
-                engine,
-                principal,
-                record,
-                consistency,
-                Some(&remaining),
-            )
-            .await?;
-            probed_indices.extend(extra_snapshots.keys().copied());
-            let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
-                .into_iter()
-                .map(|(idx, cut)| (shards[idx].clone(), cut))
-                .collect();
-            let (extra_hits, extra_maps, extra_scanned) = {
-                let _engine_permit = engine.admit_operation()?;
-                probe_vector_snapshots(
-                    engine,
-                    extra_targets,
-                    vector,
-                    request.top_k,
-                    request.filter.as_ref(),
-                )
-                .boxed()
-                .await?
-            };
-            scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
-            shard_maps.extend(extra_maps);
-            merged_hits.extend(extra_hits);
-            merged_hits = merge_vector_hits(merged_hits, request.top_k);
-        }
-    }
+                    if request.filter.is_some()
+                        && merged_hits.len() < request.top_k
+                        && let Some(routed) = routed_indices.as_deref()
+                    {
+                        let remaining = remaining_shard_indices(shards.len(), routed);
+                        if !remaining.is_empty() {
+                            let (extra_snapshots, _) = select_sharded_query_snapshots_for(
+                                engine,
+                                principal,
+                                record,
+                                consistency,
+                                Some(&remaining),
+                            )
+                            .await?;
+                            probed_indices.extend(extra_snapshots.keys().copied());
+                            let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
+                                .into_iter()
+                                .map(|(idx, cut)| (shards[idx].clone(), cut))
+                                .collect();
+                            let (extra_hits, extra_maps, extra_scanned) = {
+                                let _engine_permit = engine.admit_operation()?;
+                                probe_vector_snapshots(
+                                    engine,
+                                    extra_targets,
+                                    vector,
+                                    request.top_k,
+                                    request.filter.as_ref(),
+                                )
+                                .boxed()
+                                .await?
+                            };
+                            scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
+                            shard_maps.extend(extra_maps);
+                            merged_hits.extend(extra_hits);
+                            merged_hits = merge_vector_hits(merged_hits, request.top_k);
+                        }
+                    }
+                    Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors))
+                }
+                .boxed(),
+            ),
+        )
+        .await?;
 
     let (hits, stats) = build_native_vector_outcome(
         merged_hits,
@@ -1401,6 +1439,24 @@ mod tests {
                 },
             ]
         );
+
+        let mut large = Vec::new();
+        for i in (0..45).rev() {
+            large.push(SearchHit {
+                key: format!("k-{i:02}"),
+                distance: (i as f64) * 0.1,
+                sequence: i as u64,
+            });
+            large.push(SearchHit {
+                key: format!("k-{i:02}"),
+                distance: (i as f64) * 0.1 + 1.0,
+                sequence: (i as u64) + 100,
+            });
+        }
+        let merged_large = merge_vector_hits(large, 40);
+        assert_eq!(merged_large.len(), 40);
+        assert_eq!(merged_large[0].key, "k-00");
+        assert_eq!(merged_large[39].key, "k-39");
     }
 
     #[test]

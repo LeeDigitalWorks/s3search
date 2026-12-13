@@ -24,6 +24,23 @@ pub trait CacheScope {
     fn index_id(&self) -> &IndexId;
 }
 
+pub(super) trait KeyEquivalent<K: ?Sized>: Hash {
+    fn equivalent(&self, key: &K) -> bool;
+    fn tenant(&self) -> &str;
+}
+
+impl<K: Eq + Hash + CacheScope> KeyEquivalent<K> for K {
+    #[inline]
+    fn equivalent(&self, key: &K) -> bool {
+        self == key
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        CacheScope::tenant(self)
+    }
+}
+
 pub(super) const READ_CACHE_STRIPES: usize = 64;
 
 #[derive(Clone, Copy, Default)]
@@ -226,7 +243,11 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         ((hash >> 6) as usize) & mask
     }
 
-    fn find_slot_pos(&self, hash: u64, key: &K) -> Option<(usize, usize)> {
+    fn find_slot_pos<Q: KeyEquivalent<K> + ?Sized>(
+        &self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<(usize, usize)> {
         if self.buckets.is_empty() || self.len == 0 {
             return None;
         }
@@ -239,7 +260,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             }
             let slot_idx = (encoded - 1) as usize;
             let slot = self.slots[slot_idx].as_ref().expect("live bucket slot");
-            if slot.hash == hash && slot.entry.key.as_ref() == key {
+            if slot.hash == hash && key.equivalent(slot.entry.key.as_ref()) {
                 return Some((pos, slot_idx));
             }
             pos = (pos + 1) & mask;
@@ -386,22 +407,30 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
-    pub(super) fn peek_hashed(&self, hash: u64, key: &K) -> Option<&CacheEntry<K, V>> {
+    pub(super) fn peek_hashed<Q: KeyEquivalent<K> + ?Sized>(
+        &self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<&CacheEntry<K, V>> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
         self.slots[slot_idx].as_ref().map(|slot| &slot.entry)
     }
 
     #[inline]
-    pub(super) fn peek_slot_hashed(&self, hash: u64, key: &K) -> Option<&LruSlot<K, V>> {
+    pub(super) fn peek_slot_hashed<Q: KeyEquivalent<K> + ?Sized>(
+        &self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<&LruSlot<K, V>> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
         self.slots[slot_idx].as_ref()
     }
 
     #[inline]
-    pub(super) fn peek_hashed_with_freq(
+    pub(super) fn peek_hashed_with_freq<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         hash: u64,
-        key: &K,
+        key: &Q,
     ) -> Option<(u8, &CacheEntry<K, V>)> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
         self.slots[slot_idx]
@@ -410,7 +439,11 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
-    pub(super) fn get_mut_hashed(&mut self, hash: u64, key: &K) -> Option<&mut CacheEntry<K, V>> {
+    pub(super) fn get_mut_hashed<Q: KeyEquivalent<K> + ?Sized>(
+        &mut self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<&mut CacheEntry<K, V>> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
         if self.scan_resistant {
             let slot = self.slots[slot_idx].as_mut().expect("live slot");
@@ -428,7 +461,10 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         self.slots[slot_idx].as_mut().map(|slot| &mut slot.entry)
     }
 
-    pub(super) fn second_chance_hashed(&mut self, hash: u64, key: &K, new_seq: u64) {
+    pub(super) fn second_chance_hashed(&mut self, hash: u64, key: &K, new_seq: u64)
+    where
+        K: KeyEquivalent<K>,
+    {
         let Some((_, slot_idx)) = self.find_slot_pos(hash, key) else {
             return;
         };
@@ -511,7 +547,10 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         Some((key, entry))
     }
 
-    pub(super) fn pop_hashed(&mut self, hash: u64, key: &K) -> Option<CacheEntry<K, V>> {
+    pub(super) fn pop_hashed(&mut self, hash: u64, key: &K) -> Option<CacheEntry<K, V>>
+    where
+        K: KeyEquivalent<K>,
+    {
         let (pos, slot_idx) = self.find_slot_pos(hash, key)?;
         Some(self.remove_at(pos, slot_idx))
     }
@@ -655,6 +694,32 @@ impl CacheScope for CheckpointPageKey {
 
     fn index_id(&self) -> &IndexId {
         &self.checkpoint.index
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CheckpointPageKeyRef<'a> {
+    pub(super) checkpoint: &'a CheckpointKey,
+    pub(super) object: &'a ObjectRef,
+}
+
+impl Hash for CheckpointPageKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.checkpoint.hash(state);
+        self.object.hash(state);
+    }
+}
+
+impl KeyEquivalent<CheckpointPageKey> for CheckpointPageKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &CheckpointPageKey) -> bool {
+        self.checkpoint == &key.checkpoint && self.object == &key.object
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        CacheScope::tenant(self.checkpoint)
     }
 }
 
@@ -1060,10 +1125,21 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     pub(super) fn get(&self, key: &K) -> Option<Arc<V>> {
-        self.get_charged(key).map(|(value, _)| value)
+        self.get_ref(key)
+    }
+
+    pub(super) fn get_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<Arc<V>> {
+        self.get_charged_ref(key).map(|(value, _)| value)
     }
 
     pub(super) fn get_charged(&self, key: &K) -> Option<(Arc<V>, usize)> {
+        self.get_charged_ref(key)
+    }
+
+    pub(super) fn get_charged_ref<Q: KeyEquivalent<K> + ?Sized>(
+        &self,
+        key: &Q,
+    ) -> Option<(Arc<V>, usize)> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();

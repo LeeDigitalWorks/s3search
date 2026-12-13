@@ -1673,3 +1673,180 @@ async fn stale_cached_index_record_self_heals_on_recreated_purged_namespace_and_
         "expected fail-closed Error::Corrupt on unchanged namespace, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn sharded_vector_query_skip_matched_records_and_full_doc_modes_return_exact_top_k() {
+    let (native, principal) = native_fixture();
+    let ns = NamespaceRef {
+        namespace: "sharded-skip-ns".into(),
+        index: DEFAULT_INDEX_NAME.into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    native
+        .create_namespace_with_shards(&principal, &ns, &schema, Vec::new(), Some(4))
+        .await
+        .unwrap();
+
+    let docs: Vec<Document> = (0..16)
+        .map(|idx| Document {
+            key: format!("doc-{idx:02}"),
+            vector: vec![1.0, (idx as f32) * 0.25],
+            metadata: BTreeMap::from([
+                (
+                    "tier".into(),
+                    json!(if idx % 2 == 0 { "pro" } else { "free" }),
+                ),
+                ("idx".into(), json!(idx)),
+            ]),
+            text: Some(format!("payload-{idx:02}")),
+        })
+        .collect();
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: docs,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let query_vec = vec![1.0, 0.0];
+    let top_k = 5;
+
+    let minimal = native
+        .query(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some(query_vec.clone()),
+                text_query: None,
+                top_k,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(minimal.hits.len(), top_k);
+    assert!(minimal.facets.is_empty());
+
+    let expected_keys: Vec<String> = (0..top_k).map(|idx| format!("doc-{idx:02}")).collect();
+    let expected_distances: Vec<f64> = (0..top_k).map(|idx| (idx as f64) * 0.25).collect();
+    for (idx, hit) in minimal.hits.iter().enumerate() {
+        assert_eq!(hit.key, expected_keys[idx]);
+        assert!((hit.distance.unwrap() - expected_distances[idx]).abs() < 1e-6);
+        assert!(hit.vector.is_none());
+        assert!(hit.metadata.is_none());
+        assert!(hit.text.is_none());
+    }
+
+    let full = native
+        .query(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some(query_vec.clone()),
+                text_query: None,
+                top_k,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: true,
+                include_metadata: true,
+                include_text: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(full.hits.len(), top_k);
+    for (idx, hit) in full.hits.iter().enumerate() {
+        assert_eq!(hit.key, expected_keys[idx]);
+        assert!((hit.distance.unwrap() - expected_distances[idx]).abs() < 1e-6);
+        assert_eq!(hit.vector.as_deref(), Some(&[1.0, (idx as f32) * 0.25][..]));
+        assert_eq!(
+            hit.metadata.as_ref().and_then(|m| m.get("idx")),
+            Some(&json!(idx))
+        );
+        assert_eq!(
+            hit.text.as_deref(),
+            Some(format!("payload-{idx:02}").as_str())
+        );
+    }
+
+    // Also exercise query_batch (execute_native_query_sharded) in both modes.
+    let batch = native
+        .query_batch(
+            &principal,
+            &ns,
+            vec![
+                NativeQueryBatchItem {
+                    request: NativeQueryRequest {
+                        namespace: ns.clone(),
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(query_vec.clone()),
+                        text_query: None,
+                        top_k: 3,
+                        filter: Some(Filter::Eq {
+                            field: "tier".into(),
+                            value: json!("pro"),
+                        }),
+                        fusion: FusionStrategy::default(),
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                    text_fields: None,
+                    facets: Vec::new(),
+                },
+                NativeQueryBatchItem {
+                    request: NativeQueryRequest {
+                        namespace: ns.clone(),
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(query_vec),
+                        text_query: None,
+                        top_k: 3,
+                        filter: Some(Filter::Eq {
+                            field: "tier".into(),
+                            value: json!("pro"),
+                        }),
+                        fusion: FusionStrategy::default(),
+                        include_vector: true,
+                        include_metadata: true,
+                        include_text: false,
+                    },
+                    text_fields: None,
+                    facets: Vec::new(),
+                },
+            ],
+            ReadConsistency::Strong,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.results.len(), 2);
+    let filtered_keys = ["doc-00", "doc-02", "doc-04"];
+    for (idx, key) in filtered_keys.iter().enumerate() {
+        assert_eq!(batch.results[0].hits[idx].key, *key);
+        assert!(batch.results[0].hits[idx].vector.is_none());
+        assert!(batch.results[0].hits[idx].metadata.is_none());
+        assert_eq!(batch.results[1].hits[idx].key, *key);
+        assert!(batch.results[1].hits[idx].vector.is_some());
+        assert_eq!(
+            batch.results[1].hits[idx]
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("tier")),
+            Some(&json!("pro"))
+        );
+    }
+}

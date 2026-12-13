@@ -918,3 +918,357 @@ fn wave10_rabitq_4bit_and_skip_docs_microbench() {
         );
     }
 }
+
+#[test]
+#[ignore = "Wave 11 release microbenchmark covering cluster Arc<[f64]> borrow + partial select_nth_unstable_by and 8-shard NativeQueryMode::Vector skip-records"]
+fn wave11_borrowed_cache_and_cluster_selection_microbench() {
+    use s3search::api::{
+        Api, ApiConfig,
+        native::{
+            NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+            NativeUpsertRequest,
+        },
+    };
+    use s3search::catalog::MemoryCatalog;
+    use s3search::engine::{Engine, Principal, ReadConsistency};
+    use s3search::metadata::memory::MemoryMetadata;
+    use s3search::model::FORMAT_VERSION;
+    use s3search::storage::ObjectStoreBlob;
+    use s3search::text::FusionStrategy;
+    use std::hash::{Hash, Hasher};
+
+    println!("\n=== WAVE 11 RELEASE MICROBENCHMARKS ===");
+
+    // (a) Borrowed key lookup vs owned CheckpointKey+ObjectRef clone per lookup (200k ops)
+    {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct OwnedKey {
+            tenant: String,
+            index: String,
+            manifest_key: String,
+            page_key: String,
+            sha: String,
+            bytes: u64,
+        }
+        #[derive(Hash)]
+        struct RefKey<'a> {
+            tenant: &'a str,
+            index: &'a str,
+            manifest_key: &'a str,
+            page_key: &'a str,
+            sha: &'a str,
+            bytes: u64,
+        }
+        let hash_owned = |k: &OwnedKey| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut h);
+            h.finish()
+        };
+        let hash_ref = |k: &RefKey<'_>| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut h);
+            h.finish()
+        };
+
+        let entries: Vec<(OwnedKey, u64)> = (0..64usize)
+            .map(|i| {
+                (
+                    OwnedKey {
+                        tenant: format!("tenant-{}", i % 4),
+                        index: format!("idx-{:04}", i % 16),
+                        manifest_key: format!(
+                            "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/manifest",
+                            i % 4,
+                            i % 16,
+                            i
+                        ),
+                        page_key: format!(
+                            "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
+                            i % 4,
+                            i % 16,
+                            i
+                        ),
+                        sha: "b".repeat(64),
+                        bytes: 65536,
+                    },
+                    i as u64,
+                )
+            })
+            .collect();
+        let mut table: std::collections::HashMap<u64, Vec<(OwnedKey, u64)>> =
+            std::collections::HashMap::with_capacity(64);
+        for (k, v) in &entries {
+            table
+                .entry(hash_owned(k))
+                .or_default()
+                .push((k.clone(), *v));
+        }
+
+        let iters = 200_000usize;
+        let t_owned = Instant::now();
+        let mut owned_sum = 0u64;
+        for i in 0..iters {
+            let src = &entries[i & 63].0;
+            let k = src.clone();
+            let h = hash_owned(&k);
+            if let Some(bucket) = table.get(&h)
+                && let Some((_, v)) = bucket.iter().find(|(ek, _)| *ek == k)
+            {
+                owned_sum = owned_sum.wrapping_add(*v);
+            }
+        }
+        let dt_owned = t_owned.elapsed();
+
+        let t_borrowed = Instant::now();
+        let mut borrowed_sum = 0u64;
+        for i in 0..iters {
+            let src = &entries[i & 63].0;
+            let kr = RefKey {
+                tenant: &src.tenant,
+                index: &src.index,
+                manifest_key: &src.manifest_key,
+                page_key: &src.page_key,
+                sha: &src.sha,
+                bytes: src.bytes,
+            };
+            let h = hash_ref(&kr);
+            if let Some(bucket) = table.get(&h)
+                && let Some((_, v)) = bucket.iter().find(|(ek, _)| {
+                    ek.tenant == kr.tenant
+                        && ek.index == kr.index
+                        && ek.manifest_key == kr.manifest_key
+                        && ek.page_key == kr.page_key
+                        && ek.sha == kr.sha
+                        && ek.bytes == kr.bytes
+                })
+            {
+                borrowed_sum = borrowed_sum.wrapping_add(*v);
+            }
+        }
+        let dt_borrowed = t_borrowed.elapsed();
+        assert_eq!(owned_sum, borrowed_sum);
+        black_box((owned_sum, borrowed_sum));
+
+        println!(
+            "(a) Cache lookup ({iters} ops): owned_clone={:.1} ns/op | borrowed_ref={:.1} ns/op | speedup={:.2}x",
+            dt_owned.as_nanos() as f64 / iters as f64,
+            dt_borrowed.as_nanos() as f64 / iters as f64,
+            dt_owned.as_secs_f64() / dt_borrowed.as_secs_f64(),
+        );
+    }
+
+    // (b) 1,024-cluster L1 Arc<[f64]> clone + full sort vs borrow + select_nth_unstable_by(12)
+    {
+        let clusters = 1024usize;
+        let dim = 768usize;
+        let probes = 12usize;
+        let iters = 2000usize;
+        let centers: Vec<Arc<[f64]>> = (0..clusters)
+            .map(|c| {
+                let row: Vec<f64> = (0..dim)
+                    .map(|d| (((c * 17 + d * 11) % 97) as f64 - 48.0) * 0.01)
+                    .collect();
+                Arc::from(row)
+            })
+            .collect();
+        let rots: Vec<Arc<[f64]>> = (0..clusters)
+            .map(|c| Arc::clone(&centers[(c * 3) % clusters]))
+            .collect();
+        let distances: Vec<f64> = (0..clusters)
+            .map(|c| ((c.wrapping_mul(73) ^ 0x5A) % 1024) as f64 * 0.001)
+            .collect();
+
+        let t_full = Instant::now();
+        let mut full_sum = 0.0_f64;
+        for _ in 0..iters {
+            let cloned_centers: Vec<Arc<[f64]>> = centers.iter().map(Arc::clone).collect();
+            let cloned_rots: Vec<Arc<[f64]>> = rots.iter().map(Arc::clone).collect();
+            let mut ranked: Vec<(usize, f64)> = distances.iter().copied().enumerate().collect();
+            ranked.sort_by_key(|a| a.1.to_bits());
+            for &(idx, dist) in &ranked[..probes] {
+                let _c = Arc::clone(&cloned_centers[idx]);
+                let _r = Arc::clone(&cloned_rots[idx]);
+                full_sum += dist + _c[0] + _r[0];
+            }
+        }
+        let dt_full = t_full.elapsed();
+
+        let t_fast = Instant::now();
+        let mut fast_sum = 0.0_f64;
+        for _ in 0..iters {
+            let borrowed_centers: Vec<&Arc<[f64]>> = centers.iter().collect();
+            let borrowed_rots: Vec<&Arc<[f64]>> = rots.iter().collect();
+            let mut ranked: Vec<(usize, f64)> = distances.iter().copied().enumerate().collect();
+            let cmp = |a: &(usize, f64), b: &(usize, f64)| {
+                a.1.to_bits()
+                    .cmp(&b.1.to_bits())
+                    .then_with(|| a.0.cmp(&b.0))
+            };
+            ranked.select_nth_unstable_by(probes - 1, cmp);
+            ranked[..probes].sort_by(cmp);
+            for &(idx, dist) in &ranked[..probes] {
+                let _c = Arc::clone(borrowed_centers[idx]);
+                let _r = Arc::clone(borrowed_rots[idx]);
+                fast_sum += dist + _c[0] + _r[0];
+            }
+        }
+        let dt_fast = t_fast.elapsed();
+        assert!((full_sum - fast_sum).abs() < 1e-6);
+        black_box((full_sum, fast_sum));
+
+        println!(
+            "(b) 1,024 L1 clusters (top-{probes}): arc_clone+full_sort={:.2} us/q | borrow+select_nth={:.2} us/q | speedup={:.2}x",
+            dt_full.as_secs_f64() * 1e6 / iters as f64,
+            dt_fast.as_secs_f64() * 1e6 / iters as f64,
+            dt_full.as_secs_f64() / dt_fast.as_secs_f64(),
+        );
+    }
+
+    // (c) End-to-end 8-shard 768d Cosine NativeApi NativeQueryMode::Vector (need_docs=false vs need_docs=true)
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dim = 768usize;
+            let docs_count = 64usize;
+            let iters = 200usize;
+            let metadata = Arc::new(MemoryMetadata::new());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let engine = Arc::new(
+                Engine::new(
+                    metadata,
+                    Arc::new(ObjectStoreBlob::new(Arc::new(
+                        object_store::memory::InMemory::new(),
+                    ))),
+                )
+                .with_checkpoint_cache(64 * 1024 * 1024),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine,
+                    catalog,
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "wave11-bench".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let native = NativeApi::new(api);
+            let principal = Principal::local("wave11-tenant".into()).unwrap();
+            let ns = NamespaceRef {
+                namespace: "wave11-ns".into(),
+                index: "default".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: dim,
+                metric: Metric::Cosine,
+            };
+            native
+                .create_namespace_with_shards(&principal, &ns, &schema, Vec::new(), Some(8))
+                .await
+                .unwrap();
+
+            let docs: Vec<Document> = (0..docs_count)
+                .map(|i| {
+                    let mut v: Vec<f32> = (0..dim)
+                        .map(|d| (((d * 7 + i * 13) % 41) as f32 - 20.0) * 0.03)
+                        .collect();
+                    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    for x in &mut v {
+                        *x /= norm;
+                    }
+                    Document {
+                        key: format!("doc-{i:04}"),
+                        vector: v,
+                        metadata: BTreeMap::from([
+                            ("category".into(), serde_json::json!("electronics")),
+                            ("rank".into(), serde_json::json!(i)),
+                        ]),
+                        text: Some(format!("document body payload {i}")),
+                    }
+                })
+                .collect();
+            native
+                .upsert(
+                    &principal,
+                    NativeUpsertRequest {
+                        namespace: ns.clone(),
+                        documents: docs,
+                        idempotency_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let mut query_vec: Vec<f32> = (0..dim)
+                .map(|d| (((d * 11 + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let qnorm: f32 = query_vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut query_vec {
+                *x /= qnorm;
+            }
+
+            let req_minimal = NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some(query_vec.clone()),
+                text_query: None,
+                top_k: 10,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            };
+            let req_full = NativeQueryRequest {
+                include_vector: true,
+                include_metadata: true,
+                include_text: true,
+                ..req_minimal.clone()
+            };
+
+            // Warm Eventual snapshot cache.
+            let _ = native.query(&principal, req_minimal.clone()).await.unwrap();
+
+            let eventual_opts = NativeQueryOptions {
+                text_fields: None,
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 30_000,
+                },
+                facets: Vec::new(),
+            };
+            let mut minimal_hits = 0usize;
+            let t_minimal = Instant::now();
+            for _ in 0..iters {
+                let res = native
+                    .query_with_options(&principal, req_minimal.clone(), eventual_opts.clone())
+                    .await
+                    .unwrap();
+                minimal_hits += res.hits.len();
+            }
+            let dt_minimal = t_minimal.elapsed();
+
+            let mut full_hits = 0usize;
+            let t_full = Instant::now();
+            for _ in 0..iters {
+                let res = native
+                    .query_with_options(&principal, req_full.clone(), eventual_opts.clone())
+                    .await
+                    .unwrap();
+                full_hits += res.hits.len();
+            }
+            let dt_full = t_full.elapsed();
+            assert_eq!(minimal_hits, full_hits);
+            black_box((minimal_hits, full_hits));
+
+            println!(
+                "(c) 8-shard 768d Cosine NativeQueryMode::Vector ({iters} q): need_docs=true={:.2} us/q | need_docs=false(skip)={:.2} us/q | speedup={:.2}x",
+                dt_full.as_secs_f64() * 1e6 / iters as f64,
+                dt_minimal.as_secs_f64() * 1e6 / iters as f64,
+                dt_full.as_secs_f64() / dt_minimal.as_secs_f64(),
+            );
+        });
+    }
+}

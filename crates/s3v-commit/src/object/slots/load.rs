@@ -150,7 +150,7 @@ impl SlotRuntime {
     }
 
     pub(super) async fn insert_published_base(&self, id: &IndexId, base: Arc<CachedPublishedBase>) {
-        let mut cache = self.published_bases.lock().await;
+        let mut cache = self.published_bases.write().expect("published_bases write");
         if !cache.contains_key(id)
             && cache.len() >= MAX_PUBLISHED_WRITER_BASE_CACHE
             && let Some(evict) = cache.keys().next().cloned()
@@ -160,28 +160,50 @@ impl SlotRuntime {
         cache.insert(id.clone(), base);
     }
 
+    pub(super) fn match_cached_published_base(
+        &self,
+        id: &IndexId,
+        raw: &Versioned,
+    ) -> Result<Option<(SlotControl, Arc<CachedPublishedBase>)>> {
+        if !self.published_writer_base_cache {
+            return Ok(None);
+        }
+        let control = self
+            .claims
+            .parse_control(id, &Self::control_schema(), &raw.bytes)?;
+        let cache = self.published_bases.read().expect("published_bases read");
+        if let Some(cached) = cache.get(id)
+            && cached.control_bytes == raw.bytes
+            && cached.cut_identity == control.sealed_cut
+            && Some(&cached.root_identity) == control.root.as_ref()
+            && cached.state.schema.version == control.schema_version
+        {
+            Ok(Some((control, Arc::clone(cached))))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) async fn load_writer(&self, id: &IndexId) -> Result<Loaded> {
         self.load_published_base(id).await
     }
 
     pub(super) async fn load_published_base(&self, id: &IndexId) -> Result<Loaded> {
+        let raw = self
+            .claims
+            .read_current_control(id, self.overlap_control_reads)
+            .await?;
+        self.load_published_base_from_raw(id, raw).await
+    }
+
+    pub(super) async fn load_published_base_from_raw(
+        &self,
+        id: &IndexId,
+        raw: Versioned,
+    ) -> Result<Loaded> {
         Box::pin(async move {
-            let raw = self
-                .claims
-                .read_current_control(id, self.overlap_control_reads)
-                .await?;
-            if self.published_writer_base_cache {
-                let control = self
-                    .claims
-                    .parse_control(id, &Self::control_schema(), &raw.bytes)?;
-                if let Some(cached) = self.published_bases.lock().await.get(id).cloned()
-                    && cached.control_bytes == raw.bytes
-                    && cached.cut_identity == control.sealed_cut
-                    && Some(&cached.root_identity) == control.root.as_ref()
-                    && cached.state.schema.version == control.schema_version
-                {
-                    return Ok(Self::loaded_from_cached_base(id, raw, control, cached));
-                }
+            if let Some((control, cached)) = self.match_cached_published_base(id, &raw)? {
+                return Ok(Self::loaded_from_cached_base(id, raw, control, cached));
             }
             let loaded = self
                 .load_from_current_control(id, raw, self.overlap_writer_reads)
@@ -425,8 +447,21 @@ impl SlotRuntime {
     }
 
     pub(super) async fn load_snapshot_with_collapsed_tail(&self, id: &IndexId) -> Result<Loaded> {
+        let raw = self
+            .claims
+            .read_current_control(id, self.overlap_control_reads)
+            .await?;
+        self.load_snapshot_with_collapsed_tail_from_raw(id, raw)
+            .await
+    }
+
+    pub(super) async fn load_snapshot_with_collapsed_tail_from_raw(
+        &self,
+        id: &IndexId,
+        raw: Versioned,
+    ) -> Result<Loaded> {
         Box::pin(async move {
-            let mut loaded = self.load_published_base(id).await?;
+            let mut loaded = self.load_published_base_from_raw(id, raw).await?;
             for reload in 0..2 {
                 if loaded.state.resource_retirement.is_some() {
                     break;
@@ -584,7 +619,22 @@ impl SlotRuntime {
 
     pub(in super::super) async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
         let loaded = if self.collapsed_direct_wal {
-            self.load_snapshot_with_collapsed_tail(id).await?
+            if self.published_writer_base_cache {
+                let raw = self
+                    .claims
+                    .read_current_control(id, self.overlap_control_reads)
+                    .await?;
+                if let Some((control, cached)) = self.match_cached_published_base(id, &raw)?
+                    && !matches!(control.allocation, SlotAllocation::Allocated { .. })
+                    && cached.state.resource_retirement.is_none()
+                {
+                    return cached.state.snapshot(id);
+                }
+                self.load_snapshot_with_collapsed_tail_from_raw(id, raw)
+                    .await?
+            } else {
+                self.load_snapshot_with_collapsed_tail(id).await?
+            }
         } else {
             self.load(id).await?
         };

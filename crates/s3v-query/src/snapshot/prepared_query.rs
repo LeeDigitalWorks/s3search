@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 pub struct PreparedVectorQuery {
     metric: Metric,
     dimension: usize,
+    vector: Arc<[f32]>,
     coordinates: Arc<[f64]>,
     q_rot: OnceLock<Option<Arc<[f64]>>>,
 }
@@ -18,6 +19,7 @@ impl PreparedVectorQuery {
         Self {
             metric,
             dimension,
+            vector: Arc::from(vector),
             coordinates: Arc::from(s3v_index::coordinates(metric, vector)),
             q_rot: OnceLock::new(),
         }
@@ -29,6 +31,10 @@ impl PreparedVectorQuery {
 
     pub fn dimension(&self) -> usize {
         self.dimension
+    }
+
+    pub fn vector_arc(&self) -> Arc<[f32]> {
+        Arc::clone(&self.vector)
     }
 
     pub fn coordinates(&self) -> &[f64] {

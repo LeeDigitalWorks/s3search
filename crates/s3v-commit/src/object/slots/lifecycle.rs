@@ -457,7 +457,24 @@ impl SlotRuntime {
         &self,
         id: &IndexId,
     ) -> Result<Option<ResourceRetirement>> {
-        let loaded = self.load_published_base(id).await?;
+        let raw = self
+            .claims
+            .read_current_control(id, self.overlap_control_reads)
+            .await?;
+        if let Some((_, cached)) = self.match_cached_published_base(id, &raw)?
+            && cached.state.resource_retirement.is_none()
+        {
+            return Ok(None);
+        }
+        let loaded = self
+            .load_from_current_control(id, raw, self.overlap_writer_reads)
+            .await?;
+        if self.published_writer_base_cache
+            && loaded.state.resource_retirement.is_none()
+            && let Some(base) = Self::build_published_base_from_loaded(&loaded)
+        {
+            self.insert_published_base(&loaded.id, base).await;
+        }
         let closed = loaded.state.resource_retirement.is_some();
         let retirement = loaded.state.resource_retirement.clone();
         if closed {

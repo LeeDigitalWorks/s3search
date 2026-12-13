@@ -13,6 +13,7 @@ use crate::{
     },
     query::{self, Filter},
 };
+use futures::FutureExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -955,16 +956,21 @@ impl Api {
         }
         let mut stage = VectorReadStage::default();
         let (hits, records, scanned_vectors) = if record.is_sharded() {
-            match super::sharded::query_vectors_sharded(
-                self,
-                principal,
-                &record,
-                &vector,
-                top_k,
-                filter.as_ref(),
-                None,
-                &mut stage,
+            match s3v_query::snapshot::with_skip_matched_records(
+                !meta,
+                super::sharded::query_vectors_sharded(
+                    self,
+                    principal,
+                    &record,
+                    &vector,
+                    top_k,
+                    filter.as_ref(),
+                    None,
+                    &mut stage,
+                )
+                .boxed(),
             )
+            .boxed()
             .await
             {
                 Ok(found) => found,
@@ -987,33 +993,42 @@ impl Api {
                     {
                         return Err(invalid("Filter references a non-filterable metadata key"));
                     }
-                    super::sharded::query_vectors_sharded(
-                        self,
-                        principal,
-                        &record,
-                        &vector,
-                        top_k,
-                        filter.as_ref(),
-                        None,
-                        &mut stage,
+                    s3v_query::snapshot::with_skip_matched_records(
+                        !meta,
+                        super::sharded::query_vectors_sharded(
+                            self,
+                            principal,
+                            &record,
+                            &vector,
+                            top_k,
+                            filter.as_ref(),
+                            None,
+                            &mut stage,
+                        )
+                        .boxed(),
                     )
+                    .boxed()
                     .await
                     .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
                 }
                 Err(error) => return Err(read_failure(operation, request_id, stage.name(), error)),
             }
         } else {
-            let (result, records) = match self
-                .engine
-                .query_vector_documents(
-                    principal,
-                    &record.id,
-                    &vector,
-                    top_k,
-                    filter.as_ref(),
-                    &mut stage,
-                )
-                .await
+            let (result, records) = match s3v_query::snapshot::with_skip_matched_records(
+                !meta,
+                self.engine
+                    .query_vector_documents(
+                        principal,
+                        &record.id,
+                        &vector,
+                        top_k,
+                        filter.as_ref(),
+                        &mut stage,
+                    )
+                    .boxed(),
+            )
+            .boxed()
+            .await
             {
                 Ok(found) => found,
                 Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
@@ -1035,17 +1050,22 @@ impl Api {
                     {
                         return Err(invalid("Filter references a non-filterable metadata key"));
                     }
-                    self.engine
-                        .query_vector_documents(
-                            principal,
-                            &record.id,
-                            &vector,
-                            top_k,
-                            filter.as_ref(),
-                            &mut stage,
-                        )
-                        .await
-                        .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
+                    s3v_query::snapshot::with_skip_matched_records(
+                        !meta,
+                        self.engine
+                            .query_vector_documents(
+                                principal,
+                                &record.id,
+                                &vector,
+                                top_k,
+                                filter.as_ref(),
+                                &mut stage,
+                            )
+                            .boxed(),
+                    )
+                    .boxed()
+                    .await
+                    .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
                 }
                 Err(error) => return Err(read_failure(operation, request_id, stage.name(), error)),
             };

@@ -3533,7 +3533,13 @@ async fn published_writer_base_cache_skips_immutable_cut_and_root_gets_and_inval
 
     // Close clears the cached base entry.
     runtime.clear_idle_closed_runtime(&id).await;
-    assert!(!runtime.published_bases.lock().await.contains_key(&id));
+    assert!(
+        !runtime
+            .published_bases
+            .read()
+            .expect("published_bases read")
+            .contains_key(&id)
+    );
 }
 
 #[tokio::test]
@@ -5465,8 +5471,8 @@ async fn strong_snapshot_and_resource_retirement_reuse_published_base_and_invali
         metadata
             .slots
             .published_bases
-            .lock()
-            .await
+            .read()
+            .expect("published_bases read")
             .contains_key(&id)
     );
 
@@ -5476,8 +5482,8 @@ async fn strong_snapshot_and_resource_retirement_reuse_published_base_and_invali
         metadata
             .slots
             .published_bases
-            .lock()
-            .await
+            .read()
+            .expect("published_bases read")
             .get(&id)
             .is_none()
     );
@@ -5486,8 +5492,8 @@ async fn strong_snapshot_and_resource_retirement_reuse_published_base_and_invali
         metadata
             .slots
             .published_bases
-            .lock()
-            .await
+            .read()
+            .expect("published_bases read")
             .get(&id)
             .is_none()
     );
@@ -5498,8 +5504,8 @@ async fn strong_snapshot_and_resource_retirement_reuse_published_base_and_invali
         metadata
             .slots
             .published_bases
-            .lock()
-            .await
+            .read()
+            .expect("published_bases read")
             .contains_key(&remote_id)
     );
     remote.retire_resource(&remote_id).await.unwrap();
@@ -5514,11 +5520,212 @@ async fn strong_snapshot_and_resource_retirement_reuse_published_base_and_invali
         metadata
             .slots
             .published_bases
-            .lock()
-            .await
+            .read()
+            .expect("published_bases read")
             .get(&remote_id)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn unallocated_snapshot_and_resource_retirement_hit_published_base_cache_and_detect_closure()
+{
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct UnallocatedCacheStore {
+        inner: Arc<InMemory>,
+        control_gets: AtomicUsize,
+        cut_gets: AtomicUsize,
+        root_gets: AtomicUsize,
+    }
+
+    impl std::fmt::Display for UnallocatedCacheStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("UnallocatedCacheStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for UnallocatedCacheStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let path = location.as_ref();
+            if path.contains("/slot-control") {
+                self.control_gets.fetch_add(1, Ordering::SeqCst);
+            } else if path.contains("/slot-cuts/") {
+                self.cut_gets.fetch_add(1, Ordering::SeqCst);
+            } else if path.contains("/slot-roots/") {
+                self.root_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let shared = Arc::new(InMemory::new());
+    let store = Arc::new(UnallocatedCacheStore {
+        inner: shared.clone(),
+        control_gets: AtomicUsize::new(0),
+        cut_gets: AtomicUsize::new(0),
+        root_gets: AtomicUsize::new(0),
+    });
+    let metadata = crate::ObjectMetadata::new(store.clone(), "unallocated_base_cache", None)
+        .unwrap()
+        .with_production_defaults();
+    let remote = crate::ObjectMetadata::new(shared, "unallocated_base_cache", None)
+        .unwrap()
+        .with_production_defaults();
+
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "unallocated-local".into(),
+    };
+    let remote_id = IndexId {
+        tenant: "tenant".into(),
+        index: "unallocated-remote".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    for target in [&id, &remote_id] {
+        metadata.create_index(target, &schema).await.unwrap();
+        // Warm published_bases via snapshot + resource_retirement without claiming an API writer.
+        let snap = metadata.snapshot(target).await.unwrap();
+        assert_eq!(snap.cursor, 0);
+        assert!(
+            metadata
+                .resource_retirement(target)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    store.control_gets.store(0, Ordering::SeqCst);
+    store.cut_gets.store(0, Ordering::SeqCst);
+    store.root_gets.store(0, Ordering::SeqCst);
+    for _ in 0..3 {
+        let snap = metadata.snapshot(&id).await.unwrap();
+        assert_eq!(snap.cursor, 0);
+        assert!(metadata.resource_retirement(&id).await.unwrap().is_none());
+    }
+    // Each iteration performs 2 control GETs in snapshot (due to index_initializer's unsealed
+    // fence at slot 1 triggering 1 reload) + 1 control GET in resource_retirement, and 0 cut/root GETs.
+    assert_eq!(store.control_gets.load(Ordering::SeqCst), 9);
+    assert_eq!(store.cut_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(store.root_gets.load(Ordering::SeqCst), 0);
+    assert!(
+        metadata
+            .slots
+            .published_bases
+            .read()
+            .expect("published_bases read")
+            .contains_key(&id)
+    );
+
+    // Local closure clears published_bases and immediately makes resource_retirement and snapshot detect closure.
+    metadata.retire_resource(&id).await.unwrap();
+    assert!(
+        metadata
+            .slots
+            .published_bases
+            .read()
+            .expect("published_bases read")
+            .get(&id)
+            .is_none()
+    );
+    assert!(metadata.resource_retirement(&id).await.unwrap().is_some());
+    assert!(matches!(
+        metadata.snapshot(&id).await,
+        Err(CommitError::NotFound)
+    ));
+
+    // Remote closure invalidates the cached published_bases entry and is observed immediately.
+    assert!(
+        metadata
+            .slots
+            .published_bases
+            .read()
+            .expect("published_bases read")
+            .contains_key(&remote_id)
+    );
+    remote.retire_resource(&remote_id).await.unwrap();
+    assert!(
+        metadata
+            .resource_retirement(&remote_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        metadata
+            .slots
+            .published_bases
+            .read()
+            .expect("published_bases read")
+            .get(&remote_id)
+            .is_none()
+    );
+    assert!(matches!(
+        metadata.snapshot(&remote_id).await,
+        Err(CommitError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -5648,7 +5855,14 @@ async fn collapsed_tail_uncached_empty_probes_single_slot_and_published_base_cac
             .insert_published_base(&extra, Arc::clone(&base))
             .await;
     }
-    assert_eq!(remote_reader.published_bases.lock().await.len(), 201);
+    assert_eq!(
+        remote_reader
+            .published_bases
+            .read()
+            .expect("published_bases read")
+            .len(),
+        201
+    );
 }
 
 #[tokio::test]
