@@ -7,7 +7,10 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -125,6 +128,32 @@ impl Ticket {
     }
 }
 
+const QUEUE_TRACE_LOG_BURST: u64 = 5;
+const QUEUE_TRACE_LOG_SAMPLE_EVERY: u64 = 256;
+static QUEUED_WRITE_FAILURE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+static PUBLICATION_TRACE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn sample_queue_trace_log(counter: &AtomicU64) -> Option<u64> {
+    let seen = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= QUEUE_TRACE_LOG_BURST || seen.is_multiple_of(QUEUE_TRACE_LOG_SAMPLE_EVERY) {
+        Some(seen)
+    } else {
+        None
+    }
+}
+
+fn should_emit_queue_trace(status: u16, counter: &AtomicU64) -> bool {
+    status >= 500 || sample_queue_trace_log(counter).is_some()
+}
+
+fn emit_queue_trace_stderr(line: String) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || eprintln!("{line}"));
+    } else {
+        eprintln!("{line}");
+    }
+}
+
 impl GroupQueue {
     pub(crate) const DEFAULT_INDEX_WAITERS: usize = DEFAULT_INDEX_WAITERS;
     pub(crate) const MAX_INDEX_WAITERS: usize = MAX_CONFIGURABLE_INDEX_WAITERS;
@@ -211,14 +240,18 @@ impl GroupQueue {
             tokio::spawn(async move { publisher.run(lane, limits).await });
         }
         let result = ticket.wait(&api.engine).await;
-        if let (Some((request_id, started)), Err(failure)) = (trace, &result) {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event": "queued_write_failure", "request_id": request_id, "status": failure.status,
-                    "unix_time_ms": crate::read_trace::unix_time_ms(), "elapsed_us": started.elapsed().as_micros(),
-                })
-            );
+        if let (Some((request_id, started)), Err(failure)) = (trace, &result)
+            && should_emit_queue_trace(failure.status, &QUEUED_WRITE_FAILURE_LOG_COUNT)
+        {
+            let line = serde_json::json!({
+                "event": "queued_write_failure",
+                "request_id": request_id,
+                "status": failure.status,
+                "unix_time_ms": crate::read_trace::unix_time_ms(),
+                "elapsed_us": started.elapsed().as_micros(),
+            })
+            .to_string();
+            emit_queue_trace_stderr(line);
         }
         result
     }
@@ -615,6 +648,10 @@ fn publication_trace<'a>(
     entries: impl IntoIterator<Item = (&'a str, Instant, Duration)>,
     result: &ApiResult<()>,
 ) {
+    let status = result.as_ref().err().map_or(200, |failure| failure.status);
+    if !should_emit_queue_trace(status, &PUBLICATION_TRACE_LOG_COUNT) {
+        return;
+    }
     let elapsed_us = started.elapsed().as_micros();
     let (members, collection): (Vec<_>, Vec<_>) = entries
         .into_iter()
@@ -625,20 +662,20 @@ fn publication_trace<'a>(
             )
         })
         .unzip();
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "event": "queued_put_publication",
-            "publication_id": publication_id,
-            "publication_scope_id": publication_scope_id,
-            "kind": kind,
-            "encoded_bytes": encoded_bytes,
-            "members_and_queue_us": members,
-            "members_and_collection_us": collection,
-            "unix_time_ms": crate::read_trace::unix_time_ms(), "elapsed_us": elapsed_us,
-            "status": result.as_ref().err().map_or(200, |failure| failure.status),
-        })
-    );
+    let line = serde_json::json!({
+        "event": "queued_put_publication",
+        "publication_id": publication_id,
+        "publication_scope_id": publication_scope_id,
+        "kind": kind,
+        "encoded_bytes": encoded_bytes,
+        "members_and_queue_us": members,
+        "members_and_collection_us": collection,
+        "unix_time_ms": crate::read_trace::unix_time_ms(),
+        "elapsed_us": elapsed_us,
+        "status": status,
+    })
+    .to_string();
+    emit_queue_trace_stderr(line);
 }
 
 #[cfg(test)]
@@ -1221,5 +1258,20 @@ mod tests {
         assert!(!mem_wide_manifest);
         assert!(mem_wide_id.starts_with("g3_queue_"));
         drop((wide_group, wide_tickets));
+    }
+
+    #[test]
+    fn queue_trace_sampler_rates_non_5xx_and_preserves_5xx() {
+        let counter = AtomicU64::new(0);
+        let mut emitted = Vec::new();
+        for seq in 1..=512u64 {
+            if should_emit_queue_trace(200, &counter) {
+                emitted.push(seq);
+            }
+        }
+        assert_eq!(emitted, vec![1, 2, 3, 4, 5, 256, 512]);
+        assert!(should_emit_queue_trace(503, &counter));
+        assert!(should_emit_queue_trace(500, &counter));
+        assert_eq!(counter.load(Ordering::Relaxed), 512);
     }
 }

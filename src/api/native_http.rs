@@ -16,8 +16,7 @@ use crate::{
             DEFAULT_WAITING_QUERIES, HttpAdmission, HttpBind, HttpLimits, MAX_BODY_BYTES,
             REQUEST_DEADLINE, WireResponse, auth_clock_now, await_with_request_deadline,
             failure_with_id, observe_traced_dispatch, read_bounded_body, request_timeout_response,
-            resolve_credential, resolve_serving_context, validate_request_headers, wire_error,
-            wire_response,
+            resolve_credential, resolve_serving_context, validate_request_headers, wire_response,
         },
         memory::{
             MemoryApi, MemoryDeleteRequest, MemoryFetchRequest, MemoryInput, MemoryKind,
@@ -1297,7 +1296,7 @@ fn build_query_item(
     {
         Ok(filter) => filter,
         Err(failure) => {
-            return Err(wire_error(
+            return Err(native_wire_error(
                 failure.status,
                 failure.code,
                 failure.message,
@@ -2228,11 +2227,11 @@ fn native_error_response(
             }),
         );
     }
-    wire_error(status, code, message, request_id)
+    native_wire_error(status, code, message, request_id)
 }
 
 fn route_error_response(failure: RouteFailure, request_id: String) -> WireResponse {
-    wire_error(
+    native_wire_error(
         failure.status,
         failure.code,
         failure.message.as_ref(),
@@ -2240,8 +2239,268 @@ fn route_error_response(failure: RouteFailure, request_id: String) -> WireRespon
     )
 }
 
-fn ok_response<T: Serialize>(status: u16, body: &T, request_id: String) -> WireResponse {
-    match serde_json::to_vec(body) {
+#[derive(Serialize)]
+struct WireErrorBody<'a> {
+    message: &'a str,
+}
+
+fn serialize_json_with_capacity<T: Serialize + ?Sized>(
+    body: &T,
+    capacity_hint: usize,
+) -> std::result::Result<Vec<u8>, serde_json::Error> {
+    let mut buf = Vec::with_capacity(capacity_hint);
+    serde_json::to_writer(&mut buf, body)?;
+    Ok(buf)
+}
+
+fn native_wire_error(
+    status: u16,
+    code: &'static str,
+    message: &str,
+    request_id: String,
+) -> WireResponse {
+    let capacity_hint = message.len().saturating_add(32).min(MAX_BATCH_BYTES);
+    let body = Bytes::from(
+        serialize_json_with_capacity(&WireErrorBody { message }, capacity_hint)
+            .expect("error message serializes"),
+    );
+    WireResponse {
+        status,
+        body,
+        error_code: Some(code),
+        request_id,
+        resource_id: None,
+        retry_after_ms: None,
+    }
+}
+
+fn estimate_json_value_bytes(value: &Value, depth: usize) -> usize {
+    if depth == 0 {
+        return 32;
+    }
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 12,
+        Value::String(s) => s.len().saturating_add(4),
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_json_value_bytes(item, depth - 1))
+                .saturating_add(1)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (key, val)| {
+            acc.saturating_add(key.len())
+                .saturating_add(4)
+                .saturating_add(estimate_json_value_bytes(val, depth - 1))
+        }),
+    }
+}
+
+fn estimate_metadata_bytes(metadata: &BTreeMap<String, Value>) -> usize {
+    metadata.iter().fold(2usize, |acc, (key, val)| {
+        acc.saturating_add(key.len())
+            .saturating_add(4)
+            .saturating_add(estimate_json_value_bytes(val, 8))
+    })
+}
+
+fn estimate_string_bytes(value: &str) -> usize {
+    value
+        .len()
+        .saturating_add(value.len() / 16)
+        .saturating_add(4)
+}
+
+fn estimate_vector_bytes(vector: &[f32]) -> usize {
+    vector.len().saturating_mul(13).saturating_add(2)
+}
+
+fn estimate_fetched_document_bytes(doc: &WireFetchedDocument) -> usize {
+    let mut bytes = 16usize.saturating_add(doc.key.len());
+    if let Some(vector) = &doc.vector {
+        bytes = bytes
+            .saturating_add(12)
+            .saturating_add(estimate_vector_bytes(vector));
+    }
+    if let Some(metadata) = &doc.metadata {
+        bytes = bytes
+            .saturating_add(14)
+            .saturating_add(estimate_metadata_bytes(metadata));
+    }
+    if let Some(text) = &doc.text {
+        bytes = bytes
+            .saturating_add(10)
+            .saturating_add(estimate_string_bytes(text));
+    }
+    bytes
+}
+
+fn estimate_fetch_documents_body_bytes(body: &WireFetchDocumentsBody) -> usize {
+    body.documents
+        .iter()
+        .fold(20usize, |acc, doc| {
+            acc.saturating_add(estimate_fetched_document_bytes(doc))
+        })
+        .min(MAX_BATCH_BYTES)
+}
+
+fn estimate_query_hit_bytes(hit: &WireQueryHit) -> usize {
+    let mut bytes = 48usize.saturating_add(hit.key.len());
+    if hit.distance.is_some() {
+        bytes = bytes.saturating_add(32);
+    }
+    if hit.lexical_rank.is_some() {
+        bytes = bytes.saturating_add(20);
+    }
+    if hit.vector_rank.is_some() {
+        bytes = bytes.saturating_add(20);
+    }
+    if hit.vector_score.is_some() {
+        bytes = bytes.saturating_add(34);
+    }
+    if hit.lexical_score.is_some() {
+        bytes = bytes.saturating_add(34);
+    }
+    if let Some(vector) = &hit.vector {
+        bytes = bytes
+            .saturating_add(12)
+            .saturating_add(estimate_vector_bytes(vector));
+    }
+    if let Some(metadata) = &hit.metadata {
+        bytes = bytes
+            .saturating_add(14)
+            .saturating_add(estimate_metadata_bytes(metadata));
+    }
+    if let Some(text) = &hit.text {
+        bytes = bytes
+            .saturating_add(10)
+            .saturating_add(estimate_string_bytes(text));
+    }
+    bytes
+}
+
+fn estimate_query_body_unclamped(body: &WireQueryBody) -> usize {
+    let mut bytes = body.hits.iter().fold(112usize, |acc, hit| {
+        acc.saturating_add(estimate_query_hit_bytes(hit))
+    });
+    if !body.facets.is_empty() {
+        bytes = body
+            .facets
+            .iter()
+            .fold(bytes.saturating_add(14), |acc, (field, buckets)| {
+                let buckets_bytes = buckets.iter().fold(2usize, |bacc, bucket| {
+                    bacc.saturating_add(24)
+                        .saturating_add(estimate_json_value_bytes(&bucket.value, 4))
+                });
+                acc.saturating_add(field.len())
+                    .saturating_add(6)
+                    .saturating_add(buckets_bytes)
+            });
+    }
+    bytes
+}
+
+fn estimate_query_body_bytes(body: &WireQueryBody) -> usize {
+    estimate_query_body_unclamped(body).min(MAX_BATCH_BYTES)
+}
+
+fn estimate_query_batch_body_bytes(body: &WireQueryBatchBody) -> usize {
+    body.results
+        .iter()
+        .fold(64usize, |acc, result| {
+            acc.saturating_add(estimate_query_body_unclamped(result))
+        })
+        .min(MAX_BATCH_BYTES)
+}
+
+fn estimate_namespace_descriptor_bytes(desc: &WireNamespaceDescriptor<'_>) -> usize {
+    desc.non_filterable_metadata_keys
+        .iter()
+        .fold(192usize.saturating_add(desc.namespace.len()), |acc, key| {
+            acc.saturating_add(key.len()).saturating_add(4)
+        })
+        .min(MAX_BATCH_BYTES)
+}
+
+fn estimate_list_namespaces_body_bytes(body: &WireListNamespacesBody<'_>) -> usize {
+    let token_bytes = body
+        .next_token
+        .as_ref()
+        .map_or(4, |token| token.len().saturating_add(4));
+    body.namespaces
+        .iter()
+        .fold(32usize.saturating_add(token_bytes), |acc, ns| {
+            acc.saturating_add(estimate_namespace_descriptor_bytes(ns))
+        })
+        .min(MAX_BATCH_BYTES)
+}
+
+fn estimate_memory_record_bytes(record: &WireMemoryRecord) -> usize {
+    let mut bytes = 176usize
+        .saturating_add(record.id.len())
+        .saturating_add(record.agent_id.len())
+        .saturating_add(estimate_string_bytes(&record.text));
+    if let Some(user_id) = &record.user_id {
+        bytes = bytes.saturating_add(16).saturating_add(user_id.len());
+    }
+    if let Some(session_id) = &record.session_id {
+        bytes = bytes.saturating_add(16).saturating_add(session_id.len());
+    }
+    if record.expires_at_ms.is_some() {
+        bytes = bytes.saturating_add(28);
+    }
+    if let Some(superseded_by) = &record.superseded_by {
+        bytes = bytes.saturating_add(20).saturating_add(superseded_by.len());
+    }
+    if record.invalidated_at_ms.is_some() {
+        bytes = bytes.saturating_add(32);
+    }
+    if !record.metadata.is_empty() {
+        bytes = bytes
+            .saturating_add(14)
+            .saturating_add(estimate_metadata_bytes(&record.metadata));
+    }
+    if let Some(vector) = &record.vector {
+        bytes = bytes
+            .saturating_add(12)
+            .saturating_add(estimate_vector_bytes(vector));
+    }
+    bytes
+}
+
+fn estimate_recall_memories_body_bytes(body: &WireRecallMemoriesResponse) -> usize {
+    let base = 224usize
+        .saturating_add(body.prefix_digest.len())
+        .saturating_add(body.routing_affinity_key.len());
+    let stable = body.stable_prefix_memories.iter().fold(base, |acc, hit| {
+        acc.saturating_add(84)
+            .saturating_add(estimate_memory_record_bytes(&hit.record))
+    });
+    body.dynamic_suffix_memories
+        .iter()
+        .fold(stable, |acc, hit| {
+            acc.saturating_add(84)
+                .saturating_add(estimate_memory_record_bytes(&hit.record))
+        })
+        .min(MAX_BATCH_BYTES)
+}
+
+fn estimate_fetch_memories_body_bytes(body: &WireFetchMemoriesResponse) -> usize {
+    body.memories
+        .iter()
+        .fold(20usize, |acc, record| {
+            acc.saturating_add(estimate_memory_record_bytes(record))
+        })
+        .min(MAX_BATCH_BYTES)
+}
+
+fn ok_response<T: Serialize>(
+    status: u16,
+    body: &T,
+    capacity_hint: usize,
+    request_id: String,
+) -> WireResponse {
+    match serialize_json_with_capacity(body, capacity_hint) {
         Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => WireResponse {
             status,
             body: Bytes::from(bytes),
@@ -2250,7 +2509,7 @@ fn ok_response<T: Serialize>(status: u16, body: &T, request_id: String) -> WireR
             resource_id: None,
             retry_after_ms: None,
         },
-        _ => wire_error(
+        _ => native_wire_error(
             400,
             "ValidationException",
             "Response exceeds 1 MiB; request fewer vectors or fields",
@@ -2293,14 +2552,14 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok((records, next_token)) => ok_response(
-                    200,
-                    &WireListNamespacesBody {
+                Ok((records, next_token)) => {
+                    let wire_body = WireListNamespacesBody {
                         namespaces: records.iter().map(namespace_descriptor).collect(),
                         next_token,
-                    },
-                    request_id,
-                ),
+                    };
+                    let capacity_hint = estimate_list_namespaces_body_bytes(&wire_body);
+                    ok_response(200, &wire_body, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2326,7 +2585,11 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(record) => ok_response(201, &namespace_descriptor(&record), request_id),
+                Ok(record) => {
+                    let descriptor = namespace_descriptor(&record);
+                    let capacity_hint = estimate_namespace_descriptor_bytes(&descriptor);
+                    ok_response(201, &descriptor, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2339,7 +2602,11 @@ async fn execute_route(
             }
             let ns_ref = namespace_ref(namespace);
             match native.get_namespace(&principal, &ns_ref).await {
-                Ok(record) => ok_response(200, &namespace_descriptor(&record), request_id),
+                Ok(record) => {
+                    let descriptor = namespace_descriptor(&record);
+                    let capacity_hint = estimate_namespace_descriptor_bytes(&descriptor);
+                    ok_response(200, &descriptor, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2352,7 +2619,7 @@ async fn execute_route(
             }
             let ns_ref = namespace_ref(namespace);
             match native.delete_namespace(&principal, &ns_ref).await {
-                Ok(()) => ok_response(200, &WireEmptyBody {}, request_id),
+                Ok(()) => ok_response(200, &WireEmptyBody {}, 8, request_id),
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2394,7 +2661,7 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(()) => ok_response(200, &WireUpsertBody { upserted: count }, request_id),
+                Ok(()) => ok_response(200, &WireUpsertBody { upserted: count }, 32, request_id),
                 Err(error) => native_error_response(error, request_id, true),
             }
         }
@@ -2416,7 +2683,7 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(()) => ok_response(200, &WireDeleteBody { deleted: count }, request_id),
+                Ok(()) => ok_response(200, &WireDeleteBody { deleted: count }, 32, request_id),
                 Err(error) => native_error_response(error, request_id, true),
             }
         }
@@ -2452,13 +2719,11 @@ async fn execute_route(
                             text: if include_text { doc.text } else { None },
                         })
                         .collect();
-                    ok_response(
-                        200,
-                        &WireFetchDocumentsBody {
-                            documents: wire_docs,
-                        },
-                        request_id,
-                    )
+                    let wire_body = WireFetchDocumentsBody {
+                        documents: wire_docs,
+                    };
+                    let capacity_hint = estimate_fetch_documents_body_bytes(&wire_body);
+                    ok_response(200, &wire_body, capacity_hint, request_id)
                 }
                 Err(error) => native_error_response(error, request_id, false),
             }
@@ -2493,7 +2758,11 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(resp) => ok_response(200, &wire_query_body(resp), request_id),
+                Ok(resp) => {
+                    let wire_body = wire_query_body(resp);
+                    let capacity_hint = estimate_query_body_bytes(&wire_body);
+                    ok_response(200, &wire_body, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2542,15 +2811,15 @@ async fn execute_route(
                 .query_batch(&principal, &ns_ref, items, consistency)
                 .await
             {
-                Ok(batch) => ok_response(
-                    200,
-                    &WireQueryBatchBody {
+                Ok(batch) => {
+                    let wire_body = WireQueryBatchBody {
                         consistency: WireConsistency::from(batch.consistency),
                         snapshot_age_ms: batch.snapshot_age_ms,
                         results: batch.results.into_iter().map(wire_query_body).collect(),
-                    },
-                    request_id,
-                ),
+                    };
+                    let capacity_hint = estimate_query_batch_body_bytes(&wire_body);
+                    ok_response(200, &wire_body, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2576,7 +2845,7 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(upserted) => ok_response(200, &WireUpsertBody { upserted }, request_id),
+                Ok(upserted) => ok_response(200, &WireUpsertBody { upserted }, 32, request_id),
                 Err(error) => native_error_response(error, request_id, true),
             }
         }
@@ -2612,7 +2881,12 @@ async fn execute_route(
             {
                 Ok(filter) => filter,
                 Err(failure) => {
-                    return wire_error(failure.status, failure.code, failure.message, request_id);
+                    return native_wire_error(
+                        failure.status,
+                        failure.code,
+                        failure.message,
+                        request_id,
+                    );
                 }
             };
             let fusion = match parsed.fusion {
@@ -2646,7 +2920,11 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(resp) => ok_response(200, &wire_recall_body(resp), request_id),
+                Ok(resp) => {
+                    let wire_body = wire_recall_body(resp);
+                    let capacity_hint = estimate_recall_memories_body_bytes(&wire_body);
+                    ok_response(200, &wire_body, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2669,15 +2947,22 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(resp) => ok_response(
-                    200,
-                    &WireSupersedeMemoryResponse {
-                        superseded_id: resp.superseded_id,
-                        replacement_id: resp.replacement_id,
-                        invalidated_at_ms: resp.invalidated_at_ms,
-                    },
-                    request_id,
-                ),
+                Ok(resp) => {
+                    let capacity_hint = 96usize
+                        .saturating_add(resp.superseded_id.len())
+                        .saturating_add(resp.replacement_id.len())
+                        .min(MAX_BATCH_BYTES);
+                    ok_response(
+                        200,
+                        &WireSupersedeMemoryResponse {
+                            superseded_id: resp.superseded_id,
+                            replacement_id: resp.replacement_id,
+                            invalidated_at_ms: resp.invalidated_at_ms,
+                        },
+                        capacity_hint,
+                        request_id,
+                    )
+                }
                 Err(error) => native_error_response(error, request_id, true),
             }
         }
@@ -2699,13 +2984,13 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(memories) => ok_response(
-                    200,
-                    &WireFetchMemoriesResponse {
+                Ok(memories) => {
+                    let wire_body = WireFetchMemoriesResponse {
                         memories: memories.into_iter().map(wire_memory_record).collect(),
-                    },
-                    request_id,
-                ),
+                    };
+                    let capacity_hint = estimate_fetch_memories_body_bytes(&wire_body);
+                    ok_response(200, &wire_body, capacity_hint, request_id)
+                }
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
@@ -2727,7 +3012,7 @@ async fn execute_route(
                 )
                 .await
             {
-                Ok(()) => ok_response(200, &WireDeleteBody { deleted }, request_id),
+                Ok(()) => ok_response(200, &WireDeleteBody { deleted }, 32, request_id),
                 Err(error) => native_error_response(error, request_id, true),
             }
         }
@@ -3082,6 +3367,137 @@ mod tests {
             }
         }
         assert_eq!(logged, vec![1, 2, 3, 4, 5, 256, 512]);
+    }
+
+    #[test]
+    fn serialize_json_with_capacity_matches_to_vec_and_preserves_preallocation() {
+        let empty = WireEmptyBody {};
+        let empty_bytes = serialize_json_with_capacity(&empty, 8).unwrap();
+        assert_eq!(empty_bytes, serde_json::to_vec(&empty).unwrap());
+        assert_eq!(empty_bytes.capacity(), 8);
+
+        let upsert = WireUpsertBody { upserted: 42 };
+        let upsert_bytes = serialize_json_with_capacity(&upsert, 32).unwrap();
+        assert_eq!(upsert_bytes, serde_json::to_vec(&upsert).unwrap());
+        assert_eq!(upsert_bytes.capacity(), 32);
+
+        let error_msg = "Validation failed for \"filter\" field";
+        let err_resp = native_wire_error(400, "ValidationException", error_msg, "req-err".into());
+        assert_eq!(err_resp.status, 400);
+        assert_eq!(err_resp.error_code, Some("ValidationException"));
+        assert_eq!(
+            err_resp.body.as_ref(),
+            serde_json::to_vec(&serde_json::json!({ "message": error_msg }))
+                .unwrap()
+                .as_slice()
+        );
+
+        let vector: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.013_579).collect();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("env".into(), Value::String("prod".into()));
+        metadata.insert("rank".into(), Value::from(7));
+        metadata.insert("tags".into(), serde_json::json!(["alpha", "beta"]));
+
+        let fetched = WireFetchDocumentsBody {
+            documents: (0..12)
+                .map(|i| WireFetchedDocument {
+                    key: format!("doc-{i:04}"),
+                    vector: Some(vector.clone()),
+                    metadata: Some(metadata.clone()),
+                    text: Some(format!("document body text for entry {i}")),
+                })
+                .collect(),
+        };
+        let fetch_hint = estimate_fetch_documents_body_bytes(&fetched);
+        let fetch_bytes = serialize_json_with_capacity(&fetched, fetch_hint).unwrap();
+        assert_eq!(fetch_bytes, serde_json::to_vec(&fetched).unwrap());
+        assert_eq!(
+            fetch_bytes.capacity(),
+            fetch_hint,
+            "fetch serialization should not reallocate past hint ({} > {})",
+            fetch_bytes.len(),
+            fetch_hint
+        );
+
+        let mut facets = BTreeMap::new();
+        facets.insert(
+            "env".into(),
+            vec![FacetBucket {
+                value: Value::String("prod".into()),
+                count: 16,
+            }],
+        );
+        let query_body = WireQueryBody {
+            mode: WireQueryMode::Hybrid,
+            metric: Metric::Cosine,
+            consistency: WireConsistency::Strong,
+            snapshot_age_ms: 12,
+            hits: (0..16)
+                .map(|i| WireQueryHit {
+                    key: format!("hit-{i:04}"),
+                    score: 0.987_654 - (i as f64) * 0.01,
+                    distance: Some(0.012_345 + (i as f64) * 0.01),
+                    lexical_rank: Some(i + 1),
+                    vector_rank: Some(i + 1),
+                    vector_score: Some(0.95),
+                    lexical_score: Some(0.88),
+                    vector: Some(vector.clone()),
+                    metadata: Some(metadata.clone()),
+                    text: Some(format!("matched text snippet {i}")),
+                })
+                .collect(),
+            facets,
+        };
+        let query_hint = estimate_query_body_bytes(&query_body);
+        let query_bytes = serialize_json_with_capacity(&query_body, query_hint).unwrap();
+        assert_eq!(query_bytes, serde_json::to_vec(&query_body).unwrap());
+        assert_eq!(
+            query_bytes.capacity(),
+            query_hint,
+            "query serialization should not reallocate past hint ({} > {})",
+            query_bytes.len(),
+            query_hint
+        );
+
+        let batch = WireQueryBatchBody {
+            consistency: WireConsistency::Eventual,
+            snapshot_age_ms: 25,
+            results: vec![query_body],
+        };
+        let batch_hint = estimate_query_batch_body_bytes(&batch);
+        let batch_bytes = serialize_json_with_capacity(&batch, batch_hint).unwrap();
+        assert_eq!(batch_bytes, serde_json::to_vec(&batch).unwrap());
+        assert_eq!(batch_bytes.capacity(), batch_hint);
+
+        let ok = ok_response(200, &fetched, fetch_hint, "req-ok".into());
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.error_code, None);
+        assert_eq!(ok.body.as_ref(), fetch_bytes.as_slice());
+
+        let oversized = WireFetchDocumentsBody {
+            documents: vec![WireFetchedDocument {
+                key: "oversized".into(),
+                vector: None,
+                metadata: None,
+                text: Some("x".repeat(MAX_BATCH_BYTES + 64)),
+            }],
+        };
+        let oversized_resp = ok_response(
+            200,
+            &oversized,
+            estimate_fetch_documents_body_bytes(&oversized),
+            "req-big".into(),
+        );
+        assert_eq!(oversized_resp.status, 400);
+        assert_eq!(oversized_resp.error_code, Some("ValidationException"));
+        assert_eq!(
+            oversized_resp.body.as_ref(),
+            serde_json::to_vec(&serde_json::json!({
+                "message": "Response exceeds 1 MiB; request fewer vectors or fields"
+            }))
+            .unwrap()
+            .as_slice()
+        );
     }
 
     #[tokio::test]

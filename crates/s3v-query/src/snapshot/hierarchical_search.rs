@@ -435,7 +435,8 @@ fn collect_eligible_clusters<'a>(
     partitions: &'a [Arc<HierarchicalL1Partition>],
     filter: Option<&s3v_filter::Filter>,
 ) -> Vec<&'a Cluster> {
-    let mut clusters = Vec::new();
+    let total_clusters: usize = partitions.iter().map(|p| p.clusters.len()).sum();
+    let mut clusters = Vec::with_capacity(total_clusters);
     for partition in partitions {
         for cluster in &partition.clusters {
             if filter.is_none_or(|f| cluster.may_match(f)) {
@@ -453,9 +454,18 @@ fn collect_eligible_clusters_with_rotations<'a>(
     prepared_f32: Option<&[f32]>,
     filter: Option<&s3v_filter::Filter>,
 ) -> EligibleClusterSelection<'a> {
-    let mut clusters = Vec::new();
-    let mut rotations = Vec::new();
-    let mut centers = Vec::new();
+    let total_clusters: usize = partitions.iter().map(|p| p.clusters.len()).sum();
+    let mut clusters = Vec::with_capacity(total_clusters);
+    let mut rotations = if rotation_dim > 0 {
+        Vec::with_capacity(total_clusters)
+    } else {
+        Vec::new()
+    };
+    let mut centers = if rotation_dim == 0 {
+        Vec::with_capacity(total_clusters)
+    } else {
+        Vec::new()
+    };
     let mut flat_distances = Vec::new();
     let mut all_flat_ok = true;
     for partition in partitions {
@@ -482,6 +492,9 @@ fn collect_eligible_clusters_with_rotations<'a>(
             if filter.is_none_or(|f| cluster.may_match(f)) {
                 clusters.push(cluster);
                 if let Some(dists) = &part_dists {
+                    if flat_distances.capacity() == 0 {
+                        flat_distances.reserve(total_clusters);
+                    }
                     flat_distances.push(dists[idx]);
                 }
                 if rotation_dim > 0 {

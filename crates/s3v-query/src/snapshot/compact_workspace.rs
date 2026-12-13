@@ -74,10 +74,12 @@ fn checked_sum(bytes: impl IntoIterator<Item = usize>) -> Result<usize> {
 }
 
 pub(super) fn candidate_charge(limit: usize) -> Result<usize> {
-    // Each key has at most the validated 256-byte UTF-8 payload. Keys move from
-    // the heap into groups/requests instead of being cloned. The sequence set,
-    // group/request outer element and one candidate grouping vector are named
-    // separately from excluded BTreeMap nodes and collection spare capacity.
+    // Each key has at most the validated 46-byte inline payload (<= 72-byte
+    // `CompactCandidate`) or the validated 256-byte UTF-8 payload on the heap.
+    // Keys move from the heap into groups/requests instead of being cloned. The
+    // sequence set, group/request outer element and one candidate grouping
+    // vector are named separately from excluded BTreeMap nodes and collection
+    // spare capacity.
     let per_candidate = checked_sum([
         size_of::<CompactCandidate>(),
         s3v_filter::MAX_ID_BYTES,
@@ -458,5 +460,21 @@ impl CompactWorkspaceGate {
 
     fn announce(&self, event: CompactWorkspaceEvent) {
         self.events.send(event).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_charge_tracks_compact_candidate_layout() {
+        assert!(
+            size_of::<CompactCandidate>() <= 72,
+            "expected CompactCandidate <= 72 bytes, got {}",
+            size_of::<CompactCandidate>()
+        );
+        let one = candidate_charge(1).expect("candidate_charge(1) should succeed");
+        assert!(one >= size_of::<CompactCandidate>() + s3v_filter::MAX_ID_BYTES);
     }
 }

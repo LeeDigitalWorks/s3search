@@ -599,6 +599,9 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     fn fill_f32_slice_with_range(&mut self, values: &[f32], v_min: f32, v_max: f32) -> bool {
         let padded_dim = values.len();
         let words = padded_dim.div_ceil(64);
+        if padded_dim > MAX_DIMENSION || words > MAX_WORDS {
+            return false;
+        }
         let span = f64::from(v_max) - f64::from(v_min);
         if !span.is_finite() {
             return false;
@@ -693,6 +696,11 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     #[inline]
     pub fn padded_dim(&self) -> usize {
         self.padded_dim
+    }
+
+    #[inline(always)]
+    pub(crate) fn words(&self) -> usize {
+        self.words.min(MAX_WORDS)
     }
 
     /// Converts an integer weighted plane-popcount sum `ip` and `row_popcnt` into `<s, q_rot>`.
@@ -797,23 +805,64 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     }
 }
 
+/// Maps `f32` bits onto order-preserving signed `i32` so LLVM auto-vectorizes min/max
+/// reductions with integer `smin`/`smax` (`vpminsd`/`vpmaxsd` on AVX2) without `vcmpunordps`
+/// or scalar XMM lane extractions; non-finite bits (`+Inf`, `-Inf`, `NaN`) are detected
+/// separately via `non_finite_mask` and fail closed to `None`.
+#[inline(always)]
+fn f32_to_ordered_i32(val: f32) -> (u32, i32) {
+    let bits = val.to_bits();
+    let nf = (bits & 0x7fff_ffff).wrapping_add(0x0080_0000);
+    let sbits = bits as i32;
+    let ord = sbits ^ (((sbits >> 31) as u32 >> 1) as i32);
+    (nf, ord)
+}
+
+#[inline(always)]
+fn ordered_i32_to_f32(ord: i32) -> f32 {
+    let bits = ord ^ (((ord >> 31) as u32 >> 1) as i32);
+    f32::from_bits(bits as u32)
+}
+
+trait FloatDiff: Copy {
+    fn diff_to_f32(self, other: Self) -> f32;
+}
+
+impl FloatDiff for f32 {
+    #[inline(always)]
+    fn diff_to_f32(self, other: Self) -> f32 {
+        self - other
+    }
+}
+
+impl FloatDiff for f64 {
+    #[inline(always)]
+    fn diff_to_f32(self, other: Self) -> f32 {
+        (self - other) as f32
+    }
+}
+
 #[inline]
 fn narrow_slice_min_max(src: &[f64], dst: &mut [f32]) -> Option<(f32, f32)> {
     let n = dst.len().min(src.len());
-    let mut v_min = f32::INFINITY;
-    let mut v_max = f32::NEG_INFINITY;
+    if n == 0 {
+        return Some((f32::INFINITY, f32::NEG_INFINITY));
+    }
+    let mut o_min = i32::MAX;
+    let mut o_max = i32::MIN;
     let mut non_finite_mask = 0_u32;
     for (out, &sv) in dst[..n].iter_mut().zip(&src[..n]) {
         let narrowed = sv as f32;
-        non_finite_mask |= (narrowed.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-        v_min = v_min.min(narrowed);
-        v_max = v_max.max(narrowed);
         *out = narrowed;
+        let (nf, ord) = f32_to_ordered_i32(narrowed);
+        non_finite_mask |= nf;
+        o_min = o_min.min(ord);
+        o_max = o_max.max(ord);
     }
     if (non_finite_mask & 0x8000_0000) != 0 {
         return None;
     }
-    Some((v_min, v_max))
+    Some((ordered_i32_to_f32(o_min), ordered_i32_to_f32(o_max)))
 }
 
 #[inline]
@@ -827,111 +876,40 @@ fn validate_rotated_pair_len(q_len: usize, c_len: usize) -> Result<usize> {
 }
 
 #[inline]
-fn narrow_diff_slice_min_max(q_rot: &[f64], c_rot: &[f64], dst: &mut [f32]) -> Option<(f32, f32)> {
+fn diff_slice_min_max<T: FloatDiff>(
+    q_rot: &[T],
+    c_rot: &[T],
+    dst: &mut [f32],
+) -> Option<(f32, f32)> {
     let n = dst.len().min(q_rot.len()).min(c_rot.len());
     if n == 0 {
         return None;
     }
-    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
-    let (q_chunks, q_rem) = q_rot[..n].as_chunks::<8>();
-    let (c_chunks, c_rem) = c_rot[..n].as_chunks::<8>();
-    let mut min_v = [f32::INFINITY; 8];
-    let mut max_v = [f32::NEG_INFINITY; 8];
-    let mut nf_v = [0_u32; 8];
-    for ((out, q), c) in dst_chunks.iter_mut().zip(q_chunks).zip(c_chunks) {
-        for i in 0..8 {
-            let narrowed = (q[i] - c[i]) as f32;
-            out[i] = narrowed;
-            nf_v[i] |= (narrowed.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-            if narrowed < min_v[i] {
-                min_v[i] = narrowed;
-            }
-            if narrowed > max_v[i] {
-                max_v[i] = narrowed;
-            }
-        }
-    }
-    let mut v_min = f32::INFINITY;
-    let mut v_max = f32::NEG_INFINITY;
+    let mut o_min = i32::MAX;
+    let mut o_max = i32::MIN;
     let mut non_finite_mask = 0_u32;
-    for i in 0..8 {
-        if min_v[i] < v_min {
-            v_min = min_v[i];
-        }
-        if max_v[i] > v_max {
-            v_max = max_v[i];
-        }
-        non_finite_mask |= nf_v[i];
-    }
-    for ((out, &qv), &cv) in dst_rem.iter_mut().zip(q_rem).zip(c_rem) {
-        let narrowed = (qv - cv) as f32;
-        *out = narrowed;
-        non_finite_mask |= (narrowed.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-        if narrowed < v_min {
-            v_min = narrowed;
-        }
-        if narrowed > v_max {
-            v_max = narrowed;
-        }
+    for ((out, &q), &c) in dst[..n].iter_mut().zip(&q_rot[..n]).zip(&c_rot[..n]) {
+        let diff = q.diff_to_f32(c);
+        *out = diff;
+        let (nf, ord) = f32_to_ordered_i32(diff);
+        non_finite_mask |= nf;
+        o_min = o_min.min(ord);
+        o_max = o_max.max(ord);
     }
     if (non_finite_mask & 0x8000_0000) != 0 {
         return None;
     }
-    Some((v_min, v_max))
+    Some((ordered_i32_to_f32(o_min), ordered_i32_to_f32(o_max)))
+}
+
+#[inline]
+fn narrow_diff_slice_min_max(q_rot: &[f64], c_rot: &[f64], dst: &mut [f32]) -> Option<(f32, f32)> {
+    diff_slice_min_max(q_rot, c_rot, dst)
 }
 
 #[inline]
 fn diff_f32_slice_min_max(q_rot: &[f32], c_rot: &[f32], dst: &mut [f32]) -> Option<(f32, f32)> {
-    let n = dst.len().min(q_rot.len()).min(c_rot.len());
-    if n == 0 {
-        return None;
-    }
-    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
-    let (q_chunks, q_rem) = q_rot[..n].as_chunks::<8>();
-    let (c_chunks, c_rem) = c_rot[..n].as_chunks::<8>();
-    let mut min_v = [f32::INFINITY; 8];
-    let mut max_v = [f32::NEG_INFINITY; 8];
-    let mut nf_v = [0_u32; 8];
-    for ((out, q), c) in dst_chunks.iter_mut().zip(q_chunks).zip(c_chunks) {
-        for i in 0..8 {
-            let diff = q[i] - c[i];
-            out[i] = diff;
-            nf_v[i] |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-            if diff < min_v[i] {
-                min_v[i] = diff;
-            }
-            if diff > max_v[i] {
-                max_v[i] = diff;
-            }
-        }
-    }
-    let mut v_min = f32::INFINITY;
-    let mut v_max = f32::NEG_INFINITY;
-    let mut non_finite_mask = 0_u32;
-    for i in 0..8 {
-        if min_v[i] < v_min {
-            v_min = min_v[i];
-        }
-        if max_v[i] > v_max {
-            v_max = max_v[i];
-        }
-        non_finite_mask |= nf_v[i];
-    }
-    for ((out, &qv), &cv) in dst_rem.iter_mut().zip(q_rem).zip(c_rem) {
-        let diff = qv - cv;
-        *out = diff;
-        non_finite_mask |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
-        if diff < v_min {
-            v_min = diff;
-        }
-        if diff > v_max {
-            v_max = diff;
-        }
-    }
-    if (non_finite_mask & 0x8000_0000) != 0 {
-        return None;
-    }
-    Some((v_min, v_max))
+    diff_slice_min_max(q_rot, c_rot, dst)
 }
 
 /// Returns the smallest power-of-two padded dimension `D >= dimension`.
@@ -1970,7 +1948,9 @@ mod tests {
 
     #[test]
     fn diff_min_max_helpers_match_scalar_across_lengths_and_reject_non_finite() {
-        for n in [0_usize, 1, 7, 8, 9, 16, 768, 1024] {
+        for n in [
+            0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 768, 1024,
+        ] {
             let q64: Vec<f64> = (0..n).map(|i| ((i % 29) as f64 - 14.0) * 0.25).collect();
             let c64: Vec<f64> = (0..n).map(|i| ((i % 17) as f64 - 8.0) * 0.5).collect();
             let q32: Vec<f32> = q64.iter().map(|&v| v as f32).collect();
@@ -2009,29 +1989,126 @@ mod tests {
             assert!(same32.iter().all(|&v| v == 0.0));
         }
 
-        // Reject +Inf, -Inf, and NaN in both AVX2-aligned (0..8) and remainder tail positions.
+        // Reject +Inf, -Inf, and NaN across scalar, 4-wide, 8-wide, and 16-wide vector boundaries,
+        // in both `q_rot` and `c_rot` operands.
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            for (len, bad_idx) in [(16_usize, 3_usize), (13_usize, 11_usize)] {
+            for (len, bad_idx) in [
+                (1_usize, 0_usize),
+                (4, 3),
+                (13, 11),
+                (16, 3),
+                (19, 16),
+                (33, 32),
+            ] {
                 let mut q32 = vec![1.0_f32; len];
-                let c32 = vec![0.5_f32; len];
+                let mut c32 = vec![0.5_f32; len];
                 let mut dst32 = vec![0.0_f32; len];
                 q32[bad_idx] = bad;
                 assert_eq!(
                     diff_f32_slice_min_max(&q32, &c32, &mut dst32),
                     None,
-                    "f32 bad={bad} len={len} idx={bad_idx}"
+                    "f32 q bad={bad} len={len} idx={bad_idx}"
+                );
+                q32[bad_idx] = 1.0_f32;
+                c32[bad_idx] = bad;
+                assert_eq!(
+                    diff_f32_slice_min_max(&q32, &c32, &mut dst32),
+                    None,
+                    "f32 c bad={bad} len={len} idx={bad_idx}"
                 );
 
                 let mut q64 = vec![1.0_f64; len];
-                let c64 = vec![0.5_f64; len];
+                let mut c64 = vec![0.5_f64; len];
                 let mut dst64 = vec![0.0_f32; len];
                 q64[bad_idx] = f64::from(bad);
                 assert_eq!(
                     narrow_diff_slice_min_max(&q64, &c64, &mut dst64),
                     None,
-                    "f64 bad={bad} len={len} idx={bad_idx}"
+                    "f64 q bad={bad} len={len} idx={bad_idx}"
+                );
+                q64[bad_idx] = 1.0_f64;
+                c64[bad_idx] = f64::from(bad);
+                assert_eq!(
+                    narrow_diff_slice_min_max(&q64, &c64, &mut dst64),
+                    None,
+                    "f64 c bad={bad} len={len} idx={bad_idx}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn diff_and_narrow_min_max_preserve_ordered_signed_extremes_and_reject_overflow() {
+        // Mixed negative values, subnormals, +/-0.0, and finite +/-f32::MAX extremes.
+        let diffs: [f32; 19] = [
+            -f32::MAX,
+            -123.5,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE * 0.5,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE * 0.5,
+            f32::MIN_POSITIVE,
+            0.25,
+            f32::MAX,
+            -42.0,
+            -0.125,
+            3.5,
+            -999.0,
+            17.0,
+            -0.0,
+            1.0,
+            -7.25,
+        ];
+        let q32: Vec<f32> = diffs.to_vec();
+        let c32 = vec![0.0_f32; diffs.len()];
+        let mut dst32 = vec![99.0_f32; diffs.len() + 3];
+        let got32 = diff_f32_slice_min_max(&q32, &c32, &mut dst32[..diffs.len()]);
+        assert_eq!(got32, Some((-f32::MAX, f32::MAX)));
+        assert_eq!(&dst32[diffs.len()..], &[99.0_f32; 3]);
+
+        // All-negative values must order negative magnitudes properly.
+        let neg_q64: Vec<f64> = (1..=21).map(|i| -(i as f64) * 1.25).collect();
+        let neg_c64 = vec![0.0_f64; neg_q64.len()];
+        let mut neg_dst = vec![0.0_f32; neg_q64.len()];
+        assert_eq!(
+            narrow_diff_slice_min_max(&neg_q64, &neg_c64, &mut neg_dst),
+            Some((-26.25_f32, -1.25_f32))
+        );
+
+        // Finite inputs whose subtraction or narrowing overflows to +/-Inf must fail closed.
+        for (q, c) in [(3.0e38_f32, -3.0e38_f32), (-3.0e38_f32, 3.0e38_f32)] {
+            let mut q_arr = vec![0.0_f32; 17];
+            let mut c_arr = vec![0.0_f32; 17];
+            let mut dst = vec![0.0_f32; 17];
+            q_arr[16] = q;
+            c_arr[16] = c;
+            assert_eq!(diff_f32_slice_min_max(&q_arr, &c_arr, &mut dst), None);
+        }
+        for (q, c) in [(1.0e40_f64, -1.0e40_f64), (-1.0e40_f64, 1.0e40_f64)] {
+            let mut q_arr = vec![0.0_f64; 17];
+            let mut c_arr = vec![0.0_f64; 17];
+            let mut dst = vec![0.0_f32; 17];
+            q_arr[15] = q;
+            c_arr[15] = c;
+            assert_eq!(narrow_diff_slice_min_max(&q_arr, &c_arr, &mut dst), None);
+        }
+
+        // Direct `narrow_slice_min_max` edge coverage.
+        let mut empty_dst = [];
+        assert_eq!(
+            narrow_slice_min_max(&[], &mut empty_dst),
+            Some((f32::INFINITY, f32::NEG_INFINITY))
+        );
+        let finite64: Vec<f64> = diffs.iter().map(|&v| f64::from(v)).collect();
+        let mut narrow_dst = vec![0.0_f32; finite64.len()];
+        assert_eq!(
+            narrow_slice_min_max(&finite64, &mut narrow_dst),
+            Some((-f32::MAX, f32::MAX))
+        );
+        let mut ovf64 = finite64;
+        ovf64[9] = 1.0e40_f64;
+        assert_eq!(narrow_slice_min_max(&ovf64, &mut narrow_dst), None);
     }
 }

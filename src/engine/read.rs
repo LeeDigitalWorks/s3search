@@ -14,12 +14,35 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 static QUERY_PHASE_TIMING: OnceLock<bool> = OnceLock::new();
+const QUERY_PHASE_LOG_BURST: u64 = 5;
+const QUERY_PHASE_LOG_SAMPLE_EVERY: u64 = 256;
+static QUERY_PHASE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 const QUERY_DEADLINE: Duration = Duration::from_secs(30);
+
+fn sample_query_phase_log(counter: &AtomicU64) -> Option<u64> {
+    let seen = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= QUERY_PHASE_LOG_BURST || seen.is_multiple_of(QUERY_PHASE_LOG_SAMPLE_EVERY) {
+        Some(seen)
+    } else {
+        None
+    }
+}
+
+fn emit_query_phase_stderr(line: String) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || eprintln!("{line}"));
+    } else {
+        eprintln!("{line}");
+    }
+}
 
 pub(super) fn vector_read_deadline() -> tokio::time::Instant {
     let local = tokio::time::Instant::now() + QUERY_DEADLINE;
@@ -557,8 +580,9 @@ impl Engine {
             }
             if let (true, Ok(_), Some(search_finished), Some(selected_at)) =
                 (profile, &result, search_finished, selected_at)
+                && sample_query_phase_log(&QUERY_PHASE_LOG_COUNT).is_some()
             {
-                eprintln!(
+                let line = format!(
                     "query_phase_us {} {} {} {} {} {} {} {}",
                     selected_at.duration_since(started).as_micros(),
                     timing.checkpoint_load.as_micros(),
@@ -569,6 +593,7 @@ impl Engine {
                     search_finished.elapsed().as_micros(),
                     started.elapsed().as_micros(),
                 );
+                emit_query_phase_stderr(line);
             }
             if selected_at.is_none()
                 && result.is_err()
@@ -1029,5 +1054,17 @@ mod strong_read_coalescing_tests {
         assert_eq!(s2.await.unwrap().unwrap().0.hits.len(), 1);
         assert_eq!(s3.await.unwrap().unwrap().0.hits.len(), 1);
         assert_eq!(metadata.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn query_phase_log_sampler_bounds_burst_and_samples_thereafter() {
+        let counter = AtomicU64::new(0);
+        let mut logged = Vec::new();
+        for _ in 0..=512 {
+            if let Some(count) = sample_query_phase_log(&counter) {
+                logged.push(count);
+            }
+        }
+        assert_eq!(logged, vec![1, 2, 3, 4, 5, 256, 512]);
     }
 }
