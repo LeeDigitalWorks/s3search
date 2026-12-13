@@ -32,12 +32,17 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    borrow::Borrow,
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
-    sync::{Arc, RwLock},
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(crate) use write_admission::{DEFAULT_INDEX_WRITE_WAIT_MS, MAX_INDEX_WRITE_WAIT_MS};
 pub use writer_routes::{
     PlacementAssignment, PlacementSnapshot, PlacementSource, PlacementUpdate, RouteAuthority,
@@ -58,40 +63,84 @@ const MAX_CACHED_INDEX_RECORDS: usize = 1024;
 pub(super) const INDEX_RECORD_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_CACHED_GLOBAL_TREES: usize = 256;
 const GLOBAL_TREE_CACHE_TTL: Duration = Duration::from_secs(60);
+const BG_REFRESH_CONCURRENCY: usize = 16;
 type HmacSha256 = Hmac<Sha256>;
 type GlobalTreeCacheValue = (
     tokio::time::Instant,
     Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
 );
 type GlobalTreeInflightMap =
-    std::sync::Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>;
+    std::sync::Mutex<HashMap<GlobalTreeKey, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
+trait IndexKeyRef {
+    fn parts(&self) -> (&str, &str, &str);
+}
+
+impl PartialEq for dyn IndexKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn IndexKeyRef + '_ {}
+
+impl Hash for dyn IndexKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexCacheKey(String, String, String);
+
+impl Hash for IndexCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl IndexKeyRef for IndexCacheKey {
+    fn parts(&self) -> (&str, &str, &str) {
+        (&self.0, &self.1, &self.2)
+    }
+}
+
+impl IndexKeyRef for (&str, &str, &str) {
+    fn parts(&self) -> (&str, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn IndexKeyRef + 'a> for IndexCacheKey {
+    fn borrow(&self) -> &(dyn IndexKeyRef + 'a) {
+        self
+    }
+}
 
 #[derive(Default)]
 struct IndexRecordCache {
-    records: HashMap<(String, String, String), (tokio::time::Instant, IndexRecord)>,
-    order: VecDeque<(String, String, String)>,
+    records: HashMap<IndexCacheKey, (tokio::time::Instant, Arc<IndexRecord>)>,
+    order: VecDeque<IndexCacheKey>,
 }
 
 impl IndexRecordCache {
     fn get(
         &self,
-        key: &(String, String, String),
+        key: &(&str, &str, &str),
         now: tokio::time::Instant,
-    ) -> Option<IndexRecord> {
-        self.records
-            .get(key)
-            .filter(|(cached_at, _)| {
-                now.saturating_duration_since(*cached_at) < INDEX_RECORD_CACHE_TTL
-            })
-            .map(|(_, record)| record.clone())
+    ) -> Option<(Arc<IndexRecord>, bool)> {
+        let key_ref: &dyn IndexKeyRef = key;
+        self.records.get(key_ref).and_then(|(cached_at, record)| {
+            let age = now.saturating_duration_since(*cached_at);
+            if age < INDEX_RECORD_CACHE_TTL {
+                Some((record.clone(), age >= INDEX_RECORD_CACHE_TTL / 2))
+            } else {
+                None
+            }
+        })
     }
 
-    fn insert(
-        &mut self,
-        key: (String, String, String),
-        record: IndexRecord,
-        now: tokio::time::Instant,
-    ) {
+    fn insert(&mut self, key: IndexCacheKey, record: Arc<IndexRecord>, now: tokio::time::Instant) {
         if let Some(existing) = self.records.get_mut(&key) {
             *existing = (now, record);
             return;
@@ -110,33 +159,175 @@ impl IndexRecordCache {
         self.records.insert(key, (now, record));
     }
 
-    fn invalidate(&mut self, tenant: &str, bucket: &str, name: &str) -> Option<IndexRecord> {
-        let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
-        let removed = self.records.remove(&key).map(|(_, record)| record);
+    fn invalidate(&mut self, tenant: &str, bucket: &str, name: &str) -> Option<Arc<IndexRecord>> {
+        let key = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &key;
+        let removed = self.records.remove(key_ref).map(|(_, record)| record);
         if removed.is_some() {
-            self.order.retain(|entry| entry != &key);
+            self.order.retain(|entry| entry.parts() != key);
         }
         removed
     }
 
-    fn invalidate_bucket(&mut self, tenant: &str, bucket: &str) -> Vec<IndexRecord> {
+    fn invalidate_bucket(&mut self, tenant: &str, bucket: &str) -> Vec<Arc<IndexRecord>> {
         let mut removed = Vec::new();
-        self.records.retain(|(t, b, _), (_, record)| {
-            if t == tenant && b == bucket {
+        self.records.retain(|key, (_, record)| {
+            if key.0 == tenant && key.1 == bucket {
                 removed.push(record.clone());
                 false
             } else {
                 true
             }
         });
-        self.order.retain(|(t, b, _)| !(t == tenant && b == bucket));
+        self.order
+            .retain(|key| !(key.0 == tenant && key.1 == bucket));
         removed
     }
 
     fn invalidate_tenant(&mut self, tenant: &str) {
-        self.records.retain(|(t, _, _), _| t != tenant);
-        self.order.retain(|(t, _, _)| t != tenant);
+        self.records.retain(|key, _| key.0 != tenant);
+        self.order.retain(|key| key.0 != tenant);
     }
+}
+
+trait GlobalTreeKeyRef {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn GlobalTreeKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn GlobalTreeKeyRef + '_ {}
+
+impl Hash for dyn GlobalTreeKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GlobalTreeKey(String, String);
+
+impl Hash for GlobalTreeKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl GlobalTreeKeyRef for GlobalTreeKey {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl GlobalTreeKeyRef for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn GlobalTreeKeyRef + 'a> for GlobalTreeKey {
+    fn borrow(&self) -> &(dyn GlobalTreeKeyRef + 'a) {
+        self
+    }
+}
+
+#[derive(Default)]
+struct GlobalTreeCache {
+    entries: HashMap<GlobalTreeKey, GlobalTreeCacheValue>,
+}
+
+impl GlobalTreeCache {
+    fn get(
+        &self,
+        key: &(&str, &str),
+        now: tokio::time::Instant,
+    ) -> Option<(Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>, bool)> {
+        let key_ref: &dyn GlobalTreeKeyRef = key;
+        self.entries.get(key_ref).and_then(|(cached_at, tree)| {
+            let age = now.saturating_duration_since(*cached_at);
+            if age < GLOBAL_TREE_CACHE_TTL {
+                Some((tree.clone(), age >= GLOBAL_TREE_CACHE_TTL / 2))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn insert(
+        &mut self,
+        key: GlobalTreeKey,
+        tree: Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
+        now: tokio::time::Instant,
+    ) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = (now, tree);
+            return;
+        }
+        self.entries.retain(|_, (cached_at, _)| {
+            now.saturating_duration_since(*cached_at) < GLOBAL_TREE_CACHE_TTL
+        });
+        while self.entries.len() >= MAX_CACHED_GLOBAL_TREES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (cached_at, _))| *cached_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (now, tree));
+    }
+
+    fn invalidate(&mut self, tenant: &str, logical_index: &str) {
+        let key = (tenant, logical_index);
+        let key_ref: &dyn GlobalTreeKeyRef = &key;
+        self.entries.remove(key_ref);
+    }
+
+    fn invalidate_tenant(&mut self, tenant: &str) {
+        self.entries.retain(|key, _| key.0 != tenant);
+    }
+}
+
+struct BgInflightGuard<K: Eq + Hash> {
+    inflight: Arc<std::sync::Mutex<HashSet<K>>>,
+    key: Option<K>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<K: Eq + Hash> Drop for BgInflightGuard<K> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Ok(mut guard) = self.inflight.lock()
+        {
+            guard.remove(&key);
+        }
+    }
+}
+
+fn acquire_flight_gate<K, Q>(
+    inflight: &std::sync::Mutex<HashMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    key_ref: &Q,
+    make_key: impl FnOnce() -> K,
+) -> Arc<tokio::sync::Mutex<()>>
+where
+    K: Eq + Hash + Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
+{
+    let mut map = inflight.lock().expect("inflight lock");
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(key_ref).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(make_key(), Arc::downgrade(&gate));
+    gate
 }
 
 pub struct ApiConfig {
@@ -157,11 +348,19 @@ pub struct Api {
     pub(super) admission: Option<Arc<crate::admission::LocalAdmission>>,
     pub(super) engine: Arc<Engine>,
     pub(super) catalog: Arc<dyn Catalog>,
-    index_cache: RwLock<IndexRecordCache>,
+    index_cache: Arc<RwLock<IndexRecordCache>>,
+    index_cache_epoch: Arc<AtomicU64>,
+    index_cache_inflight:
+        std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    index_cache_bg_inflight: Arc<std::sync::Mutex<HashSet<IndexCacheKey>>>,
+    index_cache_bg_sem: Arc<Semaphore>,
     pub(super) strong_index_verify_coalescer:
         crate::engine::LinearizableKeyCoalescer<(String, String, String), IndexRecord>,
-    global_tree_cache: std::sync::Mutex<lru::LruCache<(String, String), GlobalTreeCacheValue>>,
+    global_tree_cache: Arc<RwLock<GlobalTreeCache>>,
+    global_tree_epoch: Arc<AtomicU64>,
     global_tree_inflight: GlobalTreeInflightMap,
+    global_tree_bg_inflight: Arc<std::sync::Mutex<HashSet<GlobalTreeKey>>>,
+    global_tree_bg_sem: Arc<Semaphore>,
     pub(super) config: ApiConfig,
     operations: Semaphore,
     writes: write_admission::WriteAdmission,
@@ -570,24 +769,24 @@ impl Api {
 
     /// Evicts tenant-resident index, snapshot, checkpoint, and lexical caches.
     pub fn evict_tenant_cache(&self, tenant: &str) -> usize {
+        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.index_cache
             .write()
             .expect("index cache lock")
             .invalidate_tenant(tenant);
-        {
-            let mut trees = self
-                .global_tree_cache
-                .lock()
-                .expect("global tree cache lock");
-            let keys: Vec<(String, String)> = trees
-                .iter()
-                .filter(|((t, _), _)| t == tenant)
-                .map(|((t, idx), _)| (t.clone(), idx.clone()))
-                .collect();
-            for key in keys {
-                trees.pop(&key);
-            }
-        }
+        self.index_cache_inflight
+            .lock()
+            .expect("index cache inflight lock")
+            .retain(|k, _| k.0 != tenant);
+        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+        self.global_tree_cache
+            .write()
+            .expect("global tree cache lock")
+            .invalidate_tenant(tenant);
+        self.global_tree_inflight
+            .lock()
+            .expect("global tree inflight lock")
+            .retain(|k, _| k.0 != tenant);
         self.engine.evict_tenant_cache(tenant)
     }
     pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
@@ -641,13 +840,17 @@ impl Api {
             admission: None,
             writer_routes: None,
             catalog,
-            index_cache: RwLock::default(),
+            index_cache: Arc::default(),
+            index_cache_epoch: Arc::new(AtomicU64::new(0)),
+            index_cache_inflight: std::sync::Mutex::default(),
+            index_cache_bg_inflight: Arc::default(),
+            index_cache_bg_sem: Arc::new(Semaphore::new(BG_REFRESH_CONCURRENCY)),
             strong_index_verify_coalescer: crate::engine::LinearizableKeyCoalescer::default(),
-            global_tree_cache: std::sync::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(MAX_CACHED_GLOBAL_TREES)
-                    .expect("global tree cache capacity is positive"),
-            )),
+            global_tree_cache: Arc::default(),
+            global_tree_epoch: Arc::new(AtomicU64::new(0)),
             global_tree_inflight: std::sync::Mutex::default(),
+            global_tree_bg_inflight: Arc::default(),
+            global_tree_bg_sem: Arc::new(Semaphore::new(BG_REFRESH_CONCURRENCY)),
             config,
             operations: Semaphore::new(http::DEFAULT_REQUESTS),
             writes: write_admission::WriteAdmission::default(),
@@ -970,28 +1173,158 @@ impl Api {
             retry_after_ms: None,
         }
     }
+    fn maybe_spawn_index_refresh(&self, tenant: &str, bucket: &str, name: &str) {
+        let Ok(permit) = self.index_cache_bg_sem.clone().try_acquire_owned() else {
+            return;
+        };
+        let key_ref = (tenant, bucket, name);
+        let key = {
+            let mut inflight = self
+                .index_cache_bg_inflight
+                .lock()
+                .expect("index cache bg inflight lock");
+            if inflight.contains(&key_ref as &dyn IndexKeyRef) {
+                return;
+            }
+            let key = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
+            inflight.insert(key.clone());
+            key
+        };
+        let epoch = self.index_cache_epoch.load(Ordering::Acquire);
+        let catalog = self.catalog.clone();
+        let engine = self.engine.clone();
+        let cache = self.index_cache.clone();
+        let cache_epoch = self.index_cache_epoch.clone();
+        let bg_inflight = self.index_cache_bg_inflight.clone();
+        let global_tree_cache = self.global_tree_cache.clone();
+        let global_tree_epoch = self.global_tree_epoch.clone();
+        tokio::spawn(async move {
+            let _guard = BgInflightGuard {
+                inflight: bg_inflight,
+                key: Some(key.clone()),
+                _permit: permit,
+            };
+            if cache_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            match catalog.get_index(&key.0, &key.1, &key.2).await {
+                Ok(fresh) => {
+                    let fresh = Arc::new(fresh);
+                    let stale_to_evict = {
+                        let mut guard = cache.write().expect("index cache lock");
+                        if cache_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        let stale = guard
+                            .records
+                            .get(&key)
+                            .filter(|(_, existing)| {
+                                existing.id != fresh.id || existing.shard_ids != fresh.shard_ids
+                            })
+                            .map(|(_, existing)| existing.clone());
+                        if stale.is_some() {
+                            let prev = cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            if prev == epoch {
+                                guard.insert(key, fresh, tokio::time::Instant::now());
+                            } else {
+                                guard.invalidate(&key.0, &key.1, &key.2);
+                            }
+                        } else {
+                            guard.insert(key, fresh, tokio::time::Instant::now());
+                        }
+                        stale
+                    };
+                    if let Some(stale) = stale_to_evict {
+                        global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+                        {
+                            let mut trees =
+                                global_tree_cache.write().expect("global tree cache lock");
+                            trees.invalidate(&stale.id.tenant, &stale.id.index);
+                            for shard_id in stale.effective_shards() {
+                                trees.invalidate(&shard_id.tenant, &shard_id.index);
+                            }
+                        }
+                        for shard_id in stale.effective_shards() {
+                            engine.evict_index_cache(shard_id);
+                        }
+                    }
+                }
+                Err(CatalogError::NotFound | CatalogError::Conflict) => {
+                    let stale_to_evict = {
+                        let mut guard = cache.write().expect("index cache lock");
+                        if cache_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        cache_epoch.fetch_add(1, Ordering::AcqRel);
+                        guard.invalidate(&key.0, &key.1, &key.2)
+                    };
+                    if let Some(stale) = stale_to_evict {
+                        global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+                        {
+                            let mut trees =
+                                global_tree_cache.write().expect("global tree cache lock");
+                            trees.invalidate(&stale.id.tenant, &stale.id.index);
+                            for shard_id in stale.effective_shards() {
+                                trees.invalidate(&shard_id.tenant, &shard_id.index);
+                            }
+                        }
+                        for shard_id in stale.effective_shards() {
+                            engine.evict_index_cache(shard_id);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
     pub(super) async fn lookup_read_index_with_hit(
         &self,
         tenant: &str,
         bucket: &str,
         name: &str,
-    ) -> ApiResult<(IndexRecord, bool)> {
-        let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
+    ) -> ApiResult<(Arc<IndexRecord>, bool)> {
         let now = tokio::time::Instant::now();
-        if let Some(cached) = self
-            .index_cache
-            .read()
-            .expect("index cache lock")
-            .get(&key, now)
-        {
-            return Ok((cached, true));
+        let key_ref = (tenant, bucket, name);
+        let hit = {
+            let guard = self.index_cache.read().expect("index cache lock");
+            guard.get(&key_ref, now)
+        };
+        if let Some((record, should_soft_refresh)) = hit {
+            if should_soft_refresh {
+                self.maybe_spawn_index_refresh(tenant, bucket, name);
+            }
+            return Ok((record, true));
         }
-        let record = self.catalog.get_index(tenant, bucket, name).await?;
-        self.index_cache.write().expect("index cache lock").insert(
-            key,
-            record.clone(),
-            tokio::time::Instant::now(),
+        let flight = acquire_flight_gate(
+            &self.index_cache_inflight,
+            &key_ref as &dyn IndexKeyRef,
+            || IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
         );
+        let _flight_guard = flight.lock().await;
+        let now = tokio::time::Instant::now();
+        let recheck = {
+            let guard = self.index_cache.read().expect("index cache lock");
+            guard.get(&key_ref, now)
+        };
+        if let Some((record, should_soft_refresh)) = recheck {
+            if should_soft_refresh {
+                self.maybe_spawn_index_refresh(tenant, bucket, name);
+            }
+            return Ok((record, true));
+        }
+        let epoch = self.index_cache_epoch.load(Ordering::Acquire);
+        let record = Arc::new(self.catalog.get_index(tenant, bucket, name).await?);
+        {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            if self.index_cache_epoch.load(Ordering::Acquire) == epoch {
+                guard.insert(
+                    IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
+                    record.clone(),
+                    tokio::time::Instant::now(),
+                );
+            }
+        }
         Ok((record, false))
     }
 
@@ -1001,9 +1334,10 @@ impl Api {
         bucket: &str,
         name: &str,
         stale: &IndexRecord,
-    ) -> ApiResult<(IndexRecord, bool)> {
+    ) -> ApiResult<(Arc<IndexRecord>, bool)> {
+        let epoch = self.index_cache_epoch.load(Ordering::Acquire);
         let fresh = match self.catalog.get_index(tenant, bucket, name).await {
-            Ok(fresh) => fresh,
+            Ok(fresh) => Arc::new(fresh),
             Err(error @ (CatalogError::NotFound | CatalogError::Conflict)) => {
                 self.invalidate_cached_index(tenant, bucket, name);
                 self.invalidate_cached_global_tree(tenant, &stale.id.index);
@@ -1017,18 +1351,40 @@ impl Api {
         };
         let changed = fresh.id != stale.id || fresh.shard_ids != stale.shard_ids;
         if changed {
-            self.invalidate_cached_index(tenant, bucket, name);
             self.invalidate_cached_global_tree(tenant, &stale.id.index);
             for shard_id in stale.effective_shards() {
                 self.invalidate_cached_global_tree(tenant, &shard_id.index);
                 self.engine.evict_index_cache(shard_id);
             }
+            let key_ref = (tenant, bucket, name);
+            self.index_cache_inflight
+                .lock()
+                .expect("index cache inflight lock")
+                .remove(&key_ref as &dyn IndexKeyRef);
+            let prev_epoch = self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            let expected_epoch = epoch.wrapping_add(1);
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            if prev_epoch == epoch
+                && self.index_cache_epoch.load(Ordering::Acquire) == expected_epoch
+            {
+                guard.insert(
+                    IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
+                    fresh.clone(),
+                    tokio::time::Instant::now(),
+                );
+            } else {
+                guard.invalidate(tenant, bucket, name);
+            }
+        } else {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            if self.index_cache_epoch.load(Ordering::Acquire) == epoch {
+                guard.insert(
+                    IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
+                    fresh.clone(),
+                    tokio::time::Instant::now(),
+                );
+            }
         }
-        self.index_cache.write().expect("index cache lock").insert(
-            (tenant.to_owned(), bucket.to_owned(), name.to_owned()),
-            fresh.clone(),
-            tokio::time::Instant::now(),
-        );
         Ok((fresh, changed))
     }
 
@@ -1037,76 +1393,103 @@ impl Api {
         tenant: &str,
         bucket: &str,
         name: &str,
-    ) -> ApiResult<IndexRecord> {
+    ) -> ApiResult<Arc<IndexRecord>> {
         self.lookup_read_index_with_hit(tenant, bucket, name)
             .await
             .map(|(record, _)| record)
     }
 
     pub(super) fn invalidate_cached_index(&self, tenant: &str, bucket: &str, name: &str) {
+        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
         let removed = self
             .index_cache
             .write()
             .expect("index cache lock")
             .invalidate(tenant, bucket, name);
+        let key = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &key;
+        self.index_cache_inflight
+            .lock()
+            .expect("index cache inflight lock")
+            .remove(key_ref);
+        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(record) = removed {
             self.invalidate_cached_global_tree(tenant, &record.id.index);
         }
     }
 
     pub(super) fn invalidate_cached_bucket(&self, tenant: &str, bucket: &str) {
+        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
         let removed = self
             .index_cache
             .write()
             .expect("index cache lock")
             .invalidate_bucket(tenant, bucket);
+        self.index_cache_inflight
+            .lock()
+            .expect("index cache inflight lock")
+            .retain(|k, _| !(k.0 == tenant && k.1 == bucket));
+        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
         for record in removed {
             self.invalidate_cached_global_tree(tenant, &record.id.index);
         }
     }
 
     pub(super) fn invalidate_cached_global_tree(&self, tenant: &str, logical_index: &str) {
-        let key = (tenant.to_owned(), logical_index.to_owned());
+        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
         self.global_tree_cache
-            .lock()
+            .write()
             .expect("global tree cache lock")
-            .pop(&key);
+            .invalidate(tenant, logical_index);
+        let key = (tenant, logical_index);
+        let key_ref: &dyn GlobalTreeKeyRef = &key;
         self.global_tree_inflight
             .lock()
             .expect("global tree inflight lock")
-            .remove(&key);
+            .remove(key_ref);
     }
 
-    fn global_tree_cache_get(
-        &self,
-        key: &(String, String),
-    ) -> Option<Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>> {
-        let now = tokio::time::Instant::now();
-        let mut guard = self
-            .global_tree_cache
-            .lock()
-            .expect("global tree cache lock");
-        if let Some((cached_at, tree)) = guard.get(key) {
-            if now.saturating_duration_since(*cached_at) < GLOBAL_TREE_CACHE_TTL {
-                return Some(tree.clone());
+    fn maybe_spawn_global_tree_refresh(&self, tenant: &str, logical_index: &str) {
+        let Ok(permit) = self.global_tree_bg_sem.clone().try_acquire_owned() else {
+            return;
+        };
+        let key_ref = (tenant, logical_index);
+        let key = {
+            let mut inflight = self
+                .global_tree_bg_inflight
+                .lock()
+                .expect("global tree bg inflight lock");
+            if inflight.contains(&key_ref as &dyn GlobalTreeKeyRef) {
+                return;
             }
-            guard.pop(key);
-        }
-        None
-    }
-
-    fn acquire_global_tree_flight(&self, key: &(String, String)) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self
-            .global_tree_inflight
-            .lock()
-            .expect("global tree inflight lock");
-        map.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(key.clone(), Arc::downgrade(&gate));
-        gate
+            let key = GlobalTreeKey(tenant.to_owned(), logical_index.to_owned());
+            inflight.insert(key.clone());
+            key
+        };
+        let epoch = self.global_tree_epoch.load(Ordering::Acquire);
+        let engine = self.engine.clone();
+        let cache = self.global_tree_cache.clone();
+        let cache_epoch = self.global_tree_epoch.clone();
+        let bg_inflight = self.global_tree_bg_inflight.clone();
+        tokio::spawn(async move {
+            let _guard = BgInflightGuard {
+                inflight: bg_inflight,
+                key: Some(key.clone()),
+                _permit: permit,
+            };
+            if cache_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            if let Ok(loaded) =
+                crate::checkpoint::load_global_read_tree(engine.blobs(), &key.0, &key.1).await
+            {
+                let loaded = loaded.map(Arc::new);
+                let mut guard = cache.write().expect("global tree cache lock");
+                if cache_epoch.load(Ordering::Acquire) == epoch {
+                    guard.insert(key, loaded, tokio::time::Instant::now());
+                }
+            }
+        });
     }
 
     pub(super) async fn load_cached_global_tree(
@@ -1114,24 +1497,59 @@ impl Api {
         tenant: &str,
         logical_index: &str,
     ) -> crate::Result<Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>> {
-        let key = (tenant.to_owned(), logical_index.to_owned());
-        if let Some(hit) = self.global_tree_cache_get(&key) {
-            return Ok(hit);
+        let now = tokio::time::Instant::now();
+        let key_ref = (tenant, logical_index);
+        let hit = {
+            let guard = self
+                .global_tree_cache
+                .read()
+                .expect("global tree cache lock");
+            guard.get(&key_ref, now)
+        };
+        if let Some((tree, should_soft_refresh)) = hit {
+            if should_soft_refresh {
+                self.maybe_spawn_global_tree_refresh(tenant, logical_index);
+            }
+            return Ok(tree);
         }
-        let flight = self.acquire_global_tree_flight(&key);
+        let flight = acquire_flight_gate(
+            &self.global_tree_inflight,
+            &key_ref as &dyn GlobalTreeKeyRef,
+            || GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()),
+        );
         let _flight_guard = flight.lock().await;
-        if let Some(hit) = self.global_tree_cache_get(&key) {
-            return Ok(hit);
+        let now = tokio::time::Instant::now();
+        let recheck = {
+            let guard = self
+                .global_tree_cache
+                .read()
+                .expect("global tree cache lock");
+            guard.get(&key_ref, now)
+        };
+        if let Some((tree, should_soft_refresh)) = recheck {
+            if should_soft_refresh {
+                self.maybe_spawn_global_tree_refresh(tenant, logical_index);
+            }
+            return Ok(tree);
         }
+        let epoch = self.global_tree_epoch.load(Ordering::Acquire);
         let loaded =
             crate::checkpoint::load_global_read_tree(self.engine.blobs(), tenant, logical_index)
                 .await?
                 .map(Arc::new);
-        let mut guard = self
-            .global_tree_cache
-            .lock()
-            .expect("global tree cache lock");
-        guard.put(key, (tokio::time::Instant::now(), loaded.clone()));
+        {
+            let mut guard = self
+                .global_tree_cache
+                .write()
+                .expect("global tree cache lock");
+            if self.global_tree_epoch.load(Ordering::Acquire) == epoch {
+                guard.insert(
+                    GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()),
+                    loaded.clone(),
+                    tokio::time::Instant::now(),
+                );
+            }
+        }
         Ok(loaded)
     }
 
@@ -1738,5 +2156,376 @@ mod query_capacity_tests {
             !hit3,
             "cached IndexRecord must expire after INDEX_RECORD_CACHE_TTL"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn index_record_cache_shares_arc_coalesces_misses_and_soft_refreshes_with_epoch_fencing()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::sync::oneshot;
+
+        type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+        struct CountingCatalog {
+            inner: crate::catalog::MemoryCatalog,
+            get_calls: AtomicUsize,
+            pending_gate: std::sync::Mutex<Option<Gate>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Catalog for CountingCatalog {
+            async fn create_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.create_bucket(tenant, name).await
+            }
+
+            async fn get_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.get_bucket(tenant, name).await
+            }
+
+            async fn list_buckets(
+                &self,
+                tenant: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+            {
+                self.inner.list_buckets(tenant, request).await
+            }
+
+            async fn create_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                self.inner.create_index(tenant, bucket, name, schema).await
+            }
+
+            async fn get_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                self.get_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let gate = self.pending_gate.lock().unwrap().take();
+                if let Some((entered_tx, release_rx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+                self.inner.get_index(tenant, bucket, name).await
+            }
+
+            async fn list_indexes(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+                self.inner.list_indexes(tenant, bucket, request).await
+            }
+        }
+
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let inner = crate::catalog::MemoryCatalog::new(metadata.clone());
+        let catalog = Arc::new(CountingCatalog {
+            inner,
+            get_calls: AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "index-swr-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        catalog
+            .create_bucket("tenant-swr", "bucket-a")
+            .await
+            .unwrap();
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        catalog
+            .create_index("tenant-swr", "bucket-a", "idx-1", &schema)
+            .await
+            .unwrap();
+
+        // 16 concurrent cold lookups coalesce to 1 catalog GET and share one Arc.
+        let futs =
+            (0..16).map(|_| api.lookup_read_index_with_hit("tenant-swr", "bucket-a", "idx-1"));
+        let results = futures::future::try_join_all(futs).await.unwrap();
+        assert_eq!(catalog.get_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(results.iter().filter(|(_, hit)| !*hit).count(), 1);
+        let first_arc = results[0].0.clone();
+        assert!(results.iter().all(|(rec, _)| Arc::ptr_eq(rec, &first_arc)));
+
+        // Direct hit shares the exact same Arc without hitting the catalog.
+        let (hit_arc, hit) = api
+            .lookup_read_index_with_hit("tenant-swr", "bucket-a", "idx-1")
+            .await
+            .unwrap();
+        assert!(hit);
+        assert!(Arc::ptr_eq(&hit_arc, &first_arc));
+        assert_eq!(catalog.get_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Past TTL / 2, hit serves stale Arc immediately and spawns 1 background SWR refresh.
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2 + Duration::from_secs(1)).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let (swr_arc, swr_hit) = api
+            .lookup_read_index_with_hit("tenant-swr", "bucket-a", "idx-1")
+            .await
+            .unwrap();
+        assert!(swr_hit);
+        assert!(Arc::ptr_eq(&swr_arc, &first_arc));
+        entered_rx.await.unwrap();
+        let _ = release_tx.send(());
+        while !api.index_cache_bg_inflight.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(catalog.get_calls.load(AtomicOrdering::SeqCst), 2);
+
+        let (refreshed_arc, refreshed_hit) = api
+            .lookup_read_index_with_hit("tenant-swr", "bucket-a", "idx-1")
+            .await
+            .unwrap();
+        assert!(refreshed_hit);
+        assert!(!Arc::ptr_eq(&refreshed_arc, &swr_arc));
+        assert_eq!(catalog.get_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Invalidation while background SWR is in-flight fences out the stale write.
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2 + Duration::from_secs(1)).await;
+        let (entered_tx2, entered_rx2) = oneshot::channel();
+        let (release_tx2, release_rx2) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((entered_tx2, release_rx2));
+        let (stale_arc, stale_hit) = api
+            .lookup_read_index_with_hit("tenant-swr", "bucket-a", "idx-1")
+            .await
+            .unwrap();
+        assert!(stale_hit);
+        assert!(Arc::ptr_eq(&stale_arc, &refreshed_arc));
+        entered_rx2.await.unwrap();
+        api.invalidate_cached_index("tenant-swr", "bucket-a", "idx-1");
+        let _ = release_tx2.send(());
+        while !api.index_cache_bg_inflight.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(catalog.get_calls.load(AtomicOrdering::SeqCst), 3);
+
+        let (post_inv_arc, post_inv_hit) = api
+            .lookup_read_index_with_hit("tenant-swr", "bucket-a", "idx-1")
+            .await
+            .unwrap();
+        assert!(!post_inv_hit);
+        assert!(!Arc::ptr_eq(&post_inv_arc, &stale_arc));
+        assert_eq!(catalog.get_calls.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_tree_cache_rwlock_soft_refreshes_and_respects_invalidation_epoch() {
+        use object_store::{ObjectStore, path::Path};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::sync::oneshot;
+
+        type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+        #[derive(Debug)]
+        struct GatedObjectStore {
+            inner: Arc<object_store::memory::InMemory>,
+            head_gets: AtomicUsize,
+            pending_gate: std::sync::Mutex<Option<Gate>>,
+        }
+
+        impl fmt::Display for GatedObjectStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("GatedObjectStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for GatedObjectStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if location.as_ref().ends_with("/head") {
+                    self.head_gets.fetch_add(1, AtomicOrdering::SeqCst);
+                    let gate = self.pending_gate.lock().unwrap().take();
+                    if let Some((entered_tx, release_rx)) = gate {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let backing = Arc::new(GatedObjectStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            head_gets: AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+        });
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(backing.clone()));
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "gt-swr-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+
+        assert!(
+            api.load_cached_global_tree("tenant-gt", "idx-gt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 1);
+
+        // Warm hit before TTL/2 triggers no background refresh.
+        assert!(
+            api.load_cached_global_tree("tenant-gt", "idx-gt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 1);
+
+        // Past TTL/2, hit returns immediately and spawns 1 background SWR load.
+        tokio::time::advance(GLOBAL_TREE_CACHE_TTL / 2 + Duration::from_secs(1)).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *backing.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        assert!(
+            api.load_cached_global_tree("tenant-gt", "idx-gt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        entered_rx.await.unwrap();
+        let _ = release_tx.send(());
+        while !api.global_tree_bg_inflight.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 2);
+
+        // SWR updated cached_at, so advancing just below TTL/2 from refresh remains a warm hit.
+        tokio::time::advance(GLOBAL_TREE_CACHE_TTL / 2 - Duration::from_secs(2)).await;
+        assert!(
+            api.load_cached_global_tree("tenant-gt", "idx-gt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 2);
+
+        // Invalidation while background SWR is in-flight fences out the stale write.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let (entered_tx2, entered_rx2) = oneshot::channel();
+        let (release_tx2, release_rx2) = oneshot::channel();
+        *backing.pending_gate.lock().unwrap() = Some((entered_tx2, release_rx2));
+        assert!(
+            api.load_cached_global_tree("tenant-gt", "idx-gt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        entered_rx2.await.unwrap();
+        api.invalidate_cached_global_tree("tenant-gt", "idx-gt");
+        let _ = release_tx2.send(());
+        while !api.global_tree_bg_inflight.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 3);
+
+        // Next lookup misses because the fenced SWR did not repopulate the cache.
+        assert!(
+            api.load_cached_global_tree("tenant-gt", "idx-gt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 4);
     }
 }

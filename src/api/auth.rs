@@ -826,10 +826,9 @@ impl SigV4Verifier {
         if headers.len() > MAX_HEADERS {
             return Err(AuthError::TooLarge);
         }
-        let canonical = canonical_headers(headers)?;
-        let authorization = canonical
-            .get("authorization")
-            .ok_or(AuthError::Unauthenticated)?;
+        let authorization = Zeroizing::new(
+            validate_and_extract_authorization(headers)?.ok_or(AuthError::Unauthenticated)?,
+        );
         if authorization.len() < 7 || !authorization[..7].eq_ignore_ascii_case("bearer ") {
             return Err(AuthError::Unauthenticated);
         }
@@ -1358,6 +1357,48 @@ fn header_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
+fn validate_and_extract_authorization(
+    input: &[(String, String)],
+) -> Result<Option<String>, AuthError> {
+    let mut size = 0usize;
+    let mut auth_raw: Option<&str> = None;
+    for (i, (name, value)) in input.iter().enumerate() {
+        size = size
+            .checked_add(name.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .ok_or(AuthError::TooLarge)?;
+        if size > MAX_HEADER_BYTES || value.len() > 4096 {
+            return Err(AuthError::TooLarge);
+        }
+        if !header_name(name)
+            || value
+                .bytes()
+                .any(|b| !(32..=126).contains(&b) && b != b'\t')
+        {
+            return Err(AuthError::Malformed);
+        }
+        if input[..i]
+            .iter()
+            .any(|(prev, _)| prev.eq_ignore_ascii_case(name))
+        {
+            return Err(AuthError::Malformed);
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            auth_raw = Some(value.as_str());
+        }
+    }
+    let Some(raw) = auth_raw else {
+        return Ok(None);
+    };
+    let mut canonical = String::with_capacity(raw.len());
+    for part in raw.split_ascii_whitespace() {
+        if !canonical.is_empty() {
+            canonical.push(' ');
+        }
+        canonical.push_str(part);
+    }
+    Ok(Some(canonical))
+}
 fn canonical_headers(input: &[(String, String)]) -> Result<BTreeMap<String, String>, AuthError> {
     let mut size = 0usize;
     let mut result = BTreeMap::new();
@@ -1623,3 +1664,138 @@ fn parse_native_canonical_target(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bearer_header_tests {
+    use super::*;
+
+    #[test]
+    fn verify_native_bearer_header_validation_matches_canonical_headers() {
+        let token = "s3s_live_kid1_secretvalue123456";
+        let verifier = SigV4Verifier::for_directory("us-west-2".into())
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "kid1".into(),
+                token.into(),
+                "tenant-a".into(),
+            )])
+            .unwrap();
+
+        type HeaderCase<'a> = (&'a str, Vec<(String, String)>, Result<(), AuthError>);
+        let cases: Vec<HeaderCase<'_>> = vec![
+            (
+                "mixed_case_and_whitespace",
+                vec![
+                    ("Host".into(), "localhost".into()),
+                    ("AuThOrIzAtIoN".into(), format!("  \t bearer   {token} \t ")),
+                ],
+                Ok(()),
+            ),
+            (
+                "missing_authorization",
+                vec![("Host".into(), "localhost".into())],
+                Err(AuthError::Unauthenticated),
+            ),
+            (
+                "duplicate_case_insensitive_other_header",
+                vec![
+                    ("X-Custom".into(), "one".into()),
+                    ("x-custom".into(), "two".into()),
+                    ("Authorization".into(), format!("Bearer {token}")),
+                ],
+                Err(AuthError::Malformed),
+            ),
+            (
+                "duplicate_case_insensitive_authorization",
+                vec![
+                    ("Authorization".into(), format!("Bearer {token}")),
+                    ("authorization".into(), format!("Bearer {token}")),
+                ],
+                Err(AuthError::Malformed),
+            ),
+            (
+                "control_char_in_value",
+                vec![
+                    ("X-Bad".into(), "ok\x01nope".into()),
+                    ("Authorization".into(), format!("Bearer {token}")),
+                ],
+                Err(AuthError::Malformed),
+            ),
+            (
+                "invalid_header_name",
+                vec![
+                    ("bad header".into(), "val".into()),
+                    ("Authorization".into(), format!("Bearer {token}")),
+                ],
+                Err(AuthError::Malformed),
+            ),
+            (
+                "oversized_single_value",
+                vec![
+                    ("X-Big".into(), "a".repeat(4097)),
+                    ("Authorization".into(), format!("Bearer {token}")),
+                ],
+                Err(AuthError::TooLarge),
+            ),
+            (
+                "oversized_total_headers",
+                vec![
+                    ("X-1".into(), "a".repeat(4096)),
+                    ("X-2".into(), "b".repeat(4096)),
+                    ("X-3".into(), "c".repeat(4096)),
+                    ("X-4".into(), "d".repeat(4096)),
+                    ("Authorization".into(), format!("Bearer {token}")),
+                ],
+                Err(AuthError::TooLarge),
+            ),
+            (
+                "duplicate_before_oversized_preserves_malformed_order",
+                vec![
+                    ("X-Dup".into(), "a".into()),
+                    ("x-dup".into(), "b".into()),
+                    ("X-Big".into(), "c".repeat(4097)),
+                ],
+                Err(AuthError::Malformed),
+            ),
+            (
+                "oversized_before_duplicate_preserves_too_large_order",
+                vec![
+                    ("X-Big".into(), "c".repeat(4097)),
+                    ("X-Dup".into(), "a".into()),
+                    ("x-dup".into(), "b".into()),
+                ],
+                Err(AuthError::TooLarge),
+            ),
+        ];
+
+        for (name, headers, expected) in &cases {
+            let expected_canonical =
+                canonical_headers(headers).map(|m| m.get("authorization").cloned());
+            let actual = validate_and_extract_authorization(headers);
+            assert_eq!(actual, expected_canonical, "case {name}: canonical parity");
+
+            let verified = verifier.verify_native_bearer_at(headers, 1_700_000_000);
+            match expected {
+                Ok(()) => {
+                    let auth = verified.unwrap_or_else(|e| panic!("case {name} failed: {e:?}"));
+                    assert_eq!(auth.tenant, "tenant-a", "case {name}");
+                    assert_eq!(auth.access_key, "kid1", "case {name}");
+                }
+                Err(err) => {
+                    assert_eq!(verified.err(), Some(*err), "case {name}: verify error");
+                }
+            }
+        }
+
+        // Also verify MAX_HEADERS limit parity.
+        let too_many: Vec<(String, String)> = (0..=MAX_HEADERS)
+            .map(|i| (format!("X-H-{i}"), "v".into()))
+            .collect();
+        assert_eq!(
+            verifier
+                .verify_native_bearer_at(&too_many, 1_700_000_000)
+                .err(),
+            Some(AuthError::TooLarge)
+        );
+    }
+}

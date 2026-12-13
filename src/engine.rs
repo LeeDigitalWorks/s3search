@@ -11,9 +11,9 @@ use crate::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use snapshots::{EventualSnapshotFlights, LinearizableCoalescer};
+use snapshots::{EventualSnapshotCache, EventualSnapshotFlights, LinearizableCoalescer};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -38,6 +38,7 @@ pub const DEFAULT_EVENTUAL_MAX_STALENESS_MS: u64 = 2_000;
 pub const MIN_EVENTUAL_MAX_STALENESS_MS: u64 = 100;
 pub const MAX_EVENTUAL_MAX_STALENESS_MS: u64 = 30_000;
 const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 2048;
+const EVENTUAL_SNAPSHOT_BG_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistency {
@@ -211,9 +212,10 @@ pub struct Engine {
     bounded_wal_retirement: bool,
     delegated_maintenance: std::collections::BTreeSet<IndexId>,
     checkpoint_cache: Option<query::snapshot::SnapshotCache>,
-    eventual_snapshot_cache:
-        std::sync::Mutex<lru::LruCache<IndexId, (std::time::Instant, Snapshot)>>,
+    eventual_snapshot_cache: Arc<std::sync::RwLock<EventualSnapshotCache>>,
     eventual_snapshot_flights: EventualSnapshotFlights,
+    eventual_snapshot_bg_inflight: Arc<std::sync::Mutex<HashSet<IndexId>>>,
+    eventual_snapshot_bg_sem: Arc<Semaphore>,
     strong_snapshot_coalescer: LinearizableCoalescer<Snapshot>,
     strong_open_coalescer: LinearizableCoalescer<bool>,
     wal_debt_first_seen: std::sync::Mutex<lru::LruCache<IndexId, (u64, tokio::time::Instant)>>,
@@ -336,11 +338,10 @@ impl Engine {
             bounded_wal_retirement: false,
             delegated_maintenance: Default::default(),
             checkpoint_cache: None,
-            eventual_snapshot_cache: std::sync::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
-                    .expect("eventual snapshot cache entry cap must be non-zero"),
-            )),
+            eventual_snapshot_cache: Arc::new(std::sync::RwLock::new(EventualSnapshotCache::new())),
             eventual_snapshot_flights: std::sync::Mutex::new(HashMap::new()),
+            eventual_snapshot_bg_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            eventual_snapshot_bg_sem: Arc::new(Semaphore::new(EVENTUAL_SNAPSHOT_BG_CONCURRENCY)),
             strong_snapshot_coalescer: LinearizableCoalescer::default(),
             strong_open_coalescer: LinearizableCoalescer::default(),
             wal_debt_first_seen: std::sync::Mutex::new(lru::LruCache::new(

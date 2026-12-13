@@ -1870,7 +1870,7 @@ impl NativeApi {
         &self,
         tenant: &str,
         namespace: &NamespaceRef,
-    ) -> Result<(IndexRecord, bool)> {
+    ) -> Result<(Arc<IndexRecord>, bool)> {
         self.api
             .lookup_read_index_with_hit(tenant, &namespace.namespace, &namespace.index)
             .await
@@ -1882,7 +1882,7 @@ impl NativeApi {
         tenant: &str,
         namespace: &NamespaceRef,
         stale: &IndexRecord,
-    ) -> Result<(IndexRecord, bool)> {
+    ) -> Result<(Arc<IndexRecord>, bool)> {
         self.api
             .refresh_cached_read_index(tenant, &namespace.namespace, &namespace.index, stale)
             .await

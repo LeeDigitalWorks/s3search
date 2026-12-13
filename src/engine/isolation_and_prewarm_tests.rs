@@ -259,63 +259,161 @@ async fn prewarm_uses_background_cpu_and_indexing_visit_io_owner_and_cancels_on_
     assert_eq!(bg_publish_engine.prewarm_tracker.active_count(), 0);
 }
 
+struct EventualCoalesceMetadata {
+    inner: crate::metadata::memory::MemoryMetadata,
+    snapshot_calls: std::sync::atomic::AtomicUsize,
+    pause_snapshot: std::sync::atomic::AtomicBool,
+    forced_cursor: std::sync::atomic::AtomicU64,
+    snapshot_release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Metadata for EventualCoalesceMetadata {
+    async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
+        self.inner.create_index(id, schema).await
+    }
+
+    async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
+        self.inner.schema(id).await
+    }
+
+    async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
+        self.inner.claim_writer(id, owner).await
+    }
+
+    async fn lookup_request(
+        &self,
+        id: &IndexId,
+        request_id: &str,
+        digest: &str,
+    ) -> Result<Option<CommitToken>> {
+        self.inner.lookup_request(id, request_id, digest).await
+    }
+
+    async fn commit(&self, request: crate::metadata::CommitRequest<'_>) -> Result<CommitToken> {
+        self.inner.commit(request).await
+    }
+
+    async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+        use std::sync::atomic::Ordering;
+        self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        while self.pause_snapshot.load(Ordering::SeqCst) {
+            let released = self.snapshot_release.notified();
+            if !self.pause_snapshot.load(Ordering::SeqCst) {
+                break;
+            }
+            released.await;
+        }
+        let mut snap = self.inner.snapshot(id).await?;
+        let forced = self.forced_cursor.load(Ordering::SeqCst);
+        if forced != u64::MAX {
+            snap.cursor = forced;
+        }
+        Ok(snap)
+    }
+}
+
+async fn wait_within_deadline(label: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn setup_eventual_swr_engine(
+    index_name: &str,
+) -> (
+    Arc<EventualCoalesceMetadata>,
+    Arc<Engine>,
+    Principal,
+    WriterToken,
+    IndexId,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+    use tokio::sync::Notify;
+
+    let metadata = Arc::new(EventualCoalesceMetadata {
+        inner: crate::metadata::memory::MemoryMetadata::new(),
+        snapshot_calls: AtomicUsize::new(0),
+        pause_snapshot: AtomicBool::new(false),
+        forced_cursor: AtomicU64::new(u64::MAX),
+        snapshot_release: Notify::new(),
+    });
+    let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let engine = Arc::new(
+        Engine::with_limits(
+            metadata.clone(),
+            blobs,
+            EngineLimits {
+                operations: 32,
+                ..EngineLimits::default()
+            },
+        )
+        .unwrap()
+        .with_checkpoint_cache(4 * 1024 * 1024),
+    );
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: index_name.into(),
+    };
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+    engine.create_index(&principal, &id, &schema).await.unwrap();
+    let writer = engine
+        .claim_writer(&principal, &id, "writer")
+        .await
+        .unwrap();
+    upsert_single_doc(&engine, &principal, &id, &writer, "put-1", "doc-1").await;
+    (metadata, engine, principal, writer, id)
+}
+
+async fn upsert_single_doc(
+    engine: &Engine,
+    principal: &Principal,
+    id: &IndexId,
+    writer: &WriterToken,
+    request_id: &str,
+    doc_key: &str,
+) {
+    engine
+        .apply(
+            principal,
+            id,
+            writer,
+            request_id,
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: doc_key.into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+fn backdate_eventual_cache(engine: &Engine, id: &IndexId, age: Duration) {
+    let mut cache = engine.eventual_snapshot_cache.write().unwrap();
+    let (_, existing) = cache.peek(id).unwrap().clone();
+    cache.put(id.clone(), (std::time::Instant::now() - age, existing));
+}
+
 #[tokio::test]
 async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_monotonic_cursor() {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Notify;
-
-    struct EventualCoalesceMetadata {
-        inner: crate::metadata::memory::MemoryMetadata,
-        snapshot_calls: AtomicUsize,
-        pause_snapshot: AtomicBool,
-        forced_cursor: AtomicU64,
-        snapshot_release: Notify,
-    }
-
-    #[async_trait::async_trait]
-    impl Metadata for EventualCoalesceMetadata {
-        async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
-            self.inner.create_index(id, schema).await
-        }
-
-        async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
-            self.inner.schema(id).await
-        }
-
-        async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
-            self.inner.claim_writer(id, owner).await
-        }
-
-        async fn lookup_request(
-            &self,
-            id: &IndexId,
-            request_id: &str,
-            digest: &str,
-        ) -> Result<Option<CommitToken>> {
-            self.inner.lookup_request(id, request_id, digest).await
-        }
-
-        async fn commit(&self, request: crate::metadata::CommitRequest<'_>) -> Result<CommitToken> {
-            self.inner.commit(request).await
-        }
-
-        async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
-            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
-            while self.pause_snapshot.load(Ordering::SeqCst) {
-                let released = self.snapshot_release.notified();
-                if !self.pause_snapshot.load(Ordering::SeqCst) {
-                    break;
-                }
-                released.await;
-            }
-            let mut snap = self.inner.snapshot(id).await?;
-            let forced = self.forced_cursor.load(Ordering::SeqCst);
-            if forced != u64::MAX {
-                snap.cursor = forced;
-            }
-            Ok(snap)
-        }
-    }
 
     let metadata = Arc::new(EventualCoalesceMetadata {
         inner: crate::metadata::memory::MemoryMetadata::new(),
@@ -413,7 +511,7 @@ async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_mono
     metadata.forced_cursor.store(5, Ordering::SeqCst);
     metadata.pause_snapshot.store(true, Ordering::SeqCst);
     {
-        let mut cache = engine.eventual_snapshot_cache.lock().unwrap();
+        let mut cache = engine.eventual_snapshot_cache.write().unwrap();
         let (_, existing) = cache.peek(&id).unwrap().clone();
         cache.put(
             id.clone(),
@@ -443,7 +541,7 @@ async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_mono
         tokio::task::yield_now().await;
     }
     {
-        let mut cache = engine.eventual_snapshot_cache.lock().unwrap();
+        let mut cache = engine.eventual_snapshot_cache.write().unwrap();
         let mut newer = cache.peek(&id).unwrap().1.clone();
         newer.cursor = 9;
         cache.put(id.clone(), (std::time::Instant::now(), newer));
@@ -452,6 +550,388 @@ async fn eventual_snapshot_miss_coalesces_concurrent_requests_and_preserves_mono
     metadata.snapshot_release.notify_waiters();
     let (stale_returned, _) = stale_miss.await.unwrap().unwrap();
     assert_eq!(stale_returned.cursor, 5);
+    let (cached_after, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 5_000,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_after.cursor, 9);
+}
+
+#[tokio::test]
+async fn eventual_snapshot_soft_refresh_updates_cache_in_background_at_half_ttl() {
+    use std::sync::atomic::Ordering;
+
+    const MAX_STALENESS_MS: u64 = 2_000;
+    let (metadata, engine, principal, writer, id) =
+        setup_eventual_swr_engine("eventual-swr-half-ttl").await;
+
+    let (warm, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm.cursor, 1);
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 1);
+
+    // Advance underlying metadata to cursor 2 while cache stays warm at cursor 1.
+    upsert_single_doc(&engine, &principal, &id, &writer, "put-2", "doc-2").await;
+
+    // Reading before half-TTL serves cached cursor 1 without triggering background refresh.
+    let (before_half, age_before) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(before_half.cursor, 1);
+    assert!(age_before < MAX_STALENESS_MS / 2);
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 1);
+
+    // Backdate past half-TTL: triggering read returns cursor 1 immediately and refreshes in bg.
+    backdate_eventual_cache(
+        &engine,
+        &id,
+        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+    );
+    let (triggering, trigger_age_ms) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(triggering.cursor, 1);
+    assert!(trigger_age_ms >= MAX_STALENESS_MS / 2);
+
+    wait_within_deadline("background soft refresh completes", || {
+        metadata.snapshot_calls.load(Ordering::SeqCst) == 2
+            && engine
+                .eventual_snapshot_bg_inflight
+                .lock()
+                .unwrap()
+                .is_empty()
+    })
+    .await;
+
+    let (refreshed, fresh_age_ms) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed.cursor, 2);
+    assert!(fresh_age_ms < MAX_STALENESS_MS / 2);
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn eventual_snapshot_soft_refresh_coalesces_concurrent_triggers() {
+    use std::sync::atomic::Ordering;
+
+    const MAX_STALENESS_MS: u64 = 2_000;
+    let (metadata, engine, principal, writer, id) =
+        setup_eventual_swr_engine("eventual-swr-coalesce").await;
+
+    let (warm, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm.cursor, 1);
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 1);
+
+    upsert_single_doc(&engine, &principal, &id, &writer, "put-2", "doc-2").await;
+    backdate_eventual_cache(
+        &engine,
+        &id,
+        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+    );
+    metadata.pause_snapshot.store(true, Ordering::SeqCst);
+
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let eng = Arc::clone(&engine);
+        let p = principal.clone();
+        let idx = id.clone();
+        tasks.push(tokio::spawn(async move {
+            eng.select_query_snapshot(
+                &p,
+                &idx,
+                ReadConsistency::Eventual {
+                    max_staleness_ms: MAX_STALENESS_MS,
+                },
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        let (snap, age_ms) = task.await.unwrap().unwrap();
+        assert_eq!(snap.cursor, 1);
+        assert!(age_ms >= MAX_STALENESS_MS / 2);
+    }
+
+    wait_within_deadline("single background soft refresh enters snapshot", || {
+        metadata.snapshot_calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        engine
+            .eventual_snapshot_bg_inflight
+            .lock()
+            .unwrap()
+            .contains(&id)
+    );
+
+    metadata.pause_snapshot.store(false, Ordering::SeqCst);
+    metadata.snapshot_release.notify_waiters();
+    wait_within_deadline("coalesced background soft refresh completes", || {
+        engine
+            .eventual_snapshot_bg_inflight
+            .lock()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 2);
+
+    let (refreshed, fresh_age_ms) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed.cursor, 2);
+    assert!(fresh_age_ms < MAX_STALENESS_MS / 2);
+}
+
+#[tokio::test]
+async fn eventual_snapshot_soft_refresh_discarded_after_tenant_or_index_eviction() {
+    use std::sync::atomic::Ordering;
+
+    const MAX_STALENESS_MS: u64 = 2_000;
+    let (metadata, engine, principal, writer, id) =
+        setup_eventual_swr_engine("eventual-swr-evict").await;
+
+    let (warm, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm.cursor, 1);
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 1);
+
+    // 1. Tenant eviction while background SWR is in flight prevents stale repopulation.
+    upsert_single_doc(&engine, &principal, &id, &writer, "put-2", "doc-2").await;
+    backdate_eventual_cache(
+        &engine,
+        &id,
+        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+    );
+    metadata.pause_snapshot.store(true, Ordering::SeqCst);
+
+    let (snap, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap.cursor, 1);
+    wait_within_deadline("bg refresh paused before tenant eviction", || {
+        metadata.snapshot_calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    engine.evict_tenant_cache(&id.tenant);
+    assert_eq!(engine.eventual_snapshot_cache.read().unwrap().len(), 0);
+
+    metadata.pause_snapshot.store(false, Ordering::SeqCst);
+    metadata.snapshot_release.notify_waiters();
+    wait_within_deadline("bg refresh finishes after tenant eviction", || {
+        engine
+            .eventual_snapshot_bg_inflight
+            .lock()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert_eq!(
+        engine.eventual_snapshot_cache.read().unwrap().len(),
+        0,
+        "in-flight SWR must not repopulate cache after evict_tenant_cache"
+    );
+
+    // 2. Index eviction while background SWR is in flight prevents stale repopulation.
+    let (rewarmed, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rewarmed.cursor, 2);
+    assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 3);
+
+    upsert_single_doc(&engine, &principal, &id, &writer, "put-3", "doc-3").await;
+    backdate_eventual_cache(
+        &engine,
+        &id,
+        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+    );
+    metadata.pause_snapshot.store(true, Ordering::SeqCst);
+
+    let (snap2, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap2.cursor, 2);
+    wait_within_deadline("bg refresh paused before index eviction", || {
+        metadata.snapshot_calls.load(Ordering::SeqCst) >= 4
+    })
+    .await;
+
+    engine.evict_index_cache(&id);
+    assert!(
+        engine
+            .eventual_snapshot_cache
+            .read()
+            .unwrap()
+            .peek(&id)
+            .is_none()
+    );
+
+    metadata.pause_snapshot.store(false, Ordering::SeqCst);
+    metadata.snapshot_release.notify_waiters();
+    wait_within_deadline("bg refresh finishes after index eviction", || {
+        engine
+            .eventual_snapshot_bg_inflight
+            .lock()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        engine
+            .eventual_snapshot_cache
+            .read()
+            .unwrap()
+            .peek(&id)
+            .is_none(),
+        "in-flight SWR must not repopulate cache after evict_index_cache"
+    );
+}
+
+#[tokio::test]
+async fn eventual_snapshot_soft_refresh_never_regresses_newer_cursor() {
+    use std::sync::atomic::Ordering;
+
+    const MAX_STALENESS_MS: u64 = 2_000;
+    let (metadata, engine, principal, _writer, id) =
+        setup_eventual_swr_engine("eventual-swr-monotonic").await;
+
+    let (warm, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm.cursor, 1);
+
+    backdate_eventual_cache(
+        &engine,
+        &id,
+        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+    );
+    metadata.forced_cursor.store(5, Ordering::SeqCst);
+    metadata.pause_snapshot.store(true, Ordering::SeqCst);
+
+    let (triggering, _) = engine
+        .select_query_snapshot(
+            &principal,
+            &id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: MAX_STALENESS_MS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(triggering.cursor, 1);
+    wait_within_deadline("stale bg refresh paused in snapshot", || {
+        metadata.snapshot_calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    {
+        let mut cache = engine.eventual_snapshot_cache.write().unwrap();
+        let mut newer = cache.peek(&id).unwrap().1.clone();
+        newer.cursor = 9;
+        cache.put(id.clone(), (std::time::Instant::now(), newer));
+    }
+
+    metadata.pause_snapshot.store(false, Ordering::SeqCst);
+    metadata.snapshot_release.notify_waiters();
+    wait_within_deadline("stale bg refresh completes", || {
+        engine
+            .eventual_snapshot_bg_inflight
+            .lock()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+
     let (cached_after, _) = engine
         .select_query_snapshot(
             &principal,
@@ -710,7 +1190,7 @@ async fn eviction_epoch_fence_blocks_stale_eventual_and_lexical_cache_fills() {
     assert_eq!(
         eventual_engine
             .eventual_snapshot_cache
-            .lock()
+            .read()
             .unwrap()
             .len(),
         0,
@@ -731,7 +1211,7 @@ async fn eviction_epoch_fence_blocks_stale_eventual_and_lexical_cache_fills() {
     assert_eq!(
         eventual_engine
             .eventual_snapshot_cache
-            .lock()
+            .read()
             .unwrap()
             .len(),
         1

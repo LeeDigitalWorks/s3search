@@ -173,6 +173,7 @@ impl SlotRuntime {
             .parse_control(id, &Self::control_schema(), &raw.bytes)?;
         let cache = self.published_bases.read().expect("published_bases read");
         if let Some(cached) = cache.get(id)
+            && cached.state.resource_retirement.is_none()
             && cached.control_bytes == raw.bytes
             && cached.cut_identity == control.sealed_cut
             && Some(&cached.root_identity) == control.root.as_ref()
@@ -460,6 +461,16 @@ impl SlotRuntime {
         id: &IndexId,
         raw: Versioned,
     ) -> Result<Loaded> {
+        self.load_snapshot_with_collapsed_tail_from_raw_with_prefetched(id, raw, None)
+            .await
+    }
+
+    pub(super) async fn load_snapshot_with_collapsed_tail_from_raw_with_prefetched(
+        &self,
+        id: &IndexId,
+        raw: Versioned,
+        mut prefetched_first: Option<(u64, Option<(ObjectRef, Bytes)>)>,
+    ) -> Result<Loaded> {
         Box::pin(async move {
             let mut loaded = self.load_published_base_from_raw(id, raw).await?;
             for reload in 0..2 {
@@ -478,12 +489,13 @@ impl SlotRuntime {
                 let mut consumed = 0usize;
 
                 while consumed < MAX_COLLAPSED_TAIL_PROBE {
-                    if let Some((object, plan)) = self
+                    let cached = self
                         .slot_header_cache
-                        .lock()
-                        .await
+                        .read()
+                        .expect("slot_header_cache read")
                         .get(&(id.clone(), ordinal))
-                        .cloned()
+                        .cloned();
+                    if let Some((object, plan)) = cached
                         && same_writer(&plan.header, &active_attempt)
                         && plan.token.first_sequence == expected_seq
                         && plan.schema_version == loaded.state.schema.version
@@ -517,23 +529,43 @@ impl SlotRuntime {
                     if targets.is_empty() {
                         return Err(CommitError::Capacity("slot discovery overflow".into()));
                     }
+                    let mut prefetched_entry = if reload == 0
+                        && consumed == 0
+                        && !saw_fence_or_newer_epoch
+                        && prefetched_first
+                            .as_ref()
+                            .is_some_and(|(pref_ord, _)| *pref_ord == ordinal)
+                    {
+                        prefetched_first.take().map(|(_, entry)| entry)
+                    } else {
+                        None
+                    };
                     let blobs = &self.claims.blobs;
                     let mut observed: futures::stream::FuturesOrdered<_> = targets
                         .iter()
                         .enumerate()
-                        .map(|(offset, &target)| async move {
-                            let entry = if offset == 0 {
-                                blobs.observe_slot(id, target).await.map(Some)?
+                        .map(|(offset, &target)| {
+                            let prefetched = if offset == 0 {
+                                prefetched_entry.take()
                             } else {
-                                blobs
-                                    .try_observe_slot_speculative(
-                                        id,
-                                        target,
-                                        min_speculative_headroom,
-                                    )
-                                    .await?
+                                None
                             };
-                            Ok::<_, CommitError>((target, entry))
+                            async move {
+                                let entry = if let Some(entry) = prefetched {
+                                    Some(entry)
+                                } else if offset == 0 {
+                                    blobs.observe_slot(id, target).await.map(Some)?
+                                } else {
+                                    blobs
+                                        .try_observe_slot_speculative(
+                                            id,
+                                            target,
+                                            min_speculative_headroom,
+                                        )
+                                        .await?
+                                };
+                                Ok::<_, CommitError>((target, entry))
+                            }
                         })
                         .collect();
                     hit_gap = false;
@@ -620,18 +652,73 @@ impl SlotRuntime {
     pub(in super::super) async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
         let loaded = if self.collapsed_direct_wal {
             if self.published_writer_base_cache {
-                let raw = self
-                    .claims
-                    .read_current_control(id, self.overlap_control_reads)
-                    .await?;
-                if let Some((control, cached)) = self.match_cached_published_base(id, &raw)?
-                    && !matches!(control.allocation, SlotAllocation::Allocated { .. })
-                    && cached.state.resource_retirement.is_none()
+                let hint = self.peek_cached_published_base(id).filter(|b| {
+                    b.state.resource_retirement.is_none()
+                        && !self.has_cached_slot_header(id, b.next_slot)
+                });
+                let (raw, prefetched_spec) = if let Some(hint) = hint {
+                    let spec_ordinal = hint.next_slot;
+                    let min_headroom = (self.claims.blobs.pending_capacity() / 8).max(1);
+                    let (raw_res, spec_res) = tokio::join!(
+                        biased;
+                        self.claims.read_current_control(id, self.overlap_control_reads),
+                        self.claims.blobs.try_observe_slot_speculative(
+                            id,
+                            spec_ordinal,
+                            min_headroom,
+                        ),
+                    );
+                    (raw_res?, Some((spec_ordinal, spec_res)))
+                } else {
+                    let raw = self
+                        .claims
+                        .read_current_control(id, self.overlap_control_reads)
+                        .await?;
+                    (raw, None)
+                };
+                if let Some((control, matched)) = self.match_cached_published_base(id, &raw)?
+                    && matched.state.resource_retirement.is_none()
                 {
-                    return cached.state.snapshot(id);
+                    if !matches!(control.allocation, SlotAllocation::Allocated { .. }) {
+                        return matched.state.snapshot(id);
+                    }
+                    if !self.has_cached_slot_header(id, matched.next_slot) {
+                        let slot_entry = match prefetched_spec {
+                            Some((spec_ord, Ok(Some(entry)))) if spec_ord == matched.next_slot => {
+                                entry
+                            }
+                            _ => {
+                                self.claims
+                                    .blobs
+                                    .observe_slot(id, matched.next_slot)
+                                    .await?
+                            }
+                        };
+                        if slot_entry.is_none()
+                            && !self.has_cached_slot_header(id, matched.next_slot)
+                        {
+                            // Linearizability: slot-control matched the cached base's
+                            // `cut_identity` with `next_slot == matched.next_slot`, and slots are
+                            // write-once. Any slot write completed before `snapshot()` began must
+                            // be visible to the overlapped `try_observe_slot_speculative` (or
+                            // fallback `observe_slot`); a concurrent append at `matched.next_slot`
+                            // that does not advance `slot-control` linearizes after this snapshot.
+                            return matched.state.snapshot(id);
+                        }
+                        self.load_snapshot_with_collapsed_tail_from_raw_with_prefetched(
+                            id,
+                            raw,
+                            Some((matched.next_slot, slot_entry)),
+                        )
+                        .await?
+                    } else {
+                        self.load_snapshot_with_collapsed_tail_from_raw(id, raw)
+                            .await?
+                    }
+                } else {
+                    self.load_snapshot_with_collapsed_tail_from_raw(id, raw)
+                        .await?
                 }
-                self.load_snapshot_with_collapsed_tail_from_raw(id, raw)
-                    .await?
             } else {
                 self.load_snapshot_with_collapsed_tail(id).await?
             }

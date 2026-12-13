@@ -19,7 +19,7 @@ use crate::{
     storage::BlobStore,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -29,6 +29,79 @@ use std::{
 #[cfg(feature = "lexical-search")]
 use tokio::sync::Semaphore;
 use tokio::sync::{OnceCell, watch};
+
+pub(crate) struct EventualSnapshotCache {
+    entries: HashMap<IndexId, (std::time::Instant, Snapshot)>,
+    cap: usize,
+}
+
+impl EventualSnapshotCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            cap: super::EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+        }
+    }
+
+    pub(crate) fn get(&self, id: &IndexId) -> Option<&(std::time::Instant, Snapshot)> {
+        self.entries.get(id)
+    }
+
+    pub(crate) fn peek(&self, id: &IndexId) -> Option<&(std::time::Instant, Snapshot)> {
+        self.entries.get(id)
+    }
+
+    pub(crate) fn put(&mut self, id: IndexId, value: (std::time::Instant, Snapshot)) {
+        if self.cap == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&id)
+            && self.entries.len() >= self.cap
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (fetched_at, _))| *fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(id, value);
+    }
+
+    pub(crate) fn pop(&mut self, id: &IndexId) -> Option<(std::time::Instant, Snapshot)> {
+        self.entries.remove(id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn retain_evict_tenant(&mut self, tenant: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|id, _| id.tenant != tenant);
+        before - self.entries.len()
+    }
+}
+
+struct EventualBgRefreshGuard {
+    inflight: Arc<std::sync::Mutex<HashSet<IndexId>>>,
+    id: IndexId,
+}
+
+impl Drop for EventualBgRefreshGuard {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight.remove(&self.id);
+    }
+}
 
 pub(super) type EventualSnapshotFlights =
     std::sync::Mutex<HashMap<IndexId, Weak<OnceCell<(std::time::Instant, Snapshot)>>>>;
@@ -264,7 +337,7 @@ impl Engine {
             self.prewarm_tracker.invalidate_all();
             self.checkpoint_cache = None;
             self.eventual_snapshot_cache
-                .lock()
+                .write()
                 .expect("eventual snapshot cache lock")
                 .clear();
             self.ram_cache_enabled = false;
@@ -310,22 +383,11 @@ impl Engine {
             .checkpoint_cache
             .as_ref()
             .map_or(0, |cache| cache.evict_tenant(tenant));
-        {
-            let mut eventual = self
-                .eventual_snapshot_cache
-                .lock()
-                .expect("eventual snapshot cache lock");
-            let keys: Vec<IndexId> = eventual
-                .iter()
-                .filter(|(id, _)| id.tenant == tenant)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for key in keys {
-                if eventual.pop(&key).is_some() {
-                    evicted += 1;
-                }
-            }
-        }
+        evicted += self
+            .eventual_snapshot_cache
+            .write()
+            .expect("eventual snapshot cache lock")
+            .retain_evict_tenant(tenant);
         if let Some(dir) = &self.lexical_cache_dir {
             crate::text::purge_tenant_lexical_cache(dir, tenant);
         }
@@ -362,7 +424,7 @@ impl Engine {
             .map_or(0, |cache| cache.evict_index(id));
         if self
             .eventual_snapshot_cache
-            .lock()
+            .write()
             .expect("eventual snapshot cache lock")
             .pop(id)
             .is_some()
@@ -746,7 +808,7 @@ impl Engine {
             .clear();
         self.checkpoint_cache = Some(cache);
         self.eventual_snapshot_cache
-            .lock()
+            .write()
             .expect("eventual snapshot cache lock")
             .clear();
         self.ram_cache_enabled = false;
@@ -1057,15 +1119,67 @@ impl Engine {
             ReadConsistency::Eventual { max_staleness_ms } => {
                 if self.ram_cache_enabled {
                     let max_age = Duration::from_millis(max_staleness_ms);
-                    let mut cache = self
-                        .eventual_snapshot_cache
-                        .lock()
-                        .expect("eventual snapshot cache lock");
-                    if let Some((fetched_at, snapshot)) = cache.get(id) {
-                        let elapsed = fetched_at.elapsed();
-                        if elapsed <= max_age {
-                            return Ok((snapshot.clone(), elapsed.as_millis() as u64));
+                    let hit = {
+                        let cache = self
+                            .eventual_snapshot_cache
+                            .read()
+                            .expect("eventual snapshot cache lock");
+                        cache.get(id).and_then(|(fetched_at, snapshot)| {
+                            let elapsed = fetched_at.elapsed();
+                            (elapsed <= max_age).then(|| (elapsed, snapshot.clone()))
+                        })
+                    };
+                    if let Some((elapsed, snapshot)) = hit {
+                        if max_age >= Duration::from_millis(200)
+                            && elapsed >= max_age / 2
+                            && let Ok(permit) =
+                                self.eventual_snapshot_bg_sem.clone().try_acquire_owned()
+                        {
+                            let inserted = {
+                                let mut inflight = self
+                                    .eventual_snapshot_bg_inflight
+                                    .lock()
+                                    .expect("eventual snapshot bg inflight lock");
+                                inflight.insert(id.clone())
+                            };
+                            if inserted {
+                                let metadata = self.metadata.clone();
+                                let cache = self.eventual_snapshot_cache.clone();
+                                let eviction_epochs = self.eviction_epochs.clone();
+                                let bg_inflight = self.eventual_snapshot_bg_inflight.clone();
+                                let snapshot_pending_wait = self.snapshot_pending_wait;
+                                let id = id.clone();
+                                let fill_epoch = eviction_epochs.epoch_of(&id.tenant);
+                                let guard = EventualBgRefreshGuard {
+                                    inflight: bg_inflight,
+                                    id: id.clone(),
+                                };
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _guard = guard;
+                                    if let Ok(fresh) = s3v_objstore::with_snapshot_pending_wait(
+                                        snapshot_pending_wait,
+                                        metadata.snapshot(&id),
+                                    )
+                                    .await
+                                    {
+                                        let mut cache =
+                                            cache.write().expect("eventual snapshot cache lock");
+                                        if eviction_epochs.epoch_of(&id.tenant) == fill_epoch
+                                            && cache.peek(&id).is_none_or(|(_, existing)| {
+                                                fresh.cursor >= existing.cursor
+                                            })
+                                        {
+                                            cache.put(
+                                                id.clone(),
+                                                (std::time::Instant::now(), fresh),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
                         }
+                        return Ok((snapshot, elapsed.as_millis() as u64));
                     }
                 }
                 let flight = {
@@ -1097,7 +1211,7 @@ impl Engine {
                         if self.ram_cache_enabled {
                             let mut cache = self
                                 .eventual_snapshot_cache
-                                .lock()
+                                .write()
                                 .expect("eventual snapshot cache lock");
                             let epoch_current =
                                 self.eviction_epochs.epoch_of(&id.tenant) == fill_epoch;

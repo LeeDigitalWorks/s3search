@@ -930,7 +930,7 @@ fn wave11_borrowed_cache_and_cluster_selection_microbench() {
         },
     };
     use s3search::catalog::MemoryCatalog;
-    use s3search::engine::{Engine, Principal, ReadConsistency};
+    use s3search::engine::{Engine, EngineLimits, Principal, ReadConsistency};
     use s3search::metadata::memory::MemoryMetadata;
     use s3search::model::FORMAT_VERSION;
     use s3search::storage::ObjectStoreBlob;
@@ -1134,12 +1134,18 @@ fn wave11_borrowed_cache_and_cluster_selection_microbench() {
             let metadata = Arc::new(MemoryMetadata::new());
             let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
             let engine = Arc::new(
-                Engine::new(
+                Engine::with_limits(
                     metadata,
                     Arc::new(ObjectStoreBlob::new(Arc::new(
                         object_store::memory::InMemory::new(),
                     ))),
+                    EngineLimits {
+                        operations: 256,
+                        cpu_tasks: 256,
+                        background_operations: 2,
+                    },
                 )
+                .unwrap()
                 .with_checkpoint_cache(64 * 1024 * 1024),
             );
             let api = Arc::new(
@@ -1271,4 +1277,336 @@ fn wave11_borrowed_cache_and_cluster_selection_microbench() {
             );
         });
     }
+}
+
+#[test]
+#[ignore = "Wave 12 release microbenchmark covering 256-shard Arc<IndexRecord>, bearer verify, Allocated empty-tail snapshot, and 8-task Eventual NativeApi query"]
+fn wave12_control_plane_and_swr_microbench() {
+    use s3search::api::auth::{BearerCredential, SigV4Verifier};
+    use s3search::api::{
+        Api, ApiConfig,
+        native::{
+            NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+        },
+    };
+    use s3search::catalog::{IndexRecord, MemoryCatalog};
+    use s3search::engine::{Engine, EngineLimits, Principal, ReadConsistency};
+    use s3search::metadata::memory::MemoryMetadata;
+    use s3search::model::{FORMAT_VERSION, WriterToken};
+    use s3search::storage::ObjectStoreBlob;
+    use s3search::text::FusionStrategy;
+    use std::{borrow::Borrow, collections::HashMap, sync::RwLock};
+
+    println!("\n=== WAVE 12 RELEASE MICROBENCHMARKS ===");
+
+    // (a) 256-shard IndexRecord Arc borrowed lookup vs owned-key + IndexRecord::clone() (100k ops)
+    {
+        #[derive(Clone, Eq, PartialEq, Hash)]
+        struct KeyOwned(String, String, String);
+        trait KeyBorrow {
+            fn parts(&self) -> (&str, &str, &str);
+        }
+        impl KeyBorrow for KeyOwned {
+            fn parts(&self) -> (&str, &str, &str) {
+                (&self.0, &self.1, &self.2)
+            }
+        }
+        impl KeyBorrow for (&str, &str, &str) {
+            fn parts(&self) -> (&str, &str, &str) {
+                (self.0, self.1, self.2)
+            }
+        }
+        impl<'a> Borrow<dyn KeyBorrow + 'a> for KeyOwned {
+            fn borrow(&self) -> &(dyn KeyBorrow + 'a) {
+                self
+            }
+        }
+        impl PartialEq for dyn KeyBorrow + '_ {
+            fn eq(&self, other: &Self) -> bool {
+                self.parts() == other.parts()
+            }
+        }
+        impl Eq for dyn KeyBorrow + '_ {}
+        impl std::hash::Hash for dyn KeyBorrow + '_ {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.parts().hash(state);
+            }
+        }
+
+        let shard_ids: Vec<IndexId> = (0..256)
+            .map(|s| IndexId {
+                tenant: "tenant-bench".into(),
+                index: format!("bench-1b__s{s:04}"),
+            })
+            .collect();
+        let shard_buckets: Vec<String> = (0..256).map(|s| format!("pool-b{}", s % 4)).collect();
+        let record = IndexRecord {
+            id: IndexId {
+                tenant: "tenant-bench".into(),
+                index: "bench-1b".into(),
+            },
+            bucket: "bench-1b".into(),
+            name: "default".into(),
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 768,
+                metric: Metric::Cosine,
+            },
+            created_at_ms: 0,
+            non_filterable_metadata_keys: Vec::new(),
+            shard_ids,
+            shard_buckets,
+            shard_routing: Default::default(),
+            tags: BTreeMap::new(),
+        };
+        let owned_map: HashMap<(String, String, String), IndexRecord> = HashMap::from([(
+            ("tenant-bench".into(), "bench-1b".into(), "default".into()),
+            record.clone(),
+        )]);
+        let mut arc_inner: HashMap<KeyOwned, Arc<IndexRecord>> = HashMap::new();
+        arc_inner.insert(
+            KeyOwned("tenant-bench".into(), "bench-1b".into(), "default".into()),
+            Arc::new(record),
+        );
+        let arc_map = RwLock::new(arc_inner);
+
+        let iters = 100_000usize;
+        let t_owned = Instant::now();
+        let mut owned_shards = 0usize;
+        for _ in 0..iters {
+            let key = (
+                "tenant-bench".to_owned(),
+                "bench-1b".to_owned(),
+                "default".to_owned(),
+            );
+            let rec = owned_map.get(&key).unwrap().clone();
+            owned_shards += rec.shard_ids.len();
+        }
+        let dt_owned = t_owned.elapsed();
+
+        let t_arc = Instant::now();
+        let mut arc_shards = 0usize;
+        for _ in 0..iters {
+            let key: (&str, &str, &str) = ("tenant-bench", "bench-1b", "default");
+            let guard = arc_map.read().unwrap();
+            let rec = Arc::clone(guard.get(&key as &dyn KeyBorrow).unwrap());
+            drop(guard);
+            arc_shards += rec.shard_ids.len();
+        }
+        let dt_arc = t_arc.elapsed();
+        assert_eq!(owned_shards, arc_shards);
+        black_box((owned_shards, arc_shards));
+        println!(
+            "(a) 256-shard IndexRecord lookup ({iters} ops): owned_clone={:.1} ns/op | borrowed_arc={:.1} ns/op | speedup={:.2}x",
+            dt_owned.as_nanos() as f64 / iters as f64,
+            dt_arc.as_nanos() as f64 / iters as f64,
+            dt_owned.as_secs_f64() / dt_arc.as_secs_f64(),
+        );
+    }
+
+    // (b) Native bearer header verification throughput (100k ops)
+    {
+        let token = "s3s_live_kbench123456_secretvalue0000001";
+        let verifier = SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "kbench123456".into(),
+                token.into(),
+                "tenant-bench".into(),
+            )])
+            .unwrap();
+        let headers = vec![
+            ("Host".into(), "129-212-242-17.sslip.io".into()),
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+            ("User-Agent".into(), "httpx/0.28.1".into()),
+            ("X-Forwarded-Proto".into(), "https".into()),
+            ("X-Request-Id".into(), "req-bench-0001".into()),
+            ("Content-Length".into(), "17072".into()),
+            ("Authorization".into(), format!("Bearer {token}")),
+        ];
+        let iters = 100_000usize;
+        let t0 = Instant::now();
+        let mut tenant_bytes = 0usize;
+        for _ in 0..iters {
+            let auth = verifier
+                .verify_native_bearer_at(&headers, 1_700_000_000)
+                .unwrap();
+            tenant_bytes += auth.tenant.len();
+        }
+        let dt = t0.elapsed();
+        black_box(tenant_bytes);
+        println!(
+            "(b) verify_native_bearer_at 8-header ({iters} ops): {:.1} ns/op ({:.2} Mops/s)",
+            dt.as_nanos() as f64 / iters as f64,
+            iters as f64 / dt.as_secs_f64() / 1e6,
+        );
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // (c) s3v_commit::ObjectMetadata::snapshot() Allocated cached base vs uncached cold (500 ops)
+        {
+            let shared = Arc::new(object_store::memory::InMemory::new());
+            let writer_meta =
+                s3v_commit::ObjectMetadata::new(shared.clone(), "w12_slot_bench", None)
+                    .unwrap()
+                    .with_production_defaults();
+            let id = IndexId {
+                tenant: "tenant-bench".into(),
+                index: "idx-slot".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 768,
+                metric: Metric::Cosine,
+            };
+            writer_meta.create_index(&id, &schema).await.unwrap();
+            let token: WriterToken = writer_meta.claim_writer(&id, "writer").await.unwrap();
+            drop(token);
+
+            let warm_reader =
+                s3v_commit::ObjectMetadata::new(shared.clone(), "w12_slot_bench", None)
+                    .unwrap()
+                    .with_production_defaults();
+            let _ = warm_reader.snapshot(&id).await.unwrap();
+
+            let iters = 500usize;
+            let t_warm = Instant::now();
+            let mut warm_cur = 0u64;
+            for _ in 0..iters {
+                let s = warm_reader.snapshot(&id).await.unwrap();
+                warm_cur = warm_cur.wrapping_add(s.cursor);
+            }
+            let dt_warm = t_warm.elapsed();
+
+            let t_cold = Instant::now();
+            let mut cold_cur = 0u64;
+            for _ in 0..iters {
+                let uncached =
+                    s3v_commit::ObjectMetadata::new(shared.clone(), "w12_slot_bench", None)
+                        .unwrap()
+                        .with_production_defaults();
+                let s = uncached.snapshot(&id).await.unwrap();
+                cold_cur = cold_cur.wrapping_add(s.cursor);
+            }
+            let dt_cold = t_cold.elapsed();
+            assert_eq!(warm_cur, cold_cur);
+            black_box((warm_cur, cold_cur));
+            println!(
+                "(c) Allocated slot snapshot ({iters} ops): uncached={:.2} us/op | overlapped_warm={:.2} us/op | speedup={:.2}x",
+                dt_cold.as_secs_f64() * 1e6 / iters as f64,
+                dt_warm.as_secs_f64() * 1e6 / iters as f64,
+                dt_cold.as_secs_f64() / dt_warm.as_secs_f64(),
+            );
+        }
+
+        // (d) 8-task concurrent warm Eventual NativeApi query (16-shard index_cache Arc + RwLock Eventual snapshot)
+        {
+            let metadata = Arc::new(MemoryMetadata::new());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata,
+                    Arc::new(ObjectStoreBlob::new(Arc::new(
+                        object_store::memory::InMemory::new(),
+                    ))),
+                    EngineLimits {
+                        operations: 256,
+                        cpu_tasks: 256,
+                        background_operations: 2,
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(64 * 1024 * 1024),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine,
+                    catalog,
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "w12-ev-bench".into(),
+                    },
+                )
+                .unwrap()
+                .with_operation_limit(256),
+            );
+            let native = Arc::new(NativeApi::new(api));
+            let principal = Principal::local("tenant-bench".into()).unwrap();
+            let ns = NamespaceRef {
+                namespace: "ns-ev".into(),
+                index: "default".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Cosine,
+            };
+            native
+                .create_namespace_with_shards(&principal, &ns, &schema, Vec::new(), Some(16))
+                .await
+                .unwrap();
+
+            let qvec: Vec<f32> = (0..64).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
+            let req = NativeQueryRequest {
+                namespace: ns,
+                mode: NativeQueryMode::Vector,
+                vector: Some(qvec),
+                text_query: None,
+                top_k: 10,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            };
+            let opts = NativeQueryOptions {
+                text_fields: None,
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 30_000,
+                },
+                facets: Vec::new(),
+            };
+            let _ = native
+                .query_with_options(&principal, req.clone(), opts.clone())
+                .await
+                .unwrap();
+
+            let tasks = 8usize;
+            let per_task = 200usize;
+            let total_ops = tasks * per_task;
+            let t0 = Instant::now();
+            let mut handles = Vec::with_capacity(tasks);
+            for _ in 0..tasks {
+                let native = Arc::clone(&native);
+                let principal = principal.clone();
+                let req = req.clone();
+                let opts = opts.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut sum = 0usize;
+                    for _ in 0..per_task {
+                        let res = native
+                            .query_with_options(&principal, req.clone(), opts.clone())
+                            .await
+                            .unwrap();
+                        sum = sum.wrapping_add(res.hits.len());
+                    }
+                    sum
+                }));
+            }
+            let mut total_sum = 0usize;
+            for h in handles {
+                total_sum = total_sum.wrapping_add(h.await.unwrap());
+            }
+            let dt = t0.elapsed();
+            black_box(total_sum);
+            println!(
+                "(d) 8-task concurrent warm 16-shard Eventual NativeApi::query ({total_ops} q): {:.1} us/q ({:.2} kQPS)",
+                dt.as_secs_f64() * 1e6 / total_ops as f64,
+                total_ops as f64 / dt.as_secs_f64() / 1e3,
+            );
+        }
+    });
 }

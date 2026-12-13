@@ -4617,7 +4617,10 @@ async fn collapsed_tail_wave_probe_stops_on_gap_without_caching_later_slot() {
     let snap = remote_reader.snapshot(&id).await.unwrap();
     assert_eq!(snap.cursor, 2);
     assert_eq!(snap.wal.len(), 2);
-    let cache = remote_reader.slot_header_cache.lock().await;
+    let cache = remote_reader
+        .slot_header_cache
+        .read()
+        .expect("slot_header_cache read");
     assert!(cache.contains_key(&(id.clone(), full_snap.wal[0].slot.unwrap())));
     assert!(cache.contains_key(&(id.clone(), full_snap.wal[1].slot.unwrap())));
     assert!(!cache.contains_key(&(id, skipped_ordinal)));
@@ -6231,4 +6234,562 @@ async fn with_read_backend_routes_collapsed_tail_and_observe_slot_while_keeping_
     assert!(write_backend.gets.lock().unwrap().is_empty());
     assert_eq!(read_backend.gets.lock().unwrap().len(), 1);
     assert!(read_backend.puts.lock().unwrap().is_empty());
+}
+
+#[derive(Debug)]
+struct SpeculativeSnapshotTestStore {
+    inner: Arc<object_store::memory::InMemory>,
+    control_gets: std::sync::atomic::AtomicUsize,
+    control_completed: std::sync::atomic::AtomicUsize,
+    slot_gets: std::sync::atomic::AtomicUsize,
+    slot_completed: std::sync::atomic::AtomicUsize,
+    cut_gets: std::sync::atomic::AtomicUsize,
+    root_gets: std::sync::atomic::AtomicUsize,
+    slot_get_paths: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    overlap_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    pause_control: std::sync::atomic::AtomicBool,
+    control_entered: tokio::sync::Notify,
+    control_release: tokio::sync::Notify,
+    pause_slot_suffix: std::sync::Mutex<Option<String>>,
+    slot_entered: tokio::sync::Notify,
+    slot_release: tokio::sync::Notify,
+}
+
+impl SpeculativeSnapshotTestStore {
+    fn new(inner: Arc<object_store::memory::InMemory>) -> Self {
+        Self {
+            inner,
+            control_gets: std::sync::atomic::AtomicUsize::new(0),
+            control_completed: std::sync::atomic::AtomicUsize::new(0),
+            slot_gets: std::sync::atomic::AtomicUsize::new(0),
+            slot_completed: std::sync::atomic::AtomicUsize::new(0),
+            cut_gets: std::sync::atomic::AtomicUsize::new(0),
+            root_gets: std::sync::atomic::AtomicUsize::new(0),
+            slot_get_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            overlap_barrier: std::sync::Mutex::new(None),
+            pause_control: std::sync::atomic::AtomicBool::new(false),
+            control_entered: tokio::sync::Notify::new(),
+            control_release: tokio::sync::Notify::new(),
+            pause_slot_suffix: std::sync::Mutex::new(None),
+            slot_entered: tokio::sync::Notify::new(),
+            slot_release: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn reset_counts(&self) {
+        self.control_gets.store(0, Ordering::SeqCst);
+        self.control_completed.store(0, Ordering::SeqCst);
+        self.slot_gets.store(0, Ordering::SeqCst);
+        self.slot_completed.store(0, Ordering::SeqCst);
+        self.cut_gets.store(0, Ordering::SeqCst);
+        self.root_gets.store(0, Ordering::SeqCst);
+        self.slot_get_paths.lock().unwrap().clear();
+    }
+
+    fn slot_get_count_for(&self, id: &IndexId, ordinal: u64) -> usize {
+        let key = layout::slot_key(id, ordinal).unwrap();
+        self.slot_get_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.ends_with(&key))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}
+
+impl std::fmt::Display for SpeculativeSnapshotTestStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpeculativeSnapshotTestStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for SpeculativeSnapshotTestStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let path = location.as_ref();
+        let is_control = path.contains("/slot-control/");
+        let is_slot = path.contains("/wal/slots/");
+        if is_control {
+            self.control_gets.fetch_add(1, Ordering::SeqCst);
+        } else if is_slot {
+            self.slot_gets.fetch_add(1, Ordering::SeqCst);
+            *self
+                .slot_get_paths
+                .lock()
+                .unwrap()
+                .entry(path.to_owned())
+                .or_default() += 1;
+        } else if path.contains("/slot-cuts/") {
+            self.cut_gets.fetch_add(1, Ordering::SeqCst);
+        } else if path.contains("/slot-roots/") {
+            self.root_gets.fetch_add(1, Ordering::SeqCst);
+        }
+
+        if is_control || is_slot {
+            let barrier = self.overlap_barrier.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+        }
+        if is_control && self.pause_control.swap(false, Ordering::SeqCst) {
+            self.control_entered.notify_one();
+            self.control_release.notified().await;
+        }
+        if is_slot
+            && self
+                .pause_slot_suffix
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|suffix| path.ends_with(suffix))
+        {
+            *self.pause_slot_suffix.lock().unwrap() = None;
+            self.slot_entered.notify_one();
+            self.slot_release.notified().await;
+        }
+
+        let result = self.inner.get_opts(location, options).await;
+        if is_control {
+            self.control_completed.fetch_add(1, Ordering::SeqCst);
+        } else if is_slot {
+            self.slot_completed.fetch_add(1, Ordering::SeqCst);
+        }
+        result
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+fn make_test_batch(id: &IndexId, schema: &IndexSchema, key: &str) -> (WalBatch, String) {
+    let batch = WalBatch {
+        format_version: FORMAT_VERSION,
+        index: id.clone(),
+        schema_version: schema.version,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        mutations: vec![Mutation::Delete { key: key.into() }],
+    };
+    let digest = s3v_format::encode_hex_lower(&Sha256::digest(serde_json::to_vec(&batch).unwrap()));
+    (batch, digest)
+}
+
+#[tokio::test]
+async fn snapshot_allocated_cached_base_empty_tail_overlaps_control_and_slot_read_linearizably() {
+    let shared = Arc::new(object_store::memory::InMemory::new());
+    let mut writer_runtime = SlotRuntime::new(shared.clone(), "spec_empty", None, false).unwrap();
+    writer_runtime.create_first = true;
+    writer_runtime.collapsed_direct_wal = true;
+    writer_runtime.collapsed_rollup_interval = 1;
+
+    let reader_store = Arc::new(SpeculativeSnapshotTestStore::new(shared));
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "spec_empty", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "empty-overlap".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    writer_runtime.create_index(&id, &schema).await.unwrap();
+    let writer = writer_runtime.claim_writer(&id, "writer").await.unwrap();
+    let (b1, d1) = make_test_batch(&id, &schema, "k-1");
+    writer_runtime
+        .commit_slot_fresh(&id, &writer, &b1, &d1)
+        .await
+        .unwrap();
+
+    // Warm published_bases with an empty collapsed tail (next_slot = 3).
+    let warm = remote_reader.snapshot(&id).await.unwrap();
+    assert_eq!(warm.cursor, 1);
+    assert_eq!(warm.wal.len(), 1);
+
+    // Proof of 1 overlapped RTT: both slot-control and speculative slot-3 GET must meet at barrier.
+    reader_store.reset_counts();
+    *reader_store.overlap_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let snap = tokio::time::timeout(Duration::from_secs(2), remote_reader.snapshot(&id))
+        .await
+        .expect("control and speculative slot GETs must overlap in one round")
+        .unwrap();
+    *reader_store.overlap_barrier.lock().unwrap() = None;
+    assert_eq!(snap.cursor, 1);
+    assert_eq!(snap.wal.len(), 1);
+    assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_store.slot_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_store.cut_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(reader_store.root_gets.load(Ordering::SeqCst), 0);
+
+    // Linearizability: if slot-3 is appended AFTER the speculative 404 completes but BEFORE
+    // slot-control returns (with unchanged slot-control), the snapshot linearizes before the write.
+    writer_runtime.collapsed_rollup_interval = 16;
+    let reader = Arc::new(remote_reader);
+    reader_store.reset_counts();
+    reader_store.pause_control.store(true, Ordering::SeqCst);
+    let reader_task = {
+        let reader = Arc::clone(&reader);
+        let id = id.clone();
+        tokio::spawn(async move { reader.snapshot(&id).await })
+    };
+    reader_store.control_entered.notified().await;
+    // Wait until the overlapped speculative slot-3 GET has finished (returning 404).
+    while reader_store.slot_completed.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let (b2, d2) = make_test_batch(&id, &schema, "k-2");
+    writer_runtime
+        .commit_slot_fresh(&id, &writer, &b2, &d2)
+        .await
+        .unwrap();
+    reader_store.control_release.notify_one();
+
+    let concurrent_snap = reader_task.await.unwrap().unwrap();
+    assert_eq!(concurrent_snap.cursor, 1);
+    assert_eq!(reader_store.slot_gets.load(Ordering::SeqCst), 1);
+
+    let after_snap = reader.snapshot(&id).await.unwrap();
+    assert_eq!(after_snap.cursor, 2);
+    assert_eq!(after_snap.wal.len(), 2);
+}
+
+#[tokio::test]
+async fn snapshot_allocated_cached_base_reuses_prefetched_direct_wal_slot_for_single_and_multi_slot_tails()
+ {
+    let shared = Arc::new(object_store::memory::InMemory::new());
+    let mut writer_runtime = SlotRuntime::new(shared.clone(), "spec_reuse", None, false).unwrap();
+    writer_runtime.create_first = true;
+    writer_runtime.collapsed_direct_wal = true;
+    writer_runtime.collapsed_rollup_interval = 16;
+
+    let reader_store = Arc::new(SpeculativeSnapshotTestStore::new(shared));
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "spec_reuse", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+
+    // Case 1: 1-slot direct-WAL tail reuses prefetched next_slot without re-fetching it.
+    let id1 = IndexId {
+        tenant: "tenant".into(),
+        index: "single-tail".into(),
+    };
+    writer_runtime.create_index(&id1, &schema).await.unwrap();
+    let writer1 = writer_runtime.claim_writer(&id1, "writer").await.unwrap();
+    let warm1 = remote_reader.snapshot(&id1).await.unwrap();
+    assert_eq!(warm1.cursor, 0);
+
+    let first_slot_1 = remote_reader
+        .peek_cached_published_base(&id1)
+        .unwrap()
+        .next_slot;
+
+    let (b1, d1) = make_test_batch(&id1, &schema, "s-1");
+    writer_runtime
+        .commit_slot_fresh(&id1, &writer1, &b1, &d1)
+        .await
+        .unwrap();
+
+    reader_store.reset_counts();
+    let snap1 = remote_reader.snapshot(&id1).await.unwrap();
+    assert_eq!(snap1.cursor, 1);
+    assert_eq!(snap1.wal.len(), 1);
+    assert_eq!(reader_store.slot_get_count_for(&id1, first_slot_1), 1);
+    assert_eq!(reader_store.cut_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(reader_store.root_gets.load(Ordering::SeqCst), 0);
+
+    // Case 2: multi-slot direct-WAL tail reuses prefetched next_slot once and wave-probes the rest.
+    let id2 = IndexId {
+        tenant: "tenant".into(),
+        index: "multi-tail".into(),
+    };
+    writer_runtime.create_index(&id2, &schema).await.unwrap();
+    let writer2 = writer_runtime.claim_writer(&id2, "writer").await.unwrap();
+    let warm2 = remote_reader.snapshot(&id2).await.unwrap();
+    assert_eq!(warm2.cursor, 0);
+    let first_slot_2 = remote_reader
+        .peek_cached_published_base(&id2)
+        .unwrap()
+        .next_slot;
+
+    for i in 1..=3 {
+        let (b, d) = make_test_batch(&id2, &schema, &format!("m-{i}"));
+        writer_runtime
+            .commit_slot_fresh(&id2, &writer2, &b, &d)
+            .await
+            .unwrap();
+    }
+
+    reader_store.reset_counts();
+    let snap2 = remote_reader.snapshot(&id2).await.unwrap();
+    assert_eq!(snap2.cursor, 3);
+    assert_eq!(snap2.wal.len(), 3);
+    assert_eq!(reader_store.slot_get_count_for(&id2, first_slot_2), 1);
+    assert_eq!(reader_store.slot_get_count_for(&id2, first_slot_2 + 1), 1);
+    assert_eq!(reader_store.slot_get_count_for(&id2, first_slot_2 + 2), 1);
+    assert_eq!(reader_store.cut_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(reader_store.root_gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn snapshot_allocated_cached_base_invalidates_stale_speculative_slot_when_control_advances() {
+    let shared = Arc::new(object_store::memory::InMemory::new());
+    let mut writer_runtime = SlotRuntime::new(shared.clone(), "spec_stale", None, false).unwrap();
+    writer_runtime.create_first = true;
+    writer_runtime.collapsed_direct_wal = true;
+    writer_runtime.collapsed_rollup_interval = 1;
+
+    let reader_store = Arc::new(SpeculativeSnapshotTestStore::new(shared));
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "spec_stale", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "advance-control".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    writer_runtime.create_index(&id, &schema).await.unwrap();
+    let writer = writer_runtime.claim_writer(&id, "writer").await.unwrap();
+
+    // Warm reader on Base_A (next_slot = 2).
+    let warm = remote_reader.snapshot(&id).await.unwrap();
+    assert_eq!(warm.cursor, 0);
+
+    let reader = Arc::new(remote_reader);
+    reader_store.reset_counts();
+    reader_store.pause_control.store(true, Ordering::SeqCst);
+    let reader_task = {
+        let reader = Arc::clone(&reader);
+        let id = id.clone();
+        tokio::spawn(async move { reader.snapshot(&id).await })
+    };
+    reader_store.control_entered.notified().await;
+    // Ensure the speculative GET on slot 2 completed against the pre-advance state (404).
+    while reader_store.slot_completed.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    // Advance slot-control (rollup seals slot 2) and write an unsealed slot 3.
+    let (b1, d1) = make_test_batch(&id, &schema, "adv-1");
+    writer_runtime
+        .commit_slot_fresh(&id, &writer, &b1, &d1)
+        .await
+        .unwrap();
+    writer_runtime.collapsed_rollup_interval = 16;
+    let (b2, d2) = make_test_batch(&id, &schema, "adv-2");
+    writer_runtime
+        .commit_slot_fresh(&id, &writer, &b2, &d2)
+        .await
+        .unwrap();
+
+    reader_store.control_release.notify_one();
+    let snap = reader_task.await.unwrap().unwrap();
+    assert_eq!(snap.cursor, 2);
+    assert_eq!(snap.wal.len(), 2);
+}
+
+#[tokio::test]
+async fn snapshot_allocated_cached_base_reloads_cleanly_on_prefetched_fence_slot() {
+    let shared = Arc::new(object_store::memory::InMemory::new());
+    let mut runtime_a = SlotRuntime::new(shared.clone(), "spec_fence", None, false).unwrap();
+    runtime_a.create_first = true;
+    runtime_a.collapsed_direct_wal = true;
+    runtime_a.collapsed_rollup_interval = 16;
+
+    let mut runtime_b = SlotRuntime::new(shared.clone(), "spec_fence", None, false).unwrap();
+    runtime_b.create_first = true;
+    runtime_b.collapsed_direct_wal = true;
+    runtime_b.collapsed_rollup_interval = 16;
+
+    let reader_store = Arc::new(SpeculativeSnapshotTestStore::new(shared));
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "spec_fence", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "fence-reload".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    runtime_a.create_index(&id, &schema).await.unwrap();
+    let _writer_a = runtime_a.claim_writer(&id, "writer-a").await.unwrap();
+
+    // Warm reader on writer-a's Base_A.
+    let warm = remote_reader.snapshot(&id).await.unwrap();
+    assert_eq!(warm.cursor, 0);
+    let fence_slot = remote_reader
+        .peek_cached_published_base(&id)
+        .unwrap()
+        .next_slot;
+
+    // Pause speculative next_slot GET after slot-control has returned Base_A.
+    let fence_slot_key = layout::slot_key(&id, fence_slot).unwrap();
+    reader_store.reset_counts();
+    *reader_store.pause_slot_suffix.lock().unwrap() = Some(fence_slot_key);
+
+    let reader = Arc::new(remote_reader);
+    let reader_task = {
+        let reader = Arc::clone(&reader);
+        let id = id.clone();
+        tokio::spawn(async move { reader.snapshot(&id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), reader_store.slot_entered.notified())
+        .await
+        .expect("reader must enter speculative next_slot probe");
+    while reader_store.control_completed.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 1);
+
+    // Writer-b takes over, writing a Fence at fence_slot and advancing slot-control,
+    // then commits an unsealed data batch at fence_slot + 1.
+    let writer_b = runtime_b.claim_writer(&id, "writer-b").await.unwrap();
+    let (b1, d1) = make_test_batch(&id, &schema, "after-fence");
+    runtime_b
+        .commit_slot_fresh(&id, &writer_b, &b1, &d1)
+        .await
+        .unwrap();
+
+    reader_store.slot_release.notify_one();
+    let snap = tokio::time::timeout(Duration::from_secs(5), reader_task)
+        .await
+        .expect("reader snapshot must complete after releasing fence probe")
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap.cursor, 1);
+    assert_eq!(snap.wal.len(), 1);
+    // Prefetched Fence slot was fetched only once and triggered a clean base reload.
+    assert_eq!(reader_store.slot_get_count_for(&id, fence_slot), 1);
+    assert_eq!(reader_store.slot_get_count_for(&id, fence_slot + 1), 1);
+}
+
+#[tokio::test]
+async fn snapshot_retired_state_never_served_from_cached_fast_path() {
+    let shared = Arc::new(object_store::memory::InMemory::new());
+    let writer_meta = crate::ObjectMetadata::new(shared.clone(), "spec_retired", None)
+        .unwrap()
+        .with_production_defaults();
+
+    let reader_store = Arc::new(SpeculativeSnapshotTestStore::new(shared));
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "spec_retired", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+
+    // Case 1: poisoning published_bases with a retired entry while index is open never returns retired.
+    let open_id = IndexId {
+        tenant: "tenant".into(),
+        index: "open-with-retired-cache".into(),
+    };
+    writer_meta.create_index(&open_id, &schema).await.unwrap();
+    let _writer = writer_meta
+        .slots
+        .claim_writer(&open_id, "writer")
+        .await
+        .unwrap();
+    let warm = remote_reader.snapshot(&open_id).await.unwrap();
+    assert_eq!(warm.cursor, 0);
+
+    let cached = remote_reader.peek_cached_published_base(&open_id).unwrap();
+    let mut retired_clone = (*cached).clone();
+    retired_clone.state.resource_retirement = Some(ResourceRetirement {
+        index: open_id.clone(),
+        retired_at_ms: 1,
+    });
+    remote_reader
+        .insert_published_base(&open_id, Arc::new(retired_clone))
+        .await;
+
+    reader_store.reset_counts();
+    let recovered_open = remote_reader.snapshot(&open_id).await.unwrap();
+    assert_eq!(recovered_open.cursor, 0);
+    assert_eq!(reader_store.cut_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_store.root_gets.load(Ordering::SeqCst), 1);
+
+    // Case 2: remote retirement invalidates cached base and returns NotFound.
+    writer_meta.retire_resource(&open_id).await.unwrap();
+    reader_store.reset_counts();
+    let err = remote_reader.snapshot(&open_id).await.unwrap_err();
+    assert!(
+        matches!(err, CommitError::NotFound),
+        "unexpected err: {err:?}"
+    );
+    assert!(remote_reader.peek_cached_published_base(&open_id).is_none());
 }

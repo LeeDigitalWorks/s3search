@@ -49,7 +49,7 @@ pub(in crate::api) const DEFAULT_WAITING_QUERIES: usize = 8;
 pub(in crate::api) const QUERY_ADMISSION_WAIT: Duration = Duration::from_millis(4);
 pub(in crate::api) const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 pub(super) const HEADER_DEADLINE: Duration = Duration::from_secs(5);
-pub(super) const CONNECTION_MAX_AGE: Duration = Duration::from_secs(35);
+pub(super) const CONNECTION_MAX_AGE: Duration = Duration::from_secs(300);
 const CONNECTION_DRAIN_DEADLINE: Duration = Duration::from_secs(35);
 const ACCEPT_RETRY_MS: [u64; 5] = [25, 50, 100, 200, 400];
 

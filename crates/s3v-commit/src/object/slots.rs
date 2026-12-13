@@ -132,7 +132,7 @@ pub(super) struct SlotRuntime {
     published_bases: std::sync::RwLock<HashMap<IndexId, Arc<CachedPublishedBase>>>,
     collapsed_writers: Mutex<HashMap<IndexId, Box<CollapsedWriterState>>>,
     collapsed_rollup_inflight: std::sync::Mutex<HashSet<IndexId>>,
-    slot_header_cache: Mutex<HashMap<(IndexId, u64), (ObjectRef, SlotPlan)>>,
+    slot_header_cache: std::sync::RwLock<HashMap<(IndexId, u64), (ObjectRef, SlotPlan)>>,
     // One bounded hint per runtime. A cut enters this cache only after its
     // predecessor receipts were reconciled and its sole new receipt is durable.
     finalized_cut: Mutex<Option<(IndexId, SlotCutIdentity)>>,
@@ -205,7 +205,7 @@ impl SlotRuntime {
             published_bases: std::sync::RwLock::new(HashMap::new()),
             collapsed_writers: Mutex::new(HashMap::new()),
             collapsed_rollup_inflight: std::sync::Mutex::new(HashSet::new()),
-            slot_header_cache: Mutex::new(HashMap::new()),
+            slot_header_cache: std::sync::RwLock::new(HashMap::new()),
             finalized_cut: Mutex::new(None),
         })
     }
@@ -330,18 +330,36 @@ impl SlotRuntime {
         self.evict_collapsed_index_caches(id).await;
     }
 
+    pub(super) fn peek_cached_published_base(
+        &self,
+        id: &IndexId,
+    ) -> Option<Arc<CachedPublishedBase>> {
+        self.published_bases
+            .read()
+            .expect("published_bases read")
+            .get(id)
+            .cloned()
+    }
+
+    pub(super) fn has_cached_slot_header(&self, id: &IndexId, ordinal: u64) -> bool {
+        self.slot_header_cache
+            .read()
+            .expect("slot_header_cache read")
+            .contains_key(&(id.clone(), ordinal))
+    }
+
     async fn evict_collapsed_index_caches(&self, id: &IndexId) {
         self.collapsed_writers.lock().await.remove(id);
         self.slot_header_cache
-            .lock()
-            .await
+            .write()
+            .expect("slot_header_cache write")
             .retain(|(index, _), _| index != id);
     }
 
     async fn evict_slot_headers_from(&self, id: &IndexId, min_ordinal: u64) {
         self.slot_header_cache
-            .lock()
-            .await
+            .write()
+            .expect("slot_header_cache write")
             .retain(|(index, ordinal), _| index != id || *ordinal < min_ordinal);
     }
 
@@ -352,7 +370,10 @@ impl SlotRuntime {
         object: ObjectRef,
         plan: SlotPlan,
     ) {
-        let mut cache = self.slot_header_cache.lock().await;
+        let mut cache = self
+            .slot_header_cache
+            .write()
+            .expect("slot_header_cache write");
         let key = (id.clone(), ordinal);
         if !cache.contains_key(&key)
             && cache.len() >= MAX_SLOT_HEADER_CACHE
