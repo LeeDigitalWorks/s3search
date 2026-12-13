@@ -152,6 +152,10 @@ impl SlotClaims {
     }
 
     pub fn with_read_backend(mut self, read_backend: Arc<dyn ObjectStore>) -> Self {
+        let conditional = self.blobs.conditional_backend();
+        self.blobs = self
+            .blobs
+            .with_routed_backends(read_backend.clone(), conditional);
         self.state = self.state.with_read_backend(read_backend);
         self
     }

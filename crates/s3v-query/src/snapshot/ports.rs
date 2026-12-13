@@ -315,7 +315,7 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                Ok(page.score_with_threshold_prepared::<5, _, _>(
+                Ok(page.score_with_threshold_prepared::<4, _, _>(
                     center,
                     metric,
                     vector,

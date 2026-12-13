@@ -582,9 +582,6 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     /// `min(plane_popcnt[p], row_popcnt)` bits.
     #[inline(always)]
     pub fn max_low_ip_for_row(&self, lower_planes: usize, row_popcnt: u16) -> u32 {
-        if self.two_delta == 0.0 {
-            return 0;
-        }
         let r = u32::from(row_popcnt);
         let mut max_ip = 0_u32;
         let mut p = 0_usize;
@@ -598,10 +595,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     /// Evaluates bit-planes `start_plane..end_plane` for one row and returns their weighted `ip`.
     #[inline(always)]
     pub fn ip_range(&self, code_words: &[u64], start_plane: usize, end_plane: usize) -> u32 {
-        if self.two_delta == 0.0 {
-            return 0;
-        }
-        let words = self.words;
+        let words = self.words.min(MAX_WORDS);
         let code_words = &code_words[..words];
         let mut ip = 0_u32;
         for (p, plane) in self.planes[start_plane..end_plane].iter().enumerate() {
@@ -626,10 +620,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         start_plane: usize,
         end_plane: usize,
     ) -> [u32; 4] {
-        if self.two_delta == 0.0 {
-            return [0; 4];
-        }
-        let words = self.words;
+        let words = self.words.min(MAX_WORDS);
         let c0 = &c0[..words];
         let c1 = &c1[..words];
         let c2 = &c2[..words];
@@ -1151,6 +1142,23 @@ mod tests {
                     "dim={dim} row={row}: exact={exact} d6={}",
                     d6[row]
                 );
+            }
+
+            let const_q = vec![0.25_f64; diff.len()];
+            let const_bp4 = BitPlaneTables::<4>::from_rotated(&const_q)
+                .unwrap()
+                .unwrap();
+            let const_t64 = NibbleTables::from_rotated(&const_q).unwrap();
+            let const_d4 = const_bp4.sign_dot_4(
+                &word_rows[0],
+                &word_rows[1],
+                &word_rows[2],
+                &word_rows[3],
+                popcnts,
+            );
+            for row in 0..4 {
+                let exact = const_t64.sign_dot_u64(&word_rows[row]).unwrap();
+                assert!((exact - const_d4[row]).abs() <= 1e-10);
             }
         }
     }

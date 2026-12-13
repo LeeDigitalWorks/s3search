@@ -5764,8 +5764,8 @@ async fn with_read_backend_routes_reads_and_preserves_inventory_reader() {
     read_backend.gets.store(0, Ordering::SeqCst);
     let snap = metadata.snapshot(&id).await.unwrap();
     assert_eq!(snap.cursor, 0);
-    assert_eq!(read_backend.gets.load(Ordering::SeqCst), 2);
-    assert_eq!(write_backend.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(read_backend.gets.load(Ordering::SeqCst), 4);
+    assert_eq!(write_backend.gets.load(Ordering::SeqCst), 0);
 
     // SlotClaims::with_read_backend routes lease reads through read_backend and writes to write_backend.
     let claims = crate::SlotClaims::new(write_backend.clone(), "read_backend_ns", None)
@@ -5806,4 +5806,215 @@ async fn with_read_backend_routes_reads_and_preserves_inventory_reader() {
     );
     assert_eq!(read_backend.gets.load(Ordering::SeqCst), 2);
     assert_eq!(write_backend.gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn with_read_backend_routes_collapsed_tail_and_observe_slot_while_keeping_conditional_puts_on_backend()
+ {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMode,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct RecordingStore {
+        inner: Arc<InMemory>,
+        gets: std::sync::Mutex<Vec<String>>,
+        puts: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl std::fmt::Display for RecordingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RecordingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RecordingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.puts
+                .lock()
+                .unwrap()
+                .push((location.to_string(), matches!(opts.mode, PutMode::Create)));
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gets.lock().unwrap().push(location.to_string());
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let shared = Arc::new(InMemory::new());
+    let write_backend = Arc::new(RecordingStore {
+        inner: shared.clone(),
+        gets: std::sync::Mutex::new(Vec::new()),
+        puts: std::sync::Mutex::new(Vec::new()),
+    });
+    let read_backend = Arc::new(RecordingStore {
+        inner: shared,
+        gets: std::sync::Mutex::new(Vec::new()),
+        puts: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let writer = crate::ObjectMetadata::new(write_backend.clone(), "collapsed_read_routing", None)
+        .unwrap()
+        .with_collapsed_direct_wal(true)
+        .with_collapsed_rollup_interval(2)
+        .with_read_backend(read_backend.clone());
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "collapsed-idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    writer.create_index(&id, &schema).await.unwrap();
+    let token = writer.claim_writer(&id, "writer").await.unwrap();
+    for seq in 0..3 {
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: schema.version,
+            request_id: format!("req-{seq}"),
+            mutations: vec![Mutation::Delete {
+                key: format!("k-{seq}"),
+            }],
+        };
+        let digest =
+            s3v_format::encode_hex_lower(&Sha256::digest(serde_json::to_vec(&batch).unwrap()));
+        if seq == 2 {
+            // Confirm the final unsealed collapsed-tail write issues only a conditional slot PUT.
+            write_backend.puts.lock().unwrap().clear();
+        }
+        writer
+            .commit_slot_fresh(&id, &token, &batch, &digest)
+            .await
+            .unwrap();
+        if seq == 1 {
+            let rollup_puts = write_backend.puts.lock().unwrap().clone();
+            assert!(
+                rollup_puts
+                    .iter()
+                    .any(|(path, is_create)| *is_create && path.contains("/wal/slots/")),
+                "expected conditional slot PUT on write_backend, got {rollup_puts:?}"
+            );
+            assert!(
+                rollup_puts
+                    .iter()
+                    .any(|(path, is_create)| *is_create && path.contains("/slot-cuts/")),
+                "expected conditional cut PUT on write_backend, got {rollup_puts:?}"
+            );
+            assert!(
+                rollup_puts
+                    .iter()
+                    .any(|(path, is_create)| *is_create && path.contains("/slot-roots/")),
+                "expected conditional root PUT on write_backend, got {rollup_puts:?}"
+            );
+        } else if seq == 2 {
+            let tail_puts = write_backend.puts.lock().unwrap().clone();
+            assert_eq!(
+                tail_puts.len(),
+                1,
+                "expected 1-RTT slot PUT, got {tail_puts:?}"
+            );
+            assert!(tail_puts[0].1 && tail_puts[0].0.contains("/wal/slots/"));
+        }
+    }
+
+    assert!(read_backend.puts.lock().unwrap().is_empty());
+
+    write_backend.gets.lock().unwrap().clear();
+    read_backend.gets.lock().unwrap().clear();
+
+    let reader = crate::ObjectMetadata::new(write_backend.clone(), "collapsed_read_routing", None)
+        .unwrap()
+        .with_collapsed_direct_wal(true)
+        .with_read_backend(read_backend.clone());
+    let snap = reader.snapshot(&id).await.unwrap();
+    assert_eq!(snap.cursor, 3);
+    assert_eq!(snap.wal.len(), 3);
+
+    assert!(
+        write_backend.gets.lock().unwrap().is_empty(),
+        "expected no GETs on write_backend during collapsed snapshot"
+    );
+    let read_gets = read_backend.gets.lock().unwrap().clone();
+    assert!(
+        read_gets.iter().any(|path| path.contains("/wal/slots/")),
+        "expected collapsed-tail slot GETs on read_backend, got {read_gets:?}"
+    );
+    assert!(
+        read_gets.iter().any(|path| path.contains("/slot-cuts/")),
+        "expected cut GET on read_backend, got {read_gets:?}"
+    );
+    assert!(
+        read_gets.iter().any(|path| path.contains("/slot-roots/")),
+        "expected root GET on read_backend, got {read_gets:?}"
+    );
+
+    write_backend.gets.lock().unwrap().clear();
+    read_backend.gets.lock().unwrap().clear();
+    assert!(
+        reader
+            .slots
+            .claims
+            .blobs
+            .observe_slot(&id, 1)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(write_backend.gets.lock().unwrap().is_empty());
+    assert_eq!(read_backend.gets.lock().unwrap().len(), 1);
+    assert!(read_backend.puts.lock().unwrap().is_empty());
 }

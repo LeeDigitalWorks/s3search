@@ -744,3 +744,177 @@ fn wave9_prepared_query_fwht_microbench() {
         dt_legacy.as_secs_f64() / dt_shared.as_secs_f64(),
     );
 }
+
+#[test]
+#[ignore = "Wave 10 release microbenchmark for branchless 4-bit BitPlaneTables<4> and skip-records rerank"]
+fn wave10_rabitq_4bit_and_skip_docs_microbench() {
+    println!("\n=== WAVE 10 RELEASE MICROBENCHMARKS ===");
+
+    // (a) RaBitQ 768d (24x512=12,288 vecs/q): BitPlaneTables<5> vs BitPlaneTables<4>
+    {
+        let dim = 768;
+        let clusters = 24;
+        let rows_per_cluster = 512;
+        let queries = 20;
+        let center: Vec<f64> = (0..dim).map(|i| ((i % 19) as f64 - 9.0) * 0.03).collect();
+        let norm_c = center.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let center_unit: Vec<f64> = center.iter().map(|v| v / norm_c).collect();
+        let docs: Vec<VersionedDocument> = (0..rows_per_cluster)
+            .map(|r| {
+                make_doc(
+                    format!("doc-{r:04}"),
+                    (r + 1) as u64,
+                    (0..dim)
+                        .map(|i| (((i * 7 + r * 13) % 31) as f32 - 15.0) * 0.05)
+                        .collect(),
+                    false,
+                )
+            })
+            .collect();
+        let payload = encode_with_metric(
+            Encoding::RaBitQ,
+            Metric::Cosine,
+            &center_unit,
+            dim,
+            docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+        )
+        .unwrap();
+        let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+        let c_rot = rabitq::rotate(dim, &center_unit).unwrap();
+        let query: Vec<f32> = (0..dim)
+            .map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.07)
+            .collect();
+        let q_coord = coordinates(Metric::Cosine, &query);
+        let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
+        let q_rel_norm_sq = squared_distance(&center_unit, &q_coord);
+        let total_vecs = (queries * clusters * rows_per_cluster) as f64;
+
+        let t_bp5 = Instant::now();
+        let mut acc5 = 0.0_f64;
+        for _ in 0..queries {
+            let mut cutoff = f64::INFINITY;
+            let mut kept = 0usize;
+            for _ in 0..clusters {
+                owned
+                    .score_with_threshold_prepared::<5, _, _>(
+                        None,
+                        Metric::Cosine,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut cutoff,
+                        false,
+                        |_| false,
+                        |_, _, _, d, c| {
+                            acc5 += d;
+                            kept += 1;
+                            if kept >= 128 {
+                                *c = d;
+                            }
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let bp5_dt = t_bp5.elapsed();
+
+        let t_bp4 = Instant::now();
+        let mut acc4 = 0.0_f64;
+        for _ in 0..queries {
+            let mut cutoff = f64::INFINITY;
+            let mut kept = 0usize;
+            for _ in 0..clusters {
+                owned
+                    .score_with_threshold_prepared::<4, _, _>(
+                        None,
+                        Metric::Cosine,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut cutoff,
+                        false,
+                        |_| false,
+                        |_, _, _, d, c| {
+                            acc4 += d;
+                            kept += 1;
+                            if kept >= 128 {
+                                *c = d;
+                            }
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let bp4_dt = t_bp4.elapsed();
+        black_box((acc5, acc4));
+
+        println!(
+            "(a) RaBitQ 768d (12,288 vecs/q): bp5={:.2} ms/q ({:.1} ns/v) | bp4={:.2} ms/q ({:.1} ns/v) | speedup={:.2}x",
+            bp5_dt.as_secs_f64() * 1e3 / queries as f64,
+            bp5_dt.as_nanos() as f64 / total_vecs,
+            bp4_dt.as_secs_f64() * 1e3 / queries as f64,
+            bp4_dt.as_nanos() as f64 / total_vecs,
+            bp5_dt.as_secs_f64() / bp4_dt.as_secs_f64(),
+        );
+    }
+
+    // (b) 8-shard x 10x768d matched Records clone vs skip-records EMPTY_RECORDS reuse
+    {
+        let dim = 768usize;
+        let shards = 8usize;
+        let top_k = 10usize;
+        let iters = 2000usize;
+        let shard_docs: Vec<Arc<VersionedDocument>> = (0..top_k)
+            .map(|i| {
+                Arc::new(make_doc(
+                    format!("s0__bulk-{i:012}"),
+                    (i + 1) as u64,
+                    (0..dim)
+                        .map(|d| (((d * 5 + i * 3) % 41) as f32 - 20.0) * 0.04)
+                        .collect(),
+                    true,
+                ))
+            })
+            .collect();
+        let empty_records: Arc<BTreeMap<String, VersionedDocument>> = Arc::new(BTreeMap::new());
+
+        let t_clone = Instant::now();
+        let mut clone_len = 0usize;
+        for _ in 0..iters {
+            for _ in 0..shards {
+                let matched: BTreeMap<String, VersionedDocument> = shard_docs
+                    .iter()
+                    .map(|doc| {
+                        (
+                            doc.document.key.clone(),
+                            Arc::unwrap_or_clone(Arc::clone(doc)),
+                        )
+                    })
+                    .collect();
+                let arc = Arc::new(matched);
+                clone_len += arc.len();
+            }
+        }
+        let dt_clone = t_clone.elapsed();
+
+        let t_skip = Instant::now();
+        let mut skip_len = 0usize;
+        for _ in 0..iters {
+            for _ in 0..shards {
+                let arc = Arc::clone(&empty_records);
+                skip_len += arc.len();
+            }
+        }
+        let dt_skip = t_skip.elapsed();
+        black_box((clone_len, skip_len));
+
+        println!(
+            "(b) 8-shard top_k=10x768d Records materialization: clone_btreemap={:.2} us/q | skip_empty_arc={:.2} us/q | speedup={:.1}x",
+            dt_clone.as_secs_f64() * 1e6 / iters as f64,
+            dt_skip.as_secs_f64() * 1e6 / iters as f64,
+            dt_clone.as_secs_f64() / dt_skip.as_secs_f64(),
+        );
+    }
+}

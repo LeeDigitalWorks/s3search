@@ -829,3 +829,575 @@ async fn flat_in_memory_centroid_search_matches_unscoped_bit_for_bit_without_rot
         }
     }
 }
+
+#[tokio::test]
+async fn skip_matched_records_task_local_defaults_false_and_scopes() {
+    assert!(!prepared_query::skip_matched_records());
+
+    with_skip_matched_records(true, async {
+        assert!(prepared_query::skip_matched_records());
+        with_skip_matched_records(false, async {
+            assert!(!prepared_query::skip_matched_records());
+        })
+        .await;
+        assert!(prepared_query::skip_matched_records());
+    })
+    .await;
+
+    assert!(!prepared_query::skip_matched_records());
+}
+
+#[tokio::test]
+async fn compact_search_skip_matched_records_omits_records_with_identical_hits() {
+    let dim = 12;
+    let id = IndexId {
+        tenant: "t-skip-compact".into(),
+        index: "idx-skip-compact".into(),
+    };
+    let query_vec = synthetic_vector(55, dim);
+
+    for (encoding, metric) in [
+        (Encoding::RaBitQ, Metric::Cosine),
+        (Encoding::RaBitQ, Metric::Euclidean),
+        (Encoding::Int8, Metric::Euclidean),
+    ] {
+        let schema = IndexSchema {
+            version: 1,
+            dimension: dim,
+            metric,
+        };
+        let mut docs = Vec::new();
+        for idx in 0..10 {
+            docs.push(make_doc(
+                format!("doc-{idx:02}"),
+                synthetic_vector(idx * 13 + 3, dim),
+                idx as u64 + 1,
+            ));
+        }
+        docs.sort_by(|a, b| a.document.key.cmp(&b.document.key));
+        let center = s3v_index::coordinates(metric, &docs[0].document.vector);
+        let payload = encode_with_metric(
+            encoding,
+            metric,
+            &center,
+            dim,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        let owned = decode_owned(&payload, encoding, dim).unwrap();
+        let batch: Arc<dyn ProtectedCandidateBatch> = Arc::new(DecodedCandidateBatch {
+            page: owned,
+            supports_prepared: encoding == Encoding::RaBitQ,
+        });
+
+        let cluster = Cluster {
+            center,
+            pages: vec![object_ref("cand-0", payload.len() as u64)],
+            encoding: Some(encoding),
+            rerank_pages: vec![object_ref("rerank-0", 256)],
+            filter_terms: None,
+            filter_hints: None,
+        };
+        let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(docs.len() as u64));
+        let view = TestCheckpointView {
+            id: id.clone(),
+            schema: schema.clone(),
+            packed_flag: true,
+            encoding: Some(encoding),
+            clusters_list: Some(vec![cluster.clone()]),
+            l0_centers: None,
+            l1_partitions: HashMap::new(),
+            candidate_batches: HashMap::from([("cand-0".into(), batch)]),
+            rerank_pages: HashMap::from([("rerank-0".into(), docs.clone())]),
+            page_count: 1,
+        };
+
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(StubFactory {
+                base_records: Records::new(),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let cpu = Arc::new(Semaphore::new(2));
+        let workspace =
+            SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let clusters = [&cluster];
+        let changed = BTreeSet::new();
+        let request = crate::CentroidQuery {
+            vector: &query_vec,
+            top_k: 4,
+            probes: 1,
+            filter: None,
+        };
+
+        let (unscoped_hits, unscoped_records) = search_compact_pages(
+            &NoopRead,
+            &cache,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view,
+            encoding,
+            &clusters,
+            request,
+            Some(8),
+            Records::new(),
+            &changed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unscoped_hits.len(), 4);
+        assert_eq!(unscoped_records.len(), 4);
+
+        let (false_hits, false_records) = with_skip_matched_records(false, async {
+            search_compact_pages(
+                &NoopRead,
+                &cache,
+                cpu.clone(),
+                &workspace,
+                &key,
+                &view,
+                encoding,
+                &clusters,
+                request,
+                Some(8),
+                Records::new(),
+                &changed,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_hits_bit_identical(&false_hits, &unscoped_hits);
+        assert_eq!(*false_records, *unscoped_records);
+
+        // Run twice so both cache-miss and cache-hit rerank paths are verified with skip=true.
+        for _ in 0..2 {
+            let (skipped_hits, skipped_records) = with_skip_matched_records(true, async {
+                search_compact_pages(
+                    &NoopRead,
+                    &cache,
+                    cpu.clone(),
+                    &workspace,
+                    &key,
+                    &view,
+                    encoding,
+                    &clusters,
+                    request,
+                    Some(8),
+                    Records::new(),
+                    &changed,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            assert_hits_bit_identical(&skipped_hits, &unscoped_hits);
+            assert!(skipped_records.is_empty());
+        }
+
+        // Also verify empty-candidates overlay-only scoring path.
+        let mut overlay = Records::new();
+        for doc in docs.iter().take(5) {
+            overlay.insert(doc.document.key.clone(), doc.clone());
+        }
+        let (overlay_unscoped_hits, overlay_unscoped_records) = search_compact_pages(
+            &NoopRead,
+            &cache,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view,
+            encoding,
+            &[],
+            request,
+            Some(8),
+            overlay.clone(),
+            &changed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(overlay_unscoped_hits.len(), 4);
+        assert_eq!(overlay_unscoped_records.len(), 4);
+
+        let (overlay_false_hits, overlay_false_records) = with_skip_matched_records(false, async {
+            search_compact_pages(
+                &NoopRead,
+                &cache,
+                cpu.clone(),
+                &workspace,
+                &key,
+                &view,
+                encoding,
+                &[],
+                request,
+                Some(8),
+                overlay.clone(),
+                &changed,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_hits_bit_identical(&overlay_false_hits, &overlay_unscoped_hits);
+        assert_eq!(*overlay_false_records, *overlay_unscoped_records);
+
+        let (overlay_skipped_hits, overlay_skipped_records) =
+            with_skip_matched_records(true, async {
+                search_compact_pages(
+                    &NoopRead,
+                    &cache,
+                    cpu.clone(),
+                    &workspace,
+                    &key,
+                    &view,
+                    encoding,
+                    &[],
+                    request,
+                    Some(8),
+                    overlay,
+                    &changed,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_hits_bit_identical(&overlay_skipped_hits, &overlay_unscoped_hits);
+        assert!(overlay_skipped_records.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn hierarchical_filtered_merge_skip_matched_records_omits_records_with_identical_hits() {
+    let dim = 12;
+    let id = IndexId {
+        tenant: "t-hier-skip".into(),
+        index: "idx-hier-skip".into(),
+    };
+    let query_vec = synthetic_vector(77, dim);
+    let schema = IndexSchema {
+        version: 1,
+        dimension: dim,
+        metric: Metric::Cosine,
+    };
+
+    let mut l0_centers = Vec::new();
+    let mut l1_partitions = HashMap::new();
+    let mut candidate_batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>> = HashMap::new();
+    let mut rerank_pages = HashMap::new();
+    let mut seq = 1u64;
+
+    // L0=0 has the closest center to query_vec but only 1 matching record;
+    // L0=1 has the remaining matching records so filtered search triggers L0 wave merge.
+    for l0 in 0..2 {
+        let l0_center_vec = if l0 == 0 {
+            query_vec.clone()
+        } else {
+            query_vec.iter().map(|v| -v).collect()
+        };
+        l0_centers.push(s3v_index::coordinates(Metric::Cosine, &l0_center_vec));
+
+        let mut docs = Vec::new();
+        for d_idx in 0..5 {
+            let mut doc = make_doc(
+                format!("doc-{l0}-{d_idx:02}"),
+                synthetic_vector(l0 * 50 + d_idx + 1, dim),
+                seq,
+            );
+            seq += 1;
+            let matches_filter = (l0 == 0 && d_idx == 0) || (l0 == 1 && d_idx < 4);
+            doc.document
+                .metadata
+                .insert("keep".into(), serde_json::Value::Bool(matches_filter));
+            docs.push(doc);
+        }
+        docs.sort_by(|a, b| a.document.key.cmp(&b.document.key));
+        let center = s3v_index::coordinates(Metric::Cosine, &docs[0].document.vector);
+        let payload = encode_with_metric(
+            Encoding::RaBitQ,
+            Metric::Cosine,
+            &center,
+            dim,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+        let cand_key = format!("cand-hier-l0-{l0}");
+        candidate_batches.insert(
+            cand_key.clone(),
+            Arc::new(DecodedCandidateBatch {
+                page: owned,
+                supports_prepared: true,
+            }),
+        );
+        let rerank_key = format!("rerank-hier-l0-{l0}");
+        rerank_pages.insert(rerank_key.clone(), docs);
+        let cluster = Cluster {
+            center,
+            pages: vec![object_ref(&cand_key, payload.len() as u64)],
+            encoding: Some(Encoding::RaBitQ),
+            rerank_pages: vec![object_ref(&rerank_key, 256)],
+            filter_terms: None,
+            filter_hints: None,
+        };
+        l1_partitions.insert(
+            l0,
+            Arc::new(HierarchicalL1Partition::new(
+                l0,
+                vec![cluster],
+                Some(Encoding::RaBitQ),
+                true,
+            )),
+        );
+    }
+
+    let indexed_through = seq - 1;
+    let view: ProtectedView = Arc::new(TestCheckpointView {
+        id: id.clone(),
+        schema: schema.clone(),
+        packed_flag: true,
+        encoding: Some(Encoding::RaBitQ),
+        clusters_list: None,
+        l0_centers: Some(l0_centers),
+        l1_partitions,
+        candidate_batches,
+        rerank_pages,
+        page_count: 1,
+    });
+    let make_cache = || {
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(StubFactory {
+                base_records: Records::new(),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(indexed_through));
+        cache
+            .centroid_directories
+            .remember(key, Arc::clone(&view), 1024);
+        cache
+    };
+    let snapshot = Snapshot {
+        wal_floor: indexed_through,
+        schema: schema.clone(),
+        manifest: Some(manifest_ref(indexed_through)),
+        wal: Vec::new(),
+        cursor: indexed_through,
+        slot_cut: None,
+    };
+    let budget =
+        SharedWalBatchBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver)).unwrap();
+    let cpu = Arc::new(Semaphore::new(2));
+    let workspace =
+        SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+            .unwrap();
+    let filter = s3v_filter::Filter::Eq {
+        field: "keep".into(),
+        value: serde_json::Value::Bool(true),
+    };
+    let request = crate::CentroidQuery {
+        vector: &query_vec,
+        top_k: 4,
+        probes: 1,
+        filter: Some(&filter),
+    };
+
+    let (unscoped_hits, unscoped_records) = with_hierarchical_l0_probes(1, async {
+        search_centroid_snapshot(
+            &NoopRead,
+            &id,
+            snapshot.clone(),
+            &make_cache(),
+            &budget,
+            cpu.clone(),
+            &workspace,
+            Some(8),
+            request,
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .expect("filtered hierarchical search result");
+    assert_eq!(unscoped_hits.len(), 4);
+    assert_eq!(unscoped_records.len(), 4);
+    assert!(unscoped_hits.iter().any(|h| h.key.starts_with("doc-0-")));
+    assert!(unscoped_hits.iter().any(|h| h.key.starts_with("doc-1-")));
+
+    let (false_hits, false_records) = with_hierarchical_l0_probes(1, async {
+        with_skip_matched_records(false, async {
+            search_centroid_snapshot(
+                &NoopRead,
+                &id,
+                snapshot.clone(),
+                &make_cache(),
+                &budget,
+                cpu.clone(),
+                &workspace,
+                Some(8),
+                request,
+            )
+            .await
+        })
+        .await
+    })
+    .await
+    .unwrap()
+    .expect("filtered hierarchical false-scope result");
+    assert_hits_bit_identical(&false_hits, &unscoped_hits);
+    assert_eq!(*false_records, *unscoped_records);
+
+    let (skipped_hits, skipped_records) = with_hierarchical_l0_probes(1, async {
+        with_skip_matched_records(true, async {
+            search_centroid_snapshot(
+                &NoopRead,
+                &id,
+                snapshot,
+                &make_cache(),
+                &budget,
+                cpu.clone(),
+                &workspace,
+                Some(8),
+                request,
+            )
+            .await
+        })
+        .await
+    })
+    .await
+    .unwrap()
+    .expect("filtered hierarchical skip-records result");
+    assert_hits_bit_identical(&skipped_hits, &unscoped_hits);
+    assert!(skipped_records.is_empty());
+}
+
+#[tokio::test]
+async fn compact_search_rejects_duplicate_candidate_key() {
+    let dim = 8;
+    let id = IndexId {
+        tenant: "t-dup".into(),
+        index: "idx-dup".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: dim,
+        metric: Metric::Euclidean,
+    };
+    let query_vec = synthetic_vector(31, dim);
+
+    let doc_a1 = make_doc("dup-key".into(), synthetic_vector(1, dim), 1);
+    let doc_a2 = make_doc("dup-key".into(), synthetic_vector(1, dim), 2);
+    let center = s3v_index::coordinates(Metric::Euclidean, &doc_a1.document.vector);
+
+    let payload0 = encode_with_metric(
+        Encoding::Int8,
+        Metric::Euclidean,
+        &center,
+        dim,
+        std::iter::once((0u32, &doc_a1)),
+    )
+    .unwrap();
+    let payload1 = encode_with_metric(
+        Encoding::Int8,
+        Metric::Euclidean,
+        &center,
+        dim,
+        std::iter::once((0u32, &doc_a2)),
+    )
+    .unwrap();
+
+    let c0 = Cluster {
+        center: center.clone(),
+        pages: vec![object_ref("cand-0", payload0.len() as u64)],
+        encoding: Some(Encoding::Int8),
+        rerank_pages: vec![object_ref("rerank-0", 128)],
+        filter_terms: None,
+        filter_hints: None,
+    };
+    let c1 = Cluster {
+        center,
+        pages: vec![object_ref("cand-1", payload1.len() as u64)],
+        encoding: Some(Encoding::Int8),
+        rerank_pages: vec![object_ref("rerank-1", 128)],
+        filter_terms: None,
+        filter_hints: None,
+    };
+    let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(2));
+    let view = TestCheckpointView {
+        id,
+        schema,
+        packed_flag: true,
+        encoding: Some(Encoding::Int8),
+        clusters_list: Some(vec![c0.clone(), c1.clone()]),
+        l0_centers: None,
+        l1_partitions: HashMap::new(),
+        candidate_batches: HashMap::from([
+            (
+                "cand-0".into(),
+                Arc::new(DecodedCandidateBatch {
+                    page: decode_owned(&payload0, Encoding::Int8, dim).unwrap(),
+                    supports_prepared: false,
+                }) as Arc<dyn ProtectedCandidateBatch>,
+            ),
+            (
+                "cand-1".into(),
+                Arc::new(DecodedCandidateBatch {
+                    page: decode_owned(&payload1, Encoding::Int8, dim).unwrap(),
+                    supports_prepared: false,
+                }) as Arc<dyn ProtectedCandidateBatch>,
+            ),
+        ]),
+        rerank_pages: HashMap::from([
+            ("rerank-0".into(), vec![doc_a1]),
+            ("rerank-1".into(), vec![doc_a2]),
+        ]),
+        page_count: 1,
+    };
+
+    let cache = SnapshotCache::new(
+        8 * 1024 * 1024,
+        Arc::new(StubFactory {
+            base_records: Records::new(),
+        }),
+        Arc::new(UnitObserver),
+    );
+    let cpu = Arc::new(Semaphore::new(2));
+    let workspace =
+        SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+            .unwrap();
+    let clusters = [&c0, &c1];
+    let changed = BTreeSet::new();
+    let request = crate::CentroidQuery {
+        vector: &query_vec,
+        top_k: 4,
+        probes: 2,
+        filter: None,
+    };
+
+    // Run twice to exercise both cache-miss and cache-hit duplicate detection.
+    for _ in 0..2 {
+        let err = search_compact_pages(
+            &NoopRead,
+            &cache,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view,
+            Encoding::Int8,
+            &clusters,
+            request,
+            Some(8),
+            Records::new(),
+            &changed,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg == "duplicate compact candidate key"),
+            "unexpected error: {err:?}"
+        );
+    }
+}

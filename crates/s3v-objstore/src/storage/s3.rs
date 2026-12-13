@@ -194,7 +194,7 @@ impl ObjectStoreBlob {
             .with_virtual_hosted_style_request(config.virtual_hosted_style)
             .with_client_options(client_options)
             .with_retry(RetryConfig {
-                max_retries: 3,
+                max_retries: 4,
                 retry_timeout: Duration::from_secs(5),
                 backoff: BackoffConfig {
                     init_backoff: Duration::from_millis(25),

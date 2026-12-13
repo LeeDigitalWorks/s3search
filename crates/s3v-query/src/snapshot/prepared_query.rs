@@ -71,6 +71,10 @@ tokio::task_local! {
     static PREPARED_VECTOR_QUERY: Arc<PreparedVectorQuery>;
 }
 
+tokio::task_local! {
+    static SKIP_MATCHED_RECORDS: bool;
+}
+
 /// Scope a precomputed query transform for shard snapshot searches on the current task.
 pub async fn with_prepared_vector_query<F>(
     prepared: Arc<PreparedVectorQuery>,
@@ -80,6 +84,19 @@ where
     F: std::future::Future,
 {
     PREPARED_VECTOR_QUERY.scope(prepared, future).await
+}
+
+/// Scope whether compact snapshot searches can omit building matched `Records`.
+pub async fn with_skip_matched_records<F>(skip: bool, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    SKIP_MATCHED_RECORDS.scope(skip, future).await
+}
+
+/// Return whether the current task requested skipping matched `Records` materialization.
+pub(crate) fn skip_matched_records() -> bool {
+    SKIP_MATCHED_RECORDS.try_with(|v| *v).unwrap_or(false)
 }
 
 /// Return the active [`PreparedVectorQuery`] only if its `(metric, dimension, vector_len)` matches.

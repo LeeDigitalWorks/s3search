@@ -501,13 +501,22 @@ fn merge_search_results(
             .then_with(|| a.key.cmp(&b.key))
     });
     merged.truncate(top_k);
-    let kept: BTreeSet<&str> = merged.iter().map(|h| h.key.as_str()).collect();
+    *best_hits = merged;
+    if super::prepared_query::skip_matched_records() {
+        if !best_records.is_empty() {
+            *best_records = Arc::clone(&compact_search::EMPTY_RECORDS);
+        }
+        return;
+    }
+    if best_records.is_empty() && extra_records.is_empty() {
+        return;
+    }
+    let kept: BTreeSet<&str> = best_hits.iter().map(|h| h.key.as_str()).collect();
     let mut records = Records::new();
     for key in kept {
         if let Some(record) = best_records.get(key).or_else(|| extra_records.get(key)) {
             records.insert(key.to_owned(), record.clone());
         }
     }
-    *best_hits = merged;
     *best_records = Arc::new(records);
 }

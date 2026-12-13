@@ -18,6 +18,25 @@ use tokio::sync::{Notify, Semaphore};
 
 const DEFAULT_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(5);
 
+pub(super) static EMPTY_RECORDS: std::sync::LazyLock<Arc<Records>> =
+    std::sync::LazyLock::new(|| Arc::new(Records::new()));
+
+struct SeenCandidateKey(Arc<VersionedDocument>);
+
+impl PartialEq for SeenCandidateKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.document.key == other.0.document.key
+    }
+}
+
+impl Eq for SeenCandidateKey {}
+
+impl std::hash::Hash for SeenCandidateKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.document.key.hash(state);
+    }
+}
+
 tokio::task_local! {
     static GLOBAL_RERANK_SLOT: (Arc<GlobalRerankCoordinator>, usize);
 }
@@ -1212,7 +1231,7 @@ pub(super) async fn search_compact_pages_timed(
     if candidates.values.is_empty() {
         drop(candidates);
         if overlay.records.is_empty() {
-            return Ok((Vec::new(), Arc::new(Records::new())));
+            return Ok((Vec::new(), Arc::clone(&EMPTY_RECORDS)));
         }
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
         let hits = crate::score_records(
@@ -1222,6 +1241,9 @@ pub(super) async fn search_compact_pages_timed(
             request.top_k,
             request.filter,
         )?;
+        if super::prepared_query::skip_matched_records() {
+            return Ok((hits, Arc::clone(&EMPTY_RECORDS)));
+        }
         let matched = hits
             .iter()
             .map(|hit| {
@@ -1282,7 +1304,7 @@ pub(super) async fn search_compact_pages_timed(
     let mut prevalidated_records: Vec<(Arc<VersionedDocument>, Option<f64>)> =
         Vec::with_capacity(selected_count);
     let mut unvalidated_records: Vec<Arc<VersionedDocument>> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::with_capacity(selected_count);
+    let mut seen_keys: HashSet<SeenCandidateKey> = HashSet::with_capacity(selected_count);
     let mut cache_misses = Vec::new();
     for (ordinal, local, candidates) in requests {
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
@@ -1304,7 +1326,7 @@ pub(super) async fn search_compact_pages_timed(
                         ));
                     };
                     if overlay.records.contains_key(&candidate.key)
-                        || !seen_keys.insert(candidate.key)
+                        || !seen_keys.insert(SeenCandidateKey(Arc::clone(record)))
                     {
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
                     }
@@ -1322,7 +1344,7 @@ pub(super) async fn search_compact_pages_timed(
         }
     }
     if !cache_misses.is_empty() {
-        type DecodedRerankEntry = (String, Arc<VersionedDocument>, Option<f64>, bool);
+        type DecodedRerankEntry = (Arc<VersionedDocument>, Option<f64>, bool);
         let mut pages = futures::stream::iter(cache_misses)
             .map(|(ordinal, local, cache_object, candidates)| async move {
                 if let Some(rerank_object) = cache_object {
@@ -1379,7 +1401,7 @@ pub(super) async fn search_compact_pages_timed(
                                     "compact candidate disagrees with canonical record".into(),
                                 ));
                             };
-                            Ok((candidate.key, Arc::clone(record), inv_norm, prevalidated))
+                            Ok((Arc::clone(record), inv_norm, prevalidated))
                         })
                         .collect::<Result<Vec<DecodedRerankEntry>>>()
                 } else {
@@ -1415,7 +1437,7 @@ pub(super) async fn search_compact_pages_timed(
                                         "compact candidate disagrees with canonical record".into(),
                                     )
                                 })?;
-                            Ok((candidate.key, Arc::new(record), None, false))
+                            Ok((Arc::new(record), None, false))
                         })
                         .collect::<Result<Vec<DecodedRerankEntry>>>()
                 }
@@ -1423,8 +1445,10 @@ pub(super) async fn search_compact_pages_timed(
             .buffer_unordered(cache.centroid_read_window);
         let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
         while let Some(page) = pages.try_next().await? {
-            for (doc_key, record, inv_norm, prevalidated) in page {
-                if overlay.records.contains_key(&doc_key) || !seen_keys.insert(doc_key) {
+            for (record, inv_norm, prevalidated) in page {
+                if overlay.records.contains_key(&record.document.key)
+                    || !seen_keys.insert(SeenCandidateKey(Arc::clone(&record)))
+                {
                     return Err(Error::Corrupt("duplicate compact candidate key".into()));
                 }
                 if prevalidated {
@@ -1436,6 +1460,7 @@ pub(super) async fn search_compact_pages_timed(
         }
         drop(fetch);
     }
+    drop(seen_keys);
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
     let hits = crate::score_prevalidated_and_overlay_records(
         &key.schema,
@@ -1450,6 +1475,9 @@ pub(super) async fn search_compact_pages_timed(
         request.top_k,
         request.filter,
     )?;
+    if super::prepared_query::skip_matched_records() {
+        return Ok((hits, Arc::clone(&EMPTY_RECORDS)));
+    }
     let matched: Records = if prevalidated_records.len() + unvalidated_records.len() <= 128 {
         hits.iter()
             .map(|hit| {
