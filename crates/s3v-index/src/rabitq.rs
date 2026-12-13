@@ -406,6 +406,7 @@ pub struct BitPlaneTables<const BITS: usize> {
     c0: f64,
     two_v_min: f64,
     two_delta: f64,
+    plane_popcnt: [u32; BITS],
     planes: [[u64; MAX_WORDS]; BITS],
 }
 
@@ -516,6 +517,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
             return None;
         }
         let mut planes = [[0_u64; MAX_WORDS]; BITS];
+        let mut plane_popcnt = [0_u32; BITS];
         if span == 0.0 {
             let v_min_f64 = f64::from(v_min);
             return Some(Self {
@@ -524,6 +526,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
                 c0: -v_min_f64 * (padded_dim as f64),
                 two_v_min: 2.0 * v_min_f64,
                 two_delta: 0.0,
+                plane_popcnt,
                 planes,
             });
         }
@@ -533,7 +536,6 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         if !inv_delta.is_finite() || delta == 0.0 {
             return None;
         }
-        let mut plane_popcnt = [0_u64; BITS];
         for (word_idx, chunk) in values.chunks(64).enumerate() {
             let mut word_planes = [0_u64; BITS];
             for (bit_idx, &val) in chunk.iter().enumerate() {
@@ -544,12 +546,12 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
             }
             for p in 0..BITS {
                 planes[p][word_idx] = word_planes[p];
-                plane_popcnt[p] += u64::from(word_planes[p].count_ones());
+                plane_popcnt[p] += word_planes[p].count_ones();
             }
         }
         let mut weighted_plane_sum = 0.0_f64;
         for (p, &cnt) in plane_popcnt.iter().enumerate() {
-            weighted_plane_sum += ((1_u64 << p) as f64) * (cnt as f64);
+            weighted_plane_sum += ((1_u64 << p) as f64) * f64::from(cnt);
         }
         let v_min_f64 = f64::from(v_min);
         let c0 = -v_min_f64 * (padded_dim as f64) - delta * weighted_plane_sum;
@@ -559,6 +561,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
             c0,
             two_v_min: 2.0 * v_min_f64,
             two_delta: 2.0 * delta,
+            plane_popcnt,
             planes,
         })
     }
@@ -568,23 +571,95 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         self.padded_dim
     }
 
-    /// Approximates `<s, q_rot>` for one row using precomputed `row_popcnt` and `u64` words.
+    /// Converts an integer weighted plane-popcount sum `ip` and `row_popcnt` into `<s, q_rot>`.
     #[inline(always)]
-    pub fn sign_dot(&self, code_words: &[u64], row_popcnt: u16) -> f64 {
+    pub fn dot_from_ip(&self, row_popcnt: u16, ip: u32) -> f64 {
+        self.c0 + self.two_v_min * f64::from(row_popcnt) + self.two_delta * f64::from(ip)
+    }
+
+    /// Exact conservative upper bound on the integer contribution of bit-planes `0..lower_planes`
+    /// for a row with `row_popcnt` set bits: each plane `p` can intersect at most
+    /// `min(plane_popcnt[p], row_popcnt)` bits.
+    #[inline(always)]
+    pub fn max_low_ip_for_row(&self, lower_planes: usize, row_popcnt: u16) -> u32 {
+        if self.two_delta == 0.0 {
+            return 0;
+        }
+        let r = u32::from(row_popcnt);
+        let mut max_ip = 0_u32;
+        let mut p = 0_usize;
+        while p < lower_planes && p < BITS {
+            max_ip += self.plane_popcnt[p].min(r) << p;
+            p += 1;
+        }
+        max_ip
+    }
+
+    /// Evaluates bit-planes `start_plane..end_plane` for one row and returns their weighted `ip`.
+    #[inline(always)]
+    pub fn ip_range(&self, code_words: &[u64], start_plane: usize, end_plane: usize) -> u32 {
+        if self.two_delta == 0.0 {
+            return 0;
+        }
         let words = self.words;
         let code_words = &code_words[..words];
         let mut ip = 0_u32;
-        if self.two_delta != 0.0 {
-            for (p, plane) in self.planes.iter().enumerate() {
-                let plane = &plane[..words];
-                let mut s = 0_u32;
-                for (&w, &pw) in code_words.iter().zip(plane) {
-                    s += (w & pw).count_ones();
-                }
-                ip += s << p;
+        for (p, plane) in self.planes[start_plane..end_plane].iter().enumerate() {
+            let plane = &plane[..words];
+            let mut s = 0_u32;
+            for (&w, &pw) in code_words.iter().zip(plane) {
+                s += (w & pw).count_ones();
             }
+            ip += s << (start_plane + p);
         }
-        self.c0 + self.two_v_min * f64::from(row_popcnt) + self.two_delta * f64::from(ip)
+        ip
+    }
+
+    /// Evaluates bit-planes `start_plane..end_plane` across 4 rows simultaneously.
+    #[inline(always)]
+    pub fn ip_range_4(
+        &self,
+        c0: &[u64],
+        c1: &[u64],
+        c2: &[u64],
+        c3: &[u64],
+        start_plane: usize,
+        end_plane: usize,
+    ) -> [u32; 4] {
+        if self.two_delta == 0.0 {
+            return [0; 4];
+        }
+        let words = self.words;
+        let c0 = &c0[..words];
+        let c1 = &c1[..words];
+        let c2 = &c2[..words];
+        let c3 = &c3[..words];
+        let mut ip0 = 0_u32;
+        let mut ip1 = 0_u32;
+        let mut ip2 = 0_u32;
+        let mut ip3 = 0_u32;
+        for (p, plane) in self.planes[start_plane..end_plane].iter().enumerate() {
+            let plane = &plane[..words];
+            let (mut s0, mut s1, mut s2, mut s3) = (0_u32, 0_u32, 0_u32, 0_u32);
+            for ((((&w0, &w1), &w2), &w3), &pw) in c0.iter().zip(c1).zip(c2).zip(c3).zip(plane) {
+                s0 += (w0 & pw).count_ones();
+                s1 += (w1 & pw).count_ones();
+                s2 += (w2 & pw).count_ones();
+                s3 += (w3 & pw).count_ones();
+            }
+            let shift = start_plane + p;
+            ip0 += s0 << shift;
+            ip1 += s1 << shift;
+            ip2 += s2 << shift;
+            ip3 += s3 << shift;
+        }
+        [ip0, ip1, ip2, ip3]
+    }
+
+    /// Approximates `<s, q_rot>` for one row using precomputed `row_popcnt` and `u64` words.
+    #[inline(always)]
+    pub fn sign_dot(&self, code_words: &[u64], row_popcnt: u16) -> f64 {
+        self.dot_from_ip(row_popcnt, self.ip_range(code_words, 0, BITS))
     }
 
     /// Approximates `<s_i, q_rot>` across 4 rows simultaneously via `u64::count_ones()`.
@@ -597,37 +672,12 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         c3: &[u64],
         popcnts: [u16; 4],
     ) -> [f64; 4] {
-        let words = self.words;
-        let c0 = &c0[..words];
-        let c1 = &c1[..words];
-        let c2 = &c2[..words];
-        let c3 = &c3[..words];
-        let mut ip0 = 0_u32;
-        let mut ip1 = 0_u32;
-        let mut ip2 = 0_u32;
-        let mut ip3 = 0_u32;
-        if self.two_delta != 0.0 {
-            for (p, plane) in self.planes.iter().enumerate() {
-                let plane = &plane[..words];
-                let (mut s0, mut s1, mut s2, mut s3) = (0_u32, 0_u32, 0_u32, 0_u32);
-                for ((((&w0, &w1), &w2), &w3), &pw) in c0.iter().zip(c1).zip(c2).zip(c3).zip(plane)
-                {
-                    s0 += (w0 & pw).count_ones();
-                    s1 += (w1 & pw).count_ones();
-                    s2 += (w2 & pw).count_ones();
-                    s3 += (w3 & pw).count_ones();
-                }
-                ip0 += s0 << p;
-                ip1 += s1 << p;
-                ip2 += s2 << p;
-                ip3 += s3 << p;
-            }
-        }
+        let ips = self.ip_range_4(c0, c1, c2, c3, 0, BITS);
         [
-            self.c0 + self.two_v_min * f64::from(popcnts[0]) + self.two_delta * f64::from(ip0),
-            self.c0 + self.two_v_min * f64::from(popcnts[1]) + self.two_delta * f64::from(ip1),
-            self.c0 + self.two_v_min * f64::from(popcnts[2]) + self.two_delta * f64::from(ip2),
-            self.c0 + self.two_v_min * f64::from(popcnts[3]) + self.two_delta * f64::from(ip3),
+            self.dot_from_ip(popcnts[0], ips[0]),
+            self.dot_from_ip(popcnts[1], ips[1]),
+            self.dot_from_ip(popcnts[2], ips[2]),
+            self.dot_from_ip(popcnts[3], ips[3]),
         ]
     }
 }
@@ -1102,6 +1152,80 @@ mod tests {
                     d6[row]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bit_plane_5_two_stage_ip_range_and_upper_bound_are_conservative_and_exact() {
+        for dim in [512_usize, 768, 1024, 1536, MAX_DIMENSION] {
+            let q: Vec<f64> = (0..dim)
+                .map(|i| (((i * 31 + 11) % 23) as f64 - 11.0) * 0.13)
+                .collect();
+            let c: Vec<f64> = (0..dim)
+                .map(|i| (((i * 17 + 3) % 19) as f64 - 9.0) * 0.09)
+                .collect();
+            let q_rot = rotate(dim, &q).unwrap();
+            let c_rot = rotate(dim, &c).unwrap();
+            let bp5 = BitPlaneTables::<5>::from_rotated_diff(&q_rot, &c_rot)
+                .unwrap()
+                .unwrap();
+            let words = q_rot.len().div_ceil(64);
+
+            let mut rows = Vec::new();
+            let mut popcnts = [0_u16; 4];
+            for (r, p_slot) in popcnts.iter_mut().enumerate() {
+                let x: Vec<f64> = (0..dim)
+                    .map(|i| (((i * (r + 7) + r * 13) % 29) as f64 - 14.0) * 0.17)
+                    .collect();
+                let code = quantize_residual(dim, &x).unwrap().code_bytes;
+                let mut rw = vec![0_u64; words];
+                let mut cnt = 0_u32;
+                for (wi, chunk) in code.chunks(8).enumerate() {
+                    let mut buf = [0_u8; 8];
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    let w = u64::from_le_bytes(buf);
+                    cnt += w.count_ones();
+                    rw[wi] = w;
+                }
+                *p_slot = cnt as u16;
+                rows.push(rw);
+            }
+
+            let top_4 = bp5.ip_range_4(&rows[0], &rows[1], &rows[2], &rows[3], 3, 5);
+            let low_4 = bp5.ip_range_4(&rows[0], &rows[1], &rows[2], &rows[3], 0, 3);
+            let full_4 = bp5.sign_dot_4(&rows[0], &rows[1], &rows[2], &rows[3], popcnts);
+
+            for r in 0..4 {
+                let top_1 = bp5.ip_range(&rows[r], 3, 5);
+                let low_1 = bp5.ip_range(&rows[r], 0, 3);
+                assert_eq!(top_1, top_4[r]);
+                assert_eq!(low_1, low_4[r]);
+
+                let stitched = bp5.dot_from_ip(popcnts[r], top_1 + low_1);
+                let single = bp5.sign_dot(&rows[r], popcnts[r]);
+                assert_eq!(stitched.to_bits(), single.to_bits());
+                assert_eq!(stitched.to_bits(), full_4[r].to_bits());
+
+                let ub_ip = top_1 + bp5.max_low_ip_for_row(3, popcnts[r]);
+                let dot_ub = bp5.dot_from_ip(popcnts[r], ub_ip);
+                assert!(
+                    dot_ub >= single,
+                    "dim={dim} row={r}: dot_ub={dot_ub} < single={single}"
+                );
+            }
+
+            // Constant rotated vector (two_delta == 0.0) must still yield exact zero-slack bounds.
+            let const_q = vec![0.25_f64; q_rot.len()];
+            let const_bp5 = BitPlaneTables::<5>::from_rotated(&const_q)
+                .unwrap()
+                .unwrap();
+            assert_eq!(const_bp5.max_low_ip_for_row(3, popcnts[0]), 0);
+            assert_eq!(
+                const_bp5
+                    .dot_from_ip(popcnts[0], const_bp5.ip_range(&rows[0], 3, 5))
+                    .to_bits(),
+                const_bp5.sign_dot(&rows[0], popcnts[0]).to_bits()
+            );
         }
     }
 }

@@ -108,37 +108,40 @@ fn accum_f32_8(acc: &mut [f32; 8], x: &[f32; 8], y: &[f32; 8]) {
 }
 
 #[inline]
+fn accum_sq_diff_f32_8(acc: &mut [f32; 8], x: &[f32; 8], y: &[f32; 8]) {
+    for lane in 0..8 {
+        let d = x[lane] - y[lane];
+        acc[lane] = d.mul_add(d, acc[lane]);
+    }
+}
+
+#[inline]
+fn hsum_f32_8(acc: [f32; 8], rem: f32) -> f32 {
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+}
+
+#[inline]
 fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (ac, a_rem) = a[..n].as_chunks::<8>();
     let (bc, b_rem) = b[..n].as_chunks::<8>();
+    let (ac_pairs, ac_tail) = ac.as_chunks::<2>();
+    let (bc_pairs, bc_tail) = bc.as_chunks::<2>();
     let mut acc0 = [0.0_f32; 8];
     let mut acc1 = [0.0_f32; 8];
-    let pairs = ac.len() / 2;
-    for i in 0..pairs {
-        let base = i * 2;
-        accum_f32_8(&mut acc0, &ac[base], &bc[base]);
-        accum_f32_8(&mut acc1, &ac[base + 1], &bc[base + 1]);
+    for ([a0, a1], [b0, b1]) in ac_pairs.iter().zip(bc_pairs) {
+        accum_f32_8(&mut acc0, a0, b0);
+        accum_f32_8(&mut acc1, a1, b1);
     }
-    if ac.len() & 1 != 0 {
-        let last = ac.len() - 1;
-        accum_f32_8(&mut acc0, &ac[last], &bc[last]);
+    for (x, y) in ac_tail.iter().zip(bc_tail) {
+        accum_f32_8(&mut acc0, x, y);
     }
     let mut rem = 0.0_f32;
     for (&x, &y) in a_rem.iter().zip(b_rem) {
         rem = x.mul_add(y, rem);
     }
-    let acc = [
-        acc0[0] + acc1[0],
-        acc0[1] + acc1[1],
-        acc0[2] + acc1[2],
-        acc0[3] + acc1[3],
-        acc0[4] + acc1[4],
-        acc0[5] + acc1[5],
-        acc0[6] + acc1[6],
-        acc0[7] + acc1[7],
-    ];
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+    let acc = core::array::from_fn(|lane| acc0[lane] + acc1[lane]);
+    hsum_f32_8(acc, rem)
 }
 
 #[inline]
@@ -183,31 +186,37 @@ fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f3
         r2 = v2.mul_add(qv, r2);
         r3 = v3.mul_add(qv, r3);
     }
-    let hsum = |acc: [f32; 8], rem: f32| -> f32 {
-        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
-    };
-    [hsum(a0, r0), hsum(a1, r1), hsum(a2, r2), hsum(a3, r3)]
+    [
+        hsum_f32_8(a0, r0),
+        hsum_f32_8(a1, r1),
+        hsum_f32_8(a2, r2),
+        hsum_f32_8(a3, r3),
+    ]
 }
 
 #[inline]
 fn squared_distance_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let mut acc = [0.0_f32; 8];
-    let mut ac = a.chunks_exact(8);
-    let mut bc = b.chunks_exact(8);
-    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
-        for lane in 0..8 {
-            let d = x[lane] - y[lane];
-            acc[lane] = d.mul_add(d, acc[lane]);
-        }
+    let (ac, a_rem) = a[..n].as_chunks::<8>();
+    let (bc, b_rem) = b[..n].as_chunks::<8>();
+    let (ac_pairs, ac_tail) = ac.as_chunks::<2>();
+    let (bc_pairs, bc_tail) = bc.as_chunks::<2>();
+    let mut acc0 = [0.0_f32; 8];
+    let mut acc1 = [0.0_f32; 8];
+    for ([a0, a1], [b0, b1]) in ac_pairs.iter().zip(bc_pairs) {
+        accum_sq_diff_f32_8(&mut acc0, a0, b0);
+        accum_sq_diff_f32_8(&mut acc1, a1, b1);
+    }
+    for (x, y) in ac_tail.iter().zip(bc_tail) {
+        accum_sq_diff_f32_8(&mut acc0, x, y);
     }
     let mut rem = 0.0_f32;
-    for (&x, &y) in ac.remainder().iter().zip(bc.remainder()) {
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
         let d = x - y;
         rem = d.mul_add(d, rem);
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+    let acc = core::array::from_fn(|lane| acc0[lane] + acc1[lane]);
+    hsum_f32_8(acc, rem)
 }
 
 /// Contiguous flat `f32` centroid matrix with precomputed squared norms for fast
@@ -570,6 +579,40 @@ mod tests {
                 let exp: Vec<usize> = ref_ranked.into_iter().take(4).map(|(i, _)| i).collect();
                 assert_eq!(got, exp, "dim={dim} metric={metric:?}");
             }
+        }
+    }
+
+    #[test]
+    fn flat_centers_f32_euclidean_cancellation_and_tails_match_f64() {
+        for (dim, count) in [(9_usize, 7_usize), (768, 13), (1536, 15)] {
+            let mut rows: Vec<Vec<f64>> = (0..count)
+                .map(|c| {
+                    (0..dim)
+                        .map(|d| 100.0 + (((c * 13 + d * 5) % 29) as f64 - 14.0) * 0.05)
+                        .collect()
+                })
+                .collect();
+            // Make row 2 identical to query and row 5 very close to trigger `squared_distance_f32` fallback.
+            let query: Vec<f32> = rows[2].iter().map(|&v| v as f32).collect();
+            rows[5] = rows[2].clone();
+            rows[5][0] += 1e-3;
+            let flat = FlatCentersF32::from_f64_rows(&rows).unwrap();
+            let got = flat
+                .rank_with_distances(Metric::Euclidean, &query, 5)
+                .unwrap();
+            let q_coord = coordinates(Metric::Euclidean, &query);
+            let mut ref_ranked: Vec<(usize, f64)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, squared_distance(c, &q_coord)))
+                .collect();
+            ref_ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let got_ids: Vec<usize> = got.iter().map(|&(i, _)| i).collect();
+            let exp_ids: Vec<usize> = ref_ranked.iter().take(5).map(|&(i, _)| i).collect();
+            assert_eq!(got_ids, exp_ids, "dim={dim} count={count}");
+            assert_eq!(got[0].0, 2);
+            assert!(got[0].1 <= 1e-6);
+            assert_eq!(got[1].0, 5);
         }
     }
 }

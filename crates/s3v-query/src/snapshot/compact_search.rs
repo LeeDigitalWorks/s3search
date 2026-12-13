@@ -1316,7 +1316,7 @@ pub(super) async fn search_compact_pages_timed(
                                 )
                             };
                             cache.metrics.observe_compact_page_read("rerank");
-                            let charge = rerank_records_charge(&page, rerank_object.bytes);
+                            let charge = rerank_records_charge(&page);
                             Ok(cache
                                 .compact_rerank_pages
                                 .remember(rerank_key, page, charge))
@@ -1412,10 +1412,8 @@ pub(super) async fn search_compact_pages_timed(
     Ok((hits, Arc::new(matched)))
 }
 
-fn rerank_records_charge(records: &super::CachedRerankPage, encoded_bytes: u64) -> usize {
-    let mut total = usize::try_from(encoded_bytes)
-        .unwrap_or(usize::MAX)
-        .max(1024);
+pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize {
+    let mut total = 0usize;
     for record in &records.0 {
         let doc_bytes = record
             .document
@@ -1439,7 +1437,7 @@ fn rerank_records_charge(records: &super::CachedRerankPage, encoded_bytes: u64) 
             .saturating_add(record.document.text.as_deref().map_or(0, str::len));
         total = total.saturating_add(doc_bytes.saturating_add(64));
     }
-    total
+    total.max(1024)
 }
 
 fn search_centroids_overlay(

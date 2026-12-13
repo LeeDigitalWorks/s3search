@@ -279,33 +279,31 @@ pub fn decode_packed_records(
     Ok(records)
 }
 
-/// Extract the raw unescaped `"key"` field from a canonical `RecordHeader` JSON slice
-/// (`{"sequence":<u64>,"key":"<KEY>",...}`) without invoking `serde_json`.
-/// Returns `None` when whitespace, custom field order, escapes (`\`), or non-standard JSON
-/// appears so callers fall back cleanly to `serde_json::from_slice`.
 #[inline]
-fn fast_extract_record_key(header: &[u8]) -> Option<&str> {
-    let rest = header.strip_prefix(b"{\"sequence\":")?;
-    let mut seq_len = 0_usize;
-    while seq_len < rest.len() && rest[seq_len].is_ascii_digit() {
-        seq_len += 1;
+fn parse_json_u64(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut len = 0_usize;
+    let mut value = 0_u64;
+    while len < bytes.len() && bytes[len].is_ascii_digit() {
+        // Reject JSON leading zeros like `01`; `0` alone has len == 1.
+        if len == 1 && bytes[0] == b'0' {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(u64::from(bytes[len] - b'0'))?;
+        len += 1;
     }
-    if seq_len == 0 {
-        return None;
-    }
-    let after_key_prefix = rest[seq_len..].strip_prefix(b",\"key\":\"")?;
+    (len > 0).then_some((value, &bytes[len..]))
+}
+
+#[inline]
+fn parse_unescaped_json_str(bytes: &[u8]) -> Option<(&str, &[u8])> {
     let mut end = 0_usize;
-    while end < after_key_prefix.len() {
-        let byte = after_key_prefix[end];
+    while end < bytes.len() {
+        let byte = bytes[end];
         if byte == b'"' {
-            let after_quote = after_key_prefix.get(end + 1).copied()?;
-            if after_quote != b',' && after_quote != b'}' {
-                return None;
-            }
-            if !header.ends_with(b"}") {
-                return None;
-            }
-            return std::str::from_utf8(&after_key_prefix[..end]).ok();
+            let s = std::str::from_utf8(&bytes[..end]).ok()?;
+            return Some((s, &bytes[end + 1..]));
         }
         if byte == b'\\' || byte < 0x20 {
             return None;
@@ -313,6 +311,51 @@ fn fast_extract_record_key(header: &[u8]) -> Option<&str> {
         end += 1;
     }
     None
+}
+
+/// Parse the canonical `RecordHeader` prefix (`{"sequence":<u64>,"key":"<unescaped>",...}`)
+/// without heap allocation, returning `(sequence, key, remaining_suffix)`.
+#[inline]
+fn parse_canonical_seq_and_key(header: &[u8]) -> Option<(u64, &str, &[u8])> {
+    let rest = header.strip_prefix(b"{\"sequence\":")?;
+    let (seq, rest) = parse_json_u64(rest)?;
+    let rest = rest.strip_prefix(b",\"key\":\"")?;
+    let (key, suffix) = parse_unescaped_json_str(rest)?;
+    Some((seq, key, suffix))
+}
+
+/// Zero-alloc fast-path parser for pure-vector `RecordHeader` slices
+/// (`{"sequence":N,"key":"...","text":null,"metadata":{}}`,
+/// `{"sequence":N,"key":"...","metadata":{}}`, or `{"key":"...","sequence":N,"metadata":{}}`).
+/// Falls back to `serde_json` on escapes, text, non-empty metadata, whitespace, or unexpected tokens.
+#[inline]
+fn fast_decode_pure_vector_header(header: &[u8]) -> Option<(u64, &str)> {
+    let (seq, key, suffix) = if let Some(parsed) = parse_canonical_seq_and_key(header) {
+        parsed
+    } else {
+        let rest = header.strip_prefix(b"{\"key\":\"")?;
+        let (key, rest) = parse_unescaped_json_str(rest)?;
+        let rest = rest.strip_prefix(b",\"sequence\":")?;
+        let (seq, suffix) = parse_json_u64(rest)?;
+        (seq, key, suffix)
+    };
+    (suffix == b",\"text\":null,\"metadata\":{}}" || suffix == b",\"metadata\":{}}")
+        .then_some((seq, key))
+}
+
+/// Extract the raw unescaped `"key"` field from a canonical `RecordHeader` JSON slice
+/// (`{"sequence":<u64>,"key":"<KEY>",...}`) without invoking `serde_json`.
+/// Returns `None` when whitespace, custom field order, escapes (`\`), or non-standard JSON
+/// appears so callers fall back cleanly to `serde_json::from_slice`.
+#[inline]
+fn fast_extract_record_key(header: &[u8]) -> Option<&str> {
+    let (_, key, suffix) = parse_canonical_seq_and_key(header)?;
+    let next = suffix.first().copied()?;
+    if (next == b',' || next == b'}') && header.ends_with(b"}") {
+        Some(key)
+    } else {
+        None
+    }
 }
 
 /// Stream a packed page and decode full documents/vectors only for `selected_keys`.
@@ -365,6 +408,17 @@ fn decode_coordinates(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
 }
 
 fn decode_record_header(header: &[u8], vector: Vec<f32>) -> Result<VersionedDocument> {
+    if let Some((sequence, key)) = fast_decode_pure_vector_header(header) {
+        return Ok(VersionedDocument {
+            sequence,
+            document: Document {
+                key: key.to_owned(),
+                text: None,
+                metadata: BTreeMap::new(),
+                vector,
+            },
+        });
+    }
     let header: OwnedRecordHeader = decode(header)?;
     Ok(VersionedDocument {
         sequence: header.sequence,
@@ -1069,5 +1123,166 @@ mod tests {
         assert_eq!(got_custom.len(), 1);
         assert_eq!(got_custom[0].document.key, "custom-key");
         assert_eq!(got_custom[0].sequence, 42);
+    }
+
+    #[test]
+    fn fast_decode_pure_vector_header_matches_serde_fallback_across_all_shapes() {
+        let (id, schema, _) = fixture(2);
+        let encode_page = |headers: &[&[u8]]| -> Vec<u8> {
+            let mut page = prefix(&id, &schema, 1);
+            for header in headers {
+                page.extend_from_slice(&(header.len() as u32).to_le_bytes());
+                page.extend_from_slice(header);
+                for v in [1.5_f32, -2.25_f32] {
+                    page.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            page
+        };
+        let serde_decode = |header: &[u8]| -> Result<VersionedDocument, FormatError> {
+            let parsed: super::OwnedRecordHeader = super::decode(header)?;
+            Ok(VersionedDocument {
+                sequence: parsed.sequence,
+                document: Document {
+                    key: parsed.key,
+                    text: parsed.text,
+                    metadata: parsed.metadata,
+                    vector: vec![1.5_f32, -2.25_f32],
+                },
+            })
+        };
+
+        // Valid pure-vector headers that hit the zero-alloc fast path.
+        let max_seq_header = format!(
+            r#"{{"sequence":{},"key":"café-🚀","text":null,"metadata":{{}}}}"#,
+            u64::MAX
+        );
+        let fast_cases: Vec<(&str, &[u8])> = vec![
+            (
+                "zero_sequence_empty_key",
+                br#"{"sequence":0,"key":"","text":null,"metadata":{}}"#,
+            ),
+            (
+                "typical_pure_vector",
+                br#"{"sequence":42,"key":"doc-42","text":null,"metadata":{}}"#,
+            ),
+            ("u64_max_utf8_key", max_seq_header.as_bytes()),
+            (
+                "key_first_with_empty_metadata",
+                br#"{"key":"doc-k1","sequence":17,"metadata":{}}"#,
+            ),
+            (
+                "seq_first_omitted_null_text",
+                br#"{"sequence":18,"key":"doc-k2","metadata":{}}"#,
+            ),
+            (
+                "key_first_with_null_text",
+                br#"{"key":"doc-k3","sequence":19,"text":null,"metadata":{}}"#,
+            ),
+        ];
+        for (name, header) in &fast_cases {
+            assert!(
+                super::fast_decode_pure_vector_header(header).is_some(),
+                "{name}: expected fast path hit"
+            );
+            let page = encode_page(&[header]);
+            let actual = decode_packed_records(&page, &id, &schema, 1).unwrap();
+            let expected = vec![serde_decode(header).unwrap()];
+            assert_eq!(actual, expected, "{name}: fast path vs serde parity");
+        }
+
+        // Valid headers that must fall back cleanly to serde_json with identical output.
+        let fallback_valid_cases: Vec<(&str, &[u8])> = vec![
+            (
+                "escaped_key",
+                br#"{"sequence":7,"key":"doc-\"quoted\"\\slash","text":null,"metadata":{}}"#,
+            ),
+            (
+                "non_empty_text",
+                br#"{"sequence":8,"key":"doc-8","text":"hello","metadata":{}}"#,
+            ),
+            (
+                "non_empty_metadata",
+                br#"{"sequence":9,"key":"doc-9","text":null,"metadata":{"tag":"x","n":1}}"#,
+            ),
+            (
+                "reordered_metadata_before_seq",
+                br#"{"metadata":{},"key":"doc-10","sequence":10}"#,
+            ),
+            (
+                "whitespace",
+                br#"{"sequence": 11, "key": "doc-11", "text": null, "metadata": {}}"#,
+            ),
+            (
+                "trailing_whitespace",
+                br#"{"sequence":12,"key":"doc-12","text":null,"metadata":{}} "#,
+            ),
+        ];
+        for (name, header) in &fallback_valid_cases {
+            assert_eq!(
+                super::fast_decode_pure_vector_header(header),
+                None,
+                "{name}: expected fallback to serde_json"
+            );
+            let page = encode_page(&[header]);
+            let actual = decode_packed_records(&page, &id, &schema, 1).unwrap();
+            let expected = vec![serde_decode(header).unwrap()];
+            assert_eq!(actual, expected, "{name}: fallback parity");
+        }
+
+        // Malformed headers that must fail identically (fail-closed) to serde_json.
+        let malformed_cases: Vec<(&str, &[u8])> = vec![
+            ("empty", b""),
+            (
+                "leading_zero_seq",
+                br#"{"sequence":01,"key":"k","text":null,"metadata":{}}"#,
+            ),
+            (
+                "u64_overflow",
+                br#"{"sequence":18446744073709551616,"key":"k","text":null,"metadata":{}}"#,
+            ),
+            (
+                "negative_seq",
+                br#"{"sequence":-1,"key":"k","text":null,"metadata":{}}"#,
+            ),
+            ("missing_metadata_key_first", br#"{"key":"k","sequence":1}"#),
+            ("missing_metadata_seq_first", br#"{"sequence":1,"key":"k"}"#),
+            (
+                "extra_field",
+                br#"{"sequence":1,"key":"k","text":null,"metadata":{},"extra":1}"#,
+            ),
+            (
+                "trailing_garbage",
+                br#"{"sequence":1,"key":"k","text":null,"metadata":{}}x"#,
+            ),
+            (
+                "unescaped_control_char",
+                b"{\"sequence\":1,\"key\":\"a\nb\",\"text\":null,\"metadata\":{}}",
+            ),
+            (
+                "invalid_utf8_key",
+                b"{\"sequence\":1,\"key\":\"\xff\",\"text\":null,\"metadata\":{}}",
+            ),
+            (
+                "truncated",
+                br#"{"sequence":1,"key":"k","text":null,"metadata":{"#,
+            ),
+        ];
+        for (name, header) in &malformed_cases {
+            assert_eq!(
+                super::fast_decode_pure_vector_header(header),
+                None,
+                "{name}: malformed header must never take fast path"
+            );
+            assert!(
+                serde_decode(header).is_err(),
+                "{name}: expected serde_json error"
+            );
+            let page = encode_page(&[header]);
+            assert_corrupt(
+                decode_packed_records(&page, &id, &schema, 1),
+                "checkpoint invalid JSON encoding",
+            );
+        }
     }
 }

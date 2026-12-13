@@ -472,3 +472,84 @@ fn wave6_dek_cache_and_tree_routing_microbench() {
         );
     }
 }
+
+#[test]
+#[ignore = "Wave 7 release microbenchmark covering pure-vector decode_packed_records vs metadata pages"]
+fn wave7_pure_vector_decode_microbench() {
+    println!("\n=== WAVE 7 RELEASE MICROBENCHMARKS ===");
+
+    let dim = 768;
+    let count = 300;
+    let id = IndexId {
+        tenant: "tenant-w7".into(),
+        index: "idx-w7".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: dim,
+        metric: Metric::Cosine,
+    };
+    let pure_docs: Vec<VersionedDocument> = (0..count)
+        .map(|i| {
+            make_doc(
+                format!("doc-{i:04}"),
+                (i + 1) as u64,
+                vec![0.125_f32; dim],
+                false,
+            )
+        })
+        .collect();
+    let meta_docs: Vec<VersionedDocument> = (0..count)
+        .map(|i| {
+            make_doc(
+                format!("doc-{i:04}"),
+                (i + 1) as u64,
+                vec![0.125_f32; dim],
+                true,
+            )
+        })
+        .collect();
+    let pure_pages = encode_packed_pages(&id, &schema, 500, &pure_docs).unwrap();
+    let meta_pages = encode_packed_pages(&id, &schema, 500, &meta_docs).unwrap();
+    let pure_page = &pure_pages[0].0;
+    let meta_page = &meta_pages[0].0;
+    let selected = BTreeSet::from([
+        "doc-0010", "doc-0042", "doc-0088", "doc-0120", "doc-0165", "doc-0199", "doc-0240",
+        "doc-0280",
+    ]);
+    let iters = 200usize;
+
+    let t_pure_full = Instant::now();
+    let mut pure_full_acc = 0usize;
+    for _ in 0..iters {
+        let recs = decode_packed_records(pure_page, &id, &schema, 500).unwrap();
+        pure_full_acc += recs.len();
+    }
+    let pure_full_dt = t_pure_full.elapsed();
+
+    let t_meta_full = Instant::now();
+    let mut meta_full_acc = 0usize;
+    for _ in 0..iters {
+        let recs = decode_packed_records(meta_page, &id, &schema, 500).unwrap();
+        meta_full_acc += recs.len();
+    }
+    let meta_full_dt = t_meta_full.elapsed();
+
+    let t_pure_sel = Instant::now();
+    let mut pure_sel_acc = 0usize;
+    for _ in 0..iters {
+        let recs = decode_packed_selected_keys(pure_page, &id, &schema, 500, &selected).unwrap();
+        pure_sel_acc += recs.len();
+    }
+    let pure_sel_dt = t_pure_sel.elapsed();
+    black_box((pure_full_acc, meta_full_acc, pure_sel_acc));
+
+    println!(
+        "(a) Packed 768d Rerank Page (300 docs, {} KiB pure / {} KiB meta): decode_pure={:.1} us/page | decode_meta={:.1} us/page | selected(k=8,pure)={:.1} us/page",
+        pure_page.len() / 1024,
+        meta_page.len() / 1024,
+        pure_full_dt.as_secs_f64() * 1e6 / iters as f64,
+        meta_full_dt.as_secs_f64() * 1e6 / iters as f64,
+        pure_sel_dt.as_secs_f64() * 1e6 / iters as f64,
+    );
+}

@@ -163,6 +163,7 @@ pub(super) struct LruSlot<K, V> {
     hash: u64,
     prev: u32,
     next: u32,
+    freq: u8,
     entry: CacheEntry<K, V>,
 }
 
@@ -174,7 +175,10 @@ pub(super) struct PrehashedLru<K, V> {
     buckets: Vec<u32>, // 0 = empty; otherwise slot_idx + 1
     head: u32,
     tail: u32,
+    cold_head: u32,
     len: usize,
+    cold_len: usize,
+    scan_resistant: bool,
 }
 
 impl<K, V> Default for PrehashedLru<K, V> {
@@ -185,12 +189,24 @@ impl<K, V> Default for PrehashedLru<K, V> {
             buckets: Vec::new(),
             head: LRU_NONE,
             tail: LRU_NONE,
+            cold_head: LRU_NONE,
             len: 0,
+            cold_len: 0,
+            scan_resistant: false,
         }
     }
 }
 
 impl<K: Eq, V> PrehashedLru<K, V> {
+    #[inline]
+    pub(super) fn set_scan_resistance(&mut self, enabled: bool) {
+        self.scan_resistant = enabled;
+    }
+
+    #[inline]
+    pub(super) fn has_cold(&self) -> bool {
+        self.cold_len > 0
+    }
     #[cfg(test)]
     #[inline]
     pub(super) fn len(&self) -> usize {
@@ -269,38 +285,79 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
-    fn move_to_front(&mut self, slot_idx: u32) {
-        if self.head == slot_idx {
-            return;
-        }
+    fn unlink(&mut self, slot_idx: u32) {
         let (prev, next) = {
             let slot = self.slots[slot_idx as usize].as_ref().expect("live slot");
             (slot.prev, slot.next)
         };
+        if self.cold_head == slot_idx {
+            self.cold_head = next;
+        }
         if prev != LRU_NONE {
             self.slots[prev as usize].as_mut().expect("prev slot").next = next;
+        } else {
+            self.head = next;
         }
         if next != LRU_NONE {
             self.slots[next as usize].as_mut().expect("next slot").prev = prev;
         } else {
             self.tail = prev;
         }
+        let slot = self.slots[slot_idx as usize].as_mut().expect("live slot");
+        slot.prev = LRU_NONE;
+        slot.next = LRU_NONE;
+    }
+
+    #[inline]
+    fn link_cold_front(&mut self, slot_idx: u32) {
+        let ch = self.cold_head;
+        if ch == LRU_NONE {
+            let old_tail = self.tail;
+            {
+                let slot = self.slots[slot_idx as usize].as_mut().expect("live slot");
+                slot.prev = old_tail;
+                slot.next = LRU_NONE;
+            }
+            if old_tail != LRU_NONE {
+                self.slots[old_tail as usize]
+                    .as_mut()
+                    .expect("old tail")
+                    .next = slot_idx;
+            } else {
+                self.head = slot_idx;
+            }
+            self.tail = slot_idx;
+        } else {
+            let prev = self.slots[ch as usize].as_ref().expect("cold head").prev;
+            {
+                let slot = self.slots[slot_idx as usize].as_mut().expect("live slot");
+                slot.prev = prev;
+                slot.next = ch;
+            }
+            self.slots[ch as usize].as_mut().expect("cold head").prev = slot_idx;
+            if prev != LRU_NONE {
+                self.slots[prev as usize].as_mut().expect("prev slot").next = slot_idx;
+            } else {
+                self.head = slot_idx;
+            }
+        }
+        self.cold_head = slot_idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, slot_idx: u32) {
+        if self.head == slot_idx {
+            return;
+        }
+        self.unlink(slot_idx);
         self.link_front(slot_idx);
     }
 
     fn remove_at(&mut self, mut pos: usize, slot_idx: usize) -> CacheEntry<K, V> {
+        self.unlink(slot_idx as u32);
         let slot = self.slots[slot_idx].take().expect("removing live slot");
-        let prev = slot.prev;
-        let next = slot.next;
-        if prev != LRU_NONE {
-            self.slots[prev as usize].as_mut().expect("prev").next = next;
-        } else {
-            self.head = next;
-        }
-        if next != LRU_NONE {
-            self.slots[next as usize].as_mut().expect("next").prev = prev;
-        } else {
-            self.tail = prev;
+        if slot.freq == 0 {
+            self.cold_len -= 1;
         }
         let mask = self.buckets.len() - 1;
         let mut scan = (pos + 1) & mask;
@@ -333,25 +390,98 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
-    pub(super) fn get_mut_hashed(&mut self, hash: u64, key: &K) -> Option<&mut CacheEntry<K, V>> {
+    pub(super) fn peek_hashed_with_freq(
+        &self,
+        hash: u64,
+        key: &K,
+    ) -> Option<(u8, &CacheEntry<K, V>)> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
-        self.move_to_front(slot_idx as u32);
-        self.slots[slot_idx].as_mut().map(|slot| &mut slot.entry)
+        self.slots[slot_idx]
+            .as_ref()
+            .map(|slot| (slot.freq, &slot.entry))
     }
 
     #[inline]
-    pub(super) fn peek_lru(&self) -> Option<(&Arc<K>, &CacheEntry<K, V>)> {
+    pub(super) fn get_mut_hashed(&mut self, hash: u64, key: &K) -> Option<&mut CacheEntry<K, V>> {
+        let (_, slot_idx) = self.find_slot_pos(hash, key)?;
+        if self.scan_resistant {
+            let slot = self.slots[slot_idx].as_mut().expect("live slot");
+            let was_cold = slot.freq == 0;
+            slot.freq = slot.freq.saturating_add(1).min(3);
+            if was_cold {
+                self.cold_len -= 1;
+                self.unlink(slot_idx as u32);
+                self.link_front(slot_idx as u32);
+            }
+        } else {
+            self.move_to_front(slot_idx as u32);
+        }
+        self.slots[slot_idx].as_mut().map(|slot| &mut slot.entry)
+    }
+
+    pub(super) fn second_chance_hashed(&mut self, hash: u64, key: &K, new_seq: u64) {
+        let Some((_, slot_idx)) = self.find_slot_pos(hash, key) else {
+            return;
+        };
+        let new_freq = {
+            let slot = self.slots[slot_idx].as_mut().expect("live slot");
+            if slot.freq > 0 {
+                slot.freq -= 1;
+            }
+            slot.entry.access_seq = new_seq;
+            slot.freq
+        };
+        self.unlink(slot_idx as u32);
+        if new_freq == 0 {
+            self.cold_len += 1;
+            self.link_cold_front(slot_idx as u32);
+        } else {
+            self.link_front(slot_idx as u32);
+        }
+    }
+
+    #[inline]
+    pub(super) fn peek_lru_with_freq(&self) -> Option<(u8, &CacheEntry<K, V>)> {
         if self.tail == LRU_NONE {
             return None;
         }
         self.slots[self.tail as usize]
             .as_ref()
-            .map(|slot| (&slot.entry.key, &slot.entry))
+            .map(|slot| (slot.freq, &slot.entry))
     }
 
-    pub(super) fn pop_lru(&mut self) -> Option<(Arc<K>, CacheEntry<K, V>)> {
+    pub(super) fn pop_lru_with_clock(
+        &mut self,
+        mut on_second_chance: impl FnMut(&Arc<K>) -> u64,
+    ) -> Option<(Arc<K>, CacheEntry<K, V>)> {
         if self.tail == LRU_NONE {
             return None;
+        }
+        if self.scan_resistant {
+            loop {
+                let tail_idx = self.tail as usize;
+                let freq = self.slots[tail_idx].as_ref().expect("live tail").freq;
+                if freq == 0 {
+                    break;
+                }
+                let new_seq = {
+                    let slot = self.slots[tail_idx].as_ref().expect("live tail");
+                    on_second_chance(&slot.entry.key)
+                };
+                let new_freq = freq - 1;
+                {
+                    let slot = self.slots[tail_idx].as_mut().expect("live tail");
+                    slot.freq = new_freq;
+                    slot.entry.access_seq = new_seq;
+                }
+                self.unlink(tail_idx as u32);
+                if new_freq == 0 {
+                    self.cold_len += 1;
+                    self.link_cold_front(tail_idx as u32);
+                    break;
+                }
+                self.link_front(tail_idx as u32);
+            }
         }
         let tail_idx = self.tail as usize;
         let (hash, mask) = {
@@ -381,7 +511,17 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             let slot = self.slots[slot_idx].as_mut().expect("live bucket slot");
             if slot.hash == hash && slot.entry.key == entry.key {
                 slot.entry = entry;
-                self.move_to_front(slot_idx as u32);
+                if self.scan_resistant {
+                    let was_cold = slot.freq == 0;
+                    slot.freq = slot.freq.saturating_add(1).min(3);
+                    if was_cold {
+                        self.cold_len -= 1;
+                        self.unlink(slot_idx as u32);
+                        self.link_front(slot_idx as u32);
+                    }
+                } else {
+                    self.move_to_front(slot_idx as u32);
+                }
                 return;
             }
             pos = (pos + 1) & mask;
@@ -392,6 +532,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
                 hash,
                 prev: LRU_NONE,
                 next: LRU_NONE,
+                freq: 0,
                 entry,
             });
             idx
@@ -401,13 +542,19 @@ impl<K: Eq, V> PrehashedLru<K, V> {
                 hash,
                 prev: LRU_NONE,
                 next: LRU_NONE,
+                freq: 0,
                 entry,
             }));
             idx
         };
         self.buckets[pos] = (new_idx + 1) as u32;
         self.len += 1;
-        self.link_front(new_idx as u32);
+        self.cold_len += 1;
+        if self.scan_resistant {
+            self.link_cold_front(new_idx as u32);
+        } else {
+            self.link_front(new_idx as u32);
+        }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Arc<K>, &CacheEntry<K, V>)> {
@@ -431,6 +578,22 @@ pub(super) struct CacheEntry<K, V> {
     value: Arc<V>,
     charge: usize,
     access_seq: u64,
+}
+
+#[cfg(test)]
+impl<K, V> CacheEntry<K, V> {
+    pub(super) fn new(key: Arc<K>, value: Arc<V>, charge: usize, access_seq: u64) -> Self {
+        Self {
+            key,
+            value,
+            charge,
+            access_seq,
+        }
+    }
+
+    pub(super) fn set_access_seq(&mut self, access_seq: u64) {
+        self.access_seq = access_seq;
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -670,6 +833,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
     }
 
+    pub(super) fn with_scan_resistance(self, enabled: bool) -> Self {
+        for stripe in self.stripes.iter() {
+            stripe
+                .lock()
+                .expect("snapshot cache")
+                .entries
+                .set_scan_resistance(enabled);
+        }
+        self
+    }
+
     fn next_seq(&self) -> u64 {
         self.access_clock.fetch_add(1, Relaxed)
     }
@@ -875,20 +1049,23 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     fn evict_oldest_across_stripes_locked(&self) -> bool {
-        let mut oldest: Option<(u64, usize)> = None;
+        let mut best: Option<((bool, u8, u64), usize)> = None;
         for (idx, stripe_lock) in self.stripes.iter().enumerate() {
             let stripe = stripe_lock.lock().expect("snapshot cache");
-            if let Some((_, entry)) = stripe.entries.peek_lru()
-                && oldest.is_none_or(|(best_seq, _)| entry.access_seq < best_seq)
-            {
-                oldest = Some((entry.access_seq, idx));
+            let has_cold = stripe.entries.has_cold();
+            if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
+                let candidate = (!has_cold, tail_freq, entry.access_seq);
+                if best.is_none_or(|(best_key, _)| candidate < best_key) {
+                    best = Some((candidate, idx));
+                }
             }
         }
-        let Some((_, idx)) = oldest else {
+        let Some((_, idx)) = best else {
             return false;
         };
+        let track_tenant = self.per_tenant_budget.is_some();
         let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-        let Some(charge) = stripe.evict_oldest() else {
+        let Some(charge) = stripe.evict_oldest(track_tenant, &self.access_clock) else {
             return false;
         };
         self.total_entries.fetch_sub(1, Release);
@@ -897,20 +1074,20 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     fn evict_oldest_for_tenant_across_stripes_locked(&self, tenant: &str) -> bool {
-        let mut oldest: Option<(u64, usize)> = None;
+        let mut oldest: Option<((u8, u64), usize)> = None;
         for (idx, stripe_lock) in self.stripes.iter().enumerate() {
             let mut stripe = stripe_lock.lock().expect("snapshot cache");
-            if let Some(seq) = stripe.peek_oldest_for_tenant(tenant)
-                && oldest.is_none_or(|(best_seq, _)| seq < best_seq)
+            if let Some((freq, seq)) = stripe.peek_oldest_for_tenant(tenant)
+                && oldest.is_none_or(|(best_key, _)| (freq, seq) < best_key)
             {
-                oldest = Some((seq, idx));
+                oldest = Some(((freq, seq), idx));
             }
         }
         let Some((_, idx)) = oldest else {
             return false;
         };
         let mut stripe = self.stripes[idx].lock().expect("snapshot cache");
-        let Some(charge) = stripe.evict_oldest_for_tenant(tenant) else {
+        let Some(charge) = stripe.evict_oldest_for_tenant(tenant, &self.access_clock) else {
             return false;
         };
         self.total_entries.fetch_sub(1, Release);
@@ -1135,41 +1312,108 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         }
     }
 
-    fn peek_oldest_for_tenant(&mut self, tenant: &str) -> Option<u64> {
+    fn peek_oldest_for_tenant(&mut self, tenant: &str) -> Option<(u8, u64)> {
+        let scan_resistant = self.entries.scan_resistant;
         let queue = self.tenant_order.get_mut(tenant)?;
         while let Some((seq, key)) = queue.front() {
             let hash = cache_key_hash(key.as_ref());
-            if self
+            if let Some((freq, _)) = self
                 .entries
-                .peek_hashed(hash, key.as_ref())
-                .is_some_and(|entry| entry.access_seq == *seq)
+                .peek_hashed_with_freq(hash, key.as_ref())
+                .filter(|(_, entry)| entry.access_seq == *seq)
             {
-                return Some(*seq);
+                if !scan_resistant || freq == 0 {
+                    return Some((freq, *seq));
+                }
+                let mut best = (freq, *seq);
+                for (q_seq, q_key) in queue.iter().skip(1) {
+                    let q_hash = cache_key_hash(q_key.as_ref());
+                    if let Some((q_freq, _)) = self
+                        .entries
+                        .peek_hashed_with_freq(q_hash, q_key.as_ref())
+                        .filter(|(_, entry)| entry.access_seq == *q_seq)
+                        && (q_freq, *q_seq) < best
+                    {
+                        best = (q_freq, *q_seq);
+                        if q_freq == 0 {
+                            break;
+                        }
+                    }
+                }
+                return Some(best);
             }
             queue.pop_front();
         }
         None
     }
 
-    fn evict_oldest(&mut self) -> Option<usize> {
-        let (key, entry) = self.entries.pop_lru()?;
+    fn evict_oldest(&mut self, track_tenant: bool, access_clock: &AtomicU64) -> Option<usize> {
+        let mut touched_tenants: Vec<String> = Vec::new();
+        let tenant_order = &mut self.tenant_order;
+        let (key, entry) = self.entries.pop_lru_with_clock(|entry_key| {
+            let seq = access_clock.fetch_add(1, Relaxed);
+            if track_tenant {
+                let tenant = entry_key.tenant();
+                let queue = if let Some(existing) = tenant_order.get_mut(tenant) {
+                    existing
+                } else {
+                    tenant_order.entry(tenant.to_owned()).or_default()
+                };
+                queue.push_back((seq, Arc::clone(entry_key)));
+                if !touched_tenants.iter().any(|t| t == tenant) {
+                    touched_tenants.push(tenant.to_owned());
+                }
+            }
+            seq
+        })?;
+        for tenant in touched_tenants {
+            let live_count = self.tenant_counts.get(&tenant).copied().unwrap_or(0);
+            if let Some(queue) = self.tenant_order.get_mut(&tenant)
+                && queue.len() > 2 * live_count.max(1)
+                && queue.len() > 32
+            {
+                let entries = &self.entries;
+                queue.retain(|(entry_seq, entry_key)| {
+                    let hash = cache_key_hash(entry_key.as_ref());
+                    entries
+                        .peek_hashed(hash, entry_key.as_ref())
+                        .is_some_and(|entry| entry.access_seq == *entry_seq)
+                });
+            }
+        }
         self.release_charge(key.tenant(), entry.charge);
         Some(entry.charge)
     }
 
-    fn evict_oldest_for_tenant(&mut self, tenant: &str) -> Option<usize> {
-        let queue = self.tenant_order.get_mut(tenant)?;
-        while let Some((seq, key)) = queue.pop_front() {
+    fn evict_oldest_for_tenant(&mut self, tenant: &str, access_clock: &AtomicU64) -> Option<usize> {
+        let scan_resistant = self.entries.scan_resistant;
+        loop {
+            let (seq, key) = {
+                let queue = self.tenant_order.get_mut(tenant)?;
+                queue.pop_front()?
+            };
             let hash = cache_key_hash(key.as_ref());
-            if self
+            let Some((freq, entry_seq)) = self
                 .entries
-                .peek_hashed(hash, key.as_ref())
-                .is_some_and(|entry| entry.access_seq == seq)
-            {
-                return self.remove_key(key.as_ref());
+                .peek_hashed_with_freq(hash, key.as_ref())
+                .map(|(freq, entry)| (freq, entry.access_seq))
+            else {
+                continue;
+            };
+            if entry_seq != seq {
+                continue;
             }
+            if scan_resistant && freq > 0 {
+                let new_seq = access_clock.fetch_add(1, Relaxed);
+                self.entries
+                    .second_chance_hashed(hash, key.as_ref(), new_seq);
+                if let Some(queue) = self.tenant_order.get_mut(tenant) {
+                    queue.push_back((new_seq, key));
+                }
+                continue;
+            }
+            return self.remove_key(key.as_ref());
         }
-        None
     }
 
     fn remove_key(&mut self, key: &K) -> Option<usize> {

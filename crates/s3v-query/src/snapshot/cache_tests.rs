@@ -2123,3 +2123,321 @@ fn wave5_read_cache_hit_microbench() {
         tenant_dt.as_nanos() as f64 / iters as f64,
     );
 }
+
+#[test]
+fn rerank_records_charge_accounts_decoded_ram_without_encoded_double_count() {
+    let empty = CachedRerankPage::from_sorted_vec(Vec::new());
+    assert_eq!(
+        crate::snapshot::compact_search::rerank_records_charge(&empty),
+        1024
+    );
+
+    let doc = VersionedDocument {
+        sequence: 7,
+        document: Document {
+            key: "doc-0001".into(),
+            vector: vec![0.25_f32; 768],
+            metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]),
+            text: Some("hello".into()),
+        },
+    };
+    let expected_doc_bytes = "doc-0001".len()
+        + 768 * std::mem::size_of::<f32>()
+        + ("tag".len() + crate::snapshot::json_value_charge(&serde_json::json!("alpha")))
+        + "hello".len();
+    let page = CachedRerankPage::from_sorted_vec(vec![doc]);
+    assert_eq!(
+        crate::snapshot::compact_search::rerank_records_charge(&page),
+        (expected_doc_bytes + 64).max(1024)
+    );
+}
+
+#[test]
+fn read_cache_scan_resistant_cyclic_working_set_beats_pure_lru() {
+    use super::read_cache::{CacheEntry, PrehashedLru, cache_key_hash};
+
+    let capacity = 100usize;
+    let hot_count = 90usize;
+    let working_set = 120usize; // 120% of capacity
+    let charge = 1024usize;
+    let budget = capacity * charge;
+
+    // 1. PrehashedLru directly: exact 0% under pure LRU vs >= 70% under 2-bit CLOCK.
+    let run_prehashed = |scan_resistant: bool| -> (usize, usize) {
+        let mut lru = PrehashedLru::<usize, usize>::default();
+        lru.set_scan_resistance(scan_resistant);
+        let mut seq = 1u64;
+        for key in 0..hot_count {
+            let hash = cache_key_hash(&key);
+            lru.put_hashed(
+                hash,
+                CacheEntry::new(Arc::new(key), Arc::new(key), charge, seq),
+            );
+            seq += 1;
+            assert!(lru.get_mut_hashed(hash, &key).is_some());
+            assert!(lru.get_mut_hashed(hash, &key).is_some());
+        }
+        let mut hits = 0usize;
+        let mut lookups = 0usize;
+        for cycle in 0..4 {
+            for key in 0..working_set {
+                let hash = cache_key_hash(&key);
+                let hit = if let Some(entry) = lru.get_mut_hashed(hash, &key) {
+                    entry.set_access_seq(seq);
+                    seq += 1;
+                    true
+                } else {
+                    if lru.len() >= capacity {
+                        let _ = lru.pop_lru_with_clock(|_| {
+                            let s = seq;
+                            seq += 1;
+                            s
+                        });
+                    }
+                    lru.put_hashed(
+                        hash,
+                        CacheEntry::new(Arc::new(key), Arc::new(key), charge, seq),
+                    );
+                    seq += 1;
+                    false
+                };
+                if cycle >= 1 {
+                    lookups += 1;
+                    if hit {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        (hits, lookups)
+    };
+
+    let (lru_hits, lru_lookups) = run_prehashed(false);
+    assert_eq!(lru_lookups, 3 * working_set);
+    assert_eq!(
+        lru_hits, 0,
+        "pure PrehashedLru must thrash to 0% on 120% cyclic scan"
+    );
+    let (clock_hits, clock_lookups) = run_prehashed(true);
+    let prehashed_pct = (clock_hits * 100) / clock_lookups;
+    assert!(
+        prehashed_pct >= 70,
+        "expected >= 70% hit rate under scan-resistant PrehashedLru, got {prehashed_pct}% ({clock_hits}/{clock_lookups})"
+    );
+
+    // 2. Full 64-stripe ReadCache (both strict global-seq mode and lockless shared_get mode).
+    let run_read_cache = |scan_resistant: bool,
+                          per_tenant: Option<usize>|
+     -> (usize, usize, ReadCache<usize, usize>) {
+        let mut cache = ReadCache::<usize, usize>::with_capacity(budget, capacity)
+            .with_scan_resistance(scan_resistant);
+        if let Some(cap) = per_tenant {
+            cache.set_per_tenant_budget(Some(cap));
+        }
+        for key in 0..hot_count {
+            cache.remember(key, key, charge);
+            assert!(cache.get(&key).is_some());
+            assert!(cache.get(&key).is_some());
+        }
+        let mut hits = 0usize;
+        let mut lookups = 0usize;
+        for cycle in 0..4 {
+            for key in 0..working_set {
+                let hit = cache.get(&key).is_some();
+                if !hit {
+                    cache.remember(key, key, charge);
+                }
+                if cycle >= 1 {
+                    lookups += 1;
+                    if hit {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        (hits, lookups, cache)
+    };
+
+    let (rc_lru_hits, rc_lru_lookups, rc_lru_cache) = run_read_cache(false, Some(budget));
+    assert_eq!(
+        rc_lru_hits, 0,
+        "pure LRU ReadCache must thrash to 0% on 120% cyclic scan"
+    );
+    assert_eq!(rc_lru_lookups, 3 * working_set);
+    assert!(rc_lru_cache.bytes() <= budget);
+    assert!(rc_lru_cache.len() <= capacity);
+
+    let (rc_clock_hits, rc_clock_lookups, rc_clock_cache) = run_read_cache(true, Some(budget));
+    let rc_pct = (rc_clock_hits * 100) / rc_clock_lookups;
+    assert!(
+        rc_pct >= 70,
+        "expected >= 70% hit rate under scan-resistant ReadCache, got {rc_pct}% ({rc_clock_hits}/{rc_clock_lookups})"
+    );
+    assert!(rc_clock_cache.bytes() <= budget);
+    assert!(rc_clock_cache.len() <= capacity);
+
+    let (shared_clock_hits, shared_clock_lookups, shared_clock_cache) = run_read_cache(true, None);
+    let shared_pct = (shared_clock_hits * 100) / shared_clock_lookups;
+    assert!(
+        shared_pct >= 70,
+        "expected >= 70% hit rate under lockless shared_get scan-resistant ReadCache, got {shared_pct}% ({shared_clock_hits}/{shared_clock_lookups})"
+    );
+    assert!(shared_clock_cache.bytes() <= budget);
+    assert!(shared_clock_cache.len() <= capacity);
+}
+
+#[test]
+fn read_cache_scan_resistant_per_tenant_invariants_remain_exact() {
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let mut cache =
+        ReadCache::<ScopedKey, u64>::with_capacity(1_000, 16).with_scan_resistance(true);
+    cache.set_per_tenant_budget(Some(500));
+    let a = IndexId {
+        tenant: "tenant-a".into(),
+        index: "idx".into(),
+    };
+    let b = IndexId {
+        tenant: "tenant-b".into(),
+        index: "idx".into(),
+    };
+    let k = |id: &IndexId, seq: u64| ScopedKey {
+        id: id.clone(),
+        seq,
+    };
+
+    // Warm A's hot keys (freq = 2) and insert cold scan keys for A and B.
+    for seq in 0..3u64 {
+        cache.remember(k(&a, seq), seq, 100);
+        assert!(cache.get(&k(&a, seq)).is_some());
+        assert!(cache.get(&k(&a, seq)).is_some());
+    }
+    cache.remember(k(&a, 10), 10, 100); // cold for A (total A = 400 <= 500)
+    cache.remember(k(&b, 1), 1, 300); // cold for B (total B = 300 <= 500)
+
+    // Exceed A's per-tenant budget: cold key (10) must evict before hot keys (0..3).
+    cache.remember(k(&a, 11), 11, 200);
+    assert!(cache.get(&k(&a, 10)).is_none());
+    for seq in 0..3u64 {
+        assert!(cache.get(&k(&a, seq)).is_some());
+    }
+    assert!(cache.tenant_bytes("tenant-a") <= 500);
+    assert_eq!(cache.tenant_bytes("tenant-b"), 300);
+
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.lock().unwrap().bytes).sum();
+    let stripe_entries: usize = cache
+        .stripes
+        .iter()
+        .map(|s| s.lock().unwrap().entries.len())
+        .sum();
+    assert_eq!(cache.bytes(), stripe_bytes);
+    assert_eq!(cache.len(), stripe_entries);
+}
+
+#[test]
+fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebalances_rerank() {
+    let budget = 8192usize;
+    let mut cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        false,
+    );
+    let canonical_budget = budget - (budget / 8) - (budget / 4);
+    assert_eq!(cache.compact_candidates.budget, canonical_budget / 4);
+    assert_eq!(cache.compact_rerank_pages.budget, canonical_budget * 3 / 4);
+    assert!(
+        cache.compact_candidates.budget + cache.compact_rerank_pages.budget <= budget,
+        "compact budgets must stay within configured_budget"
+    );
+
+    // Equal cap (8192 == 8192) disables per-tenant tracking, unlocking lockless shared_get.
+    cache.set_per_tenant_budget(8192);
+    assert_eq!(cache.checkpoints.per_tenant_budget, None);
+    assert_eq!(cache.compact_rerank_pages.per_tenant_budget, None);
+    assert_eq!(cache.wal.per_tenant_budget, None);
+
+    // Greater cap (16384 >= 8192) also keeps per-tenant tracking disabled.
+    cache.set_per_tenant_budget(16384);
+    assert_eq!(cache.checkpoints.per_tenant_budget, None);
+    assert_eq!(cache.compact_rerank_pages.per_tenant_budget, None);
+
+    // Smaller cap (< configured_budget) enforces strict proportional per-tenant caps.
+    cache.set_per_tenant_budget(4096);
+    assert_eq!(
+        cache.checkpoints.per_tenant_budget,
+        Some(cache.checkpoints.budget / 2)
+    );
+    assert_eq!(
+        cache.compact_rerank_pages.per_tenant_budget,
+        Some(cache.compact_rerank_pages.budget / 2)
+    );
+
+    // Zero cap strictly enforces zero-byte per-tenant cap.
+    cache.set_per_tenant_budget(0);
+    assert_eq!(cache.checkpoints.per_tenant_budget, Some(0));
+    assert_eq!(cache.compact_rerank_pages.per_tenant_budget, Some(0));
+}
+
+#[test]
+#[ignore = "Wave 7 scan-resistant ReadCache cyclic working-set microbenchmark"]
+fn wave7_read_cache_scan_resistant_microbench() {
+    let capacity = 1000usize;
+    let hot_count = 900usize;
+    let working_set = 1200usize; // 120% of capacity
+    let charge = 1024usize;
+    let budget = capacity * charge;
+    let cycles = 12usize;
+
+    let bench = |scan_resistant: bool| -> (usize, usize, std::time::Duration) {
+        let cache = ReadCache::<usize, usize>::with_capacity(budget, capacity)
+            .with_scan_resistance(scan_resistant);
+        for key in 0..hot_count {
+            cache.remember(key, key, charge);
+            let _ = cache.get(&key);
+            let _ = cache.get(&key);
+        }
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        let mut lookups = 0usize;
+        for cycle in 0..cycles {
+            for key in 0..working_set {
+                let hit = cache.get(&key).is_some();
+                if !hit {
+                    cache.remember(key, key, charge);
+                }
+                if cycle >= 1 {
+                    lookups += 1;
+                    if hit {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        let dt = start.elapsed();
+        std::hint::black_box(cache.bytes());
+        (hits, lookups, dt)
+    };
+
+    let (lru_hits, lru_lookups, lru_dt) = bench(false);
+    let (clock_hits, clock_lookups, clock_dt) = bench(true);
+    println!(
+        "wave7_read_cache_scan_resistant_microbench (cap={capacity}, ws={working_set}): pure_lru_hit={:.1}% ({:.2} ms) | clock_2bit_hit={:.1}% ({:.2} ms)",
+        lru_hits as f64 * 100.0 / lru_lookups as f64,
+        lru_dt.as_secs_f64() * 1e3,
+        clock_hits as f64 * 100.0 / clock_lookups as f64,
+        clock_dt.as_secs_f64() * 1e3,
+    );
+}

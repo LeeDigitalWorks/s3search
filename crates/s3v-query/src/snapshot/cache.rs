@@ -192,24 +192,26 @@ impl SnapshotCache {
             centroid_directory_loads: CoalescedLoads::default(),
             centroid_pages: ReadCache::new(wal_budget - 2 * (wal_budget / 16)),
             compact_candidates: ReadCache::with_capacity(
-                canonical_budget / 2,
+                canonical_budget / 4,
                 scaled_cache_entries(
-                    canonical_budget / 2,
+                    canonical_budget / 4,
                     COMPACT_CACHE_BYTES_PER_ENTRY,
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
                 ),
-            ),
+            )
+            .with_scan_resistance(true),
             compact_candidate_loads: CoalescedLoads::default(),
             compact_rerank_pages: ReadCache::with_capacity(
-                canonical_budget / 2,
+                canonical_budget * 3 / 4,
                 scaled_cache_entries(
-                    canonical_budget / 2,
+                    canonical_budget * 3 / 4,
                     COMPACT_CACHE_BYTES_PER_ENTRY,
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
                 ),
-            ),
+            )
+            .with_scan_resistance(true),
             compact_rerank_loads: CoalescedLoads::default(),
             hierarchical_l1_partitions: ReadCache::with_capacity(
                 canonical_budget / 4,
@@ -585,7 +587,11 @@ impl SnapshotCache {
             return;
         };
         let configured_budget = self.configured_budget;
+        let disable_per_tenant = configured_budget > 0 && bytes >= configured_budget;
         let sub_cap = |sub_budget: usize| -> Option<usize> {
+            if disable_per_tenant {
+                return None;
+            }
             Some(if bytes == 0 || sub_budget == 0 {
                 0
             } else if configured_budget == 0 {

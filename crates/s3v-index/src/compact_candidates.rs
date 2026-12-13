@@ -1181,14 +1181,119 @@ impl OwnedPage {
                 let stride = self.word_stride;
                 match kernel {
                     FastRaBitQ::BitPlane(tables) => {
+                        let two_stage_pruning = RABITQ_BITS == 5 && padded_dim >= 512;
                         let mut i = 0;
                         while i + 4 <= count {
                             let b0 = i * stride;
+                            let c0 = &self.codes_u64[b0..b0 + stride];
+                            let c1 = &self.codes_u64[b0 + stride..b0 + 2 * stride];
+                            let c2 = &self.codes_u64[b0 + 2 * stride..b0 + 3 * stride];
+                            let c3 = &self.codes_u64[b0 + 3 * stride..b0 + 4 * stride];
+                            if two_stage_pruning && *cutoff < f64::INFINITY {
+                                let ip_top = tables.ip_range_4(c0, c1, c2, c3, 3, 5);
+                                let cur_cutoff = *cutoff;
+                                let mut lbs = [f64::NAN; 4];
+                                let mut any_surviving = false;
+                                let mut all_surviving = true;
+                                for (lane, lb_slot) in lbs.iter_mut().enumerate() {
+                                    let idx = i + lane;
+                                    let neg_scale = self.row_neg_two_scale[idx];
+                                    let mut pruned = false;
+                                    if neg_scale <= 0.0 && neg_scale.is_finite() {
+                                        let popcnt = self.row_popcnt[idx];
+                                        let max_ip_low = tables.max_low_ip_for_row(3, popcnt);
+                                        let dot_ub =
+                                            tables.dot_from_ip(popcnt, ip_top[lane] + max_ip_low);
+                                        let lb =
+                                            self.row_norm_sq[idx] + q_norm_sq + neg_scale * dot_ub;
+                                        *lb_slot = lb;
+                                        if lb.is_finite() && lb > cur_cutoff {
+                                            pruned = true;
+                                        }
+                                    }
+                                    if pruned {
+                                        all_surviving = false;
+                                    } else {
+                                        any_surviving = true;
+                                    }
+                                }
+                                if !any_surviving {
+                                    if !eligible && has_changed {
+                                        for lane in 0..4 {
+                                            if !is_changed(self.row_key(i + lane)) {
+                                                eligible = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    i += 4;
+                                    continue;
+                                }
+                                if all_surviving {
+                                    let ip_low = tables.ip_range_4(c0, c1, c2, c3, 0, 3);
+                                    for (lane, (&top, &low)) in
+                                        ip_top.iter().zip(&ip_low).enumerate()
+                                    {
+                                        let idx = i + lane;
+                                        let dot =
+                                            tables.dot_from_ip(self.row_popcnt[idx], top + low);
+                                        let distance = self.row_norm_sq[idx]
+                                            + q_norm_sq
+                                            + self.row_neg_two_scale[idx] * dot;
+                                        if !distance.is_finite() {
+                                            return Err(corrupt("invalid compact candidate score"));
+                                        }
+                                        emit_row(
+                                            idx,
+                                            distance.max(0.0),
+                                            cutoff,
+                                            &mut eligible,
+                                            &mut is_changed,
+                                            &mut visit,
+                                        );
+                                    }
+                                } else {
+                                    let rows = [c0, c1, c2, c3];
+                                    for (lane, &row_words) in rows.iter().enumerate() {
+                                        let idx = i + lane;
+                                        if lbs[lane].is_finite() && lbs[lane] > *cutoff {
+                                            if !eligible
+                                                && has_changed
+                                                && !is_changed(self.row_key(idx))
+                                            {
+                                                eligible = true;
+                                            }
+                                            continue;
+                                        }
+                                        let ip_low = tables.ip_range(row_words, 0, 3);
+                                        let dot = tables.dot_from_ip(
+                                            self.row_popcnt[idx],
+                                            ip_top[lane] + ip_low,
+                                        );
+                                        let distance = self.row_norm_sq[idx]
+                                            + q_norm_sq
+                                            + self.row_neg_two_scale[idx] * dot;
+                                        if !distance.is_finite() {
+                                            return Err(corrupt("invalid compact candidate score"));
+                                        }
+                                        emit_row(
+                                            idx,
+                                            distance.max(0.0),
+                                            cutoff,
+                                            &mut eligible,
+                                            &mut is_changed,
+                                            &mut visit,
+                                        );
+                                    }
+                                }
+                                i += 4;
+                                continue;
+                            }
                             let dots = tables.sign_dot_4(
-                                &self.codes_u64[b0..b0 + stride],
-                                &self.codes_u64[b0 + stride..b0 + 2 * stride],
-                                &self.codes_u64[b0 + 2 * stride..b0 + 3 * stride],
-                                &self.codes_u64[b0 + 3 * stride..b0 + 4 * stride],
+                                c0,
+                                c1,
+                                c2,
+                                c3,
                                 [
                                     self.row_popcnt[i],
                                     self.row_popcnt[i + 1],
@@ -1204,32 +1309,42 @@ impl OwnedPage {
                                 if !distance.is_finite() {
                                     return Err(corrupt("invalid compact candidate score"));
                                 }
-                                let clamped = distance.max(0.0);
-                                if clamped <= *cutoff {
-                                    let key = self.row_key(idx);
-                                    if !(has_changed && is_changed(key)) {
-                                        eligible = true;
-                                        visit(
-                                            self.pages[idx],
-                                            self.sequences[idx],
-                                            key,
-                                            clamped,
-                                            cutoff,
-                                        );
-                                    }
-                                } else if !eligible && has_changed {
-                                    let key = self.row_key(idx);
-                                    if !is_changed(key) {
-                                        eligible = true;
-                                    }
-                                }
+                                emit_row(
+                                    idx,
+                                    distance.max(0.0),
+                                    cutoff,
+                                    &mut eligible,
+                                    &mut is_changed,
+                                    &mut visit,
+                                );
                             }
                             i += 4;
                         }
                         while i < count {
                             let b0 = i * stride;
-                            let dot = tables
-                                .sign_dot(&self.codes_u64[b0..b0 + stride], self.row_popcnt[i]);
+                            let row_words = &self.codes_u64[b0..b0 + stride];
+                            let popcnt = self.row_popcnt[i];
+                            let dot = if two_stage_pruning && *cutoff < f64::INFINITY {
+                                let ip_top = tables.ip_range(row_words, 3, 5);
+                                let neg_scale = self.row_neg_two_scale[i];
+                                if neg_scale <= 0.0 && neg_scale.is_finite() {
+                                    let max_ip_low = tables.max_low_ip_for_row(3, popcnt);
+                                    let dot_ub = tables.dot_from_ip(popcnt, ip_top + max_ip_low);
+                                    let lb = self.row_norm_sq[i] + q_norm_sq + neg_scale * dot_ub;
+                                    if lb.is_finite() && lb > *cutoff {
+                                        if !eligible && has_changed && !is_changed(self.row_key(i))
+                                        {
+                                            eligible = true;
+                                        }
+                                        i += 1;
+                                        continue;
+                                    }
+                                }
+                                let ip_low = tables.ip_range(row_words, 0, 3);
+                                tables.dot_from_ip(popcnt, ip_top + ip_low)
+                            } else {
+                                tables.sign_dot(row_words, popcnt)
+                            };
                             let distance =
                                 self.row_norm_sq[i] + q_norm_sq + self.row_neg_two_scale[i] * dot;
                             if !distance.is_finite() {
@@ -2494,5 +2609,205 @@ mod tests {
             bp6_dt.as_secs_f64() * 1e3 / queries as f64,
             bp6_dt.as_nanos() as f64 / total_vecs,
         );
+    }
+
+    #[test]
+    fn bit_plane_5_two_stage_pruning_matches_full_scoring_and_top_k_parity() {
+        for (dim, row_count) in [(512_usize, 37_usize), (768, 63), (1536, 29)] {
+            for metric in [Metric::Cosine, Metric::Euclidean] {
+                let center: Vec<f64> = (0..dim)
+                    .map(|i| (((i * 7 + 3) % 19) as f64 - 9.0) * 0.04)
+                    .collect();
+                let mut docs = Vec::with_capacity(row_count);
+                for r in 0..row_count {
+                    let mut vec_vals: Vec<f32> = (0..dim)
+                        .map(|i| {
+                            let base = center[i] as f32;
+                            let jitter = (((r * 23 + i * 13 + 5) % 41) as f32 - 20.0) * 0.06;
+                            if r % 9 == 0 {
+                                base + jitter * 0.05
+                            } else if r % 5 == 0 {
+                                -base + jitter
+                            } else {
+                                base + jitter
+                            }
+                        })
+                        .collect();
+                    if r == 0 {
+                        // Also include a near-zero residual row.
+                        vec_vals = center.iter().map(|&v| v as f32).collect();
+                    }
+                    let mut doc = record(&format!("k-{r:03}"), vec_vals);
+                    doc.sequence = (r + 1) as u64;
+                    docs.push(doc);
+                }
+
+                let payload = encode_with_metric(
+                    Encoding::RaBitQ,
+                    metric,
+                    &center,
+                    dim,
+                    docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+                )
+                .unwrap();
+                let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+
+                let query: Vec<f32> = (0..dim)
+                    .map(|i| center[i] as f32 + (((i * 11 + 1) % 17) as f32 - 8.0) * 0.02)
+                    .collect();
+                let q_coord = crate::centroids::coordinates(metric, &query);
+                let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
+                let c_rot = rabitq::rotate(dim, &center).unwrap();
+                let q_norm = (metric == Metric::Cosine).then(|| l2_norm(&query));
+                let q_rel_norm_sq: f64 = residual_with_norm(&query, &center, q_norm)
+                    .map(|v| v * v)
+                    .sum();
+
+                // Full 5-plane reference (cutoff = INFINITY never triggers Stage-1 pruning).
+                let mut inf_cutoff = f64::INFINITY;
+                let mut full_scores: Vec<(u32, u64, String, f64)> = Vec::new();
+                let full_eligible = owned
+                    .score_with_threshold_prepared::<5, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut inf_cutoff,
+                        false,
+                        |_| false,
+                        |p, s, k, d, _| full_scores.push((p, s, k.to_string(), d)),
+                    )
+                    .unwrap();
+                assert!(full_eligible);
+                assert_eq!(full_scores.len(), row_count);
+
+                // Sort full scores to derive realistic tight cutoffs (e.g. top-1, top-5, median, zero).
+                let mut sorted_dists: Vec<f64> = full_scores.iter().map(|x| x.3).collect();
+                sorted_dists.sort_by(f64::total_cmp);
+
+                for cutoff_val in [
+                    0.0,
+                    sorted_dists[0],
+                    sorted_dists[4.min(row_count - 1)],
+                    sorted_dists[row_count / 2],
+                    sorted_dists[row_count - 1],
+                ] {
+                    let mut pruned_cutoff = cutoff_val;
+                    let mut got_scores: Vec<(u32, u64, String, f64)> = Vec::new();
+                    let eligible = owned
+                        .score_with_threshold_prepared::<5, _, _>(
+                            None,
+                            metric,
+                            &query,
+                            Some(&q_rot),
+                            Some(&c_rot),
+                            Some(q_rel_norm_sq),
+                            &mut pruned_cutoff,
+                            false,
+                            |_| false,
+                            |p, s, k, d, _| got_scores.push((p, s, k.to_string(), d)),
+                        )
+                        .unwrap();
+                    assert!(eligible);
+                    let expected: Vec<(u32, u64, String, f64)> = full_scores
+                        .iter()
+                        .filter(|x| x.3 <= cutoff_val)
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        got_scores.len(),
+                        expected.len(),
+                        "dim={dim} metric={metric:?} cutoff={cutoff_val}"
+                    );
+                    for (g, e) in got_scores.iter().zip(&expected) {
+                        assert_eq!((g.0, g.1, &g.2), (e.0, e.1, &e.2));
+                        assert_eq!(
+                            g.3.to_bits(),
+                            e.3.to_bits(),
+                            "dim={dim} metric={metric:?} key={} score bit mismatch",
+                            e.2
+                        );
+                    }
+                }
+
+                // Dynamic top-k heap cutoff tightening parity (and non-prepared rotation path).
+                let top_k = 5_usize;
+                let mut ref_heap: Vec<(f64, String)> =
+                    full_scores.iter().map(|x| (x.3, x.2.clone())).collect();
+                ref_heap.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                ref_heap.truncate(top_k);
+
+                // Start finite at a loose upper bound so 2-stage pruning runs from row 0 and tightens.
+                let mut dyn_cutoff = sorted_dists[row_count - 1] + 1.0;
+                let mut dyn_heap: Vec<(f64, String)> = Vec::new();
+                owned
+                    .score_with_threshold_prepared::<5, _, _>(
+                        Some(&center),
+                        metric,
+                        &query,
+                        None,
+                        None,
+                        None,
+                        &mut dyn_cutoff,
+                        false,
+                        |_| false,
+                        |_, _, key, dist, cur_cutoff| {
+                            dyn_heap.push((dist, key.to_string()));
+                            dyn_heap
+                                .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                            if dyn_heap.len() > top_k {
+                                dyn_heap.truncate(top_k);
+                            }
+                            if dyn_heap.len() == top_k {
+                                *cur_cutoff = dyn_heap.last().unwrap().0;
+                            }
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(dyn_heap.len(), ref_heap.len());
+                for (g, e) in dyn_heap.iter().zip(&ref_heap) {
+                    assert_eq!(g.1, e.1, "dim={dim} metric={metric:?} top-k key mismatch");
+                    assert_eq!(g.0.to_bits(), e.0.to_bits());
+                }
+
+                // `has_changed = true` parity: even when every row is pruned by a tiny cutoff,
+                // `eligible` must still be `true` iff at least one unchanged row exists.
+                let mut tight = -1.0_f64;
+                let all_changed = owned
+                    .score_with_threshold_prepared::<5, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut tight,
+                        true,
+                        |_| true,
+                        |_, _, _, _, _| panic!("no row should pass negative cutoff"),
+                    )
+                    .unwrap();
+                assert!(!all_changed);
+
+                let mut tight2 = -1.0_f64;
+                let one_unchanged = owned
+                    .score_with_threshold_prepared::<5, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut tight2,
+                        true,
+                        |k| k != "k-028",
+                        |_, _, _, _, _| panic!("no row should pass negative cutoff"),
+                    )
+                    .unwrap();
+                assert!(one_unchanged);
+            }
+        }
     }
 }
