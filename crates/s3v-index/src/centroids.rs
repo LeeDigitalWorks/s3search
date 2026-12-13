@@ -329,6 +329,19 @@ impl FlatCentersF32 {
             .map(|rows| rows.into_iter().map(|(idx, _)| idx).collect())
     }
 
+    /// Ranks centers using a pre-validated, metric-normalized `f32` query slice, skipping
+    /// redundant validation and normalization.
+    pub fn rank_prepared(&self, q: &[f32], top_k: usize) -> Option<Vec<usize>> {
+        if self.count == 0 || top_k == 0 {
+            return Some(Vec::new());
+        }
+        if q.len() != self.dimension {
+            return None;
+        }
+        self.rank_prepared_scored(q, top_k)
+            .map(|rows| rows.into_iter().map(|(idx, _)| idx).collect())
+    }
+
     /// Ranks centers against `vector`, returning up to `top_k` `(ordinal, squared_distance)`
     /// pairs sorted by ascending distance then ordinal.
     pub fn rank_with_distances(
@@ -466,6 +479,18 @@ impl FlatCentersF32 {
             q_vec.push(f);
         }
         self.squared_distances_prepared(&q_vec)
+    }
+
+    /// Computes squared Euclidean distances from a pre-validated, metric-normalized `f32` query
+    /// slice to every stored center, returning `None` on dimension mismatch or non-finite values.
+    pub fn squared_distances_for_f32(&self, q: &[f32]) -> Option<Vec<f64>> {
+        if q.len() != self.dimension {
+            return None;
+        }
+        if self.count == 0 {
+            return Some(Vec::new());
+        }
+        self.squared_distances_prepared(q)
     }
 
     fn squared_distances_prepared(&self, q: &[f32]) -> Option<Vec<f64>> {

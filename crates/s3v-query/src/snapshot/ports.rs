@@ -261,14 +261,16 @@ impl<'a> CandidateFrame<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn score_threshold_prepared<F, V>(
+    pub(crate) fn score_threshold_prepared_with_tables<F, V>(
         &self,
         center: Option<&[f64]>,
         metric: Metric,
         vector: &[f32],
+        prevalidated_query_norm: Option<Option<f64>>,
         q_rot: Option<&[f64]>,
         c_rot: Option<&[f64]>,
         precomputed_q_rel_norm_sq: Option<f64>,
+        precomputed_tables: Option<&s3v_index::compact_candidates::PreparedRaBitQTables<4>>,
         page_count: usize,
         cursor: u64,
         cutoff: &mut f64,
@@ -315,13 +317,15 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                Ok(page.score_with_threshold_prepared::<4, _, _>(
+                Ok(page.score_with_threshold_prepared_with_tables::<4, _, _>(
                     center,
                     metric,
                     vector,
+                    prevalidated_query_norm,
                     q_rot,
                     c_rot,
                     precomputed_q_rel_norm_sq,
+                    precomputed_tables,
                     cutoff,
                     has_changed,
                     is_changed,
@@ -337,6 +341,13 @@ impl<'a> CandidateFrame<'a> {
 /// changed-key handling, member selection and canonical disagreement checks.
 pub trait ProtectedCandidateBatch: Send + Sync {
     fn frames(&self, single_member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>>;
+
+    fn frame_for_member(&self, member: usize) -> Result<Option<CandidateFrame<'_>>> {
+        Ok(self
+            .frames(member)?
+            .into_iter()
+            .find_map(|(frame_member, frame)| (frame_member == member).then_some(frame)))
+    }
 
     fn supports_prepared_rabitq(&self) -> bool {
         false
@@ -396,6 +407,13 @@ pub trait ProtectedCheckpointView: Send + Sync {
     ) -> Result<(BTreeSet<String>, Records)> {
         Ok((BTreeSet::new(), BTreeMap::new()))
     }
+    async fn load_delta_overlay_for_keys(
+        &self,
+        store: SnapshotReadRef<'_>,
+        _keys: &BTreeSet<&str>,
+    ) -> Result<(BTreeSet<String>, Records)> {
+        self.load_delta_overlay(store).await
+    }
     fn full_precision_posting_byte_limit(&self) -> u64 {
         use s3v_format::layout::{
             MAX_CENTROID_BYTES, MAX_PACKED_CENTROID_BYTES, MAX_SCALED_FLAT_BYTES,
@@ -415,6 +433,14 @@ pub trait ProtectedCheckpointView: Send + Sync {
 
     /// Return one validated, full-precision canonical page.
     async fn read_page(&self, store: SnapshotReadRef<'_>, ordinal: usize) -> Result<Records>;
+    async fn read_page_keys(
+        &self,
+        store: SnapshotReadRef<'_>,
+        ordinal: usize,
+        _keys: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        self.read_page(store, ordinal).await
+    }
     async fn read_centroid_page(
         &self,
         store: SnapshotReadRef<'_>,
@@ -534,6 +560,18 @@ pub trait ProtectedCheckpointFactory: Send + Sync {
         manifest: &ManifestRef,
     ) -> Result<ProtectedView> {
         self.open_view(store, id, schema, manifest).await
+    }
+
+    /// Authenticate and validate a manifest when only packed record pages (not
+    /// external centroid directories) will be read.
+    async fn open_record_view(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) -> Result<ProtectedView> {
+        self.open_canonical_view(store, id, schema, manifest).await
     }
 }
 

@@ -1385,7 +1385,7 @@ async fn strong_query_and_batch_reuse_published_base_and_observe_closure_without
         .unwrap();
     assert_eq!(second.hits.len(), 1);
     assert_eq!(second.hits[0].key, "d1");
-    assert!(store.control_gets.load(Ordering::SeqCst) >= 2);
+    assert_eq!(store.control_gets.load(Ordering::SeqCst), 1);
     assert_eq!(store.cut_gets.load(Ordering::SeqCst), 0);
     assert_eq!(store.root_gets.load(Ordering::SeqCst), 0);
 
@@ -1405,7 +1405,7 @@ async fn strong_query_and_batch_reuse_published_base_and_observe_closure_without
         .unwrap();
     assert_eq!(batch.results.len(), 1);
     assert_eq!(batch.results[0].hits[0].key, "d1");
-    assert!(store.control_gets.load(Ordering::SeqCst) >= 2);
+    assert_eq!(store.control_gets.load(Ordering::SeqCst), 1);
     assert_eq!(store.cut_gets.load(Ordering::SeqCst), 0);
     assert_eq!(store.root_gets.load(Ordering::SeqCst), 0);
 
@@ -1849,4 +1849,201 @@ async fn sharded_vector_query_skip_matched_records_and_full_doc_modes_return_exa
             Some(&json!("pro"))
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_verification_skips_cold_miss_coalesces_s3vectors_and_invalidates_on_delete() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingVerifyCatalog {
+        inner: MemoryCatalog,
+        get_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for CountingVerifyCatalog {
+        async fn create_bucket(
+            &self,
+            tenant: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            self.inner.create_bucket(tenant, name).await
+        }
+
+        async fn get_bucket(
+            &self,
+            tenant: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            self.inner.get_bucket(tenant, name).await
+        }
+
+        async fn list_buckets(
+            &self,
+            tenant: &str,
+            request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+        {
+            self.inner.list_buckets(tenant, request).await
+        }
+
+        async fn create_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+        ) -> crate::catalog::CatalogResult<crate::catalog::IndexRecord> {
+            self.inner.create_index(tenant, bucket, name, schema).await
+        }
+
+        async fn get_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::IndexRecord> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.inner.get_index(tenant, bucket, name).await
+        }
+
+        async fn list_indexes(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::IndexRecord>>
+        {
+            self.inner.list_indexes(tenant, bucket, request).await
+        }
+
+        async fn delete_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<()> {
+            self.inner.delete_index(tenant, bucket, name).await
+        }
+    }
+
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+    let catalog = Arc::new(CountingVerifyCatalog {
+        inner: MemoryCatalog::new(metadata.clone()),
+        get_calls: AtomicUsize::new(0),
+    });
+    let blobs: Arc<dyn crate::storage::BlobStore> = Arc::new(ObjectStoreBlob::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let engine = Arc::new(Engine::new(metadata, blobs));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "verify-coalesce-owner".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let native = NativeApi::new(api.clone());
+    let principal = Principal::local("verify-tenant".into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: "verify-bucket".into(),
+        index: DEFAULT_INDEX_NAME.into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+    native
+        .create_namespace(&principal, &ns, &schema)
+        .await
+        .unwrap();
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![Document {
+                    key: "k1".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                }],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Cold cache miss (!from_cache) must issue only 1 catalog.get_index (skipping post-query verify).
+    api.invalidate_cached_index(principal.tenant(), &ns.namespace, &ns.index);
+    catalog.get_calls.store(0, Ordering::SeqCst);
+    let q_req = NativeQueryRequest {
+        namespace: ns.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(vec![1.0, 0.0]),
+        text_query: None,
+        top_k: 1,
+        filter: None,
+        fusion: FusionStrategy::default(),
+        include_vector: false,
+        include_metadata: false,
+        include_text: false,
+    };
+    let res = native
+        .query_with_options(&principal, q_req.clone(), NativeQueryOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(catalog.get_calls.load(Ordering::SeqCst), 1);
+
+    // Warm S3Vectors QueryVectors & GetVectors route through strong_index_verify_coalescer.
+    let s3v_query_body = serde_json::to_vec(&json!({
+        "vectorBucketName": "verify-bucket",
+        "indexName": DEFAULT_INDEX_NAME,
+        "topK": 1,
+        "queryVector": {"float32": [1.0, 0.0]}
+    }))
+    .unwrap();
+    let s3v_get_body = serde_json::to_vec(&json!({
+        "vectorBucketName": "verify-bucket",
+        "indexName": DEFAULT_INDEX_NAME,
+        "keys": ["k1"]
+    }))
+    .unwrap();
+    catalog.get_calls.store(0, Ordering::SeqCst);
+    let (r1, r2, r3, r4) = tokio::join!(
+        api.dispatch(&principal, "QueryVectors", &s3v_query_body),
+        api.dispatch(&principal, "GetVectors", &s3v_get_body),
+        api.dispatch(&principal, "QueryVectors", &s3v_query_body),
+        api.dispatch(&principal, "GetVectors", &s3v_get_body),
+    );
+    assert_eq!(r1.status, 200);
+    assert_eq!(r2.status, 200);
+    assert_eq!(r3.status, 200);
+    assert_eq!(r4.status, 200);
+    assert!(catalog.get_calls.load(Ordering::SeqCst) <= 2);
+
+    // Delete via catalog while API cache is still warm -> strong reads immediately fail closed
+    // with NotFound and invalidate the cached entry.
+    catalog
+        .delete_index(principal.tenant(), &ns.namespace, &ns.index)
+        .await
+        .unwrap();
+    let deleted_s3v = api
+        .dispatch(&principal, "QueryVectors", &s3v_query_body)
+        .await;
+    assert_eq!(deleted_s3v.status, 404);
+    assert!(matches!(
+        native
+            .query_with_options(&principal, q_req, NativeQueryOptions::default())
+            .await,
+        Err(Error::NotFound)
+    ));
 }

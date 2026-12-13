@@ -186,11 +186,30 @@ pub(super) async fn hydrate_checkpoint(
     store: &dyn BlobStore,
     checkpoint: &mut Checkpoint,
 ) -> Result<()> {
+    hydrate_checkpoint_with_options(store, checkpoint, true).await
+}
+
+pub(super) async fn hydrate_checkpoint_records_only(
+    store: &dyn BlobStore,
+    checkpoint: &mut Checkpoint,
+) -> Result<()> {
+    hydrate_checkpoint_with_options(store, checkpoint, false).await
+}
+
+async fn hydrate_checkpoint_with_options(
+    store: &dyn BlobStore,
+    checkpoint: &mut Checkpoint,
+    hydrate_centroids: bool,
+) -> Result<()> {
     let record_refs = checkpoint
         .record_directory
         .as_ref()
         .ok_or_else(|| corrupt("tree manifest missing record_directory"))?;
-    let centroid_refs = checkpoint.centroid_directory.as_deref().unwrap_or(&[]);
+    let centroid_refs = if hydrate_centroids {
+        checkpoint.centroid_directory.as_deref().unwrap_or(&[])
+    } else {
+        &[]
+    };
 
     let mut tasks = Vec::with_capacity(record_refs.len() + centroid_refs.len());
     for (idx, entry) in record_refs.iter().enumerate() {
@@ -251,7 +270,7 @@ pub(super) async fn hydrate_checkpoint(
     checkpoint.record_page_ranges = Some(ranges);
     checkpoint.page_watermarks = Some(watermarks);
 
-    if checkpoint.centroid_directory.is_some() {
+    if hydrate_centroids && checkpoint.centroid_directory.is_some() {
         let mut clusters = Vec::new();
         for maybe_payload in centroid_payloads {
             let payload =

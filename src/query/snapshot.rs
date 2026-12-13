@@ -179,7 +179,6 @@ impl SnapshotCache {
         self.inner.enable_append_replay();
     }
 
-    #[cfg(test)]
     pub(crate) fn enable_wal_key_summaries(&mut self) {
         self.inner.enable_wal_key_summaries();
     }

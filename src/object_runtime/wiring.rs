@@ -1208,6 +1208,9 @@ fn configured_engine_resolved<E: EnvLookup>(
             .with_centroid_scoring_cpu_wait(scoring_cpu_wait)?
             .with_wal_read_sharing()?;
         engine.enable_newest_first_keys();
+        if use_ram_cache && checkpoint_cache_mib != 0 {
+            engine.enable_wal_key_summaries();
+        }
     }
     engine = engine.with_centroid_page_scratch_budget(scratch_mib * 1024 * 1024)?;
     engine = engine.with_decoded_centroid_page_budget(decoded_page_mib * 1024 * 1024)?;
@@ -1306,7 +1309,8 @@ pub(super) fn configure_serving_reader_cache_with_options(
         ));
     }
     if !use_ram_cache {
-        let window = parse_protected_ann_reads(options.protected_ann_reads, 4)?;
+        let default_window = (engine.cpu_tasks() / 2).clamp(4, 16);
+        let window = parse_protected_ann_reads(options.protected_ann_reads, default_window)?;
         let directory_budget = if options.verified_reuse {
             options.cache_bytes
         } else {
@@ -1319,13 +1323,12 @@ pub(super) fn configure_serving_reader_cache_with_options(
             }
         }
     } else {
-        let ann_reads = parse_protected_ann_reads(options.protected_ann_reads, 8)?;
+        let default_ann_reads = (engine.cpu_tasks() * 2).clamp(8, 64);
+        let ann_reads = parse_protected_ann_reads(options.protected_ann_reads, default_ann_reads)?;
         engine = engine
             .with_checkpoint_cache_policy(options.cache_bytes, options.reuse_replay)
-            .with_centroid_probes(options.probes);
-        if options.protected_ann_reads.is_some() {
-            engine = engine.with_protected_ann_reads(ann_reads);
-        }
+            .with_centroid_probes(options.probes)
+            .with_protected_ann_reads(ann_reads);
         if options.reuse_replay && options.cache_bytes != 0 {
             engine.enable_append_replay();
         }
@@ -1515,5 +1518,74 @@ mod tests {
             ));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_serving_reader_cache_scales_default_ann_reads_with_cpu_tasks() {
+        use crate::engine::{Engine, EngineLimits};
+        use crate::metadata::memory::MemoryMetadata;
+        use crate::storage::ObjectStoreBlob;
+        use object_store::memory::InMemory;
+
+        let make_engine = |cpu_tasks: usize| {
+            Engine::with_limits(
+                Arc::new(MemoryMetadata::default()),
+                Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+                EngineLimits {
+                    operations: cpu_tasks.max(4),
+                    cpu_tasks,
+                    background_operations: 1,
+                },
+            )
+            .unwrap()
+        };
+
+        for (cpu_tasks, expected_ram, expected_uncached) in [
+            (2usize, (8usize, 8usize), (4usize, 4usize)),
+            (16, (32, 32), (8, 8)),
+            (64, (64, 32), (16, 16)),
+        ] {
+            let ram_engine = configure_serving_reader_cache_with_options(
+                make_engine(cpu_tasks),
+                &ReaderCacheOptions {
+                    protected: true,
+                    protected_ram_cache: true,
+                    probes: 16,
+                    reuse_replay: false,
+                    verified_reuse: false,
+                    cache_bytes: 64 * 1024 * 1024,
+                    per_tenant_cache_mib: 0,
+                    protected_ann_reads: None,
+                    share_checkpoint_loads: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                ram_engine.protected_ann_read_permits(),
+                Some(expected_ram),
+                "RAM default ann_reads for cpu_tasks={cpu_tasks}"
+            );
+
+            let uncached_engine = configure_serving_reader_cache_with_options(
+                make_engine(cpu_tasks),
+                &ReaderCacheOptions {
+                    protected: true,
+                    protected_ram_cache: false,
+                    probes: 16,
+                    reuse_replay: false,
+                    verified_reuse: false,
+                    cache_bytes: 0,
+                    per_tenant_cache_mib: 0,
+                    protected_ann_reads: None,
+                    share_checkpoint_loads: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                uncached_engine.protected_ann_read_permits(),
+                Some(expected_uncached),
+                "uncached default ann_reads for cpu_tasks={cpu_tasks}"
+            );
+        }
     }
 }

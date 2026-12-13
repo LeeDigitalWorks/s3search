@@ -832,6 +832,14 @@ pub fn score_prevalidated_and_overlay_records<'a>(
 }
 
 pub(crate) fn vector_l2_norm(vector: &[f32]) -> f64 {
+    let norm_sq_f32 = reduce_f32_2x8(vector, vector, accum_f32_8, |v, _, rem| v.mul_add(v, rem));
+    if (1e-30..=1e30).contains(&norm_sq_f32) {
+        return f64::from(norm_sq_f32).sqrt();
+    }
+    vector_l2_norm_f64(vector)
+}
+
+fn vector_l2_norm_f64(vector: &[f32]) -> f64 {
     let mut chunks = vector.chunks_exact(8);
     let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let (mut s4, mut s5, mut s6, mut s7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);

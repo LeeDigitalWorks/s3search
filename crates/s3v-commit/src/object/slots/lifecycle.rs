@@ -457,18 +457,46 @@ impl SlotRuntime {
         &self,
         id: &IndexId,
     ) -> Result<Option<ResourceRetirement>> {
-        let raw = self
+        let has_live_base = self.has_live_published_base(id);
+        let raw = match self
             .claims
-            .read_current_control(id, self.overlap_control_reads)
-            .await?;
-        if let Some((_, cached)) = self.match_cached_published_base(id, &raw)?
+            .read_current_control_with_legacy_head(id, self.overlap_control_reads, !has_live_base)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(err) => {
+                if has_live_base {
+                    self.invalidate_published_base(id);
+                }
+                return Err(err);
+            }
+        };
+        let matched = match self.match_cached_published_base(id, &raw) {
+            Ok(matched) => matched,
+            Err(err) => {
+                if has_live_base {
+                    self.invalidate_published_base(id);
+                }
+                return Err(err);
+            }
+        };
+        if let Some((_, cached)) = matched
             && cached.state.resource_retirement.is_none()
         {
             return Ok(None);
         }
-        let loaded = self
+        let loaded = match self
             .load_from_current_control(id, raw, self.overlap_writer_reads)
-            .await?;
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                if has_live_base {
+                    self.invalidate_published_base(id);
+                }
+                return Err(err);
+            }
+        };
         if self.published_writer_base_cache
             && loaded.state.resource_retirement.is_none()
             && let Some(base) = Self::build_published_base_from_loaded(&loaded)
@@ -480,6 +508,7 @@ impl SlotRuntime {
         if closed {
             // Remote retirement may leave this runtime's caches behind.
             // Never remove an Arc while its commit/claim guard is still active.
+            self.invalidate_published_base(id);
             self.clear_idle_closed_runtime(id).await;
         }
         Ok(retirement)

@@ -3,7 +3,8 @@
 
 use s3search::crypto::{EnvelopeCodec, KeyContext, LocalKeyManager, SecretKey};
 use s3v_format::checkpoint::{
-    decode_packed_records, decode_packed_selected_keys, encode_packed_pages,
+    decode_packed_records, decode_packed_selected_keys, decode_packed_selected_keys_with_admit,
+    encode_packed_pages, inspect_packed_records,
 };
 use s3v_index::{
     Encoding, FlatCentersF32,
@@ -1604,6 +1605,375 @@ fn wave12_control_plane_and_swr_microbench() {
             black_box(total_sum);
             println!(
                 "(d) 8-task concurrent warm 16-shard Eventual NativeApi::query ({total_ops} q): {:.1} us/q ({:.2} kQPS)",
+                dt.as_secs_f64() * 1e6 / total_ops as f64,
+                total_ops as f64 / dt.as_secs_f64() / 1e3,
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "Wave 13 release microbenchmark covering PreparedRaBitQTables 2-stage pruning, single-pass point decode, cached slot-only snapshot, and strong query QPS"]
+fn wave13_rabitq_point_read_and_slot_microbench() {
+    use s3search::api::{
+        Api, ApiConfig,
+        native::{
+            NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+        },
+    };
+    use s3search::catalog::MemoryCatalog;
+    use s3search::engine::{Engine, EngineLimits, Principal, ReadConsistency};
+    use s3search::metadata::memory::MemoryMetadata;
+    use s3search::model::FORMAT_VERSION;
+    use s3search::storage::ObjectStoreBlob;
+    use s3search::text::FusionStrategy;
+
+    println!("\n=== WAVE 13 RELEASE MICROBENCHMARKS ===");
+
+    // (a) RaBitQ 768d (24x512=12,288 vecs/q): per-frame BitPlaneTables<4> vs PreparedRaBitQTables<4> + 2-stage pruning
+    {
+        let dim = 768usize;
+        let clusters = 24usize;
+        let rows_per_cluster = 512usize;
+        let queries = 20usize;
+        let center: Vec<f64> = (0..dim).map(|i| ((i % 19) as f64 - 9.0) * 0.03).collect();
+        let norm_c = center.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let center_unit: Vec<f64> = center.iter().map(|v| v / norm_c).collect();
+        let docs: Vec<VersionedDocument> = (0..rows_per_cluster)
+            .map(|r| {
+                make_doc(
+                    format!("doc-{r:04}"),
+                    (r + 1) as u64,
+                    (0..dim)
+                        .map(|i| (((i * 7 + r * 13) % 31) as f32 - 15.0) * 0.05)
+                        .collect(),
+                    false,
+                )
+            })
+            .collect();
+        let payload = encode_with_metric(
+            Encoding::RaBitQ,
+            Metric::Cosine,
+            &center_unit,
+            dim,
+            docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+        )
+        .unwrap();
+        let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+        let c_rot = rabitq::rotate(dim, &center_unit).unwrap();
+        let query: Vec<f32> = (0..dim)
+            .map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.07)
+            .collect();
+        let coords = coordinates(Metric::Cosine, &query);
+        let q_rot = rabitq::rotate(dim, &coords).unwrap();
+        let q_norm = coords.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let q_rel_norm_sq: f64 = coords
+            .iter()
+            .zip(&center_unit)
+            .map(|(a, b)| {
+                let d = a - b;
+                d * d
+            })
+            .sum();
+        let tables = s3v_index::compact_candidates::PreparedRaBitQTables::<4>::from_rotated_diff(
+            dim, &q_rot, &c_rot,
+        )
+        .unwrap()
+        .unwrap();
+        let total_vecs = (queries * clusters * rows_per_cluster) as f64;
+
+        let t_per_frame = Instant::now();
+        let mut sum_per_frame = 0.0_f64;
+        for _ in 0..queries {
+            for _ in 0..clusters {
+                let mut cutoff = 0.45_f64;
+                owned
+                    .score_with_threshold_prepared::<4, _, _>(
+                        Some(&center_unit),
+                        Metric::Cosine,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut cutoff,
+                        false,
+                        |_| false,
+                        |_, _, _, d, c| {
+                            sum_per_frame += d;
+                            *c = (*c).min(d);
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let dt_per_frame = t_per_frame.elapsed();
+
+        let t_prepared = Instant::now();
+        let mut sum_prepared = 0.0_f64;
+        for _ in 0..queries {
+            for _ in 0..clusters {
+                let mut cutoff = 0.45_f64;
+                owned
+                    .score_with_threshold_prepared_with_tables::<4, _, _>(
+                        Some(&center_unit),
+                        Metric::Cosine,
+                        &query,
+                        Some(Some(q_norm)),
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        Some(&tables),
+                        &mut cutoff,
+                        false,
+                        |_| false,
+                        |_, _, _, d, c| {
+                            sum_prepared += d;
+                            *c = (*c).min(d);
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let dt_prepared = t_prepared.elapsed();
+        assert!((sum_per_frame - sum_prepared).abs() < 1e-9);
+        black_box((sum_per_frame, sum_prepared));
+        println!(
+            "(a) RaBitQ 768d bp4 (24x512=12,288 vecs/q): per_frame={:.2} ms/q ({:.1} ns/v) | cluster_prepared={:.2} ms/q ({:.1} ns/v) | speedup={:.2}x",
+            dt_per_frame.as_secs_f64() * 1e3 / queries as f64,
+            dt_per_frame.as_nanos() as f64 / total_vecs,
+            dt_prepared.as_secs_f64() * 1e3 / queries as f64,
+            dt_prepared.as_nanos() as f64 / total_vecs,
+            dt_per_frame.as_secs_f64() / dt_prepared.as_secs_f64(),
+        );
+    }
+
+    // (b) Single-pass decode_packed_selected_keys_with_admit vs inspect + decode double-scan (300x768d, k=8)
+    {
+        let dim = 768usize;
+        let id = IndexId {
+            tenant: "tenant-w13".into(),
+            index: "idx-w13".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let meta_docs: Vec<VersionedDocument> = (0..300usize)
+            .map(|i| {
+                make_doc(
+                    format!("doc-{i:04}"),
+                    (i + 1) as u64,
+                    vec![0.125_f32; dim],
+                    true,
+                )
+            })
+            .collect();
+        let pages = encode_packed_pages(&id, &schema, 500, &meta_docs).unwrap();
+        let page = &pages[0].0;
+        let selected = BTreeSet::from([
+            "doc-0010", "doc-0042", "doc-0088", "doc-0120", "doc-0165", "doc-0199", "doc-0240",
+            "doc-0280",
+        ]);
+        let iters = 300usize;
+
+        let t_double = Instant::now();
+        let mut acc_double = 0usize;
+        for _ in 0..iters {
+            let stats = inspect_packed_records(page, &id, &schema, 500).unwrap();
+            let recs = decode_packed_selected_keys(page, &id, &schema, 500, &selected).unwrap();
+            acc_double += stats.header_bytes + recs.len();
+        }
+        let dt_double = t_double.elapsed();
+
+        let t_single = Instant::now();
+        let mut acc_single = 0usize;
+        for _ in 0..iters {
+            let (recs, header_bytes) = decode_packed_selected_keys_with_admit(
+                page,
+                &id,
+                &schema,
+                500,
+                &selected,
+                |stats| Ok::<usize, s3v_format::FormatError>(stats.header_bytes),
+            )
+            .unwrap();
+            acc_single += header_bytes + recs.len();
+        }
+        let dt_single = t_single.elapsed();
+        assert_eq!(acc_double, acc_single);
+        black_box((acc_double, acc_single));
+        println!(
+            "(b) Packed 768d Selected k=8 ({} KiB meta, 300 docs): double_scan={:.1} us/page | single_pass_admit={:.1} us/page | speedup={:.2}x",
+            page.len() / 1024,
+            dt_double.as_secs_f64() * 1e6 / iters as f64,
+            dt_single.as_secs_f64() * 1e6 / iters as f64,
+            dt_double.as_secs_f64() / dt_single.as_secs_f64(),
+        );
+    }
+
+    // (c) & (d) Cached-base slot-only snapshot (legacy head skipped) + 8-task Strong 16-shard NativeApi::query
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // (c) Cached-base SlotRuntime::snapshot() vs uncached cold snapshot
+        {
+            let shared = Arc::new(object_store::memory::InMemory::new());
+            let writer =
+                s3v_commit::ObjectMetadata::new(shared.clone(), "w13_slot_bench", None)
+                    .unwrap()
+                    .with_production_defaults();
+            let id = IndexId {
+                tenant: "tenant-w13".into(),
+                index: "idx-slot-w13".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Cosine,
+            };
+            writer.create_index(&id, &schema).await.unwrap();
+            let _token = writer.claim_writer(&id, "writer").await.unwrap();
+            let warm_reader =
+                s3v_commit::ObjectMetadata::new(shared.clone(), "w13_slot_bench", None)
+                    .unwrap()
+                    .with_production_defaults();
+            let _ = warm_reader.snapshot(&id).await.unwrap();
+
+            let iters = 500usize;
+            let t_warm = Instant::now();
+            let mut warm_cur = 0u64;
+            for _ in 0..iters {
+                let s = warm_reader.snapshot(&id).await.unwrap();
+                warm_cur = warm_cur.wrapping_add(s.cursor);
+            }
+            let dt_warm = t_warm.elapsed();
+
+            let t_cold = Instant::now();
+            let mut cold_cur = 0u64;
+            for _ in 0..iters {
+                let uncached =
+                    s3v_commit::ObjectMetadata::new(shared.clone(), "w13_slot_bench", None)
+                        .unwrap()
+                        .with_production_defaults();
+                let s = uncached.snapshot(&id).await.unwrap();
+                cold_cur = cold_cur.wrapping_add(s.cursor);
+            }
+            let dt_cold = t_cold.elapsed();
+            assert_eq!(warm_cur, cold_cur);
+            black_box((warm_cur, cold_cur));
+            println!(
+                "(c) Allocated slot snapshot ({iters} ops): uncached={:.2} us/op | cached_slot_only={:.2} us/op | speedup={:.2}x",
+                dt_cold.as_secs_f64() * 1e6 / iters as f64,
+                dt_warm.as_secs_f64() * 1e6 / iters as f64,
+                dt_cold.as_secs_f64() / dt_warm.as_secs_f64(),
+            );
+        }
+
+        // (d) 8-task concurrent warm 16-shard Strong NativeApi::query
+        {
+            let metadata = Arc::new(MemoryMetadata::new());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata,
+                    Arc::new(ObjectStoreBlob::new(Arc::new(
+                        object_store::memory::InMemory::new(),
+                    ))),
+                    EngineLimits {
+                        operations: 256,
+                        cpu_tasks: 256,
+                        background_operations: 2,
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(64 * 1024 * 1024),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine,
+                    catalog,
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "w13-str-bench".into(),
+                    },
+                )
+                .unwrap()
+                .with_operation_limit(256),
+            );
+            let native = Arc::new(NativeApi::new(api));
+            let principal = Principal::local("tenant-bench".into()).unwrap();
+            let ns = NamespaceRef {
+                namespace: "ns-str".into(),
+                index: "default".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Cosine,
+            };
+            native
+                .create_namespace_with_shards(&principal, &ns, &schema, Vec::new(), Some(16))
+                .await
+                .unwrap();
+
+            let qvec: Vec<f32> = (0..64).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
+            let req = NativeQueryRequest {
+                namespace: ns,
+                mode: NativeQueryMode::Vector,
+                vector: Some(qvec),
+                text_query: None,
+                top_k: 10,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            };
+            let opts = NativeQueryOptions {
+                text_fields: None,
+                consistency: ReadConsistency::Strong,
+                facets: Vec::new(),
+            };
+            let _ = native
+                .query_with_options(&principal, req.clone(), opts.clone())
+                .await
+                .unwrap();
+
+            let tasks = 8usize;
+            let per_task = 200usize;
+            let total_ops = tasks * per_task;
+            let t0 = Instant::now();
+            let mut handles = Vec::with_capacity(tasks);
+            for _ in 0..tasks {
+                let native = Arc::clone(&native);
+                let principal = principal.clone();
+                let req = req.clone();
+                let opts = opts.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut sum = 0usize;
+                    for _ in 0..per_task {
+                        let res = native
+                            .query_with_options(&principal, req.clone(), opts.clone())
+                            .await
+                            .unwrap();
+                        sum = sum.wrapping_add(res.hits.len());
+                    }
+                    sum
+                }));
+            }
+            let mut total_sum = 0usize;
+            for h in handles {
+                total_sum = total_sum.wrapping_add(h.await.unwrap());
+            }
+            let dt = t0.elapsed();
+            black_box(total_sum);
+            println!(
+                "(d) 8-task concurrent warm 16-shard Strong NativeApi::query ({total_ops} q): {:.1} us/q ({:.2} kQPS)",
                 dt.as_secs_f64() * 1e6 / total_ops as f64,
                 total_ops as f64 / dt.as_secs_f64() / 1e3,
             );

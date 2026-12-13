@@ -1143,7 +1143,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
-        if self.scan_resistant && !track_tenant {
+        if self.scan_resistant {
             let stripe = self.stripes[idx].read().expect("snapshot cache");
             let slot = stripe.entries.peek_slot_hashed(hash, key)?;
             let f = slot.freq.load(Relaxed);

@@ -446,26 +446,30 @@ async fn materialize_snapshot(
                         schema: snapshot.schema.clone(),
                         manifest: manifest.clone(),
                     };
-                    let records =
-                        if let Some(base) = cache.and_then(|cache| cache.checkpoints.get(&key)) {
-                            keys.iter()
-                                .filter_map(|key| {
-                                    base.get(*key)
-                                        .map(|value| ((*key).to_owned(), value.clone()))
+                    let records = if let Some(base) =
+                        cache.and_then(|cache| cache.checkpoints.get(&key))
+                    {
+                        keys.iter()
+                            .filter_map(|key| {
+                                base.get(*key)
+                                    .map(|value| ((*key).to_owned(), value.clone()))
+                            })
+                            .collect()
+                    } else if let Some(cache) = cache {
+                        if let Some(view) = cache
+                            .packed_record_manifest(blobs, key.clone())
+                            .await?
+                            .as_ref()
+                            && view.packed()
+                        {
+                            let view = view.clone();
+                            let matching: Vec<usize> = (0..view.page_count())
+                                .filter(|&ordinal| {
+                                    let identity = view.page_identity(ordinal);
+                                    keys.range(identity.first..=identity.last).next().is_some()
                                 })
-                                .collect()
-                        } else if let Some(cache) = cache {
-                            if let Some(view) =
-                                cache.packed_manifest(blobs, key.clone()).await?.as_ref()
-                                && view.packed()
-                            {
-                                let view = view.clone();
-                                let matching: Vec<usize> = (0..view.page_count())
-                                    .filter(|&ordinal| {
-                                        let identity = view.page_identity(ordinal);
-                                        keys.range(identity.first..=identity.last).next().is_some()
-                                    })
-                                    .collect();
+                                .collect();
+                            let page_reads = async {
                                 let mut records = Records::new();
                                 let mut pages =
                                     futures::stream::iter(matching.into_iter().map(|ordinal| {
@@ -473,7 +477,13 @@ async fn materialize_snapshot(
                                         let key = &key;
                                         async move {
                                             let page = cache
-                                                .packed_page(blobs, key, view.as_ref(), ordinal)
+                                                .packed_page_keys(
+                                                    blobs,
+                                                    key,
+                                                    view.as_ref(),
+                                                    ordinal,
+                                                    keys,
+                                                )
                                                 .await?;
                                             Ok::<_, Error>((ordinal, page))
                                         }
@@ -489,8 +499,20 @@ async fn materialize_snapshot(
                                         }
                                     }
                                 }
-                                let delta_overlay =
-                                    cache.delta_overlay(blobs, view.as_ref(), &key).await?;
+                                Ok::<_, Error>(records)
+                            };
+                            let delta_read = async {
+                                if keys.is_empty() {
+                                    return Ok(None);
+                                }
+                                cache
+                                    .delta_overlay_for_keys(blobs, view.as_ref(), &key, keys)
+                                    .await
+                                    .map(Some)
+                            };
+                            let (mut records, delta_overlay) =
+                                tokio::try_join!(page_reads, delta_read)?;
+                            if let Some(delta_overlay) = delta_overlay {
                                 for &requested in keys.iter() {
                                     if let Some(record) = delta_overlay.records.get(requested) {
                                         records.insert(requested.to_owned(), record.clone());
@@ -498,17 +520,18 @@ async fn materialize_snapshot(
                                         records.remove(requested);
                                     }
                                 }
-                                records
-                            } else {
-                                factory
-                                    .keys(blobs, id, &snapshot.schema, manifest, keys)
-                                    .await?
                             }
+                            records
                         } else {
                             factory
                                 .keys(blobs, id, &snapshot.schema, manifest, keys)
                                 .await?
-                        };
+                        }
+                    } else {
+                        factory
+                            .keys(blobs, id, &snapshot.schema, manifest, keys)
+                            .await?
+                    };
                     (Arc::new(records), None)
                 }
                 Materialization::Vectors(None) => {
@@ -531,7 +554,10 @@ async fn materialize_snapshot(
     let has_tail = !snapshot.wal.is_empty();
     // Checkpoint loading already validated records, order and sequences.
     // Complete membership above ensures an empty tail ends at the cursor.
-    if !has_tail && matches!(mode, Materialization::Vectors(Some(_))) {
+    if !has_tail
+        && (matches!(mode, Materialization::Vectors(Some(_)))
+            || (matches!(mode, Materialization::Keys(_, _)) && base.is_empty()))
+    {
         return Ok((snapshot.cursor, base, None));
     }
     let cache = match &mode {
@@ -543,7 +569,7 @@ async fn materialize_snapshot(
     {
         let mut unresolved: BTreeSet<String> = keys.iter().map(|key| (*key).to_owned()).collect();
         let mut records = Arc::unwrap_or_clone(base);
-        let mut checkpoint_schema = Some(snapshot.schema.clone());
+        let mut checkpoint_schema = (!records.is_empty()).then(|| snapshot.schema.clone());
         let summaries = cache
             .and_then(|c| c.wal_key_summaries.as_ref())
             .map(|cache| {
@@ -553,41 +579,43 @@ async fn materialize_snapshot(
                     .collect::<Vec<_>>();
                 (cache, hashes)
             });
-        // The base is already authenticated. Walk only the selected post-checkpoint
-        // slots. Once a key has a winning mutation, older values cannot supersede it.
-        for refs in snapshot.wal.rchunks(budget.fetch_width) {
+        let candidate_refs: Vec<crate::WalRef> = snapshot
+            .wal
+            .iter()
+            .filter(|reference| {
+                !summaries.as_ref().is_some_and(|(cache, hashes)| {
+                    WalKeySummary::excludes_chunk(
+                        cache,
+                        id,
+                        &snapshot.schema,
+                        std::slice::from_ref(*reference),
+                        hashes,
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        // The base is already authenticated. Walk only non-excluded post-checkpoint
+        // slots newest-first. Once a key has a winning mutation, older values cannot supersede it.
+        for refs in candidate_refs.rchunks(budget.fetch_width) {
             if unresolved.is_empty() {
                 break;
             }
-            let skip = summaries.as_ref().is_some_and(|(cache, hashes)| {
-                WalKeySummary::excludes_chunk(cache, id, &snapshot.schema, refs, hashes)
-            });
-            if skip && checkpoint_schema.is_none() {
-                continue;
-            }
-            let batches = if skip {
-                Vec::new()
-            } else {
-                load_wal_refs(
-                    blobs,
-                    id,
-                    &snapshot.schema,
-                    refs,
-                    *cache,
-                    budget,
-                    timing.as_deref_mut(),
-                )
-                .await?
-            };
+            let batches = load_wal_refs(
+                blobs,
+                id,
+                &snapshot.schema,
+                refs,
+                *cache,
+                budget,
+                timing.as_deref_mut(),
+            )
+            .await?;
             let permit =
                 materialized_read_cpu_permit(cpu.clone(), timing.as_deref_mut(), "wal_replay")
                     .await?;
             let started = timing.is_some().then(Instant::now);
-            let mut sequence = refs
-                .last()
-                .expect("nonempty slot chunk")
-                .token
-                .last_sequence;
+            let chunk_refs = refs.to_vec();
             let validate_base = checkpoint_schema.take();
             let clock = timing
                 .as_ref()
@@ -599,7 +627,8 @@ async fn materialize_snapshot(
                     if let Some(schema) = validate_base {
                         crate::validate_checkpoint_records(&schema, &records, indexed_through)?;
                     }
-                    for batch in batches.iter().rev() {
+                    for (reference, batch) in chunk_refs.iter().zip(batches.iter()).rev() {
+                        let mut sequence = reference.token.last_sequence;
                         for mutation in batch.mutations.iter().rev() {
                             match mutation {
                                 Mutation::Upsert { document }
@@ -630,6 +659,36 @@ async fn materialize_snapshot(
                 t.replay_worker.add(worker);
             }
             (unresolved, records) = result?;
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                timing.replay += started.elapsed();
+            }
+        }
+        if let Some(schema) = checkpoint_schema.take() {
+            let permit =
+                materialized_read_cpu_permit(cpu.clone(), timing.as_deref_mut(), "wal_replay")
+                    .await?;
+            let started = timing.is_some().then(Instant::now);
+            let clock = timing
+                .as_ref()
+                .and_then(|t| t.replay_thread_cpu_ns)
+                .map(|f| (Instant::now(), f));
+            let (result, worker) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                replay_worker(
+                    Vec::<Arc<wal_batch_budget::BudgetedWalBatch>>::new(),
+                    clock,
+                    move |_| {
+                        crate::validate_checkpoint_records(&schema, &records, indexed_through)?;
+                        Ok::<_, Error>(records)
+                    },
+                )
+            })
+            .await
+            .map_err(|_| Error::Dependency("key replay worker failed".into()))?;
+            if let Some(t) = timing.as_deref_mut() {
+                t.replay_worker.add(worker);
+            }
+            records = result?;
             if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
                 timing.replay += started.elapsed();
             }
@@ -1028,4 +1087,432 @@ pub async fn materialize_vector_page(
             .take(limit),
     );
     Ok(records.into_values().take(limit).collect())
+}
+
+#[cfg(test)]
+mod slice2_wal_replay_tests {
+    use super::*;
+    use crate::snapshot::{
+        CanonicalPageIdentity, CentroidPageData, CompactPageRecords, ProtectedCandidateBatch,
+        ProtectedCheckpointView, ProtectedView, SharedCompactWorkspaceBudget,
+        SharedDecodedCentroidPageBudget, SnapshotRead, UnitObserver,
+    };
+    use s3v_proto::{
+        CommitToken, Document, FORMAT_VERSION, ManifestRef, Metric, ObjectRef, WalBatch, WalRef,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct OverlapKeyView {
+        page: (ObjectRef, Records),
+        delta_entered: Arc<Notify>,
+        page_entered: Arc<Notify>,
+        delta_release: Arc<Notify>,
+        page_release: Arc<Notify>,
+        page_key_reads: AtomicUsize,
+        delta_key_reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for OverlapKeyView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: &self.page.0,
+                watermark: 1,
+                first: "a",
+                last: "z",
+                bytes: self.page.0.bytes,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn load_delta_overlay(
+            &self,
+            _: SnapshotReadRef<'_>,
+        ) -> Result<(BTreeSet<String>, Records)> {
+            panic!("should use key-filtered load_delta_overlay_for_keys");
+        }
+        async fn load_delta_overlay_for_keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            keys: &BTreeSet<&str>,
+        ) -> Result<(BTreeSet<String>, Records)> {
+            assert!(keys.contains("a"));
+            self.delta_key_reads.fetch_add(1, Ordering::SeqCst);
+            let released = self.delta_release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.delta_entered.notify_one();
+            released.await;
+            Ok((BTreeSet::new(), BTreeMap::new()))
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            panic!("should use key-filtered read_page_keys");
+        }
+        async fn read_page_keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            keys: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            self.page_key_reads.fetch_add(1, Ordering::SeqCst);
+            let released = self.page_release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.page_entered.notify_one();
+            released.await;
+            Ok(self
+                .page
+                .1
+                .iter()
+                .filter(|(k, _)| keys.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    struct RecordFactory {
+        view: Arc<OverlapKeyView>,
+        record_view_opens: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for RecordFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            panic!("point read should call open_record_view");
+        }
+        async fn open_record_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.record_view_opens.fetch_add(1, Ordering::SeqCst);
+            Ok(self.view.clone())
+        }
+    }
+
+    struct MapWalStore {
+        blobs: Mutex<HashMap<String, bytes::Bytes>>,
+        fetched: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for MapWalStore {
+        async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+            self.fetched.lock().unwrap().push(reference.key.clone());
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(&reference.key)
+                .cloned()
+                .ok_or_else(|| Error::Corrupt("missing WAL blob".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn materialize_vector_keys_overlaps_delta_overlay_uses_key_reads_and_skips_excluded_wal()
+    {
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "i".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let doc_a = VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "a".into(),
+                vector: vec![1.0, 2.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let doc_b = VersionedDocument {
+            sequence: 2,
+            document: Document {
+                key: "b".into(),
+                vector: vec![3.0, 4.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let view = Arc::new(OverlapKeyView {
+            page: (
+                ObjectRef {
+                    key: "page-0".into(),
+                    sha256: "1".repeat(64),
+                    bytes: 64,
+                },
+                BTreeMap::from([("a".into(), doc_a.clone()), ("b".into(), doc_b)]),
+            ),
+            delta_entered: Arc::new(Notify::new()),
+            page_entered: Arc::new(Notify::new()),
+            delta_release: Arc::new(Notify::new()),
+            page_release: Arc::new(Notify::new()),
+            page_key_reads: AtomicUsize::new(0),
+            delta_key_reads: AtomicUsize::new(0),
+        });
+        let factory = Arc::new(RecordFactory {
+            view: view.clone(),
+            record_view_opens: AtomicUsize::new(0),
+        });
+        let mut cache =
+            SnapshotCache::new(4 * 1024 * 1024, factory.clone(), Arc::new(UnitObserver));
+        cache.share_checkpoint_loads(false);
+        cache.enable_wal_key_summaries();
+
+        let slot1_key = s3v_format::layout::slot_key(&id, 1).unwrap();
+        let slot2_key = s3v_format::layout::slot_key(&id, 2).unwrap();
+        let ref1 = WalRef {
+            request_id: "r1".into(),
+            digest: "2".repeat(64),
+            object: ObjectRef {
+                key: slot1_key.clone(),
+                sha256: "3".repeat(64),
+                bytes: 64,
+            },
+            slot: Some(1),
+            token: CommitToken {
+                first_sequence: 2,
+                last_sequence: 2,
+            },
+        };
+        // Populate summary for slot 1 containing only "other", and slot 2 is uncached in summaries.
+        let batch1 = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: "r1".into(),
+            mutations: vec![Mutation::Delete {
+                key: "other".into(),
+            }],
+        };
+        WalKeySummary::remember(
+            cache.wal_key_summaries.as_ref().unwrap(),
+            &cache.wal,
+            &WalKey {
+                index: id.clone(),
+                schema: schema.clone(),
+                reference: ref1.clone(),
+            },
+            &batch1,
+        );
+        let batch2 = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: "r2".into(),
+            mutations: vec![Mutation::Delete {
+                key: "other2".into(),
+            }],
+        };
+        let batch2_digest = s3v_format::layout::checksum(&serde_json::to_vec(&batch2).unwrap());
+        let token2 = CommitToken {
+            first_sequence: 3,
+            last_sequence: 3,
+        };
+        let slot2_record = s3v_proto::slot::SlotRecord::Data(s3v_proto::slot::SlotData {
+            plan: s3v_proto::slot::SlotPlan {
+                header: s3v_proto::slot::SlotHeader {
+                    slot_format_version: s3v_proto::slot::SLOT_FORMAT_VERSION,
+                    index: id.clone(),
+                    slot: 2,
+                    kind: s3v_proto::slot::SlotKind::Data,
+                    epoch: 1,
+                    owner: "w".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                },
+                schema_version: schema.version,
+                request_id: "r2".into(),
+                batch_digest: batch2_digest.clone(),
+                token: token2.clone(),
+            },
+            batch: batch2,
+        });
+        let slot2_bytes = s3v_format::slot::encode_slot(&slot2_record, &id, &schema).unwrap();
+        let ref2 = WalRef {
+            request_id: "r2".into(),
+            digest: batch2_digest,
+            object: ObjectRef {
+                key: slot2_key.clone(),
+                sha256: s3v_format::layout::checksum(&slot2_bytes),
+                bytes: slot2_bytes.len() as u64,
+            },
+            slot: Some(2),
+            token: token2,
+        };
+
+        let store = Arc::new(MapWalStore {
+            blobs: Mutex::new(HashMap::from([(slot2_key.clone(), slot2_bytes)])),
+            fetched: Mutex::new(Vec::new()),
+        });
+        let snapshot = Snapshot {
+            schema: schema.clone(),
+            cursor: 3,
+            wal_floor: 1,
+            manifest: Some(ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "manifest".into(),
+                    sha256: "6".repeat(64),
+                    bytes: 64,
+                },
+            }),
+            slot_cut: None,
+            wal: vec![ref1, ref2],
+        };
+        let cpu = Arc::new(Semaphore::new(2));
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let keys = vec!["a".to_string()];
+
+        let task = tokio::spawn({
+            let store = Arc::clone(&store);
+            let factory = Arc::clone(&factory);
+            let id = id.clone();
+            let cache = cache;
+            async move {
+                materialize_vector_keys(
+                    store.as_ref(),
+                    factory.as_ref(),
+                    &id,
+                    snapshot,
+                    cpu,
+                    &keys,
+                    Some(&cache),
+                    &budget,
+                    None,
+                )
+                .await
+            }
+        });
+
+        // Both page_keys and delta_overlay_for_keys enter concurrently before either is released!
+        tokio::join!(view.page_entered.notified(), view.delta_entered.notified());
+        view.page_release.notify_one();
+        view.delta_release.notify_one();
+
+        let out = task.await.unwrap().unwrap();
+        assert_eq!(out.records.get("a"), Some(&doc_a));
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(factory.record_view_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(view.page_key_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(view.delta_key_reads.load(Ordering::SeqCst), 1);
+        // Mixed chunk: slot1 was skipped by WalKeySummary; only slot2 was fetched!
+        assert_eq!(store.fetched.lock().unwrap().as_slice(), &[slot2_key]);
+    }
 }

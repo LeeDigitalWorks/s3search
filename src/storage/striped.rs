@@ -79,12 +79,38 @@ impl StripedPlacement {
 
     /// Registers `(shard_index_id, bucket_name)` pins, ignoring unknown buckets safely.
     pub fn register_assignments<'a>(&self, pairs: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let mut it = pairs.into_iter();
+        let mut pending: Vec<(&'a str, usize)> = Vec::new();
+        {
+            let map = self
+                .shard_to_ord
+                .read()
+                .expect("striped placement lock poisoned");
+            for (shard_id, bucket_name) in &mut it {
+                if let Some(&ord) = self.name_to_ord.get(bucket_name)
+                    && map.get(shard_id) != Some(&ord)
+                {
+                    pending.push((shard_id, ord));
+                    break;
+                }
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
         let mut map = self
             .shard_to_ord
             .write()
             .expect("striped placement lock poisoned");
-        for (shard_id, bucket_name) in pairs {
-            if let Some(&ord) = self.name_to_ord.get(bucket_name) {
+        for (shard_id, ord) in pending {
+            if map.get(shard_id) != Some(&ord) {
+                map.insert(shard_id.to_string(), ord);
+            }
+        }
+        for (shard_id, bucket_name) in it {
+            if let Some(&ord) = self.name_to_ord.get(bucket_name)
+                && map.get(shard_id) != Some(&ord)
+            {
                 map.insert(shard_id.to_string(), ord);
             }
         }
@@ -92,11 +118,15 @@ impl StripedPlacement {
 
     /// Registers pinned shard bucket assignments from a catalog [`IndexRecord`].
     pub fn register_record(&self, record: &crate::catalog::IndexRecord) {
+        let shards = record.effective_shards();
+        if record.shard_buckets.len() != shards.len() || shards.is_empty() {
+            return;
+        }
         self.register_assignments(
-            record
-                .shard_bucket_assignments()
-                .into_iter()
-                .map(|(shard_id, bucket)| (shard_id.index.as_str(), bucket)),
+            shards
+                .iter()
+                .zip(record.shard_buckets.iter())
+                .map(|(shard_id, bucket)| (shard_id.index.as_str(), bucket.as_str())),
         );
     }
 }
@@ -193,20 +223,33 @@ impl StripedObjectStore {
         self.buckets.len()
     }
 
-    fn index_id_for_parts<'a>(parts: &[&'a str]) -> Option<&'a str> {
-        match parts {
-            ["v1", "tenants", _tenant, "indexes", index_id, ..] if !index_id.is_empty() => {
-                Some(*index_id)
+    fn index_id_for_path_str(path: &str) -> Option<&str> {
+        let mut parts = path.split('/');
+        match parts.next()? {
+            "v1" => {
+                if parts.next()? == "tenants"
+                    && parts.next().is_some()
+                    && parts.next()? == "indexes"
+                {
+                    parts.next().filter(|id| !id.is_empty())
+                } else {
+                    None
+                }
             }
-            [
-                "s3search-coordination",
-                "v1",
-                _namespace,
-                _tenant,
-                "slot-control" | "head" | "writer-lease" | "requests" | "request-members",
-                index_id,
-                ..,
-            ] if !index_id.is_empty() => Some(*index_id),
+            "s3search-coordination" => {
+                if parts.next()? == "v1"
+                    && parts.next().is_some()
+                    && parts.next().is_some()
+                    && matches!(
+                        parts.next()?,
+                        "slot-control" | "head" | "writer-lease" | "requests" | "request-members"
+                    )
+                {
+                    parts.next().filter(|id| !id.is_empty())
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -228,8 +271,7 @@ impl StripedObjectStore {
         if self.buckets.len() <= 1 {
             return 0;
         }
-        let parts: Vec<&str> = path.as_ref().split('/').collect();
-        match Self::index_id_for_parts(&parts) {
+        match Self::index_id_for_path_str(path.as_ref()) {
             Some(index_id) => self.resolve_index_bucket(index_id),
             None => 0,
         }
@@ -239,22 +281,34 @@ impl StripedObjectStore {
         if self.buckets.len() <= 1 {
             return Some(0);
         }
-        let path = prefix?;
-        let parts: Vec<&str> = path.as_ref().split('/').collect();
-        if let Some(index_id) = Self::index_id_for_parts(&parts) {
-            return Some(self.resolve_index_bucket(index_id));
-        }
-        match parts.as_slice() {
-            ["v1", "tenants", _tenant, family, ..] if *family != "indexes" => Some(0),
-            [
-                "s3search-coordination",
-                "v1",
-                _namespace,
-                _tenant,
-                "catalog" | "probe",
-                ..,
-            ] => Some(0),
-            ["s3search-coordination", ..] => None,
+        let path = prefix?.as_ref();
+        let mut parts = path.split('/');
+        match parts.next()? {
+            "v1" => {
+                if parts.next()? != "tenants" || parts.next().is_none() {
+                    return None;
+                }
+                let family = parts.next()?;
+                if family == "indexes" {
+                    let index_id = parts.next().filter(|id| !id.is_empty())?;
+                    Some(self.resolve_index_bucket(index_id))
+                } else {
+                    Some(0)
+                }
+            }
+            "s3search-coordination" => {
+                if parts.next()? != "v1" || parts.next().is_none() || parts.next().is_none() {
+                    return None;
+                }
+                match parts.next()? {
+                    "slot-control" | "head" | "writer-lease" | "requests" | "request-members" => {
+                        let index_id = parts.next().filter(|id| !id.is_empty())?;
+                        Some(self.resolve_index_bucket(index_id))
+                    }
+                    "catalog" | "probe" => Some(0),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

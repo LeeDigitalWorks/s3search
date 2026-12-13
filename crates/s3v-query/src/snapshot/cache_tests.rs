@@ -2346,6 +2346,95 @@ fn read_cache_scan_resistant_per_tenant_invariants_remain_exact() {
     assert_eq!(cache.len(), stripe_entries);
 }
 
+#[tokio::test]
+async fn read_cache_scan_resistant_per_tenant_concurrent_warm_reads_preserve_invariants() {
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let mut cache =
+        ReadCache::<ScopedKey, u64>::with_capacity(2_000, 64).with_scan_resistance(true);
+    cache.set_per_tenant_budget(Some(1_000));
+    let hot_id = IndexId {
+        tenant: "tenant-hot".into(),
+        index: "idx".into(),
+    };
+    let noisy_id = IndexId {
+        tenant: "tenant-noisy".into(),
+        index: "idx".into(),
+    };
+    for seq in 0..4u64 {
+        let k = ScopedKey {
+            id: hot_id.clone(),
+            seq,
+        };
+        cache.remember(k.clone(), seq, 100);
+        // Promote to warm (freq > 0) so concurrent hits stay on the RwLock::read() fast path.
+        assert_eq!(cache.get(&k).as_deref(), Some(&seq));
+        assert_eq!(cache.get(&k).as_deref(), Some(&seq));
+    }
+
+    let mut handles = Vec::new();
+    for worker in 0..8u64 {
+        let cache = cache.clone();
+        let hot_id = hot_id.clone();
+        let noisy_id = noisy_id.clone();
+        handles.push(tokio::spawn(async move {
+            for step in 0..250u64 {
+                let hot_key = ScopedKey {
+                    id: hot_id.clone(),
+                    seq: step % 4,
+                };
+                assert!(cache.get(&hot_key).is_some());
+                let scan_key = ScopedKey {
+                    id: noisy_id.clone(),
+                    seq: worker * 1_000 + step,
+                };
+                cache.remember(scan_key.clone(), step, 125);
+                let _ = cache.get(&scan_key);
+                let miss_key = ScopedKey {
+                    id: hot_id.clone(),
+                    seq: 100_000 + step,
+                };
+                assert!(cache.get(&miss_key).is_none());
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    assert!(cache.bytes() <= 2_000);
+    assert!(cache.len() <= 64);
+    assert!(cache.tenant_bytes("tenant-hot") <= 1_000);
+    assert!(cache.tenant_bytes("tenant-noisy") <= 1_000);
+    for seq in 0..4u64 {
+        let k = ScopedKey {
+            id: hot_id.clone(),
+            seq,
+        };
+        assert_eq!(cache.get(&k).as_deref(), Some(&seq));
+    }
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
+    let stripe_entries: usize = cache
+        .stripes
+        .iter()
+        .map(|s| s.read().unwrap().entries.len())
+        .sum();
+    assert_eq!(cache.bytes(), stripe_bytes);
+    assert_eq!(cache.len(), stripe_entries);
+}
+
 #[test]
 fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebalances_rerank() {
     let budget = 8192usize;

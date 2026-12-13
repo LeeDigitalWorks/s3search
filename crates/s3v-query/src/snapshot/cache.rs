@@ -4,7 +4,7 @@ use super::{
     CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey,
     CheckpointPageKeyRef, CoalescedLoads, DEFAULT_ANN_WAL_GROUP_SLOTS, Error, FilteredPage,
     FilteredPageKey, HierarchicalL1Partition, HierarchicalPartitionKey,
-    HierarchicalPartitionKeyRef, IndexId, MAX_WAL_BATCHES, ObjectRef, ProtectedCheckpointFactory,
+    HierarchicalPartitionKeyRef, IndexId, ObjectRef, ProtectedCheckpointFactory,
     ProtectedCheckpointView, ProtectedView, ReadCache, Records, ResetEvictingFlag, Result,
     SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget, SharedWalBatchBudget,
     Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef, VersionedDocument, WalKey,
@@ -23,6 +23,7 @@ const FILTERED_PAGE_READS: usize = 8;
 const COMPACT_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
 const MAX_SCALED_CACHE_ENTRIES: usize = 65_536;
 const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4_096;
+const WAL_CACHE_MAX_ENTRIES: usize = 1024;
 
 fn scaled_cache_entries(
     sub_budget: usize,
@@ -177,7 +178,7 @@ impl SnapshotCache {
             protected_replay_key_limit: 0,
             newest_first_keys: false,
             wal_key_summaries: None,
-            wal: ReadCache::with_capacity(wal_budget, MAX_WAL_BATCHES),
+            wal: ReadCache::with_capacity(wal_budget, WAL_CACHE_MAX_ENTRIES),
             append_replay: false,
             replayed: (replay_budget > 0).then(|| ReadCache::new(replay_budget)),
             centroids: ReadCache::new(wal_budget / 16),
@@ -392,7 +393,7 @@ impl SnapshotCache {
             let bytes = allocation / 4;
             self.wal_key_summaries = Some(ReadCache::with_capacity(
                 bytes,
-                (bytes / 512).clamp(1, MAX_WAL_BATCHES),
+                (bytes / 512).clamp(1, WAL_CACHE_MAX_ENTRIES),
             ));
             self.newest_first_keys = true;
             self.apply_per_tenant_budget();
@@ -456,7 +457,7 @@ impl SnapshotCache {
     fn install_live_wal_directory(&mut self, bytes: usize) {
         self.live_wal = Some(ReadCache::with_capacity(
             bytes,
-            (bytes / 1024).min(MAX_WAL_BATCHES),
+            (bytes / 1024).min(WAL_CACHE_MAX_ENTRIES),
         ));
         self.apply_per_tenant_budget();
     }
@@ -807,6 +808,18 @@ impl SnapshotCache {
         Ok(view.packed().then_some(view))
     }
 
+    async fn open_packed_records(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<Option<ProtectedView>> {
+        let view = self
+            .factory
+            .open_record_view(store, &key.index, &key.schema, &key.manifest)
+            .await?;
+        Ok(view.packed().then_some(view))
+    }
+
     pub async fn packed_manifest(
         &self,
         store: SnapshotReadRef<'_>,
@@ -842,6 +855,75 @@ impl SnapshotCache {
             .await
     }
 
+    pub async fn packed_record_manifest(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<Arc<Option<ProtectedView>>> {
+        if let Some(manifest) = self.packed_manifests.get(&key) {
+            return Ok(manifest);
+        }
+        if !self.share_checkpoint_loads {
+            self.metrics
+                .observe_checkpoint_load("packed_manifest_fetch");
+            return self.open_packed_records(store, &key).await.map(Arc::new);
+        }
+        let fetch = async {
+            if let Some(manifest) = self.packed_manifests.get(&key) {
+                return Ok(manifest);
+            }
+            self.metrics
+                .observe_checkpoint_load("packed_manifest_fetch");
+            let result = self.open_packed_records(store, &key).await?;
+            let charge = 1024 + 4 * key.manifest.object.bytes as usize;
+            Ok(self.packed_manifests.remember(key.clone(), result, charge))
+        };
+        self.packed_manifest_loads
+            .get_or_init(
+                key.clone(),
+                || {
+                    self.metrics
+                        .observe_checkpoint_load("packed_manifest_overlap")
+                },
+                fetch,
+            )
+            .await
+    }
+
+    pub(super) fn cached_packed_page(
+        &self,
+        key: &CheckpointKey,
+        checkpoint: &dyn ProtectedCheckpointView,
+        ordinal: usize,
+    ) -> Option<Arc<Records>> {
+        let object = checkpoint.page_identity(ordinal).object;
+        self.packed_pages.get_ref(&CheckpointPageKeyRef {
+            checkpoint: key,
+            object,
+        })
+    }
+
+    pub(super) async fn packed_page_keys(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        checkpoint: &dyn ProtectedCheckpointView,
+        ordinal: usize,
+        keys: &std::collections::BTreeSet<&str>,
+    ) -> Result<Arc<Records>> {
+        if let Some(page) = self.cached_packed_page(key, checkpoint, ordinal) {
+            return Ok(page);
+        }
+        if self.cache_packed_pages {
+            return self.packed_page(store, key, checkpoint, ordinal).await;
+        }
+        self.metrics.observe_checkpoint_load("packed_page_fetch");
+        checkpoint
+            .read_page_keys(store, ordinal, keys)
+            .await
+            .map(Arc::new)
+    }
+
     pub async fn packed_page(
         &self,
         store: SnapshotReadRef<'_>,
@@ -856,7 +938,7 @@ impl SnapshotCache {
         }) {
             return Ok(page);
         }
-        if !self.cache_packed_pages {
+        if !self.cache_packed_pages && !self.share_checkpoint_loads {
             self.metrics.observe_checkpoint_load("packed_page_fetch");
             let result = checkpoint.read_page(store, ordinal).await;
             return result.map(Arc::new);
@@ -870,11 +952,16 @@ impl SnapshotCache {
                 page_key.clone(),
                 || self.metrics.observe_checkpoint_load("packed_page_overlap"),
                 async {
-                    if let Some(page) = self.packed_pages.get(&page_key) {
+                    if self.cache_packed_pages
+                        && let Some(page) = self.packed_pages.get(&page_key)
+                    {
                         return Ok(page);
                     }
                     self.metrics.observe_checkpoint_load("packed_page_fetch");
                     let records = checkpoint.read_page(store, ordinal).await?;
+                    if !self.cache_packed_pages {
+                        return Ok::<_, Error>(Arc::new(records));
+                    }
                     let charge = 1024
                         + object.bytes as usize
                         + records.values().map(record_charge).sum::<usize>();
@@ -1067,6 +1154,35 @@ impl SnapshotCache {
             .await
     }
 
+    pub(super) async fn delta_overlay_for_keys(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+        keys: &std::collections::BTreeSet<&str>,
+    ) -> Result<Arc<replay_cache::ReplayOverlay>> {
+        if let Some(overlay) = self.delta_overlays.get(key) {
+            return Ok(overlay);
+        }
+        if self.cache_packed_pages && self.delta_overlays.budget > 0 {
+            return self.delta_overlay(store, view, key).await;
+        }
+        let _read = self
+            .centroid_reads
+            .acquire()
+            .await
+            .expect("cache owns semaphore");
+        let (delta_deleted, delta_records) = view.load_delta_overlay_for_keys(store, keys).await?;
+        let mut changed = delta_deleted;
+        for doc_key in delta_records.keys() {
+            changed.insert(doc_key.clone());
+        }
+        Ok(Arc::new(replay_cache::ReplayOverlay {
+            changed,
+            records: delta_records,
+        }))
+    }
+
     pub(super) async fn delta_overlay(
         &self,
         store: SnapshotReadRef<'_>,
@@ -1178,4 +1294,332 @@ pub(super) fn record_charge(record: &VersionedDocument) -> usize {
             .iter()
             .map(|(field, value)| 256 + field.capacity() + 8 * json_value_charge(value))
             .sum::<usize>()
+}
+
+#[cfg(test)]
+mod slice2_cache_tests {
+    use super::*;
+    use crate::snapshot::{
+        CentroidPageData, CompactPageRecords, ProtectedCandidateBatch,
+        SharedCompactWorkspaceBudget, UnitObserver,
+    };
+    use s3v_proto::{
+        CommitToken, Document, FORMAT_VERSION, IndexSchema, ManifestRef, Metric, Mutation,
+        WalBatch, WalRef,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct BarrierPageView {
+        object: ObjectRef,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for BarrierPageView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: &self.object,
+                watermark: 1,
+                first: "a",
+                last: "a",
+                bytes: self.object.bytes,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let released = self.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.entered.notify_one();
+            released.await;
+            Ok(BTreeMap::from([(
+                "a".to_owned(),
+                VersionedDocument {
+                    sequence: 1,
+                    document: Document {
+                        key: "a".to_owned(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            )]))
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    struct EmptyStore;
+
+    #[async_trait::async_trait]
+    impl crate::snapshot::SnapshotRead for EmptyStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            unreachable!()
+        }
+    }
+
+    struct EmptyFactory;
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for EmptyFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<crate::snapshot::TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn wal_caches_retain_more_than_256_entries() {
+        let mut cache = SnapshotCache::new(
+            64 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.enable_wal_key_summaries();
+        cache.enable_verified_wal_decode_reuse();
+
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "i".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        for seq in 1..=300u64 {
+            let key = WalKey {
+                index: id.clone(),
+                schema: schema.clone(),
+                reference: WalRef {
+                    request_id: format!("req-{seq}"),
+                    digest: "0".repeat(64),
+                    object: ObjectRef {
+                        key: format!("v1/tenants/t/indexes/i/slots/{seq}"),
+                        sha256: "a".repeat(64),
+                        bytes: 128,
+                    },
+                    slot: Some(seq),
+                    token: CommitToken {
+                        first_sequence: seq,
+                        last_sequence: seq,
+                    },
+                },
+            };
+            let batch = WalBatch {
+                format_version: FORMAT_VERSION,
+                index: id.clone(),
+                schema_version: FORMAT_VERSION,
+                request_id: format!("req-{seq}"),
+                mutations: vec![Mutation::Delete {
+                    key: format!("k-{seq}"),
+                }],
+            };
+            super::super::WalKeySummary::remember(
+                cache.wal_key_summaries.as_ref().unwrap(),
+                &cache.wal,
+                &key,
+                &batch,
+            );
+            let retained =
+                cache
+                    .wal
+                    .remember(key.clone(), budget.retain(batch, 128).unwrap(), 1024);
+            cache.live_wal.as_ref().unwrap().observe(&key, &retained);
+        }
+        assert_eq!(cache.wal.len(), 300);
+        assert_eq!(cache.wal_key_summary_usage().0, 300);
+        assert!(cache.verified_wal_decode_directory_usage().0 > 0);
+        assert_eq!(cache.verified_wal_decode_directory_usage().2, 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn packed_page_coalesces_concurrent_loads_when_ram_caching_is_disabled() {
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(false);
+        let cache = Arc::new(cache);
+        let store = Arc::new(EmptyStore);
+        let view = Arc::new(BarrierPageView {
+            object: ObjectRef {
+                key: "page-0".into(),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            },
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            reads: AtomicUsize::new(0),
+        });
+        let key = CheckpointKey::new(
+            IndexId {
+                tenant: "t".into(),
+                index: "i".into(),
+            },
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "manifest".into(),
+                    sha256: "c".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+
+        let f1 = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let store = Arc::clone(&store);
+            let view = Arc::clone(&view);
+            let key = key.clone();
+            async move {
+                cache
+                    .packed_page(store.as_ref(), &key, view.as_ref(), 0)
+                    .await
+            }
+        });
+        view.entered.notified().await;
+        let f2 = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let store = Arc::clone(&store);
+            let view = Arc::clone(&view);
+            let key = key.clone();
+            async move {
+                cache
+                    .packed_page(store.as_ref(), &key, view.as_ref(), 0)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        view.release.notify_one();
+        assert_eq!(f1.await.unwrap().unwrap().len(), 1);
+        assert_eq!(f2.await.unwrap().unwrap().len(), 1);
+        assert_eq!(view.reads.load(Ordering::SeqCst), 1);
+
+        // Sequential call still fetches when cache_packed_pages=false.
+        view.release.notify_one();
+        cache
+            .packed_page(store.as_ref(), &key, view.as_ref(), 0)
+            .await
+            .unwrap();
+        assert_eq!(view.reads.load(Ordering::SeqCst), 2);
+    }
 }

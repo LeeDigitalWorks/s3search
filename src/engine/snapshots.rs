@@ -111,7 +111,36 @@ struct PendingWave<T> {
     start_rx: watch::Receiver<bool>,
     waiters: AtomicUsize,
     released: AtomicBool,
-    cell: OnceCell<T>,
+    cell: OnceCell<std::result::Result<T, Arc<Error>>>,
+}
+
+fn clone_coalesced_error(error: &Error) -> Error {
+    match error {
+        Error::Invalid(message) => Error::Invalid(message.clone()),
+        Error::NotFound => Error::NotFound,
+        Error::AlreadyExists => Error::AlreadyExists,
+        Error::Unauthorized => Error::Unauthorized,
+        Error::Unsupported(message) => Error::Unsupported(message),
+        Error::Fenced => Error::Fenced,
+        Error::IdempotencyConflict => Error::IdempotencyConflict,
+        Error::GenerationConflict => Error::GenerationConflict,
+        Error::LeaseExpired => Error::LeaseExpired,
+        Error::QuotaExceeded(message) => Error::QuotaExceeded(message),
+        Error::PolicyDenied => Error::PolicyDenied,
+        Error::RecoveryProtected => Error::RecoveryProtected,
+        Error::Capacity(message) => Error::Capacity(message.clone()),
+        Error::Corrupt(message) => Error::Corrupt(message.clone()),
+        Error::Dependency(message) => Error::Dependency(message.clone()),
+        #[cfg(feature = "lexical-search")]
+        Error::TextIndex { source } => {
+            Error::Dependency(format!("text index dependency failed: {source}"))
+        }
+        Error::ObjectStorage { category, source } => {
+            Error::Dependency(format!("object storage {category}: {source}"))
+        }
+        Error::UnknownOutcome => Error::UnknownOutcome,
+        Error::Json(error) => Error::Corrupt(error.to_string()),
+    }
 }
 
 impl<T> PendingWave<T> {
@@ -281,8 +310,14 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
                 _guard,
             } => {
                 let _ = rx.wait_for(|&started| started).await;
-                let value = wave.cell.get_or_try_init(fetch).await?;
-                Ok(value.clone())
+                let outcome = wave
+                    .cell
+                    .get_or_init(|| async { fetch().await.map_err(Arc::new) })
+                    .await;
+                match outcome {
+                    Ok(value) => Ok(value.clone()),
+                    Err(err) => Err(clone_coalesced_error(err)),
+                }
             }
         }
     }
@@ -684,7 +719,6 @@ impl Engine {
             .enable_append_replay();
     }
 
-    #[cfg(test)]
     pub(crate) fn enable_wal_key_summaries(&mut self) {
         self.checkpoint_cache
             .as_mut()
@@ -1042,24 +1076,6 @@ impl Engine {
     {
         self.with_snapshot_wait(id, Duration::ZERO, Duration::ZERO, operation)
             .await
-    }
-
-    pub(super) async fn with_vector_snapshot<T, F, Fut>(
-        &self,
-        id: &IndexId,
-        operation: F,
-    ) -> Result<T>
-    where
-        F: FnOnce(Snapshot) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        self.with_snapshot_wait(
-            id,
-            self.snapshot_pending_wait,
-            self.materialized_read_cpu_wait,
-            operation,
-        )
-        .await
     }
 
     pub(super) async fn with_snapshot_wait<T, F, Fut>(
@@ -1843,5 +1859,77 @@ mod tests {
         assert!(matches!(r1, Err(Error::NotFound)));
         assert!(matches!(r2, Err(Error::NotFound)));
         assert!(!engine.strong_open_coalescer.is_active(&id));
+    }
+
+    #[tokio::test]
+    async fn linearizable_coalescer_shares_errors_across_waiters_once_per_wave() {
+        let coalescer = Arc::new(LinearizableCoalescer::<u64>::default());
+        let id = IndexId {
+            tenant: "tenant-err".into(),
+            index: "idx".into(),
+        };
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let leader_release = Arc::new(tokio::sync::Notify::new());
+        let wave2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let entered_wait = leader_entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+
+        let leader = tokio::spawn({
+            let coalescer = Arc::clone(&coalescer);
+            let id = id.clone();
+            let leader_entered = Arc::clone(&leader_entered);
+            let leader_release = Arc::clone(&leader_release);
+            async move {
+                coalescer
+                    .coalesce(&id, || {
+                        let leader_entered = Arc::clone(&leader_entered);
+                        let leader_release = Arc::clone(&leader_release);
+                        async move {
+                            let released = leader_release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            leader_entered.notify_one();
+                            released.await;
+                            Ok(1)
+                        }
+                    })
+                    .await
+            }
+        });
+        entered_wait.await;
+
+        let mut waiters = Vec::new();
+        for _ in 0..8 {
+            let coalescer = Arc::clone(&coalescer);
+            let id = id.clone();
+            let wave2_calls = Arc::clone(&wave2_calls);
+            waiters.push(tokio::spawn(async move {
+                coalescer
+                    .coalesce(&id, || {
+                        let wave2_calls = Arc::clone(&wave2_calls);
+                        async move {
+                            wave2_calls.fetch_add(1, Ordering::SeqCst);
+                            Err(Error::Capacity("object coordination operations".into()))
+                        }
+                    })
+                    .await
+            }));
+        }
+        wait_for_pending_waiters(&coalescer, &id, 8).await;
+
+        leader_release.notify_one();
+        assert_eq!(leader.await.unwrap().unwrap(), 1);
+
+        for waiter in waiters {
+            let err = waiter.await.unwrap().unwrap_err();
+            assert!(
+                matches!(err, Error::Capacity(ref msg) if msg == "object coordination operations"),
+                "unexpected waiter error: {err:?}"
+            );
+        }
+        assert_eq!(wave2_calls.load(Ordering::SeqCst), 1);
+        assert!(!coalescer.is_active(&id));
     }
 }

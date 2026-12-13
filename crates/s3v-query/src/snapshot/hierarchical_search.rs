@@ -115,6 +115,12 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     };
     cache.metrics.observe_centroid_query_route(route);
 
+    let prepared = super::active_prepared_query(
+        key.schema.metric,
+        snapshot.schema.dimension,
+        request.vector.len(),
+    );
+    let prepared_f32 = prepared.as_deref().and_then(|p| p.coordinates_f32());
     let initial_l0 = active_l0_probes(l0_probes_override).min(l0_centers.len());
     let l0_rank_cap = if request.filter.is_some() {
         l0_centers.len()
@@ -126,7 +132,11 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     } else {
         directory
             .hierarchical_l0_centers_f32()
-            .and_then(|flat| flat.rank(key.schema.metric, request.vector, l0_rank_cap))
+            .and_then(|flat| {
+                prepared_f32
+                    .and_then(|pf32| flat.rank_prepared(pf32, l0_rank_cap))
+                    .or_else(|| flat.rank(key.schema.metric, request.vector, l0_rank_cap))
+            })
             .unwrap_or_else(|| {
                 s3v_index::rank_centers(key.schema.metric, l0_centers, request.vector, l0_rank_cap)
             })
@@ -151,11 +161,6 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     });
 
     if let Some(encoding) = encoding {
-        let prepared = super::active_prepared_query(
-            key.schema.metric,
-            snapshot.schema.dimension,
-            request.vector.len(),
-        );
         let owned_coordinates;
         let coordinates: &[f64] = match prepared.as_deref() {
             Some(prepared) => prepared.coordinates(),
@@ -174,6 +179,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 &initial_partitions,
                 rot_dim,
                 coordinates,
+                prepared_f32,
                 request.filter,
             );
         let max_candidates = compact_workspace::max_selected_candidates_for_budget(
@@ -280,6 +286,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                             &wave_partitions,
                             rot_dim,
                             coordinates,
+                            prepared_f32,
                             request.filter,
                         );
                     if wave_clusters.is_empty() {
@@ -446,6 +453,7 @@ fn collect_eligible_clusters_with_rotations<'a>(
     partitions: &'a [Arc<HierarchicalL1Partition>],
     rotation_dim: usize,
     coordinates: &[f64],
+    prepared_f32: Option<&[f32]>,
     filter: Option<&s3v_filter::Filter>,
 ) -> EligibleClusterSelection<'a> {
     let mut clusters = Vec::new();
@@ -459,10 +467,11 @@ fn collect_eligible_clusters_with_rotations<'a>(
             .flatten();
         let shared = (rotation_dim == 0).then(|| partition.shared_centers());
         let part_dists = if all_flat_ok && !partition.clusters.is_empty() {
-            match partition
-                .flat_centers()
-                .and_then(|flat| flat.squared_distances_for_coordinates(coordinates))
-            {
+            match partition.flat_centers().and_then(|flat| {
+                prepared_f32
+                    .and_then(|pf32| flat.squared_distances_for_f32(pf32))
+                    .or_else(|| flat.squared_distances_for_coordinates(coordinates))
+            }) {
                 Some(dists) if dists.len() == partition.clusters.len() => Some(dists),
                 _ => {
                     all_flat_ok = false;

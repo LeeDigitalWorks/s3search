@@ -472,12 +472,18 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     if payload.len() > max_rerank_block_bytes(reference) {
         return Err(corrupt("rerank page exceeds block limit"));
     }
-    let stats = packed_vectors::inspect_packed_records(&payload, id, schema, cursor)?;
-    let reservation = workspace
-        .retain_page_records(stats, schema.dimension, CompactPageKind::LocalRerank)
-        .map_err(Error::from)?;
-    let records =
-        packed_vectors::decode_packed_selected_keys(&payload, id, schema, cursor, selected_keys)?;
+    let (records, reservation) = s3v_format::checkpoint::decode_packed_selected_keys_with_admit(
+        &payload,
+        id,
+        schema,
+        cursor,
+        selected_keys,
+        |stats| {
+            workspace
+                .retain_page_records(stats, schema.dimension, CompactPageKind::LocalRerank)
+                .map_err(Error::from)
+        },
+    )?;
     if records
         .windows(2)
         .any(|pair| pair[0].document.key >= pair[1].document.key)

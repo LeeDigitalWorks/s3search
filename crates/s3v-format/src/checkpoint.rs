@@ -17,10 +17,10 @@ pub use canonical_pages::{
     CanonicalPageStats, decode_canonical_page, encode_canonical_pages, inspect_canonical_page,
 };
 pub use packed_vectors::{
-    PackedRecordsStats, decode_packed_records, decode_packed_selected_keys, encode_packed_pages,
-    encode_packed_pages_with_limit, encode_packed_pages_with_limit_and_emit,
-    encode_packed_record_frame, inspect_packed_records, packed_page_prefix,
-    packed_page_prefix_bytes, packed_record_frame_bytes,
+    PackedRecordsStats, decode_packed_records, decode_packed_selected_keys,
+    decode_packed_selected_keys_with_admit, encode_packed_pages, encode_packed_pages_with_limit,
+    encode_packed_pages_with_limit_and_emit, encode_packed_record_frame, inspect_packed_records,
+    packed_page_prefix, packed_page_prefix_bytes, packed_record_frame_bytes,
 };
 
 pub const MAX_CANONICAL_BYTES: u64 = 16 * 1024 * 1024;

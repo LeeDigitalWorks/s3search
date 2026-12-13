@@ -353,9 +353,19 @@ impl Api {
     }
 
     async fn validate_resource(&self, tenant: &str, record: &IndexRecord) -> ApiResult<()> {
+        let key = (
+            tenant.to_owned(),
+            record.bucket.clone(),
+            record.name.clone(),
+        );
         match self
-            .catalog
-            .get_index(tenant, &record.bucket, &record.name)
+            .strong_index_verify_coalescer
+            .coalesce(&key, || async {
+                self.catalog
+                    .get_index(tenant, &record.bucket, &record.name)
+                    .await
+                    .map_err(catalog_error_for_s3vectors)
+            })
             .await
         {
             Ok(current) if current.id == record.id && current.shard_ids == record.shard_ids => {
@@ -365,12 +375,72 @@ impl Api {
                 self.invalidate_cached_index(tenant, &record.bucket, &record.name);
                 Err(crate::catalog::CatalogError::NotFound.into())
             }
-            Err(error) => {
-                if matches!(error, crate::catalog::CatalogError::NotFound) {
-                    self.invalidate_cached_index(tenant, &record.bucket, &record.name);
-                }
-                Err(error.into())
+            Err(error @ (Error::AlreadyExists | Error::NotFound)) => {
+                self.invalidate_cached_index(tenant, &record.bucket, &record.name);
+                Err(Failure::from(error))
             }
+            Err(error) => Err(Failure::from(error)),
+        }
+    }
+
+    async fn read_vectors_for_record(
+        &self,
+        principal: &Principal,
+        record: &IndexRecord,
+        keys: &[String],
+        stage: &mut VectorReadStage,
+    ) -> crate::Result<BTreeMap<String, crate::model::VersionedDocument>> {
+        if record.is_sharded() {
+            super::sharded::get_vectors_sharded(&self.engine, principal, record, keys, stage).await
+        } else {
+            let snapshot = self
+                .engine
+                .read_vector_keys(principal, &record.id, keys, stage)
+                .await?;
+            Ok(snapshot.records)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_vectors_for_record(
+        &self,
+        principal: &Principal,
+        record: &IndexRecord,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        skip_matched_records: bool,
+        stage: &mut VectorReadStage,
+    ) -> crate::Result<(
+        Vec<query::SearchHit>,
+        BTreeMap<String, crate::model::VersionedDocument>,
+        u64,
+    )> {
+        if record.is_sharded() {
+            s3v_query::snapshot::with_skip_matched_records(
+                skip_matched_records,
+                super::sharded::query_vectors_sharded(
+                    self, principal, record, vector, top_k, filter, None, stage,
+                )
+                .boxed(),
+            )
+            .boxed()
+            .await
+        } else {
+            let (result, records) = s3v_query::snapshot::with_skip_matched_records(
+                skip_matched_records,
+                self.engine
+                    .query_vector_documents(principal, &record.id, vector, top_k, filter, stage)
+                    .boxed(),
+            )
+            .boxed()
+            .await?;
+            let scanned = records.len().max(result.hits.len()) as u64;
+            let owned_records = records
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Ok((result.hits, owned_records, scanned))
         }
     }
 
@@ -792,50 +862,27 @@ impl Api {
             read_catalog_failure(operation, request_id, "catalog_lookup", failure)
         })?;
         let mut stage = VectorReadStage::default();
-        let records = if record.is_sharded() {
-            match super::sharded::get_vectors_sharded(
-                &self.engine,
-                principal,
-                &record,
-                &keys,
-                &mut stage,
-            )
-            .await
-            {
-                Ok(records) => records,
-                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
-                    let (fresh, changed) = crate::read_trace::time(
-                        "catalog_lookup",
-                        self.refresh_cached_read_index(tenant, &bucket, &name, &record),
-                    )
-                    .await
-                    .map_err(|failure| {
-                        read_catalog_failure(operation, request_id, "catalog_lookup", failure)
-                    })?;
-                    if matches!(error, Error::Corrupt(_)) && !changed {
-                        return Err(read_failure(operation, request_id, stage.name(), error));
-                    }
-                    record = fresh;
-                    super::sharded::get_vectors_sharded(
-                        &self.engine,
-                        principal,
-                        &record,
-                        &keys,
-                        &mut stage,
-                    )
-                    .await
-                    .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
-                }
-                Err(error) => return Err(read_failure(operation, request_id, stage.name(), error)),
+        let records = if cache_hit {
+            enum GetAttemptError {
+                Read(Error),
+                Catalog(Failure),
             }
-        } else {
-            let snapshot = match self
-                .engine
-                .read_vector_keys(principal, &record.id, &keys, &mut stage)
+            let read_fut = async {
+                self.read_vectors_for_record(principal, &record, &keys, &mut stage)
+                    .await
+                    .map_err(GetAttemptError::Read)
+            };
+            let verify_fut = async {
+                crate::read_trace::time(
+                    "catalog_validation",
+                    self.validate_resource(tenant, &record),
+                )
                 .await
-            {
-                Ok(snapshot) => snapshot,
-                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
+                .map_err(GetAttemptError::Catalog)
+            };
+            match tokio::try_join!(read_fut, verify_fut) {
+                Ok((records, ())) => records,
+                Err(GetAttemptError::Read(error @ (Error::NotFound | Error::Corrupt(_)))) => {
                     let (fresh, changed) = crate::read_trace::time(
                         "catalog_lookup",
                         self.refresh_cached_read_index(tenant, &bucket, &name, &record),
@@ -848,23 +895,41 @@ impl Api {
                         return Err(read_failure(operation, request_id, stage.name(), error));
                     }
                     record = fresh;
-                    self.engine
-                        .read_vector_keys(principal, &record.id, &keys, &mut stage)
+                    self.read_vectors_for_record(principal, &record, &keys, &mut stage)
                         .await
                         .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
                 }
-                Err(error) => return Err(read_failure(operation, request_id, stage.name(), error)),
-            };
-            snapshot.records
+                Err(GetAttemptError::Read(error)) => {
+                    return Err(read_failure(operation, request_id, stage.name(), error));
+                }
+                Err(GetAttemptError::Catalog(failure)) if failure.status == 404 => {
+                    let (fresh, _) = crate::read_trace::time(
+                        "catalog_lookup",
+                        self.refresh_cached_read_index(tenant, &bucket, &name, &record),
+                    )
+                    .await
+                    .map_err(|failure| {
+                        read_catalog_failure(operation, request_id, "catalog_lookup", failure)
+                    })?;
+                    record = fresh;
+                    self.read_vectors_for_record(principal, &record, &keys, &mut stage)
+                        .await
+                        .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
+                }
+                Err(GetAttemptError::Catalog(failure)) => {
+                    return Err(read_catalog_failure(
+                        operation,
+                        request_id,
+                        "catalog_validation",
+                        failure,
+                    ));
+                }
+            }
+        } else {
+            self.read_vectors_for_record(principal, &record, &keys, &mut stage)
+                .await
+                .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
         };
-        crate::read_trace::time(
-            "catalog_validation",
-            self.validate_resource(tenant, &record),
-        )
-        .await
-        .map_err(|failure| {
-            read_catalog_failure(operation, request_id, "catalog_validation", failure)
-        })?;
         let queried_bytes: u64 = keys
             .iter()
             .filter_map(|key| records.get(key))
@@ -955,26 +1020,35 @@ impl Api {
             return Err(invalid("Filter references a non-filterable metadata key"));
         }
         let mut stage = VectorReadStage::default();
-        let (hits, records, scanned_vectors) = if record.is_sharded() {
-            match s3v_query::snapshot::with_skip_matched_records(
-                !meta,
-                super::sharded::query_vectors_sharded(
-                    self,
+        let (hits, records, scanned_vectors) = if cache_hit {
+            enum QueryAttemptError {
+                Read(Error),
+                Catalog(Failure),
+            }
+            let query_fut = async {
+                self.query_vectors_for_record(
                     principal,
                     &record,
                     &vector,
                     top_k,
                     filter.as_ref(),
-                    None,
+                    !meta,
                     &mut stage,
                 )
-                .boxed(),
-            )
-            .boxed()
-            .await
-            {
-                Ok(found) => found,
-                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
+                .await
+                .map_err(QueryAttemptError::Read)
+            };
+            let verify_fut = async {
+                crate::read_trace::time(
+                    "catalog_validation",
+                    self.validate_resource(tenant, &record),
+                )
+                .await
+                .map_err(QueryAttemptError::Catalog)
+            };
+            match tokio::try_join!(query_fut, verify_fut) {
+                Ok((found, ())) => found,
+                Err(QueryAttemptError::Read(error @ (Error::NotFound | Error::Corrupt(_)))) => {
                     let (fresh, changed) = crate::read_trace::time(
                         "catalog_lookup",
                         self.refresh_cached_read_index(tenant, &bucket, &name, &record),
@@ -993,46 +1067,23 @@ impl Api {
                     {
                         return Err(invalid("Filter references a non-filterable metadata key"));
                     }
-                    s3v_query::snapshot::with_skip_matched_records(
-                        !meta,
-                        super::sharded::query_vectors_sharded(
-                            self,
-                            principal,
-                            &record,
-                            &vector,
-                            top_k,
-                            filter.as_ref(),
-                            None,
-                            &mut stage,
-                        )
-                        .boxed(),
-                    )
-                    .boxed()
-                    .await
-                    .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
-                }
-                Err(error) => return Err(read_failure(operation, request_id, stage.name(), error)),
-            }
-        } else {
-            let (result, records) = match s3v_query::snapshot::with_skip_matched_records(
-                !meta,
-                self.engine
-                    .query_vector_documents(
+                    self.query_vectors_for_record(
                         principal,
-                        &record.id,
+                        &record,
                         &vector,
                         top_k,
                         filter.as_ref(),
+                        !meta,
                         &mut stage,
                     )
-                    .boxed(),
-            )
-            .boxed()
-            .await
-            {
-                Ok(found) => found,
-                Err(error @ (Error::NotFound | Error::Corrupt(_))) if cache_hit => {
-                    let (fresh, changed) = crate::read_trace::time(
+                    .await
+                    .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
+                }
+                Err(QueryAttemptError::Read(error)) => {
+                    return Err(read_failure(operation, request_id, stage.name(), error));
+                }
+                Err(QueryAttemptError::Catalog(failure)) if failure.status == 404 => {
+                    let (fresh, _) = crate::read_trace::time(
                         "catalog_lookup",
                         self.refresh_cached_read_index(tenant, &bucket, &name, &record),
                     )
@@ -1040,9 +1091,6 @@ impl Api {
                     .map_err(|failure| {
                         read_catalog_failure(operation, request_id, "catalog_lookup", failure)
                     })?;
-                    if matches!(error, Error::Corrupt(_)) && !changed {
-                        return Err(read_failure(operation, request_id, stage.name(), error));
-                    }
                     record = fresh;
                     if let Some(ref filter) = filter
                         && !record.non_filterable_metadata_keys.is_empty()
@@ -1050,31 +1098,39 @@ impl Api {
                     {
                         return Err(invalid("Filter references a non-filterable metadata key"));
                     }
-                    s3v_query::snapshot::with_skip_matched_records(
+                    self.query_vectors_for_record(
+                        principal,
+                        &record,
+                        &vector,
+                        top_k,
+                        filter.as_ref(),
                         !meta,
-                        self.engine
-                            .query_vector_documents(
-                                principal,
-                                &record.id,
-                                &vector,
-                                top_k,
-                                filter.as_ref(),
-                                &mut stage,
-                            )
-                            .boxed(),
+                        &mut stage,
                     )
-                    .boxed()
                     .await
                     .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
                 }
-                Err(error) => return Err(read_failure(operation, request_id, stage.name(), error)),
-            };
-            let scanned = records.len().max(result.hits.len()) as u64;
-            let owned_records = records
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            (result.hits, owned_records, scanned)
+                Err(QueryAttemptError::Catalog(failure)) => {
+                    return Err(read_catalog_failure(
+                        operation,
+                        request_id,
+                        "catalog_validation",
+                        failure,
+                    ));
+                }
+            }
+        } else {
+            self.query_vectors_for_record(
+                principal,
+                &record,
+                &vector,
+                top_k,
+                filter.as_ref(),
+                !meta,
+                &mut stage,
+            )
+            .await
+            .map_err(|error| read_failure(operation, request_id, stage.name(), error))?
         };
         let mut returned_bytes = 0u64;
         let mut vectors = Vec::with_capacity(hits.len());
@@ -1099,14 +1155,6 @@ impl Api {
             }
             vectors.push(value);
         }
-        crate::read_trace::time(
-            "catalog_validation",
-            self.validate_resource(tenant, &record),
-        )
-        .await
-        .map_err(|failure| {
-            read_catalog_failure(operation, request_id, "catalog_validation", failure)
-        })?;
         let queried_bytes = (vector.len() as u64)
             .saturating_mul(4)
             .saturating_add(returned_bytes);
@@ -2124,4 +2172,22 @@ fn page_end(vectors: &[Value], max_results: usize) -> ApiResult<usize> {
         return Err(invalid("Vector exceeds page byte limit"));
     }
     Ok(end)
+}
+
+fn catalog_error_for_s3vectors(error: crate::catalog::CatalogError) -> Error {
+    use crate::catalog::CatalogError;
+    match error {
+        CatalogError::Invalid(message) => Error::Invalid(message),
+        CatalogError::StalePage | CatalogError::Unsupported => {
+            Error::Invalid("unsupported catalog operation".into())
+        }
+        CatalogError::NotFound => Error::NotFound,
+        CatalogError::Conflict => Error::AlreadyExists,
+        CatalogError::PolicyDenied => Error::PolicyDenied,
+        CatalogError::QuotaExceeded(kind) => Error::QuotaExceeded(kind),
+        CatalogError::Capacity => Error::QuotaExceeded("catalog capacity exceeded"),
+        CatalogError::UnknownOutcome => Error::UnknownOutcome,
+        CatalogError::Dependency(cause) => Error::Dependency(cause.to_string()),
+        CatalogError::Corrupt => Error::Corrupt("catalog state corrupt".into()),
+    }
 }

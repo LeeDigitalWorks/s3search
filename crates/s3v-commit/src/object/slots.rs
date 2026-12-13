@@ -341,6 +341,20 @@ impl SlotRuntime {
             .cloned()
     }
 
+    pub(super) fn has_live_published_base(&self, id: &IndexId) -> bool {
+        self.published_writer_base_cache
+            && self
+                .peek_cached_published_base(id)
+                .is_some_and(|base| base.state.resource_retirement.is_none())
+    }
+
+    pub(super) fn invalidate_published_base(&self, id: &IndexId) {
+        self.published_bases
+            .write()
+            .expect("published_bases write")
+            .remove(id);
+    }
+
     pub(super) fn has_cached_slot_header(&self, id: &IndexId, ordinal: u64) -> bool {
         self.slot_header_cache
             .read()

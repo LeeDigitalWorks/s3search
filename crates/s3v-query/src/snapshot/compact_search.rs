@@ -987,14 +987,16 @@ pub(super) async fn search_compact_pages_timed(
                                 {
                                     return Ok(cached);
                                 }
-                                let _read = cache
-                                    .centroid_reads
-                                    .acquire()
-                                    .await
-                                    .expect("cache owns semaphore");
-                                let batch = checkpoint
-                                    .read_candidate_batch(blobs, &reference, encoding)
-                                    .await?;
+                                let batch = {
+                                    let _read = cache
+                                        .centroid_reads
+                                        .acquire()
+                                        .await
+                                        .expect("cache owns semaphore");
+                                    checkpoint
+                                        .read_candidate_batch(blobs, &reference, encoding)
+                                        .await?
+                                };
                                 cache.metrics.observe_compact_page_read("candidate");
                                 let wrapped = CachedCandidateBatch(batch);
                                 if cache_candidates {
@@ -1075,7 +1077,9 @@ pub(super) async fn search_compact_pages_timed(
                         .into_iter()
                         .map(|index| {
                             let (orig_idx, cluster, ranked_dist_sq) = ranked[index];
-                            let dist_sq = if use_precomputed_dists {
+                            let dist_sq = if use_precomputed_dists
+                                && (!ranked_dist_sq.is_finite() || ranked_dist_sq <= 1e-4)
+                            {
                                 squared_distance(&cluster.center, coordinates)
                             } else {
                                 ranked_dist_sq
@@ -1116,6 +1120,10 @@ pub(super) async fn search_compact_pages_timed(
                 })
                 .collect();
             let vector = vector.clone();
+            let prevalidated_query_norm = prepared
+                .as_deref()
+                .filter(|p| p.is_valid_query())
+                .map(|p| p.query_norm());
             let q_rot = q_rot.clone();
             let metric = key.schema.metric;
             let overlay_ref = overlay.clone();
@@ -1137,70 +1145,124 @@ pub(super) async fn search_compact_pages_timed(
                     } else {
                         f64::INFINITY
                     };
-                    for item in scored_batches {
-                        let frames = item.batch.frames(item.clusters[0].member)?;
-                        for target in item.clusters {
-                            let mut found = false;
-                            for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
-                                found = true;
-                                let target_cluster = target.local.then_some(target.index);
-                                let eligible = frame.score_threshold_prepared(
-                                    target.center.as_deref(),
-                                    metric,
-                                    &vector,
-                                    q_rot.as_deref(),
-                                    target.c_rot.as_deref(),
-                                    Some(target.q_rel_norm_sq),
-                                    target.page_count,
-                                    cursor,
-                                    &mut cutoff,
-                                    has_changed,
-                                    |key| overlay_ref.changed.contains(key),
-                                    |ordinal, sequence, key, distance, cutoff_ref| {
-                                        if candidates_in.values.len() < limit {
-                                            candidates_in.values.push(CompactCandidate {
-                                                distance,
-                                                key: key.to_owned(),
-                                                ordinal,
-                                                cluster: target_cluster,
-                                                sequence,
-                                            });
-                                            if candidates_in.values.len() == limit {
-                                                *cutoff_ref = candidates_in
-                                                    .values
-                                                    .peek()
-                                                    .expect("non-empty heap")
-                                                    .distance;
-                                            }
-                                            return;
-                                        }
-                                        if let Some(mut worst) = candidates_in.values.peek_mut() {
-                                            if distance > worst.distance {
-                                                return;
-                                            }
-                                            if distance == worst.distance
-                                                && distance
-                                                    .total_cmp(&worst.distance)
-                                                    .then_with(|| key.cmp(&worst.key))
-                                                    .is_ge()
-                                            {
-                                                return;
-                                            }
-                                            worst.distance = distance;
-                                            worst.key.clear();
-                                            worst.key.push_str(key);
-                                            worst.ordinal = ordinal;
-                                            worst.cluster = target_cluster;
-                                            worst.sequence = sequence;
-                                        }
+                    let score_frame = |target: &SelectedClusterTarget,
+                                       frame: &super::ports::CandidateFrame<'_>,
+                                       tables: Option<
+                        &s3v_index::compact_candidates::PreparedRaBitQTables<4>,
+                    >,
+                                       cutoff: &mut f64,
+                                       candidates_in: &mut compact_workspace::CompactCandidates|
+                     -> Result<bool> {
+                        let target_cluster = target.local.then_some(target.index);
+                        frame.score_threshold_prepared_with_tables(
+                            target.center.as_deref(),
+                            metric,
+                            &vector,
+                            prevalidated_query_norm,
+                            q_rot.as_deref(),
+                            target.c_rot.as_deref(),
+                            Some(target.q_rel_norm_sq),
+                            tables,
+                            target.page_count,
+                            cursor,
+                            cutoff,
+                            has_changed,
+                            |key| overlay_ref.changed.contains(key),
+                            |ordinal, sequence, key, distance, cutoff_ref| {
+                                if candidates_in.values.len() < limit {
+                                    candidates_in.values.push(CompactCandidate {
+                                        distance,
+                                        key: key.to_owned(),
+                                        ordinal,
+                                        cluster: target_cluster,
+                                        sequence,
+                                    });
+                                    if candidates_in.values.len() == limit {
                                         *cutoff_ref = candidates_in
                                             .values
                                             .peek()
                                             .expect("non-empty heap")
                                             .distance;
-                                    },
-                                )?;
-                                if eligible {
+                                    }
+                                    return;
+                                }
+                                if let Some(mut worst) = candidates_in.values.peek_mut() {
+                                    if distance > worst.distance {
+                                        return;
+                                    }
+                                    if distance == worst.distance
+                                        && distance
+                                            .total_cmp(&worst.distance)
+                                            .then_with(|| key.cmp(&worst.key))
+                                            .is_ge()
+                                    {
+                                        return;
+                                    }
+                                    worst.distance = distance;
+                                    worst.key.clear();
+                                    worst.key.push_str(key);
+                                    worst.ordinal = ordinal;
+                                    worst.cluster = target_cluster;
+                                    worst.sequence = sequence;
+                                }
+                                *cutoff_ref = candidates_in
+                                    .values
+                                    .peek()
+                                    .expect("non-empty heap")
+                                    .distance;
+                            },
+                        )
+                    };
+                    let build_tables = |target: &SelectedClusterTarget| -> Result<
+                        Option<s3v_index::compact_candidates::PreparedRaBitQTables<4>>,
+                    > {
+                        if encoding == s3v_index::Encoding::RaBitQ
+                            && let (Some(qr), Some(cr)) =
+                                (q_rot.as_deref(), target.c_rot.as_deref())
+                        {
+                            return Ok(
+                                s3v_index::compact_candidates::PreparedRaBitQTables::<4>::from_rotated_diff(
+                                    vector.len(),
+                                    qr,
+                                    cr,
+                                )?,
+                            );
+                        }
+                        Ok(None)
+                    };
+                    for item in scored_batches {
+                        if item.clusters.len() == 1 {
+                            let target = &item.clusters[0];
+                            let Some(frame) = item.batch.frame_for_member(target.member)? else {
+                                return Err(Error::Corrupt(
+                                    "candidate bundle missing selected centroid".into(),
+                                ));
+                            };
+                            let tables = build_tables(target)?;
+                            if score_frame(
+                                target,
+                                &frame,
+                                tables.as_ref(),
+                                &mut cutoff,
+                                &mut candidates_in,
+                            )? {
+                                wave_nonempty.push(target.index);
+                            }
+                            continue;
+                        }
+                        let frames = item.batch.frames(item.clusters[0].member)?;
+                        for target in item.clusters {
+                            let tables = build_tables(&target)?;
+                            let mut found = false;
+                            for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
+                                found = true;
+                                if score_frame(
+                                    &target,
+                                    frame,
+                                    tables.as_ref(),
+                                    &mut cutoff,
+                                    &mut candidates_in,
+                                )? {
                                     wave_nonempty.push(target.index);
                                 }
                             }
@@ -1360,6 +1422,7 @@ pub(super) async fn search_compact_pages_timed(
     let mut unvalidated_records: Vec<Arc<VersionedDocument>> = Vec::new();
     let mut seen_keys: HashSet<SeenCandidateKey> = HashSet::with_capacity(selected_count);
     let mut cache_misses = Vec::new();
+    let has_overlay_records = !overlay.records.is_empty();
     for (ordinal, local, candidates) in requests {
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
             let rerank_object: &ObjectRef = local
@@ -1379,7 +1442,7 @@ pub(super) async fn search_compact_pages_timed(
                             "compact candidate disagrees with canonical record".into(),
                         ));
                     };
-                    if overlay.records.contains_key(&candidate.key)
+                    if (has_overlay_records && overlay.records.contains_key(&candidate.key))
                         || !seen_keys.insert(SeenCandidateKey(Arc::clone(record)))
                     {
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
@@ -1417,13 +1480,15 @@ pub(super) async fn search_compact_pages_timed(
                             if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
                                 return Ok(cached);
                             }
-                            let _read = cache
-                                .centroid_reads
-                                .acquire()
-                                .await
-                                .expect("cache owns semaphore");
                             let page = if let Some(reference) = local {
-                                let list = checkpoint.read_rerank_page(blobs, &reference).await?;
+                                let list = {
+                                    let _read = cache
+                                        .centroid_reads
+                                        .acquire()
+                                        .await
+                                        .expect("cache owns semaphore");
+                                    checkpoint.read_rerank_page(blobs, &reference).await?
+                                };
                                 for pair in list.windows(2) {
                                     if pair[0].document.key >= pair[1].document.key {
                                         return Err(Error::Corrupt(
@@ -1437,8 +1502,16 @@ pub(super) async fn search_compact_pages_timed(
                                     key.schema.metric,
                                 )
                             } else {
+                                let records = {
+                                    let _read = cache
+                                        .centroid_reads
+                                        .acquire()
+                                        .await
+                                        .expect("cache owns semaphore");
+                                    checkpoint.read_page(blobs, ordinal).await?
+                                };
                                 super::CachedRerankPage::from_validated_records(
-                                    checkpoint.read_page(blobs, ordinal).await?,
+                                    records,
                                     key.schema.metric,
                                 )
                             };
@@ -1466,24 +1539,26 @@ pub(super) async fn search_compact_pages_timed(
                 } else {
                     let selected_keys: BTreeSet<&str> =
                         candidates.iter().map(|c| c.key.as_str()).collect();
-                    let _read = cache
-                        .centroid_reads
-                        .acquire()
-                        .await
-                        .expect("cache owns semaphore");
-                    let mut page = if let Some(reference) = local {
-                        checkpoint
-                            .read_selected_rerank_page_with_workspace(
-                                blobs,
-                                &reference,
-                                &selected_keys,
-                                workspace,
-                            )
-                            .await?
-                    } else {
-                        checkpoint
-                            .read_page_with_workspace(blobs, ordinal, workspace)
-                            .await?
+                    let mut page = {
+                        let _read = cache
+                            .centroid_reads
+                            .acquire()
+                            .await
+                            .expect("cache owns semaphore");
+                        if let Some(reference) = local {
+                            checkpoint
+                                .read_selected_rerank_page_with_workspace(
+                                    blobs,
+                                    &reference,
+                                    &selected_keys,
+                                    workspace,
+                                )
+                                .await?
+                        } else {
+                            checkpoint
+                                .read_page_with_workspace(blobs, ordinal, workspace)
+                                .await?
+                        }
                     };
                     cache.metrics.observe_compact_page_read("rerank");
                     candidates
@@ -1505,7 +1580,7 @@ pub(super) async fn search_compact_pages_timed(
         let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
         while let Some(page) = pages.try_next().await? {
             for (record, inv_norm, prevalidated) in page {
-                if overlay.records.contains_key(&record.document.key)
+                if (has_overlay_records && overlay.records.contains_key(&record.document.key))
                     || !seen_keys.insert(SeenCandidateKey(Arc::clone(&record)))
                 {
                     return Err(Error::Corrupt("duplicate compact candidate key".into()));
@@ -1682,7 +1757,9 @@ pub(super) async fn merge_delta_and_wal_overlay(
     changed.extend(wal_overlay.changed.iter().cloned());
 
     let mut records = delta_overlay.records.clone();
-    records.retain(|doc_key, _| !wal_overlay.changed.contains(doc_key));
+    if !wal_overlay.changed.is_empty() {
+        records.retain(|doc_key, _| !wal_overlay.changed.contains(doc_key));
+    }
     for (doc_key, doc) in &wal_overlay.records {
         records.insert(doc_key.clone(), doc.clone());
     }

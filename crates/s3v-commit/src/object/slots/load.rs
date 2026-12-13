@@ -190,11 +190,25 @@ impl SlotRuntime {
     }
 
     pub(super) async fn load_published_base(&self, id: &IndexId) -> Result<Loaded> {
-        let raw = self
+        let has_live_base = self.has_live_published_base(id);
+        let raw = match self
             .claims
-            .read_current_control(id, self.overlap_control_reads)
-            .await?;
-        self.load_published_base_from_raw(id, raw).await
+            .read_current_control_with_legacy_head(id, self.overlap_control_reads, !has_live_base)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(err) => {
+                if has_live_base {
+                    self.invalidate_published_base(id);
+                }
+                return Err(err);
+            }
+        };
+        let result = self.load_published_base_from_raw(id, raw).await;
+        if result.is_err() && has_live_base {
+            self.invalidate_published_base(id);
+        }
+        result
     }
 
     pub(super) async fn load_published_base_from_raw(
@@ -448,12 +462,27 @@ impl SlotRuntime {
     }
 
     pub(super) async fn load_snapshot_with_collapsed_tail(&self, id: &IndexId) -> Result<Loaded> {
-        let raw = self
+        let has_live_base = self.has_live_published_base(id);
+        let raw = match self
             .claims
-            .read_current_control(id, self.overlap_control_reads)
-            .await?;
-        self.load_snapshot_with_collapsed_tail_from_raw(id, raw)
+            .read_current_control_with_legacy_head(id, self.overlap_control_reads, !has_live_base)
             .await
+        {
+            Ok(raw) => raw,
+            Err(err) => {
+                if has_live_base {
+                    self.invalidate_published_base(id);
+                }
+                return Err(err);
+            }
+        };
+        let result = self
+            .load_snapshot_with_collapsed_tail_from_raw(id, raw)
+            .await;
+        if result.is_err() && has_live_base {
+            self.invalidate_published_base(id);
+        }
+        result
     }
 
     pub(super) async fn load_snapshot_with_collapsed_tail_from_raw(
@@ -650,18 +679,31 @@ impl SlotRuntime {
     }
 
     pub(in super::super) async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+        let result = self.snapshot_inner(id).await;
+        if result.is_err() && self.published_writer_base_cache {
+            self.invalidate_published_base(id);
+        }
+        result
+    }
+
+    async fn snapshot_inner(&self, id: &IndexId) -> Result<Snapshot> {
         let loaded = if self.collapsed_direct_wal {
             if self.published_writer_base_cache {
-                let hint = self.peek_cached_published_base(id).filter(|b| {
-                    b.state.resource_retirement.is_none()
-                        && !self.has_cached_slot_header(id, b.next_slot)
-                });
+                let cached_base = self
+                    .peek_cached_published_base(id)
+                    .filter(|b| b.state.resource_retirement.is_none());
+                let check_legacy_head = cached_base.is_none();
+                let hint = cached_base.filter(|b| !self.has_cached_slot_header(id, b.next_slot));
                 let (raw, prefetched_spec) = if let Some(hint) = hint {
                     let spec_ordinal = hint.next_slot;
                     let min_headroom = (self.claims.blobs.pending_capacity() / 8).max(1);
                     let (raw_res, spec_res) = tokio::join!(
                         biased;
-                        self.claims.read_current_control(id, self.overlap_control_reads),
+                        self.claims.read_current_control_with_legacy_head(
+                            id,
+                            self.overlap_control_reads,
+                            check_legacy_head,
+                        ),
                         self.claims.blobs.try_observe_slot_speculative(
                             id,
                             spec_ordinal,
@@ -672,7 +714,11 @@ impl SlotRuntime {
                 } else {
                     let raw = self
                         .claims
-                        .read_current_control(id, self.overlap_control_reads)
+                        .read_current_control_with_legacy_head(
+                            id,
+                            self.overlap_control_reads,
+                            check_legacy_head,
+                        )
                         .await?;
                     (raw, None)
                 };
@@ -728,6 +774,7 @@ impl SlotRuntime {
         let closed = loaded.state.resource_retirement.is_some();
         let result = loaded.state.snapshot(id);
         if closed {
+            self.invalidate_published_base(id);
             self.clear_idle_closed_runtime(id).await;
         }
         result

@@ -332,29 +332,43 @@ impl SlotClaims {
         id: &IndexId,
         overlap: bool,
     ) -> Result<Versioned> {
-        let head = publication_phase(
-            PublicationStage::LegacyHeadCheck,
-            self.reject_legacy_head(id),
-        );
+        self.read_current_control_with_legacy_head(id, overlap, true)
+            .await
+    }
+
+    pub(crate) async fn read_current_control_with_legacy_head(
+        &self,
+        id: &IndexId,
+        overlap: bool,
+        check_legacy_head: bool,
+    ) -> Result<Versioned> {
         let control = || {
             publication_phase(
                 PublicationStage::CurrentControlRead,
                 self.state.read(id, CONTROL),
             )
         };
-        let observed = if overlap {
-            // A failed compatibility check takes precedence and cancels the speculative read.
-            let ((), result) = tokio::try_join!(biased; head, async { Ok(control().await) })?;
-            match result {
-                Err(s3v_objstore::Error::Capacity(reason))
-                    if reason == "object coordination operations" =>
-                {
-                    control().await
+        let observed = if check_legacy_head {
+            let head = publication_phase(
+                PublicationStage::LegacyHeadCheck,
+                self.reject_legacy_head(id),
+            );
+            if overlap {
+                // A failed compatibility check takes precedence and cancels the speculative read.
+                let ((), result) = tokio::try_join!(biased; head, async { Ok(control().await) })?;
+                match result {
+                    Err(s3v_objstore::Error::Capacity(reason))
+                        if reason == "object coordination operations" =>
+                    {
+                        control().await
+                    }
+                    other => other,
                 }
-                other => other,
+            } else {
+                head.await?;
+                control().await
             }
         } else {
-            head.await?;
             control().await
         };
         observed?.ok_or(CommitError::NotFound)

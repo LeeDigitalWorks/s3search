@@ -26,9 +26,21 @@ fn lookup_shard_doc<'a>(
     maps: &'a [Arc<BTreeMap<String, VersionedDocument>>],
     key: &str,
 ) -> Option<&'a VersionedDocument> {
+    if maps.len() == 1 {
+        return maps[0].get(key);
+    }
     maps.iter()
         .filter_map(|map| map.get(key))
         .max_by_key(|doc| doc.sequence)
+}
+
+#[inline]
+fn should_use_global_rerank(
+    unfiltered: bool,
+    target_len: usize,
+    max_coordinated_shards: usize,
+) -> bool {
+    unfiltered && target_len > 2 && target_len <= max_coordinated_shards
 }
 
 pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 64;
@@ -269,8 +281,9 @@ async fn probe_vector_shards(
     u64,
 )> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
-    let fanout = shard_engine_op_fanout(engine).min(shard_cpu_fanout(engine));
-    let results = if filter.is_none() && targets.len() > 2 && targets.len() <= fanout {
+    let op_fanout = shard_engine_op_fanout(engine);
+    let fanout = op_fanout.min(shard_cpu_fanout(engine));
+    let results = if should_use_global_rerank(filter.is_none(), targets.len(), op_fanout) {
         let (global_rerank_budget, per_shard_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);
         let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
@@ -617,30 +630,6 @@ pub(super) async fn select_sharded_query_snapshots(
     Ok((snapshots, max_age_ms))
 }
 
-pub(super) async fn check_sharded_open_for(
-    engine: &Engine,
-    record: &IndexRecord,
-    allowed_shards: Option<&[usize]>,
-) -> Result<()> {
-    let shards = record.effective_shards();
-    let targets: Vec<IndexId> = shard_target_indices(shards.len(), allowed_shards)
-        .into_iter()
-        .map(|idx| shards[idx].clone())
-        .collect();
-    let mut stream = futures::stream::iter(
-        targets
-            .into_iter()
-            .map(|shard_id| async move { engine.check_index_open(&shard_id).await }),
-    )
-    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
-    while stream.try_next().await?.is_some() {}
-    Ok(())
-}
-
-pub(super) async fn check_sharded_open(engine: &Engine, record: &IndexRecord) -> Result<()> {
-    check_sharded_open_for(engine, record, None).await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_snapshots(
     engine: &Engine,
@@ -655,16 +644,47 @@ async fn probe_vector_snapshots(
 )> {
     let target_len = targets.len();
     let fanout = shard_cpu_fanout(engine);
-    let results = if filter.is_none() && target_len > 2 && target_len <= fanout {
-        let (global_rerank_budget, per_shard_gather) =
-            global_rerank_limits(engine.compact_rerank(), top_k);
-        let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
-            target_len,
-            global_rerank_budget,
-        ));
-        futures::future::try_join_all(targets.into_iter().enumerate().map(
-            |(slot, (shard_id, cut))| {
-                let coordinator = Arc::clone(&coordinator);
+    let results =
+        if should_use_global_rerank(filter.is_none(), target_len, SHARD_FANOUT_CONCURRENCY) {
+            let (global_rerank_budget, per_shard_gather) =
+                global_rerank_limits(engine.compact_rerank(), top_k);
+            let coordinator = Arc::new(s3v_query::snapshot::GlobalRerankCoordinator::new(
+                target_len,
+                global_rerank_budget,
+            ));
+            futures::future::try_join_all(targets.into_iter().enumerate().map(
+                |(slot, (shard_id, cut))| {
+                    let coordinator = Arc::clone(&coordinator);
+                    async move {
+                        let mut stage = VectorReadStage::default();
+                        let query_fut = engine
+                            .query_vector_documents_on_snapshot(
+                                &shard_id, cut, vector, top_k, filter, &mut stage,
+                            )
+                            .boxed();
+                        let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
+                            per_shard_gather,
+                            s3v_query::snapshot::with_global_rerank_shard(
+                                coordinator,
+                                slot,
+                                query_fut,
+                            ),
+                        )
+                        .await?;
+                        Ok::<_, Error>((result.hits, records))
+                    }
+                    .boxed()
+                },
+            ))
+            .boxed()
+            .await?
+        } else {
+            let per_shard_rerank = if filter.is_none() {
+                sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
+            } else {
+                None
+            };
+            futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
                 async move {
                     let mut stage = VectorReadStage::default();
                     let query_fut = engine
@@ -672,47 +692,22 @@ async fn probe_vector_snapshots(
                             &shard_id, cut, vector, top_k, filter, &mut stage,
                         )
                         .boxed();
-                    let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
-                        per_shard_gather,
-                        s3v_query::snapshot::with_global_rerank_shard(coordinator, slot, query_fut),
-                    )
-                    .await?;
+                    let (result, records) = match per_shard_rerank {
+                        Some(rerank) => {
+                            s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut)
+                                .await?
+                        }
+                        None => query_fut.await?,
+                    };
                     Ok::<_, Error>((result.hits, records))
                 }
                 .boxed()
-            },
-        ))
-        .boxed()
-        .await?
-    } else {
-        let per_shard_rerank = if filter.is_none() {
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
-        } else {
-            None
-        };
-        futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
-            async move {
-                let mut stage = VectorReadStage::default();
-                let query_fut = engine
-                    .query_vector_documents_on_snapshot(
-                        &shard_id, cut, vector, top_k, filter, &mut stage,
-                    )
-                    .boxed();
-                let (result, records) = match per_shard_rerank {
-                    Some(rerank) => {
-                        s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
-                    }
-                    None => query_fut.await?,
-                };
-                Ok::<_, Error>((result.hits, records))
-            }
+            }))
+            .buffer_unordered(fanout)
+            .try_collect::<Vec<_>>()
             .boxed()
-        }))
-        .buffer_unordered(fanout)
-        .try_collect::<Vec<_>>()
-        .boxed()
-        .await?
-    };
+            .await?
+        };
 
     let mut all_hits = Vec::new();
     let mut shard_maps = Vec::with_capacity(target_len);
@@ -929,13 +924,8 @@ pub(super) async fn execute_native_query_sharded(
     let need_facets = !facet_fields.is_empty();
     let need_docs =
         request.include_vector || request.include_metadata || request.include_text || need_facets;
-    let shard_cuts: Vec<(IndexId, Snapshot)> = record
-        .effective_shards()
-        .iter()
-        .cloned()
-        .zip(snapshots.iter().cloned())
-        .collect();
-    let shard_len = shard_cuts.len();
+    let shards = record.effective_shards();
+    let shard_len = shards.len();
     let (hits, shard_maps, stats) = match request.mode {
         NativeQueryMode::Vector => {
             let vector = request
@@ -951,7 +941,7 @@ pub(super) async fn execute_native_query_sharded(
             let initial_indices = shard_target_indices(shard_len, routed_indices.as_deref());
             let targets: Vec<(IndexId, Snapshot)> = initial_indices
                 .into_iter()
-                .map(|idx| shard_cuts[idx].clone())
+                .map(|idx| (shards[idx].clone(), snapshots[idx].clone()))
                 .collect();
             let (merged_hits, shard_maps, scanned_vectors) =
                 s3v_query::snapshot::with_skip_matched_records(
@@ -979,7 +969,7 @@ pub(super) async fn execute_native_query_sharded(
                                 if !remaining.is_empty() {
                                     let extra_targets: Vec<(IndexId, Snapshot)> = remaining
                                         .into_iter()
-                                        .map(|idx| shard_cuts[idx].clone())
+                                        .map(|idx| (shards[idx].clone(), snapshots[idx].clone()))
                                         .collect();
                                     let (extra_hits, extra_maps, extra_scanned) =
                                         probe_vector_snapshots(
@@ -1019,7 +1009,8 @@ pub(super) async fn execute_native_query_sharded(
             {
                 let _ = (
                     shard_len,
-                    &shard_cuts,
+                    shards,
+                    snapshots,
                     &text_fields,
                     &facet_fields,
                     need_docs,
@@ -1036,24 +1027,28 @@ pub(super) async fn execute_native_query_sharded(
                     .expect("validated lexical query input");
                 let text_fields_ref = text_fields.as_ref();
                 let mut stream =
-                    futures::stream::iter(shard_cuts.into_iter().map(|(shard_id, cut)| {
-                        let filter = request.filter.as_ref();
-                        async move {
-                            let cursor = cut.cursor;
-                            let (result, shard_docs) = engine
-                                .lexical_snapshot_observed(
-                                    &shard_id,
-                                    cut,
-                                    text_query,
-                                    request.top_k,
-                                    filter,
-                                    text_fields_ref,
-                                    need_docs,
-                                )
-                                .await?;
-                            Ok::<_, Error>((cursor, result.hits, shard_docs))
-                        }
-                    }))
+                    futures::stream::iter(
+                        shards.iter().cloned().zip(snapshots.iter().cloned()).map(
+                            |(shard_id, cut)| {
+                                let filter = request.filter.as_ref();
+                                async move {
+                                    let cursor = cut.cursor;
+                                    let (result, shard_docs) = engine
+                                        .lexical_snapshot_observed(
+                                            &shard_id,
+                                            cut,
+                                            text_query,
+                                            request.top_k,
+                                            filter,
+                                            text_fields_ref,
+                                            need_docs,
+                                        )
+                                        .await?;
+                                    Ok::<_, Error>((cursor, result.hits, shard_docs))
+                                }
+                            },
+                        ),
+                    )
                     .buffer_unordered(shard_cpu_fanout(engine));
 
                 let mut per_shard = Vec::with_capacity(shard_len);
@@ -1124,7 +1119,8 @@ pub(super) async fn execute_native_query_sharded(
             {
                 let _ = (
                     shard_len,
-                    &shard_cuts,
+                    shards,
+                    snapshots,
                     &text_fields,
                     &facet_fields,
                     need_docs,
@@ -1160,7 +1156,8 @@ pub(super) async fn execute_native_query_sharded(
                             Arc::clone(&prepared),
                             async {
                                 let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
-                                    let (shard_id, cut_lex) = shard_cuts[idx].clone();
+                                    let shard_id = shards[idx].clone();
+                                    let cut_lex = snapshots[idx].clone();
                                     let cut_vec = cut_lex.clone();
                                     let shard_id_vec = shard_id.clone();
                                     let filter = request.filter.as_ref();
@@ -1245,7 +1242,9 @@ pub(super) async fn execute_native_query_sharded(
                                     if !remaining.is_empty() {
                                         let extra_targets: Vec<(IndexId, Snapshot)> = remaining
                                             .into_iter()
-                                            .map(|idx| shard_cuts[idx].clone())
+                                            .map(|idx| {
+                                                (shards[idx].clone(), snapshots[idx].clone())
+                                            })
                                             .collect();
                                         let (extra_hits, extra_maps, _) = probe_vector_snapshots(
                                             engine,
@@ -1623,5 +1622,19 @@ mod tests {
         assert_eq!(global_rerank_limits(Some(64), 10), (128, 64));
         assert_eq!(global_rerank_limits(Some(128), 10), (256, 128));
         assert_eq!(global_rerank_limits(None, 50), (200, 100));
+        // Unfiltered sharded probes up to SHARD_FANOUT_CONCURRENCY (64) stay on GlobalRerankCoordinator
+        // even when engine.cpu_tasks() defaults to 16.
+        assert!(should_use_global_rerank(true, 17, SHARD_FANOUT_CONCURRENCY));
+        assert!(should_use_global_rerank(true, 64, SHARD_FANOUT_CONCURRENCY));
+        assert!(!should_use_global_rerank(
+            true,
+            65,
+            SHARD_FANOUT_CONCURRENCY
+        ));
+        assert!(!should_use_global_rerank(
+            false,
+            16,
+            SHARD_FANOUT_CONCURRENCY
+        ));
     }
 }

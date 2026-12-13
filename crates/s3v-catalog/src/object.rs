@@ -22,6 +22,11 @@ const ACTIVATE_SHARD_CONCURRENCY: usize = 32;
 // per tenant (accommodating multiple 512-shard indexes), alongside a strict
 // conditional payload ceiling of `MAX_BATCH_BYTES - 16` in `ObjectCatalog::change`.
 const MAX_TENANT_RESOURCES: usize = 4096;
+const MAX_RETAINED_RETIRED_RECEIPTS: usize = 64;
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Forward the dynamic application cipher without changing key or mode binding.
 /// ConditionalState never requires inspection through this supplied instance.
@@ -114,6 +119,10 @@ enum IndexPhase {
 struct DeletedIndex {
     record: IndexRecord,
     cleanup_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    secondary_shard: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    retired_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,8 +166,32 @@ impl CatalogState {
                 .sum::<usize>()
     }
 
-    fn require_capacity(&self) -> CatalogResult<()> {
-        if self.resource_count() >= MAX_TENANT_RESOURCES {
+    fn compact_retired_receipts(&mut self, max_drained: usize) {
+        let drained_count = self
+            .deleted_indexes
+            .values()
+            .filter(|entry| !entry.cleanup_pending)
+            .count();
+        if drained_count <= max_drained {
+            return;
+        }
+        let mut drained: Vec<(u64, String)> = self
+            .deleted_indexes
+            .iter()
+            .filter(|(_, entry)| !entry.cleanup_pending)
+            .map(|(id, entry)| (entry.retired_revision, id.clone()))
+            .collect();
+        drained.sort();
+        for (_, id) in drained.into_iter().take(drained_count - max_drained) {
+            self.deleted_indexes.remove(&id);
+        }
+    }
+
+    fn require_capacity(&mut self, additional: usize) -> CatalogResult<()> {
+        if self.resource_count().saturating_add(additional) > MAX_TENANT_RESOURCES {
+            self.compact_retired_receipts(0);
+        }
+        if self.resource_count().saturating_add(additional) > MAX_TENANT_RESOURCES {
             return Err(CatalogError::Capacity);
         }
         Ok(())
@@ -372,7 +405,7 @@ impl ObjectCatalog {
             }
         }
         for deleted in state.deleted_indexes.values() {
-            if !deleted.record.shard_buckets.is_empty() {
+            if deleted.cleanup_pending && !deleted.record.shard_buckets.is_empty() {
                 observer(&deleted.record);
             }
         }
@@ -601,13 +634,7 @@ impl ObjectCatalog {
                     }
                     return Ok(Change::Unchanged((existing.record.clone(), existing.phase)));
                 }
-                if effective_shards == 1 {
-                    state.require_capacity()?;
-                } else if state.resource_count().saturating_add(effective_shards)
-                    > MAX_TENANT_RESOURCES
-                {
-                    return Err(CatalogError::Capacity);
-                }
+                state.require_capacity(effective_shards)?;
                 let b = state.buckets.get_mut(bucket).ok_or(CatalogError::Corrupt)?;
                 if b.indexes.len() >= MAX_CATALOG_ITEMS {
                     return Err(CatalogError::Capacity);
@@ -804,7 +831,7 @@ impl Catalog for ObjectCatalog {
             if let Some(prior) = state.buckets.get(name) {
                 return Ok(Change::Unchanged(prior.record.clone()));
             }
-            state.require_capacity()?;
+            state.require_capacity(1)?;
             if state.buckets.len() >= MAX_CATALOG_ITEMS {
                 return Err(CatalogError::Capacity);
             }
@@ -1235,6 +1262,8 @@ impl Catalog for ObjectCatalog {
                     DeletedIndex {
                         record: shard_record,
                         cleanup_pending: true,
+                        secondary_shard: shard_pos > 0,
+                        retired_revision: 0,
                     },
                 );
             }
@@ -1283,14 +1312,19 @@ impl Catalog for ObjectCatalog {
             .map_err(metadata_error)?;
         check_drained(&view)?;
         self.change(tenant, |state| {
-            let deleted = state
-                .deleted_indexes
-                .get_mut(&expected.index)
-                .ok_or(CatalogError::Corrupt)?;
+            let Some(deleted) = state.deleted_indexes.get_mut(&expected.index) else {
+                return Err(CatalogError::Corrupt);
+            };
             if !deleted.cleanup_pending {
                 return Ok(Change::Unchanged(()));
             }
-            deleted.cleanup_pending = false;
+            if deleted.secondary_shard {
+                state.deleted_indexes.remove(&expected.index);
+            } else {
+                deleted.cleanup_pending = false;
+                deleted.retired_revision = next_revision(state.revision)?;
+                state.compact_retired_receipts(MAX_RETAINED_RETIRED_RECEIPTS);
+            }
             Ok(Change::Store(()))
         })
         .await
@@ -2531,5 +2565,72 @@ mod tests {
             catalog.get_bucket("tenant-rb", "only-in-write").await,
             Err(CatalogError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn sharded_512_retirement_prunes_secondary_shards_and_preserves_primary_idempotency() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "cat512", None).unwrap());
+        let pool_16: Vec<String> = (0..16).map(|i| format!("b-{i}")).collect();
+        let catalog = ObjectCatalog::new(backend, "cat512", None, metadata.clone())
+            .unwrap()
+            .with_bucket_pool(pool_16);
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let tenant = "tenant-512";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+        let created = catalog
+            .create_sharded_index(tenant, "bucket", "idx-512", &schema, Vec::new(), 512)
+            .await
+            .unwrap();
+        assert_eq!(created.effective_shards().len(), 512);
+        assert_eq!(created.shard_buckets.len(), 512);
+
+        for shard_id in created.effective_shards() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+        catalog
+            .guarded_delete_index(tenant, "bucket", "idx-512", &created.id)
+            .await
+            .unwrap();
+
+        let state_before = catalog.read(tenant).await.unwrap();
+        assert_eq!(state_before.deleted_indexes.len(), 512);
+
+        for shard_id in created.effective_shards() {
+            catalog
+                .complete_index_retirement(tenant, shard_id)
+                .await
+                .unwrap();
+        }
+
+        let state_after = catalog.read(tenant).await.unwrap();
+        assert_eq!(
+            state_after.deleted_indexes.len(),
+            1,
+            "511 drained secondary shard receipts must be pruned"
+        );
+        assert!(state_after.deleted_indexes.contains_key(&created.id.index));
+        // Primary receipt remains idempotent for repeated delete/retirement completion.
+        catalog
+            .complete_index_retirement(tenant, &created.id)
+            .await
+            .unwrap();
+        catalog
+            .guarded_delete_index(tenant, "bucket", "idx-512", &created.id)
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .list_retired_indexes(tenant, ListRequest::default())
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
     }
 }

@@ -126,7 +126,7 @@ pub struct TenantStorage {
     bucket_opener: Arc<dyn BucketStoreOpener>,
     wal_settings: Option<WalMetadataSettings>,
     tenant_pools: Arc<RwLock<HashMap<String, Vec<String>>>>,
-    pinned_placements: Mutex<HashMap<String, HashMap<String, String>>>,
+    pinned_placements: std::sync::RwLock<HashMap<String, HashMap<String, String>>>,
 }
 
 impl TenantStorage {
@@ -153,7 +153,7 @@ impl TenantStorage {
             bucket_opener: Arc::new(StaticCredentialsOpener::new_default()),
             wal_settings: None,
             tenant_pools: Arc::new(RwLock::new(HashMap::new())),
-            pinned_placements: Mutex::new(HashMap::new()),
+            pinned_placements: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -234,15 +234,32 @@ impl TenantStorage {
     }
 
     pub(super) fn register_index_placement(&self, record: &crate::catalog::IndexRecord) {
-        let assignments = record.shard_bucket_assignments();
-        if assignments.is_empty() {
+        let shards = record.effective_shards();
+        if record.shard_buckets.len() != shards.len() || shards.is_empty() {
             return;
         }
-        {
-            let mut pinned = self.pinned_placements.lock().unwrap();
+        let needs_update = {
+            let pinned = self.pinned_placements.read().unwrap();
+            match pinned.get(&record.id.tenant) {
+                Some(existing) => {
+                    shards
+                        .iter()
+                        .zip(record.shard_buckets.iter())
+                        .any(|(shard_id, bucket)| {
+                            existing.get(&shard_id.index).map(String::as_str)
+                                != Some(bucket.as_str())
+                        })
+                }
+                None => true,
+            }
+        };
+        if needs_update {
+            let mut pinned = self.pinned_placements.write().unwrap();
             let entry = pinned.entry(record.id.tenant.clone()).or_default();
-            for &(shard_id, bucket) in &assignments {
-                entry.insert(shard_id.index.clone(), bucket.to_owned());
+            for (shard_id, bucket) in shards.iter().zip(record.shard_buckets.iter()) {
+                if entry.get(&shard_id.index).map(String::as_str) != Some(bucket.as_str()) {
+                    entry.insert(shard_id.index.clone(), bucket.clone());
+                }
             }
         }
         if let Some(client) = self.cached(&record.id.tenant)
@@ -524,7 +541,7 @@ impl TenantStorage {
                     let placement = crate::storage::striped::StripedPlacement::new(buckets.clone());
                     if let Some(pinned) = self
                         .pinned_placements
-                        .lock()
+                        .read()
                         .unwrap()
                         .get(&a.tenant)
                         .cloned()

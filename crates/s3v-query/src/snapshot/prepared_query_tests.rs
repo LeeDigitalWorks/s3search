@@ -1564,3 +1564,23 @@ async fn compact_search_partial_ranking_expands_past_probes_on_empty_clusters_wi
         vec!["k-c1", "k-c2", "k-c3"]
     );
 }
+
+#[test]
+fn prepared_vector_query_caches_f32_unit_coordinates_and_norm_state() {
+    let cosine = PreparedVectorQuery::new(Metric::Cosine, 4, &[3.0, 4.0, 0.0, 0.0]);
+    assert!(cosine.is_valid_query());
+    assert!((cosine.query_norm().unwrap() - 5.0).abs() < 1e-12);
+    let f32s = cosine.coordinates_f32().unwrap();
+    assert!((f32s[0] - 0.6).abs() < 1e-6);
+    assert!((f32s[1] - 0.8).abs() < 1e-6);
+
+    let zero_cosine = PreparedVectorQuery::new(Metric::Cosine, 4, &[0.0, 0.0, 0.0, 0.0]);
+    assert!(!zero_cosine.is_valid_query());
+    assert!(zero_cosine.coordinates_f32().is_none());
+    assert!(zero_cosine.query_norm().is_none());
+
+    let euclid = PreparedVectorQuery::new(Metric::Euclidean, 3, &[1.5, -2.0, 4.0]);
+    assert!(euclid.is_valid_query());
+    assert!(euclid.query_norm().is_none());
+    assert_eq!(euclid.coordinates_f32().unwrap(), &[1.5, -2.0, 4.0]);
+}

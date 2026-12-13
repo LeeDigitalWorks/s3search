@@ -545,6 +545,75 @@ pub fn decode(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<Pa
     })
 }
 
+#[doc(hidden)]
+pub enum PreparedRaBitQTables<const BITS: usize> {
+    BitPlane(rabitq::BitPlaneTables<BITS>),
+    NibbleF32(rabitq::NibbleTablesF32),
+    FallbackF64(rabitq::NibbleTables),
+}
+
+impl<const BITS: usize> PreparedRaBitQTables<BITS> {
+    /// Prebuilds RaBitQ scoring tables once per cluster from pre-rotated query and center vectors.
+    pub fn from_rotated_diff(
+        dimension: usize,
+        q_rot: &[f64],
+        c_rot: &[f64],
+    ) -> Result<Option<Self>> {
+        let Some(padded_dim) = dimension.checked_next_power_of_two() else {
+            return Ok(None);
+        };
+        if padded_dim == 0 || q_rot.len() != padded_dim || c_rot.len() != padded_dim {
+            return Ok(None);
+        }
+        Self::from_rotated_pair(padded_dim, Some((q_rot, c_rot)), None)
+    }
+
+    fn from_rotated_pair(
+        padded_dim: usize,
+        pair: Option<(&[f64], &[f64])>,
+        rotated: Option<&[f64]>,
+    ) -> Result<Option<Self>> {
+        let use_bitplanes = BITS > 0 && padded_dim >= 256;
+        if let Some((qr, cr)) = pair {
+            if use_bitplanes {
+                return Ok(Some(
+                    match rabitq::BitPlaneTables::<BITS>::from_rotated_diff(qr, cr)? {
+                        Some(bp) => Self::BitPlane(bp),
+                        None => {
+                            let diff: Vec<f64> = qr.iter().zip(cr).map(|(&q, &c)| q - c).collect();
+                            Self::FallbackF64(rabitq::NibbleTables::from_rotated(&diff)?)
+                        }
+                    },
+                ));
+            }
+            return Ok(Some(
+                match rabitq::NibbleTablesF32::from_rotated_diff(qr, cr)? {
+                    Some(t) => Self::NibbleF32(t),
+                    None => {
+                        let diff: Vec<f64> = qr.iter().zip(cr).map(|(&q, &c)| q - c).collect();
+                        Self::FallbackF64(rabitq::NibbleTables::from_rotated(&diff)?)
+                    }
+                },
+            ));
+        }
+        let Some(rot) = rotated else {
+            return Ok(None);
+        };
+        if use_bitplanes {
+            return Ok(Some(
+                match rabitq::BitPlaneTables::<BITS>::from_rotated(rot)? {
+                    Some(bp) => Self::BitPlane(bp),
+                    None => Self::FallbackF64(rabitq::NibbleTables::from_rotated(rot)?),
+                },
+            ));
+        }
+        Ok(Some(match rabitq::NibbleTablesF32::from_rotated(rot)? {
+            Some(t) => Self::NibbleF32(t),
+            None => Self::FallbackF64(rabitq::NibbleTables::from_rotated(rot)?),
+        }))
+    }
+}
+
 /// Pre-decoded and pre-validated immutable compact candidate page for warm cache reuse.
 /// Eliminates per-query wire decoding, key validation, and per-row floating-point division.
 pub struct OwnedPage {
@@ -945,6 +1014,45 @@ impl OwnedPage {
         precomputed_q_rel_norm_sq: Option<f64>,
         cutoff: &mut f64,
         has_changed: bool,
+        is_changed: F,
+        visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u64, &str, f64, &mut f64),
+    {
+        self.score_with_threshold_prepared_with_tables::<RABITQ_BITS, F, V>(
+            center,
+            metric,
+            query,
+            None,
+            q_rot,
+            c_rot,
+            precomputed_q_rel_norm_sq,
+            None,
+            cutoff,
+            has_changed,
+            is_changed,
+            visit,
+        )
+    }
+
+    /// Variant of [`Self::score_with_threshold_prepared`] accepting pre-validated query norm state
+    /// (`Some(Some(norm))` for Cosine, `Some(None)` for Euclidean) and prebuilt cluster RaBitQ tables.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_with_threshold_prepared_with_tables<const RABITQ_BITS: usize, F, V>(
+        &self,
+        center: Option<&[f64]>,
+        metric: Metric,
+        query: &[f32],
+        prevalidated_query_norm: Option<Option<f64>>,
+        q_rot: Option<&[f64]>,
+        c_rot: Option<&[f64]>,
+        precomputed_q_rel_norm_sq: Option<f64>,
+        precomputed_tables: Option<&PreparedRaBitQTables<RABITQ_BITS>>,
+        cutoff: &mut f64,
+        has_changed: bool,
         mut is_changed: F,
         mut visit: V,
     ) -> Result<bool>
@@ -964,21 +1072,31 @@ impl OwnedPage {
         if let Some(center) = center {
             validate_center(center, self.dimension)?;
         }
-        if query.len() != self.dimension || query.iter().any(|v| !v.is_finite()) {
+        if query.len() != self.dimension {
             return Err(Error::Invalid(
                 "invalid compact candidate query vector".into(),
             ));
         }
-        let query_norm = if metric == Metric::Cosine {
-            let norm = l2_norm(query);
-            if !norm.is_finite() || norm <= 0.0 {
-                return Err(Error::Invalid(
-                    "invalid compact candidate query vector".into(),
-                ));
+        let query_norm = match prevalidated_query_norm {
+            Some(norm) => norm,
+            None => {
+                if query.iter().any(|v| !v.is_finite()) {
+                    return Err(Error::Invalid(
+                        "invalid compact candidate query vector".into(),
+                    ));
+                }
+                if metric == Metric::Cosine {
+                    let norm = l2_norm(query);
+                    if !norm.is_finite() || norm <= 0.0 {
+                        return Err(Error::Invalid(
+                            "invalid compact candidate query vector".into(),
+                        ));
+                    }
+                    Some(norm)
+                } else {
+                    None
+                }
             }
-            Some(norm)
-        } else {
-            None
         };
 
         let count = self.pages.len();
@@ -1121,13 +1239,10 @@ impl OwnedPage {
                     .zip(c_rot)
                     .filter(|(q, c)| q.len() == padded_dim && c.len() == padded_dim);
                 let q_norm_sq: f64;
-                enum FastRaBitQ<const BITS: usize> {
-                    BitPlane(rabitq::BitPlaneTables<BITS>),
-                    NibbleF32(rabitq::NibbleTablesF32),
-                    FallbackF64(Vec<f64>),
-                }
-                let use_bitplanes = RABITQ_BITS > 0 && padded_dim >= 256;
-                let kernel: FastRaBitQ<RABITQ_BITS> = if let Some((qr, cr)) = prepared {
+                let owned_tables: Option<PreparedRaBitQTables<RABITQ_BITS>>;
+                let kernel: &PreparedRaBitQTables<RABITQ_BITS> = if let Some(tables) =
+                    precomputed_tables
+                {
                     q_norm_sq = match precomputed_q_rel_norm_sq {
                         Some(norm_sq) if norm_sq.is_finite() => norm_sq,
                         _ => {
@@ -1141,21 +1256,26 @@ impl OwnedPage {
                                 .sum()
                         }
                     };
-                    if !use_bitplanes {
-                        match rabitq::NibbleTablesF32::from_rotated_diff(qr, cr)? {
-                            Some(t) => FastRaBitQ::NibbleF32(t),
-                            None => FastRaBitQ::FallbackF64(
-                                qr.iter().zip(cr).map(|(&q, &c)| q - c).collect(),
-                            ),
+                    tables
+                } else if let Some((qr, cr)) = prepared {
+                    q_norm_sq = match precomputed_q_rel_norm_sq {
+                        Some(norm_sq) if norm_sq.is_finite() => norm_sq,
+                        _ => {
+                            let center = center.ok_or_else(|| {
+                                Error::Invalid(
+                                    "RaBitQ scoring requires center or precomputed distance".into(),
+                                )
+                            })?;
+                            residual_with_norm(query, center, query_norm)
+                                .map(|v| v * v)
+                                .sum()
                         }
-                    } else {
-                        match rabitq::BitPlaneTables::<RABITQ_BITS>::from_rotated_diff(qr, cr)? {
-                            Some(bp) => FastRaBitQ::BitPlane(bp),
-                            None => FastRaBitQ::FallbackF64(
-                                qr.iter().zip(cr).map(|(&q, &c)| q - c).collect(),
-                            ),
-                        }
-                    }
+                    };
+                    owned_tables =
+                        PreparedRaBitQTables::from_rotated_pair(padded_dim, Some((qr, cr)), None)?;
+                    owned_tables
+                        .as_ref()
+                        .ok_or_else(|| Error::Invalid("invalid RaBitQ rotated dimensions".into()))?
                 } else {
                     let center = center.ok_or_else(|| {
                         Error::Invalid("RaBitQ scoring requires cluster center".into())
@@ -1165,22 +1285,17 @@ impl OwnedPage {
                         .filter(|v| v.is_finite())
                         .unwrap_or_else(|| relative.iter().map(|v| v * v).sum());
                     let rotated = rabitq::rotate(self.dimension, &relative)?;
-                    if !use_bitplanes {
-                        match rabitq::NibbleTablesF32::from_rotated(&rotated)? {
-                            Some(t) => FastRaBitQ::NibbleF32(t),
-                            None => FastRaBitQ::FallbackF64(rotated),
-                        }
-                    } else {
-                        match rabitq::BitPlaneTables::<RABITQ_BITS>::from_rotated(&rotated)? {
-                            Some(bp) => FastRaBitQ::BitPlane(bp),
-                            None => FastRaBitQ::FallbackF64(rotated),
-                        }
-                    }
+                    owned_tables =
+                        PreparedRaBitQTables::from_rotated_pair(padded_dim, None, Some(&rotated))?;
+                    owned_tables
+                        .as_ref()
+                        .ok_or_else(|| Error::Invalid("invalid RaBitQ rotated dimensions".into()))?
                 };
 
                 let stride = self.word_stride;
                 match kernel {
-                    FastRaBitQ::BitPlane(tables) => {
+                    PreparedRaBitQTables::BitPlane(tables) => {
+                        let split = RABITQ_BITS / 2;
                         let code_rows = &self.codes_u64[..count * stride];
                         let popcnts = &self.row_popcnt[..count];
                         let norm_sqs = &self.row_norm_sq[..count];
@@ -1192,34 +1307,134 @@ impl OwnedPage {
                             let (c0, rest) = batch.split_at(stride);
                             let (c1, rest) = rest.split_at(stride);
                             let (c2, c3) = rest.split_at(stride);
-                            let dots = tables.sign_dot_4(
-                                c0,
-                                c1,
-                                c2,
-                                c3,
-                                [popcnts[i], popcnts[i + 1], popcnts[i + 2], popcnts[i + 3]],
-                            );
-                            for (lane, &dot) in dots.iter().enumerate() {
-                                let idx = i + lane;
-                                let distance =
-                                    norm_sqs[idx] + q_norm_sq + neg_two_scales[idx] * dot;
-                                if !distance.is_finite() {
-                                    return Err(corrupt("invalid compact candidate score"));
+                            let active_cutoff = *cutoff;
+                            if split > 0 && active_cutoff.is_finite() {
+                                let top_ips = tables.ip_range_4(c0, c1, c2, c3, split, RABITQ_BITS);
+                                let mut lane_survives = [false; 4];
+                                let mut surviving = 0usize;
+                                for (lane, &top_ip) in top_ips.iter().enumerate() {
+                                    let idx = i + lane;
+                                    let nts = neg_two_scales[idx];
+                                    let pop = popcnts[idx];
+                                    let bound_ip = if nts <= 0.0 {
+                                        top_ip + tables.max_low_ip_for_row(split, pop)
+                                    } else {
+                                        top_ip
+                                    };
+                                    let dot_bound = tables.dot_from_ip(pop, bound_ip);
+                                    let dist_lb = norm_sqs[idx] + q_norm_sq + nts * dot_bound;
+                                    let ulp_slack = (norm_sqs[idx].abs()
+                                        + q_norm_sq.abs()
+                                        + (nts * dot_bound).abs())
+                                        * 1e-12
+                                        + 1e-12;
+                                    if dist_lb.is_finite()
+                                        && dist_lb.max(0.0) - ulp_slack > active_cutoff
+                                    {
+                                        if !eligible
+                                            && has_changed
+                                            && !is_changed(self.row_key(idx))
+                                        {
+                                            eligible = true;
+                                        }
+                                    } else {
+                                        lane_survives[lane] = true;
+                                        surviving += 1;
+                                    }
                                 }
-                                emit_row(
-                                    idx,
-                                    distance.max(0.0),
-                                    cutoff,
-                                    &mut eligible,
-                                    &mut is_changed,
-                                    &mut visit,
+                                if surviving > 0 {
+                                    let slices = [c0, c1, c2, c3];
+                                    let low_ips = if surviving >= 3 {
+                                        tables.ip_range_4(c0, c1, c2, c3, 0, split)
+                                    } else {
+                                        [0; 4]
+                                    };
+                                    for lane in 0..4 {
+                                        if !lane_survives[lane] {
+                                            continue;
+                                        }
+                                        let idx = i + lane;
+                                        let low_ip = if surviving >= 3 {
+                                            low_ips[lane]
+                                        } else {
+                                            tables.ip_range(slices[lane], 0, split)
+                                        };
+                                        let dot = tables
+                                            .dot_from_ip(popcnts[idx], top_ips[lane] + low_ip);
+                                        let distance =
+                                            norm_sqs[idx] + q_norm_sq + neg_two_scales[idx] * dot;
+                                        if !distance.is_finite() {
+                                            return Err(corrupt("invalid compact candidate score"));
+                                        }
+                                        emit_row(
+                                            idx,
+                                            distance.max(0.0),
+                                            cutoff,
+                                            &mut eligible,
+                                            &mut is_changed,
+                                            &mut visit,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let dots = tables.sign_dot_4(
+                                    c0,
+                                    c1,
+                                    c2,
+                                    c3,
+                                    [popcnts[i], popcnts[i + 1], popcnts[i + 2], popcnts[i + 3]],
                                 );
+                                for (lane, &dot) in dots.iter().enumerate() {
+                                    let idx = i + lane;
+                                    let distance =
+                                        norm_sqs[idx] + q_norm_sq + neg_two_scales[idx] * dot;
+                                    if !distance.is_finite() {
+                                        return Err(corrupt("invalid compact candidate score"));
+                                    }
+                                    emit_row(
+                                        idx,
+                                        distance.max(0.0),
+                                        cutoff,
+                                        &mut eligible,
+                                        &mut is_changed,
+                                        &mut visit,
+                                    );
+                                }
                             }
                             i += 4;
                         }
                         while i < count {
-                            let b0 = i * stride;
-                            let dot = tables.sign_dot(&code_rows[b0..b0 + stride], popcnts[i]);
+                            let code_row = &code_rows[i * stride..(i + 1) * stride];
+                            let active_cutoff = *cutoff;
+                            let dot = if split > 0 && active_cutoff.is_finite() {
+                                let top_ip = tables.ip_range(code_row, split, RABITQ_BITS);
+                                let nts = neg_two_scales[i];
+                                let pop = popcnts[i];
+                                let bound_ip = if nts <= 0.0 {
+                                    top_ip + tables.max_low_ip_for_row(split, pop)
+                                } else {
+                                    top_ip
+                                };
+                                let dot_bound = tables.dot_from_ip(pop, bound_ip);
+                                let dist_lb = norm_sqs[i] + q_norm_sq + nts * dot_bound;
+                                let ulp_slack =
+                                    (norm_sqs[i].abs() + q_norm_sq.abs() + (nts * dot_bound).abs())
+                                        * 1e-12
+                                        + 1e-12;
+                                if dist_lb.is_finite()
+                                    && dist_lb.max(0.0) - ulp_slack > active_cutoff
+                                {
+                                    if !eligible && has_changed && !is_changed(self.row_key(i)) {
+                                        eligible = true;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                let low_ip = tables.ip_range(code_row, 0, split);
+                                tables.dot_from_ip(pop, top_ip + low_ip)
+                            } else {
+                                tables.sign_dot(code_row, popcnts[i])
+                            };
                             let distance = norm_sqs[i] + q_norm_sq + neg_two_scales[i] * dot;
                             if !distance.is_finite() {
                                 return Err(corrupt("invalid compact candidate score"));
@@ -1235,7 +1450,7 @@ impl OwnedPage {
                             i += 1;
                         }
                     }
-                    FastRaBitQ::NibbleF32(tables) => {
+                    PreparedRaBitQTables::NibbleF32(tables) => {
                         let mut i = 0;
                         while i + 4 <= count {
                             let b0 = i * stride;
@@ -1295,8 +1510,7 @@ impl OwnedPage {
                             i += 1;
                         }
                     }
-                    FastRaBitQ::FallbackF64(rotated) => {
-                        let tables_f64 = rabitq::NibbleTables::from_rotated(&rotated)?;
+                    PreparedRaBitQTables::FallbackF64(tables_f64) => {
                         for i in 0..count {
                             let words = &self.codes_u64[i * stride..(i + 1) * stride];
                             let dot = tables_f64.sign_dot_u64(words)?;
@@ -2778,5 +2992,85 @@ mod tests {
     fn bit_plane_4_and_6_threshold_scoring_match_full_and_top_k_parity() {
         assert_bit_plane_threshold_and_top_k_parity::<4>();
         assert_bit_plane_threshold_and_top_k_parity::<6>();
+    }
+
+    #[test]
+    fn prepared_rabitq_tables_and_prevalidated_query_match_unprepared_parity() {
+        for metric in [Metric::Cosine, Metric::Euclidean] {
+            for dim in [128_usize, 384] {
+                let row_count = 37_usize;
+                let center: Vec<f64> = (0..dim).map(|i| ((i % 9) as f64 - 4.0) * 0.05).collect();
+                let mut docs = Vec::with_capacity(row_count);
+                for r in 0..row_count {
+                    let mut vec_vals = Vec::with_capacity(dim);
+                    for (i, &c) in center.iter().enumerate().take(dim) {
+                        let d = (((r * 13 + i * 7) % 23) as f32 - 11.0) * 0.04;
+                        vec_vals.push(c as f32 + d);
+                    }
+                    let mut doc = record(&format!("k-{r:03}"), vec_vals);
+                    doc.sequence = (r + 1) as u64;
+                    docs.push(doc);
+                }
+                let payload = encode_with_metric(
+                    Encoding::RaBitQ,
+                    metric,
+                    &center,
+                    dim,
+                    docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+                )
+                .unwrap();
+                let owned = decode_owned(&payload, Encoding::RaBitQ, dim).unwrap();
+                let query: Vec<f32> = (0..dim)
+                    .map(|i| center[i] as f32 + (((i * 5 + 3) % 19) as f32 - 9.0) * 0.02)
+                    .collect();
+                let q_coord = crate::centroids::coordinates(metric, &query);
+                let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
+                let c_rot = rabitq::rotate(dim, &center).unwrap();
+                let q_norm = (metric == Metric::Cosine).then(|| l2_norm(&query));
+                let q_rel_norm_sq: f64 = residual_with_norm(&query, &center, q_norm)
+                    .map(|v| v * v)
+                    .sum();
+                let tables = PreparedRaBitQTables::<4>::from_rotated_diff(dim, &q_rot, &c_rot)
+                    .unwrap()
+                    .unwrap();
+
+                let mut c_expected = f64::INFINITY;
+                let mut expected = Vec::new();
+                owned
+                    .score_with_threshold_prepared::<4, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        &mut c_expected,
+                        false,
+                        |_| false,
+                        |p, s, k, d, _| expected.push((p, s, k.to_string(), d)),
+                    )
+                    .unwrap();
+
+                let mut c_got = f64::INFINITY;
+                let mut got = Vec::new();
+                owned
+                    .score_with_threshold_prepared_with_tables::<4, _, _>(
+                        None,
+                        metric,
+                        &query,
+                        Some(q_norm),
+                        Some(&q_rot),
+                        Some(&c_rot),
+                        Some(q_rel_norm_sq),
+                        Some(&tables),
+                        &mut c_got,
+                        false,
+                        |_| false,
+                        |p, s, k, d, _| got.push((p, s, k.to_string(), d)),
+                    )
+                    .unwrap();
+                assert_eq!(got, expected);
+            }
+        }
     }
 }

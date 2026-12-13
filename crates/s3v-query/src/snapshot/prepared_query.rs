@@ -10,17 +10,51 @@ pub struct PreparedVectorQuery {
     dimension: usize,
     vector: Arc<[f32]>,
     coordinates: Arc<[f64]>,
+    coordinates_f32: Option<Arc<[f32]>>,
+    query_norm: Option<f64>,
+    valid_query: bool,
     q_rot: OnceLock<Option<Arc<[f64]>>>,
 }
 
 impl PreparedVectorQuery {
     /// Compute normalized/Euclidean coordinates once; RaBitQ rotation is deferred until needed.
     pub fn new(metric: Metric, dimension: usize, vector: &[f32]) -> Self {
+        let vector_arc: Arc<[f32]> = Arc::from(vector);
+        let all_finite =
+            dimension > 0 && vector.len() == dimension && vector.iter().all(|v| v.is_finite());
+        let (valid_query, query_norm, coordinates_f32) = if !all_finite {
+            (false, None, None)
+        } else {
+            match metric {
+                Metric::Euclidean => (true, None, Some(Arc::clone(&vector_arc))),
+                Metric::Cosine => {
+                    let norm = crate::vector_l2_norm(vector);
+                    if !norm.is_finite() || norm <= 0.0 {
+                        (false, None, None)
+                    } else {
+                        let mut unit_f32 = Vec::with_capacity(vector.len());
+                        let mut unit_ok = true;
+                        for &x in vector {
+                            let f = (f64::from(x) / norm) as f32;
+                            if !f.is_finite() {
+                                unit_ok = false;
+                                break;
+                            }
+                            unit_f32.push(f);
+                        }
+                        (true, Some(norm), unit_ok.then(|| Arc::from(unit_f32)))
+                    }
+                }
+            }
+        };
         Self {
             metric,
             dimension,
-            vector: Arc::from(vector),
+            vector: vector_arc,
             coordinates: Arc::from(s3v_index::coordinates(metric, vector)),
+            coordinates_f32,
+            query_norm,
+            valid_query,
             q_rot: OnceLock::new(),
         }
     }
@@ -43,6 +77,18 @@ impl PreparedVectorQuery {
 
     pub fn coordinates_arc(&self) -> Arc<[f64]> {
         Arc::clone(&self.coordinates)
+    }
+
+    pub fn coordinates_f32(&self) -> Option<&[f32]> {
+        self.coordinates_f32.as_deref()
+    }
+
+    pub fn query_norm(&self) -> Option<f64> {
+        self.query_norm
+    }
+
+    pub fn is_valid_query(&self) -> bool {
+        self.valid_query
     }
 
     /// Return the lazily rotated RaBitQ query vector, computing FWHT at most once.

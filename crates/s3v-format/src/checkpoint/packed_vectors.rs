@@ -264,7 +264,8 @@ pub fn decode_packed_records(
     cursor: u64,
 ) -> Result<Vec<VersionedDocument>> {
     let (mut rest, vector_bytes) = parse_packed_body(payload, id, schema, cursor)?;
-    let mut records = Vec::new();
+    let est_record_bytes = size_of::<u32>() + 24 + vector_bytes;
+    let mut records = Vec::with_capacity(rest.len() / est_record_bytes.max(1));
     while !rest.is_empty() {
         let header = take_header(&mut rest)?;
         let (vector, remaining) = rest
@@ -358,6 +359,63 @@ fn fast_extract_record_key(header: &[u8]) -> Option<&str> {
     }
 }
 
+/// Stream a packed page, compute [`PackedRecordsStats`] across every frame,
+/// run `admit` before materializing any selected documents, and decode full
+/// documents/vectors only for `selected_keys`.
+pub fn decode_packed_selected_keys_with_admit<T, E>(
+    payload: &[u8],
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    selected_keys: &BTreeSet<&str>,
+    admit: impl FnOnce(PackedRecordsStats) -> std::result::Result<T, E>,
+) -> std::result::Result<(Vec<VersionedDocument>, T), E>
+where
+    E: From<FormatError>,
+{
+    let (mut rest, vector_bytes) = parse_packed_body(payload, id, schema, cursor)?;
+    let mut record_count = 0usize;
+    let mut header_bytes = 0usize;
+    let mut selected = Vec::with_capacity(selected_keys.len());
+    while !rest.is_empty() {
+        let header = take_header(&mut rest)?;
+        let (vector, remaining) = rest
+            .split_at_checked(vector_bytes)
+            .ok_or_else(|| super::corrupt("truncated packed vector"))?;
+        rest = remaining;
+        record_count = record_count
+            .checked_add(1)
+            .ok_or_else(|| super::corrupt("packed record count overflow"))?;
+        header_bytes = header_bytes
+            .checked_add(header.len())
+            .ok_or_else(|| super::corrupt("packed record header size overflow"))?;
+        if !selected_keys.is_empty() {
+            let is_selected = match fast_extract_record_key(header) {
+                Some(key) => selected_keys.contains(key),
+                None => {
+                    let peek: SelectedKeyHeader<'_> = decode(header)?;
+                    selected_keys.contains(peek.key.as_ref())
+                }
+            };
+            if is_selected {
+                selected.push((header, vector));
+            }
+        }
+    }
+    let admitted = admit(PackedRecordsStats {
+        record_count,
+        header_bytes,
+    })?;
+    let mut records = Vec::with_capacity(selected.len());
+    for (header, vector) in selected {
+        records.push(decode_record_header(
+            header,
+            decode_coordinates(vector).collect(),
+        )?);
+    }
+    Ok((records, admitted))
+}
+
 /// Stream a packed page and decode full documents/vectors only for `selected_keys`.
 /// Validates every frame boundary and vector length across the entire page.
 pub fn decode_packed_selected_keys(
@@ -367,29 +425,15 @@ pub fn decode_packed_selected_keys(
     cursor: u64,
     selected_keys: &BTreeSet<&str>,
 ) -> Result<Vec<VersionedDocument>> {
-    let (mut rest, vector_bytes) = parse_packed_body(payload, id, schema, cursor)?;
-    let mut records = Vec::with_capacity(selected_keys.len());
-    while !rest.is_empty() {
-        let header = take_header(&mut rest)?;
-        let (vector, remaining) = rest
-            .split_at_checked(vector_bytes)
-            .ok_or_else(|| super::corrupt("truncated packed vector"))?;
-        rest = remaining;
-        let is_selected = match fast_extract_record_key(header) {
-            Some(key) => selected_keys.contains(key),
-            None => {
-                let peek: SelectedKeyHeader<'_> = decode(header)?;
-                selected_keys.contains(peek.key.as_ref())
-            }
-        };
-        if is_selected {
-            records.push(decode_record_header(
-                header,
-                decode_coordinates(vector).collect(),
-            )?);
-        }
-    }
-    Ok(records)
+    decode_packed_selected_keys_with_admit::<(), FormatError>(
+        payload,
+        id,
+        schema,
+        cursor,
+        selected_keys,
+        |_| Ok(()),
+    )
+    .map(|(records, ())| records)
 }
 
 fn validate_scope(payload: &[u8], id: &IndexId, schema: &IndexSchema, cursor: u64) -> Result<()> {
@@ -1284,5 +1328,51 @@ mod tests {
                 "checkpoint invalid JSON encoding",
             );
         }
+    }
+
+    #[test]
+    fn decode_packed_selected_keys_with_admit_inspects_stats_and_filters_in_single_pass() {
+        use super::{BTreeSet, decode_packed_selected_keys_with_admit};
+        let (id, schema, first) = fixture(2);
+        let mut second = first.clone();
+        second.sequence = 2;
+        second.document.key = "second".into();
+        second.document.vector = vec![3.0, 4.0];
+        let mut third = first.clone();
+        third.sequence = 3;
+        third.document.key = "third".into();
+        third.document.vector = vec![5.0, 6.0];
+
+        let pages = encode_packed_pages(&id, &schema, 3, [&first, &second, &third]).unwrap();
+        assert_eq!(pages.len(), 1);
+        let payload = &pages[0].0;
+        let selected: BTreeSet<&str> = [first.document.key.as_str(), "third"].into_iter().collect();
+
+        let (decoded, observed_stats) = decode_packed_selected_keys_with_admit(
+            payload,
+            &id,
+            &schema,
+            3,
+            &selected,
+            |stats| -> std::result::Result<PackedRecordsStats, FormatError> { Ok(stats) },
+        )
+        .unwrap();
+        assert_eq!(observed_stats.record_count, 3);
+        assert!(observed_stats.header_bytes > 0);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].document.key, first.document.key);
+        assert_eq!(decoded[1].document.key, "third");
+
+        let denied = decode_packed_selected_keys_with_admit(
+            payload,
+            &id,
+            &schema,
+            3,
+            &selected,
+            |_| -> std::result::Result<(), FormatError> {
+                Err(FormatError::Capacity("admit rejected".into()))
+            },
+        );
+        assert!(matches!(denied, Err(FormatError::Capacity(_))));
     }
 }

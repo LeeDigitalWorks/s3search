@@ -6241,6 +6241,7 @@ struct SpeculativeSnapshotTestStore {
     inner: Arc<object_store::memory::InMemory>,
     control_gets: std::sync::atomic::AtomicUsize,
     control_completed: std::sync::atomic::AtomicUsize,
+    head_gets: std::sync::atomic::AtomicUsize,
     slot_gets: std::sync::atomic::AtomicUsize,
     slot_completed: std::sync::atomic::AtomicUsize,
     cut_gets: std::sync::atomic::AtomicUsize,
@@ -6261,6 +6262,7 @@ impl SpeculativeSnapshotTestStore {
             inner,
             control_gets: std::sync::atomic::AtomicUsize::new(0),
             control_completed: std::sync::atomic::AtomicUsize::new(0),
+            head_gets: std::sync::atomic::AtomicUsize::new(0),
             slot_gets: std::sync::atomic::AtomicUsize::new(0),
             slot_completed: std::sync::atomic::AtomicUsize::new(0),
             cut_gets: std::sync::atomic::AtomicUsize::new(0),
@@ -6279,6 +6281,7 @@ impl SpeculativeSnapshotTestStore {
     fn reset_counts(&self) {
         self.control_gets.store(0, Ordering::SeqCst);
         self.control_completed.store(0, Ordering::SeqCst);
+        self.head_gets.store(0, Ordering::SeqCst);
         self.slot_gets.store(0, Ordering::SeqCst);
         self.slot_completed.store(0, Ordering::SeqCst);
         self.cut_gets.store(0, Ordering::SeqCst);
@@ -6330,9 +6333,12 @@ impl object_store::ObjectStore for SpeculativeSnapshotTestStore {
     ) -> object_store::Result<object_store::GetResult> {
         let path = location.as_ref();
         let is_control = path.contains("/slot-control/");
+        let is_head = path.contains("/head/");
         let is_slot = path.contains("/wal/slots/");
         if is_control {
             self.control_gets.fetch_add(1, Ordering::SeqCst);
+        } else if is_head {
+            self.head_gets.fetch_add(1, Ordering::SeqCst);
         } else if is_slot {
             self.slot_gets.fetch_add(1, Ordering::SeqCst);
             *self
@@ -6792,4 +6798,110 @@ async fn snapshot_retired_state_never_served_from_cached_fast_path() {
         "unexpected err: {err:?}"
     );
     assert!(remote_reader.peek_cached_published_base(&open_id).is_none());
+}
+
+#[tokio::test]
+async fn snapshot_and_retirement_reject_legacy_head_on_first_open_and_skip_when_base_cached() {
+    let shared = Arc::new(object_store::memory::InMemory::new());
+    let writer_meta = crate::ObjectMetadata::new(shared.clone(), "legacy_head_skip", None)
+        .unwrap()
+        .with_production_defaults();
+
+    let reader_store = Arc::new(SpeculativeSnapshotTestStore::new(shared.clone()));
+    let mut remote_reader =
+        SlotRuntime::new(reader_store.clone(), "legacy_head_skip", None, false).unwrap();
+    remote_reader.collapsed_direct_wal = true;
+    remote_reader.published_writer_base_cache = true;
+    remote_reader.overlap_control_reads = true;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+
+    // 1. Legacy "head" written before first open must always fail closed with AlreadyExists.
+    let legacy_id = IndexId {
+        tenant: "tenant".into(),
+        index: "has-legacy-head".into(),
+    };
+    writer_meta.create_index(&legacy_id, &schema).await.unwrap();
+    let legacy_state =
+        s3v_objstore::ConditionalState::new(shared, "legacy_head_skip", None::<Arc<CipherAdapter>>)
+            .unwrap();
+    assert!(
+        legacy_state
+            .write(&legacy_id, "head", None, Bytes::from_static(b"{}"))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        remote_reader.snapshot(&legacy_id).await,
+        Err(CommitError::AlreadyExists)
+    ));
+    assert!(matches!(
+        remote_reader.resource_retirement(&legacy_id).await,
+        Err(CommitError::AlreadyExists)
+    ));
+    assert_eq!(reader_store.head_gets.load(Ordering::SeqCst), 2);
+
+    // 2. Clean index: cold first open checks "head" once; warm cached published_base skips "head".
+    let clean_id = IndexId {
+        tenant: "tenant".into(),
+        index: "clean-index".into(),
+    };
+    writer_meta.create_index(&clean_id, &schema).await.unwrap();
+    let _writer = writer_meta
+        .slots
+        .claim_writer(&clean_id, "writer")
+        .await
+        .unwrap();
+    reader_store.reset_counts();
+    let cold = remote_reader.snapshot(&clean_id).await.unwrap();
+    assert_eq!(cold.cursor, 0);
+    assert_eq!(reader_store.head_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 1);
+    assert!(
+        remote_reader
+            .peek_cached_published_base(&clean_id)
+            .is_some()
+    );
+
+    reader_store.reset_counts();
+    let warm = remote_reader.snapshot(&clean_id).await.unwrap();
+    assert_eq!(warm.cursor, 0);
+    assert_eq!(reader_store.head_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 1);
+    assert!(
+        remote_reader
+            .resource_retirement(&clean_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reader_store.head_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 2);
+
+    // 3. Retirement invalidates the cached base so subsequent calls re-check "head".
+    writer_meta.retire_resource(&clean_id).await.unwrap();
+    assert!(
+        remote_reader
+            .resource_retirement(&clean_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        remote_reader
+            .peek_cached_published_base(&clean_id)
+            .is_none()
+    );
+
+    reader_store.reset_counts();
+    assert!(matches!(
+        remote_reader.snapshot(&clean_id).await,
+        Err(CommitError::NotFound)
+    ));
+    assert_eq!(reader_store.head_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 1);
 }

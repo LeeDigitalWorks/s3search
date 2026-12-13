@@ -26,7 +26,11 @@ use s3v_query::{
         SnapshotReadRef, TextArchiveData, TextFileData,
     },
 };
-use std::{collections::BTreeSet, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 /// Root composition hook for the protected snapshot executor.
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,6 +47,9 @@ impl RootCheckpointView {
     }
 
     fn needs_coordinates(&self) -> bool {
+        if self.0.centroid_directory.is_some() && self.0.centroids.is_none() {
+            return true;
+        }
         if self.0.hierarchical_ivf.is_some() {
             return self.0.l0_centers_cache.is_none();
         }
@@ -54,6 +61,51 @@ impl RootCheckpointView {
                 .and_then(|clusters| clusters.first())
                 .is_some_and(|cluster| cluster.center.is_empty())
     }
+}
+
+async fn read_record_only_manifest(
+    store: &QueryStore<'_>,
+    id: &IndexId,
+    schema: &IndexSchema,
+    manifest: &ManifestRef,
+) -> QueryResult<Checkpoint> {
+    crate::query::validate_id(id).map_err(QueryError::backend)?;
+    crate::query::validate_schema(schema).map_err(QueryError::backend)?;
+    let prefix = super::manifest_prefix(id, &manifest.object).map_err(QueryError::backend)?;
+    let payload = crate::storage::BlobStore::get(store, &manifest.object)
+        .await
+        .map_err(QueryError::backend)?;
+    let mut checkpoint: Checkpoint = super::decode(&payload).map_err(QueryError::backend)?;
+    if checkpoint.format_version == super::TREE_MANIFEST_VERSION {
+        super::tree_manifest::validate_root_shape(
+            &checkpoint,
+            id,
+            schema,
+            manifest.indexed_through,
+            &prefix,
+        )
+        .map_err(QueryError::backend)?;
+        if checkpoint.scaled_flat.is_some() {
+            super::tree_manifest::hydrate_checkpoint(store, &mut checkpoint)
+                .await
+                .map_err(QueryError::backend)?;
+        } else {
+            super::tree_manifest::hydrate_checkpoint_records_only(store, &mut checkpoint)
+                .await
+                .map_err(QueryError::backend)?;
+        }
+    } else if checkpoint.record_directory.is_some()
+        || checkpoint.centroid_directory.is_some()
+        || checkpoint.lexical_packs.is_some()
+        || checkpoint.hierarchical_ivf.is_some()
+    {
+        return Err(QueryError::backend(corrupt(
+            "legacy manifest cannot carry tree directory fields",
+        )));
+    }
+    super::validate_checkpoint(&checkpoint, id, schema, manifest.indexed_through, &prefix)
+        .map_err(QueryError::backend)?;
+    Ok(checkpoint)
 }
 
 #[async_trait::async_trait]
@@ -197,6 +249,18 @@ impl ProtectedCheckpointFactory for RootCheckpointFactory {
         .map_err(QueryError::backend)?;
         Ok(Arc::new(RootCheckpointView::new(checkpoint)))
     }
+
+    async fn open_record_view(
+        &self,
+        store: SnapshotReadRef<'_>,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+    ) -> QueryResult<Arc<dyn ProtectedCheckpointView>> {
+        let checkpoint =
+            read_record_only_manifest(&QueryStore::new(store), id, schema, manifest).await?;
+        Ok(Arc::new(RootCheckpointView::new(checkpoint)))
+    }
 }
 
 macro_rules! impl_protected_view {
@@ -248,9 +312,30 @@ macro_rules! impl_protected_view {
                 if !self.needs_coordinates() {
                     return Ok(None);
                 }
+                let store = QueryStore::new(store);
                 let mut checkpoint = self.0.clone();
+                if checkpoint.centroid_directory.is_some() && checkpoint.centroids.is_none() {
+                    super::tree_manifest::hydrate_checkpoint(&store, &mut checkpoint)
+                        .await
+                        .map_err(QueryError::backend)?;
+                    if let Some(prefix) = checkpoint
+                        .centroid_directory
+                        .as_deref()
+                        .and_then(|refs| refs.first())
+                        .and_then(|reference| reference.key.strip_suffix("/centroid-dir/0"))
+                    {
+                        super::validate_checkpoint(
+                            &checkpoint,
+                            &checkpoint.index,
+                            &checkpoint.schema,
+                            checkpoint.indexed_through,
+                            prefix,
+                        )
+                        .map_err(QueryError::backend)?;
+                    }
+                }
                 checkpoint
-                    .load_scaled_centers(&QueryStore::new(store))
+                    .load_scaled_centers(&store)
                     .await
                     .map_err(QueryError::backend)?;
                 Ok(Some(Arc::new(RootCheckpointView::new(checkpoint))))
@@ -332,6 +417,26 @@ macro_rules! impl_protected_view {
                 .map_err(QueryError::backend)
             }
 
+            async fn load_delta_overlay_for_keys(
+                &self,
+                store: SnapshotReadRef<'_>,
+                keys: &BTreeSet<&str>,
+            ) -> QueryResult<(BTreeSet<String>, Records)> {
+                let Some(deltas) = self.0.delta_segments.as_deref() else {
+                    return Ok((BTreeSet::new(), std::collections::BTreeMap::new()));
+                };
+                let store = QueryStore::new(store);
+                super::delta_segments::load_delta_overlay_for_keys(
+                    &store,
+                    &self.0.index,
+                    &self.0.schema,
+                    deltas,
+                    keys,
+                )
+                .await
+                .map_err(QueryError::backend)
+            }
+
             fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
                 self.0.compact_encoding()
             }
@@ -353,6 +458,80 @@ macro_rules! impl_protected_view {
                 )
                 .await
                 .map_err(QueryError::backend)?;
+                Ok(records)
+            }
+
+            async fn read_page_keys(
+                &self,
+                store: SnapshotReadRef<'_>,
+                ordinal: usize,
+                keys: &BTreeSet<&str>,
+            ) -> QueryResult<Records> {
+                let checkpoint = &self.0;
+                let Some(reference) = checkpoint.records_pages.get(ordinal) else {
+                    return Err(QueryError::backend(corrupt(
+                        "record page ordinal out of bounds",
+                    )));
+                };
+                if !super::is_packed_page(reference) {
+                    let mut records = self.read_page(store, ordinal).await?;
+                    records.retain(|key, _| keys.contains(key.as_str()));
+                    return Ok(records);
+                }
+                let query_store = QueryStore::new(store);
+                let range = checkpoint
+                    .record_page_ranges
+                    .as_ref()
+                    .map(|ranges| &ranges[ordinal]);
+                let payload = crate::storage::BlobStore::get(&query_store, reference)
+                    .await
+                    .map_err(QueryError::backend)?;
+                if range.is_some_and(|range| range.plaintext_bytes() != payload.len() as u64) {
+                    return Err(QueryError::backend(corrupt(
+                        "record page length disagrees with manifest",
+                    )));
+                }
+                if payload.len() as u64 > checkpoint.record_limits().1 {
+                    return Err(QueryError::backend(corrupt("canonical byte limit")));
+                }
+                let watermark = checkpoint
+                    .page_watermarks
+                    .as_ref()
+                    .map_or(checkpoint.indexed_through, |watermarks| watermarks[ordinal]);
+                let selected = super::packed_vectors::decode_packed_selected_keys(
+                    &payload,
+                    &checkpoint.index,
+                    &checkpoint.schema,
+                    watermark,
+                    keys,
+                )
+                .map_err(QueryError::backend)?;
+                let mut records = BTreeMap::new();
+                let mut last_key: Option<String> = None;
+                let mut sequences = BTreeSet::new();
+                for record in selected {
+                    super::validate_record(&checkpoint.schema, watermark, &record)
+                        .map_err(|_| QueryError::backend(corrupt("invalid canonical record")))?;
+                    if range.is_some_and(|range| {
+                        record.document.key.as_str() < range.first()
+                            || record.document.key.as_str() > range.last()
+                    }) {
+                        return Err(QueryError::backend(corrupt(
+                            "record page range disagrees with contents",
+                        )));
+                    }
+                    if last_key
+                        .as_ref()
+                        .is_some_and(|key| key >= &record.document.key)
+                        || !sequences.insert(record.sequence)
+                    {
+                        return Err(QueryError::backend(corrupt(
+                            "canonical keys or sequences are not unique/ordered",
+                        )));
+                    }
+                    last_key = Some(record.document.key.clone());
+                    records.insert(record.document.key.clone(), record);
+                }
                 Ok(records)
             }
 
@@ -606,6 +785,11 @@ fn candidate_frames(payload: &[u8]) -> QueryResult<Vec<(usize, Range<usize>)>> {
         .map_err(QueryError::backend)
 }
 
+type DecodedBatchFrames<'a> = std::result::Result<
+    &'a [(usize, s3v_index::compact_candidates::OwnedPage)],
+    Vec<(usize, Range<usize>)>,
+>;
+
 struct RootCandidateBatch {
     payload: Bytes,
     encoding: s3v_index::Encoding,
@@ -614,27 +798,13 @@ struct RootCandidateBatch {
     decoded: std::sync::OnceLock<Vec<(usize, s3v_index::compact_candidates::OwnedPage)>>,
 }
 
-impl ProtectedCandidateBatch for RootCandidateBatch {
-    fn supports_prepared_rabitq(&self) -> bool {
-        self.encoding == s3v_index::Encoding::RaBitQ && self.dimension > 0
-    }
-
-    fn frames(&self, single_member: usize) -> QueryResult<Vec<(usize, CandidateFrame<'_>)>> {
+impl RootCandidateBatch {
+    fn decoded_frames(&self, single_member: usize) -> QueryResult<DecodedBatchFrames<'_>> {
         // This synchronous entry point runs under the query's existing CPU permit.
         // Cache decoded & validated OwnedPages after the first load while keeping malformed
         // compact frames deferred to scoring, preserving the bundle-only framing error boundary.
         if let Some(cached) = self.decoded.get() {
-            return if self.bundled {
-                Ok(cached
-                    .iter()
-                    .map(|(member, page)| (*member, CandidateFrame::from_decoded(page)))
-                    .collect())
-            } else {
-                Ok(cached
-                    .first()
-                    .map(|(_, page)| vec![(single_member, CandidateFrame::from_decoded(page))])
-                    .unwrap_or_default())
-            };
+            return Ok(Ok(cached.as_slice()));
         }
         let frames = if self.bundled {
             candidate_frames(&self.payload)?
@@ -659,31 +829,63 @@ impl ProtectedCandidateBatch for RootCandidateBatch {
             if all_ok {
                 let _ = self.decoded.set(decoded_pages);
                 if let Some(cached) = self.decoded.get() {
-                    return if self.bundled {
-                        Ok(cached
-                            .iter()
-                            .map(|(member, page)| (*member, CandidateFrame::from_decoded(page)))
-                            .collect())
-                    } else {
-                        Ok(cached
-                            .first()
-                            .map(|(_, page)| {
-                                vec![(single_member, CandidateFrame::from_decoded(page))]
-                            })
-                            .unwrap_or_default())
-                    };
+                    return Ok(Ok(cached.as_slice()));
                 }
             }
         }
-        Ok(frames
-            .into_iter()
-            .map(|(member, range)| {
-                (
-                    member,
-                    CandidateFrame::from_plaintext(&self.payload[range], self.encoding),
-                )
-            })
-            .collect())
+        Ok(Err(frames))
+    }
+}
+
+impl ProtectedCandidateBatch for RootCandidateBatch {
+    fn supports_prepared_rabitq(&self) -> bool {
+        self.encoding == s3v_index::Encoding::RaBitQ && self.dimension > 0
+    }
+
+    fn frame_for_member(&self, member: usize) -> QueryResult<Option<CandidateFrame<'_>>> {
+        match self.decoded_frames(member)? {
+            Ok(cached) => Ok(if self.bundled {
+                cached
+                    .iter()
+                    .find(|(frame_member, _)| *frame_member == member)
+                    .map(|(_, page)| CandidateFrame::from_decoded(page))
+            } else {
+                cached
+                    .first()
+                    .map(|(_, page)| CandidateFrame::from_decoded(page))
+            }),
+            Err(frames) => Ok(frames
+                .into_iter()
+                .find(|(frame_member, _)| *frame_member == member)
+                .map(|(_, range)| {
+                    CandidateFrame::from_plaintext(&self.payload[range], self.encoding)
+                })),
+        }
+    }
+
+    fn frames(&self, single_member: usize) -> QueryResult<Vec<(usize, CandidateFrame<'_>)>> {
+        match self.decoded_frames(single_member)? {
+            Ok(cached) => Ok(if self.bundled {
+                cached
+                    .iter()
+                    .map(|(member, page)| (*member, CandidateFrame::from_decoded(page)))
+                    .collect()
+            } else {
+                cached
+                    .first()
+                    .map(|(_, page)| vec![(single_member, CandidateFrame::from_decoded(page))])
+                    .unwrap_or_default()
+            }),
+            Err(frames) => Ok(frames
+                .into_iter()
+                .map(|(member, range)| {
+                    (
+                        member,
+                        CandidateFrame::from_plaintext(&self.payload[range], self.encoding),
+                    )
+                })
+                .collect()),
+        }
     }
 }
 
@@ -1416,5 +1618,255 @@ mod tests {
             panic!("malformed bundle must fail during synchronous frame decoding");
         };
         assert_backend_corrupt(error, "checkpoint invalid candidate bundle frame");
+    }
+
+    #[tokio::test]
+    async fn read_page_keys_decodes_only_requested_keys_and_validates_bounds() {
+        let blobs = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let store = RootQueryStore::new(&blobs);
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "page-keys".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 1,
+            metric: Metric::Euclidean,
+        };
+        let records = BTreeMap::from([
+            ("a".into(), record("a", 1)),
+            ("m".into(), record("m", 2)),
+            ("z".into(), record("z", 3)),
+        ]);
+        let object = save_vector_checkpoint(
+            &blobs,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: 3,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: Vec::new(),
+            },
+            &BTreeSet::new(),
+            records.clone(),
+            &Default::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let manifest = ManifestRef {
+            format_version: crate::model::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 3,
+            object,
+        };
+        let view = RootCheckpointFactory
+            .open_record_view(&store, &id, &schema, &manifest)
+            .await
+            .unwrap();
+        let selected: BTreeSet<&str> = ["a", "z"].into_iter().collect();
+        let page = view.read_page_keys(&store, 0, &selected).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get("a"), records.get("a"));
+        assert_eq!(page.get("z"), records.get("z"));
+        assert!(!page.contains_key("m"));
+
+        let empty = view
+            .read_page_keys(&store, 0, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        let Err(error) = view.read_page_keys(&store, 9, &selected).await else {
+            panic!("out-of-bounds page ordinal must fail closed");
+        };
+        assert_backend_corrupt(error, "checkpoint record page ordinal out of bounds");
+    }
+
+    #[tokio::test]
+    async fn open_record_view_skips_centroid_directory_chunks_while_open_canonical_view_requires_them()
+     {
+        use crate::{
+            checkpoint::{
+                BuildCentroidTrainingBudget, BuildPageBudget, CentroidBuild, CompactEncoding,
+                save_vector_checkpoint_with_options,
+            },
+            metrics::Metrics,
+        };
+
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        let blobs = ObjectStoreBlob::new(inner.clone());
+        let store = RootQueryStore::new(&blobs);
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "tree-record-view".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let mut records = BTreeMap::new();
+        for i in 0..1024u64 {
+            let key = format!("k-{i:04}");
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: i + 1,
+                    document: Document {
+                        key,
+                        vector: vec![i as f32, 1.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
+        }
+        let page_budget =
+            BuildPageBudget::new(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let training_budget =
+            BuildCentroidTrainingBudget::new(8 * 1024 * 1024, Arc::new(Metrics::default()))
+                .unwrap();
+        let manifest_ref = save_vector_checkpoint_with_options(
+            &blobs,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: 1024,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: Vec::new(),
+            },
+            &BTreeSet::new(),
+            records.clone(),
+            &page_budget,
+            Some(CentroidBuild {
+                cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+                training_budget,
+                encoding: Some(CompactEncoding::Int8),
+                local_rerank: false,
+                bundle_profile: None,
+                scaled: None,
+                hierarchical_ivf: None,
+            }),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let payload = blobs.get(&manifest_ref).await.unwrap();
+        let raw: Checkpoint = super::super::decode(&payload).unwrap();
+        let centroid_chunk = raw.centroid_directory.as_ref().unwrap()[0].clone();
+        // Delete centroid directory chunk from the store: open_canonical_view must fail,
+        // while open_record_view + read_page_keys must succeed cleanly!
+        object_store::ObjectStoreExt::delete(
+            inner.as_ref(),
+            &object_store::path::Path::from(centroid_chunk.key.as_str()),
+        )
+        .await
+        .unwrap();
+
+        let manifest = ManifestRef {
+            format_version: crate::model::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1024,
+            object: manifest_ref,
+        };
+        assert!(
+            RootCheckpointFactory
+                .open_canonical_view(&store, &id, &schema, &manifest)
+                .await
+                .is_err()
+        );
+        let record_view = RootCheckpointFactory
+            .open_record_view(&store, &id, &schema, &manifest)
+            .await
+            .unwrap();
+        let selected: BTreeSet<&str> = ["k-0000", "k-1023"].into_iter().collect();
+        let loaded = record_view
+            .read_page_keys(&store, 0, &selected)
+            .await
+            .unwrap();
+        assert_eq!(loaded.get("k-0000"), records.get("k-0000"));
+        assert_eq!(loaded.get("k-1023"), records.get("k-1023"));
+    }
+
+    #[test]
+    fn candidate_batch_frame_for_member_matches_frames_for_bundled_and_unbundled() {
+        let doc = |key: &str, seq: u64, vector: Vec<f32>| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector,
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let r0 = doc("a", 1, vec![1.0, 0.0]);
+        let r1 = doc("b", 2, vec![0.0, 1.0]);
+        let f0 = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::Int8,
+            Metric::Euclidean,
+            &[1.0, 0.0],
+            2,
+            [(0u32, &r0)],
+        )
+        .unwrap();
+        let f1 = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::Int8,
+            Metric::Euclidean,
+            &[0.0, 1.0],
+            2,
+            [(1u32, &r1)],
+        )
+        .unwrap();
+        let mut clusters = vec![
+            s3v_index::centroid_blocks::PlannedCluster {
+                center: vec![1.0, 0.0],
+                pages: vec![f0.clone()],
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            },
+            s3v_index::centroid_blocks::PlannedCluster {
+                center: vec![0.0, 1.0],
+                pages: vec![f1],
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            },
+        ];
+        let bundles = crate::checkpoint::candidate_bundles::pack(
+            &mut clusters,
+            crate::checkpoint::BundleProfile::Standard,
+        );
+        let (bundled_payload, _) = bundles.into_iter().next().unwrap().into_parts();
+
+        let bundled = RootCandidateBatch {
+            payload: bundled_payload,
+            encoding: s3v_index::Encoding::Int8,
+            dimension: 2,
+            bundled: true,
+            decoded: std::sync::OnceLock::new(),
+        };
+        assert!(bundled.frame_for_member(0).unwrap().is_some());
+        assert!(bundled.frame_for_member(1).unwrap().is_some());
+        assert!(bundled.frame_for_member(99).unwrap().is_none());
+        assert_eq!(bundled.frames(0).unwrap().len(), 2);
+
+        let unbundled = RootCandidateBatch {
+            payload: f0,
+            encoding: s3v_index::Encoding::Int8,
+            dimension: 2,
+            bundled: false,
+            decoded: std::sync::OnceLock::new(),
+        };
+        assert!(unbundled.frame_for_member(7).unwrap().is_some());
+        assert_eq!(unbundled.frames(7).unwrap().len(), 1);
     }
 }

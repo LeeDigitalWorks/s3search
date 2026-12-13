@@ -129,28 +129,34 @@ impl Engine {
                 timing.replay_thread_cpu_ns = Some(read_trace::thread_cpu_ns);
             }
             let observed = timing.as_mut();
-            let result = tokio::time::timeout_at(
-                deadline,
-                self.with_vector_snapshot(id, |snapshot| async move {
-                    drop(selection);
-                    read_trace::selected(&snapshot);
-                    let _execution = read_trace::phase("execution");
-                    *stage = VectorReadStage::Materialize;
-                    let result = query::snapshot::materialize_vector_keys(
-                        &store,
-                        id,
-                        snapshot,
-                        self.cpu.clone(),
-                        keys,
-                        self.checkpoint_cache.as_ref(),
-                        &self.decoded_wal_batch_budget,
-                        observed,
-                    )
+            let result = tokio::time::timeout_at(deadline, async {
+                let (snapshot, _) = self
+                    .select_query_snapshot_admitted(principal, id, super::ReadConsistency::Strong)
                     .await?;
-                    *stage = VectorReadStage::ValidateSnapshot;
-                    Ok(result)
-                }),
-            )
+                drop(selection);
+                read_trace::selected(&snapshot);
+                s3v_query::snapshot::with_materialized_read_cpu_wait(
+                    self.materialized_read_cpu_wait,
+                    async move {
+                        let _execution = read_trace::phase("execution");
+                        *stage = VectorReadStage::Materialize;
+                        let result = query::snapshot::materialize_vector_keys(
+                            &store,
+                            id,
+                            snapshot,
+                            self.cpu.clone(),
+                            keys,
+                            self.checkpoint_cache.as_ref(),
+                            &self.decoded_wal_batch_budget,
+                            observed,
+                        )
+                        .await?;
+                        *stage = VectorReadStage::ValidateSnapshot;
+                        Ok::<_, Error>(result)
+                    },
+                )
+                .await
+            })
             .await;
             if let Some(timing) = timing {
                 read_trace::materialization(&timing);
@@ -456,22 +462,21 @@ impl Engine {
             let mut selected_at = None;
             let mut scoring = Duration::ZERO;
             let mut search_finished = None;
-            let result = tokio::time::timeout_at(
-                deadline,
-                self.with_vector_snapshot(id, |snapshot| {
-                    drop(selection);
-                    read_trace::selected(&snapshot);
-                    self.metrics.observe_query_wal_batches(snapshot.wal.len());
-                    selected_at = Some(Instant::now());
-                    let timing = &mut timing;
-                    let scoring = &mut scoring;
-                    let search_finished = &mut search_finished;
-                    let blobs = &query_store;
-                    async move {
+            let result = tokio::time::timeout_at(deadline, async {
+                let (snapshot, _) = self
+                    .select_query_snapshot_admitted(principal, id, super::ReadConsistency::Strong)
+                    .await?;
+                drop(selection);
+                read_trace::selected(&snapshot);
+                self.metrics.observe_query_wal_batches(snapshot.wal.len());
+                selected_at = Some(Instant::now());
+                s3v_query::snapshot::with_materialized_read_cpu_wait(
+                    self.materialized_read_cpu_wait,
+                    async {
                         let mut ctx = SnapshotSearchContext {
-                            timing,
-                            scoring,
-                            search_finished,
+                            timing: &mut timing,
+                            scoring: &mut scoring,
+                            search_finished: &mut search_finished,
                             observe_metrics: true,
                         };
                         self.search_documents_on_snapshot(
@@ -485,16 +490,17 @@ impl Engine {
                                 deadline,
                                 allow_exact_fallback: true,
                             },
-                            blobs,
+                            &query_store,
                             &mut ctx,
                         )
                         .await
                         .map(|result| {
                             result.expect("allow_exact_fallback=true always returns a result")
                         })
-                    }
-                }),
-            )
+                    },
+                )
+                .await
+            })
             .await;
             if trace {
                 if timing.ann_replay_cache_hit {
@@ -756,5 +762,251 @@ impl Engine {
             observation.finish(&result);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod strong_read_coalescing_tests {
+    use super::*;
+    use crate::{
+        metadata::memory::MemoryMetadata,
+        model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation},
+        storage::ObjectStoreBlob,
+    };
+    use object_store::memory::InMemory;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct CoalesceProbeMetadata {
+        inner: MemoryMetadata,
+        calls: AtomicUsize,
+        gate_call: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl CoalesceProbeMetadata {
+        fn new() -> Self {
+            Self {
+                inner: MemoryMetadata::default(),
+                calls: AtomicUsize::new(0),
+                gate_call: AtomicUsize::new(0),
+                entered: Notify::new(),
+                release: Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::metadata::Metadata for CoalesceProbeMetadata {
+        async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
+            self.inner.create_index(id, schema).await
+        }
+        async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
+            self.inner.schema(id).await
+        }
+        async fn claim_writer(
+            &self,
+            id: &IndexId,
+            owner: &str,
+        ) -> Result<crate::model::WriterToken> {
+            self.inner.claim_writer(id, owner).await
+        }
+        async fn lookup_request(
+            &self,
+            id: &IndexId,
+            request_id: &str,
+            digest: &str,
+        ) -> Result<Option<crate::model::CommitToken>> {
+            self.inner.lookup_request(id, request_id, digest).await
+        }
+        async fn commit(
+            &self,
+            request: crate::metadata::CommitRequest<'_>,
+        ) -> Result<crate::model::CommitToken> {
+            self.inner.commit(request).await
+        }
+        async fn retire_resource(&self, id: &IndexId) -> Result<crate::model::ResourceRetirement> {
+            self.inner.retire_resource(id).await
+        }
+        async fn resource_retirement(
+            &self,
+            id: &IndexId,
+        ) -> Result<Option<crate::model::ResourceRetirement>> {
+            self.inner.resource_retirement(id).await
+        }
+        async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let snap = self.inner.snapshot(id).await;
+            if call == self.gate_call.load(Ordering::SeqCst) {
+                let released = self.release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                self.entered.notify_one();
+                released.await;
+            }
+            snap
+        }
+    }
+
+    #[tokio::test]
+    async fn read_vector_keys_and_search_documents_coalesce_strong_snapshots() {
+        let metadata = Arc::new(CoalesceProbeMetadata::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let principal = Principal::local("tenant-coalesce".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant-coalesce".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "writer")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "seed",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "k1".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Gate wave-1 snapshot fetch while two additional GetVectors callers queue into wave 2.
+        metadata.gate_call.store(1, Ordering::SeqCst);
+        let entered = metadata.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let g1 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                let mut stage = VectorReadStage::default();
+                engine
+                    .read_vector_keys(&principal, &id, &["k1".into()], &mut stage)
+                    .await
+            }
+        });
+        entered.await;
+
+        let g2 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                let mut stage = VectorReadStage::default();
+                engine
+                    .read_vector_keys(&principal, &id, &["k1".into()], &mut stage)
+                    .await
+            }
+        });
+        let g3 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                let mut stage = VectorReadStage::default();
+                engine
+                    .read_vector_keys(&principal, &id, &["k1".into()], &mut stage)
+                    .await
+            }
+        });
+        while engine.strong_snapshot_coalescer.pending_waiters(&id) < 2 {
+            tokio::task::yield_now().await;
+        }
+        metadata.release.notify_one();
+        assert_eq!(g1.await.unwrap().unwrap().records.len(), 1);
+        assert_eq!(g2.await.unwrap().unwrap().records.len(), 1);
+        assert_eq!(g3.await.unwrap().unwrap().records.len(), 1);
+        // 3 concurrent strong GetVectors calls -> 1 wave-1 call + 1 coalesced wave-2 call = 2!
+        assert_eq!(metadata.calls.load(Ordering::SeqCst), 2);
+
+        // Now verify search_documents_inner coalesces the same way (call #3 is wave 1, #4 is wave 2).
+        metadata.gate_call.store(3, Ordering::SeqCst);
+        let entered = metadata.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let s1 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                let mut stage = VectorReadStage::default();
+                engine
+                    .search_documents_inner(
+                        &principal,
+                        &id,
+                        &[1.0, 0.0],
+                        1,
+                        None,
+                        Some((4, &mut stage)),
+                    )
+                    .await
+            }
+        });
+        entered.await;
+
+        let s2 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                let mut stage = VectorReadStage::default();
+                engine
+                    .search_documents_inner(
+                        &principal,
+                        &id,
+                        &[1.0, 0.0],
+                        1,
+                        None,
+                        Some((4, &mut stage)),
+                    )
+                    .await
+            }
+        });
+        let s3 = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let principal = principal.clone();
+            let id = id.clone();
+            async move {
+                let mut stage = VectorReadStage::default();
+                engine
+                    .search_documents_inner(
+                        &principal,
+                        &id,
+                        &[1.0, 0.0],
+                        1,
+                        None,
+                        Some((4, &mut stage)),
+                    )
+                    .await
+            }
+        });
+        while engine.strong_snapshot_coalescer.pending_waiters(&id) < 2 {
+            tokio::task::yield_now().await;
+        }
+        metadata.release.notify_one();
+        assert_eq!(s1.await.unwrap().unwrap().0.hits.len(), 1);
+        assert_eq!(s2.await.unwrap().unwrap().0.hits.len(), 1);
+        assert_eq!(s3.await.unwrap().unwrap().0.hits.len(), 1);
+        assert_eq!(metadata.calls.load(Ordering::SeqCst), 4);
     }
 }
