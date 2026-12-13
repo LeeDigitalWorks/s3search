@@ -5,7 +5,7 @@
 use crate::{
     Error, Result,
     api::{
-        Api, MAX_PUT_VECTORS_BODY_BYTES, StrictValue, admission_response,
+        Api, MAX_PUT_VECTORS_BODY_BYTES, admission_response,
         auth::{
             BearerAction, BearerScope, SigV4Verifier, SignedRequest, decode_percent_utf8,
             is_native_documents_upsert_path,
@@ -45,9 +45,24 @@ use axum::{
     routing::any,
 };
 use bytes::Bytes;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{
+        self, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
+        Visitor,
+    },
+};
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[derive(Clone)]
 struct NativeHttpState {
@@ -1329,10 +1344,728 @@ fn wire_query_body(resp: NativeQueryResponse) -> WireQueryBody {
     }
 }
 
+struct StrictJsonDeserializer<'a, D> {
+    inner: D,
+    duplicate_key: &'a Cell<bool>,
+}
+
+macro_rules! forward_strict_deserialize {
+    ($($method:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(
+            fn $method<V: Visitor<'de>>(
+                self,
+                $($arg: $ty,)*
+                visitor: V,
+            ) -> std::result::Result<V::Value, Self::Error> {
+                self.inner.$method($($arg,)* visitor)
+            }
+        )*
+    };
+}
+
+impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for StrictJsonDeserializer<'a, D> {
+    type Error = D::Error;
+
+    forward_strict_deserialize!(
+        deserialize_bool(),
+        deserialize_i8(),
+        deserialize_i16(),
+        deserialize_i32(),
+        deserialize_i64(),
+        deserialize_i128(),
+        deserialize_u8(),
+        deserialize_u16(),
+        deserialize_u32(),
+        deserialize_u64(),
+        deserialize_u128(),
+        deserialize_f32(),
+        deserialize_f64(),
+        deserialize_char(),
+        deserialize_str(),
+        deserialize_string(),
+        deserialize_bytes(),
+        deserialize_byte_buf(),
+        deserialize_unit(),
+        deserialize_unit_struct(name: &'static str),
+        deserialize_identifier(),
+    );
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(StrictVisitor {
+            inner: visitor,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_option(StrictVisitor {
+            inner: visitor,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_newtype_struct(
+            name,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_seq(StrictVisitor {
+            inner: visitor,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_tuple(
+            len,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_tuple_struct(
+            name,
+            len,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_map(StrictVisitor {
+            inner: visitor,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_enum(
+            name,
+            variants,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        // Drive nested object/array visitors even on ignored values so duplicate keys cannot hide.
+        self.inner.deserialize_any(StrictVisitor {
+            inner: visitor,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+}
+
+struct StrictVisitor<'a, V> {
+    inner: V,
+    duplicate_key: &'a Cell<bool>,
+}
+
+macro_rules! forward_strict_visit {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(
+            fn $method<E: de::Error>(self, v: $ty) -> std::result::Result<Self::Value, E> {
+                self.inner.$method(v)
+            }
+        )*
+    };
+}
+
+impl<'de, 'a, V: Visitor<'de>> Visitor<'de> for StrictVisitor<'a, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.inner.expecting(f)
+    }
+
+    forward_strict_visit!(
+        visit_bool(bool),
+        visit_i8(i8),
+        visit_i16(i16),
+        visit_i32(i32),
+        visit_i64(i64),
+        visit_i128(i128),
+        visit_u8(u8),
+        visit_u16(u16),
+        visit_u32(u32),
+        visit_u64(u64),
+        visit_u128(u128),
+        visit_f32(f32),
+        visit_f64(f64),
+        visit_char(char),
+        visit_str(&str),
+        visit_borrowed_str(&'de str),
+        visit_string(String),
+        visit_bytes(&[u8]),
+        visit_borrowed_bytes(&'de [u8]),
+        visit_byte_buf(Vec<u8>),
+    );
+
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.inner.visit_none()
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.inner.visit_unit()
+    }
+
+    fn visit_some<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        self.inner.visit_some(StrictJsonDeserializer {
+            inner: deserializer,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        self.inner.visit_newtype_struct(StrictJsonDeserializer {
+            inner: deserializer,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+        self.inner.visit_seq(StrictSeqAccess {
+            inner: seq,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        self.inner.visit_map(StrictMapAccess {
+            inner: map,
+            seen: HashSet::new(),
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> std::result::Result<Self::Value, A::Error> {
+        self.inner.visit_enum(StrictEnumAccess {
+            inner: data,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+}
+
+struct StrictSeed<'a, T> {
+    inner: T,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, T: DeserializeSeed<'de>> DeserializeSeed<'de> for StrictSeed<'a, T> {
+    type Value = T::Value;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        self.inner.deserialize(StrictJsonDeserializer {
+            inner: deserializer,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+}
+
+struct StrictSeqAccess<'a, A> {
+    inner: A,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, A: SeqAccess<'de>> SeqAccess<'de> for StrictSeqAccess<'a, A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> std::result::Result<Option<T::Value>, Self::Error> {
+        self.inner.next_element_seed(StrictSeed {
+            inner: seed,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+struct StrictEnumAccess<'a, A> {
+    inner: A,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, A: EnumAccess<'de>> EnumAccess<'de> for StrictEnumAccess<'a, A> {
+    type Error = A::Error;
+    type Variant = StrictVariantAccess<'a, A::Variant>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> std::result::Result<(V::Value, Self::Variant), Self::Error> {
+        let (value, variant) = self.inner.variant_seed(StrictSeed {
+            inner: seed,
+            duplicate_key: self.duplicate_key,
+        })?;
+        Ok((
+            value,
+            StrictVariantAccess {
+                inner: variant,
+                duplicate_key: self.duplicate_key,
+            },
+        ))
+    }
+}
+
+struct StrictVariantAccess<'a, V> {
+    inner: V,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, V: VariantAccess<'de>> VariantAccess<'de> for StrictVariantAccess<'a, V> {
+    type Error = V::Error;
+
+    fn unit_variant(self) -> std::result::Result<(), Self::Error> {
+        self.inner.unit_variant()
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> std::result::Result<T::Value, Self::Error> {
+        self.inner.newtype_variant_seed(StrictSeed {
+            inner: seed,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn tuple_variant<U: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: U,
+    ) -> std::result::Result<U::Value, Self::Error> {
+        self.inner.tuple_variant(
+            len,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn struct_variant<U: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: U,
+    ) -> std::result::Result<U::Value, Self::Error> {
+        self.inner.struct_variant(
+            fields,
+            StrictVisitor {
+                inner: visitor,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+}
+
+struct StrictMapAccess<'a, A> {
+    inner: A,
+    seen: HashSet<String>,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, A: MapAccess<'de>> MapAccess<'de> for StrictMapAccess<'a, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, Self::Error> {
+        self.inner.next_key_seed(KeyCaptureSeed {
+            inner: seed,
+            seen: &mut self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.next_value_seed(StrictSeed {
+            inner: seed,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+struct KeyCaptureSeed<'a, K> {
+    inner: K,
+    seen: &'a mut HashSet<String>,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, K: DeserializeSeed<'de>> DeserializeSeed<'de> for KeyCaptureSeed<'a, K> {
+    type Value = K::Value;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        self.inner.deserialize(KeyCaptureDeserializer {
+            inner: deserializer,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+}
+
+struct KeyCaptureDeserializer<'a, D> {
+    inner: D,
+    seen: &'a mut HashSet<String>,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for KeyCaptureDeserializer<'a, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_str(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_string(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_identifier(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_bytes(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_byte_buf(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_ignored_any(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_option(KeyCaptureVisitor {
+            inner: visitor,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_newtype_struct(
+            name,
+            KeyCaptureVisitor {
+                inner: visitor,
+                seen: self.seen,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.inner.deserialize_enum(
+            name,
+            variants,
+            KeyCaptureVisitor {
+                inner: visitor,
+                seen: self.seen,
+                duplicate_key: self.duplicate_key,
+            },
+        )
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char unit unit_struct
+        seq tuple tuple_struct map struct
+    }
+}
+
+struct KeyCaptureVisitor<'a, V> {
+    inner: V,
+    seen: &'a mut HashSet<String>,
+    duplicate_key: &'a Cell<bool>,
+}
+
+fn record_object_key<E: de::Error>(
+    seen: &mut HashSet<String>,
+    duplicate_key: &Cell<bool>,
+    key: &str,
+) -> std::result::Result<(), E> {
+    if !seen.insert(key.to_owned()) {
+        duplicate_key.set(true);
+        return Err(E::custom("duplicate JSON member"));
+    }
+    Ok(())
+}
+
+impl<'de, 'a, V: Visitor<'de>> Visitor<'de> for KeyCaptureVisitor<'a, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.inner.expecting(f)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        record_object_key::<E>(self.seen, self.duplicate_key, v)?;
+        self.inner.visit_str(v)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+        record_object_key::<E>(self.seen, self.duplicate_key, v)?;
+        self.inner.visit_borrowed_str(v)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        if self.seen.contains(&v) {
+            self.duplicate_key.set(true);
+            return Err(E::custom("duplicate JSON member"));
+        }
+        self.seen.insert(v.clone());
+        self.inner.visit_string(v)
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+        if let Ok(key) = std::str::from_utf8(v) {
+            record_object_key::<E>(self.seen, self.duplicate_key, key)?;
+        }
+        self.inner.visit_bytes(v)
+    }
+
+    fn visit_borrowed_bytes<E: de::Error>(
+        self,
+        v: &'de [u8],
+    ) -> std::result::Result<Self::Value, E> {
+        if let Ok(key) = std::str::from_utf8(v) {
+            record_object_key::<E>(self.seen, self.duplicate_key, key)?;
+        }
+        self.inner.visit_borrowed_bytes(v)
+    }
+
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> std::result::Result<Self::Value, E> {
+        if let Ok(key) = std::str::from_utf8(&v) {
+            record_object_key::<E>(self.seen, self.duplicate_key, key)?;
+        }
+        self.inner.visit_byte_buf(v)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        self.inner.visit_some(KeyCaptureDeserializer {
+            inner: deserializer,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        self.inner.visit_newtype_struct(KeyCaptureDeserializer {
+            inner: deserializer,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> std::result::Result<Self::Value, A::Error> {
+        self.inner.visit_enum(KeyCaptureEnumAccess {
+            inner: data,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+}
+
+struct KeyCaptureEnumAccess<'a, A> {
+    inner: A,
+    seen: &'a mut HashSet<String>,
+    duplicate_key: &'a Cell<bool>,
+}
+
+impl<'de, 'a, A: EnumAccess<'de>> EnumAccess<'de> for KeyCaptureEnumAccess<'a, A> {
+    type Error = A::Error;
+    type Variant = A::Variant;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> std::result::Result<(V::Value, Self::Variant), Self::Error> {
+        self.inner.variant_seed(KeyCaptureSeed {
+            inner: seed,
+            seen: self.seen,
+            duplicate_key: self.duplicate_key,
+        })
+    }
+}
+
 fn parse_strict_json<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T, RouteFailure> {
-    let StrictValue(value) = serde_json::from_slice::<StrictValue>(body)
-        .map_err(|_| route_invalid("Malformed JSON body"))?;
-    serde_json::from_value(value).map_err(|_| route_invalid("Invalid JSON request schema"))
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let duplicate_key = Cell::new(false);
+    let value = T::deserialize(StrictJsonDeserializer {
+        inner: &mut de,
+        duplicate_key: &duplicate_key,
+    })
+    .map_err(|err| {
+        if duplicate_key.get() || !matches!(err.classify(), serde_json::error::Category::Data) {
+            route_invalid("Malformed JSON body")
+        } else {
+            route_invalid("Invalid JSON request schema")
+        }
+    })?;
+    de.end().map_err(|_| route_invalid("Malformed JSON body"))?;
+    Ok(value)
 }
 
 fn namespace_ref(namespace: String) -> NamespaceRef {
@@ -1378,6 +2111,19 @@ fn namespace_descriptor(record: &IndexRecord) -> WireNamespaceDescriptor<'_> {
         lexical_search_enabled: lexical_search_enabled(),
         shard_count: record.shard_count(),
         shard_routing: record.shard_routing,
+    }
+}
+
+const CAPACITY_429_LOG_BURST: u64 = 5;
+const CAPACITY_429_LOG_SAMPLE_EVERY: u64 = 256;
+static CAPACITY_429_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn sample_capacity_429_log(counter: &AtomicU64) -> Option<u64> {
+    let seen = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= CAPACITY_429_LOG_BURST || seen.is_multiple_of(CAPACITY_429_LOG_SAMPLE_EVERY) {
+        Some(seen)
+    } else {
+        None
     }
 }
 
@@ -1457,7 +2203,9 @@ fn native_error_response(
             "Committed state could not be verified",
         ),
     };
-    if status == 429 || status >= 500 {
+    if status >= 500
+        || (status == 429 && sample_capacity_429_log(&CAPACITY_429_LOG_COUNT).is_some())
+    {
         crate::observability::emit_operational_log(
             if status >= 500 { "error" } else { "warn" },
             "native_http_error",
@@ -2102,5 +2850,202 @@ mod tests {
             resolve_shard_hint(&bad_headers, &principal, &list_route),
             None
         );
+    }
+
+    fn assert_strict_json_error<T: DeserializeOwned>(
+        body: &[u8],
+        expected_message: &str,
+        case: &str,
+    ) {
+        match parse_strict_json::<T>(body) {
+            Ok(_) => panic!("{case}: expected error {expected_message:?}, got Ok"),
+            Err(failure) => {
+                assert_eq!(failure.status, 400, "{case}");
+                assert_eq!(failure.code, "ValidationException", "{case}");
+                assert_eq!(failure.message.as_ref(), expected_message, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_strict_json_rejects_duplicate_keys_at_all_nesting_levels() {
+        let duplicate_cases: &[(&str, &[u8], &str)] = &[
+            (
+                "top_level_create_namespace",
+                br#"{"vector":{"dimension":8,"metric":"cosine"},"vector":{"dimension":4,"metric":"cosine"}}"#,
+                "create_namespace",
+            ),
+            (
+                "nested_struct_vector_config",
+                br#"{"vector":{"dimension":8,"dimension":16,"metric":"cosine"}}"#,
+                "create_namespace",
+            ),
+            (
+                "escaped_duplicate_key",
+                br#"{"vector":{"dimension":8,"\u0064imension":16,"metric":"cosine"}}"#,
+                "create_namespace",
+            ),
+            (
+                "array_element_struct_duplicate_upsert_docs",
+                br#"{"documents":[{"key":"d1","vector":[1.0,0.0]},{"key":"d2","key":"d3","vector":[0.0,1.0]}]}"#,
+                "upsert_docs",
+            ),
+            (
+                "nested_metadata_value_object_duplicate",
+                br#"{"documents":[{"key":"d1","vector":[1.0],"metadata":{"nested":{"a":1,"a":2}}}]}"#,
+                "upsert_docs",
+            ),
+            (
+                "nested_metadata_array_of_objects_duplicate",
+                br#"{"documents":[{"key":"d1","vector":[1.0],"metadata":{"items":[{"x":1},{"y":2,"y":3}]}}]}"#,
+                "upsert_docs",
+            ),
+            (
+                "query_filter_nested_duplicate_in_array",
+                br#"{"top_k":5,"vector":[1.0],"filter":{"$and":[{"tag":"a","tag":"b"}]}}"#,
+                "query",
+            ),
+            (
+                "tagged_enum_fusion_duplicate_tag",
+                br#"{"top_k":5,"vector":[1.0],"fusion":{"type":"rrf","k":60,"type":"linear"}}"#,
+                "query",
+            ),
+            (
+                "tagged_enum_fusion_duplicate_field",
+                br#"{"top_k":5,"vector":[1.0],"fusion":{"type":"rrf","k":60,"k":10}}"#,
+                "query",
+            ),
+            (
+                "tagged_enum_fusion_nested_extra_duplicate",
+                br#"{"top_k":5,"vector":[1.0],"fusion":{"type":"rrf","extra":{"a":1,"a":2}}}"#,
+                "query",
+            ),
+            (
+                "query_batch_nested_item_duplicate",
+                br#"{"queries":[{"top_k":5,"vector":[1.0]},{"top_k":5,"top_k":10,"vector":[1.0]}]}"#,
+                "query_batch",
+            ),
+            (
+                "supersede_memory_nested_replacement_metadata_duplicate",
+                br#"{"target_id":"m1","replacement":{"id":"m2","text":"hi","vector":[1.0],"agent_id":"a1","metadata":{"k":{"p":1,"p":2}}}}"#,
+                "supersede_memory",
+            ),
+        ];
+
+        for &(case, body, kind) in duplicate_cases {
+            match kind {
+                "create_namespace" => assert_strict_json_error::<CreateNamespaceBody>(
+                    body,
+                    "Malformed JSON body",
+                    case,
+                ),
+                "upsert_docs" => assert_strict_json_error::<UpsertDocumentsBody>(
+                    body,
+                    "Malformed JSON body",
+                    case,
+                ),
+                "query" => assert_strict_json_error::<QueryBody>(body, "Malformed JSON body", case),
+                "query_batch" => {
+                    assert_strict_json_error::<QueryBatchBody>(body, "Malformed JSON body", case)
+                }
+                "supersede_memory" => assert_strict_json_error::<SupersedeMemoryBody>(
+                    body,
+                    "Malformed JSON body",
+                    case,
+                ),
+                other => unreachable!("unexpected test kind {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_strict_json_maps_schema_syntax_and_trailing_errors_accurately() {
+        // Schema errors -> "Invalid JSON request schema"
+        assert_strict_json_error::<CreateNamespaceBody>(
+            br#"{}"#,
+            "Invalid JSON request schema",
+            "missing_required_field",
+        );
+        assert_strict_json_error::<CreateNamespaceBody>(
+            br#"{"vector":{"dimension":8,"metric":"cosine"},"unexpected":true}"#,
+            "Invalid JSON request schema",
+            "unknown_field",
+        );
+        assert_strict_json_error::<CreateNamespaceBody>(
+            br#"{"vector":{"dimension":"eight","metric":"cosine"}}"#,
+            "Invalid JSON request schema",
+            "wrong_field_type",
+        );
+        assert_strict_json_error::<CreateNamespaceBody>(
+            br#"{"vector":{"dimension":8,"metric":"dot"}}"#,
+            "Invalid JSON request schema",
+            "invalid_enum_variant",
+        );
+        assert_strict_json_error::<QueryBody>(
+            br#"{"top_k":5,"fusion":{"type":"rrf","unknown":1}}"#,
+            "Invalid JSON request schema",
+            "tagged_enum_unknown_field",
+        );
+        assert_strict_json_error::<QueryBody>(
+            br#"{"top_k":5,"fusion":{"type":"bogus"}}"#,
+            "Invalid JSON request schema",
+            "tagged_enum_unknown_variant",
+        );
+
+        // Syntax / EOF / trailing garbage -> "Malformed JSON body"
+        assert_strict_json_error::<CreateNamespaceBody>(b"", "Malformed JSON body", "empty_body");
+        assert_strict_json_error::<CreateNamespaceBody>(
+            br#"{"vector":{"dimension":8"#,
+            "Malformed JSON body",
+            "truncated_json",
+        );
+        assert_strict_json_error::<CreateNamespaceBody>(
+            br#"{"vector":}"#,
+            "Malformed JSON body",
+            "syntax_error",
+        );
+        assert_strict_json_error::<DeleteDocumentsBody>(
+            br#"{"keys":["k1",]}"#,
+            "Malformed JSON body",
+            "trailing_comma",
+        );
+        assert_strict_json_error::<DeleteDocumentsBody>(
+            b"{\xff}",
+            "Malformed JSON body",
+            "invalid_utf8",
+        );
+        assert_strict_json_error::<DeleteDocumentsBody>(
+            br#"{"keys":["k1"]} trailing"#,
+            "Malformed JSON body",
+            "trailing_garbage",
+        );
+        assert_strict_json_error::<DeleteDocumentsBody>(
+            br#"{"keys":["k1"]}{}"#,
+            "Malformed JSON body",
+            "trailing_object",
+        );
+
+        // Valid complex payloads succeed (including whitespace around JSON, nested Value, tagged enum)
+        let query: QueryBody = parse_strict_json(
+            br#"  {"mode":"hybrid","vector":[1.0,2.0],"text_query":"hello","top_k":10,"filter":{"$and":[{"env":"prod"},{"score":{"$gte":1}}]},"fusion":{"type":"linear","alpha":0.7},"consistency":"eventual","max_staleness_ms":500,"facets":["env"]}  "#,
+        )
+        .ok()
+        .expect("valid complex query");
+        assert_eq!(query.top_k, 10);
+        assert!(
+            matches!(query.fusion, Some(WireFusion::Linear { alpha }) if (alpha - 0.7).abs() < f64::EPSILON)
+        );
+    }
+
+    #[test]
+    fn capacity_429_log_sampler_bounds_burst_and_samples_thereafter() {
+        let counter = AtomicU64::new(0);
+        let mut logged = Vec::new();
+        for _ in 0..=512 {
+            if let Some(count) = sample_capacity_429_log(&counter) {
+                logged.push(count);
+            }
+        }
+        assert_eq!(logged, vec![1, 2, 3, 4, 5, 256, 512]);
     }
 }

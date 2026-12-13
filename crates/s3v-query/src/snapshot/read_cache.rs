@@ -3,12 +3,13 @@ use super::{
     SharedWalBatchBudget, VerifiedWalFlight, WalFlightParticipant, WalRef, WalRetentionTiming,
     wal_batch_budget,
 };
+use parking_lot::{Mutex as ParkingMutex, MutexGuard as ParkingMutexGuard, RwLock};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{
             AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -146,6 +147,33 @@ impl Drop for ResetEvictingFlag<'_> {
     }
 }
 
+pub(super) struct EvictLock(ParkingMutex<()>);
+
+impl EvictLock {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self(ParkingMutex::new(()))
+    }
+
+    /// Acquires the underlying `parking_lot::Mutex` without poisoning.
+    #[inline]
+    pub(super) fn acquire(&self) -> ParkingMutexGuard<'_, ()> {
+        self.0.lock()
+    }
+
+    /// Compatibility shim for callers outside `read_cache.rs` that invoke `.lock().expect(...)`.
+    #[inline]
+    pub(super) fn lock(&self) -> Result<ParkingMutexGuard<'_, ()>, std::convert::Infallible> {
+        Ok(self.0.lock())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn try_acquire(&self) -> Option<ParkingMutexGuard<'_, ()>> {
+        self.0.try_lock()
+    }
+}
+
 pub(super) struct ReadCache<K, V> {
     pub(super) budget: usize,
     max_entries: usize,
@@ -155,7 +183,7 @@ pub(super) struct ReadCache<K, V> {
     total_entries: Arc<AtomicUsize>,
     access_clock: Arc<AtomicU64>,
     pub(super) evicting: Arc<AtomicBool>,
-    pub(super) evict_lock: Arc<Mutex<()>>,
+    pub(super) evict_lock: Arc<EvictLock>,
     pub(super) stripes: Arc<[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES]>,
 }
 
@@ -417,13 +445,14 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
-    pub(super) fn peek_slot_hashed<Q: KeyEquivalent<K> + ?Sized>(
+    pub(super) fn peek_slot_hashed_with_is_head<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         hash: u64,
         key: &Q,
-    ) -> Option<&LruSlot<K, V>> {
+    ) -> Option<(bool, &LruSlot<K, V>)> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
-        self.slots[slot_idx].as_ref()
+        let is_head = self.head == slot_idx as u32;
+        self.slots[slot_idx].as_ref().map(|slot| (is_head, slot))
     }
 
     #[inline]
@@ -555,7 +584,11 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         Some(self.remove_at(pos, slot_idx))
     }
 
-    pub(super) fn put_hashed(&mut self, hash: u64, entry: CacheEntry<K, V>) {
+    pub(super) fn put_hashed(
+        &mut self,
+        hash: u64,
+        entry: CacheEntry<K, V>,
+    ) -> Option<CacheEntry<K, V>> {
         self.ensure_capacity();
         let mask = self.buckets.len() - 1;
         let mut pos = Self::bucket_start(hash, mask);
@@ -563,7 +596,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             let slot_idx = (self.buckets[pos] - 1) as usize;
             let slot = self.slots[slot_idx].as_mut().expect("live bucket slot");
             if slot.hash == hash && slot.entry.key == entry.key {
-                slot.entry = entry;
+                let replaced = std::mem::replace(&mut slot.entry, entry);
                 if self.scan_resistant {
                     let freq = slot.freq.get_mut();
                     let was_cold = *freq == 0;
@@ -576,7 +609,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
                 } else {
                     self.move_to_front(slot_idx as u32);
                 }
-                return;
+                return Some(replaced);
             }
             pos = (pos + 1) & mask;
         }
@@ -609,6 +642,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         } else {
             self.link_front(new_idx as u32);
         }
+        None
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Arc<K>, &CacheEntry<K, V>)> {
@@ -801,7 +835,7 @@ impl WalKey {
 // Weak entries can help overlapping readers even for batches that bypass the
 // resident cache. Dropping the last reader still frees the decoded payload and
 // releases its original reservation. No index/epoch-wide trust is implied.
-pub(super) type LiveWalBatches = ReadCache<WalKey, Mutex<LiveWalEntry>>;
+pub(super) type LiveWalBatches = ReadCache<WalKey, std::sync::Mutex<LiveWalEntry>>;
 
 impl LiveWalBatches {
     pub(super) fn verified(
@@ -814,13 +848,14 @@ impl LiveWalBatches {
         batch.reserved_by(owner).then_some(batch)
     }
 
-    fn entry(&self, key: &WalKey) -> Option<Arc<Mutex<LiveWalEntry>>> {
+    fn entry(&self, key: &WalKey) -> Option<Arc<std::sync::Mutex<LiveWalEntry>>> {
         if let Some(entry) = self.get(key) {
             return Some(entry);
         }
         // Includes the LRU node, owned key, weak handles, lock and allocator overhead.
         let charge = 1024 + key.owned_key_bytes();
-        (charge <= self.budget).then(|| self.remember(key.clone(), Mutex::default(), charge))
+        (charge <= self.budget)
+            .then(|| self.remember(key.clone(), std::sync::Mutex::default(), charge))
     }
 
     pub(super) fn participate(
@@ -1013,7 +1048,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             total_entries: Arc::new(AtomicUsize::new(0)),
             access_clock: Arc::new(AtomicU64::new(1)),
             evicting: Arc::new(AtomicBool::new(false)),
-            evict_lock: Arc::new(Mutex::new(())),
+            evict_lock: Arc::new(EvictLock::new()),
             stripes: Arc::new(stripes),
         }
     }
@@ -1021,11 +1056,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn with_scan_resistance(mut self, enabled: bool) -> Self {
         self.scan_resistant = enabled;
         for stripe in self.stripes.iter() {
-            stripe
-                .write()
-                .expect("snapshot cache")
-                .entries
-                .set_scan_resistance(enabled);
+            stripe.write().entries.set_scan_resistance(enabled);
         }
         self
     }
@@ -1051,15 +1082,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn tenant_bytes(&self, tenant: &str) -> usize {
         self.stripes
             .iter()
-            .map(|stripe| {
-                stripe
-                    .read()
-                    .expect("snapshot cache")
-                    .tenant_bytes
-                    .get(tenant)
-                    .copied()
-                    .unwrap_or(0)
-            })
+            .map(|stripe| stripe.read().tenant_bytes.get(tenant).copied().unwrap_or(0))
             .sum()
     }
 
@@ -1068,7 +1091,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         self.stripes[idx]
             .read()
-            .expect("snapshot cache")
             .entries
             .peek_hashed(hash, key)
             .is_some()
@@ -1079,7 +1101,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         self.stripes[idx]
             .read()
-            .expect("snapshot cache")
             .entries
             .peek_hashed(hash, key)
             .map(|entry| f(entry.value.as_ref()))
@@ -1093,7 +1114,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     ) -> Option<T> {
         let mut best: Option<(B, T)> = None;
         for stripe_lock in self.stripes.iter() {
-            let stripe = stripe_lock.read().expect("snapshot cache");
+            let stripe = stripe_lock.read();
             for (k, entry) in stripe.entries.iter() {
                 if predicate(k, entry.value.as_ref()) {
                     let s = score(k);
@@ -1110,59 +1131,102 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let was_none = self.per_tenant_budget.is_none();
         self.per_tenant_budget = bytes;
         if let Some(cap) = bytes {
-            let _evict = self.evict_lock.lock().expect("snapshot cache evict");
-            self.evicting.store(true, SeqCst);
-            let _reset = ResetEvictingFlag(&self.evicting);
-            let mut over: BTreeSet<String> = BTreeSet::new();
-            let mut totals: HashMap<String, usize, FastBuildHasher> =
-                HashMap::with_hasher(FastBuildHasher);
-            for stripe_lock in self.stripes.iter() {
-                let mut stripe = stripe_lock.write().expect("snapshot cache");
-                if was_none && !stripe.entries.is_empty() {
-                    stripe.rebuild_tenant_order();
+            let mut evicted_entries = Vec::new();
+            {
+                let _evict = self.evict_lock.acquire();
+                self.evicting.store(true, SeqCst);
+                let _reset = ResetEvictingFlag(&self.evicting);
+                let mut over: BTreeSet<String> = BTreeSet::new();
+                let mut totals: HashMap<String, usize, FastBuildHasher> =
+                    HashMap::with_hasher(FastBuildHasher);
+                for stripe_lock in self.stripes.iter() {
+                    if was_none {
+                        let needs_rebuild = !stripe_lock.read().entries.is_empty();
+                        if needs_rebuild {
+                            let mut stripe = stripe_lock.write();
+                            if !stripe.entries.is_empty() {
+                                stripe.rebuild_tenant_order();
+                            }
+                            for (tenant, used) in &stripe.tenant_bytes {
+                                *totals.entry(tenant.clone()).or_default() += *used;
+                            }
+                            continue;
+                        }
+                    }
+                    let stripe = stripe_lock.read();
+                    for (tenant, used) in &stripe.tenant_bytes {
+                        *totals.entry(tenant.clone()).or_default() += *used;
+                    }
                 }
-                for (tenant, used) in &stripe.tenant_bytes {
-                    *totals.entry(tenant.clone()).or_default() += *used;
+                for (tenant, used) in totals {
+                    if used > cap {
+                        over.insert(tenant);
+                    }
+                }
+                for tenant in over {
+                    self.trim_tenant_to_collecting(&tenant, cap, &mut evicted_entries);
                 }
             }
-            for (tenant, used) in totals {
-                if used > cap {
-                    over.insert(tenant);
-                }
-            }
-            for tenant in over {
-                self.trim_tenant_to_locked(&tenant, cap);
-            }
+            drop(evicted_entries);
         }
     }
 
     pub(super) fn evict_tenant(&self, tenant: &str) -> usize {
-        let _evict = self.evict_lock.lock().expect("snapshot cache evict");
-        self.remove_matching_locked(|k| k.tenant() == tenant)
+        let mut evicted_entries = Vec::new();
+        let removed = {
+            let _evict = self.evict_lock.acquire();
+            self.remove_matching_locked(|k| k.tenant() == tenant, &mut evicted_entries)
+        };
+        drop(evicted_entries);
+        removed
     }
 
     pub(super) fn evict_index(&self, id: &IndexId) -> usize {
-        let _evict = self.evict_lock.lock().expect("snapshot cache evict");
-        self.remove_matching_locked(|k| k.index_id() == id)
+        let mut evicted_entries = Vec::new();
+        let removed = {
+            let _evict = self.evict_lock.acquire();
+            self.remove_matching_locked(|k| k.index_id() == id, &mut evicted_entries)
+        };
+        drop(evicted_entries);
+        removed
     }
 
-    fn remove_matching_locked(&self, mut predicate: impl FnMut(&K) -> bool) -> usize {
+    fn remove_matching_locked(
+        &self,
+        mut predicate: impl FnMut(&K) -> bool,
+        evicted: &mut Vec<CacheEntry<K, V>>,
+    ) -> usize {
         let mut total_removed = 0usize;
         let mut total_freed = 0usize;
         for stripe_lock in self.stripes.iter() {
-            let mut stripe = stripe_lock.write().expect("snapshot cache");
-            let keys: Vec<Arc<K>> = stripe
-                .entries
-                .iter()
-                .filter(|(k, _)| predicate(k.as_ref()))
-                .map(|(k, _)| Arc::clone(k))
-                .collect();
-            for key in keys {
-                if let Some(charge) = stripe.remove_key(key.as_ref()) {
-                    total_removed += 1;
-                    total_freed += charge;
-                }
+            let has_match = {
+                let stripe = stripe_lock.read();
+                !stripe.entries.is_empty()
+                    && stripe.entries.iter().any(|(k, _)| predicate(k.as_ref()))
+            };
+            if !has_match {
+                continue;
             }
+            let (keys, removed_from_stripe) = {
+                let mut stripe = stripe_lock.write();
+                let keys: Vec<Arc<K>> = stripe
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| predicate(k.as_ref()))
+                    .map(|(k, _)| Arc::clone(k))
+                    .collect();
+                let mut removed_from_stripe = Vec::with_capacity(keys.len());
+                for key in &keys {
+                    if let Some(entry) = stripe.remove_key(key.as_ref()) {
+                        total_removed += 1;
+                        total_freed += entry.charge;
+                        removed_from_stripe.push(entry);
+                    }
+                }
+                (keys, removed_from_stripe)
+            };
+            drop(keys);
+            evicted.extend(removed_from_stripe);
         }
         if total_removed > 0 {
             self.total_entries.fetch_sub(total_removed, Release);
@@ -1190,18 +1254,25 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
-        if self.scan_resistant {
-            let stripe = self.stripes[idx].read().expect("snapshot cache");
-            let slot = stripe.entries.peek_slot_hashed(hash, key)?;
-            let f = slot.freq.load(Relaxed);
-            if f > 0 {
-                if f < 3 {
-                    let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
+        {
+            let stripe = self.stripes[idx].read();
+            let (is_head, slot) = stripe.entries.peek_slot_hashed_with_is_head(hash, key)?;
+            if self.scan_resistant {
+                let f = slot.freq.load(Relaxed);
+                if f > 0 {
+                    if f < 3 {
+                        let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
+                    }
+                    return Some((Arc::clone(&slot.entry.value), slot.entry.charge));
                 }
+            } else if !track_tenant
+                && is_head
+                && slot.entry.access_seq == self.access_clock.load(Relaxed)
+            {
                 return Some((Arc::clone(&slot.entry.value), slot.entry.charge));
             }
         }
-        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
+        let mut stripe = self.stripes[idx].write();
         let seq = if track_tenant {
             self.next_seq()
         } else {
@@ -1256,10 +1327,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
     }
 
-    fn evict_oldest_across_stripes_locked(&self) -> bool {
+    fn evict_oldest_across_stripes_collecting(&self, evicted: &mut Vec<CacheEntry<K, V>>) -> bool {
         let mut best: Option<((bool, u8, u64), usize)> = None;
         for (idx, stripe_lock) in self.stripes.iter().enumerate() {
-            let stripe = stripe_lock.read().expect("snapshot cache");
+            let stripe = stripe_lock.read();
             let has_cold = stripe.entries.has_cold();
             if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
                 let candidate = (!has_cold, tail_freq, entry.access_seq);
@@ -1272,20 +1343,40 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             return false;
         };
         let track_tenant = self.per_tenant_budget.is_some();
-        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
-        let Some(charge) = stripe.evict_oldest(track_tenant, &self.access_clock) else {
+        let entry = {
+            let mut stripe = self.stripes[idx].write();
+            stripe.evict_oldest(track_tenant, &self.access_clock)
+        };
+        let Some(entry) = entry else {
             return false;
         };
+        let charge = entry.charge;
+        evicted.push(entry);
         self.total_entries.fetch_sub(1, Release);
         self.total_bytes.fetch_sub(charge, Release);
         true
     }
 
-    fn evict_oldest_for_tenant_across_stripes_locked(&self, tenant: &str) -> bool {
+    fn evict_oldest_for_tenant_across_stripes_collecting(
+        &self,
+        tenant: &str,
+        evicted: &mut Vec<CacheEntry<K, V>>,
+    ) -> bool {
         let mut oldest: Option<((u8, u64), usize)> = None;
         for (idx, stripe_lock) in self.stripes.iter().enumerate() {
-            let mut stripe = stripe_lock.write().expect("snapshot cache");
-            if let Some((freq, seq)) = stripe.peek_oldest_for_tenant(tenant)
+            let candidate = {
+                let stripe = stripe_lock.read();
+                stripe.peek_oldest_for_tenant_read(tenant)
+            };
+            let found = match candidate {
+                None => None,
+                Some(Ok(pair)) => Some(pair),
+                Some(Err(())) => {
+                    let mut stripe = stripe_lock.write();
+                    stripe.peek_oldest_for_tenant(tenant)
+                }
+            };
+            if let Some((freq, seq)) = found
                 && oldest.is_none_or(|(best_key, _)| (freq, seq) < best_key)
             {
                 oldest = Some(((freq, seq), idx));
@@ -1294,19 +1385,28 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let Some((_, idx)) = oldest else {
             return false;
         };
-        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
-        let Some(charge) = stripe.evict_oldest_for_tenant(tenant, &self.access_clock) else {
+        let entry = {
+            let mut stripe = self.stripes[idx].write();
+            stripe.evict_oldest_for_tenant(tenant, &self.access_clock)
+        };
+        let Some(entry) = entry else {
             return false;
         };
+        let charge = entry.charge;
+        evicted.push(entry);
         self.total_entries.fetch_sub(1, Release);
         self.total_bytes.fetch_sub(charge, Release);
         true
     }
 
-    pub(super) fn trim_to_locked(&self, bytes: usize) -> usize {
+    fn trim_to_collecting(
+        &self,
+        bytes: usize,
+        evicted_entries: &mut Vec<CacheEntry<K, V>>,
+    ) -> usize {
         let mut evicted = 0usize;
         while self.total_bytes.load(Acquire) > bytes {
-            if !self.evict_oldest_across_stripes_locked() {
+            if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
                 break;
             }
             evicted += 1;
@@ -1314,11 +1414,23 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         evicted
     }
 
-    fn trim_tenant_to_locked(&self, tenant: &str, bytes: usize) -> usize {
+    pub(super) fn trim_to_locked(&self, bytes: usize) -> usize {
+        let mut evicted_entries = Vec::new();
+        let evicted = self.trim_to_collecting(bytes, &mut evicted_entries);
+        drop(evicted_entries);
+        evicted
+    }
+
+    fn trim_tenant_to_collecting(
+        &self,
+        tenant: &str,
+        bytes: usize,
+        evicted_entries: &mut Vec<CacheEntry<K, V>>,
+    ) -> usize {
         let mut evicted = 0usize;
         while self.tenant_bytes(tenant) > bytes {
             assert!(
-                self.evict_oldest_for_tenant_across_stripes_locked(tenant),
+                self.evict_oldest_for_tenant_across_stripes_collecting(tenant, evicted_entries),
                 "charged tenant entry missing from LRU"
             );
             evicted += 1;
@@ -1334,7 +1446,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         budget: usize,
         mut trace: Option<&mut WalRetentionTiming>,
     ) -> Arc<V> {
-        let value = Arc::new(value);
         if let Some(t) = trace.as_deref_mut() {
             t.maximum_charge = t.maximum_charge.max(charge);
             t.minimum_budget = Some(t.minimum_budget.map_or(budget, |old| old.min(budget)));
@@ -1348,13 +1459,46 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
-            return value;
+            return Arc::new(value);
         }
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
-            let mut stripe = self.stripes[idx].write().expect("snapshot cache");
+            let stripe = self.stripes[idx].read();
+            if let Some((is_head, slot)) = stripe.entries.peek_slot_hashed_with_is_head(hash, &key)
+            {
+                if self.scan_resistant {
+                    let f = slot.freq.load(Relaxed);
+                    if f > 0 {
+                        if f < 3 {
+                            let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
+                        }
+                        if let Some(t) = trace {
+                            t.already_present += 1;
+                        }
+                        let existing_val = Arc::clone(&slot.entry.value);
+                        drop(stripe);
+                        drop(value);
+                        return existing_val;
+                    }
+                } else if !track_tenant
+                    && is_head
+                    && slot.entry.access_seq == self.access_clock.load(Relaxed)
+                {
+                    if let Some(t) = trace {
+                        t.already_present += 1;
+                    }
+                    let existing_val = Arc::clone(&slot.entry.value);
+                    drop(stripe);
+                    drop(value);
+                    return existing_val;
+                }
+            }
+        }
+        let value = Arc::new(value);
+        {
+            let mut stripe = self.stripes[idx].write();
             if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
                 let seq = if track_tenant {
                     self.next_seq()
@@ -1370,6 +1514,8 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 if let Some(t) = trace {
                     t.already_present += 1;
                 }
+                drop(stripe);
+                drop(value);
                 return existing_val;
             }
             if !self.evicting.load(Acquire)
@@ -1377,18 +1523,33 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 && self.try_reserve_under_stripe_lock(charge, budget)
             {
                 let seq = self.next_seq();
-                stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, false);
+                let replaced =
+                    stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, false);
                 if let Some(t) = trace {
                     t.inserted += 1;
                 }
+                drop(stripe);
+                drop(replaced);
                 return value;
             }
         }
 
-        let _evict = self.evict_lock.lock().expect("snapshot cache evict");
-        self.evicting.store(true, SeqCst);
-        let _reset = ResetEvictingFlag(&self.evicting);
-        self.remember_with_budget_locked(key, value, charge, budget, trace)
+        let mut evicted_entries = Vec::new();
+        let result = {
+            let _evict = self.evict_lock.acquire();
+            self.evicting.store(true, SeqCst);
+            let _reset = ResetEvictingFlag(&self.evicting);
+            self.remember_with_budget_collecting(
+                key,
+                value,
+                charge,
+                budget,
+                trace,
+                &mut evicted_entries,
+            )
+        };
+        drop(evicted_entries);
+        result
     }
 
     pub(super) fn remember_with_budget_locked(
@@ -1399,11 +1560,33 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         budget: usize,
         trace: Option<&mut WalRetentionTiming>,
     ) -> Arc<V> {
+        let mut evicted_entries = Vec::new();
+        let result = self.remember_with_budget_collecting(
+            key,
+            value,
+            charge,
+            budget,
+            trace,
+            &mut evicted_entries,
+        );
+        drop(evicted_entries);
+        result
+    }
+
+    fn remember_with_budget_collecting(
+        &self,
+        key: K,
+        value: Arc<V>,
+        charge: usize,
+        budget: usize,
+        trace: Option<&mut WalRetentionTiming>,
+        evicted_entries: &mut Vec<CacheEntry<K, V>>,
+    ) -> Arc<V> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
-            let mut stripe = self.stripes[idx].write().expect("snapshot cache");
+            let mut stripe = self.stripes[idx].write();
             if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
                 let seq = if track_tenant {
                     self.next_seq()
@@ -1419,26 +1602,28 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 if let Some(t) = trace {
                     t.already_present += 1;
                 }
+                drop(stripe);
+                drop(value);
                 return existing_val;
             }
         }
         let mut evicted = 0usize;
         if let Some(cap) = self.per_tenant_budget {
-            evicted += self.trim_tenant_to_locked(key.tenant(), cap - charge);
+            evicted += self.trim_tenant_to_collecting(key.tenant(), cap - charge, evicted_entries);
         }
         let mut spins = 0u32;
         loop {
             while self.total_entries.load(Acquire) >= self.max_entries {
-                if !self.evict_oldest_across_stripes_locked() {
+                if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
                     break;
                 }
                 evicted += 1;
             }
-            evicted += self.trim_to_locked(budget - charge);
+            evicted += self.trim_to_collecting(budget - charge, evicted_entries);
             if self.try_reserve_under_stripe_lock(charge, budget) {
                 break;
             }
-            if !self.evict_oldest_across_stripes_locked() {
+            if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
                 if spins < 4 {
                     std::hint::spin_loop();
                 } else {
@@ -1455,8 +1640,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             t.evicted_on_insert += evicted;
         }
         let seq = self.next_seq();
-        let mut stripe = self.stripes[idx].write().expect("snapshot cache");
-        stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, track_tenant);
+        let replaced = {
+            let mut stripe = self.stripes[idx].write();
+            stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, track_tenant)
+        };
+        if let Some(old) = replaced {
+            evicted_entries.push(old);
+        }
         value
     }
 }
@@ -1520,6 +1710,38 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         }
     }
 
+    fn peek_oldest_for_tenant_read(&self, tenant: &str) -> Option<Result<(u8, u64), ()>> {
+        let queue = self.tenant_order.get(tenant)?;
+        let (seq, key) = queue.front()?;
+        let hash = cache_key_hash(key.as_ref());
+        let Some((freq, _)) = self
+            .entries
+            .peek_hashed_with_freq(hash, key.as_ref())
+            .filter(|(_, entry)| entry.access_seq == *seq)
+        else {
+            return Some(Err(()));
+        };
+        if !self.entries.scan_resistant || freq == 0 {
+            return Some(Ok((freq, *seq)));
+        }
+        let mut best = (freq, *seq);
+        for (q_seq, q_key) in queue.iter().skip(1) {
+            let q_hash = cache_key_hash(q_key.as_ref());
+            if let Some((q_freq, _)) = self
+                .entries
+                .peek_hashed_with_freq(q_hash, q_key.as_ref())
+                .filter(|(_, entry)| entry.access_seq == *q_seq)
+                && (q_freq, *q_seq) < best
+            {
+                best = (q_freq, *q_seq);
+                if q_freq == 0 {
+                    break;
+                }
+            }
+        }
+        Some(Ok(best))
+    }
+
     fn peek_oldest_for_tenant(&mut self, tenant: &str) -> Option<(u8, u64)> {
         let scan_resistant = self.entries.scan_resistant;
         let queue = self.tenant_order.get_mut(tenant)?;
@@ -1555,7 +1777,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         None
     }
 
-    fn evict_oldest(&mut self, track_tenant: bool, access_clock: &AtomicU64) -> Option<usize> {
+    fn evict_oldest(
+        &mut self,
+        track_tenant: bool,
+        access_clock: &AtomicU64,
+    ) -> Option<CacheEntry<K, V>> {
         let mut touched_tenants: Vec<String> = Vec::new();
         let tenant_order = &mut self.tenant_order;
         let (key, entry) = self.entries.pop_lru_with_clock(|entry_key| {
@@ -1590,10 +1816,14 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
             }
         }
         self.release_charge(key.tenant(), entry.charge);
-        Some(entry.charge)
+        Some(entry)
     }
 
-    fn evict_oldest_for_tenant(&mut self, tenant: &str, access_clock: &AtomicU64) -> Option<usize> {
+    fn evict_oldest_for_tenant(
+        &mut self,
+        tenant: &str,
+        access_clock: &AtomicU64,
+    ) -> Option<CacheEntry<K, V>> {
         let scan_resistant = self.entries.scan_resistant;
         loop {
             let (seq, key) = {
@@ -1624,11 +1854,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         }
     }
 
-    fn remove_key(&mut self, key: &K) -> Option<usize> {
+    fn remove_key(&mut self, key: &K) -> Option<CacheEntry<K, V>> {
         let hash = cache_key_hash(key);
         let entry = self.entries.pop_hashed(hash, key)?;
         self.release_charge(key.tenant(), entry.charge);
-        Some(entry.charge)
+        Some(entry)
     }
 
     fn insert_prepared(
@@ -1639,12 +1869,12 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         charge: usize,
         seq: u64,
         track_tenant: bool,
-    ) {
+    ) -> Option<CacheEntry<K, V>> {
         debug_assert!(self.entries.peek_hashed(hash, &key).is_none());
         let tenant = key.tenant().to_owned();
         let key_arc = Arc::new(key);
         self.add_charge(&tenant, charge);
-        self.entries.put_hashed(
+        let replaced = self.entries.put_hashed(
             hash,
             CacheEntry {
                 key: Arc::clone(&key_arc),
@@ -1656,5 +1886,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         if track_tenant {
             self.record_tenant_access(&tenant, &key_arc, seq);
         }
+        replaced
     }
 }

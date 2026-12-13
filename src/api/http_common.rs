@@ -488,6 +488,7 @@ pub(in crate::api) fn validate_and_collect_headers(
     Ok(headers)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(in crate::api) enum BodyReadError {
     TooLarge,
     Invalid,
@@ -497,26 +498,52 @@ pub(in crate::api) async fn read_bounded_body(
     body: Body,
     limit: usize,
 ) -> std::result::Result<Bytes, BodyReadError> {
-    if body.size_hint().lower() > limit as u64 {
+    let size_hint_lower = body.size_hint().lower();
+    if size_hint_lower > limit as u64 {
         return Err(BodyReadError::TooLarge);
     }
-    let initial = usize::try_from(body.size_hint().lower())
-        .unwrap_or(0)
-        .min(limit)
-        .min(64 * 1024);
-    let mut out = Vec::with_capacity(initial);
+    let hinted_capacity = usize::try_from(size_hint_lower).unwrap_or(limit).min(limit);
     let mut stream = body.into_data_stream();
+    let mut single_chunk: Option<Bytes> = None;
+    let mut out: Option<Vec<u8>> = None;
+
     while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
         let chunk = chunk.map_err(|_| BodyReadError::Invalid)?;
-        let Some(next_len) = out.len().checked_add(chunk.len()) else {
-            return Err(BodyReadError::TooLarge);
-        };
-        if next_len > limit {
-            return Err(BodyReadError::TooLarge);
+        if chunk.is_empty() {
+            continue;
         }
-        out.extend_from_slice(&chunk);
+        if let Some(buf) = out.as_mut() {
+            let Some(next_len) = buf.len().checked_add(chunk.len()) else {
+                return Err(BodyReadError::TooLarge);
+            };
+            if next_len > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            buf.extend_from_slice(&chunk);
+        } else if let Some(first) = single_chunk.take() {
+            let Some(next_len) = first.len().checked_add(chunk.len()) else {
+                return Err(BodyReadError::TooLarge);
+            };
+            if next_len > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            let mut buf = Vec::with_capacity(hinted_capacity.max(next_len).min(limit));
+            buf.extend_from_slice(&first);
+            buf.extend_from_slice(&chunk);
+            out = Some(buf);
+        } else {
+            if chunk.len() > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            single_chunk = Some(chunk);
+        }
     }
-    Ok(Bytes::from(out))
+
+    if let Some(buf) = out {
+        Ok(Bytes::from(buf))
+    } else {
+        Ok(single_chunk.unwrap_or_default())
+    }
 }
 
 pub(in crate::api) fn auth_clock_now(
@@ -1092,5 +1119,150 @@ mod tests {
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
         assert_eq!(read_body_json(*err).await["message"], "tenant suspended");
         assert_eq!(evicted.lock().unwrap().len(), 2);
+    }
+
+    struct ScriptedBody {
+        chunks: std::collections::VecDeque<std::result::Result<Bytes, io::Error>>,
+        hint: hyper::body::SizeHint,
+    }
+
+    impl ScriptedBody {
+        fn new(
+            chunks: impl IntoIterator<Item = std::result::Result<Bytes, io::Error>>,
+            hint: hyper::body::SizeHint,
+        ) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+                hint,
+            }
+        }
+    }
+
+    impl HttpBody for ScriptedBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+        {
+            std::task::Poll::Ready(
+                self.chunks
+                    .pop_front()
+                    .map(|res| res.map(hyper::body::Frame::data)),
+            )
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            self.hint
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_single_frame_uses_zero_copy_fast_path() {
+        let empty = read_bounded_body(Body::empty(), 64).await.unwrap();
+        assert!(empty.is_empty());
+
+        let payload = Bytes::from(vec![b'a'; 128]);
+        let expected_ptr = payload.as_ptr();
+        let read = read_bounded_body(Body::from(payload), 128).await.unwrap();
+        assert_eq!(read.len(), 128);
+        assert_eq!(read.as_ptr(), expected_ptr);
+
+        let single_with_leading_empty = Bytes::from(vec![b'b'; 64]);
+        let expected_ptr = single_with_leading_empty.as_ptr();
+        let body = Body::new(ScriptedBody::new(
+            [
+                Ok(Bytes::new()),
+                Ok(single_with_leading_empty),
+                Ok(Bytes::new()),
+            ],
+            hyper::body::SizeHint::default(),
+        ));
+        let read = read_bounded_body(body, 64).await.unwrap();
+        assert_eq!(read.len(), 64);
+        assert_eq!(read.as_ptr(), expected_ptr);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_multi_frame_and_content_length_preallocation() {
+        let chunks = vec![
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"world!")),
+        ];
+        let unknown_len_body =
+            Body::new(ScriptedBody::new(chunks, hyper::body::SizeHint::default()));
+        let read = read_bounded_body(unknown_len_body, 12).await.unwrap();
+        assert_eq!(&read[..], b"hello world!");
+
+        let hinted_chunks = vec![
+            Ok(Bytes::from(vec![b'x'; 70_000])),
+            Ok(Bytes::from(vec![b'y'; 70_000])),
+        ];
+        let mut exact_hint = hyper::body::SizeHint::new();
+        exact_hint.set_lower(140_000);
+        exact_hint.set_upper(140_000);
+        let hinted_body = Body::new(ScriptedBody::new(hinted_chunks, exact_hint));
+        let read = read_bounded_body(hinted_body, 140_000).await.unwrap();
+        assert_eq!(read.len(), 140_000);
+        assert!(read[..70_000].iter().all(|&b| b == b'x'));
+        assert!(read[70_000..].iter().all(|&b| b == b'y'));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_enforces_limit_on_single_multi_and_spoofed_frames() {
+        // Spoofed Content-Length larger than limit is rejected immediately.
+        let mut oversized_hint = hyper::body::SizeHint::new();
+        oversized_hint.set_lower(65);
+        oversized_hint.set_upper(65);
+        let body = Body::new(ScriptedBody::new(
+            [Err(io::Error::other("should not poll"))],
+            oversized_hint,
+        ));
+        assert_eq!(
+            read_bounded_body(body, 64).await,
+            Err(BodyReadError::TooLarge)
+        );
+
+        // Single oversized frame with missing Content-Length is rejected.
+        let single_over = Body::new(ScriptedBody::new(
+            [Ok(Bytes::from(vec![b'z'; 65]))],
+            hyper::body::SizeHint::default(),
+        ));
+        assert_eq!(
+            read_bounded_body(single_over, 64).await,
+            Err(BodyReadError::TooLarge)
+        );
+
+        // Multi-frame body exceeding limit even when Content-Length is spoofed smaller.
+        let mut spoofed_small = hyper::body::SizeHint::new();
+        spoofed_small.set_lower(4);
+        spoofed_small.set_upper(4);
+        let multi_over = Body::new(ScriptedBody::new(
+            [
+                Ok(Bytes::from(vec![b'a'; 32])),
+                Ok(Bytes::from(vec![b'b'; 33])),
+            ],
+            spoofed_small,
+        ));
+        assert_eq!(
+            read_bounded_body(multi_over, 64).await,
+            Err(BodyReadError::TooLarge)
+        );
+
+        // Stream transport error maps to BodyReadError::Invalid.
+        let errored = Body::new(ScriptedBody::new(
+            [
+                Ok(Bytes::from_static(b"ok")),
+                Err(io::Error::other("reset")),
+            ],
+            hyper::body::SizeHint::default(),
+        ));
+        assert_eq!(
+            read_bounded_body(errored, 64).await,
+            Err(BodyReadError::Invalid)
+        );
     }
 }

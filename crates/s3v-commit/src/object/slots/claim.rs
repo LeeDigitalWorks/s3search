@@ -8,6 +8,34 @@ use s3v_objstore::Error as StoreError;
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
+fn next_splitmix64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut x = PRNG_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn full_jitter_backoff(cap: Duration) -> Duration {
+    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
+    if cap_ns == 0 {
+        return Duration::ZERO;
+    }
+    let delay_ns = ((u128::from(next_splitmix64()) * u128::from(cap_ns)) >> 64) as u64;
+    Duration::from_nanos(delay_ns)
+}
+
+fn retry_backoff_cap(attempt: usize, max_shift: usize) -> Duration {
+    let shift = u32::try_from(attempt.min(max_shift)).unwrap_or(0);
+    Duration::from_millis(16_u64 << shift)
+}
+
+fn retry_full_jitter_backoff(attempt: usize, max_shift: usize) -> Duration {
+    full_jitter_backoff(retry_backoff_cap(attempt, max_shift))
+}
+
 impl SlotRuntime {
     pub(super) async fn prepare_slot_data(
         &self,
@@ -471,9 +499,7 @@ impl SlotRuntime {
             if backoff && attempt + 1 < CONTEND_ATTEMPTS {
                 // Readers on independent Pods otherwise retry the same Root in
                 // lockstep. Keep the CAS budget and reload the Root after the wait.
-                let window_ms = 8_u64 << attempt.min(4);
-                let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % window_ms;
-                root_trace::backoff(Duration::from_millis(window_ms + jitter)).await;
+                root_trace::backoff(retry_full_jitter_backoff(attempt, 4)).await;
             }
         }
         Err(CommitError::Capacity(crate::SLOT_CONTROL_CONTENTION.into()))
@@ -513,9 +539,7 @@ impl SlotRuntime {
                     // Another initializer can win allocation while its first Root is
                     // still pending. Re-read the Root and resume a rootless index.
                     if attempt + 1 < CONTEND_ATTEMPTS {
-                        let window_ms = 8_u64 << attempt.min(3);
-                        let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % window_ms;
-                        root_trace::backoff(Duration::from_millis(window_ms + jitter)).await;
+                        root_trace::backoff(retry_full_jitter_backoff(attempt, 3)).await;
                     }
                 }
                 result => return result,
@@ -1328,5 +1352,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token.owner, "api-writer");
+    }
+
+    #[test]
+    fn slot_retry_backoff_uses_full_jitter_within_cap() {
+        assert_eq!(full_jitter_backoff(Duration::ZERO), Duration::ZERO);
+        for max_shift in [3, 4] {
+            for attempt in 0..CONTEND_ATTEMPTS {
+                let cap = retry_backoff_cap(attempt, max_shift);
+                let mut seen = std::collections::BTreeSet::new();
+                for _ in 0..64 {
+                    let delay = retry_full_jitter_backoff(attempt, max_shift);
+                    assert!(
+                        delay < cap,
+                        "max_shift={max_shift} attempt={attempt}: delay {delay:?} must be strictly below cap {cap:?}"
+                    );
+                    seen.insert(delay);
+                }
+                assert!(
+                    seen.len() > 1,
+                    "max_shift={max_shift} attempt={attempt}: backoff should jitter across samples"
+                );
+            }
+        }
     }
 }

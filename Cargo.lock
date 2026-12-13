@@ -2684,6 +2684,7 @@ dependencies = [
  "futures",
  "lru 0.19.2",
  "object_store",
+ "parking_lot",
  "s3v-filter",
  "s3v-format",
  "s3v-index",

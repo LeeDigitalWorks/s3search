@@ -31,6 +31,38 @@ pub const CONSISTENCY_EVENTUAL: &str = "eventual";
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBHOOK_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBHOOK_MAX_ATTEMPTS: usize = 3;
+const WEBHOOK_RETRY_BASE_MS: u64 = 25;
+
+fn next_splitmix64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut x = PRNG_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn full_jitter_backoff(cap: Duration) -> Duration {
+    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
+    if cap_ns == 0 {
+        return Duration::ZERO;
+    }
+    let delay_ns = ((u128::from(next_splitmix64()) * u128::from(cap_ns)) >> 64) as u64;
+    Duration::from_nanos(delay_ns)
+}
+
+fn webhook_retry_cap(attempt: usize) -> Duration {
+    if attempt == 0 {
+        return Duration::ZERO;
+    }
+    let shift = u32::try_from((attempt - 1).min(10)).unwrap_or(10);
+    Duration::from_millis(WEBHOOK_RETRY_BASE_MS.saturating_mul(1_u64 << shift))
+}
+
+fn webhook_retry_backoff(attempt: usize) -> Duration {
+    full_jitter_backoff(webhook_retry_cap(attempt))
+}
 
 /// Single billable/metered operation or storage snapshot event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -214,7 +246,7 @@ impl MeteringSink for HttpWebhookSink {
             let mut last_err = None;
             for attempt in 0..WEBHOOK_MAX_ATTEMPTS {
                 if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(25 * (1 << (attempt - 1)))).await;
+                    tokio::time::sleep(webhook_retry_backoff(attempt)).await;
                 }
                 let response = self
                     .client
@@ -689,5 +721,27 @@ mod tests {
         assert_eq!(updated.seen_event_ids.len(), 3);
         assert!(!updated.seen_event_ids.contains("e2"));
         assert!(updated.seen_event_ids.contains("e1"));
+    }
+
+    #[test]
+    fn webhook_retry_backoff_uses_full_jitter_within_cap() {
+        assert_eq!(full_jitter_backoff(Duration::ZERO), Duration::ZERO);
+        assert_eq!(webhook_retry_backoff(0), Duration::ZERO);
+        for attempt in 1..WEBHOOK_MAX_ATTEMPTS {
+            let cap = webhook_retry_cap(attempt);
+            let mut seen = BTreeSet::new();
+            for _ in 0..64 {
+                let delay = webhook_retry_backoff(attempt);
+                assert!(
+                    delay < cap,
+                    "attempt {attempt}: delay {delay:?} must be strictly below cap {cap:?}"
+                );
+                seen.insert(delay);
+            }
+            assert!(
+                seen.len() > 1,
+                "attempt {attempt}: backoff should jitter across samples"
+            );
+        }
     }
 }

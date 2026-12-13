@@ -7,10 +7,7 @@ use crate::{CentroidQuery, Result, SearchHit, snapshot::MaterializationTiming};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_index::centroid_blocks::Cluster;
 use s3v_proto::{IndexId, Snapshot};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub const DEFAULT_HIERARCHICAL_L0_PROBES: usize = 4;
@@ -509,21 +506,25 @@ fn merge_search_results(
     if extra_hits.is_empty() {
         return;
     }
-    let mut by_key: BTreeMap<String, SearchHit> = BTreeMap::new();
-    for hit in std::mem::take(best_hits) {
-        by_key.insert(hit.key.clone(), hit);
+    let best_len = best_hits.len();
+    // Preserve exact provenance parity with `BTreeMap`: `best_hits` wins over
+    // `extra_hits` (last duplicate within `best_hits` wins; first within `extra_hits` wins).
+    let mut merged: Vec<(SearchHit, usize)> = Vec::with_capacity(best_len + extra_hits.len());
+    for (idx, hit) in best_hits.drain(..).enumerate() {
+        merged.push((hit, best_len - 1 - idx));
     }
-    for hit in extra_hits {
-        by_key.entry(hit.key.clone()).or_insert(hit);
+    for (idx, hit) in extra_hits.into_iter().enumerate() {
+        merged.push((hit, best_len + idx));
     }
-    let mut merged: Vec<SearchHit> = by_key.into_values().collect();
-    merged.sort_by(|a, b| {
-        a.distance
-            .total_cmp(&b.distance)
-            .then_with(|| a.key.cmp(&b.key))
+    merged.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then_with(|| a.1.cmp(&b.1)));
+    merged.dedup_by(|a, b| a.0.key == b.0.key);
+    merged.sort_unstable_by(|a, b| {
+        a.0.distance
+            .total_cmp(&b.0.distance)
+            .then_with(|| a.0.key.cmp(&b.0.key))
     });
     merged.truncate(top_k);
-    *best_hits = merged;
+    best_hits.extend(merged.into_iter().map(|(hit, _)| hit));
     if super::prepared_query::skip_matched_records() {
         if !best_records.is_empty() {
             *best_records = Arc::clone(&compact_search::EMPTY_RECORDS);
@@ -533,12 +534,246 @@ fn merge_search_results(
     if best_records.is_empty() && extra_records.is_empty() {
         return;
     }
-    let kept: BTreeSet<&str> = best_hits.iter().map(|h| h.key.as_str()).collect();
     let mut records = Records::new();
-    for key in kept {
-        if let Some(record) = best_records.get(key).or_else(|| extra_records.get(key)) {
-            records.insert(key.to_owned(), record.clone());
+    for hit in best_hits.iter() {
+        if let Some(record) = best_records
+            .get(&hit.key)
+            .or_else(|| extra_records.get(&hit.key))
+        {
+            records.insert(hit.key.clone(), record.clone());
         }
     }
     *best_records = Arc::new(records);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s3v_proto::{Document, VersionedDocument};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn merge_search_results_reference(
+        best_hits: &mut Vec<SearchHit>,
+        best_records: &mut Arc<Records>,
+        extra_hits: Vec<SearchHit>,
+        extra_records: &Records,
+        top_k: usize,
+    ) {
+        if extra_hits.is_empty() {
+            return;
+        }
+        let mut by_key: BTreeMap<String, SearchHit> = BTreeMap::new();
+        for hit in std::mem::take(best_hits) {
+            by_key.insert(hit.key.clone(), hit);
+        }
+        for hit in extra_hits {
+            by_key.entry(hit.key.clone()).or_insert(hit);
+        }
+        let mut merged: Vec<SearchHit> = by_key.into_values().collect();
+        merged.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        merged.truncate(top_k);
+        *best_hits = merged;
+        if super::super::prepared_query::skip_matched_records() {
+            if !best_records.is_empty() {
+                *best_records = Arc::clone(&compact_search::EMPTY_RECORDS);
+            }
+            return;
+        }
+        if best_records.is_empty() && extra_records.is_empty() {
+            return;
+        }
+        let kept: BTreeSet<&str> = best_hits.iter().map(|h| h.key.as_str()).collect();
+        let mut records = Records::new();
+        for key in kept {
+            if let Some(record) = best_records.get(key).or_else(|| extra_records.get(key)) {
+                records.insert(key.to_owned(), record.clone());
+            }
+        }
+        *best_records = Arc::new(records);
+    }
+
+    fn hit(key: &str, distance: f64, sequence: u64) -> SearchHit {
+        SearchHit {
+            key: key.to_owned(),
+            distance,
+            sequence,
+        }
+    }
+
+    fn record(key: &str, sequence: u64, marker: f32) -> VersionedDocument {
+        VersionedDocument {
+            sequence,
+            document: Document {
+                key: key.to_owned(),
+                vector: vec![marker, sequence as f32],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }
+    }
+
+    #[test]
+    fn merge_search_results_matches_reference_for_ties_dedup_and_provenance() {
+        let cases = [
+            (
+                "tie_breaking_and_shard_provenance",
+                vec![
+                    hit("k-b", 1.0, 10),
+                    hit("k-dup-best", 2.0, 11),
+                    hit("k-dup-best", 1.5, 12),
+                    hit("k-shared", 3.0, 13),
+                    hit("k-neg-zero", -0.0, 14),
+                ],
+                vec![
+                    hit("k-a", 1.0, 20),
+                    hit("k-shared", 0.1, 21), // worse provenance, smaller dist: must NOT overwrite
+                    hit("k-dup-extra", 1.0, 22),
+                    hit("k-dup-extra", 0.5, 23), // second in extra: first extra must win
+                    hit("k-pos-zero", 0.0, 24),
+                ],
+                5,
+            ),
+            (
+                "empty_best_hits",
+                vec![],
+                vec![
+                    hit("z", 0.5, 1),
+                    hit("a", 0.5, 2),
+                    hit("m", 0.25, 3),
+                    hit("a", 0.1, 4),
+                ],
+                3,
+            ),
+            (
+                "empty_extra_hits_noop",
+                vec![hit("only", 4.2, 7), hit("second", 1.1, 8)],
+                vec![],
+                1,
+            ),
+            (
+                "top_k_zero_truncates_all",
+                vec![hit("a", 0.1, 1)],
+                vec![hit("b", 0.2, 2)],
+                0,
+            ),
+            (
+                "top_k_larger_than_merged",
+                vec![hit("c", 2.0, 1), hit("a", 1.0, 2)],
+                vec![hit("b", 1.0, 3), hit("a", 0.5, 4)],
+                16,
+            ),
+        ];
+
+        let mut base_records = Records::new();
+        for (k, seq, marker) in [
+            ("k-b", 10, 1.0),
+            ("k-dup-best", 12, 2.0),
+            ("k-shared", 13, 3.0),
+            ("k-neg-zero", 14, 4.0),
+            ("only", 7, 5.0),
+            ("a", 2, 6.0),
+        ] {
+            base_records.insert(k.to_owned(), record(k, seq, marker));
+        }
+        let mut extra_records = Records::new();
+        for (k, seq, marker) in [
+            ("k-a", 20, 10.0),
+            ("k-shared", 21, 11.0),
+            ("k-dup-extra", 22, 12.0),
+            ("k-pos-zero", 24, 13.0),
+            ("z", 1, 14.0),
+            ("m", 3, 15.0),
+            ("b", 3, 16.0),
+            ("a", 4, 17.0),
+        ] {
+            extra_records.insert(k.to_owned(), record(k, seq, marker));
+        }
+
+        for (name, best_init, extra, top_k) in cases {
+            let mut actual_hits = best_init.clone();
+            let mut actual_records = Arc::new(base_records.clone());
+            merge_search_results(
+                &mut actual_hits,
+                &mut actual_records,
+                extra.clone(),
+                &extra_records,
+                top_k,
+            );
+
+            let mut expected_hits = best_init;
+            let mut expected_records = Arc::new(base_records.clone());
+            merge_search_results_reference(
+                &mut expected_hits,
+                &mut expected_records,
+                extra,
+                &extra_records,
+                top_k,
+            );
+
+            assert_eq!(actual_hits, expected_hits, "case {name}: hits mismatch");
+            assert_eq!(
+                actual_records.as_ref(),
+                expected_records.as_ref(),
+                "case {name}: records mismatch"
+            );
+        }
+
+        // Verify specific provenance and tie-breaking outcomes on case 0.
+        let mut hits = vec![hit("k-b", 1.0, 10), hit("k-shared", 3.0, 13)];
+        let mut recs = Arc::new(base_records);
+        merge_search_results(
+            &mut hits,
+            &mut recs,
+            vec![hit("k-a", 1.0, 20), hit("k-shared", 0.1, 21)],
+            &extra_records,
+            10,
+        );
+        assert_eq!(
+            hits,
+            vec![
+                hit("k-a", 1.0, 20),
+                hit("k-b", 1.0, 10),
+                hit("k-shared", 3.0, 13),
+            ]
+        );
+        assert_eq!(recs.get("k-shared").unwrap().sequence, 13);
+        assert_eq!(recs.get("k-shared").unwrap().document.vector[0], 3.0);
+    }
+
+    #[tokio::test]
+    async fn merge_search_results_respects_skip_matched_records() {
+        let mut best_records_map = Records::new();
+        best_records_map.insert("a".to_owned(), record("a", 1, 1.0));
+        let mut extra_records = Records::new();
+        extra_records.insert("b".to_owned(), record("b", 2, 2.0));
+
+        let best_init = vec![hit("a", 1.0, 1)];
+        let extra = vec![hit("b", 0.5, 2), hit("a", 0.1, 9)];
+
+        let (actual_hits, actual_records) =
+            super::super::prepared_query::with_skip_matched_records(true, async {
+                let mut hits = best_init.clone();
+                let mut recs = Arc::new(best_records_map.clone());
+                merge_search_results(&mut hits, &mut recs, extra.clone(), &extra_records, 5);
+                (hits, recs)
+            })
+            .await;
+
+        let (expected_hits, expected_records) =
+            super::super::prepared_query::with_skip_matched_records(true, async {
+                let mut hits = best_init;
+                let mut recs = Arc::new(best_records_map);
+                merge_search_results_reference(&mut hits, &mut recs, extra, &extra_records, 5);
+                (hits, recs)
+            })
+            .await;
+
+        assert_eq!(actual_hits, expected_hits);
+        assert!(actual_records.is_empty());
+        assert_eq!(actual_records.as_ref(), expected_records.as_ref());
+    }
 }

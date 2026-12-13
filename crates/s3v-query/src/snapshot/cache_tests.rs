@@ -1743,12 +1743,8 @@ async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_
 
     assert!(cache.bytes() <= 4_000);
     assert!(cache.len() <= 32);
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
-    let stripe_entries: usize = cache
-        .stripes
-        .iter()
-        .map(|s| s.read().unwrap().entries.len())
-        .sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().bytes).sum();
+    let stripe_entries: usize = cache.stripes.iter().map(|s| s.read().entries.len()).sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
     for t in ["tenant-0", "tenant-1", "tenant-2"] {
@@ -1782,7 +1778,6 @@ async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_
     let hot_stripe = &compact_cache.stripes[cache_stripe_index(&hot_key)];
     let queue_len = hot_stripe
         .read()
-        .unwrap()
         .tenant_order
         .get("noisy")
         .map_or(0, VecDeque::len);
@@ -1834,12 +1829,8 @@ fn read_cache_concurrent_fast_path_and_eviction_inserts_converge_under_tight_bud
     });
     assert!(cache.bytes() <= 600);
     assert!(cache.len() <= 8);
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
-    let stripe_entries: usize = cache
-        .stripes
-        .iter()
-        .map(|s| s.read().unwrap().entries.len())
-        .sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().bytes).sum();
+    let stripe_entries: usize = cache.stripes.iter().map(|s| s.read().entries.len()).sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
 }
@@ -2336,12 +2327,8 @@ fn read_cache_scan_resistant_per_tenant_invariants_remain_exact() {
     assert!(cache.tenant_bytes("tenant-a") <= 500);
     assert_eq!(cache.tenant_bytes("tenant-b"), 300);
 
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
-    let stripe_entries: usize = cache
-        .stripes
-        .iter()
-        .map(|s| s.read().unwrap().entries.len())
-        .sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().bytes).sum();
+    let stripe_entries: usize = cache.stripes.iter().map(|s| s.read().entries.len()).sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
 }
@@ -2425,12 +2412,8 @@ async fn read_cache_scan_resistant_per_tenant_concurrent_warm_reads_preserve_inv
         };
         assert_eq!(cache.get(&k).as_deref(), Some(&seq));
     }
-    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
-    let stripe_entries: usize = cache
-        .stripes
-        .iter()
-        .map(|s| s.read().unwrap().entries.len())
-        .sum();
+    let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().bytes).sum();
+    let stripe_entries: usize = cache.stripes.iter().map(|s| s.read().entries.len()).sum();
     assert_eq!(cache.bytes(), stripe_bytes);
     assert_eq!(cache.len(), stripe_entries);
 }
@@ -2566,12 +2549,8 @@ fn read_cache_scan_resistant_concurrent_shared_reads_promotions_evictions_and_bu
         |cache: &ReadCache<ScopedKey, u64>, max_bytes: usize, max_len: usize| {
             assert!(cache.bytes() <= max_bytes);
             assert!(cache.len() <= max_len);
-            let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().unwrap().bytes).sum();
-            let stripe_entries: usize = cache
-                .stripes
-                .iter()
-                .map(|s| s.read().unwrap().entries.len())
-                .sum();
+            let stripe_bytes: usize = cache.stripes.iter().map(|s| s.read().bytes).sum();
+            let stripe_entries: usize = cache.stripes.iter().map(|s| s.read().entries.len()).sum();
             assert_eq!(cache.bytes(), stripe_bytes);
             assert_eq!(cache.len(), stripe_entries);
         };
@@ -2593,7 +2572,7 @@ fn read_cache_scan_resistant_concurrent_shared_reads_promotions_evictions_and_bu
             assert_eq!(*cache.get(key).unwrap(), i as u64);
         }
         let hash = cache_key_hash(key);
-        let stripe = cache.stripes[cache_stripe_index(key)].read().unwrap();
+        let stripe = cache.stripes[cache_stripe_index(key)].read();
         let (freq, _) = stripe.entries.peek_hashed_with_freq(hash, key).unwrap();
         assert_eq!(freq, 3, "hot key must saturate at freq == 3");
     }
@@ -2605,7 +2584,7 @@ fn read_cache_scan_resistant_concurrent_shared_reads_promotions_evictions_and_bu
     for (i, key) in cold_keys.iter().enumerate() {
         cache.remember(key.clone(), 100 + i as u64, 100);
         let hash = cache_key_hash(key);
-        let stripe = cache.stripes[cache_stripe_index(key)].read().unwrap();
+        let stripe = cache.stripes[cache_stripe_index(key)].read();
         let (freq, _) = stripe.entries.peek_hashed_with_freq(hash, key).unwrap();
         assert_eq!(freq, 0, "fresh key must start cold (freq == 0)");
     }
@@ -3163,9 +3142,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let (v1, c1) = cache.get_charged_ref(&borrowed_hot).unwrap();
         assert_eq!(c1, 100);
         {
-            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
-                .read()
-                .unwrap();
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
                 .entries
                 .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
@@ -3175,9 +3152,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let v2 = cache.get_ref(&borrowed_hot).unwrap();
         assert!(Arc::ptr_eq(&v1, &v2));
         {
-            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
-                .read()
-                .unwrap();
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
                 .entries
                 .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
@@ -3187,9 +3162,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let v3 = cache.get_ref(&borrowed_hot).unwrap();
         assert!(Arc::ptr_eq(&v1, &v3));
         {
-            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
-                .read()
-                .unwrap();
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
                 .entries
                 .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
@@ -3283,9 +3256,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let (v1, c1) = cache.get_charged_ref(&borrowed_hot).unwrap();
         assert_eq!(c1, 100);
         {
-            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
-                .read()
-                .unwrap();
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
                 .entries
                 .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
@@ -3295,9 +3266,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let v2 = cache.get_ref(&borrowed_hot).unwrap();
         assert!(Arc::ptr_eq(&v1, &v2));
         {
-            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
-                .read()
-                .unwrap();
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
                 .entries
                 .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
@@ -3307,9 +3276,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let v3 = cache.get_ref(&borrowed_hot).unwrap();
         assert!(Arc::ptr_eq(&v1, &v3));
         {
-            let stripe = cache.stripes[cache_stripe_index(&owned_hot)]
-                .read()
-                .unwrap();
+            let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
                 .entries
                 .peek_hashed_with_freq(cache_key_hash(&borrowed_hot), &borrowed_hot)
@@ -3416,4 +3383,239 @@ fn snapshot_cache_borrowed_probe_helpers_hit_cached_entries() {
     );
     let hit_page = cache.cached_centroid_page(&ckpt, &page_ref).unwrap();
     assert!(Arc::ptr_eq(&inserted_page, &hit_page));
+}
+
+#[test]
+fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
+    use std::sync::{
+        Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    enum CacheHandle {
+        Weak(Weak<ReadCache<ScopedKey, ReenteringDrop>>),
+        Cloned(ReadCache<ScopedKey, ReenteringDrop>),
+    }
+
+    impl CacheHandle {
+        fn get(&self, key: &ScopedKey) -> Option<Arc<ReenteringDrop>> {
+            match self {
+                Self::Weak(w) => w.upgrade().and_then(|c| c.get(key)),
+                Self::Cloned(c) => c.get(key),
+            }
+        }
+
+        fn remember(
+            &self,
+            key: ScopedKey,
+            val: ReenteringDrop,
+            charge: usize,
+        ) -> Option<Arc<ReenteringDrop>> {
+            match self {
+                Self::Weak(w) => w.upgrade().map(|c| c.remember(key, val, charge)),
+                Self::Cloned(c) => Some(c.remember(key, val, charge)),
+            }
+        }
+
+        fn assert_unlocked(&self, stripe: usize) {
+            let assert_cache = |c: &ReadCache<ScopedKey, ReenteringDrop>| {
+                assert!(
+                    c.stripes[stripe].try_write().is_some(),
+                    "stripe lock must be released before dropping evicted entry"
+                );
+                assert!(
+                    c.evict_lock.try_acquire().is_some(),
+                    "evict_lock must be released before dropping evicted entry"
+                );
+            };
+            match self {
+                Self::Weak(w) => {
+                    if let Some(c) = w.upgrade() {
+                        assert_cache(&c);
+                    }
+                }
+                Self::Cloned(c) => assert_cache(c),
+            }
+        }
+    }
+
+    struct ReenteringDrop {
+        cache: CacheHandle,
+        target_stripe: usize,
+        probe_key: ScopedKey,
+        insert_key: ScopedKey,
+        dropped_once: Arc<AtomicBool>,
+        drop_count: Arc<AtomicUsize>,
+        reentered_get: Arc<AtomicBool>,
+        reentered_insert: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReenteringDrop {
+        fn drop(&mut self) {
+            self.drop_count.fetch_add(1, Ordering::SeqCst);
+            if self.dropped_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.cache.assert_unlocked(self.target_stripe);
+
+            // Re-enter the SAME stripe via get and remember (insert) during eviction drop.
+            let _ = self.cache.get(&self.probe_key);
+            self.reentered_get.store(true, Ordering::SeqCst);
+
+            let cloned_handle = match &self.cache {
+                CacheHandle::Weak(w) => CacheHandle::Weak(Weak::clone(w)),
+                CacheHandle::Cloned(c) => CacheHandle::Cloned(c.clone()),
+            };
+            let inserted = self.cache.remember(
+                self.insert_key.clone(),
+                ReenteringDrop {
+                    cache: cloned_handle,
+                    target_stripe: self.target_stripe,
+                    probe_key: self.probe_key.clone(),
+                    insert_key: self.insert_key.clone(),
+                    dropped_once: Arc::new(AtomicBool::new(true)),
+                    drop_count: Arc::clone(&self.drop_count),
+                    reentered_get: Arc::clone(&self.reentered_get),
+                    reentered_insert: Arc::clone(&self.reentered_insert),
+                },
+                50,
+            );
+            self.reentered_insert.store(true, Ordering::SeqCst);
+            drop(inserted);
+        }
+    }
+
+    let make_stripe_keys =
+        |tenant: &str, index: &str, stripe: usize, count: usize| -> Vec<ScopedKey> {
+            let id = IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            };
+            (0u64..)
+                .map(|seq| ScopedKey {
+                    id: id.clone(),
+                    seq,
+                })
+                .filter(|k| cache_stripe_index(k) == stripe)
+                .take(count)
+                .collect()
+        };
+
+    // 1. Insert-triggered eviction (both strict LRU and scan-resistant modes).
+    for scan_resistant in [false, true] {
+        let keys = make_stripe_keys("tenant-a", "idx-a", 0, 4);
+        let cache = Arc::new(
+            ReadCache::<ScopedKey, ReenteringDrop>::with_capacity(100, 2)
+                .with_scan_resistance(scan_resistant),
+        );
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        let reentered_get = Arc::new(AtomicBool::new(false));
+        let reentered_insert = Arc::new(AtomicBool::new(false));
+
+        let noop_val = |dropped_once: bool| ReenteringDrop {
+            cache: CacheHandle::Weak(Arc::downgrade(&cache)),
+            target_stripe: 0,
+            probe_key: keys[1].clone(),
+            insert_key: keys[3].clone(),
+            dropped_once: Arc::new(AtomicBool::new(dropped_once)),
+            drop_count: Arc::clone(&drop_count),
+            reentered_get: Arc::clone(&reentered_get),
+            reentered_insert: Arc::clone(&reentered_insert),
+        };
+
+        cache.remember(keys[0].clone(), noop_val(false), 50);
+        cache.remember(keys[1].clone(), noop_val(true), 50);
+        // Inserting keys[2] in the same stripe evicts keys[0]; Drop re-enters stripe 0 via get + remember.
+        cache.remember(keys[2].clone(), noop_val(true), 50);
+
+        assert!(reentered_get.load(Ordering::SeqCst));
+        assert!(reentered_insert.load(Ordering::SeqCst));
+        assert!(cache.get(&keys[3]).is_some());
+        assert!(cache.bytes() <= 100);
+        assert!(cache.len() <= 2);
+        drop(cache);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 4);
+    }
+
+    // 2. evict_tenant, evict_index, and set_per_tenant_budget off-lock drops re-entering same stripe.
+    for mode in ["evict_tenant", "evict_index", "set_per_tenant_budget"] {
+        let keys_a = make_stripe_keys("tenant-a", "idx-a", 3, 3);
+        let keys_b = make_stripe_keys("tenant-b", "idx-b", 3, 2);
+        let mut cache = ReadCache::<ScopedKey, ReenteringDrop>::with_capacity(500, 16);
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        let reentered_get = Arc::new(AtomicBool::new(false));
+        let reentered_insert = Arc::new(AtomicBool::new(false));
+
+        let val_a = ReenteringDrop {
+            cache: CacheHandle::Cloned(cache.clone()),
+            target_stripe: 3,
+            probe_key: keys_b[0].clone(),
+            insert_key: keys_b[1].clone(),
+            dropped_once: Arc::new(AtomicBool::new(false)),
+            drop_count: Arc::clone(&drop_count),
+            reentered_get: Arc::clone(&reentered_get),
+            reentered_insert: Arc::clone(&reentered_insert),
+        };
+        let val_b = ReenteringDrop {
+            cache: CacheHandle::Cloned(cache.clone()),
+            target_stripe: 3,
+            probe_key: keys_b[0].clone(),
+            insert_key: keys_b[1].clone(),
+            dropped_once: Arc::new(AtomicBool::new(true)),
+            drop_count: Arc::clone(&drop_count),
+            reentered_get: Arc::clone(&reentered_get),
+            reentered_insert: Arc::clone(&reentered_insert),
+        };
+
+        cache.remember(keys_a[0].clone(), val_a, 100);
+        cache.remember(keys_b[0].clone(), val_b, 100);
+
+        match mode {
+            "evict_tenant" => assert_eq!(cache.evict_tenant("tenant-a"), 1),
+            "evict_index" => assert_eq!(cache.evict_index(&keys_a[0].id), 1),
+            "set_per_tenant_budget" => cache.set_per_tenant_budget(Some(50)),
+            _ => unreachable!(),
+        }
+
+        assert!(reentered_get.load(Ordering::SeqCst));
+        assert!(reentered_insert.load(Ordering::SeqCst));
+        assert!(cache.get(&keys_b[1]).is_some());
+        cache.evict_tenant("tenant-a");
+        cache.evict_tenant("tenant-b");
+        assert_eq!(cache.len(), 0);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[test]
+fn read_cache_strict_lru_read_lock_paths_do_not_take_write_lock_on_misses_or_current_head() {
+    let cache = ReadCache::<usize, usize>::with_capacity(1_000, 8);
+    let keys: Vec<usize> = (0usize..)
+        .filter(|k| cache_stripe_index(k) == 0)
+        .take(3)
+        .collect();
+    cache.remember(keys[0], 10, 100);
+    // Advance access_seq of keys[0] to current access_clock via first get.
+    assert_eq!(cache.get(&keys[0]).as_deref(), Some(&10));
+
+    // Hold a read lock on stripe 0; misses and current-head hits/duplicate-remember must succeed
+    // under read lock without attempting to acquire the stripe write lock.
+    let _read_guard = cache.stripes[0].read();
+    assert!(cache.get(&keys[1]).is_none());
+    assert_eq!(cache.get(&keys[0]).as_deref(), Some(&10));
+    assert_eq!(*cache.remember(keys[0], 999, 100), 10);
 }

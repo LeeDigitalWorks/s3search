@@ -27,8 +27,11 @@ use url::{Host, Url};
 pub const OBSERVABILITY_AUTH_HEADER_ENV: &str = "S3SEARCH_OBSERVABILITY_AUTH_HEADER";
 
 const SINK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const SINK_POOL_MAX_IDLE_PER_HOST: usize = 4;
 const SINK_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 const SINK_MAX_ATTEMPTS: usize = 3;
+const SINK_RETRY_BASE_MS: u64 = 25;
 const MAX_SINK_RESPONSE_BYTES: usize = 1024 * 1024;
 static GLOBAL_PIPELINE: RwLock<Option<Weak<ObservabilityPipeline>>> = RwLock::new(None);
 
@@ -730,11 +733,44 @@ async fn run_flusher(
 fn build_sink_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .tls_version_min(reqwest::tls::Version::TLS_1_3)
+        .connect_timeout(SINK_CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(SINK_POOL_MAX_IDLE_PER_HOST)
         .timeout(SINK_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
         .map_err(|err| Error::Dependency(format!("failed to build observability client: {err}")))
+}
+
+fn next_splitmix64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut x = PRNG_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn full_jitter_backoff(cap: Duration) -> Duration {
+    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
+    if cap_ns == 0 {
+        return Duration::ZERO;
+    }
+    let delay_ns = ((u128::from(next_splitmix64()) * u128::from(cap_ns)) >> 64) as u64;
+    Duration::from_nanos(delay_ns)
+}
+
+fn sink_retry_cap(attempt: usize) -> Duration {
+    if attempt == 0 {
+        return Duration::ZERO;
+    }
+    let shift = u32::try_from((attempt - 1).min(10)).unwrap_or(10);
+    Duration::from_millis(SINK_RETRY_BASE_MS.saturating_mul(1_u64 << shift))
+}
+
+fn sink_retry_backoff(attempt: usize) -> Duration {
+    full_jitter_backoff(sink_retry_cap(attempt))
 }
 
 fn validate_sink_url(name: &str, raw: &str) -> Result<Url> {
@@ -820,7 +856,7 @@ async fn post_with_retries(
         let mut last_err = None;
         for attempt in 0..SINK_MAX_ATTEMPTS {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(25 * (1 << (attempt - 1)))).await;
+                tokio::time::sleep(sink_retry_backoff(attempt)).await;
             }
             let mut req = client
                 .post(url)
@@ -1180,5 +1216,28 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[test]
+    fn sink_retry_backoff_uses_full_jitter_within_cap() {
+        assert_eq!(full_jitter_backoff(Duration::ZERO), Duration::ZERO);
+        assert_eq!(sink_retry_backoff(0), Duration::ZERO);
+        for attempt in 1..SINK_MAX_ATTEMPTS {
+            let cap = sink_retry_cap(attempt);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..64 {
+                let delay = sink_retry_backoff(attempt);
+                assert!(
+                    delay < cap,
+                    "attempt {attempt}: delay {delay:?} must be strictly below cap {cap:?}"
+                );
+                seen.insert(delay);
+            }
+            assert!(
+                seen.len() > 1,
+                "attempt {attempt}: backoff should jitter across samples"
+            );
+        }
+        assert!(build_sink_http_client().is_ok());
     }
 }
