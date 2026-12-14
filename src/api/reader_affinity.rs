@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -99,12 +99,25 @@ pub struct ReaderAffinityMetrics {
     pub round_robin_dispatches: u64,
 }
 
+const HEALTHY_BIT: u64 = 1 << 63;
+const DRAINING_BIT: u64 = 1 << 62;
+const INFLIGHT_MASK: u64 = (1 << 62) - 1;
+const MAX_OVERFLOW_RETRIES: usize = 8;
+
+#[inline]
+fn is_eligible_bits(bits: u64) -> bool {
+    (bits & HEALTHY_BIT) != 0 && (bits & DRAINING_BIT) == 0
+}
+
+#[inline]
+fn inflight_from_bits(bits: u64) -> usize {
+    usize::try_from(bits & INFLIGHT_MASK).unwrap_or(usize::MAX)
+}
+
 struct NodeSlot {
     id: String,
     endpoint: String,
-    healthy: AtomicBool,
-    draining: AtomicBool,
-    inflight: AtomicUsize,
+    state: AtomicU64,
 }
 
 struct PoolCounters {
@@ -135,6 +148,10 @@ struct ReaderPoolInner {
 }
 
 /// Client/edge-side reader pool implementing soft namespace affinity with load-aware fallback.
+///
+/// `max_primary_inflight` is a soft placement threshold that triggers spill to alternate readers
+/// and falls back to balanced overflow when all eligible readers are above threshold. Hard tenant
+/// overload and concurrency enforcement belongs to `crate::admission::LocalAdmission`.
 #[derive(Clone)]
 pub struct ReaderPool {
     inner: Arc<ReaderPoolInner>,
@@ -149,7 +166,7 @@ pub struct ReaderLease {
 impl Drop for ReaderLease {
     fn drop(&mut self) {
         self.inner.nodes[self.node_index]
-            .inflight
+            .state
             .fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -188,9 +205,7 @@ impl ReaderPool {
             slots.push(NodeSlot {
                 id: spec.id,
                 endpoint: spec.endpoint,
-                healthy: AtomicBool::new(true),
-                draining: AtomicBool::new(false),
-                inflight: AtomicUsize::new(0),
+                state: AtomicU64::new(HEALTHY_BIT),
             });
         }
         Ok(Self {
@@ -209,7 +224,11 @@ impl ReaderPool {
             .nodes
             .get(index)
             .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
-        slot.healthy.store(healthy, Ordering::Release);
+        if healthy {
+            slot.state.fetch_or(HEALTHY_BIT, Ordering::AcqRel);
+        } else {
+            slot.state.fetch_and(!HEALTHY_BIT, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -219,7 +238,11 @@ impl ReaderPool {
             .nodes
             .get(index)
             .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
-        slot.draining.store(draining, Ordering::Release);
+        if draining {
+            slot.state.fetch_or(DRAINING_BIT, Ordering::AcqRel);
+        } else {
+            slot.state.fetch_and(!DRAINING_BIT, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -227,12 +250,15 @@ impl ReaderPool {
         self.inner
             .nodes
             .iter()
-            .map(|slot| ReaderNodeSnapshot {
-                id: slot.id.clone(),
-                endpoint: slot.endpoint.clone(),
-                healthy: slot.healthy.load(Ordering::Acquire),
-                draining: slot.draining.load(Ordering::Acquire),
-                inflight: slot.inflight.load(Ordering::Acquire),
+            .map(|slot| {
+                let bits = slot.state.load(Ordering::Acquire);
+                ReaderNodeSnapshot {
+                    id: slot.id.clone(),
+                    endpoint: slot.endpoint.clone(),
+                    healthy: (bits & HEALTHY_BIT) != 0,
+                    draining: (bits & DRAINING_BIT) != 0,
+                    inflight: inflight_from_bits(bits),
+                }
             })
             .collect()
     }
@@ -256,48 +282,37 @@ impl ReaderPool {
     }
 
     pub fn route(&self, key: &AffinityKey<'_>) -> Option<RoutingDecision> {
-        let eligible: Vec<usize> = self
-            .inner
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                (slot.healthy.load(Ordering::Acquire) && !slot.draining.load(Ordering::Acquire))
-                    .then_some(idx)
-            })
-            .collect();
-        if eligible.is_empty() {
-            self.inner
-                .counters
-                .no_eligible
-                .fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-
         match self.inner.config.mode {
             ReaderRoutingMode::RoundRobin => {
-                let cursor = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed);
-                let chosen = eligible[cursor % eligible.len()];
-                self.inner.nodes[chosen]
-                    .inflight
-                    .fetch_add(1, Ordering::AcqRel);
+                let n = self.inner.nodes.len();
+                let start = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+                for offset in 0..n {
+                    let chosen = (start + offset) % n;
+                    if try_acquire_lease(&self.inner.nodes[chosen], None) {
+                        self.inner
+                            .counters
+                            .round_robin_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Some(self.build_decision(chosen, false));
+                    }
+                }
                 self.inner
                     .counters
-                    .round_robin_dispatches
+                    .no_eligible
                     .fetch_add(1, Ordering::Relaxed);
-                Some(self.build_decision(chosen, false))
+                None
             }
-            ReaderRoutingMode::SoftNamespaceAffinity => self.route_soft_affinity(key, &eligible),
+            ReaderRoutingMode::SoftNamespaceAffinity => self.route_soft_affinity(key),
         }
     }
 
-    fn route_soft_affinity(
-        &self,
-        key: &AffinityKey<'_>,
-        eligible: &[usize],
-    ) -> Option<RoutingDecision> {
+    fn route_soft_affinity(&self, key: &AffinityKey<'_>) -> Option<RoutingDecision> {
+        let n = self.inner.nodes.len();
         let mut primary_idx = 0usize;
         let mut best_global_weight = 0u64;
+        let mut primary_eligible = false;
+        let mut eligible: Vec<(u64, usize)> = Vec::with_capacity(n);
+
         for (idx, slot) in self.inner.nodes.iter().enumerate() {
             let w = hrw_weight(&slot.id, key);
             if idx == 0
@@ -306,22 +321,42 @@ impl ReaderPool {
             {
                 best_global_weight = w;
                 primary_idx = idx;
+                primary_eligible = is_eligible_bits(slot.state.load(Ordering::Acquire));
+            }
+            if is_eligible_bits(slot.state.load(Ordering::Acquire)) {
+                eligible.push((w, idx));
             }
         }
 
-        let mut ranked_eligible: Vec<(u64, usize)> = eligible
-            .iter()
-            .map(|&idx| (hrw_weight(&self.inner.nodes[idx].id, key), idx))
-            .collect();
-        ranked_eligible.sort_unstable_by(|a, b| {
+        if eligible.is_empty() {
+            self.inner
+                .counters
+                .no_eligible
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        let cap = self.inner.config.max_primary_inflight;
+        // Fast path: acquire global primary without sorting remaining candidates.
+        if primary_eligible && try_acquire_lease(&self.inner.nodes[primary_idx], Some(cap)) {
+            self.inner
+                .counters
+                .primary_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(self.build_decision(primary_idx, false));
+        }
+
+        eligible.sort_unstable_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| self.inner.nodes[a.1].id.cmp(&self.inner.nodes[b.1].id))
         });
 
-        let cap = self.inner.config.max_primary_inflight;
         let mut chosen = None;
-        for &(_, idx) in &ranked_eligible {
-            if try_acquire_under_cap(&self.inner.nodes[idx].inflight, cap) {
+        for &(_, idx) in &eligible {
+            if idx == primary_idx && !primary_eligible {
+                continue;
+            }
+            if try_acquire_lease(&self.inner.nodes[idx], Some(cap)) {
                 chosen = Some(idx);
                 break;
             }
@@ -329,37 +364,25 @@ impl ReaderPool {
 
         let chosen = match chosen {
             Some(idx) => idx,
-            None => {
-                // Every eligible node is at/above max_primary_inflight: spill to least-loaded node.
-                let mut best_idx = ranked_eligible[0].1;
-                let mut best_inflight = self.inner.nodes[best_idx].inflight.load(Ordering::Acquire);
-                for &(_, idx) in ranked_eligible.iter().skip(1) {
-                    let inflight = self.inner.nodes[idx].inflight.load(Ordering::Acquire);
-                    if inflight < best_inflight {
-                        best_inflight = inflight;
-                        best_idx = idx;
-                    }
+            None => match self.acquire_saturated_least_loaded(&eligible) {
+                Some(idx) => idx,
+                None => {
+                    self.inner
+                        .counters
+                        .no_eligible
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
                 }
-                self.inner.nodes[best_idx]
-                    .inflight
-                    .fetch_add(1, Ordering::AcqRel);
-                best_idx
-            }
+            },
         };
 
-        let primary_eligible = self.inner.nodes[primary_idx]
-            .healthy
-            .load(Ordering::Acquire)
-            && !self.inner.nodes[primary_idx]
-                .draining
-                .load(Ordering::Acquire);
         let used_fallback = chosen != primary_idx;
         if !used_fallback {
             self.inner
                 .counters
                 .primary_hits
                 .fetch_add(1, Ordering::Relaxed);
-        } else if !primary_eligible {
+        } else if !is_eligible_bits(self.inner.nodes[primary_idx].state.load(Ordering::Acquire)) {
             self.inner
                 .counters
                 .unhealthy_fallbacks
@@ -371,6 +394,47 @@ impl ReaderPool {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Some(self.build_decision(chosen, used_fallback))
+    }
+
+    fn acquire_saturated_least_loaded(&self, eligible: &[(u64, usize)]) -> Option<usize> {
+        let len = eligible.len();
+        for _ in 0..MAX_OVERFLOW_RETRIES {
+            let start = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
+            let mut best: Option<(usize, u64, usize)> = None;
+            for offset in 0..len {
+                let idx = eligible[(start + offset) % len].1;
+                let cur = self.inner.nodes[idx].state.load(Ordering::Acquire);
+                if !is_eligible_bits(cur) {
+                    continue;
+                }
+                let inflight = inflight_from_bits(cur);
+                if best.is_none_or(|(_, _, best_inflight)| inflight < best_inflight) {
+                    best = Some((idx, cur, inflight));
+                }
+            }
+            let (best_idx, observed_bits, _) = best?;
+            if (observed_bits & INFLIGHT_MASK) < INFLIGHT_MASK
+                && self.inner.nodes[best_idx]
+                    .state
+                    .compare_exchange(
+                        observed_bits,
+                        observed_bits + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                return Some(best_idx);
+            }
+        }
+        let start = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = eligible[(start + offset) % len].1;
+            if try_acquire_lease(&self.inner.nodes[idx], None) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn build_decision(&self, chosen: usize, used_fallback: bool) -> RoutingDecision {
@@ -388,15 +452,27 @@ impl ReaderPool {
     }
 }
 
-fn try_acquire_under_cap(inflight: &AtomicUsize, cap: usize) -> bool {
-    let mut cur = inflight.load(Ordering::Acquire);
-    while cur < cap {
-        match inflight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+fn try_acquire_lease(slot: &NodeSlot, cap: Option<usize>) -> bool {
+    let mut cur = slot.state.load(Ordering::Acquire);
+    loop {
+        if !is_eligible_bits(cur) {
+            return false;
+        }
+        let inflight = cur & INFLIGHT_MASK;
+        if inflight >= INFLIGHT_MASK {
+            return false;
+        }
+        if cap.is_some_and(|limit| inflight >= limit as u64) {
+            return false;
+        }
+        match slot
+            .state
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => return true,
             Err(observed) => cur = observed,
         }
     }
-    false
 }
 
 fn hrw_weight(node_id: &str, key: &AffinityKey<'_>) -> u64 {
@@ -566,5 +642,94 @@ mod tests {
         }
         assert_eq!(counts, [10, 10, 10, 10]);
         assert_eq!(pool.metrics_snapshot().round_robin_dispatches, 40);
+    }
+
+    #[test]
+    fn concurrent_drain_fence_prevents_subsequent_lease_acquisition() {
+        use std::sync::atomic::AtomicBool;
+
+        let pool = ReaderPool::new(
+            sample_nodes(3),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::SoftNamespaceAffinity,
+                max_primary_inflight: 64,
+            },
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let drained = Arc::new(AtomicBool::new(false));
+        let post_drain_violation = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let pool = pool.clone();
+            let stop = Arc::clone(&stop);
+            let drained = Arc::clone(&drained);
+            let post_drain_violation = Arc::clone(&post_drain_violation);
+            handles.push(std::thread::spawn(move || {
+                let key =
+                    AffinityKey::new("tenant-fence", if tid % 2 == 0 { "ns-a" } else { "ns-b" });
+                while !stop.load(Ordering::Acquire) {
+                    if let Some(dec) = pool.route(&key) {
+                        if drained.load(Ordering::SeqCst) && dec.reader_index == 0 {
+                            // Confirm if a post-drain route acquired node 0 after drain became visible.
+                            post_drain_violation.fetch_add(1, Ordering::Relaxed);
+                        }
+                        drop(dec);
+                    }
+                }
+            }));
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        pool.set_node_draining(0, true).unwrap();
+        // Wait until all pre-drain leases on node 0 drain down to zero.
+        while pool.snapshot()[0].inflight > 0 {
+            std::thread::yield_now();
+        }
+        drained.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            post_drain_violation.load(Ordering::Relaxed),
+            0,
+            "drained node must never acquire a new lease after draining starts"
+        );
+        assert_eq!(pool.snapshot()[0].inflight, 0);
+    }
+
+    #[test]
+    fn saturated_least_loaded_fallback_spreads_equal_load_ties_across_nodes() {
+        let pool = ReaderPool::new(
+            sample_nodes(4),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::SoftNamespaceAffinity,
+                max_primary_inflight: 1,
+            },
+        )
+        .unwrap();
+        let key = AffinityKey::new("tenant-hot", "ns-saturated");
+        // First 4 leases fill all 4 nodes to cap=1.
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(pool.route(&key).unwrap());
+        }
+        assert!(pool.snapshot().iter().all(|n| n.inflight == 1));
+
+        // Next 8 saturated overflow leases must spread evenly across all 4 nodes (+2 each).
+        for _ in 0..8 {
+            held.push(pool.route(&key).unwrap());
+        }
+        let inflights: Vec<usize> = pool.snapshot().into_iter().map(|n| n.inflight).collect();
+        assert_eq!(
+            inflights,
+            vec![3, 3, 3, 3],
+            "saturated ties must balance evenly rather than concentrating on one node"
+        );
+        drop(held);
+        assert!(pool.snapshot().iter().all(|n| n.inflight == 0));
     }
 }

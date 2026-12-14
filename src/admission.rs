@@ -19,6 +19,8 @@ const CLASSES: [BudgetClass; 5] = [
 pub enum AdmissionError {
     #[error("invalid local admission input")]
     InvalidInput,
+    #[error("request weight exceeds configured tenant policy limit")]
+    WeightExceedsLimit,
     #[error("unknown admission tenant")]
     UnknownTenant,
     #[error("policy allocation unavailable")]
@@ -112,6 +114,7 @@ struct LocalLease {
     remaining: u64,
     bucket: u128,
     refill_at: Duration,
+    unmet_demand: bool,
 }
 struct Pending {
     id: String,
@@ -278,16 +281,15 @@ impl LocalAdmission {
         if lease.wire.policy_revision != policy.revision {
             return Err(AdmissionError::StaleLease);
         }
-        if lease.remaining < weight {
-            return Err(AdmissionError::BudgetExhausted);
+        // A weight above shaping capacity can never become admissible by waiting or refreshing.
+        let limit = &lease.wire.policy.limits.budgets[budget.index()];
+        let max_admissible = limit.burst.min(limit.max_grant_units).min(lease.wire.units);
+        if weight > max_admissible {
+            return Err(AdmissionError::WeightExceedsLimit);
         }
-        // A weight above shaping capacity can never become admissible by waiting.
-        if weight
-            > lease.wire.policy.limits.budgets[budget.index()]
-                .burst
-                .min(lease.wire.units)
-        {
-            return Err(AdmissionError::InvalidInput);
+        if lease.remaining < weight {
+            lease.unmet_demand = true;
+            return Err(AdmissionError::BudgetExhausted);
         }
         let active = if budget == BudgetClass::Maintenance {
             tenant_state.active[4]
@@ -374,6 +376,7 @@ impl LocalAdmission {
                 .is_none_or(|policy| policy.permits(budget));
             let due = class.lease.as_ref().is_none_or(|lease| {
                 lease.remaining == 0
+                    || lease.unmet_demand
                     || lease.wire.policy_revision
                         != tenant.policy.as_ref().map_or(0, |p| p.revision)
                     || lease.deadline.saturating_sub(now) <= Duration::from_secs(5)
@@ -562,6 +565,7 @@ impl LocalAdmission {
             refill_at: now,
             deadline,
             wire: lease,
+            unmet_demand: false,
         });
         class.pending = None;
         class.failures = 0;
@@ -741,7 +745,7 @@ mod retry_tests {
                 tenants: vec!["tenant".into()],
                 tenant_foreground_concurrency: 4,
                 tenant_maintenance_concurrency: 1,
-                refresh_concurrency: 2,
+                refresh_concurrency: 8,
                 clock_uncertainty: Duration::from_secs(1),
             },
             clock,
@@ -849,5 +853,145 @@ mod retry_tests {
         drop((p2, p3, q2));
         let snap = admission.snapshot().unwrap();
         assert_eq!(snap.active_requests, 1); // only _maint active
+    }
+
+    #[test]
+    fn weighted_unmet_demand_triggers_immediate_refresh_and_impossible_weight_fails_fast() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 8,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap();
+
+        let install_lease =
+            |epoch: u64, policy_revision: u64, units: u64, burst: u64, max_grant: u64| {
+                let mut limits = Limits::development();
+                limits.max_concurrency = 4;
+                limits.budgets[BudgetClass::Query.index()].units_per_window = 100;
+                limits.budgets[BudgetClass::Query.index()].burst = burst;
+                limits.budgets[BudgetClass::Query.index()].max_grant_units = max_grant;
+                let attempt = admission
+                    .begin_refresh("tenant", BudgetClass::Query)
+                    .unwrap();
+                let issued_at_ms = 60_000 + clock.now().as_millis() as u64;
+                let lease = AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: "tenant".into(),
+                    cell: admission.cell().into(),
+                    process: admission.process().into(),
+                    budget: BudgetClass::Query,
+                    epoch,
+                    policy_revision,
+                    issued_at_ms,
+                    expires_at_ms: issued_at_ms + 30_000,
+                    window: issued_at_ms / WINDOW_MS,
+                    units,
+                    concurrency: 4,
+                    policy: EffectivePolicy {
+                        tenant: "tenant".into(),
+                        revision: policy_revision,
+                        tier: TierRef {
+                            tenant: None,
+                            id: "pro".into(),
+                            version: 1,
+                        },
+                        status: TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: Vec::new(),
+                        effective_by_ms: 30_000,
+                    },
+                };
+                admission
+                    .install(&attempt, lease)
+                    .unwrap_or_else(|e| panic!("install epoch={epoch} failed: {e:?}"));
+            };
+
+        // Install fresh 32-unit, 30s TTL lease with burst=32, max_grant=32.
+        clock.0.store(1_000, Ordering::Relaxed);
+        install_lease(1, 1, 32, 32, 32);
+
+        // Consume 29 units (leaving 3).
+        drop(
+            admission
+                .admit("tenant", None, BudgetClass::Query, 16)
+                .unwrap(),
+        );
+        drop(
+            admission
+                .admit("tenant", None, BudgetClass::Query, 13)
+                .unwrap(),
+        );
+        assert!(
+            admission
+                .refresh_plan()
+                .unwrap()
+                .iter()
+                .all(|t| t.budget != BudgetClass::Query),
+            "non-zero remaining lease with >5s left must not refresh before unmet demand"
+        );
+
+        // Weight 4 fails with BudgetExhausted and marks unmet_demand -> refresh_plan surfaces Query immediately.
+        assert_eq!(
+            admission.admit("tenant", None, BudgetClass::Query, 4).err(),
+            Some(AdmissionError::BudgetExhausted)
+        );
+        let plan = admission.refresh_plan().unwrap();
+        assert!(
+            plan.contains(&RefreshTarget {
+                tenant: "tenant".into(),
+                budget: BudgetClass::Query,
+            }),
+            "unmet weighted demand must make lease due for immediate refresh: {plan:?}"
+        );
+
+        // Installing a new lease clears unmet_demand.
+        clock.0.store(2_000, Ordering::Relaxed);
+        install_lease(2, 1, 32, 32, 32);
+        assert!(
+            admission
+                .refresh_plan()
+                .unwrap()
+                .iter()
+                .all(|t| t.budget != BudgetClass::Query)
+        );
+
+        // Policy with burst=2 or max_grant=2 returns non-retryable WeightExceedsLimit without triggering unmet_demand.
+        clock.0.store(60_000, Ordering::Relaxed);
+        install_lease(3, 2, 10, 2, 10);
+        assert_eq!(
+            admission.admit("tenant", None, BudgetClass::Query, 4).err(),
+            Some(AdmissionError::WeightExceedsLimit)
+        );
+        assert!(
+            admission
+                .refresh_plan()
+                .unwrap()
+                .iter()
+                .all(|t| t.budget != BudgetClass::Query)
+        );
+
+        install_lease(4, 3, 2, 2, 2);
+        assert_eq!(
+            admission.admit("tenant", None, BudgetClass::Query, 4).err(),
+            Some(AdmissionError::WeightExceedsLimit)
+        );
+        assert!(
+            admission
+                .refresh_plan()
+                .unwrap()
+                .iter()
+                .all(|t| t.budget != BudgetClass::Query)
+        );
     }
 }

@@ -192,7 +192,7 @@ pub(super) enum TrimOutcome {
     Empty,
 }
 
-pub(super) type PoolTrimmer = Box<dyn Fn(usize) -> TrimOutcome + Send + Sync>;
+pub(super) type PoolTrimmer = Box<dyn Fn(usize, Option<usize>) -> TrimOutcome + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PoolEvictionTier {
@@ -293,7 +293,7 @@ impl SharedSnapshotBytePool {
         ring: &RwLock<Vec<PoolTrimmer>>,
         cursor: &AtomicUsize,
         charge: usize,
-        max_trim: Option<usize>,
+        surplus_floor: Option<usize>,
     ) -> bool {
         const MAX_BUSY_RETRIES: usize = 4;
         let trimmers = ring.read();
@@ -301,10 +301,11 @@ impl SharedSnapshotBytePool {
         if len == 0 {
             return self.has_room(charge);
         }
-        let mut total_freed = 0usize;
         let mut busy_retries = 0usize;
         while !self.has_room(charge) {
-            if max_trim.is_some_and(|cap| total_freed >= cap) {
+            if let Some(floor) = surplus_floor
+                && self.rerank_bytes.load(Acquire) <= floor
+            {
                 break;
             }
             let start = cursor.fetch_add(1, Relaxed) % len;
@@ -318,17 +319,17 @@ impl SharedSnapshotBytePool {
                     .saturating_add(charge)
                     .saturating_sub(self.limit)
                     .max(1);
-                if let Some(cap) = max_trim {
-                    let left = cap.saturating_sub(total_freed);
-                    if left == 0 {
+                let hard_cap = surplus_floor
+                    .map(|floor| self.rerank_bytes.load(Acquire).saturating_sub(floor));
+                if let Some(cap) = hard_cap {
+                    if cap == 0 {
                         return self.has_room(charge);
                     }
-                    deficit = deficit.min(left);
+                    deficit = deficit.min(cap);
                 }
-                match trimmers[idx](deficit) {
+                match trimmers[idx](deficit, hard_cap) {
                     TrimOutcome::Freed(freed) => {
                         saw_freed = saw_freed.saturating_add(freed);
-                        total_freed = total_freed.saturating_add(freed);
                     }
                     TrimOutcome::Busy => {
                         saw_busy = true;
@@ -338,7 +339,7 @@ impl SharedSnapshotBytePool {
                 if self.has_room(charge) {
                     return true;
                 }
-                if max_trim.is_some_and(|cap| total_freed >= cap) {
+                if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
                     return false;
                 }
             }
@@ -371,13 +372,12 @@ impl SharedSnapshotBytePool {
             }
             return self.trim_ring(&self.meta_trimmers, &self.meta_cursor, charge, None);
         }
-        let rerank_surplus = rerank_used.saturating_sub(rerank_floor);
-        if rerank_surplus > 0
+        if rerank_used > rerank_floor
             && self.trim_ring(
                 &self.rerank_trimmers,
                 &self.rerank_cursor,
                 charge,
-                Some(rerank_surplus),
+                Some(rerank_floor),
             )
         {
             return true;
@@ -724,6 +724,46 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         self.slots[self.tail as usize]
             .as_ref()
             .map(|slot| (slot.freq.load(Relaxed), &slot.entry))
+    }
+
+    pub(super) fn peek_eviction_candidate_charge(&self) -> Option<usize> {
+        if self.tail == LRU_NONE {
+            return None;
+        }
+        let mut cur = self.tail;
+        let mut hops = 0usize;
+        let mut first_min_charge: Option<(u8, usize)> = None;
+        let limit = self.len.max(1);
+        while cur != LRU_NONE && hops < limit {
+            let slot = self.slots[cur as usize].as_ref()?;
+            let freq = slot.freq.load(Relaxed);
+            if freq == 0 {
+                return Some(slot.entry.charge);
+            }
+            if freq == 1 {
+                if slot.prev != LRU_NONE
+                    && let Some(prev_slot) = self.slots[slot.prev as usize].as_ref()
+                {
+                    return Some(prev_slot.entry.charge);
+                }
+                return Some(slot.entry.charge);
+            }
+            if first_min_charge.is_none_or(|(best_f, best_c)| {
+                freq < best_f || (freq == best_f && slot.entry.charge > best_c)
+            }) {
+                first_min_charge = Some((freq, slot.entry.charge));
+            }
+            cur = slot.prev;
+            hops += 1;
+        }
+        if let Some(tail_slot) = self.slots[self.tail as usize].as_ref()
+            && tail_slot.prev != LRU_NONE
+            && let Some(next_slot) = self.slots[tail_slot.prev as usize].as_ref()
+            && first_min_charge.is_some_and(|(f, _)| f == 2)
+        {
+            return Some(next_slot.entry.charge);
+        }
+        self.slots.iter().flatten().map(|s| s.entry.charge).max()
     }
 
     pub(super) fn pop_lru_with_clock(
@@ -2909,7 +2949,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let pool_w = Arc::downgrade(&pool);
         pool.register_trimmer(
             tier,
-            Box::new(move |target_bytes| {
+            Box::new(move |target_bytes, hard_cap| {
                 let (
                     Some(stripes),
                     Some(total_entries),
@@ -2946,6 +2986,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     Some(&pool),
                     tier,
                     target_bytes,
+                    hard_cap,
                     &mut evicted,
                 );
                 drop(_evict);
@@ -3258,6 +3299,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             self.byte_pool.as_deref(),
             self.pool_tier,
             usize::MAX,
+            None,
             1,
             evicted,
         );
@@ -3279,6 +3321,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             self.byte_pool.as_deref(),
             self.pool_tier,
             target_bytes,
+            None,
             evicted,
         );
         evicted.len() - before
@@ -3650,6 +3693,7 @@ fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScop
     byte_pool: Option<&SharedSnapshotBytePool>,
     pool_tier: PoolEvictionTier,
     target_bytes: usize,
+    hard_cap: Option<usize>,
     evicted: &mut Vec<CacheEntry<K, V>>,
 ) -> usize {
     evict_across_stripes_from_parts(
@@ -3661,6 +3705,7 @@ fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScop
         byte_pool,
         pool_tier,
         target_bytes,
+        hard_cap,
         usize::MAX,
         evicted,
     )
@@ -3676,6 +3721,7 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
     byte_pool: Option<&SharedSnapshotBytePool>,
     pool_tier: PoolEvictionTier,
     target_bytes: usize,
+    hard_cap: Option<usize>,
     max_victims: usize,
     evicted: &mut Vec<CacheEntry<K, V>>,
 ) -> usize {
@@ -3725,11 +3771,20 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
                     continue;
                 }
                 let mut skipped_warm = false;
+                let mut capped = false;
                 let (entry, still_cold) = {
                     let mut stripe = stripes[idx].write();
                     if cold_only && !stripe.entries.has_cold() {
                         skipped_warm = true;
                         (None, false)
+                    } else if let Some(cap) = hard_cap
+                        && stripe
+                            .entries
+                            .peek_eviction_candidate_charge()
+                            .is_some_and(|victim_charge| freed.saturating_add(victim_charge) > cap)
+                    {
+                        capped = true;
+                        (None, stripe.entries.has_cold())
                     } else {
                         let popped = stripe.evict_oldest(track_tenant, access_clock);
                         (popped, stripe.entries.has_cold())
@@ -3737,6 +3792,11 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
                 };
                 stripe_has_cold[slot] = still_cold;
                 if skipped_warm {
+                    continue;
+                }
+                if capped {
+                    active[slot] = false;
+                    active_count -= 1;
                     continue;
                 }
                 let Some(entry) = entry else {
@@ -4061,6 +4121,7 @@ mod tests {
                 cache.byte_pool.as_deref(),
                 PoolEvictionTier::Bulk,
                 250,
+                None,
                 &mut evicted,
             )
         };
@@ -4102,6 +4163,7 @@ mod tests {
                 None,
                 PoolEvictionTier::Bulk,
                 1_000,
+                None,
                 &mut evicted,
             )
         };
@@ -4126,7 +4188,7 @@ mod tests {
         let pool_c = Arc::clone(&pool);
         pool.register_trimmer(
             PoolEvictionTier::Bulk,
-            Box::new(move |target_bytes| {
+            Box::new(move |target_bytes, _| {
                 seen_targets_c.lock().push(target_bytes);
                 let call = bulk_calls_c.fetch_add(1, SeqCst);
                 if call < 3 {
@@ -4142,7 +4204,7 @@ mod tests {
         let pool_m = Arc::clone(&pool);
         pool.register_trimmer(
             PoolEvictionTier::Metadata,
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 meta_calls_c.fetch_add(1, SeqCst);
                 pool_m.release(PoolEvictionTier::Metadata, 50);
                 TrimOutcome::Freed(50)
@@ -4162,7 +4224,7 @@ mod tests {
         let bulk2_c = Arc::clone(&bulk2);
         pool2.register_trimmer(
             PoolEvictionTier::Bulk,
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 bulk2_c.fetch_add(1, SeqCst);
                 TrimOutcome::Busy
             }),
@@ -4171,7 +4233,7 @@ mod tests {
         let pool2_m = Arc::clone(&pool2);
         pool2.register_trimmer(
             PoolEvictionTier::Metadata,
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 meta2_c.fetch_add(1, SeqCst);
                 pool2_m.release(PoolEvictionTier::Metadata, 40);
                 TrimOutcome::Freed(40)
@@ -4189,7 +4251,7 @@ mod tests {
         cache.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
 
         // Empty cache returns TrimOutcome::Empty.
-        assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Empty);
+        assert_eq!(pool.bulk_trimmers.read()[0](100, None), TrimOutcome::Empty);
 
         let k1 = keys_in_stripe(0, 1, 0)[0];
         let k2 = keys_in_stripe(1, 1, 0)[0];
@@ -4198,11 +4260,14 @@ mod tests {
 
         // Held evict_lock returns TrimOutcome::Busy.
         let guard = cache.evict_lock.acquire();
-        assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Busy);
+        assert_eq!(pool.bulk_trimmers.read()[0](100, None), TrimOutcome::Busy);
         drop(guard);
 
         // Unlocked cache trims up to target_bytes and returns TrimOutcome::Freed.
-        assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Freed(100));
+        assert_eq!(
+            pool.bulk_trimmers.read()[0](100, None),
+            TrimOutcome::Freed(100)
+        );
         assert_eq!(cache.bytes(), 100);
         assert_eq!(pool.used_bytes(), 100);
     }
@@ -4210,13 +4275,13 @@ mod tests {
     #[test]
     fn byte_pool_evicts_rerank_before_bulk_before_metadata() {
         let pool = SharedSnapshotBytePool::new(120);
-        assert!(pool.try_reserve(PoolEvictionTier::Rerank, 40));
-        assert!(pool.try_reserve(PoolEvictionTier::Bulk, 40));
+        assert!(pool.try_reserve(PoolEvictionTier::Rerank, 50));
+        assert!(pool.try_reserve(PoolEvictionTier::Bulk, 30));
         assert!(pool.try_reserve(PoolEvictionTier::Metadata, 40));
 
         let order = Arc::new(ParkingMutex::new(Vec::new()));
-        let rerank_remaining = Arc::new(AtomicUsize::new(40));
-        let bulk_remaining = Arc::new(AtomicUsize::new(40));
+        let rerank_remaining = Arc::new(AtomicUsize::new(50));
+        let bulk_remaining = Arc::new(AtomicUsize::new(30));
         let meta_remaining = Arc::new(AtomicUsize::new(40));
 
         for (tier, name, rem_ref) in [
@@ -4229,9 +4294,9 @@ mod tests {
             let pool_c = Arc::clone(&pool);
             pool.register_trimmer(
                 tier,
-                Box::new(move |_| {
+                Box::new(move |_, hard_cap| {
                     let cur = rem_c.load(SeqCst);
-                    if cur == 0 {
+                    if cur == 0 || hard_cap.is_some_and(|cap| cur > cap) {
                         return TrimOutcome::Empty;
                     }
                     rem_c.store(0, SeqCst);
@@ -4242,17 +4307,52 @@ mod tests {
             );
         }
 
-        // Requesting 30 bytes from Bulk trims Rerank surplus first.
+        // Requesting 30 bytes from Bulk (surplus=20): 50-byte Rerank block cannot trim below 30 floor,
+        // so Bulk trims first, keeping the 50-byte Rerank working set intact above the 30-byte floor.
         assert!(pool.evict_to_make_room(30, PoolEvictionTier::Bulk));
-        assert_eq!(*order.lock(), vec!["rerank"]);
-        assert_eq!(rerank_remaining.load(SeqCst), 0);
-        assert_eq!(bulk_remaining.load(SeqCst), 40);
+        assert_eq!(*order.lock(), vec!["bulk"]);
+        assert_eq!(rerank_remaining.load(SeqCst), 50);
+        assert_eq!(bulk_remaining.load(SeqCst), 0);
         assert_eq!(meta_remaining.load(SeqCst), 40);
 
-        // Requesting 110 bytes (with 80 currently used: 40 bulk + 40 metadata) trims Bulk then Metadata.
+        // Requesting 110 bytes trims Rerank and Metadata as last resort when Bulk is empty.
         assert!(pool.evict_to_make_room(110, PoolEvictionTier::Bulk));
-        assert_eq!(*order.lock(), vec!["rerank", "bulk", "metadata"]);
-        assert_eq!(bulk_remaining.load(SeqCst), 0);
+        assert_eq!(*order.lock(), vec!["bulk", "rerank", "metadata"]);
+        assert_eq!(rerank_remaining.load(SeqCst), 0);
         assert_eq!(meta_remaining.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn real_read_cache_surplus_guard_never_evicts_rerank_below_floor_when_bulk_available() {
+        let pool = SharedSnapshotBytePool::new(120);
+        let mut rerank = ReadCache::<usize, usize>::with_capacity(120, 16);
+        rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+        let mut bulk = ReadCache::<usize, usize>::with_capacity(120, 16);
+        bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        // Insert a single 40-byte Rerank entry (`floor = 30`, `surplus = 10 < 40`) and 80 bytes Bulk.
+        let r_key = keys_in_stripe(0, 1, 0)[0];
+        let b_keys = keys_in_stripe(1, 2, 0);
+        rerank.remember(r_key, 1, 40);
+        bulk.remember(b_keys[0], 10, 40);
+        bulk.remember(b_keys[1], 11, 40);
+        assert_eq!(rerank.bytes(), 40);
+        assert_eq!(bulk.bytes(), 80);
+
+        // A 30-byte Bulk allocation must leave the 40-byte Rerank entry untouched and trim Bulk instead.
+        let b3 = keys_in_stripe(2, 1, 0)[0];
+        bulk.remember(b3, 12, 30);
+        assert_eq!(rerank.bytes(), 40);
+        assert!(rerank.peek(&r_key));
+        assert!(pool.used_bytes() <= 120);
+
+        // Drain Bulk completely; a 100-byte Bulk allocation still succeeds via last-resort Rerank eviction.
+        bulk.trim_to_locked(0);
+        assert_eq!(bulk.bytes(), 0);
+        let b4 = keys_in_stripe(3, 1, 0)[0];
+        bulk.remember(b4, 13, 100);
+        assert_eq!(rerank.bytes(), 0);
+        assert_eq!(bulk.bytes(), 100);
+        assert!(bulk.peek(&b4));
     }
 }

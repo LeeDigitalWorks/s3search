@@ -743,6 +743,10 @@ impl Api {
         }
     }
 
+    pub(super) fn admission_enabled(&self) -> bool {
+        self.admission.is_some()
+    }
+
     fn admit_operation(
         &self,
         principal: &Principal,
@@ -753,6 +757,9 @@ impl Api {
         Option<crate::admission::AdmissionPermit>,
         crate::admission::AdmissionError,
     > {
+        if self.admission.is_none() {
+            return Ok(None);
+        }
         let (class, workload) = classify_s3v_operation(operation, body);
         self.admit_budget_weighted(principal, credential, class, workload)
     }
@@ -2005,6 +2012,13 @@ pub(super) fn admission_response(
             None,
         ),
         A::CredentialRevoked => (403, "AccessDeniedException", "Credential revoked", None),
+        A::WeightExceedsLimit => (
+            400,
+            "ValidationException",
+            "Request weight exceeds configured tenant policy limit",
+            None,
+        ),
+        A::InvalidInput => (400, "ValidationException", "Invalid admission input", None),
         A::LeaseExpired => (
             503,
             "ServiceUnavailableException",

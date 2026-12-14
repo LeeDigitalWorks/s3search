@@ -148,7 +148,7 @@ impl ColumnarRerankIndexCache {
         let inner_w = Arc::downgrade(&inner);
         pool.register_trimmer(
             super::read_cache::PoolEvictionTier::Metadata,
-            Box::new(move |_target_bytes| {
+            Box::new(move |_target_bytes, _hard_cap| {
                 let Some(inner) = inner_w.upgrade() else {
                     return super::read_cache::TrimOutcome::Empty;
                 };
@@ -1468,10 +1468,11 @@ impl SnapshotCache {
         if let Some(directory) = self.centroid_directories.get(key) {
             return Ok(directory.as_ref().clone());
         }
-        if let Some(manifest) = self.packed_manifests.get(key)
-            && let Some(view) = manifest.as_ref()
-        {
-            return Ok(view.clone());
+        if let Some(manifest) = self.packed_manifests.get(key) {
+            if let Some(view) = manifest.as_ref() {
+                return Ok(view.clone());
+            }
+            return Ok(self.centroid_directory(store, key).await?.as_ref().clone());
         }
         if !self.share_checkpoint_loads {
             self.metrics
@@ -1481,7 +1482,46 @@ impl SnapshotCache {
                 .open_canonical_view(store, &key.index, &key.schema, &key.manifest)
                 .await;
         }
-        let manifest = self.packed_manifest(store, key.clone()).await?;
+        let manifest = self
+            .packed_manifest_loads
+            .get_or_init(
+                key.clone(),
+                || {
+                    self.metrics
+                        .observe_checkpoint_load("packed_manifest_overlap")
+                },
+                async {
+                    if let Some(directory) = self.centroid_directories.get(key) {
+                        return Ok(Arc::new(
+                            directory.packed().then(|| directory.as_ref().clone()),
+                        ));
+                    }
+                    if let Some(manifest) = self.packed_manifests.get(key) {
+                        return Ok(manifest);
+                    }
+                    self.metrics
+                        .observe_checkpoint_load("packed_manifest_fetch");
+                    let view = self
+                        .factory
+                        .open_canonical_view(store, &key.index, &key.schema, &key.manifest)
+                        .await?;
+                    if view.packed() {
+                        let charge = view
+                            .resident_bytes_estimate()
+                            .max(1024 + 4 * key.manifest.object.bytes as usize);
+                        Ok(self
+                            .packed_manifests
+                            .remember(key.clone(), Some(view), charge))
+                    } else {
+                        let _ = self
+                            .centroid_directory_from_view(store, key, Some(view))
+                            .await?;
+                        let charge = 1024 + 4 * key.manifest.object.bytes as usize;
+                        Ok(self.packed_manifests.remember(key.clone(), None, charge))
+                    }
+                },
+            )
+            .await?;
         if let Some(view) = manifest.as_ref() {
             return Ok(view.clone());
         }

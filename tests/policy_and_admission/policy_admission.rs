@@ -746,7 +746,7 @@ fn slow_response_and_changed_replay_fail_without_new_budget() {
     );
     assert_eq!(
         cache.admit("alpha", None, BudgetClass::Query, 3).err(),
-        Some(AdmissionError::InvalidInput)
+        Some(AdmissionError::WeightExceedsLimit)
     );
     for _ in 0..2 {
         drop(cache.admit("alpha", None, BudgetClass::Query, 1).unwrap());

@@ -5450,6 +5450,148 @@ async fn packed_manifest_reuses_cached_centroid_directory_without_duplicating_po
     assert_eq!(cache.resident_bytes(), 4096);
 }
 
+#[tokio::test]
+async fn canonical_view_for_planning_opens_cold_non_packed_manifest_once() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCanonicalFactory {
+        canonical_opens: AtomicUsize,
+        view_opens: AtomicUsize,
+        obj: ObjectRef,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for CountingCanonicalFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.view_opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(TestSummaryView {
+                packed: false,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj: self.obj.clone(),
+            }))
+        }
+        async fn open_canonical_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.canonical_opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(TestSummaryView {
+                packed: false,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj: self.obj.clone(),
+            }))
+        }
+    }
+
+    struct EmptyStore;
+    #[async_trait::async_trait]
+    impl super::SnapshotRead for EmptyStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            unreachable!()
+        }
+    }
+
+    let obj = ObjectRef {
+        key: "checkpoints/0/manifest".into(),
+        sha256: "f".repeat(64),
+        bytes: 256,
+    };
+    let factory = Arc::new(CountingCanonicalFactory {
+        canonical_opens: AtomicUsize::new(0),
+        view_opens: AtomicUsize::new(0),
+        obj: obj.clone(),
+    });
+    let mut cache = SnapshotCache::new(256 * 1024, factory.clone(), Arc::new(UnitObserver));
+    cache.share_checkpoint_loads(false);
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t".into(),
+            index: "idx-nonpacked".into(),
+        },
+        IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        },
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: obj,
+        },
+    );
+
+    let first = cache
+        .canonical_view_for_planning(&EmptyStore, &ckpt)
+        .await
+        .unwrap();
+    assert!(!first.packed());
+    assert_eq!(factory.canonical_opens.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.view_opens.load(Ordering::SeqCst), 0);
+
+    // Subsequent planning or centroid directory lookup hits cache with zero extra opens.
+    let second = cache
+        .canonical_view_for_planning(&EmptyStore, &ckpt)
+        .await
+        .unwrap();
+    assert!(!second.packed());
+    let _ = cache.centroid_directory(&EmptyStore, &ckpt).await.unwrap();
+    assert_eq!(factory.canonical_opens.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.view_opens.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn derived_filter_columns_match_canonical_filter_semantics_across_all_operators_and_edge_cases() {
     use serde_json::{Number, json};

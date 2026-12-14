@@ -1932,6 +1932,7 @@ fn admission_outcome_label<T>(result: &crate::admission::AdmissionResult<T>) -> 
         Err(A::CredentialRevoked) => "revoked",
         Err(A::TenantConcurrency) => "concurrency",
         Err(A::CredentialConcurrency) => "caller_concurrency",
+        Err(A::WeightExceedsLimit) => "weight_exceeds_limit",
         Err(_) => "invalid",
     }
 }

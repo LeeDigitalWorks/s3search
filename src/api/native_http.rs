@@ -464,24 +464,28 @@ async fn dispatch_inner(
             .headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
-        let workload = classify_native_workload(&route, content_type, &body);
-        let _admission_permit = match serving.api().admit_budget_weighted(
-            &principal,
-            &authenticated.access_key,
-            route.budget_class(),
-            workload,
-        ) {
-            Ok(permit) => permit,
-            Err(err) => {
-                if matches!(
-                    err,
-                    crate::admission::AdmissionError::Blocked
-                        | crate::admission::AdmissionError::CredentialRevoked
-                ) {
-                    serving.api().evict_tenant_cache(principal.tenant());
+        let _admission_permit = if serving.api().admission_enabled() {
+            let workload = classify_native_workload(&route, content_type, &body);
+            match serving.api().admit_budget_weighted(
+                &principal,
+                &authenticated.access_key,
+                route.budget_class(),
+                workload,
+            ) {
+                Ok(permit) => permit,
+                Err(err) => {
+                    if matches!(
+                        err,
+                        crate::admission::AdmissionError::Blocked
+                            | crate::admission::AdmissionError::CredentialRevoked
+                    ) {
+                        serving.api().evict_tenant_cache(principal.tenant());
+                    }
+                    return wire_response(admission_response(err, request_id.clone()).into());
                 }
-                return wire_response(admission_response(err, request_id.clone()).into());
             }
+        } else {
+            None
         };
         let idempotency_key = parts
             .headers
@@ -2120,12 +2124,18 @@ struct NativeQueryWorkloadPeek {
     filter: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     facets: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    text_query: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    query_vector: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    vector: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 struct NativeQueryBatchWorkloadPeek {
     #[serde(default)]
-    queries: Vec<serde::de::IgnoredAny>,
+    queries: Vec<NativeQueryWorkloadPeek>,
 }
 
 #[derive(Deserialize)]
@@ -2152,19 +2162,27 @@ struct NativeIdsPeek {
     ids: Vec<serde::de::IgnoredAny>,
 }
 
-fn classify_query_meta(meta_json: &[u8]) -> AdmissionWorkloadClass {
-    if serde_json::from_slice::<NativeQueryWorkloadPeek>(meta_json)
-        .ok()
-        .is_some_and(|peek| {
-            peek.filter.is_some()
-                || !peek.facets.is_empty()
-                || matches!(peek.mode.as_deref(), Some("lexical" | "hybrid"))
-        })
+fn classify_query_peek(peek: &NativeQueryWorkloadPeek) -> AdmissionWorkloadClass {
+    let has_vector = peek.query_vector.is_some() || peek.vector.is_some();
+    let effective_lexical_or_hybrid = matches!(peek.mode.as_deref(), Some("lexical" | "hybrid"))
+        || (peek.mode.is_none() && peek.text_query.is_some());
+    if peek.filter.is_some()
+        || !peek.facets.is_empty()
+        || effective_lexical_or_hybrid
+        || (peek.mode.is_none() && !has_vector && peek.text_query.is_some())
     {
         AdmissionWorkloadClass::FilteredOrHybridQuery
     } else {
         AdmissionWorkloadClass::VectorQuery
     }
+}
+
+fn classify_query_meta(meta_json: &[u8]) -> AdmissionWorkloadClass {
+    serde_json::from_slice::<NativeQueryWorkloadPeek>(meta_json)
+        .ok()
+        .map_or(AdmissionWorkloadClass::VectorQuery, |peek| {
+            classify_query_peek(&peek)
+        })
 }
 
 fn classify_native_workload(
@@ -2180,11 +2198,20 @@ fn classify_native_workload(
         NativeRoute::QueryNamespace(_) => {
             classify_query_meta(extract_query_meta_slice(content_type, body))
         }
-        NativeRoute::RecallMemories(_) => classify_query_meta(body),
+        // `memories:recall` always constructs and executes filtered episodic (+ optional pinned) queries.
+        NativeRoute::RecallMemories(_) => AdmissionWorkloadClass::FilteredOrHybridQuery,
         NativeRoute::QueryBatchNamespace(_) => {
-            let len = serde_json::from_slice::<NativeQueryBatchWorkloadPeek>(body)
-                .map_or(1, |peek| peek.queries.len());
-            AdmissionWorkloadClass::BatchQuery(len)
+            let total_units = serde_json::from_slice::<NativeQueryBatchWorkloadPeek>(body).map_or(
+                1usize,
+                |peek| {
+                    peek.queries
+                        .iter()
+                        .map(|q| usize::try_from(classify_query_peek(q).units()).unwrap_or(1))
+                        .fold(0usize, usize::saturating_add)
+                        .max(1)
+                },
+            );
+            AdmissionWorkloadClass::BatchQuery(total_units)
         }
         NativeRoute::UpsertDocuments(_) => {
             let batch_len = serde_json::from_slice::<NativeUpsertDocumentsPeek>(body)
@@ -4567,6 +4594,54 @@ mod tests {
                 body: &batch_5,
                 expected_label: "batch_query",
                 expected_units: 5,
+            },
+            Case {
+                name: "query_batch_1_filtered",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"queries":[{"vector":[1.0],"filter":["tier","Eq","gold"]}]}"#,
+                expected_label: "batch_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "query_batch_1_hybrid_inferred",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"queries":[{"vector":[1.0],"text_query":"hello"}]}"#,
+                expected_label: "batch_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "query_batch_2_vectors",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"queries":[{"vector":[1.0]},{"vector":[0.5]}]}"#,
+                expected_label: "batch_query",
+                expected_units: 2,
+            },
+            Case {
+                name: "query_batch_5_filtered_capped_at_16",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"queries":[{"filter":["a","Eq",1]},{"filter":["a","Eq",2]},{"filter":["a","Eq",3]},{"filter":["a","Eq",4]},{"filter":["a","Eq",5]}]}"#,
+                expected_label: "batch_query",
+                expected_units: 16,
+            },
+            Case {
+                name: "recall_memories_vector_and_text_always_filtered_or_hybrid",
+                route: NativeRoute::RecallMemories(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"query_vector":[1.0],"text_query":"hello"}"#,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "recall_memories_vector_only_always_filtered_or_hybrid",
+                route: NativeRoute::RecallMemories(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"query_vector":[1.0]}"#,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
             },
             Case {
                 name: "query_batch_capped_at_16",

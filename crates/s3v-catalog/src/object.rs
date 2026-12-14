@@ -3163,4 +3163,151 @@ mod tests {
             64
         );
     }
+
+    #[tokio::test]
+    async fn deterministic_cas_conflict_retry_between_1024_and_16_shard_create() {
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+            path::Path as ObjPath,
+        };
+        use std::fmt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct BarrierCatalogStore {
+            inner: InMemory,
+            armed: AtomicBool,
+            catalog_gets: AtomicUsize,
+            precondition_conflicts: AtomicUsize,
+            read_barrier: tokio::sync::Barrier,
+        }
+
+        impl fmt::Display for BarrierCatalogStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("barrier catalog test store")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for BarrierCatalogStore {
+            async fn put_opts(
+                &self,
+                location: &ObjPath,
+                payload: PutPayload,
+                options: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                let res = self.inner.put_opts(location, payload, options).await;
+                if matches!(res, Err(object_store::Error::Precondition { .. })) {
+                    self.precondition_conflicts.fetch_add(1, Ordering::SeqCst);
+                }
+                res
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                let res = self.inner.get_opts(location, options).await;
+                if self.armed.load(Ordering::SeqCst) && location.as_ref().ends_with("catalog") {
+                    let seq = self.catalog_gets.fetch_add(1, Ordering::SeqCst);
+                    if seq < 2 {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), self.read_barrier.wait())
+                                .await;
+                    }
+                }
+                res
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjPath,
+                options: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, options).await
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjPath,
+                to: &ObjPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let store = Arc::new(BarrierCatalogStore {
+            inner: InMemory::new(),
+            armed: AtomicBool::new(false),
+            catalog_gets: AtomicUsize::new(0),
+            precondition_conflicts: AtomicUsize::new(0),
+            read_barrier: tokio::sync::Barrier::new(2),
+        });
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(store.clone(), "barriercas", None).unwrap());
+        let catalog =
+            Arc::new(ObjectCatalog::new(store.clone(), "barriercas", None, metadata).unwrap());
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let tenant = "tenant-barrier-cas";
+        catalog.create_bucket(tenant, "bucket-a").await.unwrap();
+
+        // Arm the barrier so both concurrent creates read the exact same initial catalog ETag.
+        store.armed.store(true, Ordering::SeqCst);
+        let c1 = Arc::clone(&catalog);
+        let s1 = schema.clone();
+        let t1 = tokio::spawn(async move {
+            c1.create_sharded_index(tenant, "bucket-a", "idx-1024", &s1, Vec::new(), 1024)
+                .await
+        });
+        let c2 = Arc::clone(&catalog);
+        let s2 = schema.clone();
+        let t2 = tokio::spawn(async move {
+            c2.create_sharded_index(tenant, "bucket-a", "idx-16", &s2, Vec::new(), 16)
+                .await
+        });
+
+        let r1 = t1.await.unwrap().unwrap();
+        let r2 = t2.await.unwrap().unwrap();
+        assert_eq!(r1.shard_count(), 1024);
+        assert_eq!(r2.shard_count(), 16);
+        assert!(
+            store.precondition_conflicts.load(Ordering::SeqCst) >= 1,
+            "barrier must force at least one conditional PUT CAS conflict"
+        );
+
+        let final_state = catalog.read(tenant).await.unwrap();
+        let bucket = &final_state.buckets["bucket-a"];
+        assert_eq!(bucket.indexes["idx-1024"].record.shard_count(), 1024);
+        assert_eq!(bucket.indexes["idx-16"].record.shard_count(), 16);
+        assert_eq!(final_state.resource_count(), 3);
+    }
 }
