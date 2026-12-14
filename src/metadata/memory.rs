@@ -1165,6 +1165,36 @@ impl Metadata for MemoryMetadata {
         states.insert((id).clone(), candidate);
         Ok(writer)
     }
+    async fn claim_writer_if_epoch_below(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        min_epoch: u64,
+    ) -> Result<WriterToken> {
+        s3v_commit::index(id)?;
+        s3v_commit::identifier(owner)?;
+        let mut states = self.state.lock().await;
+        let mut candidate = states
+            .get(id)
+            .ok_or(Error::NotFound)
+            .and_then(|s| {
+                s.check_encryption(self.encryption_required)?;
+                Ok(s)
+            })?
+            .clone();
+        let state = &mut candidate;
+        state.ensure_open()?;
+        if self.quota_policy.is_some() && !state.quota_enrolled() {
+            return Err(Error::Invalid(
+                "existing tenant requires complete offline quota migration".into(),
+            ));
+        }
+        let writer = state.claim_writer_if_epoch_below(id, owner, min_epoch)?;
+        self.publish_candidate(id, &mut candidate, HistoryClass::Main)
+            .await?;
+        states.insert((id).clone(), candidate);
+        Ok(writer)
+    }
     async fn lookup_request(
         &self,
         id: &IndexId,

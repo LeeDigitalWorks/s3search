@@ -724,6 +724,44 @@ impl SlotRuntime {
         .map_err(|_| CommitError::UnknownOutcome)?
     }
 
+    /// Claim ownership only if the current durable writer epoch is strictly below `min_epoch`.
+    ///
+    /// Used when activating a higher cell placement epoch so stale partitioned writers with a
+    /// smaller target epoch fail closed instead of stealing ownership back from a newer cell.
+    pub(in super::super) async fn claim_writer_if_epoch_below(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        min_epoch: u64,
+    ) -> Result<WriterToken> {
+        crate::index(id)?;
+        crate::identifier(owner)?;
+        let guard = self.tenure(id).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            if self.collapsed_direct_wal {
+                self.flush_collapsed_tail_guarded(id, &guard).await?;
+            }
+            let before = self.load(id).await?;
+            if before.state.resource_retirement.is_some() {
+                self.clear_closed_runtime(id, &guard).await;
+            }
+            before.state.ensure_open()?;
+            let allocation = &before.selected.control.allocation;
+            let durable_epoch = match allocation {
+                SlotAllocation::Allocated { writer } => writer.epoch,
+                SlotAllocation::Vacant {} => before.state.writer.as_ref().map_or(0, |w| w.epoch),
+            };
+            if durable_epoch >= min_epoch {
+                return Err(CommitError::Fenced);
+            }
+            let claim = ApiClaim::new(allocation.clone());
+            let admitted = self.admit_writer(before, owner, &claim).await?;
+            self.finish_claim(id, &admitted).await
+        })
+        .await
+        .map_err(|_| CommitError::UnknownOutcome)?
+    }
+
     pub(in super::super) async fn assigned_api_writer(
         &self,
         id: &IndexId,

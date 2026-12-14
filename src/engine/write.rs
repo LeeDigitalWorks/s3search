@@ -369,6 +369,12 @@ impl Engine {
                     .cell_placement
                     .as_ref()
                     .and_then(|fence| fence.required_writer_epoch(&id.tenant));
+                if let (Some(prior), Some(min_epoch)) = (predecessor, required_epoch) {
+                    let assigned_epoch = prior.epoch.checked_add(1).ok_or(Error::Fenced)?;
+                    if assigned_epoch < min_epoch {
+                        return Err(Error::Fenced);
+                    }
+                }
                 let (mut writer, mut schema) = if self.reuse_writer_schema
                     && let Some((writer, schema)) = self
                         .metadata
@@ -381,8 +387,13 @@ impl Engine {
                         Some(prior) => self.metadata.assigned_api_writer(id, prior, owner).await?,
                         None => match self.metadata.ensure_api_writer(id, owner).await {
                             Ok(writer) => writer,
-                            Err(Error::Fenced) if required_epoch.is_some_and(|e| e > 1) => {
-                                self.metadata.claim_writer(id, owner).await?
+                            Err(Error::Fenced)
+                                if required_epoch.is_some_and(|min_epoch| min_epoch > 1) =>
+                            {
+                                let min_epoch = required_epoch.expect("checked above");
+                                self.metadata
+                                    .claim_writer_if_epoch_below(id, owner, min_epoch)
+                                    .await?
                             }
                             Err(err) => return Err(err),
                         },
@@ -392,9 +403,17 @@ impl Engine {
                 if let Some(min_epoch) = required_epoch
                     && writer.epoch < min_epoch
                 {
+                    if predecessor.is_some() {
+                        // Assigned writer routes must land on exact `predecessor.epoch + 1`;
+                        // never ratchet via `claim_writer` past the assigned epoch.
+                        return Err(Error::Fenced);
+                    }
                     schema = None;
                     for _ in 0..MAX_CELL_FENCE_CLAIM_STEPS {
-                        writer = self.metadata.claim_writer(id, owner).await?;
+                        writer = self
+                            .metadata
+                            .claim_writer_if_epoch_below(id, owner, min_epoch)
+                            .await?;
                         if writer.epoch >= min_epoch {
                             break;
                         }
@@ -1222,5 +1241,222 @@ mod tests {
             .err()
             .expect("must fail closed after reload");
         assert!(matches!(err_local, Error::Fenced), "got {err_local:?}");
+    }
+
+    #[tokio::test]
+    async fn partitioned_source_writer_cannot_reclaim_after_destination_cutover() {
+        use crate::{
+            Error,
+            engine::{Engine, Principal},
+        };
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let shared_meta = Arc::new(ObjectMetadata::new(store.clone(), "partfence", None).unwrap());
+        let shared_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(store));
+
+        // Tenant is already at cell-a, placement_version 2, writer_fence_epoch 3.
+        let v2_src = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 2,
+                "writer_fence_epoch": 3
+            }
+        }"#;
+        let fence_a =
+            Arc::new(crate::CellPlacementFence::from_json("cell-a".into(), v2_src).unwrap());
+        let fence_b =
+            Arc::new(crate::CellPlacementFence::from_json("cell-b".into(), v2_src).unwrap());
+
+        let engine_a = Engine::new(shared_meta.clone(), shared_blobs.clone())
+            .with_cell_placement_fence(fence_a);
+        let engine_b =
+            Engine::new(shared_meta, shared_blobs).with_cell_placement_fence(fence_b.clone());
+
+        let principal = Principal::local("acme".into()).unwrap();
+        let id = IndexId {
+            tenant: "acme".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        let doc = |key: &str, v: [f32; 2]| {
+            vec![crate::model::Mutation::Upsert {
+                document: crate::model::Document {
+                    key: key.into(),
+                    vector: v.into(),
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }]
+        };
+
+        engine_a
+            .create_index(&principal, &id, &schema)
+            .await
+            .unwrap();
+        let writer_a = engine_a
+            .resolve_publication_writer(&principal, &id, "writer-a", None)
+            .await
+            .unwrap();
+        assert_eq!(writer_a.writer.epoch, 3);
+        writer_a
+            .apply(&principal, "req-a-1", doc("k1", [1.0, 0.0]))
+            .await
+            .unwrap();
+
+        // Cutover moves tenant to cell-b at writer_fence_epoch = 4; fence_a misses reload (partition).
+        let v3_dst = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-b",
+                "placement_version": 3,
+                "writer_fence_epoch": 4
+            }
+        }"#;
+        fence_b.reload_from_json(v3_dst).unwrap();
+
+        let writer_b = engine_b
+            .resolve_publication_writer(&principal, &id, "writer-b", None)
+            .await
+            .unwrap();
+        assert_eq!(writer_b.writer.epoch, 4);
+        writer_b
+            .apply(&principal, "req-b-1", doc("k2", [0.0, 1.0]))
+            .await
+            .unwrap();
+
+        // Partitioned pod in cell-a (still holding stale min_epoch = 3 > 1) tries to acquire a new
+        // writer via resolve_publication_writer. It must fail closed (Error::Fenced) and must NOT
+        // reclaim ownership away from writer-b at epoch 4!
+        let err_reclaim = engine_a
+            .resolve_publication_writer(&principal, &id, "writer-a-rejoin", None)
+            .await
+            .err()
+            .expect("partitioned source at stale epoch 3 must not reclaim from epoch 4");
+        assert!(matches!(err_reclaim, Error::Fenced), "got {err_reclaim:?}");
+
+        // cell-b retains ownership and continues writing at epoch 4.
+        let writer_b_again = engine_b
+            .resolve_publication_writer(&principal, &id, "writer-b", None)
+            .await
+            .unwrap();
+        assert_eq!(writer_b_again.writer.epoch, 4);
+        writer_b_again
+            .apply(&principal, "req-b-2", doc("k3", [1.0, 1.0]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn assigned_writer_route_respects_cell_fence_without_ratcheting_past_predecessor_plus_one()
+     {
+        use crate::{
+            Error,
+            engine::{Engine, Principal},
+        };
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let shared_meta =
+            Arc::new(ObjectMetadata::new(store.clone(), "assignedfence", None).unwrap());
+        let shared_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(store));
+
+        let v1_json = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 1,
+                "writer_fence_epoch": 2
+            }
+        }"#;
+        let fence_a =
+            Arc::new(crate::CellPlacementFence::from_json("cell-a".into(), v1_json).unwrap());
+        let engine =
+            Engine::new(shared_meta, shared_blobs).with_cell_placement_fence(fence_a.clone());
+
+        let principal = Principal::local("acme".into()).unwrap();
+        let id = IndexId {
+            tenant: "acme".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        let doc = |key: &str, v: [f32; 2]| {
+            vec![crate::model::Mutation::Upsert {
+                document: crate::model::Document {
+                    key: key.into(),
+                    vector: v.into(),
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }]
+        };
+
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let first_writer = engine
+            .resolve_publication_writer(&principal, &id, "writer-1", None)
+            .await
+            .unwrap();
+        let predecessor = first_writer.writer.clone();
+        assert_eq!(predecessor.epoch, 2);
+        first_writer
+            .apply(&principal, "req-1", doc("k1", [1.0, 0.0]))
+            .await
+            .unwrap();
+
+        // Raise required epoch to 4 (> predecessor.epoch + 1 = 3): assigned route must fail closed
+        // without ratcheting past predecessor.epoch + 1.
+        let v3_json = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 3,
+                "writer_fence_epoch": 4
+            }
+        }"#;
+        fence_a.reload_from_json(v3_json).unwrap();
+        let err_too_high = engine
+            .resolve_publication_writer(&principal, &id, "writer-2", Some(&predecessor))
+            .await
+            .err()
+            .expect("assigned route cannot satisfy epoch 4 from predecessor epoch 2");
+        assert!(
+            matches!(err_too_high, Error::Fenced),
+            "got {err_too_high:?}"
+        );
+
+        // Exact predecessor.epoch + 1 (= 3) succeeds and keeps subsequent assigned writes working.
+        let v2_json = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 2,
+                "writer_fence_epoch": 3
+            }
+        }"#;
+        fence_a.reload_from_json(v2_json).unwrap();
+        let assigned_1 = engine
+            .resolve_publication_writer(&principal, &id, "writer-2", Some(&predecessor))
+            .await
+            .unwrap();
+        assert_eq!(assigned_1.writer.epoch, 3);
+        assigned_1
+            .apply(&principal, "req-2", doc("k2", [0.0, 1.0]))
+            .await
+            .unwrap();
+
+        let assigned_2 = engine
+            .resolve_publication_writer(&principal, &id, "writer-2", Some(&predecessor))
+            .await
+            .unwrap();
+        assert_eq!(assigned_2.writer.epoch, 3);
+        assigned_2
+            .apply(&principal, "req-3", doc("k3", [1.0, 1.0]))
+            .await
+            .unwrap();
     }
 }

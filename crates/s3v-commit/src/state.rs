@@ -1696,6 +1696,24 @@ impl IndexState {
         Ok(token)
     }
 
+    pub fn claim_writer_if_epoch_below(
+        &mut self,
+        id: &IndexId,
+        owner: &str,
+        min_epoch: u64,
+    ) -> Result<WriterToken> {
+        index(id)?;
+        identifier(owner)?;
+        self.ensure_open()?;
+        let current_epoch = self.writer.as_ref().map_or(0, |w| w.epoch);
+        if current_epoch >= min_epoch {
+            return Err(CommitError::Fenced);
+        }
+        let token = self.claim(owner)?;
+        self.bump()?;
+        Ok(token)
+    }
+
     pub fn publish_manifest(&mut self, request: PublishManifestRequest<'_>) -> Result<ManifestRef> {
         validate_publish(request)?;
         self.ensure_open()?;

@@ -518,6 +518,17 @@ impl ObjectMetadata {
         self.slots.claim_writer(id, owner).await
     }
 
+    pub async fn claim_writer_if_epoch_below(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        min_epoch: u64,
+    ) -> Result<WriterToken> {
+        self.slots
+            .claim_writer_if_epoch_below(id, owner, min_epoch)
+            .await
+    }
+
     /// Prepare a transfer on its successor process. Construction performs no I/O.
     /// After loss of that process, the ownership authority must reconcile the
     /// allocation and authorize a fresh fenced claim on the replacement.
