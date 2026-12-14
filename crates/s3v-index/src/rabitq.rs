@@ -817,6 +817,84 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
             self.dot_from_ip(popcnts[3], ips[3]),
         ]
     }
+
+    /// Computes fused weighted ExRaBitQ sign dot products across 4 rows simultaneously,
+    /// loading each query bit-plane once across all `EX_BITS` row bit-planes.
+    #[inline(always)]
+    pub fn exrabitq_dot_4<const EX_BITS: usize>(
+        &self,
+        batch_codes: &[u64],
+        row_stride: usize,
+        wpop: [u32; 4],
+    ) -> [f64; 4] {
+        const {
+            assert!(EX_BITS == 2 || EX_BITS == 4, "EX_BITS must be 2 or 4");
+        }
+        let words = self.words.min(MAX_WORDS);
+        let row_words = EX_BITS * words;
+        assert!(row_stride >= row_words);
+        let min_len = row_stride
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(row_words))
+            .expect("row_stride overflow");
+        assert!(batch_codes.len() >= min_len);
+        let rows: [&[u64]; 4] = [
+            &batch_codes[..row_words],
+            &batch_codes[row_stride..row_stride + row_words],
+            &batch_codes[2 * row_stride..2 * row_stride + row_words],
+            &batch_codes[3 * row_stride..3 * row_stride + row_words],
+        ];
+        let mut ips = [0_u32; 4];
+        for (p, plane) in self.planes[..BITS].iter().enumerate() {
+            let plane = &plane[..words];
+            for (row_idx, row_codes) in rows.iter().enumerate() {
+                let mut row_weighted_s = 0_u32;
+                for b in 0..EX_BITS {
+                    let off = b * words;
+                    let code = &row_codes[off..off + words];
+                    let mut s = 0_u32;
+                    for (&w, &pw) in code.iter().zip(plane) {
+                        s += (w & pw).count_ones();
+                    }
+                    row_weighted_s += s << (EX_BITS - 1 - b);
+                }
+                ips[row_idx] += row_weighted_s << p;
+            }
+        }
+        let plane_scale = f64::from((1_u32 << EX_BITS) - 1);
+        let base_c0 = self.c0 * plane_scale;
+        [0, 1, 2, 3].map(|r| {
+            base_c0 + self.two_v_min * f64::from(wpop[r]) + self.two_delta * f64::from(ips[r])
+        })
+    }
+
+    /// Computes fused weighted ExRaBitQ sign dot product for a single row (`< 4` tail path).
+    #[inline(always)]
+    pub fn exrabitq_dot_1<const EX_BITS: usize>(&self, row_codes: &[u64], wpop: u32) -> f64 {
+        const {
+            assert!(EX_BITS == 2 || EX_BITS == 4, "EX_BITS must be 2 or 4");
+        }
+        let words = self.words.min(MAX_WORDS);
+        let row_words = EX_BITS * words;
+        let row_codes = &row_codes[..row_words];
+        let mut ip = 0_u32;
+        for (p, plane) in self.planes[..BITS].iter().enumerate() {
+            let plane = &plane[..words];
+            let mut row_weighted_s = 0_u32;
+            for b in 0..EX_BITS {
+                let off = b * words;
+                let code = &row_codes[off..off + words];
+                let mut s = 0_u32;
+                for (&w, &pw) in code.iter().zip(plane) {
+                    s += (w & pw).count_ones();
+                }
+                row_weighted_s += s << (EX_BITS - 1 - b);
+            }
+            ip += row_weighted_s << p;
+        }
+        let plane_scale = f64::from((1_u32 << EX_BITS) - 1);
+        self.c0 * plane_scale + self.two_v_min * f64::from(wpop) + self.two_delta * f64::from(ip)
+    }
 }
 
 #[inline(always)]
@@ -2812,6 +2890,120 @@ mod tests {
             };
 
             run_f32_diff_case_all_bits(&label, &q_rot, &c_rot, case.expected_ok, &mut set);
+        }
+    }
+
+    fn check_exrabitq_fused_parity<const BITS: usize, const EX_BITS: usize>(
+        bp: &BitPlaneTables<BITS>,
+        words: usize,
+        label: &str,
+    ) {
+        let row_words = EX_BITS * words;
+        let mut row_planes: Vec<Vec<u64>> = Vec::with_capacity(4);
+        let mut row_pops: Vec<Vec<u16>> = Vec::with_capacity(4);
+        let mut wpops = [0_u32; 4];
+
+        for (row, wpop_slot) in wpops.iter_mut().enumerate() {
+            let mut planes = Vec::with_capacity(row_words);
+            let mut pops = Vec::with_capacity(EX_BITS);
+            let mut wpop = 0_u32;
+            for b in 0..EX_BITS {
+                let mut plane_pop = 0_u32;
+                for w_idx in 0..words {
+                    let word = 0x9E37_79B9_7F4A_7C15_u64
+                        .wrapping_mul((row * 131 + b * 37 + w_idx * 17 + 1) as u64)
+                        ^ ((w_idx as u64).rotate_left(((b * 7 + row * 11) % 64) as u32));
+                    plane_pop += word.count_ones();
+                    planes.push(word);
+                }
+                pops.push(plane_pop as u16);
+                wpop += plane_pop << (EX_BITS - 1 - b);
+            }
+            *wpop_slot = wpop;
+            row_planes.push(planes);
+            row_pops.push(pops);
+        }
+
+        let mut expected = [0.0_f64; 4];
+        for row in 0..4 {
+            let mut sum = 0.0_f64;
+            for b in 0..EX_BITS {
+                let weight = f64::from(1_u32 << (EX_BITS - 1 - b));
+                let slice = &row_planes[row][b * words..(b + 1) * words];
+                sum += weight * bp.sign_dot(slice, row_pops[row][b]);
+            }
+            expected[row] = sum;
+        }
+
+        for extra_stride in [0_usize, 3] {
+            let stride = row_words + extra_stride;
+            let mut batch = vec![0xDEAD_BEEF_DEAD_BEEF_u64; 4 * stride];
+            for row in 0..4 {
+                batch[row * stride..row * stride + row_words].copy_from_slice(&row_planes[row]);
+            }
+            let got4 = bp.exrabitq_dot_4::<EX_BITS>(&batch, stride, wpops);
+            for row in 0..4 {
+                let got1 = bp.exrabitq_dot_1::<EX_BITS>(&row_planes[row], wpops[row]);
+                assert!(
+                    (got4[row] - expected[row]).abs() <= 1e-11,
+                    "{label} stride={stride} row={row}: got4={} expected={}",
+                    got4[row],
+                    expected[row]
+                );
+                assert!(
+                    (got1 - expected[row]).abs() <= 1e-11,
+                    "{label} stride={stride} row={row}: got1={} expected={}",
+                    got1,
+                    expected[row]
+                );
+                assert_eq!(got4[row].to_bits(), got1.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn exrabitq_fused_bit_plane_dots_match_unfused_sign_dot_sum() {
+        for dim in [64_usize, 128, 768, 1536, 4096] {
+            let q: Vec<f64> = (0..dim)
+                .map(|i| (((i * 29 + 7) % 19) as f64 - 9.0) * 0.015)
+                .collect();
+            let c: Vec<f64> = (0..dim)
+                .map(|i| (((i * 13 + 5) % 17) as f64 - 8.0) * 0.011)
+                .collect();
+            let q_rot = rotate(dim, &q).unwrap();
+            let c_rot = rotate(dim, &c).unwrap();
+            let words = q_rot.len().div_ceil(64);
+            let const_q = vec![0.125_f64; q_rot.len()];
+
+            let bp4 = BitPlaneTables::<4>::from_rotated_diff(&q_rot, &c_rot)
+                .unwrap()
+                .unwrap();
+            let bp5 = BitPlaneTables::<5>::from_rotated_diff(&q_rot, &c_rot)
+                .unwrap()
+                .unwrap();
+            let bp6 = BitPlaneTables::<6>::from_rotated_diff(&q_rot, &c_rot)
+                .unwrap()
+                .unwrap();
+            let const_bp4 = BitPlaneTables::<4>::from_rotated(&const_q)
+                .unwrap()
+                .unwrap();
+
+            check_exrabitq_fused_parity::<4, 2>(&bp4, words, &format!("dim={dim} B=4 EX=2"));
+            check_exrabitq_fused_parity::<4, 4>(&bp4, words, &format!("dim={dim} B=4 EX=4"));
+            check_exrabitq_fused_parity::<5, 2>(&bp5, words, &format!("dim={dim} B=5 EX=2"));
+            check_exrabitq_fused_parity::<5, 4>(&bp5, words, &format!("dim={dim} B=5 EX=4"));
+            check_exrabitq_fused_parity::<6, 2>(&bp6, words, &format!("dim={dim} B=6 EX=2"));
+            check_exrabitq_fused_parity::<6, 4>(&bp6, words, &format!("dim={dim} B=6 EX=4"));
+            check_exrabitq_fused_parity::<4, 2>(
+                &const_bp4,
+                words,
+                &format!("const dim={dim} B=4 EX=2"),
+            );
+            check_exrabitq_fused_parity::<4, 4>(
+                &const_bp4,
+                words,
+                &format!("const dim={dim} B=4 EX=4"),
+            );
         }
     }
 }

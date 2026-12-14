@@ -1012,7 +1012,6 @@ pub(super) async fn execute_native_query_sharded(
                             |(shard_id, cut)| {
                                 let filter = request.filter.as_ref();
                                 async move {
-                                    let cursor = cut.cursor;
                                     let (result, shard_docs) = engine
                                         .lexical_snapshot_observed(
                                             &shard_id,
@@ -1024,7 +1023,7 @@ pub(super) async fn execute_native_query_sharded(
                                             need_docs,
                                         )
                                         .await?;
-                                    Ok::<_, Error>((cursor, result.hits, shard_docs))
+                                    Ok::<_, Error>((result.lexical_stats, result.hits, shard_docs))
                                 }
                             },
                         ),
@@ -1033,11 +1032,7 @@ pub(super) async fn execute_native_query_sharded(
 
                 let mut per_shard = Vec::with_capacity(shard_len);
                 let mut shard_maps = Vec::with_capacity(shard_len);
-                while let Some((cursor, shard_hits, shard_docs)) = stream.try_next().await? {
-                    let stats = crate::text::ShardLexicalStats {
-                        doc_count: cursor.max(shard_hits.len() as u64),
-                        total_tokens: 0,
-                    };
+                while let Some((stats, shard_hits, shard_docs)) = stream.try_next().await? {
                     per_shard.push((stats, shard_hits));
                     if !shard_docs.is_empty() {
                         shard_maps.push(Arc::new(shard_docs));
@@ -1144,7 +1139,6 @@ pub(super) async fn execute_native_query_sharded(
                                     let run_vec =
                                         routed_set.as_ref().is_none_or(|set| set.contains(&idx));
                                     async move {
-                                        let cursor = cut_lex.cursor;
                                         let lex_fut = engine.lexical_snapshot_observed(
                                             &shard_id,
                                             cut_lex,
@@ -1174,7 +1168,7 @@ pub(super) async fn execute_native_query_sharded(
                                         let ((lex_res, lex_docs), (vec_hits, vec_docs)) =
                                             tokio::try_join!(lex_fut, vec_fut)?;
                                         Ok::<_, Error>((
-                                            cursor,
+                                            lex_res.lexical_stats,
                                             lex_res.hits,
                                             lex_docs,
                                             vec_hits,
@@ -1189,13 +1183,9 @@ pub(super) async fn execute_native_query_sharded(
                                 let mut shard_lexical = Vec::with_capacity(shard_len);
                                 let mut all_vector_hits = Vec::new();
                                 let mut shard_maps = Vec::with_capacity(shard_len * 2);
-                                while let Some((cursor, lex_hits, lex_docs, vec_hits, vec_docs)) =
+                                while let Some((stats, lex_hits, lex_docs, vec_hits, vec_docs)) =
                                     stream.try_next().await?
                                 {
-                                    let stats = crate::text::ShardLexicalStats {
-                                        doc_count: cursor.max(lex_hits.len() as u64),
-                                        total_tokens: 0,
-                                    };
                                     shard_lexical.push((stats, lex_hits));
                                     all_vector_hits.extend(vec_hits);
                                     if !lex_docs.is_empty() {
@@ -1661,5 +1651,419 @@ mod tests {
             16,
             SHARD_FANOUT_CONCURRENCY
         ));
+    }
+
+    #[cfg(feature = "lexical-search")]
+    #[tokio::test]
+    async fn sharded_lexical_search_eliminates_cursor_dependent_bm25_drift() {
+        use crate::{
+            api::ApiConfig,
+            catalog::MemoryCatalog,
+            metadata::memory::MemoryMetadata,
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+        let engine = Arc::new(Engine::new(metadata, blobs).with_checkpoint_cache(4 * 1024 * 1024));
+        let api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "sharded-lexical-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let principal = Principal::local("tenant-sharded-lexical-drift".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+
+        let make_doc = |key: &str, text: &str| Document {
+            key: key.into(),
+            vector: vec![1.0, 0.0],
+            metadata: BTreeMap::new(),
+            text: Some(text.into()),
+        };
+
+        // Setup 1 ("fresh"): 2 shards, 2 live docs per shard, single batch per shard (low cursor).
+        let fresh_shards = [
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "fresh-s0".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "fresh-s1".into(),
+            },
+        ];
+        for shard_id in &fresh_shards {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+        }
+        let fresh_w0 = engine
+            .claim_writer(&principal, &fresh_shards[0], "w")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &fresh_shards[0],
+                &fresh_w0,
+                "seed-fresh-0",
+                vec![
+                    Mutation::Upsert {
+                        document: make_doc("s0-keep", "common filler words"),
+                    },
+                    Mutation::Upsert {
+                        document: make_doc("s0-target", "quantum search engine"),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let fresh_w1 = engine
+            .claim_writer(&principal, &fresh_shards[1], "w")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &fresh_shards[1],
+                &fresh_w1,
+                "seed-fresh-1",
+                vec![
+                    Mutation::Upsert {
+                        document: make_doc("s1-keep", "common filler words"),
+                    },
+                    Mutation::Upsert {
+                        document: make_doc("s1-target", "quantum lexical guide"),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Setup 2 ("churned"): identical final live docs, but shard 0 undergoes 200 overwrites of `s0-target`.
+        let churned_shards = [
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "churned-s0".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "churned-s1".into(),
+            },
+        ];
+        for shard_id in &churned_shards {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+        }
+        let churned_w0 = engine
+            .claim_writer(&principal, &churned_shards[0], "w")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &churned_shards[0],
+                &churned_w0,
+                "seed-churned-0",
+                vec![
+                    Mutation::Upsert {
+                        document: make_doc("s0-keep", "common filler words"),
+                    },
+                    Mutation::Upsert {
+                        document: make_doc("s0-target", "initial placeholder text"),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        for i in 0..200u64 {
+            let text = if i == 199 {
+                "quantum search engine".to_string()
+            } else {
+                format!("transient overwrite revision {i}")
+            };
+            engine
+                .apply(
+                    &principal,
+                    &churned_shards[0],
+                    &churned_w0,
+                    &format!("overwrite-{i:03}"),
+                    vec![Mutation::Upsert {
+                        document: make_doc("s0-target", &text),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let churned_w1 = engine
+            .claim_writer(&principal, &churned_shards[1], "w")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &churned_shards[1],
+                &churned_w1,
+                "seed-churned-1",
+                vec![
+                    Mutation::Upsert {
+                        document: make_doc("s1-keep", "common filler words"),
+                    },
+                    Mutation::Upsert {
+                        document: make_doc("s1-target", "quantum lexical guide"),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let fresh_record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "fresh-idx".into(),
+            id: fresh_shards[0].clone(),
+            shard_ids: fresh_shards.to_vec(),
+            shard_buckets: Vec::new(),
+            shard_routing: Default::default(),
+            schema: schema.clone(),
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+        let churned_record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "churned-idx".into(),
+            id: churned_shards[0].clone(),
+            shard_ids: churned_shards.to_vec(),
+            shard_buckets: Vec::new(),
+            shard_routing: Default::default(),
+            schema: schema.clone(),
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+
+        let fresh_snaps: Vec<Snapshot> = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &fresh_record,
+            ReadConsistency::Strong,
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .into_values()
+        .collect();
+        let churned_snaps: Vec<Snapshot> = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &churned_record,
+            ReadConsistency::Strong,
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .into_values()
+        .collect();
+        assert_eq!(fresh_snaps[0].cursor, 2);
+        assert_eq!(churned_snaps[0].cursor, 202);
+
+        let request = NativeQueryRequest {
+            namespace: crate::api::native::NamespaceRef {
+                namespace: "bucket".into(),
+                index: "idx".into(),
+            },
+            mode: NativeQueryMode::Lexical,
+            vector: None,
+            text_query: Some("quantum search".into()),
+            top_k: 5,
+            filter: None,
+            fusion: crate::text::FusionStrategy::default(),
+            include_vector: false,
+            include_metadata: false,
+            include_text: false,
+        };
+
+        let (fresh_resp, _) = execute_native_query_sharded(
+            &api,
+            &fresh_record,
+            &fresh_snaps,
+            ReadConsistency::Strong,
+            0,
+            request.clone(),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        let (churned_resp, _) = execute_native_query_sharded(
+            &api,
+            &churned_record,
+            &churned_snaps,
+            ReadConsistency::Strong,
+            0,
+            request.clone(),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fresh_resp.hits.len(), 2);
+        assert_eq!(churned_resp.hits.len(), 2);
+        let fresh_keys: Vec<&str> = fresh_resp.hits.iter().map(|h| h.key.as_str()).collect();
+        let churned_keys: Vec<&str> = churned_resp.hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(fresh_keys, vec!["s0-target", "s1-target"]);
+        assert_eq!(churned_keys, fresh_keys);
+        for (actual, expected) in churned_resp.hits.iter().zip(&fresh_resp.hits) {
+            assert!(
+                (actual.score - expected.score).abs() < 1e-12,
+                "BM25 score drifted for {}: churned={} fresh={}",
+                actual.key,
+                actual.score,
+                expected.score
+            );
+        }
+
+        // Also verify the checkpointed path and incremental WAL tail path (`live_corpus_stats`).
+        engine
+            .checkpoint(&principal, &churned_shards[0], &churned_w0, 0)
+            .await
+            .unwrap();
+        let post_cp_snaps: Vec<Snapshot> = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &churned_record,
+            ReadConsistency::Strong,
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .into_values()
+        .collect();
+        let (post_cp_lex_res, _) = engine
+            .lexical_snapshot_observed(
+                &churned_shards[0],
+                post_cp_snaps[0].clone(),
+                "quantum search",
+                5,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            post_cp_lex_res.lexical_stats,
+            crate::text::ShardLexicalStats {
+                doc_count: 2,
+                total_tokens: 6,
+            }
+        );
+        let (post_cp_resp, _) = execute_native_query_sharded(
+            &api,
+            &churned_record,
+            &post_cp_snaps,
+            ReadConsistency::Strong,
+            0,
+            request.clone(),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        let post_cp_keys: Vec<&str> = post_cp_resp.hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(post_cp_keys, fresh_keys);
+        for (actual, expected) in post_cp_resp.hits.iter().zip(&fresh_resp.hits) {
+            assert!(
+                (actual.score - expected.score).abs() < 1e-12,
+                "post-checkpoint BM25 score drifted for {}: actual={} fresh={}",
+                actual.key,
+                actual.score,
+                expected.score
+            );
+        }
+
+        // Now add a post-checkpoint overwrite so shard 0 takes the incremental live_corpus_stats path.
+        engine
+            .apply(
+                &principal,
+                &churned_shards[0],
+                &churned_w0,
+                "overwrite-post-cp",
+                vec![Mutation::Upsert {
+                    document: make_doc("s0-target", "quantum search engine"),
+                }],
+            )
+            .await
+            .unwrap();
+        let tail_snaps: Vec<Snapshot> = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &churned_record,
+            ReadConsistency::Strong,
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .into_values()
+        .collect();
+        let (tail_lex_res, _) = engine
+            .lexical_snapshot_observed(
+                &churned_shards[0],
+                tail_snaps[0].clone(),
+                "quantum search",
+                5,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tail_lex_res.lexical_stats,
+            crate::text::ShardLexicalStats {
+                doc_count: 2,
+                total_tokens: 6,
+            }
+        );
+        let (tail_resp, _) = execute_native_query_sharded(
+            &api,
+            &churned_record,
+            &tail_snaps,
+            ReadConsistency::Strong,
+            0,
+            request,
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        let tail_keys: Vec<&str> = tail_resp.hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(tail_keys, fresh_keys);
     }
 }

@@ -112,6 +112,42 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     };
     cache.metrics.observe_centroid_query_route(route);
 
+    if let Some(filter) = request.filter
+        && directory.packed()
+        && all_packed_pages_summarized_zero_match(directory, filter)
+    {
+        let wal_overlay = cache
+            .ann_overlay(blobs, key, snapshot, budget, timing.as_deref_mut())
+            .await?;
+        let overlay =
+            compact_search::merge_delta_and_wal_overlay(blobs, cache, key, directory, wal_overlay)
+                .await?;
+        if overlay.records.is_empty() {
+            return Ok((Vec::new(), Arc::clone(&compact_search::EMPTY_RECORDS)));
+        }
+        let _score = super::PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
+        let hits = crate::exact_search(
+            &key.schema,
+            &overlay.records,
+            request.vector,
+            request.top_k,
+            Some(filter),
+        )?;
+        if super::prepared_query::skip_matched_records() {
+            return Ok((hits, Arc::clone(&compact_search::EMPTY_RECORDS)));
+        }
+        let matched_records: Records = hits
+            .iter()
+            .filter_map(|hit| {
+                overlay
+                    .records
+                    .get(&hit.key)
+                    .map(|record| (hit.key.clone(), record.clone()))
+            })
+            .collect();
+        return Ok((hits, Arc::new(matched_records)));
+    }
+
     let prepared = super::active_prepared_query(
         key.schema.metric,
         snapshot.schema.dimension,
@@ -203,14 +239,22 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         } else {
             compact_rerank
         };
-        let rerank_limit = if request.filter.is_some() {
-            Some(
-                base_rerank
-                    .unwrap_or(default_rerank)
-                    .max(request.top_k.saturating_mul(4))
-                    .min(max_candidates)
-                    .max(request.top_k),
-            )
+        let rerank_limit = if let Some(filter) = request.filter {
+            let probe_clusters = top_probe_clusters(
+                &initial_clusters,
+                initial_distances.as_deref(),
+                coordinates,
+                request.probes,
+            );
+            Some(selectivity_aware_rerank_limit(
+                &probe_clusters,
+                filter,
+                request.probes,
+                request.top_k,
+                default_rerank,
+                base_rerank,
+                max_candidates,
+            ))
         } else {
             base_rerank
         };
@@ -399,6 +443,88 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     }
 
     Ok((best_hits, best_records))
+}
+
+fn all_packed_pages_summarized_zero_match(
+    directory: &dyn ProtectedCheckpointView,
+    filter: &s3v_filter::Filter,
+) -> bool {
+    (0..directory.page_count()).all(|ordinal| {
+        !directory.page_may_match(ordinal, filter)
+            && directory.page_identity(ordinal).summary.is_some()
+    })
+}
+
+fn top_probe_clusters<'a>(
+    clusters: &[&'a Cluster],
+    distances: Option<&[f64]>,
+    coordinates: &[f64],
+    probes: usize,
+) -> Vec<&'a Cluster> {
+    let limit = probes.max(1).min(clusters.len());
+    if clusters.len() <= limit {
+        return clusters.to_vec();
+    }
+    let mut ranked: Vec<(usize, f64)> = clusters
+        .iter()
+        .enumerate()
+        .map(|(idx, cluster)| {
+            let dist = distances
+                .and_then(|dists| dists.get(idx).copied())
+                .filter(|d| d.is_finite() && *d > 1e-4)
+                .unwrap_or_else(|| s3v_index::squared_distance(&cluster.center, coordinates));
+            (idx, dist)
+        })
+        .collect();
+    ranked.select_nth_unstable_by(limit - 1, |a, b| {
+        a.1.to_bits()
+            .cmp(&b.1.to_bits())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked[..limit]
+        .iter()
+        .map(|&(idx, _)| clusters[idx])
+        .collect()
+}
+
+fn selectivity_aware_rerank_limit(
+    clusters: &[&Cluster],
+    filter: &s3v_filter::Filter,
+    probes: usize,
+    top_k: usize,
+    default_rerank: usize,
+    explicit_rerank: Option<usize>,
+    max_candidates: usize,
+) -> usize {
+    let base_floor = explicit_rerank
+        .unwrap_or(default_rerank)
+        .max(top_k.saturating_mul(4))
+        .min(max_candidates)
+        .max(top_k);
+    let mut total_rows = 0_u64;
+    let mut eligible = 0_u64;
+    for cluster in clusters.iter().take(probes.max(1)) {
+        let Some(hints) = cluster.filter_hints.as_ref() else {
+            return base_floor;
+        };
+        total_rows = total_rows.saturating_add(hints.row_count);
+        if hints.row_count > 0 {
+            let Some(bound) = cluster.eligible_rows_upper_bound(filter) else {
+                return base_floor;
+            };
+            eligible = eligible.saturating_add(bound);
+        } else if let Some(bound) = cluster.eligible_rows_upper_bound(filter) {
+            eligible = eligible.saturating_add(bound);
+        }
+    }
+    if total_rows > 0 && eligible > 0 && eligible < total_rows {
+        let inv_sel = total_rows.div_ceil(eligible).min(64) as usize;
+        let scaled = top_k.saturating_mul(inv_sel).saturating_mul(2);
+        let ceiling = max_candidates.min(2048).max(base_floor);
+        scaled.clamp(base_floor, ceiling)
+    } else {
+        base_floor
+    }
 }
 
 async fn load_l1_partitions(
@@ -815,5 +941,649 @@ mod tests {
         assert_eq!(actual_hits, expected_hits);
         assert!(actual_records.is_empty());
         assert_eq!(actual_records.as_ref(), expected_records.as_ref());
+    }
+
+    #[test]
+    fn selectivity_aware_rerank_limit_table_driven() {
+        use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
+
+        let make_cluster = |center_x: f64, row_count: u64, eligible_rows: Option<u64>| {
+            let filter_hints = eligible_rows.map(|elig| ClusterFilterHints {
+                row_count,
+                fields: BTreeMap::from([(
+                    "tag".into(),
+                    ClusterFieldHint {
+                        present_count: elig,
+                        numeric_count: 0,
+                        min_number: None,
+                        max_number: None,
+                    },
+                )]),
+                fields_truncated: false,
+            });
+            Cluster {
+                center: vec![center_x, 0.0],
+                pages: Vec::new(),
+                encoding: None,
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            }
+        };
+
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("needle".into()),
+        };
+
+        let cases = [
+            // (name, clusters_spec, probes, top_k, default_rerank, explicit_rerank, max_candidates, expected)
+            (
+                "100pct_selectivity_uses_base_floor",
+                vec![(1000, Some(1000))],
+                1,
+                10,
+                128,
+                None,
+                4096,
+                128,
+            ),
+            (
+                "50pct_selectivity_with_low_default",
+                vec![(1000, Some(500))],
+                1,
+                10,
+                16,
+                None,
+                4096,
+                40,
+            ),
+            (
+                "25pct_selectivity_scales_to_80",
+                vec![(1000, Some(250))],
+                1,
+                10,
+                16,
+                None,
+                4096,
+                80,
+            ),
+            (
+                "5pct_selectivity_scales_to_400",
+                vec![(1000, Some(50))],
+                1,
+                10,
+                128,
+                None,
+                4096,
+                400,
+            ),
+            (
+                "1pct_selectivity_hits_inv_sel_cap_64",
+                vec![(1000, Some(10))],
+                1,
+                10,
+                128,
+                None,
+                4096,
+                1280,
+            ),
+            (
+                "0_5pct_selectivity_caps_at_2048_for_top_k_20",
+                vec![(1000, Some(5))],
+                1,
+                20,
+                128,
+                None,
+                4096,
+                2048,
+            ),
+            (
+                "0_5pct_selectivity_with_top_k_10",
+                vec![(1000, Some(5))],
+                1,
+                10,
+                128,
+                None,
+                4096,
+                1280,
+            ),
+            (
+                "missing_hints_in_probe_window_falls_back_to_base_floor",
+                vec![(1000, Some(10)), (1000, None)],
+                2,
+                10,
+                128,
+                None,
+                4096,
+                128,
+            ),
+            (
+                "missing_hints_outside_probe_window_still_scales",
+                vec![(1000, Some(10)), (1000, None)],
+                1,
+                10,
+                128,
+                None,
+                4096,
+                1280,
+            ),
+            (
+                "max_candidates_ceiling_caps_scaled_limit",
+                vec![(1000, Some(10))],
+                1,
+                10,
+                128,
+                None,
+                500,
+                500,
+            ),
+            (
+                "max_candidates_below_default_rerank_clamps_base_floor",
+                vec![(1000, Some(10))],
+                1,
+                10,
+                128,
+                None,
+                20,
+                20,
+            ),
+            (
+                "explicit_rerank_override_raises_floor_on_high_selectivity",
+                vec![(1000, Some(500))],
+                1,
+                10,
+                128,
+                Some(600),
+                4096,
+                600,
+            ),
+            (
+                "explicit_rerank_override_still_allows_selective_scale_up",
+                vec![(1000, Some(10))],
+                1,
+                10,
+                128,
+                Some(600),
+                4096,
+                1280,
+            ),
+            (
+                "explicit_rerank_override_above_2048_preserved_as_floor",
+                vec![(1000, Some(10))],
+                1,
+                10,
+                128,
+                Some(3000),
+                4096,
+                3000,
+            ),
+        ];
+
+        for (
+            name,
+            cluster_specs,
+            probes,
+            top_k,
+            default_rerank,
+            explicit_rerank,
+            max_candidates,
+            expected,
+        ) in cases
+        {
+            let owned: Vec<Cluster> = cluster_specs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (rows, elig))| make_cluster(idx as f64, rows, elig))
+                .collect();
+            let refs: Vec<&Cluster> = owned.iter().collect();
+            let actual = selectivity_aware_rerank_limit(
+                &refs,
+                &filter,
+                probes,
+                top_k,
+                default_rerank,
+                explicit_rerank,
+                max_candidates,
+            );
+            assert_eq!(actual, expected, "case {name}");
+        }
+
+        // Verify `top_probe_clusters` selects closest clusters regardless of slice order.
+        let far = make_cluster(100.0, 1000, Some(1000));
+        let near = make_cluster(0.5, 1000, Some(10));
+        let all = [&far, &near];
+        let picked = top_probe_clusters(&all, None, &[0.0, 0.0], 1);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(
+            selectivity_aware_rerank_limit(&picked, &filter, 1, 10, 128, None, 4096),
+            1280
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_match_packed_summary_short_circuit_skips_l1_and_scores_wal_tail() {
+        use bytes::Bytes;
+        use s3v_proto::{
+            CommitToken, FORMAT_VERSION, IndexSchema, ManifestRef, Metric, Mutation, ObjectRef,
+            SLOT_FORMAT_VERSION, SlotData, SlotHeader, SlotKind, SlotPlan, SlotRecord, WalBatch,
+            WalRef,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MemRead {
+            objects: HashMap<String, Bytes>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::super::SnapshotRead for MemRead {
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                self.objects
+                    .get(&reference.key)
+                    .cloned()
+                    .ok_or_else(|| crate::QueryError::Corrupt(format!("missing {}", reference.key)))
+            }
+        }
+
+        struct NoopFactory;
+
+        #[async_trait::async_trait]
+        impl super::super::ProtectedCheckpointFactory for NoopFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<super::super::TextArchiveData>)> {
+                unreachable!()
+            }
+
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<super::super::ProtectedView> {
+                unreachable!()
+            }
+        }
+
+        struct SummaryView {
+            l0_centers: Vec<Vec<f64>>,
+            page_objects: Vec<ObjectRef>,
+            summaries: Vec<Option<[u64; 4]>>,
+            l1_loads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for SummaryView {
+            fn packed(&self) -> bool {
+                true
+            }
+
+            fn page_count(&self) -> usize {
+                self.page_objects.len()
+            }
+
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+
+            fn page_identity(&self, ordinal: usize) -> super::super::CanonicalPageIdentity<'_> {
+                super::super::CanonicalPageIdentity {
+                    object: &self.page_objects[ordinal],
+                    watermark: 10,
+                    first: "a",
+                    last: "z",
+                    bytes: 128,
+                    summary: self.summaries[ordinal],
+                }
+            }
+
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.l1_loads.fetch_add(1, Ordering::SeqCst);
+                Err(crate::QueryError::Corrupt(
+                    "L1 partition should not be loaded when packed summaries exclude all pages"
+                        .into(),
+                ))
+            }
+
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                Some(s3v_index::Encoding::RaBitQ)
+            }
+
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!("canonical packed page should not be read")
+            }
+
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &super::super::SharedDecodedCentroidPageBudget,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!("rerank page should not be read")
+            }
+
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                unreachable!()
+            }
+
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                unreachable!()
+            }
+
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn super::super::ProtectedCandidateBatch>> {
+                unreachable!("candidate batch should not be read")
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t-zero-match".into(),
+            index: "idx-zero-match".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let make_doc = |key: &str, vec: Vec<f32>, tag: &str| Document {
+            key: key.to_owned(),
+            vector: vec,
+            metadata: BTreeMap::from([(
+                "tag".to_owned(),
+                serde_json::Value::String(tag.to_owned()),
+            )]),
+            text: None,
+        };
+        let mutations = vec![
+            Mutation::Upsert {
+                document: make_doc("wal-match-near", vec![0.1, 0.0], "needle"),
+            },
+            Mutation::Upsert {
+                document: make_doc("wal-miss-closest", vec![0.0, 0.0], "other"),
+            },
+            Mutation::Upsert {
+                document: make_doc("wal-match-far", vec![2.0, 0.0], "needle"),
+            },
+        ];
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: schema.version,
+            request_id: "req-wal-1".into(),
+            mutations,
+        };
+        let raw_batch = serde_json::to_vec(&batch).unwrap();
+        let batch_digest = s3v_format::layout::checksum(&raw_batch);
+        let token = CommitToken {
+            first_sequence: 11,
+            last_sequence: 13,
+        };
+        let slot_record = SlotRecord::Data(SlotData {
+            plan: SlotPlan {
+                header: SlotHeader {
+                    slot_format_version: SLOT_FORMAT_VERSION,
+                    index: id.clone(),
+                    slot: 1,
+                    kind: SlotKind::Data,
+                    epoch: 1,
+                    owner: "writer".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                },
+                schema_version: schema.version,
+                request_id: "req-wal-1".into(),
+                batch_digest: batch_digest.clone(),
+                token: token.clone(),
+            },
+            batch,
+        });
+        let payload = s3v_format::slot::encode_slot(&slot_record, &id, &schema).unwrap();
+        let wal_key = s3v_format::layout::slot_key(&id, 1).unwrap();
+        let wal_obj = ObjectRef {
+            key: wal_key.clone(),
+            sha256: s3v_format::layout::checksum(&payload),
+            bytes: payload.len() as u64,
+        };
+        let blobs = MemRead {
+            objects: HashMap::from([(wal_key, payload)]),
+        };
+
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "manifest-zero-match".into(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+        let page_obj_0 = ObjectRef {
+            key: "packed-0".into(),
+            sha256: "b".repeat(64),
+            bytes: 128,
+        };
+        let page_obj_1 = ObjectRef {
+            key: "packed-1".into(),
+            sha256: "c".repeat(64),
+            bytes: 128,
+        };
+        let l1_loads = Arc::new(AtomicUsize::new(0));
+        let summarized_view: super::super::ProtectedView = Arc::new(SummaryView {
+            l0_centers: vec![vec![0.0, 0.0], vec![10.0, 0.0]],
+            page_objects: vec![page_obj_0.clone(), page_obj_1.clone()],
+            summaries: vec![Some([1, 2, 3, 4]), Some([5, 6, 7, 8])],
+            l1_loads: Arc::clone(&l1_loads),
+        });
+
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(super::super::UnitObserver),
+        );
+        cache
+            .centroid_directories
+            .remember(key.clone(), summarized_view, 1024);
+
+        let snapshot = Snapshot {
+            wal_floor: 10,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: vec![WalRef {
+                slot: Some(1),
+                token,
+                request_id: "req-wal-1".into(),
+                digest: batch_digest,
+                object: wal_obj,
+            }],
+            cursor: 13,
+            slot_cut: None,
+        };
+        let budget = super::super::SharedWalBatchBudget::with_capacity(
+            4 * 1024 * 1024,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(1));
+        let workspace = super::super::SharedCompactWorkspaceBudget::with_capacity(
+            4 * 1024 * 1024,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("needle".into()),
+        };
+        let query_vec = [0.0_f32, 0.0];
+        let request = CentroidQuery {
+            vector: &query_vec,
+            top_k: 5,
+            probes: 2,
+            filter: Some(&filter),
+        };
+
+        let (hits, records) = search_hierarchical_snapshot(
+            &blobs,
+            &id,
+            &snapshot,
+            &cache,
+            &budget,
+            cpu.clone(),
+            &workspace,
+            None,
+            request,
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("hierarchical search result");
+
+        assert_eq!(l1_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["wal-match-near", "wal-match-far"]
+        );
+        assert_eq!(records.len(), 2);
+        assert!(records.contains_key("wal-match-near"));
+        assert!(records.contains_key("wal-match-far"));
+        assert!(!records.contains_key("wal-miss-closest"));
+
+        let (skipped_hits, skipped_records) =
+            super::super::prepared_query::with_skip_matched_records(true, async {
+                search_hierarchical_snapshot(
+                    &blobs,
+                    &id,
+                    &snapshot,
+                    &cache,
+                    &budget,
+                    cpu.clone(),
+                    &workspace,
+                    None,
+                    request,
+                    1,
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap()
+            .expect("skip-records result");
+
+        assert_eq!(l1_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(skipped_hits, hits);
+        assert!(skipped_records.is_empty());
+
+        // If any page lacks a summary, the short-circuit must not engage.
+        let missing_summary_loads = Arc::new(AtomicUsize::new(0));
+        let unsummarized_view: super::super::ProtectedView = Arc::new(SummaryView {
+            l0_centers: vec![vec![0.0, 0.0]],
+            page_objects: vec![page_obj_0, page_obj_1],
+            summaries: vec![Some([1, 2, 3, 4]), None],
+            l1_loads: Arc::clone(&missing_summary_loads),
+        });
+        let cache2 = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(super::super::UnitObserver),
+        );
+        cache2
+            .centroid_directories
+            .remember(key, unsummarized_view, 1024);
+        let err = search_hierarchical_snapshot(
+            &blobs, &id, &snapshot, &cache2, &budget, cpu, &workspace, None, request, 1, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("L1 partition should not be loaded")
+        );
+        assert_eq!(missing_summary_loads.load(Ordering::SeqCst), 1);
     }
 }

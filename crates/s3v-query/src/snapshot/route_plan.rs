@@ -252,6 +252,19 @@ pub async fn plan_filtered_query<'query>(
             return Ok(plan);
         }
     }
+    if request.probes > 0
+        && let Some(packed) = plan.packed
+    {
+        let l0_centers = directory.hierarchical_l0_centers();
+        let l0_count = l0_centers.map_or_else(|| directory.hierarchical_l0_count(), |c| c.len());
+        if (l0_centers.is_some() || l0_count > 0)
+            && (packed.pages == 0 || (packed.pages <= 2 && l0_count > packed.pages))
+        {
+            plan.chosen_without_ranking = true;
+            plan.view = Some((key, directory));
+            return Ok(plan);
+        }
+    }
     let directory = cache
         .centroid_directory_from_view(blobs, &key, Some(directory))
         .await?;
@@ -485,5 +498,347 @@ mod tests {
             clusters_eligible_rows_upper_bound(legacy.iter(), &gt_filter),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn hierarchical_packed_preference_skips_l1_for_small_packed_and_keeps_ann_for_large_packed()
+     {
+        use super::super::{
+            CanonicalPageIdentity, CentroidPageData, CompactPageRecords, HierarchicalL1Partition,
+            ProtectedCandidateBatch, ProtectedCheckpointFactory, ProtectedView,
+            SharedCompactWorkspaceBudget, SharedDecodedCentroidPageBudget, SnapshotRead,
+            TextArchiveData, UnitObserver,
+        };
+        use bytes::Bytes;
+        use s3v_index::Encoding;
+        use s3v_proto::{IndexSchema, ManifestRef, Metric, VersionedDocument};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NoopRead;
+
+        #[async_trait::async_trait]
+        impl SnapshotRead for NoopRead {
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                Err(crate::QueryError::Dependency(format!(
+                    "unexpected read for {}",
+                    reference.key
+                )))
+            }
+        }
+
+        struct HierarchicalTestView {
+            pages: Vec<ObjectRef>,
+            matching_pages: usize,
+            l0_centers: Option<Vec<Vec<f64>>>,
+            l0_count: usize,
+            hydrated_l0: Vec<Vec<f64>>,
+            coordinate_loads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for HierarchicalTestView {
+            fn packed(&self) -> bool {
+                true
+            }
+
+            fn page_count(&self) -> usize {
+                self.pages.len()
+            }
+
+            fn page_may_match(&self, ordinal: usize, _: &Filter) -> bool {
+                ordinal < self.matching_pages
+            }
+
+            fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.pages[ordinal],
+                    watermark: 100,
+                    first: "a",
+                    last: "z",
+                    bytes: 4096,
+                    summary: Some([1, 2, 3, 4]),
+                }
+            }
+
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+
+            async fn with_centroid_coordinates(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<Option<ProtectedView>> {
+                self.coordinate_loads.fetch_add(1, Ordering::SeqCst);
+                if self.l0_centers.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(Arc::new(Self {
+                    pages: self.pages.clone(),
+                    matching_pages: self.matching_pages,
+                    l0_centers: Some(self.hydrated_l0.clone()),
+                    l0_count: self.l0_count,
+                    hydrated_l0: self.hydrated_l0.clone(),
+                    coordinate_loads: Arc::clone(&self.coordinate_loads),
+                })))
+            }
+
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                self.l0_centers.as_deref()
+            }
+
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_count
+            }
+
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                unreachable!("route planner must not open L1 partitions")
+            }
+
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::RaBitQ)
+            }
+
+            async fn read_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<super::super::Records> {
+                unreachable!()
+            }
+
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        struct TestFactory {
+            view: ProtectedView,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for TestFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(BTreeMap<String, VersionedDocument>, Option<TextArchiveData>)>
+            {
+                unreachable!()
+            }
+
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(BTreeMap<String, VersionedDocument>, u64)> {
+                unreachable!()
+            }
+
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<BTreeMap<String, VersionedDocument>> {
+                unreachable!()
+            }
+
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<BTreeMap<String, VersionedDocument>> {
+                unreachable!()
+            }
+
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        let pages: Vec<ObjectRef> = (0..10)
+            .map(|i| ObjectRef {
+                key: format!("packed-page-{i}"),
+                sha256: "a".repeat(64),
+                bytes: 2048,
+            })
+            .collect();
+        let l0_centers = vec![
+            vec![0.0, 0.0],
+            vec![1.0, 0.0],
+            vec![2.0, 0.0],
+            vec![3.0, 0.0],
+        ];
+        let id = IndexId {
+            tenant: "t-route".into(),
+            index: "idx-route".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("x".into()),
+        };
+        let query_vec = [0.0_f32, 0.0];
+
+        let cases = [
+            // (name, matching_pages, warm_l0_centers, probes, expect_prefer_packed, expect_coord_loads)
+            ("warm_zero_pages", 0, true, 2, true, 0),
+            ("warm_one_page_lt_l0", 1, true, 2, true, 0),
+            ("warm_two_pages_lt_l0", 2, true, 2, true, 0),
+            ("warm_ten_pages_prefers_ann", 10, true, 2, false, 1),
+            ("cold_one_page_skips_coord_hydration", 1, false, 2, true, 0),
+            (
+                "cold_ten_pages_hydrates_and_prefers_ann",
+                10,
+                false,
+                2,
+                false,
+                1,
+            ),
+            (
+                "zero_probes_keeps_prefer_packed_false",
+                1,
+                true,
+                0,
+                false,
+                1,
+            ),
+        ];
+
+        for (name, matching_pages, warm_l0, probes, expect_prefer_packed, expect_coord_loads) in
+            cases
+        {
+            let coordinate_loads = Arc::new(AtomicUsize::new(0));
+            let view: ProtectedView = Arc::new(HierarchicalTestView {
+                pages: pages.clone(),
+                matching_pages,
+                l0_centers: warm_l0.then(|| l0_centers.clone()),
+                l0_count: l0_centers.len(),
+                hydrated_l0: l0_centers.clone(),
+                coordinate_loads: Arc::clone(&coordinate_loads),
+            });
+            let cache = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(TestFactory { view }),
+                Arc::new(UnitObserver),
+            );
+            let snapshot = Snapshot {
+                wal_floor: 100,
+                schema: schema.clone(),
+                manifest: Some(ManifestRef {
+                    format_version: 1,
+                    generation: 1,
+                    indexed_through: 100,
+                    object: ObjectRef {
+                        key: format!("manifest-{name}"),
+                        sha256: "b".repeat(64),
+                        bytes: 64,
+                    },
+                }),
+                wal: Vec::new(),
+                cursor: 100,
+                slot_cut: None,
+            };
+            let request = CentroidQuery {
+                vector: &query_vec,
+                top_k: 5,
+                probes,
+                filter: Some(&filter),
+            };
+            let plan = plan_filtered_query(&NoopRead, &id, &snapshot, &cache, request)
+                .await
+                .unwrap();
+            assert_eq!(plan.prefer_packed(), expect_prefer_packed, "case {name}");
+            assert_eq!(
+                plan.chosen_without_ranking, expect_prefer_packed,
+                "case {name}"
+            );
+            assert_eq!(
+                plan.packed.expect("packed estimate").pages,
+                matching_pages,
+                "case {name}"
+            );
+            assert!(plan.ann.is_none(), "case {name}");
+            assert_eq!(
+                coordinate_loads.load(Ordering::SeqCst),
+                expect_coord_loads,
+                "case {name}"
+            );
+        }
     }
 }

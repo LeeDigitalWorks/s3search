@@ -60,6 +60,7 @@ fn score_incremental_lexical(
 
 type LexicalBranchOutput = (
     Vec<TextHit>,
+    crate::text::ShardLexicalStats,
     Option<BTreeMap<String, VersionedDocument>>,
     Option<Arc<BTreeMap<String, VersionedDocument>>>,
 );
@@ -235,6 +236,7 @@ impl Engine {
             .any(|wal| wal.token.last_sequence > manifest.indexed_through);
 
         if let Some(index) = cached {
+            let lexical_stats = index.corpus_stats();
             let cpu = self.acquire_cpu_permit().await?;
             let hits = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
@@ -251,7 +253,7 @@ impl Engine {
             })
             .await
             .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
-            return Ok((hits, None, None));
+            return Ok((hits, lexical_stats, None, None));
         }
 
         if !has_wal_tail {
@@ -261,6 +263,7 @@ impl Engine {
                 self.text_index_cache
                     .insert_if_epoch(cache_key, base_index.clone(), fill_epoch);
             }
+            let lexical_stats = base_index.corpus_stats();
             let cpu = self.acquire_cpu_permit().await?;
             let hits = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
@@ -277,7 +280,7 @@ impl Engine {
             })
             .await
             .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
-            return Ok((hits, base_records, None));
+            return Ok((hits, lexical_stats, base_records, None));
         }
 
         let ((base_index, _), (superseded, live_tail)) = tokio::try_join!(
@@ -287,9 +290,9 @@ impl Engine {
         let tail_for_score = Arc::new(live_tail);
         let tail_for_docs = tail_for_score.clone();
         let cpu = self.acquire_cpu_permit().await?;
-        let hits = tokio::task::spawn_blocking(move || {
+        let (hits, lexical_stats) = tokio::task::spawn_blocking(move || {
             let _permit = cpu;
-            score_incremental_lexical(
+            let hits = score_incremental_lexical(
                 &base_index,
                 &superseded,
                 &tail_for_score,
@@ -297,11 +300,13 @@ impl Engine {
                 top_k,
                 filter_owned.as_ref(),
                 text_fields_owned.as_ref(),
-            )
+            )?;
+            let lexical_stats = base_index.live_corpus_stats(&superseded, &tail_for_score);
+            Ok::<_, Error>((hits, lexical_stats))
         })
         .await
         .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
-        Ok((hits, None, Some(tail_for_docs)))
+        Ok((hits, lexical_stats, None, Some(tail_for_docs)))
     }
     async fn lexical_search_observed_inner(
         &self,
@@ -373,7 +378,7 @@ impl Engine {
             && let Some(manifest) = snapshot.manifest.clone()
         {
             let cursor = snapshot.cursor;
-            let (hits, base_records, tail_docs) = self
+            let (hits, lexical_stats, base_records, tail_docs) = self
                 .run_cached_or_incremental_lexical(
                     id,
                     &snapshot,
@@ -408,11 +413,19 @@ impl Engine {
                     docs.extend(extra);
                 }
             }
-            return Ok((TextSearchResult { cursor, hits }, docs));
+            return Ok((
+                TextSearchResult {
+                    cursor,
+                    hits,
+                    lexical_stats,
+                },
+                docs,
+            ));
         }
 
         if let Some(index) = cached {
             let cursor = snapshot.cursor;
+            let lexical_stats = index.corpus_stats();
             let cpu = self.acquire_cpu_permit().await?;
             let hits = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
@@ -437,20 +450,28 @@ impl Engine {
             } else {
                 BTreeMap::new()
             };
-            return Ok((TextSearchResult { cursor, hits }, docs));
+            return Ok((
+                TextSearchResult {
+                    cursor,
+                    hits,
+                    lexical_stats,
+                },
+                docs,
+            ));
         }
 
         let schema = snapshot.schema.clone();
         let (result, archive) = self.load_snapshot_with_text(id, snapshot).await?;
         let cursor = result.cursor;
         let cpu = self.acquire_cpu_permit().await?;
-        let (index, hits, docs) = tokio::task::spawn_blocking(move || {
+        let (index, hits, lexical_stats, docs) = tokio::task::spawn_blocking(move || {
             let _permit = cpu;
             static EMPTY: BTreeSet<String> = BTreeSet::new();
             let index = Arc::new(match archive {
                 Some(archive) => TextIndex::open(&schema, &result.records, &archive)?,
                 None => TextIndex::build(&schema, &result.records)?,
             });
+            let lexical_stats = text::records_corpus_stats(&result.records);
             let hits = match text_fields_owned.as_ref() {
                 Some(fields) => index.search_weighted_fields(
                     &query,
@@ -466,7 +487,7 @@ impl Engine {
             } else {
                 BTreeMap::new()
             };
-            Ok::<_, Error>((index, hits, docs))
+            Ok::<_, Error>((index, hits, lexical_stats, docs))
         })
         .await
         .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
@@ -474,7 +495,14 @@ impl Engine {
             self.text_index_cache
                 .insert_if_epoch(cache_key, index, fill_epoch);
         }
-        Ok((TextSearchResult { cursor, hits }, docs))
+        Ok((
+            TextSearchResult {
+                cursor,
+                hits,
+                lexical_stats,
+            },
+            docs,
+        ))
     }
 
     async fn hybrid_search_observed_inner(
@@ -624,7 +652,7 @@ impl Engine {
                 filter_owned.clone(),
                 text_fields_owned.clone(),
             );
-            let (vector_opt, (lexical_hits, base_records, tail_docs)) =
+            let (vector_opt, (lexical_hits, _lexical_stats, base_records, tail_docs)) =
                 tokio::try_join!(vector_fut, lexical_fut)?;
 
             if let Some((vector_result, vector_docs)) = vector_opt {

@@ -2,8 +2,8 @@ use super::{
     BTreeSet, CheckpointDiskCacheLimits, ConditionalOperationBudget, ConfigResolver,
     DEFAULT_ADMITTED_WAIT_MS, Duration, Engine, EnvLookup, EnvelopeCodec, Error,
     FilteredQueryRoute, KeyProfile, MAX_ADMITTED_WAIT_MS, Metrics, ObjectMetadata, ObjectStore,
-    ObjectStoreBlob, Path, ProcessEnv, Readiness, Result, S3Config, Semaphore, WriterMtlsConfig,
-    parse_usize_in,
+    ObjectStoreBlob, Path, ProcessEnv, Readiness, Result, S3Config, Semaphore, ServerConfig,
+    WriterMtlsConfig, parse_usize_in,
 };
 use crate::checkpoint::{BundleProfile, CompactEncoding};
 use std::sync::Arc;
@@ -747,23 +747,113 @@ pub(super) fn resolve_provider_pool_and_hedge<E: EnvLookup>(
     Ok((pool_max_idle_per_host, pool_idle_timeout, hedge_ms))
 }
 
-pub(super) fn resolve_provider_store_settings<E: EnvLookup>(
+struct ProviderStoreConfig {
+    endpoint: String,
+    region: String,
+    allow_http: bool,
+    virtual_hosted_style: bool,
+    pool_max_idle_per_host: Option<usize>,
+    pool_idle_timeout: Option<Duration>,
+    hedge_ms: Option<u64>,
+}
+
+fn resolve_provider_store_config<E: EnvLookup>(
     resolver: &ConfigResolver<'_, E>,
-) -> Result<ProviderStoreSettings> {
+) -> Result<ProviderStoreConfig> {
     let storage = &resolver.config().storage;
     let (pool_max_idle_per_host, pool_idle_timeout, hedge_ms) =
         resolve_provider_pool_and_hedge(resolver)?;
-    Ok(ProviderStoreSettings {
+    Ok(ProviderStoreConfig {
         endpoint: resolver.required("S3SEARCH_ENDPOINT", storage.endpoint.as_deref())?,
         region: resolver.required("S3SEARCH_REGION", storage.region.as_deref())?,
-        access_key_id: zeroize::Zeroizing::new(required("S3SEARCH_ACCESS_KEY_ID")?),
-        secret_access_key: zeroize::Zeroizing::new(required("S3SEARCH_SECRET_ACCESS_KEY")?),
         allow_http: resolver.flag("S3SEARCH_LOCAL_HTTP", storage.local_http)?,
         virtual_hosted_style: resolver.flag("S3SEARCH_VIRTUAL_HOSTED", storage.virtual_hosted)?,
         pool_max_idle_per_host,
         pool_idle_timeout,
         hedge_ms,
     })
+}
+
+pub(super) fn resolve_provider_store_settings<E: EnvLookup>(
+    resolver: &ConfigResolver<'_, E>,
+) -> Result<ProviderStoreSettings> {
+    let base = resolve_provider_store_config(resolver)?;
+    Ok(ProviderStoreSettings {
+        endpoint: base.endpoint,
+        region: base.region,
+        access_key_id: zeroize::Zeroizing::new(resolver.required("S3SEARCH_ACCESS_KEY_ID", None)?),
+        secret_access_key: zeroize::Zeroizing::new(
+            resolver.required("S3SEARCH_SECRET_ACCESS_KEY", None)?,
+        ),
+        allow_http: base.allow_http,
+        virtual_hosted_style: base.virtual_hosted_style,
+        pool_max_idle_per_host: base.pool_max_idle_per_host,
+        pool_idle_timeout: base.pool_idle_timeout,
+        hedge_ms: base.hedge_ms,
+    })
+}
+
+/// Validates pure startup config and environment settings without network I/O or credentials.
+pub(super) fn validate_runtime_env<E: EnvLookup>(config: &ServerConfig, env: &E) -> Result<()> {
+    let resolver = ConfigResolver::new(Some(config), env);
+    resolver.resolve_http_limits()?;
+    resolver.resolve_native_api_limits()?;
+    resolver.resolve_observability()?;
+    let (cpu_tasks, _) = configured_cpu_with_resolver(&resolver)?;
+    resolver.resolve_engine_limits(cpu_tasks)?;
+    resolve_default_index_shards(&resolver)?;
+    resolve_global_tree_shard_probes(&resolver)?;
+    let directory_prefix = resolver.optional(
+        "S3SEARCH_TENANT_DIRECTORY_PREFIX",
+        config.storage.directory_prefix.as_deref(),
+    )?;
+    if directory_prefix.is_some() {
+        if let Some(raw_pool) = resolver.optional("S3SEARCH_BUCKET_POOL", None)? {
+            parse_bucket_pool_list(&raw_pool)?;
+        }
+        resolver.required(
+            "S3SEARCH_DIRECTORY_BUCKET",
+            config.storage.directory_bucket.as_deref(),
+        )?;
+    } else {
+        resolve_bucket_pool(&resolver)?;
+    }
+    resolve_tenant_bucket_pools_with_file(&resolver)?;
+    resolve_wal_metadata_settings(&resolver)?;
+    resolve_immutable_io_budget(&resolver)?;
+    resolve_provider_store_config(&resolver)?;
+    resolver.optional("S3SEARCH_ACCESS_KEY_ID", None)?;
+    resolver.optional("S3SEARCH_SECRET_ACCESS_KEY", None)?;
+    filtered_query_route_from(
+        resolver
+            .optional("S3SEARCH_FILTERED_QUERY_ROUTE", None)?
+            .as_deref(),
+    )?;
+    for setting in ["S3SEARCH_SLOT_PROTOCOL", "S3SEARCH_COMMIT_PROTOCOL"] {
+        slot_protocol_from(setting, resolver.optional(setting, None)?.as_deref())?;
+    }
+    configured_checkpoint_disk_cache_with_resolver(&resolver)?;
+    resolver.usize_in(
+        "S3SEARCH_RETIREMENT_DELETE_BATCH",
+        1..=64,
+        config.wal.retirement_delete_batch,
+    )?;
+    resolver.usize_in(
+        "S3SEARCH_MAX_CONDITIONAL_OPERATIONS",
+        2..=1024,
+        config.engine.max_conditional_operations,
+    )?;
+    resolver.usize_in(
+        "S3SEARCH_CHECKPOINT_MIN_BATCHES",
+        1..=127,
+        config.maintenance.checkpoint_min_batches,
+    )?;
+    resolver.usize_in(
+        "S3SEARCH_STARTUP_PREWARM_INDEXES",
+        0..=256,
+        config.cache.startup_prewarm_indexes,
+    )?;
+    Ok(())
 }
 
 pub(super) fn open_provider_store(

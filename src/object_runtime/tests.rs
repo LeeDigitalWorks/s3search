@@ -2828,3 +2828,94 @@ fn configure_serving_reader_cache_wires_protected_ann_reads_in_both_modes() {
         assert!(matches!(err, Error::Invalid(msg) if msg.contains("4..=128")));
     }
 }
+
+#[test]
+fn validate_config_summary_with_env_table_enforces_runtime_env_parity() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let config_file = tempfile::NamedTempFile::new().expect("config temp file");
+    std::fs::write(config_file.path(), include_str!("../../config/local.json"))
+        .expect("write local config");
+    let pools_file = tempfile::NamedTempFile::new().expect("pools temp file");
+    std::fs::write(
+        pools_file.path(),
+        br#"{"format_version":1,"tenants":{"acme":["acme-bucket-01"]}}"#,
+    )
+    .expect("write tenant bucket pools");
+    std::fs::set_permissions(pools_file.path(), std::fs::Permissions::from_mode(0o600))
+        .expect("chmod pools file");
+
+    let paths = [config_file.path().to_path_buf()];
+    let clean_env = BTreeMap::<String, String>::new();
+    let summary = super::lifecycle::validate_config_summary_with_env(&paths, &clean_env)
+        .expect("clean env must validate cleanly");
+    let parsed: serde_json::Value = serde_json::from_str(&summary).expect("valid summary json");
+    assert_eq!(parsed["valid"], serde_json::json!(true));
+
+    let valid_overrides = BTreeMap::from([
+        ("S3SEARCH_DEFAULT_INDEX_SHARDS".into(), "8".into()),
+        ("S3SEARCH_GLOBAL_TREE_SHARD_PROBES".into(), "16".into()),
+        ("S3SEARCH_BUCKET_POOL".into(), "b-0,b-1".into()),
+        ("S3SEARCH_FILTERED_QUERY_ROUTE".into(), "ann_first".into()),
+        ("S3SEARCH_SLOT_PROTOCOL".into(), "slot-serial".into()),
+        (
+            "S3SEARCH_TENANT_BUCKET_POOLS_FILE".into(),
+            pools_file.path().display().to_string(),
+        ),
+    ]);
+    super::lifecycle::validate_config_summary_with_env(&paths, &valid_overrides)
+        .expect("valid runtime env overrides must succeed");
+
+    let cases: [(&str, Vec<(&str, &str)>); 9] = [
+        (
+            "zero default index shards",
+            vec![("S3SEARCH_DEFAULT_INDEX_SHARDS", "0")],
+        ),
+        (
+            "excessive default index shards",
+            vec![("S3SEARCH_DEFAULT_INDEX_SHARDS", "9999")],
+        ),
+        (
+            "duplicate bucket pool",
+            vec![("S3SEARCH_BUCKET_POOL", "b-0,b-0")],
+        ),
+        ("empty bucket pool", vec![("S3SEARCH_BUCKET_POOL", "")]),
+        (
+            "invalid filtered query route",
+            vec![("S3SEARCH_FILTERED_QUERY_ROUTE", "exact")],
+        ),
+        (
+            "invalid slot protocol",
+            vec![("S3SEARCH_SLOT_PROTOCOL", "head")],
+        ),
+        ("empty slot protocol", vec![("S3SEARCH_SLOT_PROTOCOL", "")]),
+        (
+            "invalid global tree shard probes",
+            vec![("S3SEARCH_GLOBAL_TREE_SHARD_PROBES", "0")],
+        ),
+        (
+            "conflicting tenant bucket pools env and file",
+            vec![
+                ("S3SEARCH_TENANT_BUCKET_POOLS", "acme=acme-bucket-01"),
+                (
+                    "S3SEARCH_TENANT_BUCKET_POOLS_FILE",
+                    pools_file.path().to_str().unwrap(),
+                ),
+            ],
+        ),
+    ];
+
+    for (case_name, vars) in cases {
+        let env: BTreeMap<String, String> = vars
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let err = super::lifecycle::validate_config_summary_with_env(&paths, &env)
+            .expect_err(&format!("case '{case_name}' must fail closed"));
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "case '{case_name}' returned unexpected error: {err:?}"
+        );
+    }
+}

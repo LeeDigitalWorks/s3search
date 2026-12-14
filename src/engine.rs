@@ -130,6 +130,8 @@ pub struct SearchResult {
 pub struct TextSearchResult {
     pub cursor: u64,
     pub hits: Vec<TextHit>,
+    #[serde(skip_serializing)]
+    pub lexical_stats: crate::text::ShardLexicalStats,
 }
 #[cfg(feature = "lexical-search")]
 #[derive(Serialize)]

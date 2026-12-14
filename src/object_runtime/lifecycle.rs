@@ -192,10 +192,18 @@ pub fn try_validate_config_args(args: &[std::ffi::OsString]) -> Option<Result<St
     }
 }
 
-fn validate_config_summary(paths: &[std::path::PathBuf]) -> Result<String> {
+pub(super) fn validate_config_summary_with_env<E: EnvLookup>(
+    paths: &[std::path::PathBuf],
+    env: &E,
+) -> Result<String> {
     let config = ServerConfig::load_from_paths(paths)?;
+    super::wiring::validate_runtime_env(&config, env)?;
     serde_json::to_string_pretty(&config.sanitized_summary())
         .map_err(|err| Error::Invalid(format!("failed to serialize config summary: {err}")))
+}
+
+fn validate_config_summary(paths: &[std::path::PathBuf]) -> Result<String> {
+    validate_config_summary_with_env(paths, &ProcessEnv)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

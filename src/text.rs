@@ -446,6 +446,50 @@ impl TextIndex {
         self.total_tokens
     }
 
+    pub fn corpus_stats(&self) -> ShardLexicalStats {
+        let mut doc_count = self.members.len() as u64;
+        let mut total_tokens = self.total_tokens;
+        for shard in &self.extra_shards {
+            doc_count = doc_count.saturating_add(shard.members.len() as u64);
+            total_tokens = total_tokens.saturating_add(shard.total_tokens);
+        }
+        ShardLexicalStats {
+            doc_count,
+            total_tokens,
+        }
+    }
+
+    /// Computes live shard document and token counts across base packs plus `live_tail`.
+    ///
+    /// Base `LexicalMember` entries do not store per-document token counts, so when base
+    /// keys are superseded, remaining base tokens are scaled proportionally by
+    /// `remaining_base_docs / base_docs` before adding exact `live_tail` token counts.
+    pub fn live_corpus_stats(
+        &self,
+        superseded: &BTreeSet<String>,
+        live_tail: &BTreeMap<String, VersionedDocument>,
+    ) -> ShardLexicalStats {
+        let base = self.corpus_stats();
+        let mut superseded_base_docs = count_superseded_members(self, superseded);
+        for shard in &self.extra_shards {
+            superseded_base_docs =
+                superseded_base_docs.saturating_add(count_superseded_members(shard, superseded));
+        }
+        let remaining_base_docs = base.doc_count.saturating_sub(superseded_base_docs);
+        let remaining_base_tokens = if superseded_base_docs == 0 {
+            base.total_tokens
+        } else if base.doc_count > 0 {
+            ((u128::from(base.total_tokens) * u128::from(remaining_base_docs))
+                / u128::from(base.doc_count)) as u64
+        } else {
+            0
+        };
+        ShardLexicalStats {
+            doc_count: remaining_base_docs.saturating_add(live_tail.len() as u64),
+            total_tokens: remaining_base_tokens.saturating_add(count_document_tokens(live_tail)),
+        }
+    }
+
     pub fn export_lexical_docs(&self) -> Result<BTreeMap<String, LexicalDoc>> {
         let texts = self.stored_text_by_ordinal()?;
         let mut docs = BTreeMap::new();
@@ -1342,6 +1386,59 @@ fn search_shards_weighted_fields(
 }
 
 #[cfg(feature = "lexical-search")]
+fn count_superseded_members(shard: &TextIndex, superseded: &BTreeSet<String>) -> u64 {
+    if superseded.is_empty() || shard.members.is_empty() {
+        return 0;
+    }
+    if superseded.len() <= shard.members.len() {
+        superseded
+            .iter()
+            .filter(|key| {
+                shard
+                    .members
+                    .binary_search_by(|member| member.key.cmp(*key))
+                    .is_ok()
+            })
+            .count() as u64
+    } else {
+        shard
+            .members
+            .iter()
+            .filter(|member| superseded.contains(&member.key))
+            .count() as u64
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+fn count_document_tokens(records: &BTreeMap<String, VersionedDocument>) -> u64 {
+    if records.is_empty() {
+        return 0;
+    }
+    let Ok(mut analyzer) = default_analyzer() else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for record in records.values() {
+        if let Some(text) = record.document.text.as_deref() {
+            let mut stream = analyzer.token_stream(text);
+            while stream.advance() {
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    total
+}
+
+/// Computes exact shard lexical stats from a materialized record map.
+#[cfg(feature = "lexical-search")]
+pub fn records_corpus_stats(records: &BTreeMap<String, VersionedDocument>) -> ShardLexicalStats {
+    ShardLexicalStats {
+        doc_count: records.len() as u64,
+        total_tokens: count_document_tokens(records),
+    }
+}
+
+#[cfg(feature = "lexical-search")]
 fn excluded_indices_for_shard(shard: &TextIndex, keys: &BTreeSet<String>) -> Vec<u32> {
     let mut excluded: Vec<u32> = keys
         .iter()
@@ -1852,5 +1949,175 @@ mod multi_pack_tests {
             .unwrap();
         assert_eq!(plain_tail.len(), 1);
         assert_eq!(plain_tail[0].key, "a");
+    }
+
+    #[test]
+    fn corpus_stats_sums_multi_pack_extra_shards_accurately() {
+        let s = schema();
+        let empty = TextIndex::build(&s, &BTreeMap::new()).unwrap();
+        assert_eq!(empty.corpus_stats(), ShardLexicalStats::default());
+        assert_eq!(
+            records_corpus_stats(&BTreeMap::new()),
+            ShardLexicalStats::default()
+        );
+
+        let p0_records = BTreeMap::from([
+            (
+                "a".into(),
+                doc("a", 1, "pro", "t", "vector search fast", vec![1.0, 0.0]),
+            ),
+            (
+                "b".into(),
+                doc("b", 2, "pro", "t", "object storage", vec![0.0, 1.0]),
+            ),
+        ]);
+        let p1_records = BTreeMap::from([
+            (
+                "c".into(),
+                doc("c", 3, "pro", "t", "vector search index", vec![1.0, 1.0]),
+            ),
+            (
+                "d".into(),
+                doc("d", 4, "pro", "t", "fast vector", vec![0.5, 0.5]),
+            ),
+        ]);
+        let p2_records = BTreeMap::from([(
+            "e".into(),
+            doc(
+                "e",
+                5,
+                "pro",
+                "t",
+                "rust lexical bm25 engine",
+                vec![0.2, 0.8],
+            ),
+        )]);
+
+        let p0 = TextIndex::build(&s, &p0_records).unwrap();
+        assert_eq!(
+            p0.corpus_stats(),
+            ShardLexicalStats {
+                doc_count: 2,
+                total_tokens: 5,
+            }
+        );
+
+        let p1 = TextIndex::build(&s, &p1_records).unwrap();
+        let p2 = TextIndex::build(&s, &p2_records).unwrap();
+        let packed = TextIndex::from_packs(vec![p0, p1, p2]).unwrap();
+        assert_eq!(packed.shard_count(), 3);
+        assert_eq!(
+            packed.corpus_stats(),
+            ShardLexicalStats {
+                doc_count: 5,
+                total_tokens: 14,
+            }
+        );
+
+        let mut all_records = p0_records;
+        all_records.extend(p1_records);
+        all_records.extend(p2_records);
+        assert_eq!(records_corpus_stats(&all_records), packed.corpus_stats());
+    }
+
+    #[test]
+    fn live_corpus_stats_handles_inserts_overwrites_and_deletes_without_sequence_drift() {
+        let s = schema();
+        let pack0 = BTreeMap::from([
+            (
+                "a".into(),
+                doc("a", 1, "pro", "t", "alpha beta gamma", vec![1.0, 0.0]),
+            ),
+            (
+                "b".into(),
+                doc("b", 2, "pro", "t", "delta epsilon zeta", vec![0.0, 1.0]),
+            ),
+        ]);
+        let pack1 = BTreeMap::from([
+            (
+                "c".into(),
+                doc("c", 3, "pro", "t", "eta theta iota", vec![1.0, 1.0]),
+            ),
+            (
+                "d".into(),
+                doc("d", 4, "pro", "t", "kappa lambda mu", vec![0.5, 0.5]),
+            ),
+        ]);
+        let base = TextIndex::from_packs(vec![
+            TextIndex::build(&s, &pack0).unwrap(),
+            TextIndex::build(&s, &pack1).unwrap(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            base.live_corpus_stats(&BTreeSet::new(), &BTreeMap::new()),
+            ShardLexicalStats {
+                doc_count: 4,
+                total_tokens: 12,
+            }
+        );
+
+        // Inserts with high WAL sequence numbers add exact doc and token counts.
+        let mut no_text_doc = doc("f", 10_000, "pro", "t", "", vec![0.1, 0.2]);
+        no_text_doc.document.text = None;
+        let inserts = BTreeMap::from([
+            (
+                "e".into(),
+                doc(
+                    "e",
+                    5_000,
+                    "pro",
+                    "t",
+                    "new wal tail document",
+                    vec![0.2, 0.3],
+                ),
+            ),
+            ("f".into(), no_text_doc),
+        ]);
+        assert_eq!(
+            base.live_corpus_stats(&BTreeSet::new(), &inserts),
+            ShardLexicalStats {
+                doc_count: 6,
+                total_tokens: 16,
+            }
+        );
+
+        // Overwrites + deletes ignore superseded keys absent from base and do not drift with sequence.
+        let superseded = BTreeSet::from([
+            "a".to_string(),
+            "b".to_string(),
+            "wal-only-deleted".to_string(),
+        ]);
+        let low_seq_tail = BTreeMap::from([(
+            "a".into(),
+            doc(
+                "a",
+                10,
+                "pro",
+                "t",
+                "updated five token text value",
+                vec![1.0, 0.0],
+            ),
+        )]);
+        let high_seq_tail = BTreeMap::from([(
+            "a".into(),
+            doc(
+                "a",
+                999_999,
+                "pro",
+                "t",
+                "updated five token text value",
+                vec![1.0, 0.0],
+            ),
+        )]);
+        let expected = ShardLexicalStats {
+            doc_count: 3,
+            total_tokens: 11,
+        };
+        assert_eq!(base.live_corpus_stats(&superseded, &low_seq_tail), expected);
+        assert_eq!(
+            base.live_corpus_stats(&superseded, &high_seq_tail),
+            expected
+        );
     }
 }
