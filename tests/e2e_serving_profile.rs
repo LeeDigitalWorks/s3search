@@ -23,10 +23,10 @@ mod spaces_store;
 
 use bytes::Bytes;
 use fixture::{
-    HttpProtocol, QueryLoadResult, SeedOptions, SeededCorpus, ServingCluster, ServingOptions,
-    build_http1_client, build_query_payload, recall_at_k, run_fixed_http_queries,
-    run_timed_http_load, seed_encrypted_16_shard_corpus, send_sigv4_http1_query,
-    warm_cluster_cache,
+    HttpProtocol, QueryEncoding, QueryLoadResult, SeedOptions, SeededCorpus, ServingCluster,
+    ServingOptions, build_http1_client, build_query_payload, recall_at_k, run_fixed_http_queries,
+    run_fixed_http_queries_with_encoding, run_timed_http_load, run_timed_http_load_with_encoding,
+    seed_encrypted_16_shard_corpus, send_sigv4_http1_query, warm_cluster_cache,
 };
 use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
@@ -263,6 +263,28 @@ async fn e2e_serving_simulator_smoke() {
     assert!(
         warm_h2.mean_recall_at_10 >= 0.85,
         "smoke warm h2 recall@10 {:.3} fell below 0.85",
+        warm_h2.mean_recall_at_10
+    );
+
+    let warm_h2_bin = run_fixed_http_queries_with_encoding(
+        &cluster,
+        &corpus.queries,
+        ReadConsistency::Eventual {
+            max_staleness_ms: 5_000,
+        },
+        HttpProtocol::Http2,
+        QueryEncoding::BinaryS3qb,
+        8,
+        corpus.queries.len(),
+    )
+    .await;
+    print_scenario_row("smoke_warm_ev_h2_bin_8bkt", &warm_h2_bin);
+    assert_eq!(warm_h2_bin.ok_count, corpus.queries.len());
+    assert_eq!(warm_h2_bin.telemetry.total_get_ops(), 0);
+    assert!(
+        (warm_h2_bin.mean_recall_at_10 - warm_h2.mean_recall_at_10).abs() < 1e-9,
+        "binary query recall@10 ({:.4}) differed from JSON ({:.4})",
+        warm_h2_bin.mean_recall_at_10,
         warm_h2.mean_recall_at_10
     );
     cluster.shutdown().await;
@@ -551,6 +573,31 @@ async fn e2e_serving_cpu_profile() {
     .await;
     print_scenario_row("cpu_warm_eventual_http2", &h2_res);
 
+    // Phase 3: Binary vector ingress (application/vnd.s3search.query+bin, S3QB\x01) HTTP/1.1 & HTTP/2.
+    let h1_bin_res = run_timed_http_load_with_encoding(
+        &cluster,
+        &corpus.queries,
+        consistency,
+        HttpProtocol::Http1,
+        QueryEncoding::BinaryS3qb,
+        concurrency,
+        per_proto_dur,
+    )
+    .await;
+    print_scenario_row("cpu_warm_eventual_http1_bin", &h1_bin_res);
+
+    let h2_bin_res = run_timed_http_load_with_encoding(
+        &cluster,
+        &corpus.queries,
+        consistency,
+        HttpProtocol::Http2,
+        QueryEncoding::BinaryS3qb,
+        concurrency,
+        per_proto_dur,
+    )
+    .await;
+    print_scenario_row("cpu_warm_eventual_http2_bin", &h2_bin_res);
+
     cluster.shutdown().await;
 
     let total_ok = h1_res.ok_count + h2_res.ok_count;
@@ -569,16 +616,56 @@ async fn e2e_serving_cpu_profile() {
         h2_res.latency.p95_ms,
         h2_res.latency.p99_ms,
     );
+    let bin_ok = h1_bin_res.ok_count + h2_bin_res.ok_count;
+    let bin_secs = (h1_bin_res.elapsed + h2_bin_res.elapsed).as_secs_f64();
+    println!(
+        "SUMMARY_CPU_PROFILE_BIN total_ok={bin_ok} elapsed={bin_secs:.2}s combined_qps={:.1} \
+         http1_qps={:.1} (p50={:.2}ms p95={:.2}ms p99={:.2}ms) | \
+         http2_qps={:.1} (p50={:.2}ms p95={:.2}ms p99={:.2}ms)",
+        bin_ok as f64 / bin_secs.max(1e-6),
+        h1_bin_res.qps,
+        h1_bin_res.latency.p50_ms,
+        h1_bin_res.latency.p95_ms,
+        h1_bin_res.latency.p99_ms,
+        h2_bin_res.qps,
+        h2_bin_res.latency.p50_ms,
+        h2_bin_res.latency.p95_ms,
+        h2_bin_res.latency.p99_ms,
+    );
 
     assert!(h1_res.ok_count > 0 && h2_res.ok_count > 0);
-    assert_eq!(h1_res.status_429_count + h2_res.status_429_count, 0);
-    assert_eq!(h1_res.status_503_count + h2_res.status_503_count, 0);
-    assert_eq!(h1_res.other_err_count + h2_res.other_err_count, 0);
+    assert!(h1_bin_res.ok_count > 0 && h2_bin_res.ok_count > 0);
+    assert_eq!(
+        h1_res.status_429_count
+            + h2_res.status_429_count
+            + h1_bin_res.status_429_count
+            + h2_bin_res.status_429_count,
+        0
+    );
+    assert_eq!(
+        h1_res.status_503_count
+            + h2_res.status_503_count
+            + h1_bin_res.status_503_count
+            + h2_bin_res.status_503_count,
+        0
+    );
+    assert_eq!(
+        h1_res.other_err_count
+            + h2_res.other_err_count
+            + h1_bin_res.other_err_count
+            + h2_bin_res.other_err_count,
+        0
+    );
     assert!(
-        h1_res.mean_recall_at_10 >= 0.85 && h2_res.mean_recall_at_10 >= 0.85,
-        "recall@10 regressed: http1={:.3} http2={:.3}",
+        h1_res.mean_recall_at_10 >= 0.85
+            && h2_res.mean_recall_at_10 >= 0.85
+            && h1_bin_res.mean_recall_at_10 >= 0.85
+            && h2_bin_res.mean_recall_at_10 >= 0.85,
+        "recall@10 regressed: http1={:.3} http2={:.3} bin1={:.3} bin2={:.3}",
         h1_res.mean_recall_at_10,
-        h2_res.mean_recall_at_10
+        h2_res.mean_recall_at_10,
+        h1_bin_res.mean_recall_at_10,
+        h2_bin_res.mean_recall_at_10
     );
 }
 

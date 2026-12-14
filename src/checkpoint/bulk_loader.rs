@@ -2089,8 +2089,9 @@ async fn seed_single_shard(
         compact_encoding,
         local_rerank: effective_local_rerank,
         columnar_rerank: effective_columnar_rerank,
+        l1_partition_watermarks: Vec::new(),
     };
-    dir.validate(shard_id, &prefix, schema, false)?;
+    dir.validate(shard_id, schema, cursor, &prefix, false)?;
 
     const MAX_SHARD_REP_SAMPLES: usize = 64;
     let sampled_l0_f32: Vec<Vec<f32>> = if active_l0_centers.len() <= MAX_SHARD_REP_SAMPLES {

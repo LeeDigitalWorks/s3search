@@ -457,6 +457,16 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/QueryRequest"
+          application/vnd.s3search.query+bin:
+            schema:
+              type: string
+              contentEncoding: binary
+              description: |
+                Binary vector query frame (`S3QB\x01`, max 1 MiB total request body):
+                `[magic "S3QB\x01" (5 B) | meta_json_len:u32 LE (4 B) | vec_len:u32 LE (4 B) | meta_json (meta_json_len B) | f32_le[vec_len] (vec_len * 4 B)]`.
+                `meta_json` is a `QueryRequest` JSON object without `vector` when `vec_len > 0`
+                (supplying both JSON `vector` and `vec_len > 0` is rejected with 400).
+                `vec_len` must be `<= 4096` and every `f32` value must be finite.
       responses:
         "200":
           description: Ranked hits and optional metadata facets

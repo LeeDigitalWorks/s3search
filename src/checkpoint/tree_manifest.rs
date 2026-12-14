@@ -86,7 +86,13 @@ pub(super) fn validate_root_shape(
         return Err(corrupt("tree manifest root structure invalid"));
     }
     if let Some(dir) = &checkpoint.hierarchical_ivf {
-        dir.validate(id, prefix, schema, checkpoint.delta_segments.is_some())?;
+        dir.validate(
+            id,
+            schema,
+            cursor,
+            prefix,
+            checkpoint.delta_segments.is_some() || !dir.l1_partition_watermarks.is_empty(),
+        )?;
     } else if checkpoint.delta_segments.is_some() {
         return Err(corrupt("delta_segments require hierarchical_ivf"));
     }

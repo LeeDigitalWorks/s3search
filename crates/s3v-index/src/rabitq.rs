@@ -628,6 +628,9 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     }
 
     fn fill_f32_slice_with_range(&mut self, values: &[f32], v_min: f32, v_max: f32) -> bool {
+        if !(1..=8).contains(&BITS) {
+            return false;
+        }
         let padded_dim = values.len();
         if padded_dim == 0 || padded_dim > MAX_DIMENSION {
             return false;
@@ -657,64 +660,44 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         if inv_delta == 0.0 || !inv_delta.is_finite() || !bias.is_finite() || delta == 0.0 {
             return false;
         }
-        const SWAR_MSB_PACK: u64 = 0x0102_0408_1020_4080_u64;
-        const SWAR_LOW_BIT: u64 = 0x0101_0101_0101_0101_u64;
-        // 2^23 aligns integers in [0, 2^22] into the low mantissa bits of an IEEE-754 `f32`,
-        // keeping `f32 -> u8` inside AVX2 `ymm` registers without scalar `vcvttss2si` stalls.
-        const MAGIC: f32 = 8_388_608.0_f32;
         let max_f = levels as f32;
+        let mut popcnt = [0_u32; BITS];
         let (full_chunks, tail_chunk) = values.as_chunks::<64>();
         for (word_idx, chunk) in full_chunks.iter().enumerate() {
-            let mut q_bytes = [0_u8; 64];
-            for (dst, &val) in q_bytes.iter_mut().zip(chunk) {
-                let z = val.mul_add(inv_delta, bias);
-                let z = if z >= 0.0 { z } else { 0.0 };
-                let z = if z <= max_f { z } else { max_f };
-                let rounded = z + MAGIC;
-                let q_exact = (rounded.to_bits() & 0xff) - u32::from((rounded - MAGIC) > z);
-                *dst = q_exact as u8;
-            }
-            let (q8, _) = q_bytes.as_chunks::<8>();
-            let lane_words: [u64; 8] = core::array::from_fn(|i| u64::from_le_bytes(q8[i]));
-            let mut word_planes = [0_u64; BITS];
-            for (sub_idx, &lanes) in lane_words.iter().enumerate() {
-                let shift = sub_idx * 8;
-                for (p, wp) in word_planes.iter_mut().enumerate() {
-                    let byte_bits = ((lanes >> p) & SWAR_LOW_BIT).wrapping_mul(SWAR_MSB_PACK) >> 56;
-                    *wp |= byte_bits << shift;
-                }
-            }
-            for ((plane, popcnt), wp) in self
+            let q_bytes = quantize_64_to_u8(chunk, inv_delta, bias, max_f);
+            let word_planes = pack_64_bit_planes::<BITS>(&q_bytes);
+            for ((plane, pc), wp) in self
                 .planes
                 .iter_mut()
-                .zip(self.plane_popcnt.iter_mut())
+                .zip(popcnt.iter_mut())
                 .zip(word_planes)
             {
                 plane[word_idx] = wp;
-                *popcnt += wp.count_ones();
+                *pc += wp.count_ones();
             }
         }
         if !tail_chunk.is_empty() {
             let word_idx = full_chunks.len();
             let mut word_planes = [0_u64; BITS];
             for (bit_idx, &val) in tail_chunk.iter().enumerate() {
-                let q = (val.mul_add(inv_delta, bias).max(0.0).min(max_f) as u32).min(levels);
+                let q = u32::from(quantize_f32_to_u8(val, inv_delta, bias, max_f));
                 for (p, wp) in word_planes.iter_mut().enumerate() {
                     *wp |= u64::from((q >> p) & 1) << bit_idx;
                 }
             }
-            for ((plane, popcnt), wp) in self
+            for ((plane, pc), wp) in self
                 .planes
                 .iter_mut()
-                .zip(self.plane_popcnt.iter_mut())
+                .zip(popcnt.iter_mut())
                 .zip(word_planes)
             {
                 plane[word_idx] = wp;
-                *popcnt += wp.count_ones();
+                *pc += wp.count_ones();
             }
         }
+        self.plane_popcnt = popcnt;
         let mut weighted_plane_sum = 0.0_f64;
-        for (p, &cnt) in self.plane_popcnt.iter().enumerate() {
+        for (p, &cnt) in popcnt.iter().enumerate() {
             weighted_plane_sum += ((1_u64 << p) as f64) * f64::from(cnt);
         }
         let v_min_f64 = f64::from(v_min);
@@ -836,6 +819,109 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     }
 }
 
+#[inline(always)]
+fn quantize_f32_to_u8(val: f32, inv_delta: f32, bias: f32, max_f: f32) -> u8 {
+    // 2^23 aligns integers in [0, 2^22] into the low mantissa bits of an IEEE-754 `f32`,
+    // keeping `f32 -> u8` inside SIMD registers without scalar `vcvttss2si` stalls.
+    const MAGIC: f32 = 8_388_608.0_f32;
+    let z = val.mul_add(inv_delta, bias);
+    let z = if z > 0.0 { z } else { 0.0 };
+    let z = if z < max_f { z } else { max_f };
+    let rounded = z + MAGIC;
+    let q_exact = (rounded.to_bits() & 0xff) - u32::from((rounded - MAGIC) > z);
+    q_exact as u8
+}
+
+#[inline(always)]
+fn quantize_64_to_u8(chunk: &[f32; 64], inv_delta: f32, bias: f32, max_f: f32) -> [u8; 64] {
+    let mut q_bytes = [0_u8; 64];
+    for (dst, &val) in q_bytes.iter_mut().zip(chunk) {
+        *dst = quantize_f32_to_u8(val, inv_delta, bias, max_f);
+    }
+    q_bytes
+}
+
+#[inline(always)]
+fn pack_64_bit_planes<const BITS: usize>(q_bytes: &[u8; 64]) -> [u64; BITS] {
+    let (q8, _) = q_bytes.as_chunks::<8>();
+    let mut t: [u64; 8] = core::array::from_fn(|i| u64::from_le_bytes(q8[i]));
+    for x in &mut t {
+        let d1 = (*x ^ (*x >> 7)) & 0x00AA_00AA_00AA_00AA;
+        *x = *x ^ d1 ^ (d1 << 7);
+        let d2 = (*x ^ (*x >> 14)) & 0x0000_CCCC_0000_CCCC;
+        *x = *x ^ d2 ^ (d2 << 14);
+        let d3 = (*x ^ (*x >> 28)) & 0x0000_0000_F0F0_F0F0;
+        *x = *x ^ d3 ^ (d3 << 28);
+    }
+    let mut out = [0_u64; BITS];
+    if BITS <= 4 {
+        const M8: u32 = 0x00FF_00FF;
+        let (t0, t1, t2, t3) = (t[0] as u32, t[1] as u32, t[2] as u32, t[3] as u32);
+        let (t4, t5, t6, t7) = (t[4] as u32, t[5] as u32, t[6] as u32, t[7] as u32);
+        let b0 = (t0 & M8) | ((t1 & M8) << 8);
+        let b1 = ((t0 >> 8) & M8) | (t1 & !M8);
+        let b2 = (t2 & M8) | ((t3 & M8) << 8);
+        let b3 = ((t2 >> 8) & M8) | (t3 & !M8);
+        let b4 = (t4 & M8) | ((t5 & M8) << 8);
+        let b5 = ((t4 >> 8) & M8) | (t5 & !M8);
+        let b6 = (t6 & M8) | ((t7 & M8) << 8);
+        let b7 = ((t6 >> 8) & M8) | (t7 & !M8);
+        let c0 = (b0 & 0xFFFF) | (b2 << 16);
+        let c4 = (b4 & 0xFFFF) | (b6 << 16);
+        out[0] = u64::from(c0) | (u64::from(c4) << 32);
+        if BITS > 1 {
+            let c1 = (b1 & 0xFFFF) | (b3 << 16);
+            let c5 = (b5 & 0xFFFF) | (b7 << 16);
+            out[1] = u64::from(c1) | (u64::from(c5) << 32);
+        }
+        if BITS > 2 {
+            let c2 = (b0 >> 16) | (b2 & 0xFFFF_0000);
+            let c6 = (b4 >> 16) | (b6 & 0xFFFF_0000);
+            out[2] = u64::from(c2) | (u64::from(c6) << 32);
+        }
+        if BITS > 3 {
+            let c3 = (b1 >> 16) | (b3 & 0xFFFF_0000);
+            let c7 = (b5 >> 16) | (b7 & 0xFFFF_0000);
+            out[3] = u64::from(c3) | (u64::from(c7) << 32);
+        }
+    } else {
+        const M8: u64 = 0x00FF_00FF_00FF_00FF;
+        const M16: u64 = 0x0000_FFFF_0000_FFFF;
+        const M32: u64 = 0x0000_0000_FFFF_FFFF;
+        let b0 = (t[0] & M8) | ((t[1] & M8) << 8);
+        let b1 = ((t[0] >> 8) & M8) | (t[1] & !M8);
+        let b2 = (t[2] & M8) | ((t[3] & M8) << 8);
+        let b3 = ((t[2] >> 8) & M8) | (t[3] & !M8);
+        let b4 = (t[4] & M8) | ((t[5] & M8) << 8);
+        let b5 = ((t[4] >> 8) & M8) | (t[5] & !M8);
+        let b6 = (t[6] & M8) | ((t[7] & M8) << 8);
+        let b7 = ((t[6] >> 8) & M8) | (t[7] & !M8);
+        let c0 = (b0 & M16) | ((b2 & M16) << 16);
+        let c1 = (b1 & M16) | ((b3 & M16) << 16);
+        let c2 = ((b0 >> 16) & M16) | (b2 & !M16);
+        let c3 = ((b1 >> 16) & M16) | (b3 & !M16);
+        let c4 = (b4 & M16) | ((b6 & M16) << 16);
+        let c5 = (b5 & M16) | ((b7 & M16) << 16);
+        let c6 = ((b4 >> 16) & M16) | (b6 & !M16);
+        let c7 = ((b5 >> 16) & M16) | (b7 & !M16);
+        out[0] = (c0 & M32) | ((c4 & M32) << 32);
+        out[1] = (c1 & M32) | ((c5 & M32) << 32);
+        out[2] = (c2 & M32) | ((c6 & M32) << 32);
+        out[3] = (c3 & M32) | ((c7 & M32) << 32);
+        out[4] = (c0 >> 32) | (c4 & !M32);
+        if BITS > 5 {
+            out[5] = (c1 >> 32) | (c5 & !M32);
+        }
+        if BITS > 6 {
+            out[6] = (c2 >> 32) | (c6 & !M32);
+        }
+        if BITS > 7 {
+            out[7] = (c3 >> 32) | (c7 & !M32);
+        }
+    }
+    out
+}
+
 /// Maps `f32` bits onto order-preserving signed `i32` so LLVM auto-vectorizes min/max
 /// reductions with integer `smin`/`smax` (`vpminsd`/`vpmaxsd` on AVX2) without `vcmpunordps`
 /// or scalar XMM lane extractions; non-finite bits (`+Inf`, `-Inf`, `NaN`) are detected
@@ -951,24 +1037,61 @@ fn diff_slice_min_max_exact<T: FloatDiff>(
     c_rot: &[T],
     dst: &mut [f32],
 ) -> Option<(f32, f32)> {
-    if dst.is_empty() {
+    let n = dst.len().min(q_rot.len()).min(c_rot.len());
+    if n == 0 {
         return None;
     }
-    let mut o_min = i32::MAX;
-    let mut o_max = i32::MIN;
+    let dst = &mut dst[..n];
+    let q_rot = &q_rot[..n];
+    let c_rot = &c_rot[..n];
+
+    let mut min_lanes = [f32::INFINITY; 16];
+    let mut max_lanes = [f32::NEG_INFINITY; 16];
+    let mut non_finite_lanes = [0_u32; 16];
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<16>();
+    let (q_chunks, q_rem) = q_rot.as_chunks::<16>();
+    let (c_chunks, c_rem) = c_rot.as_chunks::<16>();
+
+    for ((dst_chunk, q_chunk), c_chunk) in dst_chunks.iter_mut().zip(q_chunks).zip(c_chunks) {
+        for i in 0..16 {
+            let diff = q_chunk[i].diff_to_f32(c_chunk[i]);
+            dst_chunk[i] = diff;
+            non_finite_lanes[i] |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+            min_lanes[i] = if diff < min_lanes[i] {
+                diff
+            } else {
+                min_lanes[i]
+            };
+            max_lanes[i] = if diff > max_lanes[i] {
+                diff
+            } else {
+                max_lanes[i]
+            };
+        }
+    }
+
     let mut non_finite_mask = 0_u32;
-    for ((out, &q), &c) in dst.iter_mut().zip(q_rot).zip(c_rot) {
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    for i in 0..16 {
+        non_finite_mask |= non_finite_lanes[i];
+        v_min = v_min.min(min_lanes[i]);
+        v_max = v_max.max(max_lanes[i]);
+    }
+
+    for ((out, &q), &c) in dst_rem.iter_mut().zip(q_rem).zip(c_rem) {
         let diff = q.diff_to_f32(c);
         *out = diff;
-        let (nf, ord) = f32_to_ordered_i32(diff);
-        non_finite_mask |= nf;
-        o_min = o_min.min(ord);
-        o_max = o_max.max(ord);
+        non_finite_mask |= (diff.to_bits() & 0x7fff_ffff).wrapping_add(0x0080_0000);
+        v_min = v_min.min(diff);
+        v_max = v_max.max(diff);
     }
+
     if (non_finite_mask & 0x8000_0000) != 0 {
         return None;
     }
-    Some((ordered_i32_to_f32(o_min), ordered_i32_to_f32(o_max)))
+    Some((v_min, v_max))
 }
 
 #[inline]
@@ -2272,5 +2395,423 @@ mod tests {
         assert!(NibbleTables::from_rotated_diff(&[], &[]).is_err());
         assert!(NibbleTables::from_rotated_diff(&[1.0; 16], &[1.0; 8]).is_err());
         assert!(NibbleTables::from_rotated_diff_f32(&[1.0; 12], &[1.0; 12]).is_err());
+    }
+
+    struct ScalarBitPlaneRef<const B: usize> {
+        padded_dim: usize,
+        words: usize,
+        c0: f64,
+        two_v_min: f64,
+        two_delta: f64,
+        plane_popcnt: [u32; B],
+        planes: Vec<[u64; B]>,
+    }
+
+    fn scalar_reference_diff_f32<const B: usize>(
+        q_rot: &[f32],
+        c_rot: &[f32],
+    ) -> Option<ScalarBitPlaneRef<B>> {
+        let padded_dim = q_rot.len();
+        let words = padded_dim.div_ceil(64);
+        let mut diffs = Vec::with_capacity(padded_dim);
+        let mut v_min = f32::INFINITY;
+        let mut v_max = f32::NEG_INFINITY;
+        for (&q, &c) in q_rot.iter().zip(c_rot) {
+            let d = q - c;
+            if !d.is_finite() {
+                return None;
+            }
+            v_min = v_min.min(d);
+            v_max = v_max.max(d);
+            diffs.push(d);
+        }
+        let span = f64::from(v_max) - f64::from(v_min);
+        if !span.is_finite() {
+            return None;
+        }
+        let mut plane_popcnt = [0_u32; B];
+        let mut planes = vec![[0_u64; B]; words];
+        if span == 0.0 {
+            let v_min_f64 = f64::from(v_min);
+            return Some(ScalarBitPlaneRef {
+                padded_dim,
+                words,
+                c0: -v_min_f64 * (padded_dim as f64),
+                two_v_min: 2.0 * v_min_f64,
+                two_delta: 0.0,
+                plane_popcnt,
+                planes,
+            });
+        }
+        let levels = (1_u32 << B) - 1;
+        let delta = span / f64::from(levels);
+        let inv_delta = (levels as f32) / (span as f32);
+        let bias = (-v_min).mul_add(inv_delta, 0.5);
+        if inv_delta == 0.0 || !inv_delta.is_finite() || !bias.is_finite() || delta == 0.0 {
+            return None;
+        }
+        let max_f = levels as f32;
+        for (wi, chunk) in diffs.chunks(64).enumerate() {
+            for (bi, &val) in chunk.iter().enumerate() {
+                let q = (val.mul_add(inv_delta, bias).max(0.0).min(max_f) as u32).min(levels);
+                for (p, plane) in planes[wi].iter_mut().enumerate() {
+                    *plane |= u64::from((q >> p) & 1) << bi;
+                }
+            }
+            for (cnt, &plane) in plane_popcnt.iter_mut().zip(&planes[wi]) {
+                *cnt += plane.count_ones();
+            }
+        }
+        let weighted: f64 = plane_popcnt
+            .iter()
+            .enumerate()
+            .map(|(p, &cnt)| ((1_u64 << p) as f64) * f64::from(cnt))
+            .sum();
+        let v_min_f64 = f64::from(v_min);
+        Some(ScalarBitPlaneRef {
+            padded_dim,
+            words,
+            c0: -v_min_f64 * (padded_dim as f64) - delta * weighted,
+            two_v_min: 2.0 * v_min_f64,
+            two_delta: 2.0 * delta,
+            plane_popcnt,
+            planes,
+        })
+    }
+
+    fn check_f32_diff_case_for_bits<const B: usize>(
+        case_name: &str,
+        q_rot: &[f32],
+        c_rot: &[f32],
+        expected_ok: bool,
+        bp: &mut BitPlaneTables<B>,
+        scratch: &mut Vec<f32>,
+    ) {
+        bp.planes.iter_mut().for_each(|p| p.fill(u64::MAX));
+        bp.plane_popcnt.fill(u32::MAX);
+        scratch.fill(f32::NAN);
+
+        let ok = bp
+            .fill_rotated_diff_f32_with_scratch(q_rot, c_rot, scratch)
+            .unwrap();
+        assert_eq!(ok, expected_ok, "case={case_name} bits={B}");
+        if !expected_ok {
+            assert!(
+                scalar_reference_diff_f32::<B>(q_rot, c_rot).is_none(),
+                "expected scalar reference None for case={case_name} bits={B}"
+            );
+            return;
+        }
+        let reference = scalar_reference_diff_f32::<B>(q_rot, c_rot).unwrap();
+        assert_eq!(
+            bp.padded_dim, reference.padded_dim,
+            "padded_dim mismatch case={case_name} bits={B}"
+        );
+        assert_eq!(
+            bp.words, reference.words,
+            "words mismatch case={case_name} bits={B}"
+        );
+        assert_eq!(
+            bp.c0.to_bits(),
+            reference.c0.to_bits(),
+            "c0 mismatch case={case_name} bits={B}"
+        );
+        assert_eq!(
+            bp.two_v_min.to_bits(),
+            reference.two_v_min.to_bits(),
+            "two_v_min mismatch case={case_name} bits={B}"
+        );
+        assert_eq!(
+            bp.two_delta.to_bits(),
+            reference.two_delta.to_bits(),
+            "two_delta mismatch case={case_name} bits={B}"
+        );
+        assert_eq!(
+            bp.plane_popcnt, reference.plane_popcnt,
+            "plane_popcnt mismatch case={case_name} bits={B}"
+        );
+        for (wi, ref_word) in reference.planes.iter().enumerate() {
+            for (p, &ref_plane) in ref_word.iter().enumerate() {
+                assert_eq!(
+                    bp.planes[p][wi], ref_plane,
+                    "plane word mismatch case={case_name} bits={B} wi={wi} p={p}"
+                );
+            }
+        }
+    }
+
+    struct TestBitPlaneSet {
+        bp4: BitPlaneTables<4>,
+        bp5: BitPlaneTables<5>,
+        bp6: BitPlaneTables<6>,
+        scratch: Vec<f32>,
+    }
+
+    fn run_f32_diff_case_all_bits(
+        case_name: &str,
+        q_rot: &[f32],
+        c_rot: &[f32],
+        expected_ok: bool,
+        set: &mut TestBitPlaneSet,
+    ) {
+        check_f32_diff_case_for_bits(
+            case_name,
+            q_rot,
+            c_rot,
+            expected_ok,
+            &mut set.bp4,
+            &mut set.scratch,
+        );
+        check_f32_diff_case_for_bits(
+            case_name,
+            q_rot,
+            c_rot,
+            expected_ok,
+            &mut set.bp5,
+            &mut set.scratch,
+        );
+        check_f32_diff_case_for_bits(
+            case_name,
+            q_rot,
+            c_rot,
+            expected_ok,
+            &mut set.bp6,
+            &mut set.scratch,
+        );
+    }
+
+    #[test]
+    fn fill_rotated_diff_f32_with_scratch_matches_scalar_reference_and_fails_closed() {
+        #[derive(Clone, Copy)]
+        enum CaseKind {
+            Rotated,
+            ZeroSpanIdentical,
+            ZeroSpanConstantOffset(f32),
+            LargeFinite(f32),
+            OverflowDiffPair,
+            OverflowSpanExtremes,
+            NonFinite {
+                q_bad: Option<f32>,
+                c_bad: Option<f32>,
+                pos: BadPos,
+            },
+        }
+
+        #[derive(Clone, Copy)]
+        enum BadPos {
+            Start,
+            Middle,
+            Tail,
+        }
+
+        struct CaseSpec {
+            name: &'static str,
+            dim: usize,
+            kind: CaseKind,
+            expected_ok: bool,
+        }
+
+        let mut cases = Vec::new();
+        for dim in [128_usize, 768, 1536, 4096] {
+            cases.push(CaseSpec {
+                name: "rotated",
+                dim,
+                kind: CaseKind::Rotated,
+                expected_ok: true,
+            });
+            cases.push(CaseSpec {
+                name: "zero_span_identical",
+                dim,
+                kind: CaseKind::ZeroSpanIdentical,
+                expected_ok: true,
+            });
+            cases.push(CaseSpec {
+                name: "zero_span_pos_offset",
+                dim,
+                kind: CaseKind::ZeroSpanConstantOffset(0.375_f32),
+                expected_ok: true,
+            });
+            cases.push(CaseSpec {
+                name: "zero_span_neg_offset",
+                dim,
+                kind: CaseKind::ZeroSpanConstantOffset(-0.625_f32),
+                expected_ok: true,
+            });
+            cases.push(CaseSpec {
+                name: "large_finite_1e18",
+                dim,
+                kind: CaseKind::LargeFinite(1.0e18_f32),
+                expected_ok: true,
+            });
+            cases.push(CaseSpec {
+                name: "large_finite_1e30",
+                dim,
+                kind: CaseKind::LargeFinite(1.0e30_f32),
+                expected_ok: true,
+            });
+            cases.push(CaseSpec {
+                name: "overflow_diff_pair",
+                dim,
+                kind: CaseKind::OverflowDiffPair,
+                expected_ok: false,
+            });
+            cases.push(CaseSpec {
+                name: "overflow_span_extremes",
+                dim,
+                kind: CaseKind::OverflowSpanExtremes,
+                expected_ok: false,
+            });
+            for (pos_name, pos) in [
+                ("start", BadPos::Start),
+                ("middle", BadPos::Middle),
+                ("tail", BadPos::Tail),
+            ] {
+                for (val_name, bad) in [
+                    ("nan", f32::NAN),
+                    ("pos_inf", f32::INFINITY),
+                    ("neg_inf", f32::NEG_INFINITY),
+                ] {
+                    let _ = (pos_name, val_name);
+                    cases.push(CaseSpec {
+                        name: "non_finite_q",
+                        dim,
+                        kind: CaseKind::NonFinite {
+                            q_bad: Some(bad),
+                            c_bad: None,
+                            pos,
+                        },
+                        expected_ok: false,
+                    });
+                    cases.push(CaseSpec {
+                        name: "non_finite_c",
+                        dim,
+                        kind: CaseKind::NonFinite {
+                            q_bad: None,
+                            c_bad: Some(bad),
+                            pos,
+                        },
+                        expected_ok: false,
+                    });
+                }
+                cases.push(CaseSpec {
+                    name: "pos_inf_minus_pos_inf",
+                    dim,
+                    kind: CaseKind::NonFinite {
+                        q_bad: Some(f32::INFINITY),
+                        c_bad: Some(f32::INFINITY),
+                        pos,
+                    },
+                    expected_ok: false,
+                });
+                cases.push(CaseSpec {
+                    name: "neg_inf_minus_neg_inf",
+                    dim,
+                    kind: CaseKind::NonFinite {
+                        q_bad: Some(f32::NEG_INFINITY),
+                        c_bad: Some(f32::NEG_INFINITY),
+                        pos,
+                    },
+                    expected_ok: false,
+                });
+            }
+        }
+
+        let mut set = TestBitPlaneSet {
+            bp4: BitPlaneTables::<4>::empty(),
+            bp5: BitPlaneTables::<5>::empty(),
+            bp6: BitPlaneTables::<6>::empty(),
+            scratch: vec![f32::NAN; 17],
+        };
+
+        for case in cases {
+            let padded_dim = case.dim.next_power_of_two();
+            let (q_rot, c_rot, label): (Vec<f32>, Vec<f32>, String) = match case.kind {
+                CaseKind::Rotated => {
+                    let q: Vec<f64> = (0..case.dim)
+                        .map(|i| (((i * 29 + 7) % 37) as f64 - 18.0) * 0.17)
+                        .collect();
+                    let c: Vec<f64> = (0..case.dim)
+                        .map(|i| (((i * 13 + 5) % 31) as f64 - 15.0) * 0.11)
+                        .collect();
+                    let qr: Vec<f32> = rotate(case.dim, &q)
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v as f32)
+                        .collect();
+                    let cr: Vec<f32> = rotate(case.dim, &c)
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v as f32)
+                        .collect();
+                    (qr, cr, format!("{}_dim{}", case.name, case.dim))
+                }
+                CaseKind::ZeroSpanIdentical => {
+                    let qr: Vec<f32> = (0..padded_dim)
+                        .map(|i| ((i % 23) as f32 - 11.0) * 0.25)
+                        .collect();
+                    let cr = qr.clone();
+                    (qr, cr, format!("{}_dim{}", case.name, case.dim))
+                }
+                CaseKind::ZeroSpanConstantOffset(offset) => {
+                    let cr: Vec<f32> = (0..padded_dim)
+                        .map(|i| ((i % 19) as f32 - 9.0) * 0.5)
+                        .collect();
+                    let qr: Vec<f32> = cr.iter().map(|&v| v + offset).collect();
+                    (qr, cr, format!("{}_dim{}", case.name, case.dim))
+                }
+                CaseKind::LargeFinite(scale) => {
+                    let qr: Vec<f32> = (0..padded_dim)
+                        .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * (scale / 32.0))
+                        .collect();
+                    let cr: Vec<f32> = (0..padded_dim)
+                        .map(|i| (((i * 11 + 9) % 29) as f32 - 14.0) * (scale / 32.0))
+                        .collect();
+                    (qr, cr, format!("{}_dim{}", case.name, case.dim))
+                }
+                CaseKind::OverflowDiffPair => {
+                    let mut qr = vec![0.0_f32; padded_dim];
+                    let mut cr = vec![0.0_f32; padded_dim];
+                    qr[padded_dim / 2] = 3.0e38_f32;
+                    cr[padded_dim / 2] = -3.0e38_f32;
+                    (qr, cr, format!("{}_dim{}", case.name, case.dim))
+                }
+                CaseKind::OverflowSpanExtremes => {
+                    let mut qr = vec![0.0_f32; padded_dim];
+                    let cr = vec![0.0_f32; padded_dim];
+                    qr[0] = -2.0e38_f32;
+                    qr[padded_dim - 1] = 2.0e38_f32;
+                    (qr, cr, format!("{}_dim{}", case.name, case.dim))
+                }
+                CaseKind::NonFinite { q_bad, c_bad, pos } => {
+                    let idx = match pos {
+                        BadPos::Start => 0,
+                        BadPos::Middle => padded_dim / 2,
+                        BadPos::Tail => padded_dim - 1,
+                    };
+                    let mut qr: Vec<f32> = (0..padded_dim)
+                        .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+                        .collect();
+                    let mut cr: Vec<f32> = (0..padded_dim)
+                        .map(|i| ((i % 13) as f32 - 6.0) * 0.125)
+                        .collect();
+                    if let Some(bad) = q_bad {
+                        qr[idx] = bad;
+                    }
+                    if let Some(bad) = c_bad {
+                        cr[idx] = bad;
+                    }
+                    (
+                        qr,
+                        cr,
+                        format!(
+                            "{}_dim{}_idx{}_q{:?}_c{:?}",
+                            case.name, case.dim, idx, q_bad, c_bad
+                        ),
+                    )
+                }
+            };
+
+            run_f32_diff_case_all_bits(&label, &q_rot, &c_rot, case.expected_ok, &mut set);
+        }
     }
 }

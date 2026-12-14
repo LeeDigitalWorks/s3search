@@ -102,12 +102,12 @@ fn hierarchical_options_match_base(
     configured.sized_for_bytes(total_bytes) == base_training
 }
 
-fn matching_hierarchical_l1_target(
+fn matching_hierarchical_layout(
     base_cp: &Checkpoint,
     base_dir: &hierarchical_ivf::HierarchicalIvfDirectory,
     schema: &IndexSchema,
     centroids: Option<&CentroidBuild>,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let CentroidBuild {
         encoding,
         local_rerank,
@@ -117,9 +117,7 @@ fn matching_hierarchical_l1_target(
     else {
         return None;
     };
-    if h_config.max_l1_delta_segments == 0
-        || !hierarchical_options_match_base(base_cp, base_dir.training, h_config.options)
-    {
+    if !hierarchical_options_match_base(base_cp, base_dir.training, h_config.options) {
         return None;
     }
     let expected_encoding = (*encoding).filter(|e| {
@@ -138,11 +136,27 @@ fn matching_hierarchical_l1_target(
     (base_dir.compact_encoding == expected_encoding
         && base_dir.local_rerank == expected_local_rerank
         && base_dir.columnar_rerank == expected_columnar_rerank)
-        .then_some(
-            h_config
-                .max_l1_delta_segments
-                .min(s3v_format::layout::MAX_L1_DELTA_SEGMENTS),
-        )
+        .then_some((h_config.max_l1_delta_segments, expected_local_rerank))
+}
+
+fn matching_hierarchical_l1_target(
+    base_cp: &Checkpoint,
+    base_dir: &hierarchical_ivf::HierarchicalIvfDirectory,
+    schema: &IndexSchema,
+    centroids: Option<&CentroidBuild>,
+) -> Option<usize> {
+    let (max_deltas, _) = matching_hierarchical_layout(base_cp, base_dir, schema, centroids)?;
+    (max_deltas > 0).then_some(max_deltas.min(s3v_format::layout::MAX_L1_DELTA_SEGMENTS))
+}
+
+fn matching_incremental_l1_base(
+    base_cp: &Checkpoint,
+    base_dir: &hierarchical_ivf::HierarchicalIvfDirectory,
+    schema: &IndexSchema,
+    centroids: Option<&CentroidBuild>,
+) -> bool {
+    matching_hierarchical_layout(base_cp, base_dir, schema, centroids)
+        .is_some_and(|(_, local_rerank)| local_rerank && base_dir.local_rerank)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,6 +267,16 @@ pub(crate) async fn save_vector_checkpoint_with_options(
 
     #[cfg(feature = "lexical-search")]
     let track_lexical = has_new_text || base_has_lexical_pack;
+    #[cfg(not(feature = "lexical-search"))]
+    let track_lexical = false;
+    let collect_incremental_l1 = !track_lexical
+        && base_checkpoint.as_ref().is_some_and(|base_cp| {
+            base_cp.hierarchical_ivf.as_ref().is_some_and(|base_dir| {
+                matching_incremental_l1_base(base_cp, base_dir, schema, centroids.as_ref())
+            })
+        });
+    let mut old_vectors: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut new_docs: BTreeMap<String, VersionedDocument> = BTreeMap::new();
     #[cfg(feature = "lexical-search")]
     let wal_upserts_snapshot: Option<BTreeMap<String, crate::text::LexicalDoc>> = track_lexical
         .then(|| {
@@ -315,7 +339,13 @@ pub(crate) async fn save_vector_checkpoint_with_options(
             )
             .await?;
             for key in affected {
+                if collect_incremental_l1 && let Some(old_record) = records.get(key) {
+                    old_vectors.insert(key.clone(), old_record.document.vector.clone());
+                }
                 if let Some(record) = upserts.remove(key) {
+                    if collect_incremental_l1 {
+                        new_docs.insert(key.clone(), record.clone());
+                    }
                     records.insert(key.clone(), record);
                 } else {
                     records.remove(key);
@@ -353,6 +383,11 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     }
     // No base pages means every live record comes from the committed tail.
     if !upserts.is_empty() {
+        if collect_incremental_l1 {
+            for (key, record) in &upserts {
+                new_docs.insert(key.clone(), record.clone());
+            }
+        }
         #[cfg(feature = "lexical-search")]
         if track_lexical && !any_reused_page {
             for (key, record) in &upserts {
@@ -454,20 +489,51 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     }) = centroids
     {
         let _upload = crate::read_trace::phase("checkpoint_write_postings");
-        if let Some((directory, l0_centers)) = hierarchical_ivf::build_hierarchical_ivf(
-            store,
-            id,
-            schema,
-            cursor,
-            &prefix,
-            &checkpoint,
-            cpu,
-            encoding,
-            local_rerank,
-            config,
-        )
-        .await?
+        let incremental_result = if collect_incremental_l1
+            && (!old_vectors.is_empty() || !new_docs.is_empty())
+            && let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint)
+            && let Some(base_dir) = &base_cp.hierarchical_ivf
         {
+            let base_watermark = base_cp
+                .delta_segments
+                .as_deref()
+                .and_then(|d| d.first())
+                .map_or(base.indexed_through, |d| d.base_through);
+            hierarchical_ivf::apply_incremental_l1_updates(
+                store,
+                id,
+                schema,
+                cursor,
+                base_watermark,
+                &prefix,
+                base_dir,
+                cpu.clone(),
+                old_vectors,
+                new_docs,
+            )
+            .await?
+        } else {
+            None
+        };
+        let built = match incremental_result {
+            Some(result) => Some(result),
+            None => {
+                hierarchical_ivf::build_hierarchical_ivf(
+                    store,
+                    id,
+                    schema,
+                    cursor,
+                    &prefix,
+                    &checkpoint,
+                    cpu,
+                    encoding,
+                    local_rerank,
+                    config,
+                )
+                .await?
+            }
+        };
+        if let Some((directory, l0_centers)) = built {
             checkpoint.format_version = TREE_MANIFEST_VERSION;
             checkpoint.hierarchical_ivf = Some(directory);
             checkpoint.l0_centers_cache = Some(l0_centers);

@@ -752,37 +752,38 @@ fn require_centroid_reference(
         {
             return Err(QueryError::backend(corrupt("unreferenced centroid object")));
         }
-        let prefix = super::hierarchical_ivf::checkpoint_prefix_from_dir(dir)
-            .map_err(QueryError::backend)?;
-        let valid = reference
-            .key
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .map(|rel| rel.split('/').collect::<Vec<_>>())
-            .is_some_and(|parts| match parts.as_slice() {
-                [family, l0, l1, page]
-                    if if rerank {
-                        *family == "l1-rerank"
-                            || (dir.columnar_rerank.is_some() && *family == "l1-postings")
-                    } else {
-                        *family == "l1-postings"
-                    } =>
-                {
-                    parse_canonical_ordinal(l0, dir.l0_count).is_some()
-                        && parse_canonical_ordinal(
-                            l1,
-                            s3v_format::layout::MAX_HIERARCHICAL_L1_PER_L0,
-                        )
-                        .is_some()
-                        && parse_canonical_ordinal(
-                            page,
-                            s3v_format::layout::MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER,
-                        )
-                        .is_some()
-                        && super::checked_reference(reference, &reference.key).is_ok()
+        let valid = super::hierarchical_ivf::parse_l1_page_key(&reference.key).is_some_and(
+            |(key_prefix, family, l0, l1, page)| {
+                let family_ok = if rerank {
+                    family == "l1-rerank"
+                        || (dir.columnar_rerank.is_some() && family == "l1-postings")
+                } else {
+                    family == "l1-postings"
+                };
+                if !family_ok {
+                    return false;
                 }
-                _ => false,
-            });
+                let Some(l0_idx) = parse_canonical_ordinal(l0, dir.l0_count) else {
+                    return false;
+                };
+                let Some(part_ref) = dir.l1_partitions.get(l0_idx) else {
+                    return false;
+                };
+                let Ok(part_prefix) = super::hierarchical_ivf::partition_prefix(part_ref) else {
+                    return false;
+                };
+                key_prefix == part_prefix
+                    && reference.key.starts_with(part_prefix)
+                    && parse_canonical_ordinal(l1, s3v_format::layout::MAX_HIERARCHICAL_L1_PER_L0)
+                        .is_some()
+                    && parse_canonical_ordinal(
+                        page,
+                        s3v_format::layout::MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER,
+                    )
+                    .is_some()
+                    && super::checked_reference(reference, &reference.key).is_ok()
+            },
+        );
         return valid
             .then_some(())
             .ok_or_else(|| QueryError::backend(corrupt("unreferenced centroid object")));

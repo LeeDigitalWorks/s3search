@@ -60,6 +60,13 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 
+/// Content type for binary vector query requests on `POST /v1/namespaces/{namespace}/query`.
+pub const NATIVE_BINARY_QUERY_CONTENT_TYPE: &str = "application/vnd.s3search.query+bin";
+/// Magic header prefix and version byte for binary vector query request payloads.
+pub const BINARY_QUERY_MAGIC: &[u8; 5] = b"S3QB\x01";
+
+const BINARY_QUERY_HEADER_BYTES: usize = 13;
+
 #[derive(Clone)]
 struct NativeHttpState {
     read_only: bool,
@@ -474,6 +481,10 @@ async fn dispatch_inner(
             .headers
             .get("idempotency-key")
             .and_then(|value| value.to_str().ok());
+        let content_type = parts
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
         let shard_hint = resolve_shard_hint(&parts.headers, &principal, &route);
         let native = NativeApi::new(serving.shared_api()).with_limits(state.native_limits);
         let result = Box::pin(execute_route(
@@ -481,8 +492,11 @@ async fn dispatch_inner(
             principal,
             authenticated.scope.as_ref(),
             route,
-            &body,
-            idempotency_key,
+            RoutePayload {
+                body: &body,
+                content_type,
+                idempotency_key,
+            },
             request_id.clone(),
         ))
         .await;
@@ -2075,6 +2089,89 @@ fn parse_strict_json<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T,
     Ok(value)
 }
 
+fn is_binary_query_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|raw| {
+        let media_type = raw.split(';').next().unwrap_or(raw).trim();
+        media_type.eq_ignore_ascii_case(NATIVE_BINARY_QUERY_CONTENT_TYPE)
+    })
+}
+
+/// Encodes a binary vector query payload (`S3QB\x01`) from JSON metadata and an `f32` vector.
+pub fn encode_binary_query_body(
+    meta_json: &[u8],
+    vector: &[f32],
+) -> std::result::Result<Vec<u8>, &'static str> {
+    if vector.len() > s3v_format::MAX_DIMENSION {
+        return Err("query vector exceeds maximum dimension");
+    }
+    if vector.iter().any(|value| !value.is_finite()) {
+        return Err("query vector values must be finite");
+    }
+    let meta_json_len =
+        u32::try_from(meta_json.len()).map_err(|_| "metadata JSON exceeds u32 length")?;
+    let vec_len = u32::try_from(vector.len()).map_err(|_| "query vector exceeds u32 length")?;
+    let vec_bytes = vector
+        .len()
+        .checked_mul(4)
+        .ok_or("binary query payload length overflow")?;
+    let total_len = BINARY_QUERY_HEADER_BYTES
+        .checked_add(meta_json.len())
+        .and_then(|len| len.checked_add(vec_bytes))
+        .ok_or("binary query payload length overflow")?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(BINARY_QUERY_MAGIC);
+    out.extend_from_slice(&meta_json_len.to_le_bytes());
+    out.extend_from_slice(&vec_len.to_le_bytes());
+    out.extend_from_slice(meta_json);
+    for value in vector {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn parse_binary_query_body(body: &[u8]) -> std::result::Result<QueryBody, RouteFailure> {
+    if body.len() < BINARY_QUERY_HEADER_BYTES || &body[..5] != BINARY_QUERY_MAGIC {
+        return Err(route_invalid("Invalid binary query header"));
+    }
+    let meta_json_len = u32::from_le_bytes([body[5], body[6], body[7], body[8]]) as usize;
+    let vec_len = u32::from_le_bytes([body[9], body[10], body[11], body[12]]) as usize;
+    if vec_len > s3v_format::MAX_DIMENSION {
+        return Err(route_invalid(
+            "Binary query vector exceeds maximum dimension",
+        ));
+    }
+    let vec_bytes = vec_len
+        .checked_mul(4)
+        .ok_or_else(|| route_invalid("Invalid binary query length"))?;
+    let meta_end = BINARY_QUERY_HEADER_BYTES
+        .checked_add(meta_json_len)
+        .ok_or_else(|| route_invalid("Invalid binary query length"))?;
+    let expected_len = meta_end
+        .checked_add(vec_bytes)
+        .ok_or_else(|| route_invalid("Invalid binary query length"))?;
+    if expected_len != body.len() {
+        return Err(route_invalid("Binary query payload length mismatch"));
+    }
+    let mut parsed: QueryBody = parse_strict_json(&body[BINARY_QUERY_HEADER_BYTES..meta_end])?;
+    if parsed.vector.is_some() && vec_len > 0 {
+        return Err(route_invalid(
+            "Query vector must not be supplied in both JSON metadata and binary payload",
+        ));
+    }
+    if vec_len > 0 {
+        let mut vec = Vec::with_capacity(vec_len);
+        for chunk in body[meta_end..].chunks_exact(4) {
+            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !val.is_finite() {
+                return Err(route_invalid("Query vector values must be finite"));
+            }
+            vec.push(val);
+        }
+        parsed.vector = Some(vec);
+    }
+    Ok(parsed)
+}
+
 fn namespace_ref(namespace: String) -> NamespaceRef {
     NamespaceRef {
         namespace,
@@ -2512,15 +2609,25 @@ fn ok_response<T: Serialize>(
     }
 }
 
+struct RoutePayload<'a> {
+    body: &'a [u8],
+    content_type: Option<&'a str>,
+    idempotency_key: Option<&'a str>,
+}
+
 async fn execute_route(
     native: NativeApi,
     principal: Principal,
     bearer_scope: Option<&BearerScope>,
     route: NativeRoute,
-    body: &[u8],
-    idempotency_key: Option<&str>,
+    payload: RoutePayload<'_>,
     request_id: String,
 ) -> WireResponse {
+    let RoutePayload {
+        body,
+        content_type,
+        idempotency_key,
+    } = payload;
     match route {
         NativeRoute::ListNamespaces {
             prefix,
@@ -2723,9 +2830,16 @@ async fn execute_route(
             }
         }
         NativeRoute::QueryNamespace(namespace) => {
-            let parsed: QueryBody = match parse_strict_json(body) {
-                Ok(parsed) => parsed,
-                Err(failure) => return route_error_response(failure, request_id),
+            let parsed: QueryBody = if is_binary_query_content_type(content_type) {
+                match parse_binary_query_body(body) {
+                    Ok(parsed) => parsed,
+                    Err(failure) => return route_error_response(failure, request_id),
+                }
+            } else {
+                match parse_strict_json(body) {
+                    Ok(parsed) => parsed,
+                    Err(failure) => return route_error_response(failure, request_id),
+                }
             };
             let consistency = match parse_wire_consistency(
                 parsed.consistency,
@@ -3686,5 +3800,529 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    fn build_binary_query_frame_raw(
+        magic: &[u8],
+        meta_json_len: u32,
+        vec_len: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(magic.len() + 8 + payload.len());
+        frame.extend_from_slice(magic);
+        frame.extend_from_slice(&meta_json_len.to_le_bytes());
+        frame.extend_from_slice(&vec_len.to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn sign_native_sigv4_post(
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        region: &str,
+        access_key: &str,
+        secret_key: &str,
+    ) -> (String, String) {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::{Digest, Sha256};
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let dt = time::OffsetDateTime::from_unix_timestamp(now_secs).unwrap();
+        let amz_date = format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            dt.year(),
+            dt.month() as u8,
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        );
+        let day = &amz_date[..8];
+        let payload_hash = s3v_format::encode_hex_lower(&Sha256::digest(body));
+        let canonical_request = format!(
+            "POST\n{path}\n\ncontent-type:{content_type}\nhost:localhost\nx-amz-date:{amz_date}\n\ncontent-type;host;x-amz-date\n{payload_hash}"
+        );
+        let canonical_hash =
+            s3v_format::encode_hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+        let scope = format!("{day}/{region}/s3search/aws4_request");
+        let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
+        let hmac = |key: &[u8], data: &[u8]| -> [u8; 32] {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+            mac.update(data);
+            mac.finalize().into_bytes().into()
+        };
+        let k_date = hmac(format!("AWS4{secret_key}").as_bytes(), day.as_bytes());
+        let k_region = hmac(&k_date, region.as_bytes());
+        let k_service = hmac(&k_region, b"s3search");
+        let k_signing = hmac(&k_service, b"aws4_request");
+        let sig = s3v_format::encode_hex_lower(&hmac(&k_signing, to_sign.as_bytes()));
+        let auth_header = format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders=content-type;host;x-amz-date, Signature={sig}"
+        );
+        (amz_date, auth_header)
+    }
+
+    #[test]
+    fn binary_query_codec_roundtrip_and_content_type_matching() {
+        let meta = br#"{"mode":"vector","top_k":7,"filter":{"env":"prod"},"include_metadata":true,"facets":["env"]}"#;
+        let vec_in = [0.25_f32, -1.5, 0.0, 42.125];
+        let encoded = encode_binary_query_body(meta, &vec_in).expect("encode binary query");
+        assert_eq!(&encoded[..5], BINARY_QUERY_MAGIC);
+        assert_eq!(encoded.len(), 13 + meta.len() + vec_in.len() * 4);
+
+        let decoded = parse_binary_query_body(&encoded)
+            .ok()
+            .expect("decode valid binary query");
+        assert_eq!(decoded.top_k, 7);
+        assert!(decoded.include_metadata);
+        assert_eq!(decoded.facets, vec!["env"]);
+        assert_eq!(decoded.vector.as_deref(), Some(vec_in.as_slice()));
+
+        let lexical_meta = br#"{"mode":"lexical","text_query":"hello","top_k":3}"#;
+        let lexical_encoded =
+            encode_binary_query_body(lexical_meta, &[]).expect("encode vec_len=0");
+        let lexical_decoded = parse_binary_query_body(&lexical_encoded)
+            .ok()
+            .expect("decode vec_len=0");
+        assert_eq!(lexical_decoded.text_query.as_deref(), Some("hello"));
+        assert!(lexical_decoded.vector.is_none());
+
+        let json_vec_meta = br#"{"top_k":2,"vector":[1.0,2.0]}"#;
+        let json_vec_encoded =
+            encode_binary_query_body(json_vec_meta, &[]).expect("encode json vec with vec_len=0");
+        let json_vec_decoded = parse_binary_query_body(&json_vec_encoded)
+            .ok()
+            .expect("decode json vec with vec_len=0");
+        assert_eq!(
+            json_vec_decoded.vector.as_deref(),
+            Some([1.0_f32, 2.0].as_slice())
+        );
+
+        assert!(
+            encode_binary_query_body(meta, &vec![0.0_f32; s3v_format::MAX_DIMENSION + 1]).is_err()
+        );
+        assert!(encode_binary_query_body(meta, &[1.0, f32::NAN]).is_err());
+        assert!(encode_binary_query_body(meta, &[f32::INFINITY]).is_err());
+        assert!(encode_binary_query_body(meta, &[f32::NEG_INFINITY]).is_err());
+
+        let content_type_cases: &[(&str, Option<&str>, bool)] = &[
+            ("exact", Some(NATIVE_BINARY_QUERY_CONTENT_TYPE), true),
+            (
+                "uppercase",
+                Some("APPLICATION/VND.S3SEARCH.QUERY+BIN"),
+                true,
+            ),
+            (
+                "trimmed_with_params",
+                Some("  Application/Vnd.S3search.Query+Bin ; charset=utf-8 "),
+                true,
+            ),
+            ("json", Some("application/json"), false),
+            (
+                "json_params",
+                Some("application/json; charset=utf-8"),
+                false,
+            ),
+            ("none", None, false),
+            ("empty", Some(""), false),
+            (
+                "different_subtype",
+                Some("application/vnd.s3search.query+binary"),
+                false,
+            ),
+        ];
+        for &(case, header, expected) in content_type_cases {
+            assert_eq!(
+                is_binary_query_content_type(header),
+                expected,
+                "content-type case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_binary_query_body_rejects_malformed_frames() {
+        let valid_meta = br#"{"top_k":5}"#;
+        let valid_vec = [1.0_f32, -2.0_f32];
+        let valid_frame = encode_binary_query_body(valid_meta, &valid_vec).unwrap();
+
+        let mut bad_magic = valid_frame.clone();
+        bad_magic[4] = 0x02;
+
+        let mut trailing_bytes = valid_frame.clone();
+        trailing_bytes.push(0x00);
+
+        let mut truncated_vec = valid_frame.clone();
+        truncated_vec.pop();
+
+        let mut nan_frame = valid_frame.clone();
+        let nan_offset = nan_frame.len() - 4;
+        nan_frame[nan_offset..].copy_from_slice(&f32::NAN.to_le_bytes());
+
+        let mut pos_inf_frame = valid_frame.clone();
+        let inf_offset = pos_inf_frame.len() - 4;
+        pos_inf_frame[inf_offset..].copy_from_slice(&f32::INFINITY.to_le_bytes());
+
+        let mut neg_inf_frame = valid_frame.clone();
+        let ninf_offset = neg_inf_frame.len() - 4;
+        neg_inf_frame[ninf_offset..].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+
+        let dup_meta = br#"{"top_k":5,"vector":[1.0,2.0]}"#;
+        let mut dup_payload = Vec::with_capacity(dup_meta.len() + 8);
+        dup_payload.extend_from_slice(dup_meta);
+        dup_payload.extend_from_slice(&1.0_f32.to_le_bytes());
+        dup_payload.extend_from_slice(&2.0_f32.to_le_bytes());
+        let dup_vec_frame = build_binary_query_frame_raw(
+            BINARY_QUERY_MAGIC,
+            dup_meta.len() as u32,
+            2,
+            &dup_payload,
+        );
+
+        let bad_json_meta = br#"{"top_k":}"#;
+        let bad_json_frame = build_binary_query_frame_raw(
+            BINARY_QUERY_MAGIC,
+            bad_json_meta.len() as u32,
+            0,
+            bad_json_meta,
+        );
+
+        let dup_json_meta = br#"{"top_k":5,"top_k":6}"#;
+        let dup_json_frame = build_binary_query_frame_raw(
+            BINARY_QUERY_MAGIC,
+            dup_json_meta.len() as u32,
+            0,
+            dup_json_meta,
+        );
+
+        let over_dim = (s3v_format::MAX_DIMENSION + 1) as u32;
+        let over_dim_payload = vec![0u8; valid_meta.len() + (over_dim as usize) * 4];
+        let mut over_dim_frame = build_binary_query_frame_raw(
+            BINARY_QUERY_MAGIC,
+            valid_meta.len() as u32,
+            over_dim,
+            &over_dim_payload,
+        );
+        over_dim_frame[13..13 + valid_meta.len()].copy_from_slice(valid_meta);
+
+        let cases: &[(&str, Vec<u8>, Option<&str>)] = &[
+            ("empty", Vec::new(), None),
+            ("truncated_header_5", b"S3QB\x01".to_vec(), None),
+            ("truncated_header_12", vec![0u8; 12], None),
+            ("bad_magic", bad_magic, None),
+            (
+                "meta_json_len_overflow_u32_max",
+                build_binary_query_frame_raw(BINARY_QUERY_MAGIC, u32::MAX, 0, valid_meta),
+                None,
+            ),
+            (
+                "meta_json_len_past_eof",
+                build_binary_query_frame_raw(BINARY_QUERY_MAGIC, 64, 0, valid_meta),
+                None,
+            ),
+            ("vec_len_exceeds_max_dimension", over_dim_frame, None),
+            (
+                "vec_len_u32_max_overflow",
+                build_binary_query_frame_raw(
+                    BINARY_QUERY_MAGIC,
+                    valid_meta.len() as u32,
+                    u32::MAX,
+                    valid_meta,
+                ),
+                None,
+            ),
+            ("trailing_bytes", trailing_bytes, None),
+            ("truncated_vector_bytes", truncated_vec, None),
+            (
+                "invalid_meta_json_syntax",
+                bad_json_frame,
+                Some("Malformed JSON body"),
+            ),
+            (
+                "duplicate_json_key_in_meta",
+                dup_json_frame,
+                Some("Malformed JSON body"),
+            ),
+            (
+                "nan_in_vector",
+                nan_frame,
+                Some("Query vector values must be finite"),
+            ),
+            (
+                "pos_inf_in_vector",
+                pos_inf_frame,
+                Some("Query vector values must be finite"),
+            ),
+            (
+                "neg_inf_in_vector",
+                neg_inf_frame,
+                Some("Query vector values must be finite"),
+            ),
+            (
+                "duplicate_json_and_binary_vector",
+                dup_vec_frame,
+                Some("Query vector must not be supplied in both JSON metadata and binary payload"),
+            ),
+        ];
+
+        for (case, payload, expected_msg) in cases {
+            match parse_binary_query_body(payload) {
+                Ok(_) => panic!("{case}: expected 400 ValidationException, got Ok"),
+                Err(failure) => {
+                    assert_eq!(failure.status, 400, "{case}");
+                    assert_eq!(failure.code, "ValidationException", "{case}");
+                    if let Some(msg) = expected_msg {
+                        assert_eq!(failure.message.as_ref(), *msg, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_query_http_router_matches_json_with_bearer_and_sigv4() {
+        use crate::{
+            api::{
+                ApiConfig,
+                auth::{BearerCredential, LocalCredential},
+            },
+            catalog::MemoryCatalog,
+            engine::Engine,
+            metadata::memory::MemoryMetadata,
+            storage::ObjectStoreBlob,
+        };
+        use axum::body::to_bytes;
+        use object_store::memory::InMemory;
+        use tower::ServiceExt;
+
+        let token = "s3s_live_kid1_secretvalue123456";
+        let access_key = "ak-binary-query";
+        let secret_key = "0123456789abcdef0123456789abcdef";
+        let region = "us-west-2";
+
+        let verifier = Arc::new(
+            SigV4Verifier::new(
+                region.into(),
+                vec![LocalCredential {
+                    access_key: access_key.into(),
+                    secret_key: secret_key.into(),
+                    tenant: "tenant-a".into(),
+                }],
+            )
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "kid1".into(),
+                token.into(),
+                "tenant-a".into(),
+            )])
+            .unwrap(),
+        );
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metadata = Arc::new(MemoryMetadata::new());
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let catalog = Arc::new(MemoryCatalog::new(metadata));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: region.into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let app = router(api, verifier);
+
+        let ns = "bin-query-ns";
+        let create_body = br#"{"vector":{"dimension":768,"metric":"cosine"}}"#;
+        let create_req = Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/namespaces/{ns}"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(create_body.as_slice()))
+            .unwrap();
+        let create_resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), 201);
+
+        let dim = 768usize;
+        let make_vec = |seed: usize| -> Vec<f32> {
+            (0..dim)
+                .map(|i| (((i + seed * 13) % 97) as f32 - 48.0) * 0.015_625)
+                .collect()
+        };
+        let docs = serde_json::json!({
+            "documents": [
+                { "key": "doc-a", "vector": make_vec(1), "metadata": { "env": "prod", "tier": 1 } },
+                { "key": "doc-b", "vector": make_vec(2), "metadata": { "env": "dev", "tier": 1 } },
+                { "key": "doc-c", "vector": make_vec(3), "metadata": { "env": "prod", "tier": 2 } },
+                { "key": "doc-d", "vector": make_vec(4), "metadata": { "env": "prod", "tier": 3 } },
+            ]
+        });
+        let upsert_bytes = serde_json::to_vec(&docs).unwrap();
+        let upsert_req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/namespaces/{ns}/documents"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(upsert_bytes))
+            .unwrap();
+        let upsert_resp = app.clone().oneshot(upsert_req).await.unwrap();
+        assert_eq!(upsert_resp.status(), 200);
+
+        let query_vec = make_vec(1);
+        let filter = serde_json::json!({ "env": "prod" });
+        let json_query_bytes = serde_json::to_vec(&serde_json::json!({
+            "mode": "vector",
+            "vector": query_vec,
+            "top_k": 3,
+            "filter": filter,
+            "include_metadata": true,
+            "include_vector": false,
+        }))
+        .unwrap();
+        let query_path = format!("/v1/namespaces/{ns}/query");
+
+        // 1. JSON baseline query (Bearer).
+        let json_req = Request::builder()
+            .method("POST")
+            .uri(&query_path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(json_query_bytes))
+            .unwrap();
+        let json_resp = app.clone().oneshot(json_req).await.unwrap();
+        assert_eq!(json_resp.status(), 200);
+        let json_resp_bytes = to_bytes(json_resp.into_body(), usize::MAX).await.unwrap();
+        let baseline: Value = serde_json::from_slice(&json_resp_bytes).unwrap();
+        let baseline_hits = baseline["hits"].as_array().expect("hits array");
+        assert_eq!(baseline_hits.len(), 3);
+        assert_eq!(baseline_hits[0]["key"], "doc-a");
+        assert!(baseline_hits.iter().all(|h| h["metadata"]["env"] == "prod"));
+
+        // Build binary payload with 768d vector in binary trailer and filter in JSON metadata.
+        let bin_meta = serde_json::to_vec(&serde_json::json!({
+            "mode": "vector",
+            "top_k": 3,
+            "filter": filter,
+            "include_metadata": true,
+            "include_vector": false,
+        }))
+        .unwrap();
+        let bin_body = encode_binary_query_body(&bin_meta, &query_vec).unwrap();
+
+        // 2. Binary query (Bearer, exact content-type).
+        let bin_bearer_req = Request::builder()
+            .method("POST")
+            .uri(&query_path)
+            .header("host", "localhost")
+            .header("content-type", NATIVE_BINARY_QUERY_CONTENT_TYPE)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(bin_body.clone()))
+            .unwrap();
+        let bin_bearer_resp = app.clone().oneshot(bin_bearer_req).await.unwrap();
+        assert_eq!(bin_bearer_resp.status(), 200);
+        let bin_bearer_bytes = to_bytes(bin_bearer_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bin_bearer_val: Value = serde_json::from_slice(&bin_bearer_bytes).unwrap();
+        assert_eq!(bin_bearer_val["hits"], baseline["hits"]);
+        assert_eq!(bin_bearer_val["mode"], baseline["mode"]);
+        assert_eq!(bin_bearer_val["metric"], baseline["metric"]);
+
+        // 3. Binary query (Bearer, uppercase + media-type parameter).
+        let bin_param_req = Request::builder()
+            .method("POST")
+            .uri(&query_path)
+            .header("host", "localhost")
+            .header(
+                "content-type",
+                "  APPLICATION/VND.S3SEARCH.QUERY+BIN ; charset=utf-8 ",
+            )
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(bin_body.clone()))
+            .unwrap();
+        let bin_param_resp = app.clone().oneshot(bin_param_req).await.unwrap();
+        assert_eq!(bin_param_resp.status(), 200);
+        let bin_param_bytes = to_bytes(bin_param_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bin_param_val: Value = serde_json::from_slice(&bin_param_bytes).unwrap();
+        assert_eq!(bin_param_val["hits"], baseline["hits"]);
+
+        // 4. Binary query (SigV4 signing raw binary body + content-type).
+        let (amz_date, sigv4_auth) = sign_native_sigv4_post(
+            &query_path,
+            NATIVE_BINARY_QUERY_CONTENT_TYPE,
+            &bin_body,
+            region,
+            access_key,
+            secret_key,
+        );
+        let bin_sigv4_req = Request::builder()
+            .method("POST")
+            .uri(&query_path)
+            .header("host", "localhost")
+            .header("content-type", NATIVE_BINARY_QUERY_CONTENT_TYPE)
+            .header("x-amz-date", &amz_date)
+            .header("authorization", &sigv4_auth)
+            .body(Body::from(bin_body.clone()))
+            .unwrap();
+        let bin_sigv4_resp = app.clone().oneshot(bin_sigv4_req).await.unwrap();
+        assert_eq!(bin_sigv4_resp.status(), 200);
+        let bin_sigv4_bytes = to_bytes(bin_sigv4_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bin_sigv4_val: Value = serde_json::from_slice(&bin_sigv4_bytes).unwrap();
+        assert_eq!(bin_sigv4_val["hits"], baseline["hits"]);
+        assert_eq!(bin_sigv4_val["mode"], baseline["mode"]);
+        assert_eq!(bin_sigv4_val["metric"], baseline["metric"]);
+
+        // 5. SigV4 rejects tampered binary body with 403.
+        let mut tampered_body = bin_body.clone();
+        let last = tampered_body.len() - 1;
+        tampered_body[last] ^= 0x01;
+        let tampered_req = Request::builder()
+            .method("POST")
+            .uri(&query_path)
+            .header("host", "localhost")
+            .header("content-type", NATIVE_BINARY_QUERY_CONTENT_TYPE)
+            .header("x-amz-date", &amz_date)
+            .header("authorization", &sigv4_auth)
+            .body(Body::from(tampered_body))
+            .unwrap();
+        let tampered_resp = app.clone().oneshot(tampered_req).await.unwrap();
+        assert_eq!(tampered_resp.status(), 403);
+
+        // 6. Malformed binary payload over HTTP returns 400 ValidationException.
+        let dup_meta = br#"{"top_k":3,"vector":[1.0]}"#;
+        let mut dup_payload = Vec::with_capacity(dup_meta.len() + 4);
+        dup_payload.extend_from_slice(dup_meta);
+        dup_payload.extend_from_slice(&1.0_f32.to_le_bytes());
+        let dup_body = build_binary_query_frame_raw(
+            BINARY_QUERY_MAGIC,
+            dup_meta.len() as u32,
+            1,
+            &dup_payload,
+        );
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri(&query_path)
+            .header("host", "localhost")
+            .header("content-type", NATIVE_BINARY_QUERY_CONTENT_TYPE)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(dup_body))
+            .unwrap();
+        let bad_resp = app.oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), 400);
     }
 }

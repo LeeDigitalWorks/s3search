@@ -2616,3 +2616,787 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
     let got_evicted = warm_evicted.select_record("cb-0001", 1).unwrap();
     assert_eq!(got_evicted.document.text.as_deref(), Some("text-1"));
 }
+
+struct RecordingGetStore {
+    inner: crate::storage::ObjectStoreBlob,
+    gets: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecordingGetStore {
+    fn new(inner: crate::storage::ObjectStoreBlob) -> Self {
+        Self {
+            inner,
+            gets: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn clear_gets(&self) {
+        self.gets.lock().unwrap().clear();
+    }
+
+    fn take_gets(&self) -> Vec<String> {
+        std::mem::take(&mut *self.gets.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage::BlobStore for RecordingGetStore {
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+        self.gets.lock().unwrap().push(reference.key.clone());
+        self.inner.get(reference).await
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.gets.lock().unwrap().push(reference.key.clone());
+        self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hierarchical_query(
+    store: &dyn crate::storage::BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    manifest_obj: ObjectRef,
+    query_vec: &[f32],
+    l0_probes: usize,
+    top_k: usize,
+) -> Vec<(String, f64)> {
+    use crate::metrics::Metrics;
+    use std::sync::Arc;
+
+    let metrics = Arc::new(Metrics::default());
+    let cache = crate::query::snapshot::SnapshotCache::new(64 * 1024 * 1024, metrics.clone());
+    let wal_budget =
+        crate::query::snapshot::decoded_wal_batch_budget(16 * 1024 * 1024, metrics.clone())
+            .unwrap();
+    let workspace =
+        crate::query::snapshot::compact_workspace_budget(16 * 1024 * 1024, metrics).unwrap();
+    let snapshot = crate::model::Snapshot {
+        cursor,
+        schema: schema.clone(),
+        wal_floor: cursor,
+        slot_cut: None,
+        manifest: Some(crate::model::ManifestRef {
+            format_version: crate::model::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: cursor,
+            object: manifest_obj,
+        }),
+        wal: vec![],
+    };
+    let (hits, _) = s3v_query::snapshot::with_hierarchical_l0_probes(l0_probes, async {
+        crate::query::snapshot::search_centroid_snapshot(
+            store,
+            id,
+            snapshot,
+            &cache,
+            &wal_budget,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            &workspace,
+            Some(512),
+            crate::query::CentroidQuery {
+                vector: query_vec,
+                top_k,
+                probes: 32,
+                filter: None,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .expect("hierarchical search route");
+    hits.into_iter().map(|h| (h.key, h.distance)).collect()
+}
+
+fn make_orthogonal_group_vector(
+    dimension: usize,
+    group: usize,
+    variant: usize,
+    sub_bias: f32,
+) -> Vec<f32> {
+    let mut vec = vec![0.0_f32; dimension];
+    let base = (group * 8) % dimension;
+    vec[base] = 10.0;
+    vec[(base + 1) % dimension] = sub_bias;
+    vec[(base + 2 + (variant % 5)) % dimension] = 0.25 + (variant as f32) * 0.02;
+    vec
+}
+
+#[tokio::test]
+async fn incremental_l1_compaction_reuses_untouched_l0_partitions_preserves_watermarks_and_query_parity()
+ {
+    use crate::{metrics::Metrics, model::ManifestRef};
+    use s3v_query::snapshot::ProtectedCheckpointFactory;
+    use std::sync::Arc;
+
+    let inner_store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+    let store = RecordingGetStore::new(inner_store);
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "hier-incremental-l1".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 32,
+        metric: crate::model::Metric::Cosine,
+    };
+
+    let mut records = BTreeMap::new();
+    let mut seq = 0u64;
+    for group in 0..4usize {
+        for idx in 0..32usize {
+            seq += 1;
+            let key = format!("doc-g{group}-{idx:03}");
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: crate::model::Document {
+                        key,
+                        vector: make_orthogonal_group_vector(
+                            schema.dimension,
+                            group,
+                            idx,
+                            (idx % 2) as f32 * 0.2,
+                        ),
+                        metadata: BTreeMap::from([("group".into(), serde_json::json!(group))]),
+                        text: None,
+                    },
+                },
+            );
+        }
+    }
+
+    let budget = BuildPageBudget::new(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let options = s3v_index::HierarchicalTrainingOptions {
+        target_posting_bytes: 1024,
+        l0_clusters: 4,
+        l1_per_l0: 4,
+        samples_per_centroid: 32,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let make_centroids = |max_deltas: usize| CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget: training_budget.clone(),
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options,
+            spill_dir: None,
+            max_l1_delta_segments: max_deltas,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let cp1_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: 128,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(make_centroids(1)),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("base hierarchical checkpoint");
+
+    let cp1_raw: Checkpoint = decode(&store.get(&cp1_ref).await.unwrap()).unwrap();
+    let cp1_dir = cp1_raw.hierarchical_ivf.as_ref().unwrap().clone();
+    assert_eq!(cp1_dir.l0_count, 4);
+    assert!(cp1_dir.l1_partition_watermarks.is_empty());
+
+    let l0_centers = cp1_dir
+        .hydrate_l0_centers(&store, schema.dimension)
+        .await
+        .unwrap();
+    let l0_of =
+        |vec: &[f32]| -> usize { s3v_index::rank_centers(schema.metric, &l0_centers, vec, 1)[0] };
+
+    // Identify one L0 for group 0 (l0_a) and a distinct L0 for group 1 (l0_b).
+    let key_del = "doc-g0-000".to_string();
+    let key_move = "doc-g0-001".to_string();
+    let l0_a = l0_of(&records[&key_del].document.vector);
+    assert_eq!(l0_of(&records[&key_move].document.vector), l0_a);
+    let key_update = records
+        .iter()
+        .find(|(_, doc)| l0_of(&doc.document.vector) != l0_a)
+        .map(|(k, _)| k.clone())
+        .expect("distinct L0 key");
+    let l0_b = l0_of(&records[&key_update].document.vector);
+    assert_ne!(l0_a, l0_b);
+    let untouched_l0s: Vec<usize> = (0..4).filter(|&l0| l0 != l0_a && l0 != l0_b).collect();
+    assert_eq!(untouched_l0s.len(), 2);
+
+    // Delta 0 (cursor = 140): delete key_del (in l0_a) and move key_move from l0_a to l0_b.
+    let moved_vector = records[&key_update].document.vector.clone();
+    assert_eq!(l0_of(&moved_vector), l0_b);
+    let moved_doc = VersionedDocument {
+        sequence: 131,
+        document: crate::model::Document {
+            key: key_move.clone(),
+            vector: moved_vector.clone(),
+            metadata: BTreeMap::from([("moved".into(), serde_json::json!(true))]),
+            text: None,
+        },
+    };
+    let d0_changed = BTreeSet::from([key_del.clone(), key_move.clone()]);
+    let d0_upserts = BTreeMap::from([(key_move.clone(), moved_doc.clone())]);
+    let cp2_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: 140,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: TREE_MANIFEST_VERSION,
+                generation: 1,
+                indexed_through: 128,
+                object: cp1_ref.clone(),
+            }),
+            wal: vec![],
+        },
+        &d0_changed,
+        d0_upserts,
+        &budget,
+        Some(make_centroids(1)),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("delta 0 checkpoint");
+    let cp2_raw: Checkpoint = decode(&store.get(&cp2_ref).await.unwrap()).unwrap();
+    assert_eq!(cp2_raw.delta_segments.as_ref().unwrap().len(), 1);
+
+    // Compaction past max_l1_delta_segments (cursor = 150): insert in l0_a + update metadata in l0_b.
+    let inserted_vec = make_orthogonal_group_vector(schema.dimension, 0, 95, 0.25);
+    assert_eq!(l0_of(&inserted_vec), l0_a);
+    let inserted_doc = VersionedDocument {
+        sequence: 145,
+        document: crate::model::Document {
+            key: "doc-g0-inserted".into(),
+            vector: inserted_vec.clone(),
+            metadata: BTreeMap::from([("inserted".into(), serde_json::json!(true))]),
+            text: None,
+        },
+    };
+    let mut updated_doc = records[&key_update].clone();
+    updated_doc.sequence = 146;
+    updated_doc
+        .document
+        .metadata
+        .insert("updated".into(), serde_json::json!(true));
+    let d1_changed = BTreeSet::from(["doc-g0-inserted".into(), key_update.clone()]);
+    let d1_upserts = BTreeMap::from([
+        ("doc-g0-inserted".into(), inserted_doc.clone()),
+        (key_update.clone(), updated_doc.clone()),
+    ]);
+
+    store.clear_gets();
+    let cp3_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: 150,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: TREE_MANIFEST_VERSION,
+                generation: 2,
+                indexed_through: 140,
+                object: cp2_ref.clone(),
+            }),
+            wal: vec![],
+        },
+        &d1_changed,
+        d1_upserts,
+        &budget,
+        Some(make_centroids(1)),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("incrementally compacted checkpoint");
+    let gets_during_build = store.take_gets();
+
+    let cp3_raw: Checkpoint = decode(&store.get(&cp3_ref).await.unwrap()).unwrap();
+    assert!(cp3_raw.delta_segments.is_none());
+    let cp3_dir = cp3_raw.hierarchical_ivf.as_ref().unwrap();
+    assert_eq!(cp3_dir.l0_centers, cp1_dir.l0_centers);
+    assert_eq!(cp3_dir.l1_partition_watermarks.len(), 4);
+
+    for &untouched in &untouched_l0s {
+        assert_eq!(
+            cp3_dir.l1_partitions[untouched], cp1_dir.l1_partitions[untouched],
+            "untouched L0 {untouched} must reuse exact ObjectRef"
+        );
+        assert_eq!(cp3_dir.l1_partition_watermarks[untouched], 128);
+        let untouched_markers = [
+            format!("/l1-dir/{untouched}"),
+            format!("/l1-centers/{untouched}/"),
+            format!("/l1-postings/{untouched}/"),
+            format!("/l1-rerank/{untouched}/"),
+        ];
+        assert!(
+            gets_during_build
+                .iter()
+                .all(|key| untouched_markers.iter().all(|m| !key.contains(m))),
+            "untouched L0 {untouched} must incur 0 GETs during incremental build"
+        );
+    }
+    for touched in [l0_a, l0_b] {
+        assert_ne!(
+            cp3_dir.l1_partitions[touched],
+            cp1_dir.l1_partitions[touched]
+        );
+        assert_eq!(cp3_dir.l1_partition_watermarks[touched], 150);
+    }
+
+    // Verify watermark resolution, prefix validation, and live reference collection across prefixes.
+    for l0 in 0..4 {
+        let loaded = hierarchical_ivf::load_l1_partition(&store, &schema, cp3_dir, l0)
+            .await
+            .unwrap();
+        assert!(!loaded.clusters.is_empty());
+    }
+    let live_refs = checkpoint_references(&store, &id, &schema, 150, &cp3_ref)
+        .await
+        .unwrap();
+    assert!(
+        untouched_l0s
+            .iter()
+            .all(|&u| live_refs.contains(&cp1_dir.l1_partitions[u]))
+    );
+
+    // Backward compatibility: older HierarchicalIvfDirectory JSON without l1_partition_watermarks decodes cleanly.
+    let mut legacy_dir_val = serde_json::to_value(cp3_dir).unwrap();
+    legacy_dir_val
+        .as_object_mut()
+        .unwrap()
+        .remove("l1_partition_watermarks");
+    let legacy_dir: hierarchical_ivf::HierarchicalIvfDirectory =
+        serde_json::from_value(legacy_dir_val).unwrap();
+    assert!(legacy_dir.l1_partition_watermarks.is_empty());
+
+    // Tampered per-partition prefix and invalid watermarks fail closed.
+    let mut bad_dir = cp3_dir.clone();
+    bad_dir.l1_partition_watermarks[0] = 151;
+    let cp3_prefix = cp3_ref.key.rsplit_once('/').unwrap().0;
+    assert!(
+        bad_dir
+            .validate(&id, &schema, 150, cp3_prefix, true)
+            .is_err()
+    );
+    bad_dir.l1_partition_watermarks[0] = 0;
+    assert!(
+        bad_dir
+            .validate(&id, &schema, 150, cp3_prefix, true)
+            .is_err()
+    );
+    bad_dir.l1_partition_watermarks.pop();
+    assert!(
+        bad_dir
+            .validate(&id, &schema, 150, cp3_prefix, true)
+            .is_err()
+    );
+    assert!(
+        cp3_dir
+            .validate(&id, &schema, 150, cp3_prefix, false)
+            .is_err()
+    );
+
+    let mut bad_part_dir = cp3_dir.clone();
+    bad_part_dir.l1_partitions[l0_a] = cp1_dir.l1_partitions[l0_b].clone();
+    assert!(
+        bad_part_dir
+            .validate(&id, &schema, 150, cp3_prefix, true)
+            .is_err()
+    );
+    let query_store = crate::storage::query::RootQueryStore::new(&store);
+    let view = protected_view::RootCheckpointFactory
+        .open_view(
+            &query_store,
+            &id,
+            &schema,
+            &ManifestRef {
+                format_version: TREE_MANIFEST_VERSION,
+                generation: 3,
+                indexed_through: 150,
+                object: cp3_ref.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let touched_part = view
+        .load_hierarchical_l1_partition(&query_store, l0_a)
+        .await
+        .unwrap();
+    let untouched_part = view
+        .load_hierarchical_l1_partition(&query_store, untouched_l0s[0])
+        .await
+        .unwrap();
+    // Cross-L0 prefix mismatch must be rejected by require_centroid_reference.
+    let wrong_prefix_ref = touched_part.clusters[0].pages[0].clone();
+    let tampered_ref = ObjectRef {
+        key: format!(
+            "{}/l1-postings/{}/0/0",
+            hierarchical_ivf::partition_prefix(&cp1_dir.l1_partitions[l0_a]).unwrap(),
+            untouched_l0s[0]
+        ),
+        ..wrong_prefix_ref
+    };
+    assert!(
+        view.read_candidate_batch(&query_store, &tampered_ref, CompactEncoding::ExRaBitQ4)
+            .await
+            .is_err()
+    );
+    assert!(!untouched_part.clusters.is_empty());
+
+    // Build fresh full reference checkpoint over the exact final live records for search parity.
+    records.remove(&key_del);
+    records.insert(key_move.clone(), moved_doc);
+    records.insert("doc-g0-inserted".into(), inserted_doc);
+    records.insert(key_update.clone(), updated_doc);
+    let ref_cp = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: 150,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(make_centroids(0)),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("reference full checkpoint");
+
+    let queries = [
+        make_orthogonal_group_vector(schema.dimension, 0, 0, 0.0),
+        inserted_vec,
+        moved_vector,
+        make_orthogonal_group_vector(schema.dimension, 2, 5, 1.5),
+        make_orthogonal_group_vector(schema.dimension, 3, 12, 0.0),
+    ];
+    for query_vec in &queries {
+        let got =
+            run_hierarchical_query(&store, &id, &schema, 150, cp3_ref.clone(), query_vec, 4, 8)
+                .await;
+        let expected =
+            run_hierarchical_query(&store, &id, &schema, 150, ref_cp.clone(), query_vec, 4, 8)
+                .await;
+        assert_eq!(
+            got, expected,
+            "search parity mismatch for incremental L1 compaction"
+        );
+        assert!(got.iter().all(|(k, _)| k != &key_del));
+    }
+    let moved_hits = run_hierarchical_query(
+        &store,
+        &id,
+        &schema,
+        150,
+        cp3_ref.clone(),
+        &queries[2],
+        4,
+        5,
+    )
+    .await;
+    assert!(moved_hits.iter().any(|(k, _)| k == &key_move));
+    let inserted_hits =
+        run_hierarchical_query(&store, &id, &schema, 150, cp3_ref, &queries[1], 4, 5).await;
+    assert!(inserted_hits.iter().any(|(k, _)| k == "doc-g0-inserted"));
+}
+
+#[tokio::test]
+async fn incremental_l1_overflow_triggers_localized_two_means_split_without_rebuilding_other_l0s() {
+    use crate::{metrics::Metrics, model::ManifestRef};
+    use std::sync::Arc;
+
+    let inner_store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+    let store = RecordingGetStore::new(inner_store);
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "hier-overflow-split".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 32,
+        metric: crate::model::Metric::Cosine,
+    };
+
+    let mut records = BTreeMap::new();
+    let mut seq = 0u64;
+    for group in 0..4usize {
+        for idx in 0..16usize {
+            seq += 1;
+            let key = format!("ov-g{group}-{idx:03}");
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: crate::model::Document {
+                        key,
+                        vector: make_orthogonal_group_vector(
+                            schema.dimension,
+                            group,
+                            idx,
+                            (idx % 2) as f32 * 2.0,
+                        ),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
+        }
+    }
+
+    let budget = BuildPageBudget::new(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let options = s3v_index::HierarchicalTrainingOptions {
+        target_posting_bytes: 1024,
+        l0_clusters: 4,
+        l1_per_l0: 1,
+        samples_per_centroid: 16,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let make_centroids = || CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget: training_budget.clone(),
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options,
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let cp1_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: 64,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(make_centroids()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("base 1-L1-per-L0 checkpoint");
+
+    let cp1_raw: Checkpoint = decode(&store.get(&cp1_ref).await.unwrap()).unwrap();
+    let cp1_dir = cp1_raw.hierarchical_ivf.as_ref().unwrap().clone();
+    assert_eq!(cp1_dir.l0_count, 4);
+
+    let l0_centers = cp1_dir
+        .hydrate_l0_centers(&store, schema.dimension)
+        .await
+        .unwrap();
+    let target_l0 = s3v_index::rank_centers(
+        schema.metric,
+        &l0_centers,
+        &records["ov-g0-000"].document.vector,
+        1,
+    )[0];
+    let untouched_l0s: Vec<usize> = (0..4).filter(|&l0| l0 != target_l0).collect();
+
+    // Insert 80 new vectors (> split_limit = 64) into target_l0 across two distinct sub-clusters.
+    let mut changed = BTreeSet::new();
+    let mut upserts = BTreeMap::new();
+    for i in 0..80usize {
+        seq += 1;
+        let key = format!("ov-bulk-{i:03}");
+        let sub_bias = if i % 2 == 0 { 0.0 } else { 4.0 };
+        let vec = make_orthogonal_group_vector(schema.dimension, 0, i, sub_bias);
+        assert_eq!(
+            s3v_index::rank_centers(schema.metric, &l0_centers, &vec, 1)[0],
+            target_l0
+        );
+        let doc = VersionedDocument {
+            sequence: seq,
+            document: crate::model::Document {
+                key: key.clone(),
+                vector: vec,
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        changed.insert(key.clone());
+        upserts.insert(key.clone(), doc.clone());
+        records.insert(key, doc);
+    }
+
+    let before_clusters: Vec<usize> = futures::future::try_join_all((0..4).map(|l0| {
+        let store_ref = &store;
+        let schema_ref = &schema;
+        let dir_ref = &cp1_dir;
+        async move {
+            let part =
+                hierarchical_ivf::load_l1_partition(store_ref, schema_ref, dir_ref, l0).await?;
+            Ok::<_, Error>(part.clusters.len())
+        }
+    }))
+    .await
+    .unwrap();
+    assert_eq!(before_clusters[target_l0], 1);
+
+    store.clear_gets();
+    let cp2_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: seq,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: TREE_MANIFEST_VERSION,
+                generation: 1,
+                indexed_through: 64,
+                object: cp1_ref.clone(),
+            }),
+            wal: vec![],
+        },
+        &changed,
+        upserts,
+        &budget,
+        Some(make_centroids()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("overflow-split incremental checkpoint");
+    let gets_during_split = store.take_gets();
+
+    let cp2_raw: Checkpoint = decode(&store.get(&cp2_ref).await.unwrap()).unwrap();
+    let cp2_dir = cp2_raw.hierarchical_ivf.as_ref().unwrap();
+    assert_eq!(cp2_dir.l0_centers, cp1_dir.l0_centers);
+    assert_ne!(
+        cp2_dir.l1_partitions[target_l0],
+        cp1_dir.l1_partitions[target_l0]
+    );
+    assert_eq!(cp2_dir.l1_partition_watermarks[target_l0], seq);
+
+    let split_part = hierarchical_ivf::load_l1_partition(&store, &schema, cp2_dir, target_l0)
+        .await
+        .unwrap();
+    assert!(
+        split_part.clusters.len() >= 2,
+        "overflowing L0 cluster count must grow via 2-means split (got {})",
+        split_part.clusters.len()
+    );
+
+    for &untouched in &untouched_l0s {
+        assert_eq!(
+            cp2_dir.l1_partitions[untouched], cp1_dir.l1_partitions[untouched],
+            "untouched L0 {untouched} must keep identical ObjectRef"
+        );
+        assert_eq!(cp2_dir.l1_partition_watermarks[untouched], 64);
+        let untouched_part =
+            hierarchical_ivf::load_l1_partition(&store, &schema, cp2_dir, untouched)
+                .await
+                .unwrap();
+        assert_eq!(untouched_part.clusters.len(), before_clusters[untouched]);
+        let untouched_markers = [
+            format!("/l1-dir/{untouched}"),
+            format!("/l1-centers/{untouched}/"),
+            format!("/l1-postings/{untouched}/"),
+            format!("/l1-rerank/{untouched}/"),
+        ];
+        assert!(
+            gets_during_split
+                .iter()
+                .all(|k| untouched_markers.iter().all(|m| !k.contains(m))),
+            "untouched L0 {untouched} must incur 0 GETs during split"
+        );
+    }
+
+    // Build full reference checkpoint for search parity across both split sub-clusters and untouched L0s.
+    let ref_cp = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: seq,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records,
+        &budget,
+        Some(make_centroids()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("reference full checkpoint");
+
+    let queries = [
+        make_orthogonal_group_vector(schema.dimension, 0, 10, 0.0),
+        make_orthogonal_group_vector(schema.dimension, 0, 11, 4.0),
+        make_orthogonal_group_vector(schema.dimension, 2, 3, 0.0),
+        make_orthogonal_group_vector(schema.dimension, 3, 7, 2.0),
+    ];
+    for query_vec in &queries {
+        let got =
+            run_hierarchical_query(&store, &id, &schema, seq, cp2_ref.clone(), query_vec, 4, 8)
+                .await;
+        let expected =
+            run_hierarchical_query(&store, &id, &schema, seq, ref_cp.clone(), query_vec, 4, 8)
+                .await;
+        assert_eq!(
+            got, expected,
+            "exact search parity mismatch after 2-means split"
+        );
+    }
+}

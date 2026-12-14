@@ -654,27 +654,78 @@ impl ServingCluster {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryEncoding {
+    Json,
+    BinaryS3qb,
+}
+
+impl QueryEncoding {
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::BinaryS3qb => s3search::api::native_http::NATIVE_BINARY_QUERY_CONTENT_TYPE,
+        }
+    }
+}
+
 pub fn build_query_payload(vector: &[f32], top_k: usize, consistency: ReadConsistency) -> Bytes {
-    let body = match consistency {
-        ReadConsistency::Strong => json!({
-            "mode": "vector",
-            "vector": vector,
-            "top_k": top_k,
-            "consistency": "strong",
-            "include_metadata": false,
-            "include_vector": false
-        }),
-        ReadConsistency::Eventual { max_staleness_ms } => json!({
-            "mode": "vector",
-            "vector": vector,
-            "top_k": top_k,
-            "consistency": "eventual",
-            "max_staleness_ms": max_staleness_ms,
-            "include_metadata": false,
-            "include_vector": false
-        }),
-    };
-    Bytes::from(serde_json::to_vec(&body).unwrap())
+    build_query_payload_with_encoding(vector, top_k, consistency, QueryEncoding::Json)
+}
+
+pub fn build_query_payload_with_encoding(
+    vector: &[f32],
+    top_k: usize,
+    consistency: ReadConsistency,
+    encoding: QueryEncoding,
+) -> Bytes {
+    match encoding {
+        QueryEncoding::Json => {
+            let body = match consistency {
+                ReadConsistency::Strong => json!({
+                    "mode": "vector",
+                    "vector": vector,
+                    "top_k": top_k,
+                    "consistency": "strong",
+                    "include_metadata": false,
+                    "include_vector": false
+                }),
+                ReadConsistency::Eventual { max_staleness_ms } => json!({
+                    "mode": "vector",
+                    "vector": vector,
+                    "top_k": top_k,
+                    "consistency": "eventual",
+                    "max_staleness_ms": max_staleness_ms,
+                    "include_metadata": false,
+                    "include_vector": false
+                }),
+            };
+            Bytes::from(serde_json::to_vec(&body).unwrap())
+        }
+        QueryEncoding::BinaryS3qb => {
+            let meta = match consistency {
+                ReadConsistency::Strong => json!({
+                    "mode": "vector",
+                    "top_k": top_k,
+                    "consistency": "strong",
+                    "include_metadata": false,
+                    "include_vector": false
+                }),
+                ReadConsistency::Eventual { max_staleness_ms } => json!({
+                    "mode": "vector",
+                    "top_k": top_k,
+                    "consistency": "eventual",
+                    "max_staleness_ms": max_staleness_ms,
+                    "include_metadata": false,
+                    "include_vector": false
+                }),
+            };
+            let meta_bytes = serde_json::to_vec(&meta).unwrap();
+            Bytes::from(
+                s3search::api::native_http::encode_binary_query_body(&meta_bytes, vector).unwrap(),
+            )
+        }
+    }
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -978,12 +1029,13 @@ async fn send_http1_bearer_once(
     client: &reqwest::Client,
     url: &str,
     auth_header: &str,
+    content_type: &str,
     payload: Bytes,
 ) -> (u16, Bytes) {
     let resp = client
         .post(url)
         .header("authorization", auth_header)
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(payload)
         .send()
         .await
@@ -997,6 +1049,7 @@ async fn send_h2_bearer_once(
     sender: &mut hyper::client::conn::http2::SendRequest<Body>,
     uri: &str,
     auth_header: &str,
+    content_type: &str,
     payload: Bytes,
 ) -> (u16, Bytes) {
     let req = Request::builder()
@@ -1004,7 +1057,7 @@ async fn send_h2_bearer_once(
         .uri(uri)
         .version(Version::HTTP_2)
         .header("authorization", auth_header)
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(Body::from(payload))
         .unwrap();
     sender.ready().await.unwrap();
@@ -1027,13 +1080,36 @@ pub async fn run_fixed_http_queries(
     concurrency: usize,
     total_requests: usize,
 ) -> QueryLoadResult {
+    run_fixed_http_queries_with_encoding(
+        cluster,
+        queries,
+        consistency,
+        protocol,
+        QueryEncoding::Json,
+        concurrency,
+        total_requests,
+    )
+    .await
+}
+
+/// Runs a fixed total number of requests using the given [`QueryEncoding`].
+pub async fn run_fixed_http_queries_with_encoding(
+    cluster: &ServingCluster,
+    queries: &[QueryCase],
+    consistency: ReadConsistency,
+    protocol: HttpProtocol,
+    encoding: QueryEncoding,
+    concurrency: usize,
+    total_requests: usize,
+) -> QueryLoadResult {
     let concurrency = concurrency.max(1);
+    let content_type = encoding.content_type();
     let payloads: Arc<Vec<(Bytes, Vec<String>)>> = Arc::new(
         queries
             .iter()
             .map(|q| {
                 (
-                    build_query_payload(&q.vector, 10, consistency),
+                    build_query_payload_with_encoding(&q.vector, 10, consistency, encoding),
                     q.ground_truth_top10.clone(),
                 )
             })
@@ -1068,8 +1144,14 @@ pub async fn run_fixed_http_queries(
                         }
                         let (ref body, ref gt) = payloads[idx % payloads.len()];
                         let t0 = Instant::now();
-                        let (status, resp_bytes) =
-                            send_http1_bearer_once(&client, &url, &auth_header, body.clone()).await;
+                        let (status, resp_bytes) = send_http1_bearer_once(
+                            &client,
+                            &url,
+                            &auth_header,
+                            content_type,
+                            body.clone(),
+                        )
+                        .await;
                         out.record(
                             status,
                             t0.elapsed().as_secs_f64() * 1_000_000.0,
@@ -1105,9 +1187,14 @@ pub async fn run_fixed_http_queries(
                         }
                         let (ref body, ref gt) = payloads[idx % payloads.len()];
                         let t0 = Instant::now();
-                        let (status, resp_bytes) =
-                            send_h2_bearer_once(&mut sender, &url, &auth_header, body.clone())
-                                .await;
+                        let (status, resp_bytes) = send_h2_bearer_once(
+                            &mut sender,
+                            &url,
+                            &auth_header,
+                            content_type,
+                            body.clone(),
+                        )
+                        .await;
                         out.record(
                             status,
                             t0.elapsed().as_secs_f64() * 1_000_000.0,
@@ -1146,13 +1233,36 @@ pub async fn run_timed_http_load(
     concurrency: usize,
     duration: Duration,
 ) -> QueryLoadResult {
+    run_timed_http_load_with_encoding(
+        cluster,
+        queries,
+        consistency,
+        protocol,
+        QueryEncoding::Json,
+        concurrency,
+        duration,
+    )
+    .await
+}
+
+/// Runs sustained concurrent HTTP queries for `duration` using the given [`QueryEncoding`].
+pub async fn run_timed_http_load_with_encoding(
+    cluster: &ServingCluster,
+    queries: &[QueryCase],
+    consistency: ReadConsistency,
+    protocol: HttpProtocol,
+    encoding: QueryEncoding,
+    concurrency: usize,
+    duration: Duration,
+) -> QueryLoadResult {
     let concurrency = concurrency.max(1);
+    let content_type = encoding.content_type();
     let payloads: Arc<Vec<(Bytes, Vec<String>)>> = Arc::new(
         queries
             .iter()
             .map(|q| {
                 (
-                    build_query_payload(&q.vector, 10, consistency),
+                    build_query_payload_with_encoding(&q.vector, 10, consistency, encoding),
                     q.ground_truth_top10.clone(),
                 )
             })
@@ -1184,8 +1294,14 @@ pub async fn run_timed_http_load(
                         let (ref body, ref gt) = payloads[iter % payloads.len()];
                         iter = iter.wrapping_add(1);
                         let t0 = Instant::now();
-                        let (status, resp_bytes) =
-                            send_http1_bearer_once(&client, &url, &auth_header, body.clone()).await;
+                        let (status, resp_bytes) = send_http1_bearer_once(
+                            &client,
+                            &url,
+                            &auth_header,
+                            content_type,
+                            body.clone(),
+                        )
+                        .await;
                         out.record(
                             status,
                             t0.elapsed().as_secs_f64() * 1_000_000.0,
@@ -1218,9 +1334,14 @@ pub async fn run_timed_http_load(
                         let (ref body, ref gt) = payloads[iter % payloads.len()];
                         iter = iter.wrapping_add(1);
                         let t0 = Instant::now();
-                        let (status, resp_bytes) =
-                            send_h2_bearer_once(&mut sender, &url, &auth_header, body.clone())
-                                .await;
+                        let (status, resp_bytes) = send_h2_bearer_once(
+                            &mut sender,
+                            &url,
+                            &auth_header,
+                            content_type,
+                            body.clone(),
+                        )
+                        .await;
                         out.record(
                             status,
                             t0.elapsed().as_secs_f64() * 1_000_000.0,
