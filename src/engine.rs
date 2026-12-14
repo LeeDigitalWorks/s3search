@@ -258,6 +258,7 @@ pub struct Engine {
     retirement_delete_batch: usize,
     retirement_delete_concurrency: usize,
     global_approx_cutoff_enabled: bool,
+    pub(crate) cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
 }
 impl Engine {
     pub fn new(metadata: Arc<dyn Metadata>, blobs: Arc<dyn BlobStore>) -> Self {
@@ -390,7 +391,28 @@ impl Engine {
             retirement_delete_batch: 16,
             retirement_delete_concurrency: 1,
             global_approx_cutoff_enabled: true,
+            cell_placement: None,
         })
+    }
+
+    /// Attach a cell placement + writer-epoch fence enforced before durable writes and claims.
+    pub fn with_cell_placement_fence(
+        mut self,
+        fence: Arc<crate::cell_placement::CellPlacementFence>,
+    ) -> Self {
+        self.cell_placement = Some(fence);
+        self
+    }
+
+    pub(crate) fn verify_cell_write_owner(
+        &self,
+        tenant: &str,
+        writer_epoch: Option<u64>,
+    ) -> Result<()> {
+        if let Some(fence) = &self.cell_placement {
+            fence.verify_write_owner(tenant, writer_epoch)?;
+        }
+        Ok(())
     }
     /// Use the process CPU owner supplied by composition rather than a
     /// component-local pool. `EngineLimits::cpu_tasks` must describe that owner.
@@ -810,6 +832,7 @@ impl Engine {
         owner: &str,
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
+        self.verify_cell_write_owner(&id.tenant, None)?;
         query::validate_request_id(owner)?;
         let _permit = self.admit()?;
         tokio::time::timeout(
@@ -864,6 +887,7 @@ impl Engine {
         owner: &str,
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
+        self.verify_cell_write_owner(&id.tenant, None)?;
         let observation = self.metrics.start(Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
@@ -884,6 +908,7 @@ impl Engine {
         owner: &str,
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
+        self.verify_cell_write_owner(&id.tenant, None)?;
         query::validate_request_id(owner)?;
         let observation = self.metrics.start(Operation::ClaimWriter);
         let result = async {

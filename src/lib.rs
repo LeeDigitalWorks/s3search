@@ -10,6 +10,8 @@ pub use api::{
     TenantDirectoryPage, TenantResolver, TenantRoster, WriterMtlsConfig, WriterRoutes,
 };
 pub mod catalog;
+pub mod cell_placement;
+pub use cell_placement::{CellPlacementEntry, CellPlacementFence};
 pub mod checkpoint;
 pub mod crypto;
 pub use crypto::{KeyManager, TenantChangeHook, TenantKeyProvider};

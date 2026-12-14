@@ -487,6 +487,11 @@ async fn dispatch_inner(
         } else {
             None
         };
+        if !route.is_read_only()
+            && let Err(err) = serving.api().check_write_cell_placement(principal.tenant())
+        {
+            return wire_response(super::Api::error_response(request_id.clone(), err).into());
+        }
         let idempotency_key = parts
             .headers
             .get("idempotency-key")

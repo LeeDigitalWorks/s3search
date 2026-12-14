@@ -281,9 +281,10 @@ impl LocalAdmission {
         if lease.wire.policy_revision != policy.revision {
             return Err(AdmissionError::StaleLease);
         }
-        // A weight above shaping capacity can never become admissible by waiting or refreshing.
+        // Only reject weights that exceed the policy's own configured capacity; temporary
+        // smaller grants still fail as retryable BudgetExhausted and trigger unmet-demand refresh.
         let limit = &lease.wire.policy.limits.budgets[budget.index()];
-        let max_admissible = limit.burst.min(limit.max_grant_units).min(lease.wire.units);
+        let max_admissible = limit.burst.min(limit.max_grant_units);
         if weight > max_admissible {
             return Err(AdmissionError::WeightExceedsLimit);
         }
@@ -981,7 +982,24 @@ mod retry_tests {
                 .all(|t| t.budget != BudgetClass::Query)
         );
 
-        install_lease(4, 3, 2, 2, 2);
+        // A temporary small grant (units=2) under a larger policy (burst=32, max_grant=32) must
+        // fail as retryable BudgetExhausted and record unmet_demand, NOT WeightExceedsLimit.
+        install_lease(4, 3, 2, 32, 32);
+        assert_eq!(
+            admission.admit("tenant", None, BudgetClass::Query, 4).err(),
+            Some(AdmissionError::BudgetExhausted)
+        );
+        let plan_small_grant = admission.refresh_plan().unwrap();
+        assert!(
+            plan_small_grant.contains(&RefreshTarget {
+                tenant: "tenant".into(),
+                budget: BudgetClass::Query,
+            }),
+            "temporary small grant below requested weight must trigger immediate refresh: {plan_small_grant:?}"
+        );
+
+        // Truly impossible policy grant (burst=2, max_grant=2, units=2) fails fast with WeightExceedsLimit.
+        install_lease(5, 4, 2, 2, 2);
         assert_eq!(
             admission.admit("tenant", None, BudgetClass::Query, 4).err(),
             Some(AdmissionError::WeightExceedsLimit)

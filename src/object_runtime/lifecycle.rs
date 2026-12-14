@@ -13,12 +13,12 @@ use super::{
     configured_writer_mtls, lease_routing_enabled, native_metadata_with_resolver,
     open_provider_store, optional, queue_collection_fill, read_page_token_key,
     readiness_with_resolver, recovery_cli, require_slot_protocol, required, resolve_bucket_pool,
-    resolve_default_index_shards, resolve_global_tree_shard_probes,
-    resolve_provider_store_settings, resolve_tenant_bucket_pools_with_file,
-    resolve_wal_metadata_settings, tenant_storage,
+    resolve_cell_placement_with_file, resolve_default_index_shards,
+    resolve_global_tree_shard_probes, resolve_provider_store_settings,
+    resolve_tenant_bucket_pools_with_file, resolve_wal_metadata_settings, tenant_storage,
     tenant_storage::{BucketOpenRequest, BucketStoreOpener, StaticCredentialsOpener},
-    watch_bearer_tokens_file, watch_bucket_pools_file, watch_credentials_file,
-    watch_encryption_config_file, writer_lease, writer_routes_file,
+    watch_bearer_tokens_file, watch_bucket_pools_file, watch_cell_placements_file,
+    watch_credentials_file, watch_encryption_config_file, writer_lease, writer_routes_file,
 };
 use crate::{api::directory::TenantRoster, crypto::TenantChangeHook};
 use tokio::sync::watch;
@@ -894,6 +894,11 @@ pub(super) async fn run_with_role_and_protocol_args(
         cpu,
         cpu_tasks,
     )?;
+    let (cell_fence, cell_placements_watch) = resolve_cell_placement_with_file(&resolver)?;
+    let engine = match &cell_fence {
+        Some(fence) => engine.with_cell_placement_fence(fence.clone()),
+        None => engine,
+    };
     if maintain_assigned {
         let (source, storage, _, _) = directory.expect("validated directory mode");
         let engine = engine.with_compaction_worker_claims(true);
@@ -1023,6 +1028,10 @@ pub(super) async fn run_with_role_and_protocol_args(
         (None, Some(routes), _) => api.with_writer_routes(routes.clone()),
         (None, None, Some(routes)) => api.with_writer_routes(routes.clone()),
         (None, None, None) => api,
+    };
+    let api = match &cell_fence {
+        Some(fence) => api.with_cell_placement_fence(fence.clone()),
+        None => api,
     };
     let api = match optional("S3SEARCH_PAGE_TOKEN_KEY_FILE")? {
         Some(path) => api.with_page_token_key(read_page_token_key(Path::new(&path))?),
@@ -1246,6 +1255,11 @@ pub(super) async fn run_with_role_and_protocol_args(
     let bucket_pools_watcher = bucket_pools_watch.map(|(path, initial, storage)| {
         tokio::spawn(watch_bucket_pools_file(path, initial, storage))
     });
+    let cell_placements_watcher = cell_placements_watch.and_then(|(path, initial)| {
+        cell_fence
+            .clone()
+            .map(|fence| tokio::spawn(watch_cell_placements_file(path, initial, fence)))
+    });
     let has_dedicated_bearer = bearer_watch.is_some();
     let credential_watcher = credentials_watch.map(|(path, initial)| {
         tokio::spawn(watch_credentials_file(
@@ -1406,6 +1420,10 @@ pub(super) async fn run_with_role_and_protocol_args(
         let _ = watcher.await;
     }
     if let Some(watcher) = bucket_pools_watcher {
+        watcher.abort();
+        let _ = watcher.await;
+    }
+    if let Some(watcher) = cell_placements_watcher {
         watcher.abort();
         let _ = watcher.await;
     }

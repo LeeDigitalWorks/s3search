@@ -350,6 +350,7 @@ pub struct ApiResponse {
 }
 pub struct Api {
     writer_routes: Option<Arc<WriterRoutes>>,
+    cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
     pub(super) admission: Option<Arc<crate::admission::LocalAdmission>>,
     pub(super) engine: Arc<Engine>,
     pub(super) catalog: Arc<dyn Catalog>,
@@ -861,6 +862,7 @@ impl Api {
             engine,
             admission: None,
             writer_routes: None,
+            cell_placement: None,
             catalog,
             index_cache: Arc::default(),
             index_cache_epoch: Arc::new(AtomicU64::new(0)),
@@ -946,6 +948,23 @@ impl Api {
     pub fn with_writer_routes(mut self, routes: Arc<WriterRoutes>) -> Self {
         self.writer_routes = Some(routes);
         self
+    }
+
+    pub fn with_cell_placement_fence(
+        mut self,
+        fence: Arc<crate::cell_placement::CellPlacementFence>,
+    ) -> Self {
+        self.cell_placement = Some(fence);
+        self
+    }
+
+    pub(super) fn check_write_cell_placement(&self, tenant: &str) -> ApiResult<()> {
+        if let Some(fence) = &self.cell_placement {
+            fence
+                .verify_write_owner(tenant, None)
+                .map_err(Failure::from)?;
+        }
+        Ok(())
     }
 
     /// Collect validated same-index puts for one durable publication, capped at four members.
@@ -1185,7 +1204,7 @@ impl Api {
             message: "Request deadline exceeded; write outcome may be unknown",
         })?
     }
-    fn error_response(request_id: String, error: Failure) -> ApiResponse {
+    pub(super) fn error_response(request_id: String, error: Failure) -> ApiResponse {
         ApiResponse {
             status: error.status,
             body: json!({"message":error.message}),

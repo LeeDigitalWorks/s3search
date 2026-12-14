@@ -96,6 +96,18 @@ pub(super) async fn watch_bucket_pools_file(
     .await;
 }
 
+pub(super) async fn watch_cell_placements_file(
+    path: std::path::PathBuf,
+    initial: zeroize::Zeroizing<Vec<u8>>,
+    fence: Arc<crate::CellPlacementFence>,
+) {
+    watch_file_loop(path, initial, WatchMeta::cell_placements(), move |bytes| {
+        let result = fence.reload_from_json(&bytes).map_err(|_| ());
+        std::future::ready(result)
+    })
+    .await;
+}
+
 #[derive(Clone, Copy)]
 struct WatchMeta {
     kind: &'static str,
@@ -137,6 +149,17 @@ impl WatchMeta {
             reloaded_msg: "reloaded tenant bucket pools",
             read_failed_msg: "failed reading tenant bucket pools file",
             validate_failed_msg: "failed validating reloaded tenant bucket pools file",
+        }
+    }
+
+    const fn cell_placements() -> Self {
+        Self {
+            kind: "cell_placements",
+            reloaded_event: "cell_placements_reloaded",
+            failed_event: "cell_placements_reload_failed",
+            reloaded_msg: "reloaded cell placements fence table",
+            read_failed_msg: "failed reading cell placements file",
+            validate_failed_msg: "failed validating reloaded cell placements file",
         }
     }
 }

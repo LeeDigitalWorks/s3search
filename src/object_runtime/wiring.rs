@@ -274,6 +274,33 @@ pub(super) fn parse_tenant_bucket_pools_json(
 
 pub(super) type TenantBucketPoolMap = std::collections::HashMap<String, Vec<String>>;
 pub(super) type WatchedBucketPoolsFile = (std::path::PathBuf, zeroize::Zeroizing<Vec<u8>>);
+pub(super) type WatchedCellPlacementsFile = (std::path::PathBuf, zeroize::Zeroizing<Vec<u8>>);
+
+pub(super) fn resolve_cell_placement_with_file<E: EnvLookup>(
+    resolver: &ConfigResolver<'_, E>,
+) -> Result<(
+    Option<Arc<crate::cell_placement::CellPlacementFence>>,
+    Option<WatchedCellPlacementsFile>,
+)> {
+    let cell_id = resolver
+        .optional("S3SEARCH_CELL_ID", None)?
+        .map(|raw| raw.trim().to_owned());
+    if cell_id.as_deref().is_some_and(str::is_empty) {
+        return Err(Error::Invalid("S3SEARCH_CELL_ID must not be empty".into()));
+    }
+    let Some(raw_path) = resolver.optional("S3SEARCH_CELL_PLACEMENTS_FILE", None)? else {
+        return Ok((None, None));
+    };
+    let Some(cell_id) = cell_id else {
+        return Err(Error::Invalid(
+            "S3SEARCH_CELL_PLACEMENTS_FILE requires S3SEARCH_CELL_ID".into(),
+        ));
+    };
+    let path = std::path::PathBuf::from(raw_path);
+    let bytes = KeyProfile::read_file(&path)?;
+    let fence = Arc::new(crate::CellPlacementFence::from_json(cell_id, &bytes)?);
+    Ok((Some(fence), Some((path, bytes))))
+}
 
 pub(super) fn resolve_tenant_bucket_pools_with_file<E: EnvLookup>(
     resolver: &ConfigResolver<'_, E>,
@@ -961,6 +988,7 @@ pub(super) fn validate_runtime_env<E: EnvLookup>(config: &ServerConfig, env: &E)
         resolve_bucket_pool(&resolver)?;
     }
     resolve_tenant_bucket_pools_with_file(&resolver)?;
+    resolve_cell_placement_with_file(&resolver)?;
     resolve_wal_metadata_settings(&resolver)?;
     resolve_immutable_io_budget(&resolver)?;
     resolve_provider_store_config(&resolver)?;

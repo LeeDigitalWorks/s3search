@@ -15,6 +15,18 @@ struct RootBackend<'a> {
     schema: Option<&'a IndexSchema>,
     metadata: &'a Arc<dyn crate::metadata::Metadata>,
     blobs: &'a Arc<dyn BlobStore>,
+    cell_placement: Option<&'a crate::cell_placement::CellPlacementFence>,
+}
+
+impl RootBackend<'_> {
+    fn verify_write_fence(&self, tenant: &str, writer_epoch: u64) -> s3v_ingest::BackendResult<()> {
+        if let Some(fence) = self.cell_placement {
+            fence
+                .verify_write_owner(tenant, Some(writer_epoch))
+                .map_err(backend_error)?;
+        }
+        Ok(())
+    }
 }
 
 fn backend_error(error: Error) -> Box<dyn std::error::Error + Send + Sync> {
@@ -98,6 +110,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
         {
             return Ok(None);
         }
+        self.verify_write_fence(&id.tenant, writer.epoch)?;
         self.metadata
             .commit_slot(id, writer, batch, digest, &root_changes(changes))
             .await
@@ -117,6 +130,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
         {
             return Ok(None);
         }
+        self.verify_write_fence(&id.tenant, writer.epoch)?;
         self.metadata
             .commit_slot_fresh(id, writer, batch, digest, &root_changes(changes))
             .await
@@ -139,6 +153,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
                 "grouped manifest slot commits require object metadata".into(),
             )));
         }
+        self.verify_write_fence(&id.tenant, writer.epoch)?;
         self.metadata
             .commit_grouped_manifest_slot(
                 id,
@@ -168,6 +183,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
                 "grouped manifest slot commits require object metadata".into(),
             )));
         }
+        self.verify_write_fence(&id.tenant, writer.epoch)?;
         self.metadata
             .commit_grouped_manifest_slot_fresh_members(
                 id,
@@ -196,6 +212,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
         request: CommitRequest<'_>,
         proof: &s3v_commit::AccountedCommitProof<'_>,
     ) -> s3v_ingest::BackendResult<CommitToken> {
+        self.verify_write_fence(&request.id.tenant, request.writer.epoch)?;
         self.metadata
             .commit_accounted(request, &root_changes(proof.changes))
             .await
@@ -339,34 +356,58 @@ impl Engine {
         owner: &str,
         predecessor: Option<&WriterToken>,
     ) -> Result<PublicationWriter<'a>> {
+        const MAX_CELL_FENCE_CLAIM_STEPS: usize = 16;
+
         principal.authorize(id)?;
+        self.verify_cell_write_owner(&id.tenant, None)?;
         query::validate_request_id(owner)?;
         let observation = self.metrics.start(crate::metrics::Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
             tokio::time::timeout(Duration::from_secs(30), async {
-                if self.reuse_writer_schema
+                let required_epoch = self
+                    .cell_placement
+                    .as_ref()
+                    .and_then(|fence| fence.required_writer_epoch(&id.tenant));
+                let (mut writer, mut schema) = if self.reuse_writer_schema
                     && let Some((writer, schema)) = self
                         .metadata
                         .publication_writer_schema(id, owner, predecessor)
                         .await?
                 {
-                    return Ok(PublicationWriter {
-                        engine: self,
-                        id,
-                        writer,
-                        schema: Some(schema),
-                    });
-                }
-                let writer = match predecessor {
-                    Some(prior) => self.metadata.assigned_api_writer(id, prior, owner).await?,
-                    None => self.metadata.ensure_api_writer(id, owner).await?,
+                    (writer, Some(schema))
+                } else {
+                    let writer = match predecessor {
+                        Some(prior) => self.metadata.assigned_api_writer(id, prior, owner).await?,
+                        None => match self.metadata.ensure_api_writer(id, owner).await {
+                            Ok(writer) => writer,
+                            Err(Error::Fenced) if required_epoch.is_some_and(|e| e > 1) => {
+                                self.metadata.claim_writer(id, owner).await?
+                            }
+                            Err(err) => return Err(err),
+                        },
+                    };
+                    (writer, None)
                 };
+                if let Some(min_epoch) = required_epoch
+                    && writer.epoch < min_epoch
+                {
+                    schema = None;
+                    for _ in 0..MAX_CELL_FENCE_CLAIM_STEPS {
+                        writer = self.metadata.claim_writer(id, owner).await?;
+                        if writer.epoch >= min_epoch {
+                            break;
+                        }
+                    }
+                    if writer.epoch < min_epoch {
+                        return Err(Error::Fenced);
+                    }
+                }
                 Ok(PublicationWriter {
                     engine: self,
                     id,
                     writer,
-                    schema: None,
+                    schema,
                 })
             })
             .await
@@ -475,11 +516,13 @@ impl Engine {
         if writer.epoch == 0 {
             return Err(Error::Invalid("writer epoch must be positive".into()));
         }
+        self.verify_cell_write_owner(&id.tenant, Some(writer.epoch))?;
         let _permit = self.admit()?;
         let backend = RootBackend {
             schema,
             metadata: &self.metadata,
             blobs: &self.blobs,
+            cell_placement: self.cell_placement.as_deref(),
         };
         // Timeout/cancellation cannot establish whether a metadata commit happened.
         tokio::time::timeout(
@@ -873,6 +916,7 @@ mod tests {
             schema: None,
             metadata: &metadata,
             blobs: &blobs,
+            cell_placement: None,
         };
         let id = IndexId {
             tenant: "tenant".into(),
@@ -1069,5 +1113,114 @@ mod tests {
             .unwrap_err();
         assert!(matches!(fresh_err, Error::QuotaExceeded("index_records")));
         assert_eq!(spy.lookup_before_append_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cell_placement_cutover_ratchets_durable_epoch_and_fences_partitioned_source_writer() {
+        use crate::{
+            Error,
+            engine::{Engine, Principal},
+        };
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let shared_meta = Arc::new(ObjectMetadata::new(store.clone(), "cellfence", None).unwrap());
+        let shared_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(store));
+
+        let v1_json = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-src",
+                "placement_version": 1,
+                "writer_fence_epoch": 1
+            }
+        }"#;
+        let src_fence =
+            Arc::new(crate::CellPlacementFence::from_json("cell-src".into(), v1_json).unwrap());
+        let dst_fence =
+            Arc::new(crate::CellPlacementFence::from_json("cell-dst".into(), v1_json).unwrap());
+
+        let engine_src = Engine::new(shared_meta.clone(), shared_blobs.clone())
+            .with_cell_placement_fence(src_fence.clone());
+        let engine_dst = Engine::new(shared_meta.clone(), shared_blobs)
+            .with_cell_placement_fence(dst_fence.clone());
+
+        let principal = Principal::local("acme".into()).unwrap();
+        let id = IndexId {
+            tenant: "acme".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        engine_src
+            .create_index(&principal, &id, &schema)
+            .await
+            .unwrap();
+        let src_writer = engine_src
+            .resolve_publication_writer(&principal, &id, "writer-src", None)
+            .await
+            .unwrap();
+        let stale_src_token = src_writer.writer.clone();
+        assert_eq!(stale_src_token.epoch, 2);
+
+        let doc = |key: &str, v: [f32; 2]| {
+            vec![crate::model::Mutation::Upsert {
+                document: crate::model::Document {
+                    key: key.into(),
+                    vector: v.into(),
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }]
+        };
+        src_writer
+            .apply(&principal, "req-src-1", doc("k1", [1.0, 0.0]))
+            .await
+            .unwrap();
+
+        // While cell-src has NOT yet seen the reload (partitioned), cell-dst receives v2/epoch=3.
+        let v2_json = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-dst",
+                "placement_version": 2,
+                "writer_fence_epoch": 3
+            }
+        }"#;
+        dst_fence.reload_from_json(v2_json).unwrap();
+
+        let dst_writer = engine_dst
+            .resolve_publication_writer(&principal, &id, "writer-dst", None)
+            .await
+            .unwrap();
+        assert!(dst_writer.writer.epoch >= 3);
+        dst_writer
+            .apply(&principal, "req-dst-1", doc("k2", [0.0, 1.0]))
+            .await
+            .unwrap();
+
+        // Partitioned cell-src still has stale local fence (cell-src, epoch 1), yet its
+        // held WriterToken(epoch=1) is fenced at the durable S3 metadata boundary!
+        let err_durable = engine_src
+            .apply(
+                &principal,
+                &id,
+                &stale_src_token,
+                "req-src-stale",
+                doc("k3", [1.0, 1.0]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_durable, Error::Fenced), "got {err_durable:?}");
+
+        // Once cell-src reloads v2 placements, it rejects writes immediately without S3 roundtrips.
+        src_fence.reload_from_json(v2_json).unwrap();
+        let err_local = engine_src
+            .resolve_publication_writer(&principal, &id, "writer-src", None)
+            .await
+            .err()
+            .expect("must fail closed after reload");
+        assert!(matches!(err_local, Error::Fenced), "got {err_local:?}");
     }
 }

@@ -145,6 +145,21 @@ impl Api {
         request_id: &str,
     ) -> ApiResult<(Value, Option<String>)> {
         let tenant = principal.tenant();
+        if matches!(
+            operation,
+            "CreateVectorBucket"
+                | "DeleteVectorBucket"
+                | "CreateIndex"
+                | "DeleteIndex"
+                | "PutVectors"
+                | "DeleteVectors"
+                | "TagResource"
+                | "UntagResource"
+                | "PutVectorBucketPolicy"
+                | "DeleteVectorBucketPolicy"
+        ) {
+            self.check_write_cell_placement(tenant)?;
+        }
         match operation {
             "CreateVectorBucket" => Box::pin(self.create_vector_bucket(tenant, input)).await,
             "GetVectorBucket" => Box::pin(self.get_vector_bucket(tenant, input)).await,

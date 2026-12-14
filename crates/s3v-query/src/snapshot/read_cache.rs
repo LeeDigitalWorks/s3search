@@ -211,6 +211,7 @@ pub(super) struct SharedSnapshotBytePool {
     rerank_cursor: AtomicUsize,
     bulk_cursor: AtomicUsize,
     meta_cursor: AtomicUsize,
+    rerank_surplus_lock: ParkingMutex<()>,
     rerank_trimmers: RwLock<Vec<PoolTrimmer>>,
     bulk_trimmers: RwLock<Vec<PoolTrimmer>>,
     meta_trimmers: RwLock<Vec<PoolTrimmer>>,
@@ -227,6 +228,7 @@ impl SharedSnapshotBytePool {
             rerank_cursor: AtomicUsize::new(0),
             bulk_cursor: AtomicUsize::new(0),
             meta_cursor: AtomicUsize::new(0),
+            rerank_surplus_lock: ParkingMutex::new(()),
             rerank_trimmers: RwLock::new(Vec::new()),
             bulk_trimmers: RwLock::new(Vec::new()),
             meta_trimmers: RwLock::new(Vec::new()),
@@ -296,6 +298,11 @@ impl SharedSnapshotBytePool {
         surplus_floor: Option<usize>,
     ) -> bool {
         const MAX_BUSY_RETRIES: usize = 4;
+        // Serialize surplus-floor trims so concurrent callers never double-spend the same surplus.
+        let _surplus_guard = surplus_floor.map(|_| self.rerank_surplus_lock.lock());
+        if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
+            return self.has_room(charge);
+        }
         let trimmers = ring.read();
         let len = trimmers.len();
         if len == 0 {
@@ -726,48 +733,17 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             .map(|slot| (slot.freq.load(Relaxed), &slot.entry))
     }
 
-    pub(super) fn peek_eviction_candidate_charge(&self) -> Option<usize> {
-        if self.tail == LRU_NONE {
-            return None;
-        }
-        let mut cur = self.tail;
-        let mut hops = 0usize;
-        let mut first_min_charge: Option<(u8, usize)> = None;
-        let limit = self.len.max(1);
-        while cur != LRU_NONE && hops < limit {
-            let slot = self.slots[cur as usize].as_ref()?;
-            let freq = slot.freq.load(Relaxed);
-            if freq == 0 {
-                return Some(slot.entry.charge);
-            }
-            if freq == 1 {
-                if slot.prev != LRU_NONE
-                    && let Some(prev_slot) = self.slots[slot.prev as usize].as_ref()
-                {
-                    return Some(prev_slot.entry.charge);
-                }
-                return Some(slot.entry.charge);
-            }
-            if first_min_charge.is_none_or(|(best_f, best_c)| {
-                freq < best_f || (freq == best_f && slot.entry.charge > best_c)
-            }) {
-                first_min_charge = Some((freq, slot.entry.charge));
-            }
-            cur = slot.prev;
-            hops += 1;
-        }
-        if let Some(tail_slot) = self.slots[self.tail as usize].as_ref()
-            && tail_slot.prev != LRU_NONE
-            && let Some(next_slot) = self.slots[tail_slot.prev as usize].as_ref()
-            && first_min_charge.is_some_and(|(f, _)| f == 2)
-        {
-            return Some(next_slot.entry.charge);
-        }
-        self.slots.iter().flatten().map(|s| s.entry.charge).max()
-    }
-
+    #[cfg(test)]
     pub(super) fn pop_lru_with_clock(
         &mut self,
+        on_second_chance: impl FnMut(&Arc<K>) -> u64,
+    ) -> Option<(Arc<K>, CacheEntry<K, V>)> {
+        self.pop_lru_with_clock_bounded(None, on_second_chance)
+    }
+
+    pub(super) fn pop_lru_with_clock_bounded(
+        &mut self,
+        max_charge: Option<usize>,
         mut on_second_chance: impl FnMut(&Arc<K>) -> u64,
     ) -> Option<(Arc<K>, CacheEntry<K, V>)> {
         if self.tail == LRU_NONE {
@@ -802,10 +778,13 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             self.link_front(tail_idx as u32);
         }
         let tail_idx = self.tail as usize;
-        let (hash, mask) = {
+        let (hash, mask, victim_charge) = {
             let slot = self.slots[tail_idx].as_ref().expect("live tail");
-            (slot.hash, self.buckets.len() - 1)
+            (slot.hash, self.buckets.len() - 1, slot.entry.charge)
         };
+        if max_charge.is_some_and(|cap| victim_charge > cap) {
+            return None;
+        }
         let mut pos = Self::bucket_start(hash, mask);
         while self.buckets[pos] != (tail_idx + 1) as u32 {
             pos = (pos + 1) & mask;
@@ -3772,21 +3751,22 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
                 }
                 let mut skipped_warm = false;
                 let mut capped = false;
+                let remaining_cap = hard_cap.map(|cap| cap.saturating_sub(freed));
                 let (entry, still_cold) = {
                     let mut stripe = stripes[idx].write();
                     if cold_only && !stripe.entries.has_cold() {
                         skipped_warm = true;
                         (None, false)
-                    } else if let Some(cap) = hard_cap
-                        && stripe
-                            .entries
-                            .peek_eviction_candidate_charge()
-                            .is_some_and(|victim_charge| freed.saturating_add(victim_charge) > cap)
-                    {
+                    } else if remaining_cap == Some(0) {
                         capped = true;
                         (None, stripe.entries.has_cold())
                     } else {
-                        let popped = stripe.evict_oldest(track_tenant, access_clock);
+                        let popped =
+                            stripe.evict_oldest_bounded(track_tenant, access_clock, remaining_cap);
+                        if popped.is_none() && !stripe.entries.is_empty() && remaining_cap.is_some()
+                        {
+                            capped = true;
+                        }
                         (popped, stripe.entries.has_cold())
                     }
                 };
@@ -3954,29 +3934,32 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         None
     }
 
-    fn evict_oldest(
+    fn evict_oldest_bounded(
         &mut self,
         track_tenant: bool,
         access_clock: &AtomicU64,
+        max_charge: Option<usize>,
     ) -> Option<CacheEntry<K, V>> {
         let mut touched_tenants: Vec<String> = Vec::new();
         let tenant_order = &mut self.tenant_order;
-        let (key, entry) = self.entries.pop_lru_with_clock(|entry_key| {
-            let seq = access_clock.fetch_add(1, Relaxed);
-            if track_tenant {
-                let tenant = entry_key.tenant();
-                let queue = if let Some(existing) = tenant_order.get_mut(tenant) {
-                    existing
-                } else {
-                    tenant_order.entry(tenant.to_owned()).or_default()
-                };
-                queue.push_back((seq, Arc::clone(entry_key)));
-                if !touched_tenants.iter().any(|t| t == tenant) {
-                    touched_tenants.push(tenant.to_owned());
+        let popped = self
+            .entries
+            .pop_lru_with_clock_bounded(max_charge, |entry_key| {
+                let seq = access_clock.fetch_add(1, Relaxed);
+                if track_tenant {
+                    let tenant = entry_key.tenant();
+                    let queue = if let Some(existing) = tenant_order.get_mut(tenant) {
+                        existing
+                    } else {
+                        tenant_order.entry(tenant.to_owned()).or_default()
+                    };
+                    queue.push_back((seq, Arc::clone(entry_key)));
+                    if !touched_tenants.iter().any(|t| t == tenant) {
+                        touched_tenants.push(tenant.to_owned());
+                    }
                 }
-            }
-            seq
-        })?;
+                seq
+            });
         for tenant in touched_tenants {
             let live_count = self.tenant_counts.get(&tenant).copied().unwrap_or(0);
             if let Some(queue) = self.tenant_order.get_mut(&tenant)
@@ -3992,6 +3975,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
                 });
             }
         }
+        let (key, entry) = popped?;
         self.release_charge(key.tenant(), entry.charge);
         Some(entry)
     }
@@ -4354,5 +4338,68 @@ mod tests {
         assert_eq!(rerank.bytes(), 0);
         assert_eq!(bulk.bytes(), 100);
         assert!(bulk.peek(&b4));
+    }
+
+    #[test]
+    fn clock_two_warm_entries_exact_victim_cap_preserves_large_tail_while_trimming_bulk() {
+        let pool = SharedSnapshotBytePool::new(100);
+        let mut rerank = ReadCache::<usize, usize>::with_capacity(100, 16);
+        rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+        let mut bulk = ReadCache::<usize, usize>::with_capacity(100, 16);
+        bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        // Two warm entries in the same stripe: tail has charge=35, neighbor has charge=10.
+        // Total rerank = 45, floor = 25 -> surplus = 20 (< tail charge 35).
+        let r_keys = keys_in_stripe(0, 2, 0);
+        let b_keys = keys_in_stripe(1, 2, 0);
+        rerank.remember(r_keys[0], 1, 35);
+        rerank.remember(r_keys[1], 2, 10);
+        assert!(rerank.get(&r_keys[0]).is_some());
+        assert!(rerank.get(&r_keys[1]).is_some());
+        bulk.remember(b_keys[0], 10, 55);
+
+        // Triggering a 45-byte Bulk insert must NOT evict the 35-byte tail (`surplus = 20 < 35`)
+        // even though its neighbor has charge=10; Bulk trims instead.
+        bulk.remember(b_keys[1], 11, 45);
+        assert_eq!(rerank.bytes(), 45);
+        assert!(rerank.peek(&r_keys[0]));
+        assert!(rerank.peek(&r_keys[1]));
+        assert!(pool.used_bytes() <= 100);
+    }
+
+    #[test]
+    fn concurrent_surplus_trims_never_breach_rerank_floor_when_bulk_available() {
+        let pool = SharedSnapshotBytePool::new(200);
+        let mut rerank = ReadCache::<usize, usize>::with_capacity(200, 16);
+        rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+        let mut bulk = ReadCache::<usize, usize>::with_capacity(200, 16);
+        bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        // Floor = 50; fill Rerank to 70 across multiple 20/30-byte entries (surplus = 20) and Bulk to 130.
+        for (i, &k) in keys_in_stripe(0, 3, 0).iter().enumerate() {
+            rerank.remember(k, i, if i == 0 { 30 } else { 20 });
+        }
+        for (i, &k) in keys_in_stripe(1, 5, 0).iter().enumerate() {
+            bulk.remember(k, i + 10, 26);
+        }
+        assert_eq!(rerank.bytes(), 70);
+        assert_eq!(bulk.bytes(), 130);
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = Arc::clone(&pool);
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    b.wait();
+                    assert!(p.evict_to_make_room(30, PoolEvictionTier::Bulk));
+                });
+            }
+        });
+        assert!(
+            rerank.bytes() >= 50,
+            "concurrent surplus trims must never breach 50-byte rerank floor; remaining={}",
+            rerank.bytes()
+        );
     }
 }
