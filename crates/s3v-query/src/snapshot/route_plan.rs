@@ -1704,7 +1704,7 @@ mod tests {
         assert_eq!(packed_est.estimated_score_work, 192 * 16);
 
         // 2) Hierarchical compact checkpoint with cached L1 partition + compact_candidates hits.
-        let compact_objs = vec![make_test_obj("cc-0", 1024), make_test_obj("cc-1", 1024)];
+        let compact_objs = [make_test_obj("cc-0", 1024), make_test_obj("cc-1", 1024)];
         let hier_packed: Vec<_> = (0..6)
             .map(|i| (make_test_obj(&format!("hpk-{i}"), 2048), 4096_u64))
             .collect();
@@ -1723,7 +1723,7 @@ mod tests {
             Arc::new(PlannerMockFactory { view: hier_view }),
             Arc::new(UnitObserver),
         );
-        for l0 in 0..2 {
+        for (l0, compact_obj) in compact_objs.iter().enumerate() {
             cache_hier.hierarchical_l1_partitions.remember(
                 HierarchicalPartitionKey {
                     checkpoint: key.clone(),
@@ -1731,7 +1731,7 @@ mod tests {
                 },
                 HierarchicalL1Partition::new(
                     l0,
-                    vec![make_hinted_cluster(vec![compact_objs[l0].clone()], 200)],
+                    vec![make_hinted_cluster(vec![compact_obj.clone()], 200)],
                     Some(s3v_index::Encoding::RaBitQ),
                     true,
                 ),
