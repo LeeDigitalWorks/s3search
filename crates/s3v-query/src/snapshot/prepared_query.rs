@@ -12,6 +12,7 @@ pub struct PreparedVectorQuery {
     coordinates: Arc<[f64]>,
     coordinates_f32: Option<Arc<[f32]>>,
     query_norm: Option<f64>,
+    inv_query_norm: f64,
     valid_query: bool,
     q_rot: OnceLock<Option<Arc<[f64]>>>,
     q_rot_f32: OnceLock<Option<Arc<[f32]>>>,
@@ -21,17 +22,19 @@ impl PreparedVectorQuery {
     /// Compute normalized/Euclidean coordinates once; RaBitQ rotation is deferred until needed.
     pub fn new(metric: Metric, dimension: usize, vector: &[f32]) -> Self {
         let vector_arc: Arc<[f32]> = Arc::from(vector);
-        let all_finite =
-            dimension > 0 && vector.len() == dimension && vector.iter().all(|v| v.is_finite());
-        let (valid_query, query_norm, coordinates_f32) = if !all_finite {
-            (false, None, None)
+        let all_finite = (1..=s3v_format::MAX_DIMENSION).contains(&dimension)
+            && vector.len() == dimension
+            && vector.iter().all(|v| v.is_finite());
+        let (valid_query, query_norm, inv_query_norm, coordinates_f32) = if !all_finite {
+            (false, None, 1.0, None)
         } else {
             match metric {
-                Metric::Euclidean => (true, None, Some(Arc::clone(&vector_arc))),
+                Metric::Euclidean => (true, None, 1.0, Some(Arc::clone(&vector_arc))),
                 Metric::Cosine => {
                     let norm = crate::vector_l2_norm(vector);
-                    if !norm.is_finite() || norm <= 0.0 {
-                        (false, None, None)
+                    let inv_norm = 1.0 / norm;
+                    if !norm.is_finite() || norm <= 0.0 || !inv_norm.is_finite() {
+                        (false, None, 1.0, None)
                     } else {
                         let mut unit_f32 = Vec::with_capacity(vector.len());
                         let mut unit_ok = true;
@@ -43,7 +46,12 @@ impl PreparedVectorQuery {
                             }
                             unit_f32.push(f);
                         }
-                        (true, Some(norm), unit_ok.then(|| Arc::from(unit_f32)))
+                        (
+                            true,
+                            Some(norm),
+                            inv_norm,
+                            unit_ok.then(|| Arc::from(unit_f32)),
+                        )
                     }
                 }
             }
@@ -55,6 +63,7 @@ impl PreparedVectorQuery {
             coordinates: Arc::from(s3v_index::coordinates(metric, vector)),
             coordinates_f32,
             query_norm,
+            inv_query_norm,
             valid_query,
             q_rot: OnceLock::new(),
             q_rot_f32: OnceLock::new(),
@@ -67,6 +76,10 @@ impl PreparedVectorQuery {
 
     pub fn dimension(&self) -> usize {
         self.dimension
+    }
+
+    pub fn vector(&self) -> &[f32] {
+        &self.vector
     }
 
     pub fn vector_arc(&self) -> Arc<[f32]> {
@@ -89,8 +102,28 @@ impl PreparedVectorQuery {
         self.query_norm
     }
 
+    pub fn inv_query_norm(&self) -> f64 {
+        self.inv_query_norm
+    }
+
     pub fn is_valid_query(&self) -> bool {
         self.valid_query
+    }
+
+    /// Return the precomputed inverse query norm only when the query was already validated,
+    /// matches `schema`, and `vector` aliases `self.vector`.
+    pub(crate) fn prevalidated_inv_norm_for(
+        &self,
+        schema: &s3v_proto::IndexSchema,
+        vector: &[f32],
+    ) -> Option<f64> {
+        (self.valid_query
+            && s3v_format::validate_schema(schema).is_ok()
+            && self.metric == schema.metric
+            && self.dimension == schema.dimension
+            && vector.len() == self.dimension
+            && std::ptr::eq(vector.as_ptr(), self.vector.as_ptr()))
+        .then_some(self.inv_query_norm)
     }
 
     /// Return the lazily rotated RaBitQ query vector, computing FWHT at most once.
@@ -113,8 +146,13 @@ impl PreparedVectorQuery {
         self.q_rot_f32_slot().as_ref().map(Arc::clone)
     }
 
-    pub(crate) fn matches(&self, metric: Metric, dimension: usize, vector_len: usize) -> bool {
-        self.metric == metric && self.dimension == dimension && self.coordinates.len() == vector_len
+    pub(crate) fn matches(&self, metric: Metric, dimension: usize, vector: &[f32]) -> bool {
+        self.metric == metric
+            && self.dimension == dimension
+            && self.coordinates.len() == vector.len()
+            && self.vector.len() == vector.len()
+            && (std::ptr::eq(self.vector.as_ptr(), vector.as_ptr())
+                || self.vector.as_ref() == vector)
     }
 
     #[cfg(test)]
@@ -178,16 +216,16 @@ pub(crate) fn skip_matched_records() -> bool {
     SKIP_MATCHED_RECORDS.try_with(|v| *v).unwrap_or(false)
 }
 
-/// Return the active [`PreparedVectorQuery`] only if its `(metric, dimension, vector_len)` matches.
+/// Return the active [`PreparedVectorQuery`] only if its `(metric, dimension, vector)` matches.
 pub(crate) fn active_prepared_query(
     metric: Metric,
     dimension: usize,
-    vector_len: usize,
+    vector: &[f32],
 ) -> Option<Arc<PreparedVectorQuery>> {
     PREPARED_VECTOR_QUERY
         .try_with(|prepared| {
             prepared
-                .matches(metric, dimension, vector_len)
+                .matches(metric, dimension, vector)
                 .then(|| Arc::clone(prepared))
         })
         .ok()

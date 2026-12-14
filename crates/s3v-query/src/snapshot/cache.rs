@@ -32,6 +32,7 @@ const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 4_096;
 const MAX_COMPACT_WAVE_SCRATCH_POOL: usize = 64;
 const MAX_POOLED_SCRATCH_F32_CAP: usize = 8192;
 const MAX_POOLED_SCRATCH_TARGETS_CAP: usize = 1024;
+const MAX_POOLED_SCRATCH_RANKED_CAP: usize = 16_384;
 
 /// Parsed columnar rerank directory header, sorted keys, and sequences cached per page SHA-256.
 #[derive(Clone, Debug)]
@@ -767,7 +768,11 @@ impl SnapshotCache {
         &self,
         mut scratch: compact_search::CompactWaveScratch,
     ) {
-        if !scratch.clear_for_pool(MAX_POOLED_SCRATCH_F32_CAP, MAX_POOLED_SCRATCH_TARGETS_CAP) {
+        if !scratch.clear_for_pool(
+            MAX_POOLED_SCRATCH_F32_CAP,
+            MAX_POOLED_SCRATCH_TARGETS_CAP,
+            MAX_POOLED_SCRATCH_RANKED_CAP,
+        ) {
             return;
         }
         let mut pool = self.compact_wave_scratch.lock();

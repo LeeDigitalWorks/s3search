@@ -48,6 +48,7 @@ fn charge_layout_is_checked_and_reservations_release_exactly_once() {
     assert_eq!(
         candidate_charge(1).unwrap(),
         size_of::<CompactCandidate>()
+            + compact_search::COMPACT_HEAP_ENTRY_BYTES
             + s3v_filter::MAX_ID_BYTES
             + size_of::<Vec<CompactCandidate>>()
             + size_of::<(usize, Option<ObjectRef>, Vec<CompactCandidate>)>()

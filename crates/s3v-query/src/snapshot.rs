@@ -84,7 +84,7 @@ pub use packed_search::{search_packed_snapshot, search_packed_snapshot_planned};
 #[cfg(test)]
 pub(crate) use ports::UnitObserver;
 pub use ports::*;
-pub(in crate::snapshot) use prepared_query::active_prepared_query;
+pub(crate) use prepared_query::active_prepared_query;
 pub use prepared_query::{
     PreparedVectorQuery, with_prepared_vector_query, with_skip_matched_records,
 };

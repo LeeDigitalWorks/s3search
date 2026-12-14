@@ -148,11 +148,8 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         return Ok((hits, Arc::new(matched_records)));
     }
 
-    let prepared = super::active_prepared_query(
-        key.schema.metric,
-        snapshot.schema.dimension,
-        request.vector.len(),
-    );
+    let prepared =
+        super::active_prepared_query(key.schema.metric, snapshot.schema.dimension, request.vector);
     let prepared_f32 = prepared.as_deref().and_then(|p| p.coordinates_f32());
     let initial_l0 = active_l0_probes(l0_probes_override).min(l0_centers.len());
     let l0_rank_cap = if request.filter.is_some() {

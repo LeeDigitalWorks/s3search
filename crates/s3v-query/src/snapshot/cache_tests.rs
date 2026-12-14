@@ -4160,3 +4160,162 @@ fn compact_scratch_pool_encoding_transitions_leave_no_stale_state() {
         .unwrap();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn compact_scratch_pool_reuses_shard_buffers_drops_batch_arcs_and_caps_oversized() {
+    struct DummyBatch(#[allow(dead_code)] Arc<()>);
+
+    impl ProtectedCandidateBatch for DummyBatch {
+        fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+
+    let mut first = cache.checkout_compact_wave_scratch(s3v_index::Encoding::Int8, false, 64);
+    first.reserve_ranked_for_test(128);
+    first.reserve_cluster_batch_pairs_for_test(64);
+    first.reserve_batch_ranges_for_test(32);
+    first.reserve_batch_items_for_test(32);
+    first.reserve_misses_for_test(16);
+    first.reserve_nonempty_for_test(128);
+
+    let ranked_cap = first.ranked_capacity();
+    let pairs_cap = first.cluster_batch_pairs_capacity();
+    let ranges_cap = first.batch_ranges_capacity();
+    let items_cap = first.batch_items_capacity();
+    let misses_cap = first.misses_capacity();
+    let nonempty_cap = first.nonempty_capacity();
+
+    let batch_token = Arc::new(());
+    let batch: Arc<dyn ProtectedCandidateBatch> = Arc::new(DummyBatch(Arc::clone(&batch_token)));
+    first.push_dummy_batch_item_for_test(Arc::clone(&batch));
+    assert_eq!(Arc::strong_count(&batch_token), 2);
+    drop(batch);
+    assert_eq!(Arc::strong_count(&batch_token), 2);
+
+    cache.checkin_compact_wave_scratch(first);
+    assert_eq!(Arc::strong_count(&batch_token), 1);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 1);
+
+    let reused = cache.checkout_compact_wave_scratch(s3v_index::Encoding::Int8, false, 64);
+    assert_eq!(reused.ranked_capacity(), ranked_cap);
+    assert_eq!(reused.cluster_batch_pairs_capacity(), pairs_cap);
+    assert_eq!(reused.batch_ranges_capacity(), ranges_cap);
+    assert_eq!(reused.batch_items_capacity(), items_cap);
+    assert_eq!(reused.misses_capacity(), misses_cap);
+    assert_eq!(reused.nonempty_capacity(), nonempty_cap);
+    cache.checkin_compact_wave_scratch(reused);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 1);
+
+    // Oversized new shard buffers must be dropped (not pooled) and still release Arcs.
+    let cache_caps = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    type GrowScratchFn = fn(&mut compact_search::CompactWaveScratch);
+    let cases: &[(&str, GrowScratchFn)] = &[
+        ("ranked", |s| s.reserve_ranked_for_test(16_385)),
+        ("nonempty", |s| s.reserve_nonempty_for_test(16_385)),
+        ("cluster_batch_pairs", |s| {
+            s.reserve_cluster_batch_pairs_for_test(1025)
+        }),
+        ("batch_ranges", |s| s.reserve_batch_ranges_for_test(1025)),
+        ("batch_items", |s| s.reserve_batch_items_for_test(1025)),
+        ("misses", |s| s.reserve_misses_for_test(1025)),
+    ];
+    for &(name, grow) in cases {
+        let mut scratch =
+            compact_search::CompactWaveScratch::new(s3v_index::Encoding::Int8, false, 64);
+        let token = Arc::new(());
+        scratch.push_dummy_batch_item_for_test(Arc::new(DummyBatch(Arc::clone(&token))));
+        grow(&mut scratch);
+        cache_caps.checkin_compact_wave_scratch(scratch);
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "{name}: batch_items Arc leaked on oversized reject"
+        );
+        assert_eq!(
+            cache_caps.compact_wave_scratch.lock().len(),
+            0,
+            "{name}: oversized scratch must not be pooled"
+        );
+    }
+}
+
+#[test]
+fn cached_rerank_page_get_with_inv_norm_hinted_handles_hits_fallbacks_and_mismatches() {
+    let make_doc = |key: String, vector: Vec<f32>, sequence: u64| VersionedDocument {
+        sequence,
+        document: Document {
+            key,
+            vector,
+            metadata: BTreeMap::new(),
+            text: None,
+        },
+    };
+
+    for (page_label, count, metric, expected_inv) in [
+        ("small_cosine", 4usize, Metric::Cosine, Some(1.0 / 5.0)),
+        ("small_euclidean", 4usize, Metric::Euclidean, None),
+        ("indexed_cosine", 20usize, Metric::Cosine, Some(1.0 / 5.0)),
+        ("indexed_euclidean", 20usize, Metric::Euclidean, None),
+    ] {
+        let docs: Vec<VersionedDocument> = (0..count)
+            .map(|i| make_doc(format!("doc-{i:03}"), vec![3.0, 4.0], (i as u64 + 1) * 10))
+            .collect();
+        let page = CachedRerankPage::from_validated_sorted_vec(docs, metric);
+
+        let cases: &[(&str, &str, u64, Option<u32>, bool)] = &[
+            ("valid_hint_first", "doc-000", 10, Some(0), true),
+            (
+                "valid_hint_last",
+                if count == 4 { "doc-003" } else { "doc-019" },
+                (count as u64) * 10,
+                Some((count - 1) as u32),
+                true,
+            ),
+            ("no_hint_fallback", "doc-002", 30, None, true),
+            ("wrong_row_hint_fallback", "doc-002", 30, Some(0), true),
+            ("oob_row_hint_fallback", "doc-001", 20, Some(9999), true),
+            (
+                "sequence_mismatch_with_matching_hint",
+                "doc-000",
+                999,
+                Some(0),
+                false,
+            ),
+            (
+                "sequence_mismatch_without_hint",
+                "doc-001",
+                999,
+                None,
+                false,
+            ),
+            ("missing_key_with_hint", "doc-missing", 10, Some(0), false),
+            ("missing_key_without_hint", "doc-missing", 10, None, false),
+        ];
+
+        for &(case_name, key, seq, hint, expect_hit) in cases {
+            let result = page.get_with_inv_norm_hinted(key, seq, hint);
+            if expect_hit {
+                let (doc, inv, prevalidated) =
+                    result.unwrap_or_else(|| panic!("{page_label}/{case_name}: expected hit"));
+                assert_eq!(doc.document.key, key, "{page_label}/{case_name} key");
+                assert_eq!(doc.sequence, seq, "{page_label}/{case_name} seq");
+                assert!(prevalidated, "{page_label}/{case_name} prevalidated");
+                match (inv, expected_inv) {
+                    (Some(got), Some(exp)) => {
+                        assert!(
+                            (got - exp).abs() < 1e-12,
+                            "{page_label}/{case_name} inv_norm"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!("{page_label}/{case_name}: unexpected inv_norm presence"),
+                }
+            } else {
+                assert!(result.is_none(), "{page_label}/{case_name}: expected None");
+            }
+        }
+    }
+}

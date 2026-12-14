@@ -342,19 +342,24 @@ fn prepared_vector_query_computes_coordinates_eagerly_and_rotates_lazily() {
 async fn active_prepared_query_validates_scope_and_metadata() {
     let dim = 12;
     let query = synthetic_vector(7, dim);
-    assert!(active_prepared_query(Metric::Cosine, dim, dim).is_none());
+    let different = synthetic_vector(8, dim);
+    assert!(active_prepared_query(Metric::Cosine, dim, &query).is_none());
 
     let prepared = Arc::new(PreparedVectorQuery::new(Metric::Cosine, dim, &query));
     with_prepared_vector_query(Arc::clone(&prepared), async {
-        let matched = active_prepared_query(Metric::Cosine, dim, dim).expect("exact match");
+        let matched = active_prepared_query(Metric::Cosine, dim, &query).expect("exact match");
         assert!(Arc::ptr_eq(&matched, &prepared));
-        assert!(active_prepared_query(Metric::Euclidean, dim, dim).is_none());
-        assert!(active_prepared_query(Metric::Cosine, dim + 4, dim).is_none());
-        assert!(active_prepared_query(Metric::Cosine, dim, dim - 1).is_none());
+        let alias_matched =
+            active_prepared_query(Metric::Cosine, dim, prepared.vector()).expect("alias match");
+        assert!(Arc::ptr_eq(&alias_matched, &prepared));
+        assert!(active_prepared_query(Metric::Euclidean, dim, &query).is_none());
+        assert!(active_prepared_query(Metric::Cosine, dim + 4, &query).is_none());
+        assert!(active_prepared_query(Metric::Cosine, dim, &query[..dim - 1]).is_none());
+        assert!(active_prepared_query(Metric::Cosine, dim, &different).is_none());
     })
     .await;
 
-    assert!(active_prepared_query(Metric::Cosine, dim, dim).is_none());
+    assert!(active_prepared_query(Metric::Cosine, dim, &query).is_none());
 }
 
 #[tokio::test]
@@ -1603,5 +1608,193 @@ fn prepared_vector_query_caches_f32_unit_coordinates_and_norm_state() {
     let euclid = PreparedVectorQuery::new(Metric::Euclidean, 3, &[1.5, -2.0, 4.0]);
     assert!(euclid.is_valid_query());
     assert!(euclid.query_norm().is_none());
+    assert_eq!(euclid.inv_query_norm(), 1.0);
     assert_eq!(euclid.coordinates_f32().unwrap(), &[1.5, -2.0, 4.0]);
+}
+
+#[tokio::test]
+async fn prevalidated_inv_norm_for_requires_valid_matching_pointer_alias_and_preserves_errors() {
+    let cosine_vec = vec![3.0_f32, 4.0, 0.0, 0.0];
+    let cosine_schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let cosine_prepared = Arc::new(PreparedVectorQuery::new(Metric::Cosine, 4, &cosine_vec));
+    let expected_inv_norm = 1.0 / crate::vector_l2_norm(&cosine_vec);
+    assert_eq!(
+        cosine_prepared.inv_query_norm().to_bits(),
+        expected_inv_norm.to_bits()
+    );
+    assert_eq!(
+        cosine_prepared
+            .prevalidated_inv_norm_for(&cosine_schema, cosine_prepared.vector())
+            .map(f64::to_bits),
+        Some(expected_inv_norm.to_bits())
+    );
+    // Identical float contents in a separate allocation must NOT pointer-match.
+    assert!(
+        cosine_prepared
+            .prevalidated_inv_norm_for(&cosine_schema, &cosine_vec)
+            .is_none()
+    );
+    let cloned_cosine = cosine_prepared.vector().to_vec();
+    assert!(
+        cosine_prepared
+            .prevalidated_inv_norm_for(&cosine_schema, &cloned_cosine)
+            .is_none()
+    );
+
+    let euclid_vec = vec![1.5_f32, -2.0, 4.0, 0.5];
+    let euclid_schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Euclidean,
+    };
+    let euclid_prepared = Arc::new(PreparedVectorQuery::new(Metric::Euclidean, 4, &euclid_vec));
+    assert_eq!(euclid_prepared.inv_query_norm(), 1.0);
+    assert_eq!(
+        euclid_prepared.prevalidated_inv_norm_for(&euclid_schema, euclid_prepared.vector()),
+        Some(1.0)
+    );
+    assert!(
+        euclid_prepared
+            .prevalidated_inv_norm_for(&euclid_schema, &euclid_vec)
+            .is_none()
+    );
+
+    // Schema mismatch or invalid schema must reject fast path.
+    assert!(
+        cosine_prepared
+            .prevalidated_inv_norm_for(&euclid_schema, cosine_prepared.vector())
+            .is_none()
+    );
+    let wrong_version_schema = IndexSchema {
+        version: FORMAT_VERSION + 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    assert!(
+        cosine_prepared
+            .prevalidated_inv_norm_for(&wrong_version_schema, cosine_prepared.vector())
+            .is_none()
+    );
+    let wrong_dim_schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+    assert!(
+        cosine_prepared
+            .prevalidated_inv_norm_for(&wrong_dim_schema, cosine_prepared.vector())
+            .is_none()
+    );
+
+    let docs = BTreeMap::from([
+        (
+            "d1".into(),
+            make_doc("d1".into(), vec![3.0, 4.0, 0.0, 0.0], 1),
+        ),
+        (
+            "d2".into(),
+            make_doc("d2".into(), vec![0.0, 1.0, 2.0, 3.0], 2),
+        ),
+    ]);
+    let invalid_filter = s3v_filter::Filter::And { filters: vec![] };
+
+    // Scoped pointer-matched query still rejects invalid top_k and invalid filter.
+    with_prepared_vector_query(Arc::clone(&cosine_prepared), async {
+        let unscoped_hits =
+            crate::exact_search(&cosine_schema, &docs, &cosine_vec, 2, None).unwrap();
+        let scoped_hits =
+            crate::exact_search(&cosine_schema, &docs, cosine_prepared.vector(), 2, None).unwrap();
+        assert_hits_bit_identical(&scoped_hits, &unscoped_hits);
+
+        let inv_top_k_zero =
+            crate::prepare_query_ranking(&cosine_schema, cosine_prepared.vector(), 0, None)
+                .unwrap_err();
+        assert!(matches!(inv_top_k_zero, Error::Invalid(ref m) if m == "top_k must be 1..=100"));
+
+        let inv_top_k_high = crate::exact_search(
+            &cosine_schema,
+            &docs,
+            cosine_prepared.vector(),
+            crate::MAX_TOP_K + 1,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(inv_top_k_high, Error::Invalid(ref m) if m == "top_k must be 1..=100"));
+
+        let inv_filter_err = crate::exact_search(
+            &cosine_schema,
+            &docs,
+            cosine_prepared.vector(),
+            1,
+            Some(&invalid_filter),
+        )
+        .unwrap_err();
+        assert!(matches!(inv_filter_err, Error::Invalid(_)));
+    })
+    .await;
+
+    // Invalid PreparedVectorQuery instances must return None and still fail prepare_query_ranking / exact_search
+    // with invalid-vector error precedence (before top_k or filter errors).
+    let invalid_cases = [
+        ("nan", Metric::Cosine, 4, vec![f32::NAN, 1.0, 0.0, 0.0]),
+        (
+            "inf",
+            Metric::Euclidean,
+            4,
+            vec![f32::INFINITY, 1.0, 0.0, 0.0],
+        ),
+        ("zero_cosine", Metric::Cosine, 4, vec![0.0, 0.0, 0.0, 0.0]),
+        ("dim_mismatch", Metric::Cosine, 4, vec![1.0, 0.0]),
+    ];
+    for (label, metric, dim, vec_data) in invalid_cases {
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric,
+        };
+        let invalid_prepared = Arc::new(PreparedVectorQuery::new(metric, dim, &vec_data));
+        assert!(
+            !invalid_prepared.is_valid_query(),
+            "{label}: expected invalid PreparedVectorQuery"
+        );
+        assert!(
+            invalid_prepared
+                .prevalidated_inv_norm_for(&schema, invalid_prepared.vector())
+                .is_none(),
+            "{label}: expected None from prevalidated_inv_norm_for"
+        );
+
+        let expected_err = crate::prepare_query_ranking(
+            &schema,
+            invalid_prepared.vector(),
+            0,
+            Some(&invalid_filter),
+        )
+        .unwrap_err()
+        .to_string();
+        with_prepared_vector_query(Arc::clone(&invalid_prepared), async {
+            let ranking_err = crate::prepare_query_ranking(
+                &schema,
+                invalid_prepared.vector(),
+                0,
+                Some(&invalid_filter),
+            )
+            .unwrap_err();
+            assert_eq!(
+                ranking_err.to_string(),
+                expected_err,
+                "{label} ranking precedence"
+            );
+
+            let search_err =
+                crate::exact_search(&schema, &docs, invalid_prepared.vector(), 1, None)
+                    .unwrap_err();
+            assert_eq!(search_err.to_string(), expected_err, "{label} exact_search");
+        })
+        .await;
+    }
 }

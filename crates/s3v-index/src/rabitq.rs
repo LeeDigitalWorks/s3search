@@ -743,16 +743,13 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
     pub fn ip_range(&self, code_words: &[u64], start_plane: usize, end_plane: usize) -> u32 {
         let words = self.words.min(MAX_WORDS);
         let code_words = &code_words[..words];
-        let mut ip = 0_u32;
-        for (p, plane) in self.planes[start_plane..end_plane].iter().enumerate() {
-            let plane = &plane[..words];
-            let mut s = 0_u32;
-            for (&w, &pw) in code_words.iter().zip(plane) {
-                s += (w & pw).count_ones();
-            }
-            ip += s << (start_plane + p);
+        let planes = &self.planes[start_plane..end_plane];
+        match planes.len() {
+            0 => 0,
+            2 => ip_range_fused::<2>(code_words, planes, start_plane),
+            4 => ip_range_fused::<4>(code_words, planes, start_plane),
+            _ => ip_range_generic(code_words, planes, start_plane),
         }
-        ip
     }
 
     /// Evaluates bit-planes `start_plane..end_plane` across 4 rows simultaneously.
@@ -771,26 +768,13 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         let c1 = &c1[..words];
         let c2 = &c2[..words];
         let c3 = &c3[..words];
-        let mut ip0 = 0_u32;
-        let mut ip1 = 0_u32;
-        let mut ip2 = 0_u32;
-        let mut ip3 = 0_u32;
-        for (p, plane) in self.planes[start_plane..end_plane].iter().enumerate() {
-            let plane = &plane[..words];
-            let (mut s0, mut s1, mut s2, mut s3) = (0_u32, 0_u32, 0_u32, 0_u32);
-            for ((((&w0, &w1), &w2), &w3), &pw) in c0.iter().zip(c1).zip(c2).zip(c3).zip(plane) {
-                s0 += (w0 & pw).count_ones();
-                s1 += (w1 & pw).count_ones();
-                s2 += (w2 & pw).count_ones();
-                s3 += (w3 & pw).count_ones();
-            }
-            let shift = start_plane + p;
-            ip0 += s0 << shift;
-            ip1 += s1 << shift;
-            ip2 += s2 << shift;
-            ip3 += s3 << shift;
+        let planes = &self.planes[start_plane..end_plane];
+        match planes.len() {
+            0 => [0; 4],
+            2 => ip_range_4_fused::<2>(c0, c1, c2, c3, planes, start_plane),
+            4 => ip_range_4_fused::<4>(c0, c1, c2, c3, planes, start_plane),
+            _ => ip_range_4_generic(c0, c1, c2, c3, planes, start_plane),
         }
-        [ip0, ip1, ip2, ip3]
     }
 
     /// Approximates `<s, q_rot>` for one row using precomputed `row_popcnt` and `u64` words.
@@ -895,6 +879,204 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         let plane_scale = f64::from((1_u32 << EX_BITS) - 1);
         self.c0 * plane_scale + self.two_v_min * f64::from(wpop) + self.two_delta * f64::from(ip)
     }
+}
+
+#[inline(always)]
+fn accum_popcnt_u64_8(acc: &mut [u64; 8], w: &[u64; 8], pw: &[u64; 8]) {
+    for lane in 0..8 {
+        acc[lane] += u64::from((w[lane] & pw[lane]).count_ones());
+    }
+}
+
+#[inline(always)]
+fn accum_popcnt_4x8(
+    acc: &mut [[u64; 8]; 4],
+    w0: &[u64; 8],
+    w1: &[u64; 8],
+    w2: &[u64; 8],
+    w3: &[u64; 8],
+    pw: &[u64; 8],
+) {
+    accum_popcnt_u64_8(&mut acc[0], w0, pw);
+    accum_popcnt_u64_8(&mut acc[1], w1, pw);
+    accum_popcnt_u64_8(&mut acc[2], w2, pw);
+    accum_popcnt_u64_8(&mut acc[3], w3, pw);
+}
+
+#[inline(always)]
+fn hsum_u64_8(acc: [u64; 8]) -> u64 {
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
+#[inline(always)]
+fn ip_range_fused<const P: usize>(
+    code_words: &[u64],
+    planes: &[[u64; MAX_WORDS]],
+    start_plane: usize,
+) -> u32 {
+    let words = code_words.len();
+    let (cw_chunks, cw_rem) = code_words.as_chunks::<8>();
+    let n_chunks = cw_chunks.len();
+    let rem_len = cw_rem.len();
+    let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
+    let p_chunks: [&[[u64; 8]]; P] =
+        core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().0[..n_chunks]);
+    let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().1[..rem_len]);
+
+    let mut acc = [[0_u64; 8]; P];
+    for (idx, w) in cw_chunks.iter().enumerate() {
+        for (plane_acc, plane_chunks) in acc.iter_mut().zip(&p_chunks) {
+            accum_popcnt_u64_8(plane_acc, w, &plane_chunks[idx]);
+        }
+    }
+
+    let mut totals: [u64; P] = core::array::from_fn(|k| hsum_u64_8(acc[k]));
+    for (idx, &w) in cw_rem.iter().enumerate() {
+        for (total, plane_rem) in totals.iter_mut().zip(&p_rem) {
+            *total += u64::from((w & plane_rem[idx]).count_ones());
+        }
+    }
+
+    let mut ip = 0_u32;
+    for (k, &s) in totals.iter().enumerate() {
+        ip += (s as u32) << (start_plane + k);
+    }
+    ip
+}
+
+#[inline(always)]
+fn ip_range_generic(code_words: &[u64], planes: &[[u64; MAX_WORDS]], start_plane: usize) -> u32 {
+    let words = code_words.len();
+    let (cw_chunks, cw_rem) = code_words.as_chunks::<8>();
+    let mut ip = 0_u32;
+    for (p, plane) in planes.iter().enumerate() {
+        let plane = &plane[..words];
+        let (p_chunks, p_rem) = plane.as_chunks::<8>();
+        let mut acc = [0_u64; 8];
+        for (w, pw) in cw_chunks.iter().zip(p_chunks) {
+            accum_popcnt_u64_8(&mut acc, w, pw);
+        }
+        let mut s = hsum_u64_8(acc);
+        for (&w, &pw) in cw_rem.iter().zip(p_rem) {
+            s += u64::from((w & pw).count_ones());
+        }
+        ip += (s as u32) << (start_plane + p);
+    }
+    ip
+}
+
+#[inline(always)]
+fn ip_range_4_fused<const P: usize>(
+    c0: &[u64],
+    c1: &[u64],
+    c2: &[u64],
+    c3: &[u64],
+    planes: &[[u64; MAX_WORDS]],
+    start_plane: usize,
+) -> [u32; 4] {
+    let words = c0.len();
+    let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
+    let (c1_chunks, c1_rem) = c1.as_chunks::<8>();
+    let (c2_chunks, c2_rem) = c2.as_chunks::<8>();
+    let (c3_chunks, c3_rem) = c3.as_chunks::<8>();
+    let n_chunks = c0_chunks.len();
+    let rem_len = c0_rem.len();
+
+    let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
+    let p_chunks: [&[[u64; 8]]; P] =
+        core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().0[..n_chunks]);
+    let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().1[..rem_len]);
+
+    let mut acc = [[[0_u64; 8]; 4]; P];
+    for (idx, (((w0, w1), w2), w3)) in c0_chunks
+        .iter()
+        .zip(c1_chunks)
+        .zip(c2_chunks)
+        .zip(c3_chunks)
+        .enumerate()
+    {
+        for (plane_acc, plane_chunks) in acc.iter_mut().zip(&p_chunks) {
+            accum_popcnt_4x8(plane_acc, w0, w1, w2, w3, &plane_chunks[idx]);
+        }
+    }
+
+    let mut totals = [[0_u64; 4]; P];
+    for (plane_totals, plane_acc) in totals.iter_mut().zip(&acc) {
+        for (total, row_acc) in plane_totals.iter_mut().zip(plane_acc) {
+            *total = hsum_u64_8(*row_acc);
+        }
+    }
+
+    for (idx, (((&w0, &w1), &w2), &w3)) in c0_rem
+        .iter()
+        .zip(c1_rem)
+        .zip(c2_rem)
+        .zip(c3_rem)
+        .enumerate()
+    {
+        for (plane_totals, plane_rem) in totals.iter_mut().zip(&p_rem) {
+            let pw = plane_rem[idx];
+            plane_totals[0] += u64::from((w0 & pw).count_ones());
+            plane_totals[1] += u64::from((w1 & pw).count_ones());
+            plane_totals[2] += u64::from((w2 & pw).count_ones());
+            plane_totals[3] += u64::from((w3 & pw).count_ones());
+        }
+    }
+
+    let mut ips = [0_u32; 4];
+    for (k, plane_totals) in totals.iter().enumerate() {
+        let shift = start_plane + k;
+        for (ip, &total) in ips.iter_mut().zip(plane_totals) {
+            *ip += (total as u32) << shift;
+        }
+    }
+    ips
+}
+
+#[inline(always)]
+fn ip_range_4_generic(
+    c0: &[u64],
+    c1: &[u64],
+    c2: &[u64],
+    c3: &[u64],
+    planes: &[[u64; MAX_WORDS]],
+    start_plane: usize,
+) -> [u32; 4] {
+    let words = c0.len();
+    let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
+    let (c1_chunks, c1_rem) = c1.as_chunks::<8>();
+    let (c2_chunks, c2_rem) = c2.as_chunks::<8>();
+    let (c3_chunks, c3_rem) = c3.as_chunks::<8>();
+    let mut ips = [0_u32; 4];
+    for (p, plane) in planes.iter().enumerate() {
+        let plane = &plane[..words];
+        let (p_chunks, p_rem) = plane.as_chunks::<8>();
+        let mut acc = [[0_u64; 8]; 4];
+        for ((((w0, w1), w2), w3), pw) in c0_chunks
+            .iter()
+            .zip(c1_chunks)
+            .zip(c2_chunks)
+            .zip(c3_chunks)
+            .zip(p_chunks)
+        {
+            accum_popcnt_4x8(&mut acc, w0, w1, w2, w3, pw);
+        }
+        let s: [u64; 4] = core::array::from_fn(|r| hsum_u64_8(acc[r]));
+        let mut rem_s = s;
+        for ((((&w0, &w1), &w2), &w3), &pw) in
+            c0_rem.iter().zip(c1_rem).zip(c2_rem).zip(c3_rem).zip(p_rem)
+        {
+            rem_s[0] += u64::from((w0 & pw).count_ones());
+            rem_s[1] += u64::from((w1 & pw).count_ones());
+            rem_s[2] += u64::from((w2 & pw).count_ones());
+            rem_s[3] += u64::from((w3 & pw).count_ones());
+        }
+        let shift = start_plane + p;
+        for (ip, &row_sum) in ips.iter_mut().zip(&rem_s) {
+            *ip += (row_sum as u32) << shift;
+        }
+    }
+    ips
 }
 
 #[inline(always)]
@@ -1788,6 +1970,128 @@ mod tests {
                 const_bp5.sign_dot(&rows[0], popcnts[0]).to_bits()
             );
         }
+    }
+
+    fn scalar_ip_range_ref<const BITS: usize>(
+        planes: &[[u64; MAX_WORDS]; BITS],
+        words: usize,
+        code_words: &[u64],
+        start_plane: usize,
+        end_plane: usize,
+    ) -> u32 {
+        let mut ip = 0_u32;
+        for (p, plane) in planes[start_plane..end_plane].iter().enumerate() {
+            let mut s = 0_u32;
+            for (&w, &pw) in code_words[..words].iter().zip(&plane[..words]) {
+                for bit in 0..64 {
+                    s += (((w & pw) >> bit) & 1) as u32;
+                }
+            }
+            ip += s << (start_plane + p);
+        }
+        ip
+    }
+
+    fn check_ip_range_table_for_bits<const BITS: usize>(word_counts: &[usize]) {
+        for &words in word_counts {
+            assert!(
+                words <= MAX_WORDS,
+                "words={words} exceeds MAX_WORDS={MAX_WORDS}"
+            );
+            let dim = words * 64;
+            let values: Vec<f32> = (0..dim)
+                .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.125)
+                .collect();
+            let v_min = values.iter().copied().fold(f32::INFINITY, f32::min);
+            let v_max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+            let mut bp = BitPlaneTables::<BITS>::empty();
+            assert!(
+                bp.fill_f32_slice_with_range(&values, v_min, v_max),
+                "BITS={BITS} words={words}: fill_f32_slice_with_range failed"
+            );
+            assert_eq!(bp.words(), words);
+
+            // Include +2 extra trailing words to verify slices longer than `words` are accepted
+            // without reading past `words`.
+            let rows: [Vec<u64>; 4] = core::array::from_fn(|row| {
+                (0..words + 2)
+                    .map(|w_idx| {
+                        0x9E37_79B9_7F4A_7C15_u64
+                            .wrapping_mul((row * 193 + w_idx * 41 + BITS * 7 + 1) as u64)
+                            ^ (w_idx as u64).rotate_left(((row * 13 + w_idx) % 64) as u32)
+                    })
+                    .collect()
+            });
+
+            for start_plane in 0..=BITS {
+                for end_plane in start_plane..=BITS {
+                    let expected = [
+                        scalar_ip_range_ref(&bp.planes, words, &rows[0], start_plane, end_plane),
+                        scalar_ip_range_ref(&bp.planes, words, &rows[1], start_plane, end_plane),
+                        scalar_ip_range_ref(&bp.planes, words, &rows[2], start_plane, end_plane),
+                        scalar_ip_range_ref(&bp.planes, words, &rows[3], start_plane, end_plane),
+                    ];
+                    let got_4 = bp.ip_range_4(
+                        &rows[0],
+                        &rows[1],
+                        &rows[2],
+                        &rows[3],
+                        start_plane,
+                        end_plane,
+                    );
+                    assert_eq!(
+                        got_4, expected,
+                        "ip_range_4 mismatch BITS={BITS} words={words} range={start_plane}..{end_plane}"
+                    );
+                    for (r, &exp) in expected.iter().enumerate() {
+                        let got_1 = bp.ip_range(&rows[r], start_plane, end_plane);
+                        assert_eq!(
+                            got_1, exp,
+                            "ip_range mismatch BITS={BITS} words={words} row={r} range={start_plane}..{end_plane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ip_range_and_ip_range_4_match_scalar_reference_table() {
+        const WORD_COUNTS: &[usize] = &[1, 2, 4, 7, 8, 9, 12, 16, 24, 32, 64];
+        check_ip_range_table_for_bits::<2>(WORD_COUNTS);
+        check_ip_range_table_for_bits::<4>(WORD_COUNTS);
+        check_ip_range_table_for_bits::<8>(WORD_COUNTS);
+
+        // Empty table (`words == 0`) must evaluate any valid subrange to zero.
+        let empty = BitPlaneTables::<4>::empty();
+        assert_eq!(empty.ip_range(&[], 0, 4), 0);
+        assert_eq!(empty.ip_range_4(&[], &[], &[], &[], 0, 4), [0; 4]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn ip_range_panics_on_out_of_range_planes() {
+        let bp = BitPlaneTables::<4>::empty();
+        let _ = bp.ip_range(&[], 2, 5);
+    }
+
+    #[test]
+    #[should_panic]
+    fn ip_range_4_panics_on_inverted_planes() {
+        let bp = BitPlaneTables::<4>::empty();
+        let _ = bp.ip_range_4(&[], &[], &[], &[], 3, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn ip_range_4_panics_on_short_code_slice() {
+        let mut bp = BitPlaneTables::<4>::empty();
+        let values = vec![1.0_f32; 128];
+        assert!(bp.fill_f32_slice_with_range(&values, 0.0, 2.0));
+        let full = [0_u64; 2];
+        let short = [0_u64; 1];
+        let _ = bp.ip_range_4(&full, &full, &short, &full, 0, 0);
     }
 
     struct ScalarRef {

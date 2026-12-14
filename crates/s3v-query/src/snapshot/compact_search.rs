@@ -10,7 +10,7 @@ use super::{
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
 use std::{
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -781,6 +781,14 @@ impl CandidateKey {
     }
 
     #[inline]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
     pub(super) fn as_str(&self) -> &str {
         match self {
             Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)])
@@ -819,14 +827,20 @@ impl CandidateKey {
 impl Clone for CandidateKey {
     #[inline]
     fn clone(&self) -> Self {
-        Self::from_str(self.as_str())
+        match self {
+            Self::Inline { len, buf } => Self::Inline {
+                len: *len,
+                buf: *buf,
+            },
+            Self::Heap(s) => Self::Heap(s.clone()),
+        }
     }
 }
 
 impl PartialEq for CandidateKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -842,7 +856,7 @@ impl PartialOrd for CandidateKey {
 impl Ord for CandidateKey {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_str().cmp(other.as_str())
+        self.as_bytes().cmp(other.as_bytes())
     }
 }
 
@@ -865,17 +879,19 @@ impl CompactCandidate {
     }
 
     #[inline]
-    pub(super) fn from_cluster(cluster: Option<usize>) -> u16 {
+    pub(super) fn from_cluster(cluster: Option<usize>) -> Result<u16> {
         match cluster {
-            None => CLUSTER_NONE,
+            None => Ok(CLUSTER_NONE),
             Some(index) => {
-                let compact =
-                    u16::try_from(index).expect("compact candidate cluster index must fit in u16");
-                assert!(
-                    compact != CLUSTER_NONE,
-                    "compact candidate cluster index collides with CLUSTER_NONE"
-                );
-                compact
+                let compact = u16::try_from(index).map_err(|_| {
+                    Error::Corrupt("compact candidate cluster index exceeds u16 range".into())
+                })?;
+                if compact == CLUSTER_NONE {
+                    return Err(Error::Corrupt(
+                        "compact candidate cluster index collides with sentinel".into(),
+                    ));
+                }
+                Ok(compact)
             }
         }
     }
@@ -922,6 +938,183 @@ impl Ord for CompactCandidate {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HeapEntry {
+    distance: f64,
+    slot: u32,
+}
+
+pub(super) const COMPACT_HEAP_ENTRY_BYTES: usize = size_of::<HeapEntry>();
+
+#[cold]
+#[inline(never)]
+fn cmp_candidates_slow(a: &CompactCandidate, b: &CompactCandidate) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+#[derive(Default)]
+pub(super) struct CompactCandidateHeap {
+    heap: Vec<HeapEntry>,
+    slots: Vec<CompactCandidate>,
+}
+
+impl CompactCandidateHeap {
+    #[inline]
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            heap: Vec::with_capacity(capacity),
+            slots: Vec::with_capacity(capacity),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.heap.len()
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn peek_distance(&self) -> Option<f64> {
+        self.heap.first().map(|entry| entry.distance)
+    }
+
+    #[inline]
+    pub(super) fn peek(&self) -> Option<&CompactCandidate> {
+        self.heap
+            .first()
+            .map(|entry| &self.slots[entry.slot as usize])
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn clear(&mut self) {
+        self.heap.clear();
+        self.slots.clear();
+    }
+
+    #[inline]
+    pub(super) fn into_vec(self) -> Vec<CompactCandidate> {
+        self.slots
+    }
+
+    #[inline]
+    fn entry_gt(&self, a: HeapEntry, b: HeapEntry) -> bool {
+        if a.distance > b.distance {
+            return true;
+        }
+        if a.distance < b.distance {
+            return false;
+        }
+        cmp_candidates_slow(&self.slots[a.slot as usize], &self.slots[b.slot as usize]).is_gt()
+    }
+
+    #[inline]
+    pub(super) fn push_or_replace(&mut self, limit: usize, candidate: CompactCandidate) -> bool {
+        if limit == 0 {
+            return false;
+        }
+        if self.heap.len() < limit {
+            let slot = u32::try_from(self.slots.len())
+                .expect("compact candidate heap slot index must fit in u32");
+            let distance = candidate.distance;
+            self.slots.push(candidate);
+            let idx = self.heap.len();
+            self.heap.push(HeapEntry { distance, slot });
+            self.sift_up(idx);
+            return true;
+        }
+        let root = self.heap[0];
+        let beats = if candidate.distance < root.distance {
+            true
+        } else if candidate.distance > root.distance {
+            false
+        } else {
+            cmp_candidates_slow(&candidate, &self.slots[root.slot as usize]).is_lt()
+        };
+        if !beats {
+            return false;
+        }
+        self.heap[0].distance = candidate.distance;
+        self.slots[root.slot as usize] = candidate;
+        self.sift_down(0);
+        true
+    }
+
+    #[inline]
+    pub(super) fn replace_worst_fields(
+        &mut self,
+        distance: f64,
+        key: &str,
+        cluster_row: u32,
+        ordinal: u16,
+        cluster: u16,
+        sequence: u64,
+    ) {
+        debug_assert!(!self.heap.is_empty());
+        let root_slot = self.heap[0].slot as usize;
+        let worst = &mut self.slots[root_slot];
+        worst.distance = distance;
+        worst.key.assign(key);
+        worst.cluster_row = cluster_row;
+        worst.ordinal = ordinal;
+        worst.cluster = cluster;
+        worst.sequence = sequence;
+        self.heap[0].distance = distance;
+        self.sift_down(0);
+    }
+
+    fn sift_up(&mut self, mut idx: usize) {
+        let entry = self.heap[idx];
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            let parent_entry = self.heap[parent];
+            if self.entry_gt(entry, parent_entry) {
+                self.heap[idx] = parent_entry;
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        self.heap[idx] = entry;
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let len = self.heap.len();
+        if len <= 1 {
+            return;
+        }
+        let entry = self.heap[idx];
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut child = left;
+            let mut child_entry = self.heap[left];
+            if right < len {
+                let right_entry = self.heap[right];
+                if self.entry_gt(right_entry, child_entry) {
+                    child = right;
+                    child_entry = right_entry;
+                }
+            }
+            if self.entry_gt(child_entry, entry) {
+                self.heap[idx] = child_entry;
+                idx = child;
+            } else {
+                break;
+            }
+        }
+        self.heap[idx] = entry;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn search_compact_pages(
@@ -962,18 +1155,15 @@ pub async fn search_compact_pages(
     .await
 }
 
-type RankedCluster<'a> = (usize, &'a s3v_index::centroid_blocks::Cluster, f64);
+type RankedCluster = (usize, f64);
 
-fn cmp_ranked_cluster(a: &RankedCluster<'_>, b: &RankedCluster<'_>) -> std::cmp::Ordering {
-    a.2.to_bits()
-        .cmp(&b.2.to_bits())
+fn cmp_ranked_cluster(a: &RankedCluster, b: &RankedCluster) -> std::cmp::Ordering {
+    a.1.to_bits()
+        .cmp(&b.1.to_bits())
         .then_with(|| a.0.cmp(&b.0))
 }
 
-fn prepare_ranked_clusters(
-    ranked: &mut [RankedCluster<'_>],
-    partial_probes: Option<usize>,
-) -> usize {
+fn prepare_ranked_clusters(ranked: &mut [RankedCluster], partial_probes: Option<usize>) -> usize {
     if let Some(k) = partial_probes.filter(|&k| k > 0 && k < ranked.len()) {
         ranked.select_nth_unstable_by(k - 1, cmp_ranked_cluster);
         ranked[..k].sort_by(cmp_ranked_cluster);
@@ -1063,6 +1253,12 @@ pub(super) struct CompactWaveScratch {
     wave_nonempty: Vec<usize>,
     targets: Vec<SelectedClusterTarget>,
     scored_batches: Vec<ScoredBatchItem>,
+    ranked: Vec<(usize, f64)>,
+    cluster_batch_pairs: Vec<(usize, usize, usize)>,
+    batch_ranges: Vec<std::ops::Range<usize>>,
+    batch_items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)>,
+    misses: Vec<(ObjectRef, usize)>,
+    nonempty: Vec<bool>,
     cluster_scratch_untouched: bool,
 }
 
@@ -1094,6 +1290,12 @@ impl CompactWaveScratch {
             wave_nonempty: Vec::new(),
             targets: Vec::new(),
             scored_batches: Vec::new(),
+            ranked: Vec::new(),
+            cluster_batch_pairs: Vec::new(),
+            batch_ranges: Vec::new(),
+            batch_items: Vec::new(),
+            misses: Vec::new(),
+            nonempty: Vec::new(),
             cluster_scratch_untouched: uses_tables,
         }
     }
@@ -1117,6 +1319,12 @@ impl CompactWaveScratch {
         self.wave_nonempty.clear();
         self.targets.clear();
         self.scored_batches.clear();
+        self.ranked.clear();
+        self.cluster_batch_pairs.clear();
+        self.batch_ranges.clear();
+        self.batch_items.clear();
+        self.misses.clear();
+        self.nonempty.clear();
         if !Self::uses_tables(encoding, enable_tables) && self.cluster_scratch_untouched {
             self.cluster_scratch =
                 s3v_index::compact_candidates::ClusterScoringScratch::with_capacity(
@@ -1126,15 +1334,32 @@ impl CompactWaveScratch {
         }
     }
 
-    pub(super) fn clear_for_pool(&mut self, max_f32_cap: usize, max_targets_cap: usize) -> bool {
+    pub(super) fn clear_for_pool(
+        &mut self,
+        max_f32_cap: usize,
+        max_targets_cap: usize,
+        max_ranked_cap: usize,
+    ) -> bool {
         self.wave_nonempty.clear();
         self.targets.clear();
         self.scored_batches.clear();
         self.scoring.f32_buf.clear();
+        self.ranked.clear();
+        self.cluster_batch_pairs.clear();
+        self.batch_ranges.clear();
+        self.batch_items.clear();
+        self.misses.clear();
+        self.nonempty.clear();
         self.scoring.f32_buf.capacity() <= max_f32_cap
             && self.targets.capacity() <= max_targets_cap
             && self.scored_batches.capacity() <= max_targets_cap
             && self.wave_nonempty.capacity() <= max_targets_cap
+            && self.cluster_batch_pairs.capacity() <= max_targets_cap
+            && self.batch_ranges.capacity() <= max_targets_cap
+            && self.batch_items.capacity() <= max_targets_cap
+            && self.misses.capacity() <= max_targets_cap
+            && self.ranked.capacity() <= max_ranked_cap
+            && self.nonempty.capacity() <= max_ranked_cap
     }
 
     #[cfg(test)]
@@ -1180,6 +1405,74 @@ impl CompactWaveScratch {
     #[cfg(test)]
     pub(super) fn reserve_wave_nonempty_for_test(&mut self, additional: usize) {
         self.wave_nonempty.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn ranked_capacity(&self) -> usize {
+        self.ranked.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cluster_batch_pairs_capacity(&self) -> usize {
+        self.cluster_batch_pairs.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn batch_ranges_capacity(&self) -> usize {
+        self.batch_ranges.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn batch_items_capacity(&self) -> usize {
+        self.batch_items.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn misses_capacity(&self) -> usize {
+        self.misses.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn nonempty_capacity(&self) -> usize {
+        self.nonempty.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_ranked_for_test(&mut self, additional: usize) {
+        self.ranked.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_cluster_batch_pairs_for_test(&mut self, additional: usize) {
+        self.cluster_batch_pairs.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_batch_ranges_for_test(&mut self, additional: usize) {
+        self.batch_ranges.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_batch_items_for_test(&mut self, additional: usize) {
+        self.batch_items.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_misses_for_test(&mut self, additional: usize) {
+        self.misses.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_nonempty_for_test(&mut self, additional: usize) {
+        self.nonempty.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_dummy_batch_item_for_test(
+        &mut self,
+        batch: Arc<dyn ProtectedCandidateBatch>,
+    ) {
+        self.batch_items.push((0, batch));
     }
 
     #[cfg(test)]
@@ -1267,7 +1560,7 @@ fn candidate_beats_worst(worst: &CompactCandidate, distance: f64, key: &str) -> 
     if distance == worst.distance
         && distance
             .total_cmp(&worst.distance)
-            .then_with(|| key.cmp(worst.key.as_str()))
+            .then_with(|| key.as_bytes().cmp(worst.key.as_bytes()))
             .is_ge()
     {
         return false;
@@ -1342,7 +1635,7 @@ fn score_compact_frame(
             "compact candidate page count exceeds ordinal range".into(),
         ));
     }
-    let target_cluster = CompactCandidate::from_cluster(target.local.then_some(target.index));
+    let target_cluster = CompactCandidate::from_cluster(target.local.then_some(target.index))?;
     frame.score_threshold_with_cluster_scorer(
         scorer,
         target.center.as_deref(),
@@ -1361,20 +1654,22 @@ fn score_compact_frame(
             );
             let compact_ordinal = ordinal as u16;
             if candidates_in.values.len() < ctx.limit {
-                candidates_in.values.push(CompactCandidate {
-                    distance,
-                    key: CandidateKey::from_str(key),
-                    cluster_row,
-                    ordinal: compact_ordinal,
-                    cluster: target_cluster,
-                    sequence,
-                });
+                candidates_in.values.push_or_replace(
+                    ctx.limit,
+                    CompactCandidate {
+                        distance,
+                        key: CandidateKey::from_str(key),
+                        cluster_row,
+                        ordinal: compact_ordinal,
+                        cluster: target_cluster,
+                        sequence,
+                    },
+                );
                 if candidates_in.values.len() == ctx.limit {
                     *cutoff_ref = candidates_in
                         .values
-                        .peek()
-                        .expect("non-empty heap")
-                        .distance;
+                        .peek_distance()
+                        .expect("non-empty heap");
                 }
                 return;
             }
@@ -1384,19 +1679,18 @@ fn score_compact_frame(
             if !candidate_beats_worst(worst, distance, key) {
                 return;
             }
-            let mut worst = candidates_in.values.peek_mut().expect("non-empty heap");
-            worst.distance = distance;
-            worst.key.assign(key);
-            worst.cluster_row = cluster_row;
-            worst.ordinal = compact_ordinal;
-            worst.cluster = target_cluster;
-            worst.sequence = sequence;
-            drop(worst);
+            candidates_in.values.replace_worst_fields(
+                distance,
+                key,
+                cluster_row,
+                compact_ordinal,
+                target_cluster,
+                sequence,
+            );
             *cutoff_ref = candidates_in
                 .values
-                .peek()
-                .expect("non-empty heap")
-                .distance;
+                .peek_distance()
+                .expect("non-empty heap");
         },
     )
 }
@@ -1429,11 +1723,7 @@ pub(super) async fn search_compact_pages_timed(
             .count(),
         None => overlay.records.len(),
     };
-    let prepared = active_prepared_query(
-        key.schema.metric,
-        key.schema.dimension,
-        request.vector.len(),
-    );
+    let prepared = active_prepared_query(key.schema.metric, key.schema.dimension, request.vector);
     let vector: Arc<[f32]> = prepared.as_deref().map_or_else(
         || Arc::from(request.vector),
         PreparedVectorQuery::vector_arc,
@@ -1477,28 +1767,6 @@ pub(super) async fn search_compact_pages_timed(
         None
     };
     let use_precomputed_dists = cluster_distances.len() == clusters.len();
-    let mut ranked: Vec<(usize, &s3v_index::centroid_blocks::Cluster, f64)> =
-        if use_precomputed_dists {
-            clusters
-                .iter()
-                .copied()
-                .zip(cluster_distances.iter().copied())
-                .enumerate()
-                .map(|(orig_idx, (cluster, dist_sq))| (orig_idx, cluster, dist_sq))
-                .collect()
-        } else {
-            clusters
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(orig_idx, cluster)| {
-                    let dist_sq = squared_distance(&cluster.center, coordinates);
-                    (orig_idx, cluster, dist_sq)
-                })
-                .collect()
-        };
-    let partial_probes = request.filter.is_none().then_some(request.probes);
-    let mut sorted_prefix = prepare_ranked_clusters(&mut ranked, partial_probes);
     let max_candidates =
         compact_workspace::max_selected_candidates_for_budget(workspace, key.schema.dimension);
     let limit = rerank
@@ -1516,15 +1784,6 @@ pub(super) async fn search_compact_pages_timed(
     let mut candidates = workspace.candidates(limit)?;
     let mut colocated_reranks: BTreeMap<(usize, usize), bytes::Bytes> = BTreeMap::new();
     let mut bundle_wait = cache.posting_cpu_wait_budget;
-    let mut remaining = request.probes.min(ranked.len());
-    let mut next = 0;
-    let mut refs: Vec<&ObjectRef> = Vec::new();
-    let mut cluster_batch_pairs: Vec<(usize, usize, usize)> = Vec::new();
-    let mut batch_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
-    let mut batch_items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> = Vec::new();
-    let mut misses: Vec<(ObjectRef, usize)> = Vec::new();
-    let mut nonempty: Vec<bool> = Vec::new();
     let mut scoring_scratch_guard = PooledCompactWaveScratch {
         cache,
         scratch: Some(cache.checkout_compact_wave_scratch(
@@ -1538,85 +1797,138 @@ pub(super) async fn search_compact_pages_timed(
             vector.len(),
         )),
     };
-    while next < ranked.len()
+    let partial_probes = request.filter.is_none().then_some(request.probes);
+    let (total_ranked, mut sorted_prefix) = {
+        let ranked = &mut scoring_scratch_guard
+            .scratch
+            .as_mut()
+            .expect("compact scratch present")
+            .ranked;
+        ranked.clear();
+        ranked.reserve(clusters.len());
+        if use_precomputed_dists {
+            ranked.extend(cluster_distances.iter().copied().enumerate());
+        } else {
+            ranked.extend(
+                clusters
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(orig_idx, cluster)| {
+                        let dist_sq = squared_distance(&cluster.center, coordinates);
+                        (orig_idx, dist_sq)
+                    }),
+            );
+        }
+        let sorted_prefix = prepare_ranked_clusters(ranked, partial_probes);
+        (ranked.len(), sorted_prefix)
+    };
+    let mut remaining = request.probes.min(total_ranked);
+    let mut next = 0;
+    let mut refs: Vec<&ObjectRef> = Vec::new();
+    let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
+    while next < total_ranked
         && (remaining > 0 || candidates.values.len() + overlay_eligible < request.top_k)
     {
-        let end = (next + remaining.max(1)).min(ranked.len());
-        if end > sorted_prefix {
-            ranked[sorted_prefix..].sort_by(cmp_ranked_cluster);
-            sorted_prefix = ranked.len();
-        }
+        let end = (next + remaining.max(1)).min(total_ranked);
         let cursor = key.manifest.indexed_through;
         let wave_len = end - next;
-        refs.clear();
-        cluster_batch_pairs.clear();
-        if wave_len <= 32 {
-            for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
-                for (page_idx, reference) in cluster.pages.iter().enumerate() {
-                    let batch_idx = if let Some(pos) =
-                        refs.iter().position(|&existing| existing == reference)
-                    {
-                        pos
-                    } else {
-                        let pos = refs.len();
-                        refs.push(reference);
-                        pos
-                    };
-                    cluster_batch_pairs.push((batch_idx, index, page_idx));
-                }
-            }
-        } else {
-            positions.clear();
-            positions.reserve(wave_len);
-            for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
-                for (page_idx, reference) in cluster.pages.iter().enumerate() {
-                    let batch_idx = *positions.entry(reference).or_insert_with(|| {
-                        let pos = refs.len();
-                        refs.push(reference);
-                        pos
-                    });
-                    cluster_batch_pairs.push((batch_idx, index, page_idx));
-                }
-            }
-        }
-        cluster_batch_pairs.sort_unstable_by_key(|&(batch_idx, ranked_idx, page_idx)| {
-            (batch_idx, ranked_idx, page_idx)
-        });
-        batch_ranges.clear();
-        batch_ranges.resize(refs.len(), 0..0);
-        let mut pair_cursor = 0;
-        while pair_cursor < cluster_batch_pairs.len() {
-            let batch_idx = cluster_batch_pairs[pair_cursor].0;
-            let start = pair_cursor;
-            pair_cursor += 1;
-            while pair_cursor < cluster_batch_pairs.len()
-                && cluster_batch_pairs[pair_cursor].0 == batch_idx
-            {
-                pair_cursor += 1;
-            }
-            batch_ranges[batch_idx] = start..pair_cursor;
-        }
         let cache_candidates = cache.cache_packed_pages && cache.compact_candidates.budget > 0;
-        batch_items.clear();
-        batch_items.reserve(refs.len());
-        misses.clear();
-        for (batch_idx, &reference) in refs.iter().enumerate() {
-            if cache_candidates {
-                let page_key = CheckpointPageKeyRef {
-                    checkpoint: key,
-                    object: reference,
-                };
-                if let Some(cached) = cache.compact_candidates.get_ref(&page_key) {
-                    batch_items.push((batch_idx, Arc::clone(&cached.0)));
-                    continue;
+        let has_misses = {
+            let scratch = scoring_scratch_guard
+                .scratch
+                .as_mut()
+                .expect("compact scratch present");
+            if end > sorted_prefix {
+                scratch.ranked[sorted_prefix..].sort_by(cmp_ranked_cluster);
+                sorted_prefix = total_ranked;
+            }
+            refs.clear();
+            scratch.cluster_batch_pairs.clear();
+            if wave_len <= 32 {
+                for (index, &(orig_idx, _)) in
+                    scratch.ranked.iter().enumerate().take(end).skip(next)
+                {
+                    let cluster = clusters[orig_idx];
+                    for (page_idx, reference) in cluster.pages.iter().enumerate() {
+                        let batch_idx = if let Some(pos) =
+                            refs.iter().position(|&existing| existing == reference)
+                        {
+                            pos
+                        } else {
+                            let pos = refs.len();
+                            refs.push(reference);
+                            pos
+                        };
+                        scratch
+                            .cluster_batch_pairs
+                            .push((batch_idx, index, page_idx));
+                    }
+                }
+            } else {
+                positions.clear();
+                positions.reserve(wave_len);
+                for (index, &(orig_idx, _)) in
+                    scratch.ranked.iter().enumerate().take(end).skip(next)
+                {
+                    let cluster = clusters[orig_idx];
+                    for (page_idx, reference) in cluster.pages.iter().enumerate() {
+                        let batch_idx = *positions.entry(reference).or_insert_with(|| {
+                            let pos = refs.len();
+                            refs.push(reference);
+                            pos
+                        });
+                        scratch
+                            .cluster_batch_pairs
+                            .push((batch_idx, index, page_idx));
+                    }
                 }
             }
-            misses.push((reference.clone(), batch_idx));
-        }
+            scratch.cluster_batch_pairs.sort_unstable_by_key(
+                |&(batch_idx, ranked_idx, page_idx)| (batch_idx, ranked_idx, page_idx),
+            );
+            scratch.batch_ranges.clear();
+            scratch.batch_ranges.resize(refs.len(), 0..0);
+            let mut pair_cursor = 0;
+            while pair_cursor < scratch.cluster_batch_pairs.len() {
+                let batch_idx = scratch.cluster_batch_pairs[pair_cursor].0;
+                let start = pair_cursor;
+                pair_cursor += 1;
+                while pair_cursor < scratch.cluster_batch_pairs.len()
+                    && scratch.cluster_batch_pairs[pair_cursor].0 == batch_idx
+                {
+                    pair_cursor += 1;
+                }
+                scratch.batch_ranges[batch_idx] = start..pair_cursor;
+            }
+            scratch.batch_items.clear();
+            scratch.batch_items.reserve(refs.len());
+            scratch.misses.clear();
+            for (batch_idx, &reference) in refs.iter().enumerate() {
+                if cache_candidates {
+                    let page_key = CheckpointPageKeyRef {
+                        checkpoint: key,
+                        object: reference,
+                    };
+                    if let Some(cached) = cache.compact_candidates.get_ref(&page_key) {
+                        scratch.batch_items.push((batch_idx, Arc::clone(&cached.0)));
+                        continue;
+                    }
+                }
+                scratch.misses.push((reference.clone(), batch_idx));
+            }
+            !scratch.misses.is_empty()
+        };
 
-        if !misses.is_empty() {
+        if has_misses {
             let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
             let fetch_window = cache.centroid_read_window.max(1);
+            let scratch = scoring_scratch_guard
+                .scratch
+                .as_mut()
+                .expect("compact scratch present");
+            let misses = &mut scratch.misses;
+            let batch_items = &mut scratch.batch_items;
             let mut fetched = futures::stream::iter(misses.drain(..))
                 .map(|(reference, batch_idx)| async move {
                     let page_key = CheckpointPageKey {
@@ -1662,9 +1974,13 @@ pub(super) async fn search_compact_pages_timed(
             drop(fetch);
         }
 
-        nonempty.clear();
-        nonempty.resize(wave_len, false);
-        if !batch_items.is_empty() {
+        let has_batches = !scoring_scratch_guard
+            .scratch
+            .as_ref()
+            .expect("compact scratch present")
+            .batch_items
+            .is_empty();
+        if has_batches {
             let cpu_wait = if cache.centroid_scoring_cpu_wait.is_zero() {
                 MATERIALIZED_READ_CPU_WAIT
                     .try_with(|wait| *wait)
@@ -1682,87 +1998,102 @@ pub(super) async fn search_compact_pages_timed(
             )
             .await?;
             let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
-            let scoring_scratch = scoring_scratch_guard
-                .scratch
-                .as_mut()
-                .expect("compact scratch present before worker dispatch");
-            scoring_scratch.targets.clear();
-            scoring_scratch.targets.reserve(cluster_batch_pairs.len());
-            scoring_scratch.scored_batches.clear();
-            scoring_scratch.scored_batches.reserve(batch_items.len());
-            for (batch_idx, batch) in batch_items.drain(..) {
-                let can_omit_center = q_rot_f32.is_some() && batch.supports_prepared_rabitq();
-                let colocated_slice = batch.colocated_rerank_slice();
-                let start = scoring_scratch.targets.len();
-                for &(_, index, page_idx) in &cluster_batch_pairs[batch_ranges[batch_idx].clone()] {
-                    let (orig_idx, cluster, ranked_dist_sq) = ranked[index];
-                    let dist_sq = if use_precomputed_dists
-                        && (!ranked_dist_sq.is_finite() || ranked_dist_sq <= 1e-4)
+            {
+                let scoring_scratch = scoring_scratch_guard
+                    .scratch
+                    .as_mut()
+                    .expect("compact scratch present before worker dispatch");
+                scoring_scratch.targets.clear();
+                scoring_scratch
+                    .targets
+                    .reserve(scoring_scratch.cluster_batch_pairs.len());
+                scoring_scratch.scored_batches.clear();
+                scoring_scratch
+                    .scored_batches
+                    .reserve(scoring_scratch.batch_items.len());
+                for (batch_idx, batch) in scoring_scratch.batch_items.drain(..) {
+                    let can_omit_center = q_rot_f32.is_some() && batch.supports_prepared_rabitq();
+                    let colocated_slice = batch.colocated_rerank_slice();
+                    let start = scoring_scratch.targets.len();
+                    for &(_, index, page_idx) in &scoring_scratch.cluster_batch_pairs
+                        [scoring_scratch.batch_ranges[batch_idx].clone()]
                     {
-                        squared_distance(&cluster.center, coordinates)
-                    } else {
-                        ranked_dist_sq
-                    };
-                    let local = !cluster.rerank_pages.is_empty();
-                    let page_count = if local {
-                        cluster.rerank_pages.len()
-                    } else {
-                        checkpoint.page_count()
-                    };
-                    let page_row_offset = if local {
-                        cluster
-                            .posting_row_offsets
-                            .get(page_idx)
-                            .copied()
-                            .or_else(|| (cluster.pages.len() == 1).then_some(0))
-                    } else {
-                        None
-                    };
-                    if let Some(ref slice) = colocated_slice
-                        && local
-                    {
-                        let rerank_ordinal = if cluster.rerank_pages.len() == 1 {
-                            0
+                        let (orig_idx, ranked_dist_sq) = scoring_scratch.ranked[index];
+                        let cluster = clusters[orig_idx];
+                        let dist_sq = if use_precomputed_dists
+                            && (!ranked_dist_sq.is_finite() || ranked_dist_sq <= 1e-4)
+                        {
+                            squared_distance(&cluster.center, coordinates)
                         } else {
-                            page_idx
+                            ranked_dist_sq
                         };
-                        if rerank_ordinal < cluster.rerank_pages.len() {
-                            colocated_reranks
-                                .entry((index, rerank_ordinal))
-                                .or_insert_with(|| slice.clone());
+                        let local = !cluster.rerank_pages.is_empty();
+                        let page_count = if local {
+                            cluster.rerank_pages.len()
+                        } else {
+                            checkpoint.page_count()
+                        };
+                        let page_row_offset = if local {
+                            cluster
+                                .posting_row_offsets
+                                .get(page_idx)
+                                .copied()
+                                .or_else(|| (cluster.pages.len() == 1).then_some(0))
+                        } else {
+                            None
+                        };
+                        if let Some(ref slice) = colocated_slice
+                            && local
+                        {
+                            let rerank_ordinal = if cluster.rerank_pages.len() == 1 {
+                                0
+                            } else {
+                                page_idx
+                            };
+                            if rerank_ordinal < cluster.rerank_pages.len() {
+                                colocated_reranks
+                                    .entry((index, rerank_ordinal))
+                                    .or_insert_with(|| slice.clone());
+                            }
                         }
+                        let c_rot = cluster_rotations
+                            .get(orig_idx)
+                            .and_then(|rot| *rot)
+                            .map(Arc::clone);
+                        let center = if can_omit_center
+                            && c_rot.is_some()
+                            && dist_sq.is_finite()
+                            && cluster.center.len() == key.schema.dimension
+                        {
+                            ClusterCenter::None
+                        } else if let Some(shared) = cluster_centers.get(orig_idx) {
+                            ClusterCenter::Shared(Arc::clone(*shared))
+                        } else {
+                            ClusterCenter::Owned(cluster.center.clone())
+                        };
+                        scoring_scratch.targets.push(SelectedClusterTarget {
+                            index,
+                            member: orig_idx,
+                            center,
+                            c_rot,
+                            q_rel_norm_sq: dist_sq,
+                            local,
+                            page_count,
+                            page_row_offset,
+                        });
                     }
-                    let c_rot = cluster_rotations
-                        .get(orig_idx)
-                        .and_then(|rot| *rot)
-                        .map(Arc::clone);
-                    let center = if can_omit_center
-                        && c_rot.is_some()
-                        && dist_sq.is_finite()
-                        && cluster.center.len() == key.schema.dimension
-                    {
-                        ClusterCenter::None
-                    } else if let Some(shared) = cluster_centers.get(orig_idx) {
-                        ClusterCenter::Shared(Arc::clone(*shared))
-                    } else {
-                        ClusterCenter::Owned(cluster.center.clone())
-                    };
-                    scoring_scratch.targets.push(SelectedClusterTarget {
-                        index,
-                        member: orig_idx,
-                        center,
-                        c_rot,
-                        q_rel_norm_sq: dist_sq,
-                        local,
-                        page_count,
-                        page_row_offset,
+                    let end = scoring_scratch.targets.len();
+                    scoring_scratch.scored_batches.push(ScoredBatchItem {
+                        clusters: start..end,
+                        batch,
                     });
                 }
-                let end = scoring_scratch.targets.len();
-                scoring_scratch.scored_batches.push(ScoredBatchItem {
-                    clusters: start..end,
-                    batch,
-                });
+                // Clear host-only buffers before handing scratch to the blocking worker.
+                scoring_scratch.batch_items.clear();
+                scoring_scratch.misses.clear();
+                scoring_scratch.cluster_batch_pairs.clear();
+                scoring_scratch.batch_ranges.clear();
+                scoring_scratch.nonempty.clear();
             }
             let vector = vector.clone();
             let prevalidated_query_norm = prepared
@@ -1792,15 +2123,15 @@ pub(super) async fn search_compact_pages_timed(
                         targets,
                         scored_batches,
                         cluster_scratch_untouched,
+                        ..
                     } = &mut worker_scratch;
                     wave_nonempty.clear();
                     wave_nonempty.reserve(wave_len);
                     let mut cutoff = if candidates_in.values.len() == limit {
                         candidates_in
                             .values
-                            .peek()
+                            .peek_distance()
                             .expect("non-empty heap")
-                            .distance
                     } else {
                         f64::INFINITY
                     };
@@ -1905,7 +2236,7 @@ pub(super) async fn search_compact_pages_timed(
                     }
                     Ok(())
                 })();
-                // Release wave batch Arcs and target vectors before returning reusable capacity.
+                // Release batch Arcs and target vectors before returning reusable capacity.
                 worker_scratch.scored_batches.clear();
                 worker_scratch.targets.clear();
                 #[cfg(test)]
@@ -1937,52 +2268,61 @@ pub(super) async fn search_compact_pages_timed(
             let _ = worker.await;
             let (updated, updated_scratch) = worker_result??;
             candidates = updated;
-            for &index in &updated_scratch.wave_nonempty {
-                nonempty[index - next] = true;
-            }
             scoring_scratch_guard.scratch = Some(updated_scratch);
+            let scratch = scoring_scratch_guard
+                .scratch
+                .as_mut()
+                .expect("compact scratch present after worker return");
+            scratch.nonempty.clear();
+            scratch.nonempty.resize(wave_len, false);
+            for &index in &scratch.wave_nonempty {
+                scratch.nonempty[index - next] = true;
+            }
+            remaining = remaining.saturating_sub(
+                scratch
+                    .nonempty
+                    .iter()
+                    .filter(|&&eligible| eligible)
+                    .count(),
+            );
         }
-        remaining = remaining.saturating_sub(nonempty.iter().filter(|&&eligible| eligible).count());
         next = end;
     }
 
+    let (candidate_heap, candidate_reservation) = candidates.into_parts();
+    let mut candidate_vec = candidate_heap.into_vec();
     if request.filter.is_none()
         && let Ok((coordinator, slot)) =
             GLOBAL_RERANK_SLOT.try_with(|pair| (Arc::clone(&pair.0), pair.1))
     {
-        let mut all = std::mem::take(&mut candidates.values).into_vec();
-        let scores: Vec<(f64, u64, usize)> = all
+        let scores: Vec<(f64, u64, usize)> = candidate_vec
             .iter()
             .enumerate()
             .map(|(idx, candidate)| (candidate.distance, candidate.sequence, idx))
             .collect();
         let selection = coordinator.submit_and_wait(slot, encoding, scores).await;
-        match selection {
-            Some(mut keep) => {
-                keep.sort_unstable();
-                keep.dedup();
-                let mut keep_idx = 0usize;
-                let mut item_idx = 0usize;
-                all.retain(|_| {
-                    let idx = item_idx;
-                    item_idx += 1;
-                    if keep.get(keep_idx) == Some(&idx) {
-                        keep_idx += 1;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                candidates.values = BinaryHeap::from(all);
-            }
-            None => {
-                candidates.values = BinaryHeap::from(all);
-            }
+        if let Some(mut keep) = selection {
+            keep.sort_unstable();
+            keep.dedup();
+            let mut keep_idx = 0usize;
+            let mut item_idx = 0usize;
+            candidate_vec.retain(|_| {
+                let idx = item_idx;
+                item_idx += 1;
+                if keep.get(keep_idx) == Some(&idx) {
+                    keep_idx += 1;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 
-    if candidates.values.is_empty() {
-        drop(candidates);
+    if candidate_vec.is_empty() {
+        drop(candidate_vec);
+        drop(candidate_reservation);
+        drop(scoring_scratch_guard);
         if overlay.records.is_empty() {
             return Ok((Vec::new(), Arc::clone(&EMPTY_RECORDS)));
         }
@@ -2011,14 +2351,14 @@ pub(super) async fn search_compact_pages_timed(
         return Ok((hits, Arc::new(matched)));
     }
 
-    let selected_count = candidates.values.len();
+    let selected_count = candidate_vec.len();
     // Reserve a conservative bounded payload for every selected canonical record
     // before its full-precision page read, independently of the replay overlay.
     let _selected_records = workspace.select_records(selected_count, key.schema.dimension)?;
     #[cfg(test)]
     workspace.before_rerank_read_for_test().await;
-    let (candidates, _candidate_reservation) = candidates.into_parts();
-    let mut candidates = candidates.into_vec();
+    let _candidate_reservation = candidate_reservation;
+    let mut candidates = candidate_vec;
     let mut strictly_increasing = true;
     let mut prev_sequence = 0u64;
     for (idx, candidate) in candidates.iter().enumerate() {
@@ -2056,6 +2396,12 @@ pub(super) async fn search_compact_pages_timed(
     };
     let mut cache_misses: Vec<RerankCacheMiss> = Vec::new();
     let has_overlay_records = !overlay.records.is_empty();
+    let ranked_slice = scoring_scratch_guard
+        .scratch
+        .as_ref()
+        .expect("compact scratch present")
+        .ranked
+        .as_slice();
     let mut group_start = 0usize;
     for group in candidates.chunk_by(|a, b| (a.cluster, a.ordinal) == (b.cluster, b.ordinal)) {
         let group_end = group_start + group.len();
@@ -2063,7 +2409,7 @@ pub(super) async fn search_compact_pages_timed(
         let ordinal = first.ordinal as usize;
         let cluster = first.cluster();
         let local: Option<&ObjectRef> =
-            cluster.map(|cluster| &ranked[cluster].1.rerank_pages[ordinal]);
+            cluster.map(|cluster| &clusters[ranked_slice[cluster].0].rerank_pages[ordinal]);
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
             let rerank_object: &ObjectRef =
                 local.unwrap_or_else(|| checkpoint.page_identity(ordinal).object);
@@ -2073,10 +2419,11 @@ pub(super) async fn search_compact_pages_timed(
             };
             if let Some(cached) = cache.compact_rerank_pages.get_ref(&rerank_key) {
                 for candidate in group {
-                    let Some((record, inv_norm, prevalidated)) = cached
-                        .get_with_inv_norm(candidate.key.as_str())
-                        .filter(|(record, _, _)| record.sequence == candidate.sequence)
-                    else {
+                    let Some((record, inv_norm, prevalidated)) = cached.get_with_inv_norm_hinted(
+                        candidate.key.as_str(),
+                        candidate.sequence,
+                        candidate.cluster_row(),
+                    ) else {
                         return Err(Error::Corrupt(
                             "compact candidate disagrees with canonical record".into(),
                         ));
@@ -2097,7 +2444,8 @@ pub(super) async fn search_compact_pages_timed(
                 cache_misses.reserve(candidates.len() - group_start);
             }
             let has_colocated = cluster.is_some_and(|c| {
-                colocated_reranks.contains_key(&(c, ordinal)) || ranked[c].1.colocated_rerank
+                colocated_reranks.contains_key(&(c, ordinal))
+                    || clusters[ranked_slice[c].0].colocated_rerank
             });
             let promote_full = if local.is_some_and(|reference| {
                 has_colocated || checkpoint.rerank_page_prefers_selective(reference)
@@ -2134,7 +2482,6 @@ pub(super) async fn search_compact_pages_timed(
     if !cache_misses.is_empty() {
         type DecodedRerankEntry = (Arc<VersionedDocument>, Option<f64>, bool);
         let candidates_slice = candidates.as_slice();
-        let ranked_slice = ranked.as_slice();
         let colocated_reranks_ref = &colocated_reranks;
         let mut pages = futures::stream::iter(cache_misses)
             .map(|miss| async move {
@@ -2142,7 +2489,7 @@ pub(super) async fn search_compact_pages_timed(
                 let ordinal = miss.ordinal;
                 let local: Option<&ObjectRef> = miss
                     .cluster
-                    .map(|cluster| &ranked_slice[cluster].1.rerank_pages[ordinal]);
+                    .map(|cluster| &clusters[ranked_slice[cluster].0].rerank_pages[ordinal]);
                 let colocated_rerank = miss
                     .cluster
                     .and_then(|cluster| colocated_reranks_ref.get(&(cluster, ordinal)));
@@ -2214,8 +2561,11 @@ pub(super) async fn search_compact_pages_timed(
                     let mut entries: Vec<DecodedRerankEntry> = Vec::with_capacity(candidates.len());
                     for candidate in candidates {
                         let Some((record, inv_norm, prevalidated)) = cached
-                            .get_with_inv_norm(candidate.key.as_str())
-                            .filter(|(record, _, _)| record.sequence == candidate.sequence)
+                            .get_with_inv_norm_hinted(
+                                candidate.key.as_str(),
+                                candidate.sequence,
+                                candidate.cluster_row(),
+                            )
                         else {
                             return Err(Error::Corrupt(
                                 "compact candidate disagrees with canonical record".into(),
@@ -2234,9 +2584,11 @@ pub(super) async fn search_compact_pages_timed(
                                 cluster_row: c.cluster_row(),
                             })
                             .collect();
-                        let columnar_meta = miss
-                            .cluster
-                            .and_then(|c| ranked_slice[c].1.columnar_rerank_meta.get(ordinal));
+                        let columnar_meta = miss.cluster.and_then(|c| {
+                            clusters[ranked_slice[c].0]
+                                .columnar_rerank_meta
+                                .get(ordinal)
+                        });
                         let rerank_request = SelectedRerankRequest {
                             selected: &selected,
                             include_metadata,
@@ -2309,6 +2661,7 @@ pub(super) async fn search_compact_pages_timed(
         }
         drop(fetch);
     }
+    drop(scoring_scratch_guard);
     let total_resolved = prevalidated_records.len() + unvalidated_records.len();
     if total_resolved > 1 {
         let mut resolved_keys: Vec<&str> = Vec::with_capacity(total_resolved);
@@ -2429,7 +2782,7 @@ fn search_centroids_overlay(
         ..
     } = query;
     let prepared =
-        prepared.filter(|prepared| prepared.matches(schema.metric, schema.dimension, vector.len()));
+        prepared.filter(|prepared| prepared.matches(schema.metric, schema.dimension, vector));
     let owned_coordinates;
     let vector_coordinates: &[f64] = match prepared {
         Some(prepared) => prepared.coordinates(),
@@ -2702,11 +3055,8 @@ pub async fn search_centroid_snapshot_observed(
     let permit = read_cpu_permit(cpu, timing.as_deref_mut(), "centroid_scoring")?;
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
     let vector = request.vector.to_vec();
-    let prepared = active_prepared_query(
-        snapshot.schema.metric,
-        snapshot.schema.dimension,
-        vector.len(),
-    );
+    let prepared =
+        active_prepared_query(snapshot.schema.metric, snapshot.schema.dimension, &vector);
     let (top_k, probes) = (request.top_k, request.probes);
     let existing = cache.centroids.get(&key);
     let build_base = Arc::clone(&base);
@@ -3034,19 +3384,12 @@ mod global_rerank_tests {
                 posting_row_offsets: Vec::new(),
             })
             .collect();
-        let make_ranked = || {
-            clusters
-                .iter()
-                .zip(distances.iter().copied())
-                .enumerate()
-                .map(|(orig_idx, (cluster, dist))| (orig_idx, cluster, dist))
-                .collect::<Vec<_>>()
-        };
+        let make_ranked = || distances.iter().copied().enumerate().collect::<Vec<_>>();
 
         let mut expected = make_ranked();
-        expected.sort_by_key(|a| a.2.to_bits());
+        expected.sort_by_key(|a| a.1.to_bits());
         let expected_pairs: Vec<(usize, u64)> =
-            expected.iter().map(|(i, _, d)| (*i, d.to_bits())).collect();
+            expected.iter().map(|(i, d)| (*i, d.to_bits())).collect();
 
         for partial_probes in [
             None,
@@ -3063,7 +3406,7 @@ mod global_rerank_tests {
             let mut sorted_prefix = prepare_ranked_clusters(&mut ranked, partial_probes);
             let prefix_pairs: Vec<(usize, u64)> = ranked[..sorted_prefix]
                 .iter()
-                .map(|(i, _, d)| (*i, d.to_bits()))
+                .map(|(i, d)| (*i, d.to_bits()))
                 .collect();
             assert_eq!(
                 prefix_pairs,
@@ -3079,7 +3422,7 @@ mod global_rerank_tests {
             }
             assert_eq!(sorted_prefix, ranked.len());
             let full_pairs: Vec<(usize, u64)> =
-                ranked.iter().map(|(i, _, d)| (*i, d.to_bits())).collect();
+                ranked.iter().map(|(i, d)| (*i, d.to_bits())).collect();
             assert_eq!(
                 full_pairs, expected_pairs,
                 "expanded full order mismatch for partial_probes={partial_probes:?}"
@@ -3104,7 +3447,7 @@ mod compact_candidate_tests {
             key: CandidateKey::from_str(key),
             cluster_row: CLUSTER_ROW_NONE,
             ordinal,
-            cluster: CompactCandidate::from_cluster(cluster),
+            cluster: CompactCandidate::from_cluster(cluster).expect("test cluster fits in u16"),
             sequence,
         }
     }
@@ -3122,7 +3465,9 @@ mod compact_candidate_tests {
             "expected CompactCandidate <= 72 bytes, got {}",
             size_of::<CompactCandidate>()
         );
-        assert_eq!(CompactCandidate::from_cluster(None), CLUSTER_NONE);
+        assert_eq!(CompactCandidate::from_cluster(None).unwrap(), CLUSTER_NONE);
+        assert!(CompactCandidate::from_cluster(Some(CLUSTER_NONE as usize)).is_err());
+        assert!(CompactCandidate::from_cluster(Some(usize::from(u16::MAX) + 1)).is_err());
         for cluster in [None, Some(0), Some(1), Some(CLUSTER_NONE as usize - 1)] {
             let item = candidate(0.5, "doc", cluster, 7, 9);
             assert_eq!(item.cluster(), cluster);
@@ -3260,6 +3605,198 @@ mod compact_candidate_tests {
         let neg_zero = candidate(-0.0, "m", None, 0, 1);
         assert!(!candidate_beats_worst(&neg_zero, 0.0, "a"));
         assert!(candidate_beats_worst(&neg_zero, -0.0, "a"));
+    }
+
+    #[test]
+    fn compact_candidate_heap_matches_binary_heap_across_ties_signed_zero_nan_and_eviction() {
+        use std::collections::BinaryHeap;
+
+        assert_eq!(size_of::<HeapEntry>(), 16);
+        assert_eq!(size_of::<HeapEntry>(), size_of::<(f64, u32)>());
+
+        let mut empty = CompactCandidateHeap::with_capacity(4);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.peek_distance(), None);
+        assert!(empty.peek().is_none());
+        assert!(!empty.push_or_replace(0, candidate(1.0, "zero", None, 0, 1)));
+        assert!(empty.is_empty());
+        assert!(empty.into_vec().is_empty());
+
+        let long_a = format!("{}-a", "x".repeat(48));
+        let long_b = format!("{}-b", "x".repeat(48));
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
+        let pos_nan = f64::NAN;
+
+        let tie_inputs = vec![
+            candidate(0.5, "m", Some(1), 2, 10),
+            candidate(0.5, "m", Some(1), 2, 5),
+            candidate(0.5, "m", Some(1), 1, 99),
+            candidate(0.5, "m", Some(0), 9, 99),
+            candidate(0.5, "m", None, 9, 99),
+            candidate(0.5, "a", Some(5), 5, 5),
+            candidate(0.5, &long_b, None, 0, 1),
+            candidate(0.5, &long_a, None, 0, 2),
+        ];
+
+        let signed_zero_inputs = vec![
+            candidate(0.0, "a", None, 0, 1),
+            candidate(-0.0, "z", Some(3), 7, 9),
+            candidate(0.0, "b", None, 0, 2),
+            candidate(-0.0, "a", None, 0, 1),
+            candidate(-0.0, "a", None, 0, 0),
+            candidate(0.0, "a", None, 0, 0),
+        ];
+
+        let nan_inputs = vec![
+            candidate(pos_nan, "pnan-b", None, 0, 2),
+            candidate(f64::INFINITY, "inf", None, 0, 1),
+            candidate(1.0, "one", None, 0, 1),
+            candidate(pos_nan, "pnan-a", None, 0, 1),
+            candidate(-1.0, "neg-one", None, 0, 1),
+            candidate(f64::NEG_INFINITY, "ninf", None, 0, 1),
+            candidate(neg_nan, "nnan-b", None, 0, 2),
+            candidate(neg_nan, "nnan-a", None, 0, 1),
+        ];
+
+        let duplicate_inputs = vec![
+            candidate(1.0, "dup", Some(1), 1, 1),
+            candidate(1.0, "dup", Some(1), 1, 1),
+            candidate(1.0, "dup", Some(1), 1, 1),
+            candidate(0.5, "dup-low", None, 0, 2),
+            candidate(1.0, "dup", Some(1), 1, 1),
+            candidate(0.5, "dup-low", None, 0, 2),
+            candidate(-0.0, "dup-zero", None, 0, 3),
+            candidate(-0.0, "dup-zero", None, 0, 3),
+        ];
+
+        let mut prng_inputs = Vec::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let dist_pool = [
+            -2.5,
+            -0.0,
+            0.0,
+            0.25,
+            0.25,
+            1.0,
+            pos_nan,
+            neg_nan,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for step in 0..200u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let dist = dist_pool[((seed >> 32) as usize) % dist_pool.len()];
+            let key = if (seed & 1) == 0 {
+                format!("k-{}", (seed >> 8) % 12)
+            } else {
+                format!("{}-{}", "p".repeat(48), (seed >> 8) % 12)
+            };
+            let cluster = match (seed >> 16) % 4 {
+                0 => None,
+                v => Some(v as usize - 1),
+            };
+            let ordinal = ((seed >> 20) % 5) as u16;
+            let seq = (step / 3) + ((seed >> 24) % 4);
+            prng_inputs.push(candidate(dist, &key, cluster, ordinal, seq));
+        }
+
+        let cases: &[(&str, usize, &[CompactCandidate])] = &[
+            ("ties_limit_1", 1, &tie_inputs),
+            ("ties_limit_3", 3, &tie_inputs),
+            ("ties_limit_5", 5, &tie_inputs),
+            ("signed_zero_limit_1", 1, &signed_zero_inputs),
+            ("signed_zero_limit_3", 3, &signed_zero_inputs),
+            ("nan_limit_1", 1, &nan_inputs),
+            ("nan_limit_3", 3, &nan_inputs),
+            ("nan_limit_6", 6, &nan_inputs),
+            ("duplicates_limit_2", 2, &duplicate_inputs),
+            ("duplicates_limit_4", 4, &duplicate_inputs),
+            ("prng_limit_1", 1, &prng_inputs),
+            ("prng_limit_4", 4, &prng_inputs),
+            ("prng_limit_16", 16, &prng_inputs),
+        ];
+
+        let snapshot_key = |c: &CompactCandidate| {
+            (
+                c.distance.to_bits(),
+                c.key.as_str().to_owned(),
+                c.cluster(),
+                c.ordinal,
+                c.sequence,
+            )
+        };
+
+        for &(name, limit, inputs) in cases {
+            let mut heap = CompactCandidateHeap::with_capacity(limit);
+            let mut ref_heap: BinaryHeap<CompactCandidate> = BinaryHeap::with_capacity(limit);
+
+            for (step, item) in inputs.iter().enumerate() {
+                let inserted_fast = heap.push_or_replace(limit, item.clone());
+                let inserted_ref = if ref_heap.len() < limit {
+                    ref_heap.push(item.clone());
+                    true
+                } else if let Some(mut worst) = ref_heap.peek_mut() {
+                    if item < &*worst {
+                        *worst = item.clone();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                assert_eq!(inserted_fast, inserted_ref, "{name} step {step} inserted");
+                assert_eq!(heap.len(), ref_heap.len(), "{name} step {step} len");
+                assert_eq!(
+                    heap.is_empty(),
+                    ref_heap.is_empty(),
+                    "{name} step {step} empty"
+                );
+                assert_eq!(
+                    heap.peek_distance().map(f64::to_bits),
+                    ref_heap.peek().map(|c| c.distance.to_bits()),
+                    "{name} step {step} peek_distance"
+                );
+                assert_eq!(
+                    heap.peek().map(snapshot_key),
+                    ref_heap.peek().map(snapshot_key),
+                    "{name} step {step} peek"
+                );
+            }
+
+            let mut got = heap.into_vec();
+            got.sort();
+            let mut expected = ref_heap.into_vec();
+            expected.sort();
+            let got_keys: Vec<_> = got.iter().map(snapshot_key).collect();
+            let expected_keys: Vec<_> = expected.iter().map(snapshot_key).collect();
+            assert_eq!(got_keys, expected_keys, "{name} final sorted set");
+        }
+
+        // Verify clear() resets state cleanly for subsequent reuse and replace_worst_fields works.
+        let mut reusable = CompactCandidateHeap::with_capacity(2);
+        assert!(reusable.push_or_replace(2, candidate(5.0, "first", Some(0), 1, 1)));
+        assert!(reusable.push_or_replace(2, candidate(4.0, &long_b, Some(1), 2, 2)));
+        reusable.replace_worst_fields(
+            3.0,
+            &long_a,
+            7,
+            3,
+            CompactCandidate::from_cluster(Some(2)).unwrap(),
+            3,
+        );
+        assert_eq!(reusable.peek_distance(), Some(4.0));
+        reusable.replace_worst_fields(2.0, "tiny", 8, 4, CLUSTER_NONE, 4);
+        assert_eq!(reusable.peek_distance(), Some(3.0));
+        reusable.clear();
+        assert!(reusable.is_empty());
+        assert_eq!(reusable.peek_distance(), None);
+        assert!(reusable.push_or_replace(2, candidate(1.5, "after-clear", None, 0, 9)));
+        assert_eq!(reusable.len(), 1);
+        assert_eq!(reusable.peek_distance(), Some(1.5));
     }
 }
 

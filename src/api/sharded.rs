@@ -422,12 +422,13 @@ pub(super) async fn query_vectors_sharded(
     let (merged_hits, shard_maps, scanned) = s3v_query::snapshot::with_prepared_vector_query(
         Arc::clone(&prepared),
         async {
+            let prepared_vector = prepared.vector();
             let (all_hits, mut shard_maps, mut scanned) = probe_vector_shards(
                 engine,
                 principal,
                 shards,
                 &initial_indices,
-                vector,
+                prepared_vector,
                 top_k,
                 filter,
                 stage,
@@ -443,7 +444,14 @@ pub(super) async fn query_vectors_sharded(
                 let remaining = remaining_shard_indices(shards.len(), routed);
                 if !remaining.is_empty() {
                     let (extra_hits, extra_maps, extra_scanned) = probe_vector_shards(
-                        engine, principal, shards, &remaining, vector, top_k, filter, stage,
+                        engine,
+                        principal,
+                        shards,
+                        &remaining,
+                        prepared_vector,
+                        top_k,
+                        filter,
+                        stage,
                     )
                     .boxed()
                     .await?;
@@ -815,18 +823,20 @@ pub(super) async fn execute_native_vector_query_sharded(
         record.schema.dimension,
         vector,
     ));
-    let (merged_hits, shard_maps, scanned_vectors) =
+    let mut snapshot_age_ms = snapshot_age_ms;
+    let (merged_hits, shard_maps, scanned_vectors, snapshot_age_ms) =
         s3v_query::snapshot::with_skip_matched_records(
             !need_docs,
             s3v_query::snapshot::with_prepared_vector_query(
                 Arc::clone(&prepared),
                 async {
+                    let prepared_vector = prepared.vector();
                     let (all_hits, mut shard_maps, mut scanned_vectors) = {
                         let _engine_permit = engine.admit_operation()?;
                         probe_vector_snapshots(
                             engine,
                             targets,
-                            vector,
+                            prepared_vector,
                             request.top_k,
                             request.filter.as_ref(),
                         )
@@ -841,7 +851,7 @@ pub(super) async fn execute_native_vector_query_sharded(
                     {
                         let remaining = remaining_shard_indices(shards.len(), routed);
                         if !remaining.is_empty() {
-                            let (extra_snapshots, _) = select_sharded_query_snapshots_for(
+                            let (extra_snapshots, extra_age) = select_sharded_query_snapshots_for(
                                 engine,
                                 principal,
                                 record,
@@ -849,6 +859,7 @@ pub(super) async fn execute_native_vector_query_sharded(
                                 Some(&remaining),
                             )
                             .await?;
+                            snapshot_age_ms = snapshot_age_ms.max(extra_age);
                             probed_indices.extend(extra_snapshots.keys().copied());
                             let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
                                 .into_iter()
@@ -859,7 +870,7 @@ pub(super) async fn execute_native_vector_query_sharded(
                                 probe_vector_snapshots(
                                     engine,
                                     extra_targets,
-                                    vector,
+                                    prepared_vector,
                                     request.top_k,
                                     request.filter.as_ref(),
                                 )
@@ -872,7 +883,7 @@ pub(super) async fn execute_native_vector_query_sharded(
                             merged_hits = merge_vector_hits(merged_hits, request.top_k);
                         }
                     }
-                    Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors))
+                    Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors, snapshot_age_ms))
                 }
                 .boxed(),
             ),
@@ -946,11 +957,12 @@ pub(super) async fn execute_native_query_sharded(
                     s3v_query::snapshot::with_prepared_vector_query(
                         Arc::clone(&prepared),
                         async {
+                            let prepared_vector = prepared.vector();
                             let (all_hits, mut shard_maps, mut scanned_vectors) =
                                 probe_vector_snapshots(
                                     engine,
                                     targets,
-                                    vector,
+                                    prepared_vector,
                                     request.top_k,
                                     request.filter.as_ref(),
                                 )
@@ -972,7 +984,7 @@ pub(super) async fn execute_native_query_sharded(
                                         probe_vector_snapshots(
                                             engine,
                                             extra_targets,
-                                            vector,
+                                            prepared_vector,
                                             request.top_k,
                                             request.filter.as_ref(),
                                         )
@@ -1144,6 +1156,7 @@ pub(super) async fn execute_native_query_sharded(
                         s3v_query::snapshot::with_prepared_vector_query(
                             Arc::clone(&prepared),
                             async {
+                                let prepared_vector = prepared.vector();
                                 let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
                                     let shard_id = shards[idx].clone();
                                     let cut_lex = snapshots[idx].clone();
@@ -1172,7 +1185,7 @@ pub(super) async fn execute_native_query_sharded(
                                                 .query_vector_documents_on_snapshot(
                                                     &shard_id_vec,
                                                     cut_vec,
-                                                    vector,
+                                                    prepared_vector,
                                                     request.top_k,
                                                     filter,
                                                     &mut stage,
@@ -1234,7 +1247,7 @@ pub(super) async fn execute_native_query_sharded(
                                         let (extra_hits, extra_maps, _) = probe_vector_snapshots(
                                             engine,
                                             extra_targets,
-                                            vector,
+                                            prepared_vector,
                                             request.top_k,
                                             request.filter.as_ref(),
                                         )

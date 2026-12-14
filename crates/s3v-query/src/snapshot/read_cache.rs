@@ -1112,6 +1112,26 @@ impl CachedRerankPage {
         Some((&self.0[idx], inv_norm, self.1.prevalidated))
     }
 
+    #[inline]
+    pub(super) fn get_with_inv_norm_hinted(
+        &self,
+        key: &str,
+        sequence: u64,
+        row_hint: Option<u32>,
+    ) -> Option<(&Arc<s3v_proto::VersionedDocument>, Option<f64>, bool)> {
+        if let Some(row) = row_hint
+            && let Ok(idx) = usize::try_from(row)
+            && let Some(record) = self.0.get(idx)
+            && record.sequence == sequence
+            && record.document.key == key
+        {
+            let inv_norm = self.1.inv_norms.as_ref().map(|norms| norms[idx]);
+            return Some((record, inv_norm, self.1.prevalidated));
+        }
+        self.get_with_inv_norm(key)
+            .filter(|(record, _, _)| record.sequence == sequence)
+    }
+
     pub(super) fn inv_norms_bytes(&self) -> usize {
         self.1.inv_norms.as_ref().map_or(0, |norms| {
             norms.len().saturating_mul(std::mem::size_of::<f64>())

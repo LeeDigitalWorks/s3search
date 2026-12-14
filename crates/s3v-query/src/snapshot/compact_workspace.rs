@@ -11,10 +11,11 @@
 use super::{
     CompactCandidate, SnapshotObserver,
     ann_query_workspace_budget::{AnnQueryWorkspaceOwnership, SharedAnnQueryWorkspaceBudget},
+    compact_search::CompactCandidateHeap,
 };
 use crate::{QueryError as Error, Result};
 use s3v_proto::{ObjectRef, VersionedDocument};
-use std::{collections::BinaryHeap, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 
 // 512 MiB logical permit headroom covers multi-shard concurrent rerank under
@@ -55,12 +56,12 @@ pub struct CompactWorkspaceReservation {
 
 pub(super) struct CompactCandidates {
     // Keep the covered allocation ahead of its reservation on ordinary drops.
-    pub(super) values: BinaryHeap<CompactCandidate>,
+    pub(super) values: CompactCandidateHeap,
     reservation: CompactWorkspaceReservation,
 }
 
 impl CompactCandidates {
-    pub(super) fn into_parts(self) -> (BinaryHeap<CompactCandidate>, CompactWorkspaceReservation) {
+    pub(super) fn into_parts(self) -> (CompactCandidateHeap, CompactWorkspaceReservation) {
         (self.values, self.reservation)
     }
 }
@@ -75,11 +76,12 @@ pub(super) fn candidate_charge(limit: usize) -> Result<usize> {
     // Each key has at most the validated 46-byte inline payload (<= 72-byte
     // `CompactCandidate`) or the validated 256-byte UTF-8 payload on the heap.
     // Keys move from the heap into groups/requests instead of being cloned. The
-    // sequence set, group/request outer element and one candidate grouping
-    // vector are named separately from excluded BTreeMap nodes and collection
-    // spare capacity.
+    // heap index entry `(f64, u32)`, sequence set, group/request outer element
+    // and one candidate grouping vector are named separately from excluded
+    // BTreeMap nodes and collection spare capacity.
     let per_candidate = checked_sum([
         size_of::<CompactCandidate>(),
+        super::compact_search::COMPACT_HEAP_ENTRY_BYTES,
         s3v_filter::MAX_ID_BYTES,
         size_of::<Vec<CompactCandidate>>(),
         size_of::<(usize, Option<ObjectRef>, Vec<CompactCandidate>)>(),
@@ -268,7 +270,7 @@ impl SharedCompactWorkspaceBudget {
         // Admission precedes the heap's explicit preallocation. One reservation
         // follows the heap, then its moved keys/group arrays through every worker.
         let reservation = self.try_reserve(candidate_charge(limit)?)?;
-        let values = BinaryHeap::with_capacity(limit);
+        let values = CompactCandidateHeap::with_capacity(limit);
         Ok(CompactCandidates {
             values,
             reservation,

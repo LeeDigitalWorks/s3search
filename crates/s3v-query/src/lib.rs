@@ -770,17 +770,21 @@ fn prepare_query_ranking(
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<f64> {
-    validate_vector(schema, vector)?;
+    let prevalidated = snapshot::active_prepared_query(schema.metric, schema.dimension, vector)
+        .and_then(|prepared| prepared.prevalidated_inv_norm_for(schema, vector));
+    if prevalidated.is_none() {
+        validate_vector(schema, vector)?;
+    }
     if !(1..=MAX_TOP_K).contains(&top_k) {
         return Err(invalid("top_k must be 1..=100"));
     }
     if let Some(filter) = filter {
         validate_filter(filter)?;
     }
-    Ok(if schema.metric == Metric::Cosine {
-        1.0 / vector_l2_norm(vector)
-    } else {
-        1.0
+    Ok(match prevalidated {
+        Some(inv_norm) => inv_norm,
+        None if schema.metric == Metric::Cosine => 1.0 / vector_l2_norm(vector),
+        None => 1.0,
     })
 }
 
