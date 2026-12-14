@@ -159,7 +159,7 @@ pub(super) struct S3Fifo {
 }
 
 impl S3Fifo {
-    fn new(capacity: u64) -> Self {
+    pub(super) fn new(capacity: u64) -> Self {
         let small_target = capacity / 10;
         Self {
             small: LruCache::unbounded(),
@@ -209,7 +209,10 @@ impl S3Fifo {
         self.main.put(digest, resident);
     }
 
-    fn remember(&mut self, digest: String, charge: u64) {
+    pub(super) fn remember(&mut self, digest: String, charge: u64) {
+        if let Some(prev) = self.ghost.pop(&digest) {
+            self.ghost_bytes -= prev;
+        }
         // Trim first so even capacities near u64::MAX cannot overflow.
         if charge > self.main_target {
             self.ghost.clear();
@@ -248,5 +251,44 @@ impl S3Fifo {
             self.main.put(digest, resident);
         }
         None
+    }
+
+    #[cfg(test)]
+    pub(super) fn main_target(&self) -> u64 {
+        self.main_target
+    }
+
+    #[cfg(test)]
+    pub(super) fn ghost_bytes(&self) -> u64 {
+        self.ghost_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn ghost_len(&self) -> usize {
+        self.ghost.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ghost_charge(&self, digest: &str) -> Option<u64> {
+        self.ghost.peek(digest).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ghost_remember_duplicate_digest_keeps_tracked_bytes_consistent() {
+        let mut fifo = S3Fifo::new(10 * 4096);
+        fifo.remember("a".repeat(64), 4096);
+        assert_eq!(fifo.ghost_bytes, 4096);
+        assert_eq!(fifo.ghost.len(), 1);
+
+        // Re-remembering an existing ghost digest must replace its tracked charge
+        // without double-counting `ghost_bytes`.
+        fifo.remember("a".repeat(64), 8192);
+        assert_eq!(fifo.ghost_bytes, 8192);
+        assert_eq!(fifo.ghost.len(), 1);
     }
 }

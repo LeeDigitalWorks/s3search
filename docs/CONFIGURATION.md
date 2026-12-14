@@ -147,7 +147,7 @@ Controls [`s3search-native-api`](openapi/native-v1.yaml) only; does not alter S3
 | `max_cpu_tasks` | `16` | `1..=256` | `S3SEARCH_MAX_CPU_TASKS` | Foreground compute permit budget (scoring, query execution, WAL decoding). |
 | `max_background_operations` | `4` | `1..=256` | `S3SEARCH_MAX_BACKGROUND_OPERATIONS` | Concurrent background checkpoint/compaction workers. When `max_cpu_tasks >= 2`, compaction CPU gets an isolated budget (`max(1, cpu_tasks / 4)`). |
 | `max_immutable_io` | `16` | `1..=1024` | `S3SEARCH_MAX_IMMUTABLE_IO` | Concurrent immutable object GET/PUT permits against object storage. |
-| `max_conditional_operations` | `64` | `2..=256` | `S3SEARCH_MAX_CONDITIONAL_OPERATIONS` | Concurrent conditional CAS (`If-Match` / `If-None-Match`) metadata/root operations. |
+| `max_conditional_operations` | `64` | `2..=1024` | `S3SEARCH_MAX_CONDITIONAL_OPERATIONS` | Concurrent conditional CAS (`If-Match` / `If-None-Match`) metadata/root operations. |
 | `max_crypto_operations` | `null` | `1..=256` | `S3SEARCH_MAX_CRYPTO_OPERATIONS` | Optional bound on concurrent envelope encrypt/decrypt operations. |
 
 ### `memory` — Decode & Build Memory Budgets (MiB)
@@ -164,13 +164,13 @@ Controls [`s3search-native-api`](openapi/native-v1.yaml) only; does not alter S3
 | Field | Default | Valid Range | Env Override | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `ram_enabled` | `true` | bool | `S3SEARCH_PROTECTED_RAM_CACHE` (`0`/`1`) | Enables in-memory protected snapshot & centroid cache; on unencrypted deployments, setting `0` also disables/rejects plaintext lexical disk staging (`lexical_dir`). |
-| `checkpoint_mib` | `128` | `0..=4096` | `S3SEARCH_CHECKPOINT_CACHE_MIB` | Total RAM cache budget (MiB) for checkpoint pages/centroids (`0` disables). |
-| `per_tenant_mib` | `0` | `0..=4096` (`<= checkpoint_mib` when both `> 0`) | `S3SEARCH_PER_TENANT_CACHE_MIB` | Per-tenant fair RAM cache cap (`0` disables per-tenant isolation cap; cannot exceed `checkpoint_mib` when both are non-zero). |
+| `checkpoint_mib` | `128` | `0..=65536` | `S3SEARCH_CHECKPOINT_CACHE_MIB` | Total RAM cache budget (MiB) for checkpoint pages/centroids (`0` disables). |
+| `per_tenant_mib` | `0` | `0..=65536` (`<= checkpoint_mib` when both `> 0`) | `S3SEARCH_PER_TENANT_CACHE_MIB` | Per-tenant fair RAM cache cap (`0` disables per-tenant isolation cap; cannot exceed `checkpoint_mib` when both are non-zero). |
 | `share_checkpoint_loads` | `null` (`"manifest"` behavior) | `"0"`, `"1"`, `"manifest"` | `S3SEARCH_SHARE_CHECKPOINT_LOADS` | Single-flight deduplication mode for concurrent cold checkpoint loads. Both unset (`null`) and `"manifest"` enable manifest/centroid/cut load coalescing (effective default `"manifest"`); `"1"` shares full checkpoint loads; `"0"` disables sharing. |
 | `disk_dir` | `null` | Non-empty path | `S3SEARCH_CHECKPOINT_DISK_CACHE_DIR` | Local NVMe directory for verified ciphertext object cache (always uses byte-weighted S3-FIFO eviction). |
 | `disk_mib` | `256` | `1..=1048576` (`> disk_min_free_mib`) | `S3SEARCH_CHECKPOINT_DISK_CACHE_MIB` | Maximum ciphertext disk cache size (MiB). |
 | `disk_min_free_mib` | `0` | `0..=1048576` (`< disk_mib`) | `S3SEARCH_CHECKPOINT_DISK_CACHE_MIN_FREE_MIB` | Minimum free filesystem space preserved before admitting/retaining cached blocks (must be `< disk_mib`). |
-| `disk_concurrency` | `8` | `1..=64` | `S3SEARCH_CHECKPOINT_DISK_CONCURRENCY` | Maximum concurrent ciphertext NVMe disk cache reads and writes. |
+| `disk_concurrency` | `8` | `1..=128` | `S3SEARCH_CHECKPOINT_DISK_CONCURRENCY` | Maximum concurrent ciphertext NVMe disk cache reads and writes. |
 | `disk_persistent` | `false` | bool | `S3SEARCH_CHECKPOINT_DISK_CACHE_PERSISTENT` (`0`/`1`) | Retains ciphertext NVMe cache entries and a SHA-256-authenticated manifest across node restarts under `cache.disk_dir` (`false` uses ephemeral temporary files). Startup cleans orphan temp/blob files and falls back to object storage on corruption. |
 | `lexical_dir` | `null` | Non-empty path | `S3SEARCH_LEXICAL_CACHE_DIR` | Local NVMe directory for immutable Tantivy lexical pack OS-page-cache `DiskDirectory` reuse (`pread` / `read_exact_at`, atomically staged and verified via `.s3search_lexical_ready.json`, zero `Cargo.lock` mmap dependency). When `protected == true` (encryption enabled), plaintext lexical disk staging (`cache.lexical_dir` / `<disk_dir>/lexical`) is always disabled/rejected (`RamDirectory` only). When `protected == false` (plaintext), default `S3SEARCH_PROTECTED_RAM_CACHE=1` (`cache.ram_enabled = true`) allows lexical disk staging (implicitly `<disk_dir>/lexical` when `disk_dir` is set), whereas `S3SEARCH_PROTECTED_RAM_CACHE=0` (`cache.ram_enabled = false`) disables `<disk_dir>/lexical` (`Ok(None)`) and rejects explicit `S3SEARCH_LEXICAL_CACHE_DIR` / `cache.lexical_dir` fail-closed. |
 | `prewarm_on_publish` | `true` | bool | `S3SEARCH_PREWARM_ON_PUBLISH` (`0`/`1`) | Warms newly compacted checkpoints immediately after publication. |
