@@ -138,8 +138,8 @@ fn enforces_local_http_loopback_and_section_bounds() {
             true,
         ),
         (
-            "cache invalid disk_policy rejected",
-            r#"{"cache": {"disk_policy": "fifo"}}"#,
+            "cache unknown legacy disk_policy rejected",
+            r#"{"cache": {"disk_policy": "s3-fifo"}}"#,
             false,
         ),
         (

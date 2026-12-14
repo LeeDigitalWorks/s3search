@@ -44,13 +44,6 @@ fn available_space_admits(available: u64, charge: u64, minimum: u64) -> bool {
         .is_some_and(|required| available >= required)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CheckpointDiskCachePolicy {
-    #[default]
-    Lru,
-    S3Fifo,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointDiskCacheLimits {
     pub capacity_bytes: u64,
@@ -201,23 +194,14 @@ impl CiphertextCache {
     pub(super) fn new(
         parent: &Path,
         limits: CheckpointDiskCacheLimits,
-        policy: CheckpointDiskCachePolicy,
         observer: Option<Arc<dyn StorageObserver>>,
     ) -> std::io::Result<Arc<Self>> {
-        Self::new_with_options(
-            parent,
-            limits,
-            policy,
-            observer,
-            DEFAULT_DISK_CONCURRENCY,
-            false,
-        )
+        Self::new_with_options(parent, limits, observer, DEFAULT_DISK_CONCURRENCY, false)
     }
 
     pub(super) fn new_with_options(
         parent: &Path,
         limits: CheckpointDiskCacheLimits,
-        policy: CheckpointDiskCachePolicy,
         observer: Option<Arc<dyn StorageObserver>>,
         concurrency: usize,
         persistent: bool,
@@ -225,7 +209,6 @@ impl CiphertextCache {
         Self::new_with_limits_and_entries(
             parent,
             limits,
-            policy,
             observer,
             concurrency,
             persistent,
@@ -236,7 +219,6 @@ impl CiphertextCache {
     fn new_with_limits_and_entries(
         parent: &Path,
         limits: CheckpointDiskCacheLimits,
-        policy: CheckpointDiskCachePolicy,
         observer: Option<Arc<dyn StorageObserver>>,
         concurrency: usize,
         persistent: bool,
@@ -268,7 +250,6 @@ impl CiphertextCache {
                 &entries_dir,
                 &manifest_path,
                 &wal_path,
-                policy,
                 limits.capacity_bytes,
                 max_entries,
             )?;
@@ -291,7 +272,7 @@ impl CiphertextCache {
                         .tempdir_in(parent)?,
                 ),
                 State {
-                    entries: Entries::new(policy, limits.capacity_bytes),
+                    entries: Entries::new(limits.capacity_bytes),
                     charged: 0,
                     next_op_seq: 1,
                     pending_wal: VecDeque::new(),

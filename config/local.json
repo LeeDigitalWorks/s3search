@@ -50,7 +50,6 @@
     "disk_dir": null,
     "disk_mib": 256,
     "disk_min_free_mib": 0,
-    "disk_policy": "s3-fifo",
     "prewarm_on_publish": true
   },
   "wal": {

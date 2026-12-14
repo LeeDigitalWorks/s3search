@@ -232,19 +232,6 @@ impl ObjectStoreBlob {
         Ok(self)
     }
 
-    /// Enable the verified ciphertext cache with a selected eviction policy.
-    pub fn with_checkpoint_disk_cache_policy(
-        mut self,
-        root: &std::path::Path,
-        limits: s3v_objstore::CheckpointDiskCacheLimits,
-        policy: s3v_objstore::CheckpointDiskCachePolicy,
-    ) -> Result<Self> {
-        self.inner = self
-            .inner
-            .with_checkpoint_disk_cache_policy(root, limits, policy)?;
-        Ok(self)
-    }
-
     pub fn with_checkpoint_disk_cache_concurrency(mut self, concurrency: usize) -> Self {
         self.inner = self
             .inner

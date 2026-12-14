@@ -30,9 +30,7 @@ use crate::{
 #[allow(unused_imports)]
 use object_store::ObjectStore;
 #[allow(unused_imports)]
-use s3v_objstore::{
-    CheckpointDiskCacheLimits, CheckpointDiskCachePolicy, ConditionalOperationBudget,
-};
+use s3v_objstore::{CheckpointDiskCacheLimits, ConditionalOperationBudget};
 #[allow(unused_imports)]
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 #[allow(unused_imports)]

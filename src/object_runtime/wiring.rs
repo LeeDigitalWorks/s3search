@@ -1,6 +1,6 @@
 use super::{
-    BTreeSet, CheckpointDiskCacheLimits, CheckpointDiskCachePolicy, ConditionalOperationBudget,
-    ConfigResolver, DEFAULT_ADMITTED_WAIT_MS, Duration, Engine, EnvLookup, EnvelopeCodec, Error,
+    BTreeSet, CheckpointDiskCacheLimits, ConditionalOperationBudget, ConfigResolver,
+    DEFAULT_ADMITTED_WAIT_MS, Duration, Engine, EnvLookup, EnvelopeCodec, Error,
     FilteredQueryRoute, KeyProfile, MAX_ADMITTED_WAIT_MS, Metrics, ObjectMetadata, ObjectStore,
     ObjectStoreBlob, Path, ProcessEnv, Readiness, Result, S3Config, Semaphore, WriterMtlsConfig,
     parse_usize_in,
@@ -231,7 +231,7 @@ pub(super) fn resolve_wal_metadata_settings<E: EnvLookup>(
             1..=32,
             wal.rollup_interval,
         )?,
-        async_rollup: resolver.flag("S3SEARCH_ASYNC_COLLAPSED_ROLLUP", wal.async_rollup)?,
+        async_rollup: wal.async_rollup,
     })
 }
 
@@ -303,16 +303,6 @@ pub(super) fn slot_protocol_from(setting: &str, value: Option<&str>) -> Result<(
         Some(_) => Err(Error::Invalid(format!(
             "{setting} must be unset or slot-serial"
         ))),
-    }
-}
-
-pub(super) fn raw_read_sharing_from(value: Option<&str>) -> Result<bool> {
-    match value {
-        None | Some("0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(_) => Err(Error::Invalid(
-            "S3SEARCH_RAW_READS_WITH_IMMUTABLE_IO must be 0 or 1".into(),
-        )),
     }
 }
 
@@ -499,7 +489,6 @@ pub(super) fn configured_cpu_with_resolver<E: EnvLookup>(
 pub(super) struct DiskCacheSettings {
     pub(super) directory: std::path::PathBuf,
     pub(super) limits: CheckpointDiskCacheLimits,
-    pub(super) policy: CheckpointDiskCachePolicy,
     pub(super) concurrency: usize,
     pub(super) persistent: bool,
 }
@@ -524,14 +513,6 @@ pub(super) fn configured_checkpoint_disk_cache_with_resolver<E: EnvLookup>(
         0..=1_048_576,
         cache.disk_min_free_mib,
     )?;
-    let policy = checkpoint_disk_cache_policy(
-        resolver
-            .optional(
-                "S3SEARCH_CHECKPOINT_DISK_CACHE_POLICY",
-                Some(cache.disk_policy.as_str()),
-            )?
-            .as_deref(),
-    )?;
     let concurrency = resolver.usize_in(
         "S3SEARCH_CHECKPOINT_DISK_CONCURRENCY",
         1..=crate::config::server::MAX_DISK_CACHE_CONCURRENCY,
@@ -544,7 +525,6 @@ pub(super) fn configured_checkpoint_disk_cache_with_resolver<E: EnvLookup>(
     Ok(Some(DiskCacheSettings {
         directory,
         limits: checkpoint_disk_cache_limits(capacity_mib, reserve_mib),
-        policy,
         concurrency,
         persistent,
     }))
@@ -579,18 +559,6 @@ pub(super) fn configured_lexical_cache_dir_with_resolver<E: EnvLookup>(
         .map(|disk_dir| disk_dir.join("lexical")))
 }
 
-pub(super) fn checkpoint_disk_cache_policy(
-    value: Option<&str>,
-) -> Result<CheckpointDiskCachePolicy> {
-    match value {
-        None | Some("s3-fifo") => Ok(CheckpointDiskCachePolicy::S3Fifo),
-        Some("lru") => Ok(CheckpointDiskCachePolicy::Lru),
-        Some(_) => Err(Error::Invalid(
-            "S3SEARCH_CHECKPOINT_DISK_CACHE_POLICY must be lru or s3-fifo".into(),
-        )),
-    }
-}
-
 pub(super) fn checkpoint_disk_cache_limits(
     capacity_mib: usize,
     reserve_mib: usize,
@@ -616,7 +584,7 @@ pub(super) fn configured_store_with_placement<E: EnvLookup>(
         store = store
             .with_checkpoint_disk_cache_persistent(disk.persistent)
             .with_checkpoint_disk_cache_concurrency(disk.concurrency)
-            .with_checkpoint_disk_cache_policy(&disk.directory, disk.limits, disk.policy)?;
+            .with_checkpoint_disk_cache_limits(&disk.directory, disk.limits)?;
     }
     Ok((store, buckets, observer))
 }
@@ -948,9 +916,7 @@ fn configured_engine_resolved<E: EnvLookup>(
             cfg.wal.retirement_delete_batch,
         )?)
         .with_retirement_delete_concurrency(8)
-        .with_publication_writer_schema(
-            resolver.flag("S3SEARCH_REUSE_PUBLICATION_WRITER_SCHEMA", true)?,
-        )
+        .with_publication_writer_schema(true)
         .with_wal_ticket_priority(true)
         .with_checkpoint_failure_recovery(
             resolver.flag("S3SEARCH_RECOVER_CHECKPOINT_FAILURE_RECORD", false)?,

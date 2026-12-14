@@ -64,7 +64,6 @@
     "disk_dir": null,
     "disk_mib": 2048,
     "disk_min_free_mib": 256,
-    "disk_policy": "s3-fifo",
     "prewarm_on_publish": true,
     "startup_prewarm_indexes": 16
   },

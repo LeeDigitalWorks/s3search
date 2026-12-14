@@ -2139,13 +2139,12 @@ async fn run_real_cohere_wiki_l2_arm(cfg: L2ArmConfig<'_>) -> (u64, u64) {
         .with_conditional_blobs();
     if let Some(dir) = disk_cache_dir {
         blob_builder = blob_builder
-            .with_checkpoint_disk_cache_policy(
+            .with_checkpoint_disk_cache_limits(
                 dir,
                 s3v_objstore::CheckpointDiskCacheLimits {
                     capacity_bytes: 64 * 1024 * 1024,
                     minimum_available_bytes: 0,
                 },
-                s3v_objstore::CheckpointDiskCachePolicy::S3Fifo,
             )
             .unwrap();
     }

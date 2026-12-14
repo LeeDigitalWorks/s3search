@@ -1,4 +1,3 @@
-use super::CheckpointDiskCachePolicy;
 use lru::LruCache;
 use std::path::PathBuf;
 use tempfile::TempPath;
@@ -19,7 +18,6 @@ impl CachedFile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ManifestQueue {
-    Lru,
     S3Small,
     S3Main,
 }
@@ -27,7 +25,6 @@ pub(super) enum ManifestQueue {
 impl ManifestQueue {
     pub(super) fn code(self) -> &'static str {
         match self {
-            Self::Lru => "L",
             Self::S3Small => "S",
             Self::S3Main => "M",
         }
@@ -35,8 +32,8 @@ impl ManifestQueue {
 
     pub(super) fn parse(raw: &str) -> Option<Self> {
         match raw {
-            "L" => Some(Self::Lru),
-            "S" => Some(Self::S3Small),
+            // Legacy "L" entries from older LRU manifests restore into S3-FIFO's small queue.
+            "L" | "S" => Some(Self::S3Small),
             "M" => Some(Self::S3Main),
             _ => None,
         }
@@ -69,106 +66,66 @@ impl Resident {
     }
 }
 
-pub(super) enum Entries {
-    Lru(LruCache<String, Resident>),
-    S3Fifo(Box<S3Fifo>),
-}
+pub(super) struct Entries(Box<S3Fifo>);
 
 impl Entries {
-    pub(super) fn new(policy: CheckpointDiskCachePolicy, capacity: u64) -> Self {
-        match policy {
-            CheckpointDiskCachePolicy::Lru => Self::Lru(LruCache::unbounded()),
-            CheckpointDiskCachePolicy::S3Fifo => Self::S3Fifo(Box::new(S3Fifo::new(capacity))),
-        }
+    pub(super) fn new(capacity: u64) -> Self {
+        Self(Box::new(S3Fifo::new(capacity)))
     }
 
     pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Lru(entries) => entries.len(),
-            Self::S3Fifo(entries) => entries.small.len() + entries.main.len(),
-        }
+        self.0.small.len() + self.0.main.len()
     }
 
     pub(super) fn peek(&self, digest: &str) -> Option<&Resident> {
-        match self {
-            Self::Lru(entries) => entries.peek(digest),
-            Self::S3Fifo(entries) => entries
-                .small
-                .peek(digest)
-                .or_else(|| entries.main.peek(digest)),
-        }
+        self.0
+            .small
+            .peek(digest)
+            .or_else(|| self.0.main.peek(digest))
     }
 
     pub(super) fn get(&mut self, digest: &str) -> Option<&Resident> {
-        match self {
-            Self::Lru(entries) => entries.get(digest),
-            Self::S3Fifo(entries) => entries.get(digest),
-        }
+        self.0.get(digest)
     }
 
     pub(super) fn remove(&mut self, digest: &str) -> Option<Resident> {
-        match self {
-            Self::Lru(entries) => entries.pop(digest),
-            Self::S3Fifo(entries) => entries.remove(digest),
-        }
+        self.0.remove(digest)
     }
 
     pub(super) fn insert(&mut self, digest: String, resident: Resident) -> ManifestQueue {
-        match self {
-            Self::Lru(entries) => {
-                entries.put(digest, resident);
-                ManifestQueue::Lru
-            }
-            Self::S3Fifo(entries) => entries.insert(digest, resident),
-        }
+        self.0.insert(digest, resident)
     }
 
     pub(super) fn evict(&mut self) -> Option<(String, Resident)> {
-        match self {
-            Self::Lru(entries) => entries.pop_lru(),
-            Self::S3Fifo(entries) => entries.evict(),
-        }
+        self.0.evict()
     }
 
     pub(super) fn snapshot_manifest(&self) -> Vec<ManifestEntry> {
-        match self {
-            Self::Lru(entries) => entries
-                .iter()
-                .rev()
-                .map(|(digest, resident)| ManifestEntry {
-                    queue: ManifestQueue::Lru,
-                    hits: resident.hits,
-                    digest: digest.clone(),
-                    charge: resident.charge,
-                    generation: resident.generation,
-                })
-                .collect(),
-            Self::S3Fifo(entries) => entries
-                .main
-                .iter()
-                .rev()
-                .map(|(digest, resident)| ManifestEntry {
-                    queue: ManifestQueue::S3Main,
-                    hits: resident.hits,
-                    digest: digest.clone(),
-                    charge: resident.charge,
-                    generation: resident.generation,
-                })
-                .chain(
-                    entries
-                        .small
-                        .iter()
-                        .rev()
-                        .map(|(digest, resident)| ManifestEntry {
-                            queue: ManifestQueue::S3Small,
-                            hits: resident.hits,
-                            digest: digest.clone(),
-                            charge: resident.charge,
-                            generation: resident.generation,
-                        }),
-                )
-                .collect(),
-        }
+        self.0
+            .main
+            .iter()
+            .rev()
+            .map(|(digest, resident)| ManifestEntry {
+                queue: ManifestQueue::S3Main,
+                hits: resident.hits,
+                digest: digest.clone(),
+                charge: resident.charge,
+                generation: resident.generation,
+            })
+            .chain(
+                self.0
+                    .small
+                    .iter()
+                    .rev()
+                    .map(|(digest, resident)| ManifestEntry {
+                        queue: ManifestQueue::S3Small,
+                        hits: resident.hits,
+                        digest: digest.clone(),
+                        charge: resident.charge,
+                        generation: resident.generation,
+                    }),
+            )
+            .collect()
     }
 
     pub(super) fn restore_manifest(&mut self, entry: ManifestEntry, file: CachedFile) {
@@ -178,17 +135,12 @@ impl Entries {
             generation: entry.generation,
             hits: entry.hits.min(3),
         };
-        match self {
-            Self::Lru(entries) => {
-                entries.put(entry.digest, resident);
+        match entry.queue {
+            ManifestQueue::S3Main => self.0.push_main(entry.digest, resident),
+            ManifestQueue::S3Small => {
+                self.0.small_bytes += resident.charge;
+                self.0.small.put(entry.digest, resident);
             }
-            Self::S3Fifo(entries) => match entry.queue {
-                ManifestQueue::S3Main => entries.push_main(entry.digest, resident),
-                ManifestQueue::Lru | ManifestQueue::S3Small => {
-                    entries.small_bytes += resident.charge;
-                    entries.small.put(entry.digest, resident);
-                }
-            },
         }
     }
 }

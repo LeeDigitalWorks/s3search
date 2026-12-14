@@ -67,17 +67,6 @@ async fn directory_maintenance_serves_quiet_tenant_while_hot_tenant_is_blocked()
 
 #[test]
 fn production_raw_read_policy_is_explicit_shared_and_reported() {
-    for value in [None, Some("0")] {
-        assert!(!raw_read_sharing_from(value).unwrap());
-    }
-    assert!(raw_read_sharing_from(Some("1")).unwrap());
-    for value in ["", "true", "false", "2"] {
-        assert!(matches!(
-            raw_read_sharing_from(Some(value)),
-            Err(Error::Invalid(message)) if message == "S3SEARCH_RAW_READS_WITH_IMMUTABLE_IO must be 0 or 1"
-        ));
-    }
-
     let original = s3v_objstore::ImmutableIoBudget::default();
     let shared = original.clone().with_raw_read_sharing(true);
     assert!(!original.includes_raw_reads());
@@ -234,28 +223,6 @@ async fn production_cpu_owner_is_shared_with_profile_and_engine() {
                 .expect("the configured owner remains on the cache")
         )
     );
-}
-
-#[test]
-fn production_disk_cache_policy_defaults_to_s3_fifo_and_validates_explicit_values() {
-    assert_eq!(
-        checkpoint_disk_cache_policy(None).unwrap(),
-        CheckpointDiskCachePolicy::S3Fifo
-    );
-    assert_eq!(
-        checkpoint_disk_cache_policy(Some("lru")).unwrap(),
-        CheckpointDiskCachePolicy::Lru
-    );
-    assert_eq!(
-        checkpoint_disk_cache_policy(Some("s3-fifo")).unwrap(),
-        CheckpointDiskCachePolicy::S3Fifo
-    );
-    for value in ["", "S3-FIFO", "sieve"] {
-        assert!(matches!(
-            checkpoint_disk_cache_policy(Some(value)),
-            Err(Error::Invalid(_))
-        ));
-    }
 }
 
 #[tokio::test]

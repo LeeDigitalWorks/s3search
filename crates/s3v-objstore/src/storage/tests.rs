@@ -2039,11 +2039,7 @@ async fn persistent_disk_cache_survives_store_restart_and_falls_back_on_corrupti
             .with_encryption(Arc::new(SyntheticCipher))
             .with_metrics(observer)
             .with_checkpoint_disk_cache_persistent(true)
-            .with_checkpoint_disk_cache_policy(
-                root.path(),
-                limits,
-                CheckpointDiskCachePolicy::S3Fifo,
-            )
+            .with_checkpoint_disk_cache_limits(root.path(), limits)
             .unwrap()
     };
     let read_count = |observer: &CacheObservations, source: &'static str| {

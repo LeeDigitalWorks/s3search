@@ -190,7 +190,6 @@ pub(super) struct ReadCache<K, V> {
     pub(super) budget: usize,
     max_entries: usize,
     pub(super) per_tenant_budget: Option<usize>,
-    pub(super) scan_resistant: bool,
     total_bytes: Arc<AtomicUsize>,
     total_entries: Arc<AtomicUsize>,
     access_clock: Arc<AtomicU64>,
@@ -205,7 +204,6 @@ impl<K, V> Clone for ReadCache<K, V> {
             budget: self.budget,
             max_entries: self.max_entries,
             per_tenant_budget: self.per_tenant_budget,
-            scan_resistant: self.scan_resistant,
             total_bytes: Arc::clone(&self.total_bytes),
             total_entries: Arc::clone(&self.total_entries),
             access_clock: Arc::clone(&self.access_clock),
@@ -237,7 +235,6 @@ pub(super) struct PrehashedLru<K, V> {
     cold_head: u32,
     len: usize,
     cold_len: usize,
-    scan_resistant: bool,
 }
 
 impl<K, V> Default for PrehashedLru<K, V> {
@@ -251,17 +248,11 @@ impl<K, V> Default for PrehashedLru<K, V> {
             cold_head: LRU_NONE,
             len: 0,
             cold_len: 0,
-            scan_resistant: false,
         }
     }
 }
 
 impl<K: Eq, V> PrehashedLru<K, V> {
-    #[inline]
-    pub(super) fn set_scan_resistance(&mut self, enabled: bool) {
-        self.scan_resistant = enabled;
-    }
-
     #[inline]
     pub(super) fn has_cold(&self) -> bool {
         self.cold_len > 0
@@ -407,15 +398,6 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         self.cold_head = slot_idx;
     }
 
-    #[inline]
-    fn move_to_front(&mut self, slot_idx: u32) {
-        if self.head == slot_idx {
-            return;
-        }
-        self.unlink(slot_idx);
-        self.link_front(slot_idx);
-    }
-
     fn remove_at(&mut self, mut pos: usize, slot_idx: usize) -> CacheEntry<K, V> {
         self.unlink(slot_idx as u32);
         let mut slot = self.slots[slot_idx].take().expect("removing live slot");
@@ -457,14 +439,13 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
-    pub(super) fn peek_slot_hashed_with_is_head<Q: KeyEquivalent<K> + ?Sized>(
+    pub(super) fn peek_slot_hashed<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         hash: u64,
         key: &Q,
-    ) -> Option<(bool, &LruSlot<K, V>)> {
+    ) -> Option<&LruSlot<K, V>> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
-        let is_head = self.head == slot_idx as u32;
-        self.slots[slot_idx].as_ref().map(|slot| (is_head, slot))
+        self.slots[slot_idx].as_ref()
     }
 
     #[inline]
@@ -486,18 +467,14 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         key: &Q,
     ) -> Option<&mut CacheEntry<K, V>> {
         let (_, slot_idx) = self.find_slot_pos(hash, key)?;
-        if self.scan_resistant {
-            let slot = self.slots[slot_idx].as_mut().expect("live slot");
-            let freq = slot.freq.get_mut();
-            let was_cold = *freq == 0;
-            *freq = (*freq).saturating_add(1).min(3);
-            if was_cold {
-                self.cold_len -= 1;
-                self.unlink(slot_idx as u32);
-                self.link_front(slot_idx as u32);
-            }
-        } else {
-            self.move_to_front(slot_idx as u32);
+        let slot = self.slots[slot_idx].as_mut().expect("live slot");
+        let freq = slot.freq.get_mut();
+        let was_cold = *freq == 0;
+        *freq = (*freq).saturating_add(1).min(3);
+        if was_cold {
+            self.cold_len -= 1;
+            self.unlink(slot_idx as u32);
+            self.link_front(slot_idx as u32);
         }
         self.slots[slot_idx].as_mut().map(|slot| &mut slot.entry)
     }
@@ -544,35 +521,33 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         if self.tail == LRU_NONE {
             return None;
         }
-        if self.scan_resistant {
-            loop {
-                let tail_idx = self.tail as usize;
-                let freq = self.slots[tail_idx]
-                    .as_ref()
-                    .expect("live tail")
-                    .freq
-                    .load(Relaxed);
-                if freq == 0 {
-                    break;
-                }
-                let new_seq = {
-                    let slot = self.slots[tail_idx].as_ref().expect("live tail");
-                    on_second_chance(&slot.entry.key)
-                };
-                let new_freq = freq - 1;
-                {
-                    let slot = self.slots[tail_idx].as_mut().expect("live tail");
-                    *slot.freq.get_mut() = new_freq;
-                    slot.entry.access_seq = new_seq;
-                }
-                self.unlink(tail_idx as u32);
-                if new_freq == 0 {
-                    self.cold_len += 1;
-                    self.link_cold_front(tail_idx as u32);
-                    break;
-                }
-                self.link_front(tail_idx as u32);
+        loop {
+            let tail_idx = self.tail as usize;
+            let freq = self.slots[tail_idx]
+                .as_ref()
+                .expect("live tail")
+                .freq
+                .load(Relaxed);
+            if freq == 0 {
+                break;
             }
+            let new_seq = {
+                let slot = self.slots[tail_idx].as_ref().expect("live tail");
+                on_second_chance(&slot.entry.key)
+            };
+            let new_freq = freq - 1;
+            {
+                let slot = self.slots[tail_idx].as_mut().expect("live tail");
+                *slot.freq.get_mut() = new_freq;
+                slot.entry.access_seq = new_seq;
+            }
+            self.unlink(tail_idx as u32);
+            if new_freq == 0 {
+                self.cold_len += 1;
+                self.link_cold_front(tail_idx as u32);
+                break;
+            }
+            self.link_front(tail_idx as u32);
         }
         let tail_idx = self.tail as usize;
         let (hash, mask) = {
@@ -609,17 +584,13 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             let slot = self.slots[slot_idx].as_mut().expect("live bucket slot");
             if slot.hash == hash && slot.entry.key == entry.key {
                 let replaced = std::mem::replace(&mut slot.entry, entry);
-                if self.scan_resistant {
-                    let freq = slot.freq.get_mut();
-                    let was_cold = *freq == 0;
-                    *freq = (*freq).saturating_add(1).min(3);
-                    if was_cold {
-                        self.cold_len -= 1;
-                        self.unlink(slot_idx as u32);
-                        self.link_front(slot_idx as u32);
-                    }
-                } else {
-                    self.move_to_front(slot_idx as u32);
+                let freq = slot.freq.get_mut();
+                let was_cold = *freq == 0;
+                *freq = (*freq).saturating_add(1).min(3);
+                if was_cold {
+                    self.cold_len -= 1;
+                    self.unlink(slot_idx as u32);
+                    self.link_front(slot_idx as u32);
                 }
                 return Some(replaced);
             }
@@ -649,11 +620,7 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         self.buckets[pos] = (new_idx + 1) as u32;
         self.len += 1;
         self.cold_len += 1;
-        if self.scan_resistant {
-            self.link_cold_front(new_idx as u32);
-        } else {
-            self.link_front(new_idx as u32);
-        }
+        self.link_cold_front(new_idx as u32);
         None
     }
 
@@ -1179,7 +1146,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             budget,
             max_entries,
             per_tenant_budget: None,
-            scan_resistant: false,
             total_bytes: Arc::new(AtomicUsize::new(0)),
             total_entries: Arc::new(AtomicUsize::new(0)),
             access_clock: Arc::new(AtomicU64::new(1)),
@@ -1187,14 +1153,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             evict_lock: Arc::new(EvictLock::new()),
             stripes: Arc::new(stripes),
         }
-    }
-
-    pub(super) fn with_scan_resistance(mut self, enabled: bool) -> Self {
-        self.scan_resistant = enabled;
-        for stripe in self.stripes.iter() {
-            stripe.write().entries.set_scan_resistance(enabled);
-        }
-        self
     }
 
     fn next_seq(&self) -> u64 {
@@ -1392,19 +1350,12 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let stripe = self.stripes[idx].read();
-            let (is_head, slot) = stripe.entries.peek_slot_hashed_with_is_head(hash, key)?;
-            if self.scan_resistant {
-                let f = slot.freq.load(Relaxed);
-                if f > 0 {
-                    if f < 3 {
-                        let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
-                    }
-                    return Some((Arc::clone(&slot.entry.value), slot.entry.charge));
+            let slot = stripe.entries.peek_slot_hashed(hash, key)?;
+            let f = slot.freq.load(Relaxed);
+            if f > 0 {
+                if f < 3 {
+                    let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
                 }
-            } else if !track_tenant
-                && is_head
-                && slot.entry.access_seq == self.access_clock.load(Relaxed)
-            {
                 return Some((Arc::clone(&slot.entry.value), slot.entry.charge));
             }
         }
@@ -1602,26 +1553,12 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let stripe = self.stripes[idx].read();
-            if let Some((is_head, slot)) = stripe.entries.peek_slot_hashed_with_is_head(hash, &key)
-            {
-                if self.scan_resistant {
-                    let f = slot.freq.load(Relaxed);
-                    if f > 0 {
-                        if f < 3 {
-                            let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
-                        }
-                        if let Some(t) = trace {
-                            t.already_present += 1;
-                        }
-                        let existing_val = Arc::clone(&slot.entry.value);
-                        drop(stripe);
-                        drop(value);
-                        return existing_val;
+            if let Some(slot) = stripe.entries.peek_slot_hashed(hash, &key) {
+                let f = slot.freq.load(Relaxed);
+                if f > 0 {
+                    if f < 3 {
+                        let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
                     }
-                } else if !track_tenant
-                    && is_head
-                    && slot.entry.access_seq == self.access_clock.load(Relaxed)
-                {
                     if let Some(t) = trace {
                         t.already_present += 1;
                     }
@@ -1857,7 +1794,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         else {
             return Some(Err(()));
         };
-        if !self.entries.scan_resistant || freq == 0 {
+        if freq == 0 {
             return Some(Ok((freq, *seq)));
         }
         let mut best = (freq, *seq);
@@ -1879,7 +1816,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
     }
 
     fn peek_oldest_for_tenant(&mut self, tenant: &str) -> Option<(u8, u64)> {
-        let scan_resistant = self.entries.scan_resistant;
         let queue = self.tenant_order.get_mut(tenant)?;
         while let Some((seq, key)) = queue.front() {
             let hash = cache_key_hash(key.as_ref());
@@ -1888,7 +1824,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
                 .peek_hashed_with_freq(hash, key.as_ref())
                 .filter(|(_, entry)| entry.access_seq == *seq)
             {
-                if !scan_resistant || freq == 0 {
+                if freq == 0 {
                     return Some((freq, *seq));
                 }
                 let mut best = (freq, *seq);
@@ -1960,7 +1896,6 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         tenant: &str,
         access_clock: &AtomicU64,
     ) -> Option<CacheEntry<K, V>> {
-        let scan_resistant = self.entries.scan_resistant;
         loop {
             let (seq, key) = {
                 let queue = self.tenant_order.get_mut(tenant)?;
@@ -1977,7 +1912,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
             if entry_seq != seq {
                 continue;
             }
-            if scan_resistant && freq > 0 {
+            if freq > 0 {
                 let new_seq = access_clock.fetch_add(1, Relaxed);
                 self.entries
                     .second_chance_hashed(hash, key.as_ref(), new_seq);

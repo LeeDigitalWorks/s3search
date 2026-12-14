@@ -1,5 +1,5 @@
 use super::{
-    CheckpointDiskCachePolicy, MIN_ENTRY_CHARGE, State,
+    MIN_ENTRY_CHARGE, State,
     policy::{CachedFile, Entries, ManifestEntry, ManifestQueue},
 };
 use s3v_format::layout::checksum;
@@ -297,7 +297,6 @@ pub(super) fn load_persistent_state(
     entries_dir: &Path,
     manifest_path: &Path,
     wal_path: &Path,
-    policy: CheckpointDiskCachePolicy,
     capacity_bytes: u64,
     max_entries: usize,
 ) -> std::io::Result<(State, u64)> {
@@ -331,7 +330,7 @@ pub(super) fn load_persistent_state(
 
     let mut max_op_seq = snapshot_seq;
     let mut max_gen = 0u64;
-    let mut entries = Entries::new(policy, capacity_bytes);
+    let mut entries = Entries::new(capacity_bytes);
     let mut charged = 0u64;
 
     for entry in parsed_entries {

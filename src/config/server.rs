@@ -682,7 +682,6 @@ pub struct CacheSection {
     pub disk_dir: Option<String>,
     pub disk_mib: usize,
     pub disk_min_free_mib: usize,
-    pub disk_policy: String,
     pub disk_concurrency: usize,
     pub disk_persistent: bool,
     pub lexical_dir: Option<String>,
@@ -700,7 +699,6 @@ impl Default for CacheSection {
             disk_dir: None,
             disk_mib: DEFAULT_DISK_CACHE_MIB,
             disk_min_free_mib: 0,
-            disk_policy: "s3-fifo".into(),
             disk_concurrency: 8,
             disk_persistent: false,
             lexical_dir: None,
@@ -738,11 +736,6 @@ impl CacheSection {
             self.disk_min_free_mib,
             0..=MAX_DISK_CACHE_MIB,
         )?;
-        if !matches!(self.disk_policy.as_str(), "s3-fifo" | "lru") {
-            return Err(Error::Invalid(
-                "cache.disk_policy must be lru or s3-fifo".into(),
-            ));
-        }
         validate_usize_range(
             "cache.disk_concurrency",
             self.disk_concurrency,

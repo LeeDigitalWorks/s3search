@@ -1,0 +1,1292 @@
+#![forbid(unsafe_code)]
+
+//! Columnar metadata-free rerank page codec (`S3VR\x01`).
+//!
+//! Layout:
+//! `[magic "S3VR\x01" | header_dir_len:u32 | header_dir | key_offsets | sorted_keys | sequences | vectors (F32 or IEEE-754 F16) | metadata_offsets | metadata_blob]`
+//!
+//! Separation of keys/sequences, fixed-stride vectors, and variable-length metadata allows
+//! range-reading readers (over plaintext or `S3SE` byte-range decryption) to fetch only
+//! candidate vectors for exact reranking and never fetch or parse metadata until final
+//! `top_k` winners are selected.
+
+use super::{Result, corrupt};
+use crate::{FormatError, MAX_DIMENSION, MAX_METADATA_FIELDS, MAX_TEXT_BYTES, json_encoded_len};
+use bytes::Bytes;
+use s3v_filter::{MAX_METADATA_BYTES, is_finite_scalar, validate_key};
+use s3v_proto::{Document, IndexId, IndexSchema, MAX_BATCH_BYTES, VersionedDocument};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+/// 5-byte magic prefix identifying a columnar rerank page (`S3VR\x01`).
+pub const COLUMNAR_RERANK_MAGIC: &[u8; 5] = b"S3VR\x01";
+
+const MAGIC_AND_LEN_BYTES: usize = COLUMNAR_RERANK_MAGIC.len() + size_of::<u32>();
+const MAX_HEADER_DIR_BYTES: usize = 64 * 1024;
+
+/// Vector coordinate precision stored in the `vectors` column of a columnar rerank page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VectorStoragePrecision {
+    /// IEEE-754 binary32 little-endian (`4` bytes per coordinate).
+    F32,
+    /// IEEE-754 binary16 little-endian (`2` bytes per coordinate, pure safe-Rust codec).
+    F16,
+}
+
+impl VectorStoragePrecision {
+    /// Returns the number of stored bytes per vector coordinate (`4` for `F32`, `2` for `F16`).
+    #[inline]
+    pub const fn bytes_per_element(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+}
+
+/// Pure safe-Rust IEEE-754 binary32 -> binary16 conversion with round-to-nearest-even.
+#[inline]
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 255 {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((mant >> 13) as u16);
+    }
+
+    let h_exp = exp - 112; // (exp - 127) + 15
+    if h_exp >= 31 {
+        return sign | 0x7c00;
+    }
+
+    if h_exp <= 0 {
+        if h_exp < -10 {
+            return sign;
+        }
+        let sig = mant | 0x0080_0000;
+        let shift = (14 - h_exp) as u32;
+        let half_bit = 1_u32 << (shift - 1);
+        let rem_mask = (1_u32 << shift) - 1;
+        let rem = sig & rem_mask;
+        let quot = sig >> shift;
+        let round_up = rem > half_bit || (rem == half_bit && (quot & 1) != 0);
+        let rounded = quot + u32::from(round_up);
+        return sign | (rounded as u16);
+    }
+
+    let rem = mant & 0x1fff;
+    let quot = mant >> 13;
+    let round_up = rem > 0x1000 || (rem == 0x1000 && (quot & 1) != 0);
+    let combined = ((h_exp as u32) << 10) + quot + u32::from(round_up);
+    sign | (combined as u16)
+}
+
+/// Pure safe-Rust IEEE-754 binary16 -> binary32 exact conversion.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let shift = mant.leading_zeros() - 21;
+        let f_mant = ((mant << shift) & 0x03ff) << 13;
+        let f_exp = (127 - 14 - shift) << 23;
+        return f32::from_bits(sign | f_exp | f_mant);
+    }
+
+    if exp == 31 {
+        if mant == 0 {
+            return f32::from_bits(sign | 0x7f80_0000);
+        }
+        return f32::from_bits(sign | 0x7fc0_0000 | (mant << 13));
+    }
+
+    let f_exp = (exp + 112) << 23;
+    let f_mant = mant << 13;
+    f32::from_bits(sign | f_exp | f_mant)
+}
+
+/// Per-row optional text and structured metadata stored in the `metadata_blob` column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnarRowMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// Parsed and structurally validated directory header for a columnar rerank page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnarRerankHeader {
+    pub index: IndexId,
+    pub schema: IndexSchema,
+    pub cursor: u64,
+    pub precision: VectorStoragePrecision,
+    pub row_count: u32,
+    pub total_bytes: u64,
+    pub key_offsets_offset: u64,
+    pub key_offsets_len: u64,
+    pub sorted_keys_offset: u64,
+    pub sorted_keys_len: u64,
+    pub sequences_offset: u64,
+    pub sequences_len: u64,
+    pub vectors_offset: u64,
+    pub vectors_len: u64,
+    pub metadata_offsets_offset: u64,
+    pub metadata_offsets_len: u64,
+    pub metadata_blob_offset: u64,
+    pub metadata_blob_len: u64,
+}
+
+impl ColumnarRerankHeader {
+    /// Returns the minimum prefix byte length required to parse `header_dir`,
+    /// inspecting only the 9-byte `[magic | header_dir_len]` lead-in.
+    pub fn peek_header_bytes(prefix: &[u8]) -> Result<usize> {
+        if prefix.len() < MAGIC_AND_LEN_BYTES {
+            return Err(corrupt("truncated columnar rerank page prefix"));
+        }
+        if &prefix[..COLUMNAR_RERANK_MAGIC.len()] != COLUMNAR_RERANK_MAGIC {
+            return Err(corrupt("invalid columnar rerank page magic"));
+        }
+        let dir_len = u32::from_le_bytes([prefix[5], prefix[6], prefix[7], prefix[8]]) as usize;
+        if dir_len == 0 || dir_len > MAX_HEADER_DIR_BYTES {
+            return Err(corrupt("invalid columnar rerank header directory length"));
+        }
+        MAGIC_AND_LEN_BYTES
+            .checked_add(dir_len)
+            .ok_or_else(|| corrupt("columnar rerank header length overflow"))
+    }
+
+    /// Parses and validates a `ColumnarRerankHeader` from either a full page or any
+    /// prefix covering at least `[magic | header_dir_len | header_dir]`.
+    pub fn parse_prefix(prefix: &[u8]) -> Result<Self> {
+        let header_end = Self::peek_header_bytes(prefix)?;
+        let dir_bytes = prefix
+            .get(MAGIC_AND_LEN_BYTES..header_end)
+            .ok_or_else(|| corrupt("truncated columnar rerank header directory"))?;
+        let header: Self = serde_json::from_slice(dir_bytes)
+            .map_err(|_| corrupt("invalid columnar rerank header directory JSON"))?;
+        header.validate_layout(header_end as u64)?;
+        Ok(header)
+    }
+
+    /// Parses a prefix and verifies its checkpoint scope `(id, schema, cursor)`.
+    pub fn parse_prefix_for_scope(
+        prefix: &[u8],
+        id: &IndexId,
+        schema: &IndexSchema,
+        cursor: u64,
+    ) -> Result<Self> {
+        let header = Self::parse_prefix(prefix)?;
+        if header.index != *id || header.schema != *schema || header.cursor != cursor {
+            return Err(corrupt("columnar rerank page scope mismatch"));
+        }
+        Ok(header)
+    }
+
+    /// Validates internal structural invariants of a caller-supplied or deserialized header.
+    pub fn validate(&self) -> Result<()> {
+        if self.key_offsets_offset < MAGIC_AND_LEN_BYTES as u64 {
+            return Err(corrupt("columnar rerank header start precedes magic"));
+        }
+        self.validate_layout(self.key_offsets_offset)
+    }
+
+    fn validate_layout(&self, expected_start: u64) -> Result<()> {
+        crate::validate_schema(&self.schema)
+            .map_err(|_| corrupt("columnar rerank page invalid schema"))?;
+        let rows = u64::from(self.row_count);
+        if rows == 0 {
+            return Err(corrupt("empty columnar rerank page"));
+        }
+        let offsets_entries = rows
+            .checked_add(1)
+            .ok_or_else(|| corrupt("columnar rerank row count overflow"))?;
+        let expected_offsets_len = offsets_entries
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank offsets length overflow"))?;
+        let expected_sequences_len = rows
+            .checked_mul(size_of::<u64>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank sequences length overflow"))?;
+        let row_vec_bytes = (self.schema.dimension as u64)
+            .checked_mul(self.precision.bytes_per_element() as u64)
+            .ok_or_else(|| corrupt("columnar rerank vector stride overflow"))?;
+        let expected_vectors_len = rows
+            .checked_mul(row_vec_bytes)
+            .ok_or_else(|| corrupt("columnar rerank vectors length overflow"))?;
+
+        if self.key_offsets_offset != expected_start || self.key_offsets_len != expected_offsets_len
+        {
+            return Err(corrupt("columnar rerank key_offsets layout mismatch"));
+        }
+        let expected_sorted_keys_offset = self
+            .key_offsets_offset
+            .checked_add(self.key_offsets_len)
+            .ok_or_else(|| corrupt("columnar rerank sorted_keys offset overflow"))?;
+        if self.sorted_keys_offset != expected_sorted_keys_offset {
+            return Err(corrupt("columnar rerank sorted_keys layout mismatch"));
+        }
+        let expected_sequences_offset =
+            self.sorted_keys_offset
+                .checked_add(self.sorted_keys_len)
+                .ok_or_else(|| corrupt("columnar rerank sequences offset overflow"))?;
+        if self.sequences_offset != expected_sequences_offset
+            || self.sequences_len != expected_sequences_len
+        {
+            return Err(corrupt("columnar rerank sequences layout mismatch"));
+        }
+        let expected_vectors_offset = self
+            .sequences_offset
+            .checked_add(self.sequences_len)
+            .ok_or_else(|| corrupt("columnar rerank vectors offset overflow"))?;
+        if self.vectors_offset != expected_vectors_offset
+            || self.vectors_len != expected_vectors_len
+        {
+            return Err(corrupt("columnar rerank vectors layout mismatch"));
+        }
+        let expected_meta_offsets_offset = self
+            .vectors_offset
+            .checked_add(self.vectors_len)
+            .ok_or_else(|| corrupt("columnar rerank metadata_offsets offset overflow"))?;
+        if self.metadata_offsets_offset != expected_meta_offsets_offset
+            || self.metadata_offsets_len != expected_offsets_len
+        {
+            return Err(corrupt("columnar rerank metadata_offsets layout mismatch"));
+        }
+        let expected_meta_blob_offset = self
+            .metadata_offsets_offset
+            .checked_add(self.metadata_offsets_len)
+            .ok_or_else(|| corrupt("columnar rerank metadata_blob offset overflow"))?;
+        if self.metadata_blob_offset != expected_meta_blob_offset {
+            return Err(corrupt("columnar rerank metadata_blob layout mismatch"));
+        }
+        let expected_total = self
+            .metadata_blob_offset
+            .checked_add(self.metadata_blob_len)
+            .ok_or_else(|| corrupt("columnar rerank total_bytes overflow"))?;
+        if self.total_bytes != expected_total || self.total_bytes > MAX_BATCH_BYTES as u64 {
+            return Err(corrupt(
+                "columnar rerank total_bytes mismatch or out of bounds",
+            ));
+        }
+        if self.sorted_keys_len > u64::from(u32::MAX)
+            || self.metadata_blob_len > u64::from(u32::MAX)
+        {
+            return Err(corrupt("columnar rerank section exceeds u32 offset range"));
+        }
+        Ok(())
+    }
+
+    /// Returns the byte stride of a single encoded vector row.
+    #[inline]
+    pub fn vector_row_bytes(&self) -> u64 {
+        (self.schema.dimension as u64) * (self.precision.bytes_per_element() as u64)
+    }
+
+    /// Returns the exact contiguous byte range covering `[key_offsets | sorted_keys | sequences]`.
+    #[inline]
+    pub fn keys_and_sequences_range(&self) -> Range<u64> {
+        self.key_offsets_offset..(self.sequences_offset + self.sequences_len)
+    }
+
+    /// Returns the byte range of the `key_offsets` table.
+    #[inline]
+    pub fn key_offsets_range(&self) -> Range<u64> {
+        self.key_offsets_offset..(self.key_offsets_offset + self.key_offsets_len)
+    }
+
+    /// Returns the byte range of the `sorted_keys` UTF-8 blob.
+    #[inline]
+    pub fn sorted_keys_range(&self) -> Range<u64> {
+        self.sorted_keys_offset..(self.sorted_keys_offset + self.sorted_keys_len)
+    }
+
+    /// Returns the byte range of the `sequences` `u64` array.
+    #[inline]
+    pub fn sequences_range(&self) -> Range<u64> {
+        self.sequences_offset..(self.sequences_offset + self.sequences_len)
+    }
+
+    /// Returns the byte range of the entire `vectors` column.
+    #[inline]
+    pub fn vectors_range(&self) -> Range<u64> {
+        self.vectors_offset..(self.vectors_offset + self.vectors_len)
+    }
+
+    /// Returns the exact byte range of vector row `row_idx` inside the page.
+    pub fn vector_row_range(&self, row_idx: usize) -> Result<Range<u64>> {
+        if row_idx >= self.row_count as usize {
+            return Err(FormatError::Invalid(format!(
+                "columnar rerank vector row_idx {row_idx} out of bounds for {} rows",
+                self.row_count
+            )));
+        }
+        let stride = self.vector_row_bytes();
+        let rel = (row_idx as u64)
+            .checked_mul(stride)
+            .ok_or_else(|| corrupt("columnar rerank vector row offset overflow"))?;
+        let start = self
+            .vectors_offset
+            .checked_add(rel)
+            .ok_or_else(|| corrupt("columnar rerank vector row start overflow"))?;
+        let end = start
+            .checked_add(stride)
+            .ok_or_else(|| corrupt("columnar rerank vector row end overflow"))?;
+        if end > self.vectors_offset + self.vectors_len {
+            return Err(corrupt("columnar rerank vector row out of section bounds"));
+        }
+        Ok(start..end)
+    }
+
+    /// Returns the exact byte ranges for each candidate index in `indices`, preserving order.
+    pub fn vector_rows_ranges(&self, indices: &[usize]) -> Result<Vec<Range<u64>>> {
+        let mut ranges = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            ranges.push(self.vector_row_range(idx)?);
+        }
+        Ok(ranges)
+    }
+
+    /// Returns the byte range of the `metadata_offsets` table (`(row_count + 1) * 4` bytes).
+    #[inline]
+    pub fn metadata_offsets_range(&self) -> Range<u64> {
+        self.metadata_offsets_offset..(self.metadata_offsets_offset + self.metadata_offsets_len)
+    }
+
+    /// Returns the 8-byte `[start_u32, end_u32]` range inside `metadata_offsets` for `row_idx`.
+    pub fn metadata_offset_entry_range(&self, row_idx: usize) -> Result<Range<u64>> {
+        if row_idx >= self.row_count as usize {
+            return Err(FormatError::Invalid(format!(
+                "columnar rerank metadata row_idx {row_idx} out of bounds for {} rows",
+                self.row_count
+            )));
+        }
+        let rel = (row_idx as u64)
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank metadata entry offset overflow"))?;
+        let start = self
+            .metadata_offsets_offset
+            .checked_add(rel)
+            .ok_or_else(|| corrupt("columnar rerank metadata entry start overflow"))?;
+        let end = start
+            .checked_add(8)
+            .ok_or_else(|| corrupt("columnar rerank metadata entry end overflow"))?;
+        Ok(start..end)
+    }
+
+    /// Resolves the exact byte range of `row_idx`'s metadata JSON slice within the page
+    /// given the full `metadata_offsets` section bytes.
+    pub fn metadata_row_range(
+        &self,
+        row_idx: usize,
+        metadata_offsets: &[u8],
+    ) -> Result<Range<u64>> {
+        if metadata_offsets.len() as u64 != self.metadata_offsets_len {
+            return Err(corrupt(
+                "columnar rerank metadata_offsets slice length mismatch",
+            ));
+        }
+        if row_idx >= self.row_count as usize {
+            return Err(FormatError::Invalid(format!(
+                "columnar rerank metadata row_idx {row_idx} out of bounds for {} rows",
+                self.row_count
+            )));
+        }
+        let pos = row_idx
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| corrupt("columnar rerank metadata offset index overflow"))?;
+        let entry = metadata_offsets
+            .get(pos..pos + 8)
+            .ok_or_else(|| corrupt("truncated columnar rerank metadata_offsets"))?;
+        self.metadata_row_range_from_entry(entry)
+    }
+
+    /// Resolves the exact byte range of a row's metadata JSON slice within the page
+    /// given its 8-byte `[start_u32, end_u32]` entry fetched via `metadata_offset_entry_range`.
+    pub fn metadata_row_range_from_entry(&self, entry_bytes: &[u8]) -> Result<Range<u64>> {
+        if entry_bytes.len() != 8 {
+            return Err(corrupt(
+                "invalid columnar rerank metadata offset entry length",
+            ));
+        }
+        let rel_start = u64::from(u32::from_le_bytes([
+            entry_bytes[0],
+            entry_bytes[1],
+            entry_bytes[2],
+            entry_bytes[3],
+        ]));
+        let rel_end = u64::from(u32::from_le_bytes([
+            entry_bytes[4],
+            entry_bytes[5],
+            entry_bytes[6],
+            entry_bytes[7],
+        ]));
+        if rel_start > rel_end || rel_end > self.metadata_blob_len {
+            return Err(corrupt("columnar rerank metadata row offset out of bounds"));
+        }
+        let start = self
+            .metadata_blob_offset
+            .checked_add(rel_start)
+            .ok_or_else(|| corrupt("columnar rerank metadata row start overflow"))?;
+        let end = self
+            .metadata_blob_offset
+            .checked_add(rel_end)
+            .ok_or_else(|| corrupt("columnar rerank metadata row end overflow"))?;
+        Ok(start..end)
+    }
+
+    /// Returns the byte range of the entire `metadata_blob` section.
+    #[inline]
+    pub fn metadata_blob_range(&self) -> Range<u64> {
+        self.metadata_blob_offset..(self.metadata_blob_offset + self.metadata_blob_len)
+    }
+}
+
+/// Encodes sorted, validated checkpoint records into a columnar rerank page (`S3VR\x01`)
+/// bounded by `MAX_BATCH_BYTES`.
+pub fn encode_columnar_rerank_page(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    precision: VectorStoragePrecision,
+    records: &[VersionedDocument],
+) -> Result<Bytes> {
+    encode_columnar_rerank_page_with_limit(id, schema, cursor, precision, records, MAX_BATCH_BYTES)
+}
+
+/// Encodes sorted, validated checkpoint records into a columnar rerank page (`S3VR\x01`)
+/// bounded by `max_page_bytes` (`1..=MAX_BATCH_BYTES`).
+pub fn encode_columnar_rerank_page_with_limit(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    precision: VectorStoragePrecision,
+    records: &[VersionedDocument],
+    max_page_bytes: usize,
+) -> Result<Bytes> {
+    crate::validate_schema(schema)?;
+    if !(1..=MAX_BATCH_BYTES).contains(&max_page_bytes) {
+        return Err(FormatError::Invalid(
+            "invalid columnar rerank page byte limit".into(),
+        ));
+    }
+    if records.is_empty() {
+        return Err(FormatError::Invalid(
+            "columnar rerank page requires at least one record".into(),
+        ));
+    }
+    let row_count = u32::try_from(records.len())
+        .map_err(|_| FormatError::Capacity("columnar rerank row count exceeds u32".into()))?;
+
+    let mut key_offsets = Vec::with_capacity((records.len() + 1) * size_of::<u32>());
+    let mut sorted_keys = Vec::new();
+    let mut sequences = Vec::with_capacity(records.len() * size_of::<u64>());
+    let vec_stride = schema
+        .dimension
+        .checked_mul(precision.bytes_per_element())
+        .ok_or_else(|| FormatError::Capacity("columnar rerank vector stride overflow".into()))?;
+    let total_vec_bytes = records
+        .len()
+        .checked_mul(vec_stride)
+        .ok_or_else(|| FormatError::Capacity("columnar rerank vectors length overflow".into()))?;
+    let mut vectors = Vec::with_capacity(total_vec_bytes);
+    let mut metadata_offsets = Vec::with_capacity((records.len() + 1) * size_of::<u32>());
+    let mut metadata_blob = Vec::new();
+
+    let mut seen_sequences = BTreeSet::new();
+    let mut prev_key: Option<&str> = None;
+
+    key_offsets.extend_from_slice(&0_u32.to_le_bytes());
+    metadata_offsets.extend_from_slice(&0_u32.to_le_bytes());
+
+    for record in records {
+        crate::validate_record(schema, cursor, record)?;
+        let doc = &record.document;
+        if let Some(prev) = prev_key
+            && prev >= doc.key.as_str()
+        {
+            return Err(FormatError::Invalid(
+                "columnar rerank records must have strictly sorted unique keys".into(),
+            ));
+        }
+        prev_key = Some(doc.key.as_str());
+        if !seen_sequences.insert(record.sequence) {
+            return Err(FormatError::Invalid(
+                "columnar rerank records must have unique sequences".into(),
+            ));
+        }
+
+        sorted_keys.extend_from_slice(doc.key.as_bytes());
+        let key_end = u32::try_from(sorted_keys.len())
+            .map_err(|_| FormatError::Capacity("columnar rerank keys exceed u32".into()))?;
+        key_offsets.extend_from_slice(&key_end.to_le_bytes());
+        sequences.extend_from_slice(&record.sequence.to_le_bytes());
+
+        match precision {
+            VectorStoragePrecision::F32 => {
+                for &v in &doc.vector {
+                    vectors.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            VectorStoragePrecision::F16 => {
+                let mut f16_norm_sq = 0.0_f64;
+                for &v in &doc.vector {
+                    let h = f32_to_f16(v);
+                    let decoded = f16_to_f32(h);
+                    if !decoded.is_finite() {
+                        return Err(FormatError::Invalid(
+                            "vector coordinate overflows IEEE-754 f16".into(),
+                        ));
+                    }
+                    f16_norm_sq += f64::from(decoded) * f64::from(decoded);
+                    vectors.extend_from_slice(&h.to_le_bytes());
+                }
+                if schema.metric == s3v_proto::Metric::Cosine && f16_norm_sq == 0.0 {
+                    return Err(FormatError::Invalid(
+                        "cosine vector underflows to zero norm in IEEE-754 f16".into(),
+                    ));
+                }
+            }
+        }
+
+        let row_meta = ColumnarRowMetadata {
+            text: doc.text.clone(),
+            metadata: doc.metadata.clone(),
+        };
+        let encoded_meta = serde_json::to_vec(&row_meta)?;
+        metadata_blob.extend_from_slice(&encoded_meta);
+        let meta_end = u32::try_from(metadata_blob.len())
+            .map_err(|_| FormatError::Capacity("columnar rerank metadata exceeds u32".into()))?;
+        metadata_offsets.extend_from_slice(&meta_end.to_le_bytes());
+    }
+
+    // Solve fixed-point length for JSON header_dir (offsets depend on header_dir.len()).
+    let mut header_dir_len_guess = 0_usize;
+    let header_dir_bytes = loop {
+        let start = (MAGIC_AND_LEN_BYTES + header_dir_len_guess) as u64;
+        let key_offsets_offset = start;
+        let key_offsets_len = key_offsets.len() as u64;
+        let sorted_keys_offset = key_offsets_offset + key_offsets_len;
+        let sorted_keys_len = sorted_keys.len() as u64;
+        let sequences_offset = sorted_keys_offset + sorted_keys_len;
+        let sequences_len = sequences.len() as u64;
+        let vectors_offset = sequences_offset + sequences_len;
+        let vectors_len = vectors.len() as u64;
+        let metadata_offsets_offset = vectors_offset + vectors_len;
+        let metadata_offsets_len = metadata_offsets.len() as u64;
+        let metadata_blob_offset = metadata_offsets_offset + metadata_offsets_len;
+        let metadata_blob_len = metadata_blob.len() as u64;
+        let total_bytes = metadata_blob_offset + metadata_blob_len;
+
+        let header = ColumnarRerankHeader {
+            index: id.clone(),
+            schema: schema.clone(),
+            cursor,
+            precision,
+            row_count,
+            total_bytes,
+            key_offsets_offset,
+            key_offsets_len,
+            sorted_keys_offset,
+            sorted_keys_len,
+            sequences_offset,
+            sequences_len,
+            vectors_offset,
+            vectors_len,
+            metadata_offsets_offset,
+            metadata_offsets_len,
+            metadata_blob_offset,
+            metadata_blob_len,
+        };
+        let serialized = serde_json::to_vec(&header)?;
+        if serialized.len() == header_dir_len_guess {
+            break serialized;
+        }
+        header_dir_len_guess = serialized.len();
+    };
+
+    if header_dir_bytes.len() > MAX_HEADER_DIR_BYTES {
+        return Err(FormatError::Capacity(
+            "columnar rerank header directory exceeds bound".into(),
+        ));
+    }
+    let total_len = MAGIC_AND_LEN_BYTES
+        + header_dir_bytes.len()
+        + key_offsets.len()
+        + sorted_keys.len()
+        + sequences.len()
+        + vectors.len()
+        + metadata_offsets.len()
+        + metadata_blob.len();
+    if total_len > max_page_bytes {
+        return Err(FormatError::Capacity(
+            "columnar rerank page exceeds byte limit".into(),
+        ));
+    }
+
+    let mut page = Vec::with_capacity(total_len);
+    page.extend_from_slice(COLUMNAR_RERANK_MAGIC);
+    page.extend_from_slice(&(header_dir_bytes.len() as u32).to_le_bytes());
+    page.extend_from_slice(&header_dir_bytes);
+    page.extend_from_slice(&key_offsets);
+    page.extend_from_slice(&sorted_keys);
+    page.extend_from_slice(&sequences);
+    page.extend_from_slice(&vectors);
+    page.extend_from_slice(&metadata_offsets);
+    page.extend_from_slice(&metadata_blob);
+    debug_assert_eq!(page.len(), total_len);
+    Ok(Bytes::from(page))
+}
+
+/// Decodes a single vector row slice fetched via `ColumnarRerankHeader::vector_row_range`.
+pub fn decode_columnar_vector_slice(
+    slice: &[u8],
+    dimension: usize,
+    precision: VectorStoragePrecision,
+) -> Result<Vec<f32>> {
+    if !(1..=MAX_DIMENSION).contains(&dimension) {
+        return Err(corrupt("invalid columnar vector dimension"));
+    }
+    let expected = dimension
+        .checked_mul(precision.bytes_per_element())
+        .ok_or_else(|| corrupt("columnar vector slice size overflow"))?;
+    if slice.len() != expected {
+        return Err(corrupt("columnar vector slice length mismatch"));
+    }
+    let mut out = Vec::with_capacity(dimension);
+    match precision {
+        VectorStoragePrecision::F32 => {
+            for chunk in slice.chunks_exact(4) {
+                let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !value.is_finite() {
+                    return Err(corrupt(
+                        "non-finite f32 coordinate in columnar vector slice",
+                    ));
+                }
+                out.push(value);
+            }
+        }
+        VectorStoragePrecision::F16 => {
+            for chunk in slice.chunks_exact(2) {
+                let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let value = f16_to_f32(raw);
+                if !value.is_finite() {
+                    return Err(corrupt(
+                        "non-finite f16 coordinate in columnar vector slice",
+                    ));
+                }
+                out.push(value);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes and validates a single row's metadata JSON slice fetched via
+/// `ColumnarRerankHeader::metadata_row_range`.
+pub fn decode_columnar_metadata_slice(slice: &[u8]) -> Result<ColumnarRowMetadata> {
+    if slice.is_empty() || slice.len() > MAX_BATCH_BYTES {
+        return Err(corrupt("invalid columnar metadata slice size"));
+    }
+    let row: ColumnarRowMetadata =
+        serde_json::from_slice(slice).map_err(|_| corrupt("invalid columnar metadata row JSON"))?;
+    if row.text.as_ref().is_some_and(|t| t.len() > MAX_TEXT_BYTES) {
+        return Err(corrupt("columnar metadata row text exceeds 64 KiB"));
+    }
+    if row.metadata.len() > MAX_METADATA_FIELDS {
+        return Err(corrupt("columnar metadata row exceeds 32 fields"));
+    }
+    for (field, value) in &row.metadata {
+        validate_key(field).map_err(|_| corrupt("invalid columnar metadata field key"))?;
+        if !is_finite_scalar(value) {
+            return Err(corrupt("columnar metadata value must be finite scalar"));
+        }
+        if value.as_str().is_some_and(|s| s.len() > MAX_METADATA_BYTES) {
+            return Err(corrupt("columnar metadata scalar too large"));
+        }
+    }
+    let encoded_meta_len =
+        json_encoded_len(&row.metadata).map_err(|_| corrupt("columnar metadata JSON size"))?;
+    if encoded_meta_len > MAX_METADATA_BYTES {
+        return Err(corrupt("columnar metadata exceeds 16 KiB encoded"));
+    }
+    Ok(row)
+}
+
+/// Decodes the contiguous `[key_offsets | sorted_keys | sequences]` slice fetched via
+/// `ColumnarRerankHeader::keys_and_sequences_range`.
+pub fn decode_columnar_keys_and_sequences(
+    header: &ColumnarRerankHeader,
+    slice: &[u8],
+) -> Result<Vec<(String, u64)>> {
+    header.validate()?;
+    let range = header.keys_and_sequences_range();
+    let expected_len = usize::try_from(
+        range
+            .end
+            .checked_sub(range.start)
+            .ok_or_else(|| corrupt("columnar keys_and_sequences range invalid"))?,
+    )
+    .map_err(|_| corrupt("columnar keys_and_sequences length overflow"))?;
+    if slice.len() != expected_len {
+        return Err(corrupt("columnar keys_and_sequences slice length mismatch"));
+    }
+    let key_offsets_len = usize::try_from(header.key_offsets_len)
+        .map_err(|_| corrupt("columnar key_offsets length overflow"))?;
+    let sorted_keys_len = usize::try_from(header.sorted_keys_len)
+        .map_err(|_| corrupt("columnar sorted_keys length overflow"))?;
+    let keys_end = key_offsets_len
+        .checked_add(sorted_keys_len)
+        .ok_or_else(|| corrupt("columnar keys section offset overflow"))?;
+    let key_offsets_bytes = slice
+        .get(..key_offsets_len)
+        .ok_or_else(|| corrupt("columnar key_offsets slice out of bounds"))?;
+    let sorted_keys_bytes = slice
+        .get(key_offsets_len..keys_end)
+        .ok_or_else(|| corrupt("columnar sorted_keys slice out of bounds"))?;
+    let sequences_bytes = slice
+        .get(keys_end..)
+        .ok_or_else(|| corrupt("columnar sequences slice out of bounds"))?;
+
+    let rows = header.row_count as usize;
+    let mut result = Vec::with_capacity(rows);
+    let first_off_bytes = key_offsets_bytes
+        .get(..4)
+        .ok_or_else(|| corrupt("truncated columnar key_offsets"))?;
+    let mut prev_offset = u32::from_le_bytes([
+        first_off_bytes[0],
+        first_off_bytes[1],
+        first_off_bytes[2],
+        first_off_bytes[3],
+    ]);
+    if prev_offset != 0 {
+        return Err(corrupt("columnar key_offsets must start at 0"));
+    }
+    let mut prev_key: Option<String> = None;
+    let mut seen_seq = BTreeSet::new();
+
+    for row_idx in 0..rows {
+        let next_pos = (row_idx + 1)
+            .checked_mul(4)
+            .ok_or_else(|| corrupt("columnar key_offsets index overflow"))?;
+        let next_off_bytes = key_offsets_bytes
+            .get(next_pos..next_pos + 4)
+            .ok_or_else(|| corrupt("truncated columnar key_offsets entry"))?;
+        let next_offset = u32::from_le_bytes([
+            next_off_bytes[0],
+            next_off_bytes[1],
+            next_off_bytes[2],
+            next_off_bytes[3],
+        ]);
+        if next_offset < prev_offset || (next_offset as usize) > sorted_keys_bytes.len() {
+            return Err(corrupt("columnar key_offsets monotonic bounds violated"));
+        }
+        let key_bytes = sorted_keys_bytes
+            .get(prev_offset as usize..next_offset as usize)
+            .ok_or_else(|| corrupt("columnar key slice out of bounds"))?;
+        let key = std::str::from_utf8(key_bytes)
+            .map_err(|_| corrupt("columnar key is not valid UTF-8"))?;
+        validate_key(key).map_err(|_| corrupt("invalid key in columnar rerank page"))?;
+        if let Some(prev) = prev_key.as_deref()
+            && prev >= key
+        {
+            return Err(corrupt("columnar keys are not strictly sorted"));
+        }
+        prev_key = Some(key.to_owned());
+        prev_offset = next_offset;
+
+        let seq_pos = row_idx
+            .checked_mul(8)
+            .ok_or_else(|| corrupt("columnar sequence index overflow"))?;
+        let seq_bytes = sequences_bytes
+            .get(seq_pos..seq_pos + 8)
+            .ok_or_else(|| corrupt("truncated columnar sequence entry"))?;
+        let seq = u64::from_le_bytes([
+            seq_bytes[0],
+            seq_bytes[1],
+            seq_bytes[2],
+            seq_bytes[3],
+            seq_bytes[4],
+            seq_bytes[5],
+            seq_bytes[6],
+            seq_bytes[7],
+        ]);
+        if seq == 0 || seq > header.cursor || !seen_seq.insert(seq) {
+            return Err(corrupt(
+                "invalid or duplicate sequence in columnar rerank page",
+            ));
+        }
+        result.push((key.to_owned(), seq));
+    }
+    if (prev_offset as usize) != sorted_keys_bytes.len() {
+        return Err(corrupt(
+            "columnar key_offsets final offset does not match sorted_keys_len",
+        ));
+    }
+    Ok(result)
+}
+
+/// Decodes a complete columnar rerank page (`S3VR\x01`) into validated `VersionedDocument` records.
+pub fn decode_columnar_rerank_page(
+    payload: &[u8],
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+) -> Result<Vec<VersionedDocument>> {
+    if payload.len() > MAX_BATCH_BYTES {
+        return Err(corrupt("columnar rerank page exceeds 1 MiB"));
+    }
+    let header = ColumnarRerankHeader::parse_prefix_for_scope(payload, id, schema, cursor)?;
+    if payload.len() as u64 != header.total_bytes {
+        return Err(corrupt("columnar rerank payload length mismatch"));
+    }
+    let ks_range = header.keys_and_sequences_range();
+    let keys_and_seqs = decode_columnar_keys_and_sequences(
+        &header,
+        &payload[ks_range.start as usize..ks_range.end as usize],
+    )?;
+
+    let meta_offsets_range = header.metadata_offsets_range();
+    let meta_offsets = &payload[meta_offsets_range.start as usize..meta_offsets_range.end as usize];
+    let first_meta_off = u32::from_le_bytes([
+        meta_offsets[0],
+        meta_offsets[1],
+        meta_offsets[2],
+        meta_offsets[3],
+    ]);
+    if first_meta_off != 0 {
+        return Err(corrupt("columnar metadata_offsets must start at 0"));
+    }
+    let mut prev_meta_end = 0_u64;
+
+    let mut records = Vec::with_capacity(keys_and_seqs.len());
+    for (row_idx, (key, sequence)) in keys_and_seqs.into_iter().enumerate() {
+        let vec_range = header.vector_row_range(row_idx)?;
+        let vector = decode_columnar_vector_slice(
+            &payload[vec_range.start as usize..vec_range.end as usize],
+            header.schema.dimension,
+            header.precision,
+        )?;
+        let meta_range = header.metadata_row_range(row_idx, meta_offsets)?;
+        let rel_start = meta_range.start - header.metadata_blob_offset;
+        let rel_end = meta_range.end - header.metadata_blob_offset;
+        if rel_start != prev_meta_end {
+            return Err(corrupt("columnar metadata_offsets gap or overlap"));
+        }
+        prev_meta_end = rel_end;
+
+        let row_meta = decode_columnar_metadata_slice(
+            &payload[meta_range.start as usize..meta_range.end as usize],
+        )?;
+        let record = VersionedDocument {
+            sequence,
+            document: Document {
+                key,
+                vector,
+                text: row_meta.text,
+                metadata: row_meta.metadata,
+            },
+        };
+        crate::validate_record(schema, cursor, &record)
+            .map_err(|_| corrupt("columnar rerank decoded record failed validation"))?;
+        records.push(record);
+    }
+    if prev_meta_end != header.metadata_blob_len {
+        return Err(corrupt("columnar metadata_offsets final offset mismatch"));
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s3v_proto::{FORMAT_VERSION, Metric};
+    use serde_json::json;
+
+    fn test_scope(dimension: usize) -> (IndexId, IndexSchema, u64) {
+        (
+            IndexId {
+                tenant: "tenant-col".into(),
+                index: "idx-rerank".into(),
+            },
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension,
+                metric: Metric::Euclidean,
+            },
+            10_000,
+        )
+    }
+
+    fn sample_records(count: usize, dim: usize) -> Vec<VersionedDocument> {
+        (0..count)
+            .map(|i| {
+                let vector: Vec<f32> = (0..dim)
+                    .map(|d| (((i * 31 + d * 17) % 200) as f32 - 100.0) * 0.0125)
+                    .collect();
+                VersionedDocument {
+                    sequence: (i as u64) + 10,
+                    document: Document {
+                        key: format!("doc-{i:04}"),
+                        vector,
+                        text: (i % 2 == 0).then(|| format!("summary for document {i}")),
+                        metadata: BTreeMap::from([
+                            (
+                                "tier".into(),
+                                json!(if i % 3 == 0 { "gold" } else { "std" }),
+                            ),
+                            ("rank".into(), json!(i as i64)),
+                        ]),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ieee754_binary16_encode_decode_matches_exact_bit_patterns_and_rounding() {
+        let exact_cases: &[(&str, f32, u16)] = &[
+            ("pos_zero", 0.0_f32, 0x0000),
+            ("neg_zero", -0.0_f32, 0x8000),
+            ("one", 1.0_f32, 0x3c00),
+            ("neg_two", -2.0_f32, 0xc000),
+            ("max_normal", 65504.0_f32, 0x7bff),
+            ("overflow_tie_even_to_inf", 65520.0_f32, 0x7c00),
+            ("min_normal", 2.0_f32.powi(-14), 0x0400),
+            ("min_subnormal", 2.0_f32.powi(-24), 0x0001),
+            (
+                "half_min_subnormal_ties_even_zero",
+                2.0_f32.powi(-25),
+                0x0000,
+            ),
+            (
+                "above_half_min_subnormal_rounds_up",
+                2.0_f32.powi(-25) * 1.5,
+                0x0001,
+            ),
+            ("pos_inf", f32::INFINITY, 0x7c00),
+            ("neg_inf", f32::NEG_INFINITY, 0xfc00),
+        ];
+        for (name, input, expected_bits) in exact_cases {
+            let got = f32_to_f16(*input);
+            assert_eq!(got, *expected_bits, "encode case={name}");
+        }
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+
+        // Exhaustive round-trip over all 65,536 binary16 bit patterns.
+        for raw in 0_u16..=u16::MAX {
+            let as_f32 = f16_to_f32(raw);
+            let back = f32_to_f16(as_f32);
+            if as_f32.is_nan() {
+                assert!(f16_to_f32(back).is_nan(), "NaN raw={raw:#06x}");
+            } else {
+                assert_eq!(back, raw, "roundtrip raw={raw:#06x} f32={as_f32}");
+            }
+        }
+    }
+
+    #[test]
+    fn columnar_rerank_roundtrip_f32_and_f16_and_selective_byte_range_parity() {
+        let (id, schema, cursor) = test_scope(32);
+        let records = sample_records(24, 32);
+
+        let table: &[(&str, VectorStoragePrecision, f32)] = &[
+            ("f32_exact", VectorStoragePrecision::F32, 0.0),
+            ("f16_tolerance", VectorStoragePrecision::F16, 1.5e-3),
+        ];
+
+        for (name, precision, max_tol) in table {
+            let page = encode_columnar_rerank_page(&id, &schema, cursor, *precision, &records)
+                .unwrap_or_else(|e| panic!("encode {name} failed: {e}"));
+
+            // Parse header from just the exact header prefix (never reading vectors/metadata).
+            let header_bytes = ColumnarRerankHeader::peek_header_bytes(&page).unwrap();
+            let header = ColumnarRerankHeader::parse_prefix_for_scope(
+                &page[..header_bytes],
+                &id,
+                &schema,
+                cursor,
+            )
+            .unwrap();
+            assert_eq!(header.row_count as usize, records.len(), "case={name}");
+            assert_eq!(header.precision, *precision, "case={name}");
+            assert_eq!(header.total_bytes as usize, page.len(), "case={name}");
+
+            // Full decode matches original records within precision tolerance.
+            let full_decoded = decode_columnar_rerank_page(&page, &id, &schema, cursor).unwrap();
+            assert_eq!(full_decoded.len(), records.len(), "case={name}");
+            for (orig, dec) in records.iter().zip(&full_decoded) {
+                assert_eq!(dec.sequence, orig.sequence, "case={name}");
+                assert_eq!(dec.document.key, orig.document.key, "case={name}");
+                assert_eq!(dec.document.text, orig.document.text, "case={name}");
+                assert_eq!(dec.document.metadata, orig.document.metadata, "case={name}");
+                for (&a, &b) in orig.document.vector.iter().zip(&dec.document.vector) {
+                    assert!(
+                        (a - b).abs() <= *max_tol,
+                        "case={name}: a={a} b={b} tol={max_tol}"
+                    );
+                }
+            }
+
+            // Selective byte-range decode for keys/sequences, candidate vectors, and winner metadata
+            // must match full decode bit-for-bit.
+            let ks_range = header.keys_and_sequences_range();
+            let ks = decode_columnar_keys_and_sequences(
+                &header,
+                &page[ks_range.start as usize..ks_range.end as usize],
+            )
+            .unwrap();
+            assert_eq!(ks.len(), records.len());
+
+            let candidate_indices = [0_usize, 5, 13, 23];
+            let vec_ranges = header.vector_rows_ranges(&candidate_indices).unwrap();
+            for (&row_idx, range) in candidate_indices.iter().zip(&vec_ranges) {
+                let vec_slice = &page[range.start as usize..range.end as usize];
+                let decoded_vec =
+                    decode_columnar_vector_slice(vec_slice, schema.dimension, *precision).unwrap();
+                assert_eq!(
+                    decoded_vec, full_decoded[row_idx].document.vector,
+                    "case={name} row={row_idx}"
+                );
+            }
+
+            let meta_offsets_range = header.metadata_offsets_range();
+            let meta_offsets =
+                &page[meta_offsets_range.start as usize..meta_offsets_range.end as usize];
+            for &row_idx in &candidate_indices {
+                let meta_range = header.metadata_row_range(row_idx, meta_offsets).unwrap();
+                let entry_range = header.metadata_offset_entry_range(row_idx).unwrap();
+                let meta_range_from_entry = header
+                    .metadata_row_range_from_entry(
+                        &page[entry_range.start as usize..entry_range.end as usize],
+                    )
+                    .unwrap();
+                assert_eq!(meta_range, meta_range_from_entry);
+
+                let row_meta = decode_columnar_metadata_slice(
+                    &page[meta_range.start as usize..meta_range.end as usize],
+                )
+                .unwrap();
+                assert_eq!(row_meta.text, full_decoded[row_idx].document.text);
+                assert_eq!(row_meta.metadata, full_decoded[row_idx].document.metadata);
+            }
+        }
+    }
+
+    #[test]
+    fn columnar_rerank_rejects_truncated_corrupt_overflow_and_header_payload_gaps() {
+        let (id, schema, cursor) = test_scope(4);
+        let records = sample_records(3, 4);
+        let page = encode_columnar_rerank_page(
+            &id,
+            &schema,
+            cursor,
+            VectorStoragePrecision::F32,
+            &records,
+        )
+        .unwrap();
+        let header_end = ColumnarRerankHeader::peek_header_bytes(&page).unwrap();
+        let base_header = ColumnarRerankHeader::parse_prefix(&page).unwrap();
+
+        // Truncated prefixes.
+        for len in [0_usize, 4, 5, 8, 9, header_end - 1] {
+            assert!(
+                matches!(
+                    ColumnarRerankHeader::parse_prefix(&page[..len]),
+                    Err(FormatError::Corrupt(_))
+                ),
+                "expected Corrupt for truncated prefix len={len}"
+            );
+        }
+
+        // Wrong magic.
+        let mut bad_magic = page.to_vec();
+        bad_magic[4] = 0x02;
+        assert!(matches!(
+            ColumnarRerankHeader::parse_prefix(&bad_magic),
+            Err(FormatError::Corrupt(_))
+        ));
+
+        // Corrupt header directory cases: header-plus-payload gap, section gap/overlap,
+        // overflow total_bytes, zero rows, and total_bytes > MAX_BATCH_BYTES.
+        let mut gap_after_header = base_header.clone();
+        gap_after_header.key_offsets_offset += 4;
+        gap_after_header.sorted_keys_offset += 4;
+        gap_after_header.sequences_offset += 4;
+        gap_after_header.vectors_offset += 4;
+        gap_after_header.metadata_offsets_offset += 4;
+        gap_after_header.metadata_blob_offset += 4;
+        gap_after_header.total_bytes += 4;
+
+        let mut vectors_gap = base_header.clone();
+        vectors_gap.vectors_offset += 8;
+        vectors_gap.metadata_offsets_offset += 8;
+        vectors_gap.metadata_blob_offset += 8;
+        vectors_gap.total_bytes += 8;
+
+        let mut overflow_total = base_header.clone();
+        overflow_total.metadata_blob_len = u64::MAX;
+        overflow_total.total_bytes = u64::MAX;
+
+        let mut zero_rows = base_header.clone();
+        zero_rows.row_count = 0;
+
+        let mut exceeds_batch = base_header.clone();
+        exceeds_batch.metadata_blob_len = (MAX_BATCH_BYTES as u64) + 1;
+        exceeds_batch.total_bytes =
+            exceeds_batch.metadata_blob_offset + exceeds_batch.metadata_blob_len;
+
+        let mutated_headers: &[(&str, ColumnarRerankHeader)] = &[
+            ("gap_after_header", gap_after_header),
+            ("vectors_gap", vectors_gap),
+            ("overflow_total", overflow_total),
+            ("zero_rows", zero_rows),
+            ("exceeds_batch", exceeds_batch),
+        ];
+
+        for (name, mutated) in mutated_headers {
+            let dir_json = serde_json::to_vec(mutated).unwrap();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(COLUMNAR_RERANK_MAGIC);
+            buf.extend_from_slice(&(dir_json.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&dir_json);
+            assert!(
+                matches!(
+                    ColumnarRerankHeader::parse_prefix(&buf),
+                    Err(FormatError::Corrupt(_))
+                ),
+                "expected Corrupt for mutated header case={name}"
+            );
+        }
+
+        // Truncated full page body rejected.
+        assert!(matches!(
+            decode_columnar_rerank_page(&page[..page.len() - 1], &id, &schema, cursor),
+            Err(FormatError::Corrupt(_))
+        ));
+
+        // Out-of-bounds row index rejected.
+        assert!(matches!(
+            base_header.vector_row_range(3),
+            Err(FormatError::Invalid(_))
+        ));
+        assert!(matches!(
+            base_header.metadata_offset_entry_range(3),
+            Err(FormatError::Invalid(_))
+        ));
+
+        // Non-finite vector coordinate in F32 & F16 slices rejected.
+        let mut nan_f32 = Vec::new();
+        for v in [1.0_f32, f32::NAN, 0.0, 0.5] {
+            nan_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(matches!(
+            decode_columnar_vector_slice(&nan_f32, 4, VectorStoragePrecision::F32),
+            Err(FormatError::Corrupt(_))
+        ));
+
+        let mut inf_f16 = Vec::new();
+        for bits in [0x3c00_u16, 0x7c00, 0x0000, 0x3c00] {
+            inf_f16.extend_from_slice(&bits.to_le_bytes());
+        }
+        assert!(matches!(
+            decode_columnar_vector_slice(&inf_f16, 4, VectorStoragePrecision::F16),
+            Err(FormatError::Corrupt(_))
+        ));
+
+        // Unsorted keys or F16 overflow rejected on encode.
+        let mut unsorted = records.clone();
+        unsorted.swap(0, 1);
+        assert!(matches!(
+            encode_columnar_rerank_page(
+                &id,
+                &schema,
+                cursor,
+                VectorStoragePrecision::F32,
+                &unsorted
+            ),
+            Err(FormatError::Invalid(_))
+        ));
+        let mut f16_overflow = records.clone();
+        f16_overflow[0].document.vector[0] = 100_000.0_f32;
+        assert!(matches!(
+            encode_columnar_rerank_page(
+                &id,
+                &schema,
+                cursor,
+                VectorStoragePrecision::F16,
+                &f16_overflow
+            ),
+            Err(FormatError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn f16_encode_rejects_cosine_vector_that_underflows_to_zero_norm() {
+        let (id, mut schema, cursor) = test_scope(2);
+        schema.metric = Metric::Cosine;
+        let underflow_records = vec![VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "doc-underflow".into(),
+                vector: vec![1e-10_f32, 0.0_f32],
+                text: None,
+                metadata: BTreeMap::new(),
+            },
+        }];
+        assert!(matches!(
+            encode_columnar_rerank_page(
+                &id,
+                &schema,
+                cursor,
+                VectorStoragePrecision::F16,
+                &underflow_records
+            ),
+            Err(FormatError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn decode_columnar_keys_and_sequences_rejects_forged_unvalidated_header_without_panicking() {
+        let (id, schema, cursor) = test_scope(4);
+        let forged = ColumnarRerankHeader {
+            index: id,
+            schema,
+            cursor,
+            precision: VectorStoragePrecision::F32,
+            row_count: 1,
+            total_bytes: 128,
+            key_offsets_offset: 64,
+            key_offsets_len: 12, // inconsistent with 8-byte aggregate range below
+            sorted_keys_offset: 76,
+            sorted_keys_len: 0,
+            sequences_offset: 64,
+            sequences_len: 8,
+            vectors_offset: 80,
+            vectors_len: 16,
+            metadata_offsets_offset: 96,
+            metadata_offsets_len: 8,
+            metadata_blob_offset: 104,
+            metadata_blob_len: 24,
+        };
+        let bogus_slice = [0_u8; 8];
+        assert!(matches!(
+            decode_columnar_keys_and_sequences(&forged, &bogus_slice),
+            Err(FormatError::Corrupt(_))
+        ));
+    }
+}

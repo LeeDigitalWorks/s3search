@@ -11,10 +11,17 @@ use serde::{Deserialize, Serialize};
 use crate::FormatError;
 
 mod canonical_pages;
+pub mod columnar_rerank;
 mod packed_vectors;
 
 pub use canonical_pages::{
     CanonicalPageStats, decode_canonical_page, encode_canonical_pages, inspect_canonical_page,
+};
+pub use columnar_rerank::{
+    COLUMNAR_RERANK_MAGIC, ColumnarRerankHeader, ColumnarRowMetadata, VectorStoragePrecision,
+    decode_columnar_keys_and_sequences, decode_columnar_metadata_slice,
+    decode_columnar_rerank_page, decode_columnar_vector_slice, encode_columnar_rerank_page,
+    encode_columnar_rerank_page_with_limit, f16_to_f32, f32_to_f16,
 };
 pub use packed_vectors::{
     PackedRecordsStats, decode_packed_records, decode_packed_selected_keys,

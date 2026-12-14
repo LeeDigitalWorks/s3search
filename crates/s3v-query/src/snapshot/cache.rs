@@ -179,8 +179,7 @@ impl SnapshotCache {
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
                 ),
-            )
-            .with_scan_resistance(true),
+            ),
             // A sequential scan longer than the entry limit evicts the next
             // entries it needs. Fit one full legal WAL within the byte budget.
             wal_loads: None,
@@ -203,8 +202,7 @@ impl SnapshotCache {
                     512,
                     MAX_DIRECTORY_CACHE_ENTRIES,
                 ),
-            )
-            .with_scan_resistance(true),
+            ),
             centroid_directory_loads: CoalescedLoads::default(),
             centroid_pages: ReadCache::new(wal_budget - 2 * (wal_budget / 16)),
             compact_candidates: ReadCache::with_capacity(
@@ -215,8 +213,7 @@ impl SnapshotCache {
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
                 ),
-            )
-            .with_scan_resistance(true),
+            ),
             compact_candidate_loads: CoalescedLoads::default(),
             compact_rerank_pages: ReadCache::with_capacity(
                 canonical_budget * 3 / 4,
@@ -226,8 +223,7 @@ impl SnapshotCache {
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
                 ),
-            )
-            .with_scan_resistance(true),
+            ),
             compact_rerank_loads: CoalescedLoads::default(),
             hierarchical_l1_partitions: ReadCache::with_capacity(
                 canonical_budget / 4,
@@ -237,8 +233,7 @@ impl SnapshotCache {
                     1024,
                     MAX_SCALED_CACHE_ENTRIES,
                 ),
-            )
-            .with_scan_resistance(true),
+            ),
             hierarchical_l1_partition_loads: CoalescedLoads::default(),
             delta_overlays: ReadCache::with_capacity(
                 canonical_budget,

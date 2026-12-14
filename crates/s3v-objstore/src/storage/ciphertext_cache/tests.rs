@@ -47,7 +47,6 @@ fn cache(
             capacity_bytes: MIN_ENTRY_CHARGE * capacity_entries,
             minimum_available_bytes: reserve,
         },
-        CheckpointDiskCachePolicy::Lru,
         Some(observations.clone()),
     )
     .unwrap();
@@ -70,6 +69,11 @@ async fn disk_budget_evicts_oldest_and_excludes_plaintext() {
     assert_eq!(
         cache.insert(&second, bytes).await,
         CacheWriteOutcome::Stored
+    );
+    // Two hits promote `first` from S3-FIFO's small queue to main on eviction,
+    // so `second` (0 hits) is evicted when `third` arrives.
+    assert!(
+        matches!(cache.get(&first).await, CacheReadOutcome::Hit(bytes) if bytes == Bytes::from_static(b"S3SE1"))
     );
     assert!(
         matches!(cache.get(&first).await, CacheReadOutcome::Hit(bytes) if bytes == Bytes::from_static(b"S3SE1"))
@@ -107,7 +111,6 @@ async fn byte_weighted_s3_fifo_matches_the_reference_replay() {
             capacity_bytes,
             ..Default::default()
         },
-        CheckpointDiskCachePolicy::S3Fifo,
         Some(observations.clone()),
     )
     .unwrap();
@@ -178,7 +181,6 @@ async fn s3_fifo_repair_keeps_resident_file_count_and_charge() {
             capacity_bytes: 3 * MIN_ENTRY_CHARGE,
             ..Default::default()
         },
-        CheckpointDiskCachePolicy::S3Fifo,
         Some(observations.clone()),
     )
     .unwrap();
@@ -400,7 +402,6 @@ async fn slow_insert_io_does_not_block_concurrent_cache_reads_or_parameterized_p
             capacity_bytes: MIN_ENTRY_CHARGE * 4,
             minimum_available_bytes: 0,
         },
-        CheckpointDiskCachePolicy::S3Fifo,
         Some(observations),
         3,
         false,
@@ -456,15 +457,9 @@ async fn persistent_disk_cache_survives_restart_cleans_orphans_and_rejects_corru
 
     {
         let observations = Arc::new(Observations::default());
-        let cache = CiphertextCache::new_with_options(
-            root.path(),
-            limits,
-            CheckpointDiskCachePolicy::S3Fifo,
-            Some(observations),
-            4,
-            true,
-        )
-        .unwrap();
+        let cache =
+            CiphertextCache::new_with_options(root.path(), limits, Some(observations), 4, true)
+                .unwrap();
         assert_eq!(
             cache.insert(&first_ref, first_bytes.clone()).await,
             CacheWriteOutcome::Stored
@@ -495,7 +490,6 @@ async fn persistent_disk_cache_survives_restart_cleans_orphans_and_rejects_corru
         let restarted = CiphertextCache::new_with_options(
             root.path(),
             limits,
-            CheckpointDiskCachePolicy::S3Fifo,
             Some(obs_after.clone()),
             4,
             true,
@@ -523,7 +517,6 @@ async fn persistent_disk_cache_survives_restart_cleans_orphans_and_rejects_corru
                 capacity_bytes: MIN_ENTRY_CHARGE,
                 minimum_available_bytes: 0,
             },
-            CheckpointDiskCachePolicy::S3Fifo,
             None,
             4,
             true,
@@ -548,15 +541,8 @@ async fn persistent_disk_cache_survives_restart_cleans_orphans_and_rejects_corru
     };
     std::fs::write(&manifest_path, manifest_bytes).unwrap();
 
-    let corrupted_restart = CiphertextCache::new_with_options(
-        root.path(),
-        limits,
-        CheckpointDiskCachePolicy::S3Fifo,
-        None,
-        4,
-        true,
-    )
-    .unwrap();
+    let corrupted_restart =
+        CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
     assert_eq!(
         corrupted_restart.get(&second_ref).await,
         CacheReadOutcome::Miss
@@ -574,7 +560,6 @@ async fn persistent_wal_replays_compacts_at_threshold_and_isolates_concurrent_ge
     let cache = CiphertextCache::new_with_limits_and_entries(
         root.path(),
         limits,
-        CheckpointDiskCachePolicy::Lru,
         None,
         4,
         true,
@@ -618,15 +603,7 @@ async fn persistent_wal_replays_compacts_at_threshold_and_isolates_concurrent_ge
     drop(cache);
 
     // Restart replays manifest.wal and preserves all entries, compacting WAL cleanly.
-    let replayed = CiphertextCache::new_with_options(
-        root.path(),
-        limits,
-        CheckpointDiskCachePolicy::Lru,
-        None,
-        4,
-        true,
-    )
-    .unwrap();
+    let replayed = CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
     assert!(!wal_path.exists());
     for (reference, bytes) in &fixtures {
         assert_eq!(
@@ -659,7 +636,6 @@ async fn persistent_wal_replays_compacts_at_threshold_and_isolates_concurrent_ge
             capacity_bytes: MIN_ENTRY_CHARGE * 16,
             minimum_available_bytes: 0,
         },
-        CheckpointDiskCachePolicy::Lru,
         None,
         2,
         true,
@@ -690,25 +666,10 @@ async fn persistent_torn_wal_first_line_compacts_restores_pending_on_error_and_l
         capacity_bytes: MIN_ENTRY_CHARGE * 16,
         minimum_available_bytes: 0,
     };
-    let cache = CiphertextCache::new_with_options(
-        root.path(),
-        limits,
-        CheckpointDiskCachePolicy::Lru,
-        None,
-        2,
-        true,
-    )
-    .unwrap();
+    let cache = CiphertextCache::new_with_options(root.path(), limits, None, 2, true).unwrap();
 
     // A second process/handle cannot open the same persistent directory concurrently.
-    let lock_err = match CiphertextCache::new_with_options(
-        root.path(),
-        limits,
-        CheckpointDiskCachePolicy::Lru,
-        None,
-        2,
-        true,
-    ) {
+    let lock_err = match CiphertextCache::new_with_options(root.path(), limits, None, 2, true) {
         Ok(_) => panic!("second open must fail while directory lock is held"),
         Err(err) => err,
     };
@@ -731,15 +692,7 @@ async fn persistent_torn_wal_first_line_compacts_restores_pending_on_error_and_l
     // If WAL persistence fails (e.g. wal_path blocked), pending_wal retains the unpersisted op
     // and recovers once the path is cleared again.
     drop(cache);
-    let restored = CiphertextCache::new_with_options(
-        root.path(),
-        limits,
-        CheckpointDiskCachePolicy::Lru,
-        None,
-        2,
-        true,
-    )
-    .unwrap();
+    let restored = CiphertextCache::new_with_options(root.path(), limits, None, 2, true).unwrap();
     assert!(!wal_path.exists());
 
     std::fs::create_dir(&wal_path).unwrap();
@@ -761,15 +714,7 @@ async fn persistent_torn_wal_first_line_compacts_restores_pending_on_error_and_l
 
     // Corrupt/torn first line in manifest.wal triggers compaction and cleanup on startup.
     std::fs::write(&wal_path, b"+\t999\tCORRUPT_FIRST_LINE").unwrap();
-    let reopened = CiphertextCache::new_with_options(
-        root.path(),
-        limits,
-        CheckpointDiskCachePolicy::Lru,
-        None,
-        2,
-        true,
-    )
-    .unwrap();
+    let reopened = CiphertextCache::new_with_options(root.path(), limits, None, 2, true).unwrap();
     assert!(!wal_path.exists());
     assert_eq!(reopened.get(&reference).await, CacheReadOutcome::Hit(bytes));
     assert_eq!(

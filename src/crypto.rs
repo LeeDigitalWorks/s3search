@@ -46,6 +46,7 @@ impl EnvelopeAlgorithm {
 }
 pub const MAX_ENCRYPTED_BYTES: usize = MAX_BATCH_BYTES + 8192;
 const SMALL_PAYLOAD_INLINE_BYTES: usize = 16 * 1024;
+const HEADER_PREFIX_FAST_BYTES: u64 = 4096;
 const FIXED_HEADER: usize = 64;
 const DIRECTORY_BYTES: usize = 16;
 const MAX_CHUNKS: usize = MAX_BATCH_BYTES / CHUNK_BYTES;
@@ -230,15 +231,30 @@ fn decode_context(bytes: &[u8]) -> Result<KeyContext> {
         .map_err(|_| corrupt("invalid encrypted logical identity"))?;
     Ok(context)
 }
-fn parse(encoded: &[u8]) -> Result<Parsed<'_>> {
-    parse_inner(encoded, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    FullObject,
+    HeaderOnlyExact,
+    HeaderPrefix,
 }
-fn parse_inner(encoded: &[u8], header_only: bool) -> Result<Parsed<'_>> {
-    if encoded.len() < FIXED_HEADER || encoded.len() > MAX_ENCRYPTED_BYTES {
+
+fn parse(encoded: &[u8]) -> Result<Parsed<'_>> {
+    parse_inner(encoded, ParseMode::FullObject)
+}
+
+fn parse_header_prefix(prefix: &[u8]) -> Result<Parsed<'_>> {
+    parse_inner(prefix, ParseMode::HeaderPrefix)
+}
+
+fn peek_envelope_header_bytes(prefix: &[u8]) -> Result<usize> {
+    if prefix.len() < FIXED_HEADER {
+        return Err(corrupt("truncated encrypted envelope header"));
+    }
+    if prefix.len() > MAX_ENCRYPTED_BYTES {
         return Err(corrupt("encrypted envelope size"));
     }
     let mut reader = Reader {
-        bytes: encoded,
+        bytes: prefix,
         position: 0,
     };
     if reader.take(4)? != MAGIC || reader.u32()? != FORMAT_VERSION {
@@ -248,7 +264,7 @@ fn parse_inner(encoded: &[u8], header_only: bool) -> Result<Parsed<'_>> {
     if reader.u16()? != 0 {
         return Err(corrupt("unsupported encrypted flags"));
     }
-    let header_bytes = reader.u32()?;
+    let header_bytes = reader.u32()? as usize;
     let plain_bytes = reader.u64()?;
     let chunk_size = reader.u32()?;
     let count = reader.u32()? as usize;
@@ -270,11 +286,42 @@ fn parse_inner(encoded: &[u8], header_only: bool) -> Result<Parsed<'_>> {
     {
         return Err(corrupt("encrypted envelope bounds"));
     }
-    let expected_header =
-        FIXED_HEADER + key_len + wrapped_len + context_len + count * DIRECTORY_BYTES;
-    if header_bytes as usize != expected_header || expected_header > encoded.len() {
+    let dir_bytes = count
+        .checked_mul(DIRECTORY_BYTES)
+        .ok_or_else(|| corrupt("encrypted header length overflow"))?;
+    let expected_header = FIXED_HEADER
+        .checked_add(key_len)
+        .and_then(|v| v.checked_add(wrapped_len))
+        .and_then(|v| v.checked_add(context_len))
+        .and_then(|v| v.checked_add(dir_bytes))
+        .ok_or_else(|| corrupt("encrypted header length overflow"))?;
+    if header_bytes != expected_header || expected_header > MAX_ENCRYPTED_BYTES {
         return Err(corrupt("encrypted header length"));
     }
+    Ok(expected_header)
+}
+
+fn parse_inner(encoded: &[u8], mode: ParseMode) -> Result<Parsed<'_>> {
+    if encoded.len() < FIXED_HEADER || encoded.len() > MAX_ENCRYPTED_BYTES {
+        return Err(corrupt("encrypted envelope size"));
+    }
+    let expected_header = peek_envelope_header_bytes(encoded)?;
+    if expected_header > encoded.len() {
+        return Err(corrupt("truncated encrypted envelope header"));
+    }
+    let mut reader = Reader {
+        bytes: encoded,
+        position: 12,
+    };
+    let header_bytes = reader.u32()?;
+    let plain_bytes = reader.u64()?;
+    let chunk_size = reader.u32()?;
+    let count = reader.u32()? as usize;
+    reader.take(8)?; // Nonce prefix authenticated as part of the header.
+    let key_len = reader.u16()? as usize;
+    let wrapped_len = reader.u16()? as usize;
+    let context_len = reader.u16()? as usize;
+    reader.take(18)?; // directory entry size + 16 reserved bytes already validated
     let key = std::str::from_utf8(reader.take(key_len)?)
         .map_err(|_| corrupt("key identifier encoding"))?
         .to_owned();
@@ -322,10 +369,18 @@ fn parse_inner(encoded: &[u8], header_only: bool) -> Result<Parsed<'_>> {
             compressed: codec == 1,
         });
     }
-    if reader.position != expected_header
-        || (!header_only && encoded.len() - expected_header != offset)
-        || (header_only && encoded.len() != expected_header)
-    {
+    let total_encoded = expected_header
+        .checked_add(offset)
+        .ok_or_else(|| corrupt("ciphertext length overflow"))?;
+    if total_encoded > MAX_ENCRYPTED_BYTES {
+        return Err(corrupt("encrypted output bound"));
+    }
+    let length_ok = match mode {
+        ParseMode::FullObject => encoded.len() - expected_header == offset,
+        ParseMode::HeaderOnlyExact => encoded.len() == expected_header,
+        ParseMode::HeaderPrefix => encoded.len() >= expected_header,
+    };
+    if reader.position != expected_header || !length_ok {
         return Err(corrupt("encrypted body length"));
     }
     Ok(Parsed {
@@ -344,10 +399,66 @@ fn parse_inner(encoded: &[u8], header_only: bool) -> Result<Parsed<'_>> {
         body: &encoded[expected_header..],
     })
 }
+
 /// Structural inspection only; key identifiers and directories are not authenticated
 /// until decryption succeeds. Malformed structures fail before key-manager calls.
 pub fn inspect_envelope(encoded: &[u8]) -> Result<EnvelopeInfo> {
     Ok(parse(encoded)?.info)
+}
+
+/// Parse an `S3SE` envelope header from either a full encoded object or any prefix
+/// of at least `header_bytes` bytes. Structural only; authentication happens when
+/// chunks are decrypted with the header bound as AAD.
+pub fn parse_envelope_header_prefix(prefix: &[u8]) -> Result<EnvelopeInfo> {
+    Ok(parse_header_prefix(prefix)?.info)
+}
+
+/// Overflow-safe mapping from a plaintext byte range `[start..end)` to the covering
+/// `(chunk_index, ciphertext_object_byte_range)` pairs in an `S3SE` object.
+///
+/// An empty in-bounds range returns an empty `Vec`. Out-of-bounds, inverted, or
+/// inconsistent chunk metadata fail closed with `Error::Corrupt`.
+pub fn chunk_byte_ranges_for_plaintext(
+    info: &EnvelopeInfo,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<(usize, std::ops::Range<u64>)>> {
+    if range.start > range.end {
+        return Err(corrupt("invalid plaintext byte range"));
+    }
+    if range.end > info.plaintext_bytes {
+        return Err(corrupt("plaintext byte range out of bounds"));
+    }
+    if info.chunk_size != CHUNK_BYTES as u32 {
+        return Err(corrupt("invalid envelope chunk size"));
+    }
+    if range.start == range.end {
+        return Ok(Vec::new());
+    }
+    let header_bytes = u64::from(info.header_bytes);
+    let mut plain_start = 0_u64;
+    let mut covering = Vec::new();
+    for (chunk_idx, chunk) in info.chunks.iter().enumerate() {
+        if (chunk.ciphertext_bytes as usize) < TAG_BYTES {
+            return Err(corrupt("encrypted chunk directory"));
+        }
+        let plain_end = plain_start
+            .checked_add(u64::from(chunk.plaintext_bytes))
+            .ok_or_else(|| corrupt("plaintext chunk offset overflow"))?;
+        if plain_end > range.start && plain_start < range.end {
+            let cipher_start = header_bytes
+                .checked_add(u64::from(chunk.offset))
+                .ok_or_else(|| corrupt("ciphertext chunk start overflow"))?;
+            let cipher_end = cipher_start
+                .checked_add(u64::from(chunk.ciphertext_bytes))
+                .ok_or_else(|| corrupt("ciphertext chunk end overflow"))?;
+            covering.push((chunk_idx, cipher_start..cipher_end));
+        }
+        plain_start = plain_end;
+    }
+    if plain_start != info.plaintext_bytes || covering.is_empty() {
+        return Err(corrupt("envelope chunk plaintext total mismatch"));
+    }
+    Ok(covering)
 }
 
 /// Persist only inside authenticated metadata. No plaintext or unwrapped key is
@@ -402,7 +513,7 @@ impl DurableCiphertextRecipe {
             return Err(corrupt("recipe tag encoding"));
         }
         let header = self.decoded_header()?;
-        let parsed = parse_inner(&header, true)?;
+        let parsed = parse_inner(&header, ParseMode::HeaderOnlyExact)?;
         let body: usize = parsed
             .info
             .chunks
@@ -425,7 +536,7 @@ impl DurableCiphertextRecipe {
         self.validate()?;
         crate::storage::deletion_path(id, reference)?;
         let header = self.decoded_header()?;
-        let parsed = parse_inner(&header, true)?;
+        let parsed = parse_inner(&header, ParseMode::HeaderOnlyExact)?;
         if parsed.info.index != *id
             || parsed.info.object_key != reference.key
             || self.encoded_sha256 != reference.sha256
@@ -532,7 +643,7 @@ fn reconstruct_with_key(
     key: SecretKey,
 ) -> Result<Bytes> {
     let header = recipe.decoded_header()?;
-    let parsed = parse_inner(&header, true)?;
+    let parsed = parse_inner(&header, ParseMode::HeaderOnlyExact)?;
     let aes = cipher(&key)?;
     let tag = STANDARD
         .decode(&recipe.authentication)
@@ -750,6 +861,252 @@ fn open(info: &EnvelopeInfo, header: &[u8], body: &[u8], key: SecretKey) -> Resu
     Ok(Bytes::from(std::mem::take(&mut *output)))
 }
 
+fn expected_encoded_object_bytes(info: &EnvelopeInfo) -> Result<u64> {
+    let mut expected = u64::from(info.header_bytes);
+    for chunk in &info.chunks {
+        let chunk_start = u64::from(info.header_bytes)
+            .checked_add(u64::from(chunk.offset))
+            .ok_or_else(|| corrupt("ciphertext chunk start overflow"))?;
+        if chunk_start != expected {
+            return Err(corrupt("encrypted chunk directory offset mismatch"));
+        }
+        expected = expected
+            .checked_add(u64::from(chunk.ciphertext_bytes))
+            .ok_or_else(|| corrupt("ciphertext chunk end overflow"))?;
+    }
+    Ok(expected)
+}
+
+struct ChunkDecryptScratch {
+    aes: Aes256Gcm,
+    aad_buf: Vec<u8>,
+    aad_pos_offset: usize,
+    scratch: Zeroizing<Vec<u8>>,
+    decompressor: Option<zstd::bulk::Decompressor<'static>>,
+}
+
+impl ChunkDecryptScratch {
+    fn new(header: &[u8], key: &SecretKey) -> Result<Self> {
+        let aes = cipher(key)?;
+        let mut aad_buf = Vec::with_capacity(header.len() + 32);
+        aad_buf.extend_from_slice(b"s3search-object-envelope-v2\0");
+        aad_buf.extend_from_slice(header);
+        let aad_pos_offset = aad_buf.len();
+        aad_buf.extend_from_slice(&0_u32.to_le_bytes());
+        Ok(Self {
+            aes,
+            aad_buf,
+            aad_pos_offset,
+            scratch: Zeroizing::new(Vec::new()),
+            decompressor: None,
+        })
+    }
+
+    fn decrypt_chunk(
+        &mut self,
+        info: &EnvelopeInfo,
+        header: &[u8],
+        chunk_idx: usize,
+        raw_chunk: &[u8],
+        out_plain: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        let chunk = info
+            .chunks
+            .get(chunk_idx)
+            .ok_or_else(|| corrupt("chunk index out of bounds"))?;
+        if raw_chunk.len() != chunk.ciphertext_bytes as usize {
+            return Err(corrupt("encrypted chunk length mismatch"));
+        }
+        let cipher_len = raw_chunk
+            .len()
+            .checked_sub(TAG_BYTES)
+            .ok_or_else(|| corrupt("encrypted chunk authentication"))?;
+        let (msg, tag_bytes) = raw_chunk.split_at(cipher_len);
+        let tag = aes_gcm::aead::Tag::<Aes256Gcm>::try_from(tag_bytes)
+            .map_err(|_| corrupt("encrypted chunk authentication"))?;
+        let chunk_nonce = nonce(&header[32..40], chunk_idx)?;
+        self.aad_buf[self.aad_pos_offset..].copy_from_slice(&(chunk_idx as u32).to_le_bytes());
+
+        let plain_len = chunk.plaintext_bytes as usize;
+        out_plain.resize(plain_len, 0);
+        if chunk.compressed {
+            self.scratch.resize(cipher_len, 0);
+            let inout = InOutBuf::new(msg, &mut self.scratch[..cipher_len])
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+            self.aes
+                .decrypt_inout_detached(&Nonce::from(chunk_nonce), &self.aad_buf, inout, &tag)
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+            let dec = match self.decompressor.as_mut() {
+                Some(dec) => dec,
+                None => self.decompressor.insert(
+                    zstd::bulk::Decompressor::new()
+                        .map_err(|_| corrupt("compressed chunk invalid"))?,
+                ),
+            };
+            let written = dec
+                .decompress_to_buffer(&self.scratch[..cipher_len], &mut out_plain[..plain_len])
+                .map_err(|_| corrupt("compressed chunk invalid"))?;
+            if written != plain_len {
+                return Err(corrupt("compressed chunk length"));
+            }
+        } else {
+            if cipher_len != plain_len {
+                return Err(corrupt("chunk plaintext length"));
+            }
+            let inout = InOutBuf::new(msg, &mut out_plain[..plain_len])
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+            self.aes
+                .decrypt_inout_detached(&Nonce::from(chunk_nonce), &self.aad_buf, inout, &tag)
+                .map_err(|_| corrupt("encrypted chunk authentication"))?;
+        }
+        Ok(())
+    }
+}
+
+fn append_chunk_plaintext_slice(
+    chunk_size: u32,
+    chunk_idx: usize,
+    plain_chunk: &[u8],
+    range: &std::ops::Range<u64>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let chunk_plain_start = (chunk_idx as u64)
+        .checked_mul(u64::from(chunk_size))
+        .ok_or_else(|| corrupt("plaintext chunk offset overflow"))?;
+    let chunk_plain_end = chunk_plain_start
+        .checked_add(plain_chunk.len() as u64)
+        .ok_or_else(|| corrupt("plaintext chunk offset overflow"))?;
+    let slice_start = usize::try_from(range.start.saturating_sub(chunk_plain_start))
+        .map_err(|_| corrupt("plaintext slice offset overflow"))?;
+    let slice_end = usize::try_from(
+        range
+            .end
+            .min(chunk_plain_end)
+            .saturating_sub(chunk_plain_start),
+    )
+    .map_err(|_| corrupt("plaintext slice offset overflow"))?;
+    let slice = plain_chunk
+        .get(slice_start..slice_end)
+        .ok_or_else(|| corrupt("plaintext slice bounds"))?;
+    out.extend_from_slice(slice);
+    Ok(())
+}
+
+/// Authenticate and decrypt only the covering `S3SE` chunks for `range`, verifying
+/// each chunk with `nonce(prefix, chunk_idx)` and `aad(header, chunk_idx)`, and
+/// return the exact requested plaintext slice.
+pub fn open_chunks_slice<C: AsRef<[u8]>>(
+    info: &EnvelopeInfo,
+    header: &[u8],
+    chunks: &[(usize, C)],
+    range: std::ops::Range<u64>,
+    key: SecretKey,
+) -> Result<Bytes> {
+    if header.len() < FIXED_HEADER || header.len() != info.header_bytes as usize {
+        return Err(corrupt("encrypted header length"));
+    }
+    let expected = chunk_byte_ranges_for_plaintext(info, range.clone())?;
+    if chunks.len() != expected.len() {
+        return Err(corrupt("encrypted chunk slice count mismatch"));
+    }
+    if expected.is_empty() {
+        return Ok(Bytes::new());
+    }
+    let out_len = usize::try_from(range.end - range.start)
+        .map_err(|_| corrupt("plaintext range overflow"))?;
+    let mut ctx = ChunkDecryptScratch::new(header, &key)?;
+    let mut output = Zeroizing::new(Vec::with_capacity(out_len));
+    let mut plain_chunk = Zeroizing::new(Vec::new());
+
+    for ((chunk_idx, raw_chunk), (expected_idx, _)) in chunks.iter().zip(&expected) {
+        if chunk_idx != expected_idx {
+            return Err(corrupt("encrypted chunk index mismatch"));
+        }
+        ctx.decrypt_chunk(
+            info,
+            header,
+            *chunk_idx,
+            raw_chunk.as_ref(),
+            &mut plain_chunk,
+        )?;
+        append_chunk_plaintext_slice(
+            info.chunk_size,
+            *chunk_idx,
+            &plain_chunk,
+            &range,
+            &mut output,
+        )?;
+    }
+
+    if output.len() != out_len {
+        return Err(corrupt("plaintext slice length mismatch"));
+    }
+    Ok(Bytes::from(std::mem::take(&mut *output)))
+}
+
+fn map_object_store_error(category: &'static str, source: ::object_store::Error) -> Error {
+    match source {
+        ::object_store::Error::NotFound { .. } => Error::NotFound,
+        source => Error::ObjectStorage { category, source },
+    }
+}
+
+async fn fetch_envelope_header_bytes(
+    store: &dyn ::object_store::ObjectStore,
+    path: &::object_store::path::Path,
+) -> Result<(Bytes, u64)> {
+    let initial_opts = ::object_store::GetOptions {
+        range: Some(::object_store::GetRange::Bounded(
+            0..HEADER_PREFIX_FAST_BYTES,
+        )),
+        ..Default::default()
+    };
+    let initial_res = store
+        .get_opts(path, initial_opts)
+        .await
+        .map_err(|e| map_object_store_error("envelope header prefix read", e))?;
+    let object_size = initial_res.meta.size;
+    let initial = initial_res
+        .bytes()
+        .await
+        .map_err(|e| map_object_store_error("envelope header prefix read", e))?;
+    if initial.len() < FIXED_HEADER {
+        return Err(corrupt("truncated encrypted envelope header"));
+    }
+    let header_bytes = peek_envelope_header_bytes(&initial)?;
+    if initial.len() >= header_bytes {
+        return Ok((initial.slice(..header_bytes), object_size));
+    }
+    if (initial.len() as u64) < HEADER_PREFIX_FAST_BYTES {
+        return Err(corrupt("truncated encrypted envelope header"));
+    }
+    let tail_opts = ::object_store::GetOptions {
+        range: Some(::object_store::GetRange::Bounded(
+            initial.len() as u64..header_bytes as u64,
+        )),
+        ..Default::default()
+    };
+    let tail_res = store
+        .get_opts(path, tail_opts)
+        .await
+        .map_err(|e| map_object_store_error("envelope header extension read", e))?;
+    if tail_res.meta.size != object_size {
+        return Err(corrupt("encrypted envelope size changed mid-read"));
+    }
+    let tail = tail_res
+        .bytes()
+        .await
+        .map_err(|e| map_object_store_error("envelope header extension read", e))?;
+    let mut combined = Vec::with_capacity(header_bytes);
+    combined.extend_from_slice(&initial);
+    combined.extend_from_slice(&tail);
+    if combined.len() < header_bytes {
+        return Err(corrupt("truncated encrypted envelope header"));
+    }
+    combined.truncate(header_bytes);
+    Ok((Bytes::from(combined), object_size))
+}
+
 #[cfg(test)]
 pub(crate) type EncryptionCpuContention =
     Arc<dyn Fn(&KeyContext) -> Option<OwnedSemaphorePermit> + Send + Sync>;
@@ -896,6 +1253,8 @@ impl DekCache {
         guard.as_ref().map_or(0, LruCache::len)
     }
 }
+
+const MAX_PLAINTEXT_RANGES: usize = 1024;
 
 pub struct EnvelopeCodec {
     #[cfg(test)]
@@ -1138,7 +1497,7 @@ impl EnvelopeCodec {
         context.validate()?;
         recipe.validate()?;
         let header = recipe.decoded_header()?;
-        let parsed = parse_inner(&header, true)?;
+        let parsed = parse_inner(&header, ParseMode::HeaderOnlyExact)?;
         // These checks precede key access, compression and encryption. A valid
         // MAC is subsequently required before any object nonce is reused.
         if parsed.info.index != context.index
@@ -1299,6 +1658,207 @@ impl EnvelopeCodec {
         .await
         .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))?
     }
+
+    /// Authenticate and decrypt an arbitrary plaintext byte range `[range.start..range.end)`
+    /// from an `S3SE`-encrypted object without downloading the full ciphertext.
+    ///
+    /// Reads a 4 KiB header prefix (extending only when `header_bytes > 4096`), verifies
+    /// the reported object size against the header chunk directory, maps the plaintext range
+    /// onto covering 64 KiB chunks, fetches only those ciphertext chunks via `store.get_ranges`,
+    /// and authenticates each chunk with exact `nonce` and header `aad` (authenticating chunk 0
+    /// even for an empty in-bounds range).
+    pub async fn open_plaintext_range(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        range: std::ops::Range<u64>,
+    ) -> Result<Bytes> {
+        let mut results = self
+            .open_plaintext_ranges(context, store, path, &[range])
+            .await?;
+        results
+            .pop()
+            .ok_or_else(|| corrupt("missing decrypted range result"))
+    }
+
+    /// Authenticate and decrypt multiple plaintext byte ranges from a single `S3SE`
+    /// object using one header prefix fetch and one deduplicated `store.get_ranges` call.
+    ///
+    /// Bounds range count (`<= 1024`) and cumulative requested plaintext output bytes
+    /// (`<= MAX_BATCH_BYTES`) before allocating, verifies reported object size against the
+    /// header chunk directory, and always authenticates at least chunk 0 so header-only or
+    /// tampered envelopes fail closed even on empty ranges.
+    pub async fn open_plaintext_ranges(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        context.validate()?;
+        if ranges.len() > MAX_PLAINTEXT_RANGES {
+            return Err(Error::Invalid("plaintext range batch exceeds limit".into()));
+        }
+        let mut total_requested_bytes = 0_u64;
+        for range in ranges {
+            if range.start > range.end {
+                return Err(corrupt("invalid plaintext byte range"));
+            }
+            total_requested_bytes = total_requested_bytes
+                .checked_add(range.end - range.start)
+                .ok_or_else(|| corrupt("plaintext range batch length overflow"))?;
+            if total_requested_bytes > MAX_BATCH_BYTES as u64 {
+                return Err(Error::Capacity(
+                    "plaintext range batch output exceeds object limit".into(),
+                ));
+            }
+        }
+        let _admission = self
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Capacity("decryption operations".into()))?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (header_bytes, object_size) = fetch_envelope_header_bytes(store, path).await?;
+            let parsed = parse_header_prefix(&header_bytes)?;
+            if parsed.info.index != context.index || parsed.info.object_key != context.object_key {
+                return Err(corrupt("encrypted object identity mismatch"));
+            }
+            let Parsed { info, wrapped, .. } = parsed;
+            let expected_size = expected_encoded_object_bytes(&info)?;
+            if object_size != expected_size {
+                return Err(corrupt("encrypted envelope size mismatch"));
+            }
+
+            let mut per_range_chunks: Vec<Vec<usize>> = Vec::with_capacity(ranges.len());
+            let mut unique_chunks: BTreeMap<usize, std::ops::Range<u64>> = BTreeMap::new();
+            for range in ranges {
+                let mapped = chunk_byte_ranges_for_plaintext(&info, range.clone())?;
+                let mut indices = Vec::with_capacity(mapped.len());
+                for (chunk_idx, cipher_range) in mapped {
+                    indices.push(chunk_idx);
+                    unique_chunks.entry(chunk_idx).or_insert(cipher_range);
+                }
+                per_range_chunks.push(indices);
+            }
+
+            // Always authenticate at least chunk 0 so empty ranges cannot accept an
+            // unauthenticated or header-only object.
+            if unique_chunks.is_empty() {
+                let first = info
+                    .chunks
+                    .first()
+                    .ok_or_else(|| corrupt("encrypted envelope missing chunks"))?;
+                let cipher_start = u64::from(info.header_bytes)
+                    .checked_add(u64::from(first.offset))
+                    .ok_or_else(|| corrupt("ciphertext chunk start overflow"))?;
+                let cipher_end = cipher_start
+                    .checked_add(u64::from(first.ciphertext_bytes))
+                    .ok_or_else(|| corrupt("ciphertext chunk end overflow"))?;
+                unique_chunks.insert(0, cipher_start..cipher_end);
+            }
+
+            let unique_indices: Vec<usize> = unique_chunks.keys().copied().collect();
+            let fetch_ranges: Vec<std::ops::Range<u64>> = unique_chunks.into_values().collect();
+            let fetched = store
+                .get_ranges(path, &fetch_ranges)
+                .await
+                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
+            if fetched.len() != unique_indices.len() {
+                return Err(corrupt("object store range count mismatch"));
+            }
+            let total_cipher_bytes: usize = fetched.iter().map(Bytes::len).sum();
+            let fetched_map: BTreeMap<usize, Bytes> =
+                unique_indices.into_iter().zip(fetched).collect();
+
+            let (key, pending_cache) = self.unwrap_data_key_cached(context, &wrapped).await?;
+            let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
+                self.cpu.clone(),
+                "decrypt",
+                s3v_objstore::cpu_owner_label,
+            )
+            .await
+            .map_err(|_| Error::Dependency("decryption CPU queue closed".into()))?;
+            let cpu = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
+                cpu,
+                "decrypt",
+                s3v_objstore::cpu_owner_label,
+            );
+            let ranges_owned = ranges.to_vec();
+            let opened = if total_cipher_bytes <= SMALL_PAYLOAD_INLINE_BYTES {
+                let _cpu = cpu;
+                open_multi_ranges_from_chunks(
+                    &info,
+                    &header_bytes,
+                    &fetched_map,
+                    &ranges_owned,
+                    &per_range_chunks,
+                    key,
+                )?
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let _cpu = cpu;
+                    open_multi_ranges_from_chunks(
+                        &info,
+                        &header_bytes,
+                        &fetched_map,
+                        &ranges_owned,
+                        &per_range_chunks,
+                        key,
+                    )
+                })
+                .await
+                .map_err(|_| Error::Dependency("decryption worker failed".into()))??
+            };
+            self.cache_authenticated_dek(context, &wrapped, pending_cache);
+            Ok(opened)
+        })
+        .await
+        .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))?
+    }
+}
+
+fn open_multi_ranges_from_chunks(
+    info: &EnvelopeInfo,
+    header: &[u8],
+    fetched_chunks: &BTreeMap<usize, Bytes>,
+    ranges: &[std::ops::Range<u64>],
+    per_range_chunks: &[Vec<usize>],
+    key: SecretKey,
+) -> Result<Vec<Bytes>> {
+    if header.len() < FIXED_HEADER || header.len() != info.header_bytes as usize {
+        return Err(corrupt("encrypted header length"));
+    }
+    let mut ctx = ChunkDecryptScratch::new(header, &key)?;
+    let mut decrypted_chunks: BTreeMap<usize, Bytes> = BTreeMap::new();
+    for (&chunk_idx, cipher_bytes) in fetched_chunks {
+        let mut plain = Zeroizing::new(Vec::new());
+        ctx.decrypt_chunk(info, header, chunk_idx, cipher_bytes.as_ref(), &mut plain)?;
+        decrypted_chunks.insert(chunk_idx, Bytes::from(std::mem::take(&mut *plain)));
+    }
+
+    let mut outputs = Vec::with_capacity(ranges.len());
+    for (range, chunk_indices) in ranges.iter().zip(per_range_chunks) {
+        if range.start == range.end {
+            outputs.push(Bytes::new());
+            continue;
+        }
+        let out_len = usize::try_from(range.end - range.start)
+            .map_err(|_| corrupt("plaintext range overflow"))?;
+        let mut buf = Vec::with_capacity(out_len);
+        for &chunk_idx in chunk_indices {
+            let plain_chunk = decrypted_chunks
+                .get(&chunk_idx)
+                .ok_or_else(|| corrupt("missing decrypted chunk"))?;
+            append_chunk_plaintext_slice(info.chunk_size, chunk_idx, plain_chunk, range, &mut buf)?;
+        }
+        if buf.len() != out_len {
+            return Err(corrupt("plaintext slice length mismatch"));
+        }
+        outputs.push(Bytes::from(buf));
+    }
+    Ok(outputs)
 }
 
 fn open_encoded(info: &EnvelopeInfo, encoded: &[u8], key: SecretKey) -> Result<Bytes> {
@@ -2185,5 +2745,781 @@ mod tests {
         assert!(codec.evict_tenant("tenant-b") == 0);
         assert!(codec.evict_tenant("tenant-a") >= 1);
         assert_eq!(codec.dek_cache.len(), 0);
+    }
+
+    #[derive(Debug)]
+    struct CountingObjectStore {
+        inner: ::object_store::memory::InMemory,
+        bytes_read: std::sync::atomic::AtomicU64,
+        get_opts_calls: std::sync::atomic::AtomicUsize,
+        get_ranges_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingObjectStore {
+        fn new() -> Self {
+            Self {
+                inner: ::object_store::memory::InMemory::new(),
+                bytes_read: std::sync::atomic::AtomicU64::new(0),
+                get_opts_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counters(&self) {
+            self.bytes_read
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.get_opts_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.get_ranges_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn get_ranges_calls(&self) -> usize {
+            self.get_ranges_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Display for CountingObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingObjectStore")
+        }
+    }
+
+    #[async_trait]
+    impl ::object_store::ObjectStore for CountingObjectStore {
+        async fn put_opts(
+            &self,
+            location: &::object_store::path::Path,
+            payload: ::object_store::PutPayload,
+            opts: ::object_store::PutOptions,
+        ) -> ::object_store::Result<::object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &::object_store::path::Path,
+            opts: ::object_store::PutMultipartOptions,
+        ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &::object_store::path::Path,
+            options: ::object_store::GetOptions,
+        ) -> ::object_store::Result<::object_store::GetResult> {
+            self.get_opts_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let result = self.inner.get_opts(location, options).await?;
+            let read_len = result.range.end.saturating_sub(result.range.start);
+            self.bytes_read
+                .fetch_add(read_len, std::sync::atomic::Ordering::SeqCst);
+            Ok(result)
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &::object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> ::object_store::Result<Vec<Bytes>> {
+            self.get_ranges_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let slices = self.inner.get_ranges(location, ranges).await?;
+            let total: u64 = slices.iter().map(|b| b.len() as u64).sum();
+            self.bytes_read
+                .fetch_add(total, std::sync::atomic::Ordering::SeqCst);
+            Ok(slices)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> ::object_store::Result<::object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &::object_store::path::Path,
+            to: &::object_store::path::Path,
+            options: ::object_store::CopyOptions,
+        ) -> ::object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct LargeWrappedKeyManager {
+        inner: LocalKeyManager,
+        pad_bytes: usize,
+    }
+
+    #[async_trait]
+    impl KeyManager for LargeWrappedKeyManager {
+        async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+            let mut key = self.inner.generate_data_key(context).await?;
+            key.wrapped.bytes.resize(60 + self.pad_bytes, 0xA5);
+            Ok(key)
+        }
+
+        async fn unwrap_data_key(
+            &self,
+            context: &KeyContext,
+            wrapped: &WrappedKey,
+        ) -> Result<SecretKey> {
+            if wrapped.bytes.len() != 60 + self.pad_bytes {
+                return Err(corrupt("unexpected padded wrapped key length"));
+            }
+            let trimmed = WrappedKey {
+                key_id: wrapped.key_id.clone(),
+                bytes: wrapped.bytes[..60].to_vec(),
+            };
+            self.inner.unwrap_data_key(context, &trimmed).await
+        }
+    }
+
+    fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            out.push((z & 0xff) as u8);
+        }
+        out
+    }
+
+    fn compressible_bytes(len: usize) -> Vec<u8> {
+        let pattern = b"s3search-compressible-chunk-pattern-0123456789abcdef-";
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let take = pattern.len().min(len - out.len());
+            out.extend_from_slice(&pattern[..take]);
+        }
+        out
+    }
+
+    fn range_test_context() -> KeyContext {
+        KeyContext {
+            index: IndexId {
+                tenant: "tenant".into(),
+                index: "index".into(),
+            },
+            object_key: "v1/tenants/tenant/indexes/index/wal/11111111-1111-4111-8111-111111111111"
+                .into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_envelope_header_prefix_accepts_full_or_prefix_and_rejects_truncation() {
+        let keys =
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([3; 32])).unwrap();
+        let codec = EnvelopeCodec::new(Arc::new(keys));
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 123, 42);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let full_info = inspect_envelope(&encoded).unwrap();
+        let hdr_len = full_info.header_bytes as usize;
+
+        assert_eq!(parse_envelope_header_prefix(&encoded).unwrap(), full_info);
+        assert_eq!(
+            parse_envelope_header_prefix(&encoded[..hdr_len]).unwrap(),
+            full_info
+        );
+        assert_eq!(
+            parse_envelope_header_prefix(&encoded[..hdr_len + 37]).unwrap(),
+            full_info
+        );
+
+        for truncated_len in [0_usize, 1, FIXED_HEADER - 1, FIXED_HEADER, hdr_len - 1] {
+            assert!(
+                matches!(
+                    parse_envelope_header_prefix(&encoded[..truncated_len]),
+                    Err(Error::Corrupt(_))
+                ),
+                "expected Corrupt for truncated_len={truncated_len}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::reversed_empty_ranges)]
+    async fn chunk_byte_ranges_for_plaintext_table_and_overflow_bounds() {
+        let keys =
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([5; 32])).unwrap();
+        let codec = EnvelopeCodec::new(Arc::new(keys));
+        let ctx = range_test_context();
+        let total = CHUNK_BYTES * 3 + 500;
+        let encoded = codec
+            .encrypt(&ctx, &pseudo_random_bytes(total, 99))
+            .await
+            .unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let cs = CHUNK_BYTES as u64;
+
+        let valid_cases: &[(&str, std::ops::Range<u64>, &[usize])] = &[
+            ("empty_at_start", 0..0, &[]),
+            ("empty_at_mid", cs..cs, &[]),
+            ("empty_at_end", total as u64..total as u64, &[]),
+            ("first_byte", 0..1, &[0]),
+            ("single_chunk_mid", 100..500, &[0]),
+            ("exact_chunk0", 0..cs, &[0]),
+            ("exact_chunk1", cs..2 * cs, &[1]),
+            ("cross_0_1", (cs - 1)..(cs + 1), &[0, 1]),
+            ("cross_1_2_3", (cs + 17)..(3 * cs + 10), &[1, 2, 3]),
+            ("tail_only", (3 * cs)..(total as u64), &[3]),
+            ("full_object", 0..(total as u64), &[0, 1, 2, 3]),
+        ];
+        for (name, range, expected_chunks) in valid_cases {
+            let mapped = chunk_byte_ranges_for_plaintext(&info, range.clone())
+                .unwrap_or_else(|e| panic!("case {name} failed: {e}"));
+            let got_chunks: Vec<usize> = mapped.iter().map(|(i, _)| *i).collect();
+            assert_eq!(got_chunks.as_slice(), *expected_chunks, "case={name}");
+            for (idx, cipher_range) in mapped {
+                let c = &info.chunks[idx];
+                let exp_start = u64::from(info.header_bytes) + u64::from(c.offset);
+                let exp_end = exp_start + u64::from(c.ciphertext_bytes);
+                assert_eq!(cipher_range, exp_start..exp_end, "case={name} chunk={idx}");
+            }
+        }
+
+        let invalid_cases: &[(&str, std::ops::Range<u64>)] = &[
+            ("inverted", 10..9),
+            ("oob_end", 0..(total as u64 + 1)),
+            ("oob_empty", (total as u64 + 1)..(total as u64 + 1)),
+            ("oob_u64_max", (u64::MAX - 1)..u64::MAX),
+        ];
+        for (name, range) in invalid_cases {
+            assert!(
+                matches!(
+                    chunk_byte_ranges_for_plaintext(&info, range.clone()),
+                    Err(Error::Corrupt(_))
+                ),
+                "expected Corrupt for case={name}"
+            );
+        }
+
+        // Synthetic overflow/mismatch in EnvelopeInfo must fail closed with Error::Corrupt.
+        let mut bad_info = info.clone();
+        bad_info.plaintext_bytes = total as u64 + 10;
+        assert!(matches!(
+            chunk_byte_ranges_for_plaintext(&bad_info, 0..10),
+            Err(Error::Corrupt(_))
+        ));
+
+        let mut bad_tag = info.clone();
+        bad_tag.chunks[0].ciphertext_bytes = (TAG_BYTES - 1) as u32;
+        assert!(matches!(
+            chunk_byte_ranges_for_plaintext(&bad_tag, 0..10),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::reversed_empty_ranges)]
+    async fn open_plaintext_range_table_covers_compressed_uncompressed_boundaries_tamper_and_large_header()
+     {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([11; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+
+        // Build mixed-compression payload: chunk 0 compressible, chunk 1 random (uncompressed),
+        // chunk 2 compressible, chunk 3 partial random.
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&compressible_bytes(CHUNK_BYTES));
+        mixed.extend_from_slice(&pseudo_random_bytes(CHUNK_BYTES, 101));
+        mixed.extend_from_slice(&compressible_bytes(CHUNK_BYTES));
+        mixed.extend_from_slice(&pseudo_random_bytes(1337, 202));
+
+        let encoded = codec.encrypt(&ctx, &mixed).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert!(info.chunks[0].compressed);
+        assert!(!info.chunks[1].compressed);
+        assert!(info.chunks[2].compressed);
+        assert!(!info.chunks[3].compressed);
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+
+        let cs = CHUNK_BYTES as u64;
+        let len = mixed.len() as u64;
+        let cases: &[(&str, std::ops::Range<u64>)] = &[
+            ("empty_zero", 0..0),
+            ("empty_mid", cs..cs),
+            ("empty_end", len..len),
+            ("single_compressed_chunk", 123..4567),
+            ("single_uncompressed_chunk", (cs + 50)..(cs + 9000)),
+            ("cross_comp_to_uncomp", (cs - 128)..(cs + 128)),
+            ("cross_uncomp_to_comp", (2 * cs - 7)..(2 * cs + 19)),
+            ("cross_three_chunks", (cs / 2)..(2 * cs + 512)),
+            ("tail_partial_chunk", (3 * cs + 10)..len),
+            ("full_object", 0..len),
+        ];
+
+        for (name, range) in cases {
+            let got = codec
+                .open_plaintext_range(&ctx, &store, &path, range.clone())
+                .await
+                .unwrap_or_else(|e| panic!("case {name} failed: {e}"));
+            let expected = &mixed[range.start as usize..range.end as usize];
+            assert_eq!(got.as_ref(), expected, "case={name}");
+        }
+
+        // Full-object equivalence with decrypt().
+        let full_via_decrypt = codec.decrypt(&ctx, &encoded).await.unwrap();
+        let full_via_range = codec
+            .open_plaintext_range(&ctx, &store, &path, 0..len)
+            .await
+            .unwrap();
+        assert_eq!(full_via_range, full_via_decrypt);
+
+        // Out-of-bounds and inverted ranges fail closed.
+        for bad_range in [10..9, 0..(len + 1), len..(len + 1), (len + 1)..(len + 1)] {
+            assert!(
+                matches!(
+                    codec
+                        .open_plaintext_range(&ctx, &store, &path, bad_range.clone())
+                        .await,
+                    Err(Error::Corrupt(_))
+                ),
+                "expected Corrupt for bad_range={bad_range:?}"
+            );
+        }
+
+        // Tamper detection: flipping a bit in header (nonce prefix) or any fetched chunk fails closed.
+        let mut tampered_header = encoded.to_vec();
+        tampered_header[33] ^= 0x01; // inside 8-byte nonce prefix authenticated in header AAD
+        let bad_hdr_path = ::object_store::path::Path::from("tampered-header");
+        store
+            .put(&bad_hdr_path, Bytes::from(tampered_header).into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            codec
+                .open_plaintext_range(&ctx, &store, &bad_hdr_path, (cs + 10)..(cs + 100))
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        for chunk_idx in 0..info.chunks.len() {
+            let mut tampered = encoded.to_vec();
+            let flip_pos = info.header_bytes as usize + info.chunks[chunk_idx].offset as usize + 5;
+            tampered[flip_pos] ^= 0x80;
+            let p = ::object_store::path::Path::from(format!("tampered-chunk-{chunk_idx}"));
+            store.put(&p, Bytes::from(tampered).into()).await.unwrap();
+            let plain_pos = (chunk_idx as u64) * cs + 1;
+            assert!(
+                matches!(
+                    codec
+                        .open_plaintext_range(&ctx, &store, &p, plain_pos..(plain_pos + 16))
+                        .await,
+                    Err(Error::Corrupt(_))
+                ),
+                "expected Corrupt for tampered chunk {chunk_idx}"
+            );
+        }
+
+        // Large header (> 4096 bytes) exercises the header extension read path.
+        let large_keys = Arc::new(LargeWrappedKeyManager {
+            inner: LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([13; 32]))
+                .unwrap(),
+            pad_bytes: 4500,
+        });
+        let large_codec = EnvelopeCodec::new(large_keys);
+        let large_encoded = large_codec.encrypt(&ctx, &mixed).await.unwrap();
+        let large_info = inspect_envelope(&large_encoded).unwrap();
+        assert!(u64::from(large_info.header_bytes) > HEADER_PREFIX_FAST_BYTES);
+        let large_path = ::object_store::path::Path::from("large-header");
+        store.put(&large_path, large_encoded.into()).await.unwrap();
+        let slice = large_codec
+            .open_plaintext_range(&ctx, &store, &large_path, (cs - 16)..(cs + 48))
+            .await
+            .unwrap();
+        assert_eq!(
+            slice.as_ref(),
+            &mixed[(CHUNK_BYTES - 16)..(CHUNK_BYTES + 48)]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_range_reads_dramatically_fewer_bytes_on_one_mib_object() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([19; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+
+        // 1 MiB incompressible payload -> 16 chunks of 64 KiB each.
+        let payload = pseudo_random_bytes(MAX_BATCH_BYTES, 777);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let full_object_bytes = encoded.len() as u64;
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+
+        // Baseline full GET bytes.
+        store.reset_counters();
+        let _full = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let full_get_bytes = store.bytes_read();
+        assert_eq!(full_get_bytes, full_object_bytes);
+
+        // Range read of a 4 KiB slice inside chunk 9 (576 KiB..580 KiB).
+        let range = (9 * CHUNK_BYTES as u64 + 1024)..(9 * CHUNK_BYTES as u64 + 5120);
+        store.reset_counters();
+        let got = codec
+            .open_plaintext_range(&ctx, &store, &path, range.clone())
+            .await
+            .unwrap();
+        let range_bytes_read = store.bytes_read();
+        assert_eq!(
+            got.as_ref(),
+            &payload[range.start as usize..range.end as usize]
+        );
+        assert_eq!(store.get_ranges_calls(), 1);
+        // Header prefix (4 KiB) + 1 chunk (64 KiB + 16 B tag) = ~68 KiB vs >1024 KiB (>93% savings).
+        assert!(
+            range_bytes_read * 10 < full_get_bytes,
+            "expected >90% reduction: range_bytes_read={range_bytes_read}, full_get_bytes={full_get_bytes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn columnar_rerank_300doc_768d_over_s3se_range_read_reduces_s3_bytes_over_80_percent() {
+        use ::object_store::ObjectStoreExt as _;
+        use s3v_format::{
+            ColumnarRerankHeader, VectorStoragePrecision, decode_columnar_metadata_slice,
+            decode_columnar_vector_slice, encode_columnar_rerank_page,
+        };
+        use s3v_proto::{Document, FORMAT_VERSION, IndexSchema, Metric, VersionedDocument};
+
+        let dim = 768_usize;
+        let doc_count = 300_usize;
+        let ctx = range_test_context();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Euclidean,
+        };
+        let cursor = 10_000_u64;
+
+        // Deterministic Gaussian float32 vectors (realistic full-entropy embeddings) + JSON metadata.
+        let mut state = 0x1717_cafe_babe_0001_u64;
+        let mut records = Vec::with_capacity(doc_count);
+        for i in 0..doc_count {
+            let mut vector = Vec::with_capacity(dim);
+            for _ in 0..dim {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z1 = state;
+                z1 = (z1 ^ (z1 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z1 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z1 ^= z1 >> 31;
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z2 = state;
+                z2 = (z2 ^ (z2 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z2 = (z2 ^ (z2 >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z2 ^= z2 >> 31;
+                let u1 = (((z1 >> 11) as f64) + 0.5) / ((1_u64 << 53) as f64);
+                let u2 = (((z2 >> 11) as f64) + 0.5) / ((1_u64 << 53) as f64);
+                let g = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
+                vector.push(g);
+            }
+            records.push(VersionedDocument {
+                sequence: (i as u64) + 1,
+                document: Document {
+                    key: format!("doc-{i:04}"),
+                    vector,
+                    text: Some(format!(
+                        "columnar rerank payload document number {i:04} for S3SE range read verification"
+                    )),
+                    metadata: BTreeMap::from([
+                        ("tenant_group".into(), serde_json::json!(format!("grp-{}", i % 8))),
+                        ("rank".into(), serde_json::json!(i as u64)),
+                        ("active".into(), serde_json::json!(i % 2 == 0)),
+                    ]),
+                },
+            });
+        }
+
+        let page = encode_columnar_rerank_page(
+            &ctx.index,
+            &schema,
+            cursor,
+            VectorStoragePrecision::F32,
+            &records,
+        )
+        .unwrap();
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([23; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys).with_dek_cache(16, Duration::from_secs(60));
+        let encrypted = codec.encrypt(&ctx, &page).await.unwrap();
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encrypted.clone().into()).await.unwrap();
+
+        // Baseline: full encrypted page download.
+        store.reset_counters();
+        let full_obj = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let full_s3_bytes = store.bytes_read();
+        assert_eq!(full_s3_bytes, encrypted.len() as u64);
+        assert_eq!(full_obj.len(), encrypted.len());
+
+        // Selective columnar rerank via `open_plaintext_range`:
+        // 1. Header prefix (never reading vectors/metadata)
+        // 2. 4 candidate vectors
+        // 3. Metadata offsets + metadata for those 4 winners
+        store.reset_counters();
+        let hdr_prefix = codec
+            .open_plaintext_range(&ctx, &store, &path, 0..1024)
+            .await
+            .unwrap();
+        let header =
+            ColumnarRerankHeader::parse_prefix_for_scope(&hdr_prefix, &ctx.index, &schema, cursor)
+                .unwrap();
+        assert_eq!(header.row_count as usize, doc_count);
+
+        let candidates = [44_usize, 45, 46, 47];
+        let vec_ranges = header.vector_rows_ranges(&candidates).unwrap();
+        let vec_span = vec_ranges.first().unwrap().start..vec_ranges.last().unwrap().end;
+        let vec_bytes = codec
+            .open_plaintext_range(&ctx, &store, &path, vec_span)
+            .await
+            .unwrap();
+        let stride = header.vector_row_bytes() as usize;
+        for (slot, &row_idx) in candidates.iter().enumerate() {
+            let decoded_vec = decode_columnar_vector_slice(
+                &vec_bytes[slot * stride..(slot + 1) * stride],
+                dim,
+                header.precision,
+            )
+            .unwrap();
+            assert_eq!(decoded_vec, records[row_idx].document.vector);
+        }
+
+        let meta_offsets = codec
+            .open_plaintext_range(&ctx, &store, &path, header.metadata_offsets_range())
+            .await
+            .unwrap();
+        let meta_ranges: Vec<std::ops::Range<u64>> = candidates
+            .iter()
+            .map(|&row_idx| header.metadata_row_range(row_idx, &meta_offsets).unwrap())
+            .collect();
+        let meta_span = meta_ranges.first().unwrap().start..meta_ranges.last().unwrap().end;
+        let meta_bytes = codec
+            .open_plaintext_range(&ctx, &store, &path, meta_span.clone())
+            .await
+            .unwrap();
+        for (&row_idx, r) in candidates.iter().zip(&meta_ranges) {
+            let rel_start = (r.start - meta_span.start) as usize;
+            let rel_end = (r.end - meta_span.start) as usize;
+            let decoded_meta =
+                decode_columnar_metadata_slice(&meta_bytes[rel_start..rel_end]).unwrap();
+            assert_eq!(decoded_meta.text, records[row_idx].document.text);
+            assert_eq!(decoded_meta.metadata, records[row_idx].document.metadata);
+        }
+
+        let selective_s3_bytes = store.bytes_read();
+        let reduction_pct = (1.0 - (selective_s3_bytes as f64) / (full_s3_bytes as f64)) * 100.0;
+        eprintln!(
+            "ColumnarRerank + S3SE open_plaintext_range (300x768d F32, 4 candidates + metadata): \
+             full={full_s3_bytes} B, selective={selective_s3_bytes} B, reduction={reduction_pct:.2}%"
+        );
+        assert!(
+            reduction_pct > 80.0,
+            "expected >80% S3 byte reduction, got {reduction_pct:.2}% \
+             (selective={selective_s3_bytes} B vs full={full_s3_bytes} B)"
+        );
+
+        // Also verify `open_plaintext_ranges` deduplicates shared chunks across header + vectors + metadata.
+        store.reset_counters();
+        let mut batched_ranges = Vec::with_capacity(6);
+        batched_ranges.push(0..1024);
+        batched_ranges.extend(header.vector_rows_ranges(&candidates).unwrap());
+        batched_ranges.push(header.metadata_offsets_range());
+        let batched_slices = codec
+            .open_plaintext_ranges(&ctx, &store, &path, &batched_ranges)
+            .await
+            .unwrap();
+        assert_eq!(batched_slices.len(), 6);
+        for (slot, &row_idx) in candidates.iter().enumerate() {
+            let decoded_vec =
+                decode_columnar_vector_slice(&batched_slices[1 + slot], dim, header.precision)
+                    .unwrap();
+            assert_eq!(decoded_vec, records[row_idx].document.vector);
+        }
+        let meta_only_ranges: Vec<std::ops::Range<u64>> = candidates
+            .iter()
+            .map(|&row_idx| {
+                header
+                    .metadata_row_range(row_idx, &batched_slices[5])
+                    .unwrap()
+            })
+            .collect();
+        let batched_meta = codec
+            .open_plaintext_ranges(&ctx, &store, &path, &meta_only_ranges)
+            .await
+            .unwrap();
+        for (&row_idx, raw) in candidates.iter().zip(&batched_meta) {
+            let decoded_meta = decode_columnar_metadata_slice(raw).unwrap();
+            assert_eq!(decoded_meta.text, records[row_idx].document.text);
+            assert_eq!(decoded_meta.metadata, records[row_idx].document.metadata);
+        }
+        let batched_s3_bytes = store.bytes_read();
+        let batched_reduction_pct =
+            (1.0 - (batched_s3_bytes as f64) / (full_s3_bytes as f64)) * 100.0;
+        eprintln!(
+            "ColumnarRerank + S3SE open_plaintext_ranges (300x768d F32, 4 candidates + metadata): \
+             full={full_s3_bytes} B, selective={batched_s3_bytes} B, reduction={batched_reduction_pct:.2}%"
+        );
+        assert!(
+            batched_reduction_pct > 80.0,
+            "expected >80% batched S3 byte reduction, got {batched_reduction_pct:.2}%"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_range_empty_range_rejects_header_only_or_tampered_object() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([23; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+        let store = CountingObjectStore::new();
+
+        // Valid empty range on intact object succeeds and still authenticates chunk 0.
+        let encoded = codec.encrypt(&ctx, b"hello-world").await.unwrap();
+        let intact_path = ::object_store::path::Path::from("intact-empty-range");
+        store
+            .put(&intact_path, encoded.clone().into())
+            .await
+            .unwrap();
+        assert!(
+            codec
+                .open_plaintext_range(&ctx, &store, &intact_path, 0..0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Tampered chunk 0 fails closed even on empty range 0..0.
+        let info = inspect_envelope(&encoded).unwrap();
+        let mut tampered_chunk0 = encoded.to_vec();
+        tampered_chunk0[info.header_bytes as usize] ^= 0xff;
+        let bad_chunk0 = ::object_store::path::Path::from("tampered-chunk0-empty-range");
+        store
+            .put(&bad_chunk0, Bytes::from(tampered_chunk0).into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            codec
+                .open_plaintext_range(&ctx, &store, &bad_chunk0, 0..0)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // Header-only object (ciphertext truncated completely) fails 0..0 with Corrupt.
+        let header_only = encoded.slice(..info.header_bytes as usize);
+        let header_only_path = ::object_store::path::Path::from("header-only");
+        store
+            .put(&header_only_path, header_only.into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            codec
+                .open_plaintext_range(&ctx, &store, &header_only_path, 0..0)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_range_rejects_truncated_multichunk_envelope() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([29; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 128, 991);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert!(info.chunks.len() >= 3);
+
+        // Drop final chunk bytes while leaving chunk 0 intact; reading within chunk 0 must fail closed.
+        let truncated = encoded.slice(..encoded.len() - 4);
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from("truncated-tail");
+        store.put(&path, truncated.into()).await.unwrap();
+        assert!(matches!(
+            codec.open_plaintext_range(&ctx, &store, &path, 0..32).await,
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_rejects_oversized_cumulative_output_before_allocating() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([31; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 3, 555);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from("bounded-batch");
+        store.put(&path, encoded.into()).await.unwrap();
+        store.reset_counters();
+
+        // 20 identical 128 KiB ranges total 2.5 MiB > MAX_BATCH_BYTES (1 MiB): reject pre-I/O.
+        let oversized_ranges = vec![0..(128 * 1024); 20];
+        assert!(matches!(
+            codec
+                .open_plaintext_ranges(&ctx, &store, &path, &oversized_ranges)
+                .await,
+            Err(Error::Capacity(_))
+        ));
+        assert_eq!(store.get_ranges_calls(), 0);
+        assert_eq!(store.bytes_read(), 0);
     }
 }

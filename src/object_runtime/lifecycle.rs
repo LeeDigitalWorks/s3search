@@ -11,9 +11,9 @@ use super::{
     assigned_maintenance, build_native_metadata, configured_checkpoint_disk_cache_with_resolver,
     configured_cpu_with_resolver, configured_engine_with_resolver, configured_store_with_placement,
     configured_writer_mtls, lease_routing_enabled, native_metadata_with_resolver,
-    open_provider_store, optional, queue_collection_fill, raw_read_sharing_from,
-    read_page_token_key, readiness_with_resolver, recovery_cli, require_slot_protocol, required,
-    resolve_bucket_pool, resolve_default_index_shards, resolve_global_tree_shard_probes,
+    open_provider_store, optional, queue_collection_fill, read_page_token_key,
+    readiness_with_resolver, recovery_cli, require_slot_protocol, required, resolve_bucket_pool,
+    resolve_default_index_shards, resolve_global_tree_shard_probes,
     resolve_provider_store_settings, resolve_tenant_bucket_pools_with_file,
     resolve_wal_metadata_settings, tenant_storage,
     tenant_storage::{BucketOpenRequest, BucketStoreOpener, StaticCredentialsOpener},
@@ -458,7 +458,7 @@ async fn open_hook_bucket_pool(
         store = store
             .with_checkpoint_disk_cache_persistent(disk.persistent)
             .with_checkpoint_disk_cache_concurrency(disk.concurrency)
-            .with_checkpoint_disk_cache_policy(&disk.directory, disk.limits, disk.policy)?;
+            .with_checkpoint_disk_cache_limits(&disk.directory, disk.limits)?;
     }
     Ok((store, buckets.to_vec(), observer))
 }
@@ -735,19 +735,11 @@ pub(super) async fn run_with_role_and_protocol_args(
         ConditionalOperationBudget::from_shared_operations(coordination_operations);
     metrics
         .register_observed_conditional_operation_budget(&conditional_budget, conditional_limit)?;
-    let immutable_io = s3v_objstore::ImmutableIoBudget::with_checkpoint_wal_reserve(
-        resolver.usize_in(
-            "S3SEARCH_MAX_IMMUTABLE_IO",
-            1..=s3v_objstore::ImmutableIoBudget::MAX_CONCURRENCY,
-            cfg.engine.max_immutable_io,
-        )?,
-        resolver.flag("S3SEARCH_RESERVE_CHECKPOINT_WAL_GET", false)?,
-    )?
-    .with_raw_read_sharing(raw_read_sharing_from(
-        resolver
-            .optional("S3SEARCH_RAW_READS_WITH_IMMUTABLE_IO", None)?
-            .as_deref(),
-    )?);
+    let immutable_io = s3v_objstore::ImmutableIoBudget::with_concurrency(resolver.usize_in(
+        "S3SEARCH_MAX_IMMUTABLE_IO",
+        1..=s3v_objstore::ImmutableIoBudget::MAX_CONCURRENCY,
+        cfg.engine.max_immutable_io,
+    )?)?;
     metrics.register_immutable_io_budget(&immutable_io)?;
     let mut bucket_pools_watch = None;
     let (store, directory, readiness_store, static_buckets, placement_observer) =
@@ -810,16 +802,15 @@ pub(super) async fn run_with_role_and_protocol_args(
             if let Some(codec) = codec.clone() {
                 store = store.with_encryption(codec);
             }
-            let store = if let Some(disk) =
-                configured_checkpoint_disk_cache_with_resolver(&resolver)?
-            {
-                store
-                    .with_checkpoint_disk_cache_persistent(disk.persistent)
-                    .with_checkpoint_disk_cache_concurrency(disk.concurrency)
-                    .with_checkpoint_disk_cache_policy(&disk.directory, disk.limits, disk.policy)?
-            } else {
-                store
-            };
+            let store =
+                if let Some(disk) = configured_checkpoint_disk_cache_with_resolver(&resolver)? {
+                    store
+                        .with_checkpoint_disk_cache_persistent(disk.persistent)
+                        .with_checkpoint_disk_cache_concurrency(disk.concurrency)
+                        .with_checkpoint_disk_cache_limits(&disk.directory, disk.limits)?
+                } else {
+                    store
+                };
             let dir = Some((source, storage, control.conditional_backend(), prefix));
             (
                 Arc::new(store.with_shared_io_budget(&immutable_io)),

@@ -9,6 +9,7 @@ pub mod centroid_blocks;
 mod centroids;
 pub mod compact_candidates;
 mod error;
+pub mod exrabitq;
 pub mod rabitq;
 mod training;
 

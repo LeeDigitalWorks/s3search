@@ -22,7 +22,7 @@ use budget::{
 };
 pub use budget::{ImmutableIoBudget, ImmutableIoWaitOutcome};
 mod ciphertext_cache;
-pub use ciphertext_cache::{CheckpointDiskCacheLimits, CheckpointDiskCachePolicy};
+pub use ciphertext_cache::CheckpointDiskCacheLimits;
 mod hedge;
 pub use hedge::HedgeOutcome;
 use hedge::{ImmutableHedgePolicy, MIN_IMMUTABLE_HEDGE_DELAY};
@@ -837,18 +837,9 @@ impl ObjectStoreBlob {
     }
 
     pub fn with_checkpoint_disk_cache_limits(
-        self,
-        root: &std::path::Path,
-        limits: CheckpointDiskCacheLimits,
-    ) -> Result<Self> {
-        self.with_checkpoint_disk_cache_policy(root, limits, CheckpointDiskCachePolicy::default())
-    }
-
-    pub fn with_checkpoint_disk_cache_policy(
         mut self,
         root: &std::path::Path,
         limits: CheckpointDiskCacheLimits,
-        policy: CheckpointDiskCachePolicy,
     ) -> Result<Self> {
         if self.codec.is_none() {
             return Err(Error::Invalid(
@@ -864,7 +855,6 @@ impl ObjectStoreBlob {
             ciphertext_cache::CiphertextCache::new_with_options(
                 root,
                 limits,
-                policy,
                 self.metrics.clone(),
                 self.disk_concurrency,
                 self.disk_persistent,
