@@ -2123,33 +2123,35 @@ fn rerank_records_charge_accounts_decoded_ram_without_encoded_double_count() {
         1024
     );
 
+    let metadata = BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]);
+    let metadata_json_len = serde_json::to_vec(&metadata).unwrap().len();
     let doc = VersionedDocument {
         sequence: 7,
         document: Document {
             key: "doc-0001".into(),
             vector: vec![0.25_f32; 768],
-            metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]),
+            metadata,
             text: Some("hello".into()),
         },
     };
     let page = CachedRerankPage::from_sorted_vec(vec![doc]);
-    let stored = &page.0[0].document;
-    let tag_key_cap = stored.metadata.keys().next().unwrap().capacity();
-    let expected = page.0.capacity() * std::mem::size_of::<Arc<VersionedDocument>>()
-        + 128
-        + stored.key.capacity()
-        + stored.vector.capacity() * std::mem::size_of::<f32>()
-        + (640
-            + 32
-            + tag_key_cap
-            + 2 * crate::snapshot::json_value_charge(&serde_json::json!("alpha")))
-        + stored.text.as_ref().map_or(0, String::capacity)
+    let expected = std::mem::size_of::<CachedRerankPage>()
+        + "doc-0001".len()
+        + std::mem::size_of::<u32>()
+        + std::mem::size_of::<u64>()
+        + 768 * std::mem::size_of::<f32>()
+        + metadata_json_len
+        + std::mem::size_of::<u32>()
+        + "hello".len()
+        + std::mem::size_of::<u32>()
+        + 1
         + page.meta_bytes();
     let charge = crate::snapshot::compact_search::rerank_records_charge(&page);
+    assert_eq!(charge, page.resident_bytes_estimate());
     assert_eq!(charge, expected.max(1024));
     assert!(
-        charge > 768 * std::mem::size_of::<f32>() + 640 + 128,
-        "must include Arc and BTreeMap node overhead"
+        charge < 768 * std::mem::size_of::<f32>() + 300,
+        "slab-packed page must avoid per-doc Arc/BTreeMap/String heap overhead (charge={charge})"
     );
 }
 
@@ -2413,7 +2415,7 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
         false,
     );
     assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
-    assert_eq!(cache.compact_rerank_pages.budget, budget * 3 / 4);
+    assert_eq!(cache.compact_rerank_pages.budget, budget / 2);
     assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 2);
     assert_eq!(cache.centroid_directories.budget, budget / 2);
     assert_eq!(cache.delta_overlays.budget, budget / 4);
@@ -2803,15 +2805,16 @@ fn cached_rerank_page_precomputes_inv_norms_and_prevalidated_flag() {
         cosine_page.inv_norms_bytes(),
         2 * std::mem::size_of::<f64>()
     );
-    let (doc_a, inv_a, pre_a) = cosine_page.get_with_inv_norm("doc-a").unwrap();
-    assert_eq!(doc_a.sequence, 1);
-    assert!(pre_a);
-    assert!((inv_a.unwrap() - (1.0 / 5.0)).abs() < 1e-12);
-    let (doc_b, inv_b, pre_b) = cosine_page.get_with_inv_norm("doc-b").unwrap();
-    assert_eq!(doc_b.sequence, 2);
-    assert!(pre_b);
-    assert!((inv_b.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
-    assert!(cosine_page.get_with_inv_norm("missing").is_none());
+    let row_a = cosine_page.lookup_row_by_key("doc-a").unwrap();
+    assert_eq!(cosine_page.sequence_at(row_a), 1);
+    assert_eq!(cosine_page.vector_at(row_a), &[3.0, 4.0]);
+    assert!(cosine_page.prevalidated());
+    assert!((cosine_page.inv_norm_at(row_a).unwrap() - (1.0 / 5.0)).abs() < 1e-12);
+    let row_b = cosine_page.lookup_row_by_key("doc-b").unwrap();
+    assert_eq!(cosine_page.sequence_at(row_b), 2);
+    assert_eq!(cosine_page.vector_at(row_b), &[0.0, 5.0, 12.0]);
+    assert!((cosine_page.inv_norm_at(row_b).unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+    assert!(cosine_page.lookup_row_by_key("missing").is_none());
 
     // Euclidean validated sorted vec: inv_norms = None, inv_norms_bytes = 0, prevalidated = true.
     let euclid_page = CachedRerankPage::from_validated_sorted_vec(
@@ -2819,9 +2822,9 @@ fn cached_rerank_page_precomputes_inv_norms_and_prevalidated_flag() {
         Metric::Euclidean,
     );
     assert_eq!(euclid_page.inv_norms_bytes(), 0);
-    let (_, inv_euc, pre_euc) = euclid_page.get_with_inv_norm("doc-a").unwrap();
-    assert!(inv_euc.is_none());
-    assert!(pre_euc);
+    let row_euc = euclid_page.lookup_row_by_key("doc-a").unwrap();
+    assert!(euclid_page.inv_norm_at(row_euc).is_none());
+    assert!(euclid_page.prevalidated());
 
     // Validated records (BTreeMap -> sorted).
     let mut records = Records::new();
@@ -2833,23 +2836,23 @@ fn cached_rerank_page_precomputes_inv_norms_and_prevalidated_flag() {
         validated_records_page.inv_norms_bytes(),
         2 * std::mem::size_of::<f64>()
     );
-    let (_, rec_inv, rec_pre) = validated_records_page.get_with_inv_norm("doc-b").unwrap();
-    assert!(rec_pre);
-    assert!((rec_inv.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+    let rec_row = validated_records_page.lookup_row_by_key("doc-b").unwrap();
+    assert!(validated_records_page.prevalidated());
+    assert!((validated_records_page.inv_norm_at(rec_row).unwrap() - (1.0 / 13.0)).abs() < 1e-12);
 
     // Unvalidated constructors remain compatible with inv_norms = None, prevalidated = false.
     let unval_records = CachedRerankPage::from_records(records);
     assert_eq!(unval_records.inv_norms_bytes(), 0);
-    let (u_doc, u_inv, u_pre) = unval_records.get_with_inv_norm("doc-a").unwrap();
-    assert_eq!(u_doc.sequence, 1);
-    assert!(u_inv.is_none());
-    assert!(!u_pre);
+    let u_row = unval_records.lookup_row_by_key("doc-a").unwrap();
+    assert_eq!(unval_records.sequence_at(u_row), 1);
+    assert!(unval_records.inv_norm_at(u_row).is_none());
+    assert!(!unval_records.prevalidated());
 
     let unval_vec = CachedRerankPage::from_sorted_vec(vec![d1, d2]);
     assert_eq!(unval_vec.inv_norms_bytes(), 0);
-    let (_, uv_inv, uv_pre) = unval_vec.get_with_inv_norm("doc-b").unwrap();
-    assert!(uv_inv.is_none());
-    assert!(!uv_pre);
+    let uv_row = unval_vec.lookup_row_by_key("doc-b").unwrap();
+    assert!(unval_vec.inv_norm_at(uv_row).is_none());
+    assert!(!unval_vec.prevalidated());
 }
 
 #[test]
@@ -4159,7 +4162,7 @@ fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
             .map(|i| make_doc(format!("small-{i:02}"), vec![3.0, 4.0], i as u64 + 1))
             .collect();
         let cosine_page = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Cosine);
-        assert!(cosine_page.1.key_index.is_none());
+        assert!(cosine_page.key_index.is_none());
         assert_eq!(
             cosine_page.inv_norms_bytes(),
             count * std::mem::size_of::<f64>()
@@ -4168,34 +4171,34 @@ fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
 
         let euclid_page =
             CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Euclidean);
-        assert!(euclid_page.1.key_index.is_none());
+        assert!(euclid_page.key_index.is_none());
         assert_eq!(euclid_page.inv_norms_bytes(), 0);
         assert_eq!(euclid_page.meta_bytes(), 0);
 
         let unval_page = CachedRerankPage::from_sorted_vec(docs);
-        assert!(unval_page.1.key_index.is_none());
+        assert!(unval_page.key_index.is_none());
         assert_eq!(unval_page.meta_bytes(), 0);
 
         for i in 0..count {
             let key = format!("small-{i:02}");
-            let (doc, inv, pre) = cosine_page.get_with_inv_norm(&key).unwrap();
-            assert_eq!(doc.document.key, key);
-            assert_eq!(doc.sequence, i as u64 + 1);
-            assert!((inv.unwrap() - 0.2).abs() < 1e-12);
-            assert!(pre);
+            let row = cosine_page.lookup_row_by_key(&key).unwrap();
+            assert_eq!(cosine_page.key_at(row), key);
+            assert_eq!(cosine_page.sequence_at(row), i as u64 + 1);
+            assert!((cosine_page.inv_norm_at(row).unwrap() - 0.2).abs() < 1e-12);
+            assert!(cosine_page.prevalidated());
 
-            let (edoc, einv, epre) = euclid_page.get_with_inv_norm(&key).unwrap();
-            assert_eq!(edoc.document.key, key);
-            assert!(einv.is_none());
-            assert!(epre);
+            let erow = euclid_page.lookup_row_by_key(&key).unwrap();
+            assert_eq!(euclid_page.key_at(erow), key);
+            assert!(euclid_page.inv_norm_at(erow).is_none());
+            assert!(euclid_page.prevalidated());
 
-            let (udoc, uinv, upre) = unval_page.get_with_inv_norm(&key).unwrap();
-            assert_eq!(udoc.document.key, key);
-            assert!(uinv.is_none());
-            assert!(!upre);
+            let urow = unval_page.lookup_row_by_key(&key).unwrap();
+            assert_eq!(unval_page.key_at(urow), key);
+            assert!(unval_page.inv_norm_at(urow).is_none());
+            assert!(!unval_page.prevalidated());
         }
-        assert!(cosine_page.get_with_inv_norm("small-missing").is_none());
-        assert!(euclid_page.get_with_inv_norm("small-missing").is_none());
+        assert!(cosine_page.lookup_row_by_key("small-missing").is_none());
+        assert!(euclid_page.lookup_row_by_key("small-missing").is_none());
     }
 
     // At and above threshold (>= 16): u32 hash index enabled, power-of-two <= 50% load,
@@ -4213,7 +4216,7 @@ fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
             .collect();
 
         let cos_vec = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Cosine);
-        assert!(cos_vec.1.key_index.is_some());
+        assert!(cos_vec.key_index.is_some());
         assert_eq!(
             cos_vec.inv_norms_bytes(),
             count * std::mem::size_of::<f64>()
@@ -4240,24 +4243,24 @@ fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
 
         for i in 0..count {
             let key = format!("doc-{i:04}");
-            let (doc, inv, pre) = cos_vec.get_with_inv_norm(&key).unwrap();
-            assert_eq!(doc.document.key, key);
-            assert_eq!(doc.sequence, i as u64 + 10);
-            assert!((inv.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
-            assert!(pre);
+            let row = cos_vec.lookup_row_by_key(&key).unwrap();
+            assert_eq!(cos_vec.key_at(row), key);
+            assert_eq!(cos_vec.sequence_at(row), i as u64 + 10);
+            assert!((cos_vec.inv_norm_at(row).unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+            assert!(cos_vec.prevalidated());
 
-            let (rdoc, rinv, rpre) = cos_rec.get_with_inv_norm(&key).unwrap();
-            assert_eq!(rdoc.document.key, key);
-            assert!((rinv.unwrap() - (1.0 / 13.0)).abs() < 1e-12);
-            assert!(rpre);
+            let rrow = cos_rec.lookup_row_by_key(&key).unwrap();
+            assert_eq!(cos_rec.key_at(rrow), key);
+            assert!((cos_rec.inv_norm_at(rrow).unwrap() - (1.0 / 13.0)).abs() < 1e-12);
+            assert!(cos_rec.prevalidated());
 
-            let (udoc, uinv, upre) = unval_rec.get_with_inv_norm(&key).unwrap();
-            assert_eq!(udoc.document.key, key);
-            assert!(uinv.is_none());
-            assert!(!upre);
+            let urow = unval_rec.lookup_row_by_key(&key).unwrap();
+            assert_eq!(unval_rec.key_at(urow), key);
+            assert!(unval_rec.inv_norm_at(urow).is_none());
+            assert!(!unval_rec.prevalidated());
         }
-        assert!(cos_vec.get_with_inv_norm("doc-missing").is_none());
-        assert!(euc_vec.get_with_inv_norm("").is_none());
+        assert!(cos_vec.lookup_row_by_key("doc-missing").is_none());
+        assert!(euc_vec.lookup_row_by_key("").is_none());
     }
 
     // Explicit bucket collisions: find 4 keys that all map to bucket 0 in a 32-slot index,
@@ -4280,20 +4283,20 @@ fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
         records.insert(key.clone(), make_doc(key, vec![3.0, 4.0], 100 + i as u64));
     }
     let page = CachedRerankPage::from_validated_records(records, Metric::Cosine);
-    assert_eq!(page.0.len(), 16);
-    assert!(page.1.key_index.is_some());
+    assert_eq!(page.len(), 16);
+    assert!(page.key_index.is_some());
     assert_eq!(
         page.meta_bytes(),
         page.inv_norms_bytes() + 32 * std::mem::size_of::<u32>()
     );
     for (seq, key) in colliding[..3].iter().enumerate() {
-        let (doc, inv, pre) = page.get_with_inv_norm(key).unwrap();
-        assert_eq!(doc.document.key, *key);
-        assert_eq!(doc.sequence, seq as u64 + 1);
-        assert!((inv.unwrap() - 0.2).abs() < 1e-12);
-        assert!(pre);
+        let row = page.lookup_row_by_key(key).unwrap();
+        assert_eq!(page.key_at(row), *key);
+        assert_eq!(page.sequence_at(row), seq as u64 + 1);
+        assert!((page.inv_norm_at(row).unwrap() - 0.2).abs() < 1e-12);
+        assert!(page.prevalidated());
     }
-    assert!(page.get_with_inv_norm(&colliding[3]).is_none());
+    assert!(page.lookup_row_by_key(&colliding[3]).is_none());
 }
 
 #[test]
@@ -4863,14 +4866,22 @@ fn cached_rerank_page_get_with_inv_norm_hinted_handles_hits_fallbacks_and_mismat
         ];
 
         for &(case_name, key, seq, hint, expect_hit) in cases {
-            let result = page.get_with_inv_norm_hinted(key, seq, hint);
+            let result = page.lookup_row(key, seq, hint);
             if expect_hit {
-                let (doc, inv, prevalidated) =
+                let row =
                     result.unwrap_or_else(|| panic!("{page_label}/{case_name}: expected hit"));
-                assert_eq!(doc.document.key, key, "{page_label}/{case_name} key");
-                assert_eq!(doc.sequence, seq, "{page_label}/{case_name} seq");
-                assert!(prevalidated, "{page_label}/{case_name} prevalidated");
-                match (inv, expected_inv) {
+                assert_eq!(page.key_at(row), key, "{page_label}/{case_name} key");
+                assert_eq!(page.sequence_at(row), seq, "{page_label}/{case_name} seq");
+                assert_eq!(
+                    page.vector_at(row),
+                    &[3.0, 4.0],
+                    "{page_label}/{case_name} vec"
+                );
+                assert!(page.prevalidated(), "{page_label}/{case_name} prevalidated");
+                let doc = page.materialize_document_at(row).unwrap();
+                assert_eq!(doc.document.key, key);
+                assert_eq!(doc.sequence, seq);
+                match (page.inv_norm_at(row), expected_inv) {
                     (Some(got), Some(exp)) => {
                         assert!(
                             (got - exp).abs() < 1e-12,
@@ -4885,6 +4896,94 @@ fn cached_rerank_page_get_with_inv_norm_hinted_handles_hits_fallbacks_and_mismat
             }
         }
     }
+}
+
+#[test]
+fn cached_rerank_page_slab_round_trip_filters_and_corrupt_json_fail_closed() {
+    let make_doc = |key: &str,
+                    seq: u64,
+                    vector: Vec<f32>,
+                    metadata: BTreeMap<String, serde_json::Value>,
+                    text: Option<&str>| VersionedDocument {
+        sequence: seq,
+        document: Document {
+            key: key.into(),
+            vector,
+            metadata,
+            text: text.map(str::to_owned),
+        },
+    };
+
+    let docs = vec![
+        make_doc("d0", 10, vec![1.0, 2.0, 3.0], BTreeMap::new(), Some("")),
+        make_doc(
+            "d1",
+            20,
+            vec![4.0, 5.0, 6.0],
+            BTreeMap::from([
+                ("tag".into(), serde_json::json!("keep")),
+                ("score".into(), serde_json::json!(42)),
+            ]),
+            None,
+        ),
+        make_doc(
+            "d2",
+            30,
+            vec![7.0, 8.0, 9.0],
+            BTreeMap::new(),
+            Some("hello slab"),
+        ),
+    ];
+
+    for metric in [Metric::Cosine, Metric::Euclidean] {
+        let page = CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+        assert_eq!(page.len(), 3);
+        let filter_keep = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("keep"),
+        };
+        let filter_empty_neq = s3v_filter::Filter::Ne {
+            field: "tag".into(),
+            value: serde_json::json!("keep"),
+        };
+        assert!(!page.matches_filter_at(0, &filter_keep).unwrap());
+        assert!(page.matches_filter_at(0, &filter_empty_neq).unwrap());
+        assert!(page.matches_filter_at(1, &filter_keep).unwrap());
+        assert!(!page.matches_filter_at(2, &filter_keep).unwrap());
+
+        for (row, expected) in docs.iter().enumerate() {
+            let materialized = page.materialize_document_at(row).unwrap();
+            assert_eq!(&materialized, expected);
+        }
+    }
+
+    // All-empty metadata and all-None text page uses zero bytes for optional slabs.
+    let bare_docs = vec![
+        make_doc("b0", 1, vec![1.0, 0.0], BTreeMap::new(), None),
+        make_doc("b1", 2, vec![0.0, 1.0], BTreeMap::new(), None),
+    ];
+    let bare_page =
+        CachedRerankPage::from_validated_sorted_vec(bare_docs.clone(), Metric::Euclidean);
+    let filter_eq = s3v_filter::Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("keep"),
+    };
+    assert!(!bare_page.matches_filter_at(0, &filter_eq).unwrap());
+    assert!(!bare_page.matches_filter_at(1, &filter_eq).unwrap());
+    assert_eq!(bare_page.materialize_document_at(0).unwrap(), bare_docs[0]);
+    assert_eq!(bare_page.materialize_document_at(1).unwrap(), bare_docs[1]);
+
+    // Corrupted JSON metadata fails closed on both filter check and materialization.
+    let mut corrupt_page = CachedRerankPage::from_validated_sorted_vec(docs, Metric::Cosine);
+    corrupt_page.corrupt_metadata_json_for_test(b"{corrupt");
+    assert!(matches!(
+        corrupt_page.matches_filter_at(0, &filter_eq),
+        Err(crate::QueryError::Corrupt(_))
+    ));
+    assert!(matches!(
+        corrupt_page.materialize_document_at(0),
+        Err(crate::QueryError::Corrupt(_))
+    ));
 }
 
 struct ElasticPoolBatch;
@@ -4996,14 +5095,12 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
     }
     assert_eq!(fresh.resident_bytes(), budget);
 
-    // Inserting 24 KiB of Bulk compact_rerank_pages must evict Bulk compact_candidates first
+    // Inserting 24 KiB of Bulk checkpoints must evict Bulk compact_candidates first
     // while keeping ALL Metadata entries (centroid_directories + hierarchical_l1_partitions).
     for i in 0..6usize {
-        fresh.compact_rerank_pages.remember(
-            make_page_key(i, "bulk-rerank"),
-            crate::snapshot::CachedRerankPage::from_records(Records::new()),
-            4096,
-        );
+        fresh
+            .checkpoints
+            .remember(make_ckpt(100 + i), Records::new(), 4096);
         assert!(fresh.resident_bytes() <= budget);
     }
     assert_eq!(
@@ -5019,19 +5116,135 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
     assert!(fresh.compact_candidates.bytes() < 40 * 1024);
 
     // 3. Once a Bulk request needs more room than the entire Bulk ring holds (48 KiB fits
-    // compact_rerank_pages' 3/4 ceiling, leaving <= 16 KiB for Metadata), Bulk drains to 0
+    // compact_candidates' 3/4 ceiling, leaving <= 16 KiB for Metadata), Bulk drains to 0
     // and Metadata trims cleanly so aggregate resident_bytes <= budget always holds.
-    fresh.compact_rerank_pages.remember(
-        make_page_key(99, "bulk-rerank-large"),
-        crate::snapshot::CachedRerankPage::from_records(Records::new()),
+    fresh.compact_candidates.remember(
+        make_page_key(99, "bulk-cand-large"),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
         48 * 1024,
     );
     assert!(fresh.resident_bytes() <= budget);
-    assert_eq!(fresh.compact_candidates.bytes(), 0);
+    assert_eq!(fresh.checkpoints.bytes(), 0);
     assert!(
         fresh.centroid_directories.bytes() + fresh.hierarchical_l1_partitions.bytes() < 24 * 1024,
         "Metadata tier must trim cleanly once Bulk ring is exhausted"
     );
+}
+
+#[test]
+fn snapshot_cache_byte_pool_evicts_rerank_before_bulk_before_metadata() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let budget = 64 * 1024usize;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_ckpt = |i: usize| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: "tier-tenant".into(),
+                index: format!("idx-{i:03}"),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/{i}/manifest"),
+                    sha256: format!("{i:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    };
+    let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
+        checkpoint: make_ckpt(i),
+        object: ObjectRef {
+            key: format!("checkpoints/{i}/{kind}"),
+            sha256: format!("{i:064x}"),
+            bytes: 256,
+        },
+    };
+
+    // Populate Metadata (16 KiB) + Bulk compact_candidates (24 KiB) + Rerank compact_rerank_pages (24 KiB) = 64 KiB.
+    for i in 0..4usize {
+        let ckpt = make_ckpt(i);
+        let obj = ckpt.manifest.object.clone();
+        cache.centroid_directories.remember(
+            ckpt,
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            4096,
+        );
+    }
+    for i in 0..6usize {
+        cache.compact_candidates.remember(
+            make_page_key(i, "bulk-cand"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+        cache.compact_rerank_pages.remember(
+            make_page_key(i, "rerank-page"),
+            crate::snapshot::CachedRerankPage::from_records(Records::new()),
+            4096,
+        );
+    }
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
+    assert_eq!(cache.compact_candidates.bytes(), 24 * 1024);
+    assert_eq!(cache.compact_rerank_pages.bytes(), 24 * 1024);
+    assert_eq!(cache.resident_bytes(), budget);
+
+    // 1. Pressure from Bulk (16 KiB) must drain Rerank first without touching Bulk or Metadata.
+    for i in 10..14usize {
+        cache.compact_candidates.remember(
+            make_page_key(i, "bulk-cand-pressure"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+        assert!(cache.resident_bytes() <= budget);
+    }
+    assert_eq!(cache.compact_rerank_pages.bytes(), 8 * 1024);
+    assert_eq!(cache.compact_candidates.bytes(), 40 * 1024);
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
+
+    // 2. Further Bulk pressure (16 KiB) finishes draining Rerank (8 KiB -> 0), then trims Bulk
+    // while Metadata (16 KiB) remains untouched.
+    for i in 20..24usize {
+        cache.compact_candidates.remember(
+            make_page_key(i, "bulk-cand-pressure-2"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+        assert!(cache.resident_bytes() <= budget);
+    }
+    assert_eq!(cache.compact_rerank_pages.bytes(), 0);
+    assert_eq!(cache.compact_candidates.bytes(), 48 * 1024);
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
+
+    // 3. Oversized Bulk insert (48 KiB) drains remaining Bulk and spills to Metadata.
+    cache.compact_candidates.remember(
+        make_page_key(99, "bulk-cand-drain"),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        48 * 1024,
+    );
+    assert!(cache.resident_bytes() <= budget);
+    assert_eq!(cache.compact_rerank_pages.bytes(), 0);
+    assert_eq!(cache.compact_candidates.bytes(), 48 * 1024);
+    assert!(cache.centroid_directories.bytes() <= 16 * 1024);
 }
 
 #[test]

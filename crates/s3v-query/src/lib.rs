@@ -732,27 +732,34 @@ fn cosine_dot_and_norm_f64(query: &[f32], candidate: &[f32]) -> (f64, f64) {
     )
 }
 
-fn push_top_k_hit<'a>(
-    hits: &mut Vec<(&'a VersionedDocument, f64)>,
+struct HitCandidate<'a, T> {
+    key: &'a str,
+    item: T,
+    score: f64,
+}
+
+fn push_top_k_hit<'a, T>(
+    hits: &mut Vec<HitCandidate<'a, T>>,
     top_k: usize,
-    key: &str,
-    record: &'a VersionedDocument,
+    key: &'a str,
+    item: T,
     score: f64,
 ) {
     if hits.len() == top_k
-        && let Some(&(worst, worst_score)) = hits.last()
+        && let Some(worst) = hits.last()
     {
-        let beats_worst = worst_score
+        let beats_worst = worst
+            .score
             .total_cmp(&score)
-            .then_with(|| worst.document.key.as_str().cmp(key));
+            .then_with(|| worst.key.cmp(key));
         if beats_worst != std::cmp::Ordering::Greater {
             return;
         }
     }
-    let position = hits.partition_point(|&(hit, hit_score)| {
-        hit_score
+    let position = hits.partition_point(|hit| {
+        hit.score
             .total_cmp(&score)
-            .then_with(|| hit.document.key.as_str().cmp(key))
+            .then_with(|| hit.key.cmp(key))
             .is_lt()
     });
     if position == top_k {
@@ -761,7 +768,7 @@ fn push_top_k_hit<'a>(
     if hits.len() == top_k {
         hits.pop();
     }
-    hits.insert(position, (record, score));
+    hits.insert(position, HitCandidate { key, item, score });
 }
 
 fn prepare_query_ranking(
@@ -819,7 +826,7 @@ fn rank_records<'a>(
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<(usize, Vec<(&'a VersionedDocument, f64)>)> {
     let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
-    let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
+    let mut hits: Vec<HitCandidate<'a, &'a VersionedDocument>> = Vec::with_capacity(top_k);
     let mut eligible = 0;
     for (key, record) in records {
         // Fail closed even when a corrupt record would be excluded by the filter.
@@ -838,14 +845,17 @@ fn rank_records<'a>(
             &record.document.vector,
             None,
         );
-        push_top_k_hit(&mut hits, top_k, key, record, score);
+        push_top_k_hit(&mut hits, top_k, key.as_str(), record, score);
     }
     if schema.metric == Metric::Euclidean {
-        for (_, score) in &mut hits {
-            *score = score.sqrt();
+        for hit in &mut hits {
+            hit.score = hit.score.sqrt();
         }
     }
-    Ok((eligible, hits))
+    Ok((
+        eligible,
+        hits.into_iter().map(|hit| (hit.item, hit.score)).collect(),
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -865,140 +875,145 @@ impl CosineNormScale {
     }
 }
 
-struct CosineBatch4<'a> {
-    slots: [Option<(&'a VersionedDocument, f64)>; 4],
+#[derive(Clone, Copy)]
+struct CosineQueryCtx<'a> {
+    vector: &'a [f32],
+    inv_query_norm: f64,
+    scale: CosineNormScale,
+    top_k: usize,
+}
+
+struct CosineBatchSlot<'a, T> {
+    key: &'a str,
+    vector: &'a [f32],
+    item: T,
+    norm_value: f64,
+}
+
+struct CosineBatch4<'a, T> {
+    slots: [Option<CosineBatchSlot<'a, T>>; 4],
     len: usize,
 }
 
-impl<'a> CosineBatch4<'a> {
+impl<'a, T> CosineBatch4<'a, T> {
     #[inline]
     fn new() -> Self {
         Self {
-            slots: [None; 4],
+            slots: [const { None }; 4],
             len: 0,
         }
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
-        record: &'a VersionedDocument,
+        key: &'a str,
+        cand_vector: &'a [f32],
+        item: T,
         norm_value: f64,
-        vector: &[f32],
-        inv_query_norm: f64,
-        scale: CosineNormScale,
-        top_k: usize,
-        hits: &mut Vec<(&'a VersionedDocument, f64)>,
+        ctx: CosineQueryCtx<'_>,
+        hits: &mut Vec<HitCandidate<'a, T>>,
     ) {
-        self.slots[self.len] = Some((record, norm_value));
+        self.slots[self.len] = Some(CosineBatchSlot {
+            key,
+            vector: cand_vector,
+            item,
+            norm_value,
+        });
         self.len += 1;
         if self.len == 4 {
-            let [
-                Some((r0, n0)),
-                Some((r1, n1)),
-                Some((r2, n2)),
-                Some((r3, n3)),
-            ] = self.slots
-            else {
+            let [Some(s0), Some(s1), Some(s2), Some(s3)] = [
+                self.slots[0].take(),
+                self.slots[1].take(),
+                self.slots[2].take(),
+                self.slots[3].take(),
+            ] else {
                 unreachable!();
             };
-            let dots = cosine_dot_4_unrolled(
-                vector,
-                &r0.document.vector,
-                &r1.document.vector,
-                &r2.document.vector,
-                &r3.document.vector,
-            );
-            let rows = [(r0, n0), (r1, n1), (r2, n2), (r3, n3)];
-            for (idx, (rec, norm)) in rows.into_iter().enumerate() {
-                let score = scale.score(dots[idx], inv_query_norm, norm);
-                push_top_k_hit(hits, top_k, &rec.document.key, rec, score);
-            }
-            self.slots = [None; 4];
             self.len = 0;
+            let dots =
+                cosine_dot_4_unrolled(ctx.vector, s0.vector, s1.vector, s2.vector, s3.vector);
+            let rows = [s0, s1, s2, s3];
+            for (idx, row) in rows.into_iter().enumerate() {
+                let score = ctx
+                    .scale
+                    .score(dots[idx], ctx.inv_query_norm, row.norm_value);
+                push_top_k_hit(hits, ctx.top_k, row.key, row.item, score);
+            }
         }
     }
 
     #[inline]
-    fn flush(
-        &mut self,
-        vector: &[f32],
-        inv_query_norm: f64,
-        scale: CosineNormScale,
-        top_k: usize,
-        hits: &mut Vec<(&'a VersionedDocument, f64)>,
-    ) {
+    fn flush(&mut self, ctx: CosineQueryCtx<'_>, hits: &mut Vec<HitCandidate<'a, T>>) {
         for slot in &mut self.slots[..self.len] {
-            let Some((rec, norm)) = slot.take() else {
+            let Some(row) = slot.take() else {
                 unreachable!();
             };
-            let dot = cosine_dot_unrolled(vector, &rec.document.vector);
-            let score = scale.score(dot, inv_query_norm, norm);
-            push_top_k_hit(hits, top_k, &rec.document.key, rec, score);
+            let dot = cosine_dot_unrolled(ctx.vector, row.vector);
+            let score = ctx.scale.score(dot, ctx.inv_query_norm, row.norm_value);
+            push_top_k_hit(hits, ctx.top_k, row.key, row.item, score);
         }
         self.len = 0;
     }
 }
 
+/// Borrowed prevalidated candidate row used by zero-allocation compact rerank scoring.
 #[doc(hidden)]
-pub fn score_prevalidated_and_overlay_records<'a>(
+#[derive(Clone, Copy)]
+pub struct PrevalidatedBorrowedRecord<'a> {
+    pub key: &'a str,
+    pub sequence: u64,
+    pub vector: &'a [f32],
+    pub inv_norm: Option<f64>,
+}
+
+fn score_prevalidated_and_overlay_core<'a>(
     schema: &IndexSchema,
-    prevalidated: impl IntoIterator<Item = (&'a VersionedDocument, Option<f64>)>,
+    prevalidated: impl IntoIterator<Item = Result<PrevalidatedBorrowedRecord<'a>>>,
     unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
     vector: &[f32],
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<Vec<SearchHit>> {
     let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
-    let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
+    let mut hits: Vec<HitCandidate<'a, u64>> = Vec::with_capacity(top_k);
     if schema.metric == Metric::Cosine {
+        let ctx = CosineQueryCtx {
+            vector,
+            inv_query_norm,
+            scale: CosineNormScale::InvNorm,
+            top_k,
+        };
         let mut cosine_batch = CosineBatch4::new();
-        for (record, inv_norm) in prevalidated {
-            if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
-                continue;
-            }
-            if let Some(inv_norm) = inv_norm {
+        for item in prevalidated {
+            let cand = item?;
+            if let Some(inv_norm) = cand.inv_norm {
                 cosine_batch.push(
-                    record,
+                    cand.key,
+                    cand.vector,
+                    cand.sequence,
                     inv_norm,
-                    vector,
-                    inv_query_norm,
-                    CosineNormScale::InvNorm,
-                    top_k,
+                    ctx,
                     &mut hits,
                 );
             } else {
-                let score = score_candidate(
-                    Metric::Cosine,
-                    vector,
-                    inv_query_norm,
-                    &record.document.vector,
-                    None,
-                );
-                push_top_k_hit(&mut hits, top_k, &record.document.key, record, score);
+                let score =
+                    score_candidate(Metric::Cosine, vector, inv_query_norm, cand.vector, None);
+                push_top_k_hit(&mut hits, top_k, cand.key, cand.sequence, score);
             }
         }
-        cosine_batch.flush(
-            vector,
-            inv_query_norm,
-            CosineNormScale::InvNorm,
-            top_k,
-            &mut hits,
-        );
+        cosine_batch.flush(ctx, &mut hits);
     } else {
-        for (record, inv_norm) in prevalidated {
-            if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
-                continue;
-            }
+        for item in prevalidated {
+            let cand = item?;
             let score = score_candidate(
                 schema.metric,
                 vector,
                 inv_query_norm,
-                &record.document.vector,
-                inv_norm,
+                cand.vector,
+                cand.inv_norm,
             );
-            push_top_k_hit(&mut hits, top_k, &record.document.key, record, score);
+            push_top_k_hit(&mut hits, top_k, cand.key, cand.sequence, score);
         }
     }
     for (key, record) in unvalidated {
@@ -1017,21 +1032,62 @@ pub fn score_prevalidated_and_overlay_records<'a>(
             &record.document.vector,
             None,
         );
-        push_top_k_hit(&mut hits, top_k, key, record, score);
+        push_top_k_hit(&mut hits, top_k, key.as_str(), record.sequence, score);
     }
     if schema.metric == Metric::Euclidean {
-        for (_, score) in &mut hits {
-            *score = score.sqrt();
+        for hit in &mut hits {
+            hit.score = hit.score.sqrt();
         }
     }
     Ok(hits
         .into_iter()
-        .map(|(record, distance)| SearchHit {
-            key: record.document.key.clone(),
-            distance,
-            sequence: record.sequence,
+        .map(|hit| SearchHit {
+            key: hit.key.to_owned(),
+            distance: hit.score,
+            sequence: hit.item,
         })
         .collect())
+}
+
+#[doc(hidden)]
+pub fn score_prevalidated_borrowed_and_overlay_records<'a>(
+    schema: &IndexSchema,
+    prevalidated: impl IntoIterator<Item = Result<PrevalidatedBorrowedRecord<'a>>>,
+    unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> Result<Vec<SearchHit>> {
+    score_prevalidated_and_overlay_core(schema, prevalidated, unvalidated, vector, top_k, filter)
+}
+
+#[doc(hidden)]
+pub fn score_prevalidated_and_overlay_records<'a>(
+    schema: &IndexSchema,
+    prevalidated: impl IntoIterator<Item = (&'a VersionedDocument, Option<f64>)>,
+    unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> Result<Vec<SearchHit>> {
+    score_prevalidated_and_overlay_core(
+        schema,
+        prevalidated
+            .into_iter()
+            .filter(|(record, _)| filter.is_none_or(|f| matches(f, &record.document.metadata)))
+            .map(|(record, inv_norm)| {
+                Ok(PrevalidatedBorrowedRecord {
+                    key: record.document.key.as_str(),
+                    sequence: record.sequence,
+                    vector: &record.document.vector,
+                    inv_norm,
+                })
+            }),
+        unvalidated,
+        vector,
+        top_k,
+        filter,
+    )
 }
 
 pub(crate) fn vector_l2_norm(vector: &[f32]) -> f64 {
@@ -1155,11 +1211,17 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
     let prevalidated =
         precomputed_norms.filter(|norms| norms.is_none_or(|n| n.len() == records.len()));
     let skip_empty = skip_keys.is_empty();
-    let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
+    let mut hits: Vec<HitCandidate<'a, &'a VersionedDocument>> = Vec::with_capacity(top_k);
     let mut eligible = 0;
     if schema.metric == Metric::Cosine
         && let Some(Some(norms)) = prevalidated
     {
+        let ctx = CosineQueryCtx {
+            vector,
+            inv_query_norm,
+            scale: CosineNormScale::Norm,
+            top_k,
+        };
         let mut cosine_batch = CosineBatch4::new();
         for (idx, record) in records.iter().enumerate() {
             if !skip_empty && skip_keys.contains(&record.document.key) {
@@ -1170,23 +1232,19 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
             }
             eligible += 1;
             cosine_batch.push(
+                record.document.key.as_str(),
+                &record.document.vector,
                 record,
                 norms[idx],
-                vector,
-                inv_query_norm,
-                CosineNormScale::Norm,
-                top_k,
+                ctx,
                 &mut hits,
             );
         }
-        cosine_batch.flush(
-            vector,
-            inv_query_norm,
-            CosineNormScale::Norm,
-            top_k,
-            &mut hits,
-        );
-        return Ok((eligible, hits));
+        cosine_batch.flush(ctx, &mut hits);
+        return Ok((
+            eligible,
+            hits.into_iter().map(|hit| (hit.item, hit.score)).collect(),
+        ));
     }
     for record in records {
         let key = &record.document.key;
@@ -1202,22 +1260,24 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
             continue;
         }
         eligible += 1;
-        let candidate = &record.document.vector;
-        let score = match schema.metric {
-            Metric::Euclidean => euclidean_squared_unrolled(vector, candidate),
-            Metric::Cosine => {
-                let (dot, norm_sq) = cosine_dot_and_norm_unrolled(vector, candidate);
-                1.0 - (dot * inv_query_norm / norm_sq.sqrt()).clamp(-1.0, 1.0)
-            }
-        };
-        push_top_k_hit(&mut hits, top_k, key, record, score);
+        let score = score_candidate(
+            schema.metric,
+            vector,
+            inv_query_norm,
+            &record.document.vector,
+            None,
+        );
+        push_top_k_hit(&mut hits, top_k, key.as_str(), record, score);
     }
     if schema.metric == Metric::Euclidean {
-        for (_, score) in &mut hits {
-            *score = score.sqrt();
+        for hit in &mut hits {
+            hit.score = hit.score.sqrt();
         }
     }
-    Ok((eligible, hits))
+    Ok((
+        eligible,
+        hits.into_iter().map(|hit| (hit.item, hit.score)).collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -1609,6 +1669,39 @@ mod original_wal_association_tests {
                             use_filter,
                         )
                         .unwrap();
+                        let borrowed = score_prevalidated_borrowed_and_overlay_records(
+                            &schema,
+                            prevalidated_iter
+                                .clone()
+                                .filter(|(doc, _)| {
+                                    use_filter.is_none_or(|f| matches(f, &doc.document.metadata))
+                                })
+                                .map(|(doc, inv_norm)| {
+                                    Ok(PrevalidatedBorrowedRecord {
+                                        key: doc.document.key.as_str(),
+                                        sequence: doc.sequence,
+                                        vector: &doc.document.vector,
+                                        inv_norm,
+                                    })
+                                }),
+                            overlay_docs.iter(),
+                            &query,
+                            4,
+                            use_filter,
+                        )
+                        .unwrap();
+                        assert_eq!(borrowed.len(), actual.len());
+                        for (b, a) in borrowed.iter().zip(&actual) {
+                            assert_eq!(b.key, a.key, "borrowed parity metric={metric:?} dim={dim}");
+                            assert_eq!(
+                                b.sequence, a.sequence,
+                                "borrowed parity metric={metric:?} dim={dim}"
+                            );
+                            assert!(
+                                (b.distance - a.distance).abs() < 1e-12,
+                                "borrowed parity metric={metric:?} dim={dim}"
+                            );
+                        }
                         assert_eq!(actual.len(), expected.len());
                         for (a, e) in actual.iter().zip(&expected) {
                             assert_eq!(a.key, e.key, "metric={metric:?} dim={dim}");
@@ -1853,6 +1946,82 @@ mod original_wal_association_tests {
         )
         .unwrap_err();
         assert!(matches!(err, QueryError::Invalid(_)));
+    }
+
+    #[test]
+    fn score_prevalidated_borrowed_propagates_prefilter_errors_and_ties_cosine_batch_4() {
+        let dim = 16;
+        let query = vec![1.0_f32; dim];
+        let docs: Vec<VersionedDocument> = (0..6usize)
+            .map(|i| VersionedDocument {
+                sequence: i as u64 + 1,
+                document: Document {
+                    key: format!("k-{:02}", 5 - i),
+                    vector: vec![2.0_f32; dim],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+
+        for metric in [Metric::Cosine, Metric::Euclidean] {
+            let schema = IndexSchema {
+                version: 1,
+                dimension: dim,
+                metric,
+            };
+            let borrowed = score_prevalidated_borrowed_and_overlay_records(
+                &schema,
+                docs.iter().map(|doc| {
+                    Ok(PrevalidatedBorrowedRecord {
+                        key: doc.document.key.as_str(),
+                        sequence: doc.sequence,
+                        vector: &doc.document.vector,
+                        inv_norm: (metric == Metric::Cosine)
+                            .then(|| 1.0 / vector_l2_norm(&doc.document.vector)),
+                    })
+                }),
+                std::iter::empty(),
+                &query,
+                4,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                borrowed.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec!["k-00", "k-01", "k-02", "k-03"],
+                "exact lexicographical tie-break across 6 items (CosineBatch4 + tail)"
+            );
+            if metric == Metric::Euclidean {
+                // sqrt(16 * (1 - 2)^2) == 4.0
+                assert!((borrowed[0].distance - 4.0).abs() < 1e-12);
+            }
+        }
+
+        // Prevalidated iterator error fails closed.
+        let schema = IndexSchema {
+            version: 1,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let err = score_prevalidated_borrowed_and_overlay_records(
+            &schema,
+            [
+                Ok(PrevalidatedBorrowedRecord {
+                    key: "ok",
+                    sequence: 1,
+                    vector: &docs[0].document.vector,
+                    inv_norm: Some(1.0 / vector_l2_norm(&docs[0].document.vector)),
+                }),
+                Err(corrupt("corrupt cached rerank metadata")),
+            ],
+            std::iter::empty(),
+            &query,
+            2,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, QueryError::Corrupt(m) if m == "corrupt cached rerank metadata"));
     }
 
     #[test]

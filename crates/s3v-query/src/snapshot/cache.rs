@@ -515,7 +515,7 @@ impl SnapshotCache {
         let canonical_budget = budget - wal_budget - replay_budget - filtered_budget;
         let centroid_dir_budget = budget / 2;
         let compact_candidates_budget = budget * 3 / 4;
-        let compact_rerank_budget = budget * 3 / 4;
+        let compact_rerank_budget = budget / 2;
         let hierarchical_l1_budget = budget / 2;
         let delta_overlay_budget = budget / 4;
         let columnar_index_budget = budget / 8;
@@ -609,7 +609,7 @@ impl SnapshotCache {
         );
         let mut filtered_pages = ReadCache::with_capacity(filtered_budget, filtered_entries);
         if attach_pool {
-            use super::read_cache::PoolEvictionTier::{Bulk, Metadata};
+            use super::read_cache::PoolEvictionTier::{Bulk, Metadata, Rerank};
             checkpoints.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             packed_manifests.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
             packed_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
@@ -622,7 +622,7 @@ impl SnapshotCache {
             centroid_directories.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
             centroid_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Rerank);
             hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
             delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
@@ -1965,7 +1965,7 @@ pub(super) fn record_charge(record: &VersionedDocument) -> usize {
         + doc
             .metadata
             .iter()
-            .map(|(field, value)| 256 + field.capacity() + 8 * json_value_charge(value))
+            .map(|(field, value)| 256 + field.capacity() + 8 * super::json_value_charge(value))
             .sum::<usize>()
 }
 

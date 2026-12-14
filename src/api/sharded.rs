@@ -228,39 +228,222 @@ fn progressive_expansion_wave_sizes(total_remaining: usize, initial_probed: usiz
     waves
 }
 
-fn remaining_shards_with_tree(
+const FILTERED_HIGH_SATURATION_THRESHOLD: f64 = 0.75;
+const FILTERED_SATURATED_OVERLAP_RATIO: f64 = 0.05;
+const FILTERED_SPARSE_SEPARATION_RATIO: f64 = 0.45;
+
+#[inline]
+fn normalize_l0_centroid_distance(metric: crate::model::Metric, l0_dist: f64) -> f64 {
+    match metric {
+        crate::model::Metric::Cosine if l0_dist.is_finite() => 0.5 * l0_dist,
+        _ => l0_dist,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_expand_filtered_wave(
+    merged_len: usize,
+    top_k: usize,
+    has_remaining: bool,
+    round_probed: usize,
+    round_raw_hits: usize,
+    prev_kth_dist: Option<f64>,
+    curr_kth_dist: Option<f64>,
+    next_shard_dist: Option<f64>,
+) -> bool {
+    if top_k == 0 || !has_remaining {
+        return false;
+    }
+    if merged_len < top_k {
+        return true;
+    }
+    let Some(kth_dist) = curr_kth_dist.filter(|d| d.is_finite()) else {
+        return false;
+    };
+    let Some(next_dist) = next_shard_dist.filter(|d| d.is_finite()) else {
+        return false;
+    };
+    let capacity = round_probed.saturating_mul(top_k);
+    let saturation = if capacity == 0 {
+        1.0
+    } else {
+        (round_raw_hits as f64) / (capacity as f64)
+    };
+    let scale = kth_dist.abs().max(1.0);
+    let eps = 1e-6 * scale;
+    let kth_improved = match prev_kth_dist {
+        None => true,
+        Some(prev) if prev.is_finite() => kth_dist < prev - eps,
+        Some(_) => true,
+    };
+    let relative_gap = (next_dist - kth_dist) / scale;
+    if saturation >= FILTERED_HIGH_SATURATION_THRESHOLD {
+        return kth_improved && relative_gap <= FILTERED_SATURATED_OVERLAP_RATIO;
+    }
+    let expansion_improved = prev_kth_dist.is_some() && kth_improved && round_raw_hits > 0;
+    relative_gap <= FILTERED_SPARSE_SEPARATION_RATIO || expansion_improved
+}
+
+fn remaining_shards_with_tree_distances(
     tree: Option<&crate::checkpoint::LoadedGlobalReadTree>,
     shards: &[IndexId],
     metric: crate::model::Metric,
     vector: &[f32],
     routed: &[usize],
-) -> Vec<usize> {
+) -> Vec<(usize, f64)> {
     if let Some(tree) = tree
         && tree.manifest.shard_count == shards.len()
         && tree.manifest.shard_ids.iter().eq(shards.iter())
     {
-        return tree.route_remaining_shards(metric, vector, routed);
+        return tree
+            .route_remaining_shards_with_distances(metric, vector, routed)
+            .into_iter()
+            .map(|(idx, dist)| (idx, normalize_l0_centroid_distance(metric, dist)))
+            .collect();
     }
     remaining_shard_indices(shards.len(), routed)
+        .into_iter()
+        .map(|idx| (idx, f64::INFINITY))
+        .collect()
 }
 
-async fn resolve_progressive_remaining_shards(
+#[allow(clippy::too_many_arguments)]
+async fn resolve_progressive_remaining_shards_with_distances(
     api: &Api,
     record: &IndexRecord,
+    cached_tree: Option<&crate::checkpoint::LoadedGlobalReadTree>,
     vector: &[f32],
     routed: &[usize],
-) -> Result<Vec<usize>> {
+    filter: Option<&Filter>,
+    eligibility: Option<&ShardFilterEligibility>,
+    consistency: ReadConsistency,
+    snapshot_age_ms: &mut u64,
+) -> Result<Vec<(usize, f64)>> {
     let shards = record.effective_shards();
-    let tree = api
-        .load_cached_global_tree(&record.id.tenant, &record.id.index)
+    let owned_tree;
+    let tree = match cached_tree {
+        Some(tree) => Some(tree),
+        None => {
+            owned_tree = api
+                .load_cached_global_tree(&record.id.tenant, &record.id.index)
+                .await?;
+            owned_tree.as_deref()
+        }
+    };
+    let mut remaining =
+        remaining_shards_with_tree_distances(tree, shards, record.schema.metric, vector, routed);
+    if let Some(eligibility_mask) = eligibility {
+        remaining.retain(|&(idx, _)| eligibility_mask.allows(idx));
+    } else if let (Some(active_filter), ReadConsistency::Eventual { max_staleness_ms }) =
+        (filter, consistency)
+    {
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        if !compiled.is_always_true() {
+            remaining.retain(|&(idx, _)| {
+                match api
+                    .engine
+                    .shard_filter_definitely_empty_cached_eventual_compiled(
+                        &shards[idx],
+                        max_staleness_ms,
+                        &compiled,
+                        active_filter,
+                    ) {
+                    Some(skipped_age) => {
+                        *snapshot_age_ms = (*snapshot_age_ms).max(skipped_age);
+                        false
+                    }
+                    None => true,
+                }
+            });
+        }
+    }
+    Ok(remaining)
+}
+
+struct FilteredExpansionPlanner {
+    remaining: Vec<(usize, f64)>,
+    offset: usize,
+    batch_sizes: Vec<usize>,
+    batch_cursor: usize,
+    prev_kth_dist: Option<f64>,
+    curr_kth_dist: Option<f64>,
+    round_probed: usize,
+    round_raw_hits: usize,
+}
+
+impl FilteredExpansionPlanner {
+    #[allow(clippy::too_many_arguments)]
+    async fn new(
+        api: &Api,
+        record: &IndexRecord,
+        cached_tree: Option<&crate::checkpoint::LoadedGlobalReadTree>,
+        vector: &[f32],
+        routed: &[usize],
+        filter: Option<&Filter>,
+        eligibility: Option<&ShardFilterEligibility>,
+        consistency: ReadConsistency,
+        snapshot_age_ms: &mut u64,
+        initial_probed: usize,
+        initial_raw_hits: usize,
+    ) -> Result<Self> {
+        let remaining = resolve_progressive_remaining_shards_with_distances(
+            api,
+            record,
+            cached_tree,
+            vector,
+            routed,
+            filter,
+            eligibility,
+            consistency,
+            snapshot_age_ms,
+        )
         .await?;
-    Ok(remaining_shards_with_tree(
-        tree.as_deref(),
-        shards,
-        record.schema.metric,
-        vector,
-        routed,
-    ))
+        let batch_sizes = progressive_expansion_wave_sizes(remaining.len(), initial_probed);
+        Ok(Self {
+            remaining,
+            offset: 0,
+            batch_sizes,
+            batch_cursor: 0,
+            prev_kth_dist: None,
+            curr_kth_dist: None,
+            round_probed: initial_probed,
+            round_raw_hits: initial_raw_hits,
+        })
+    }
+
+    fn next_batch(&mut self, merged_hits: &[SearchHit], top_k: usize) -> Option<Vec<usize>> {
+        let curr_kth_dist = merged_hits.last().map(|h| h.distance);
+        let next_shard_dist = self.remaining.get(self.offset).map(|&(_, d)| d);
+        let has_remaining = self.offset < self.remaining.len();
+        if !should_expand_filtered_wave(
+            merged_hits.len(),
+            top_k,
+            has_remaining,
+            self.round_probed,
+            self.round_raw_hits,
+            self.prev_kth_dist,
+            curr_kth_dist,
+            next_shard_dist,
+        ) {
+            return None;
+        }
+        let batch_len = *self.batch_sizes.get(self.batch_cursor)?;
+        self.batch_cursor += 1;
+        let end = (self.offset + batch_len).min(self.remaining.len());
+        let indices: Vec<usize> = self.remaining[self.offset..end]
+            .iter()
+            .map(|&(idx, _)| idx)
+            .collect();
+        self.offset = end;
+        self.curr_kth_dist = curr_kth_dist;
+        Some(indices)
+    }
+
+    fn record_round(&mut self, round_probed: usize, round_raw_hits: usize) {
+        self.prev_kth_dist = self.curr_kth_dist;
+        self.round_probed = round_probed;
+        self.round_raw_hits = round_raw_hits;
+    }
 }
 
 /// Precomputed per-query shard eligibility after summary-based negative pruning.
@@ -707,37 +890,34 @@ pub(super) async fn query_vectors_sharded(
             )
             .boxed()
             .await?;
+            let initial_raw_hits = all_hits.len();
             let mut merged_hits = merge_vector_hits(all_hits, top_k);
 
             if filter.is_some()
-                && merged_hits.len() < top_k
                 && let Some(routed) = routed_indices.as_deref()
             {
-                let remaining = match routed_tree.as_deref() {
-                    Some(tree) => remaining_shards_with_tree(
-                        Some(tree),
-                        shards,
-                        record.schema.metric,
-                        prepared_vector,
-                        routed,
-                    ),
-                    None => {
-                        resolve_progressive_remaining_shards(api, record, prepared_vector, routed)
-                            .await?
-                    }
-                };
-                let mut offset = 0usize;
-                for wave_size in progressive_expansion_wave_sizes(remaining.len(), routed.len()) {
-                    if merged_hits.len() >= top_k {
-                        break;
-                    }
-                    let wave_indices = &remaining[offset..offset + wave_size];
-                    offset += wave_size;
+                let mut ignored_age = 0u64;
+                let mut planner = FilteredExpansionPlanner::new(
+                    api,
+                    record,
+                    routed_tree.as_deref(),
+                    prepared_vector,
+                    routed,
+                    filter,
+                    None,
+                    ReadConsistency::Strong,
+                    &mut ignored_age,
+                    initial_indices.len(),
+                    initial_raw_hits,
+                )
+                .await?;
+                while let Some(batch_indices) = planner.next_batch(&merged_hits, top_k) {
+                    let batch_len = batch_indices.len();
                     let (extra_hits, extra_maps, extra_scanned) = probe_vector_shards(
                         engine,
                         principal,
                         shards,
-                        wave_indices,
+                        &batch_indices,
                         prepared_vector,
                         top_k,
                         filter,
@@ -745,10 +925,12 @@ pub(super) async fn query_vectors_sharded(
                     )
                     .boxed()
                     .await?;
+                    let batch_raw_hits = extra_hits.len();
                     scanned = scanned.saturating_add(extra_scanned);
                     shard_maps.extend(extra_maps);
                     merged_hits.extend(extra_hits);
                     merged_hits = merge_vector_hits(merged_hits, top_k);
+                    planner.record_round(batch_len, batch_raw_hits);
                 }
             }
             Ok::<_, Error>((merged_hits, shard_maps, scanned))
@@ -1183,6 +1365,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                 Arc::clone(&prepared),
                 async {
                     let prepared_vector = prepared.vector();
+                    let initial_probed = targets.len();
                     let (all_hits, mut shard_maps, mut scanned_vectors) = {
                         let _engine_permit = engine.admit_operation()?;
                         probe_vector_snapshots(
@@ -1195,61 +1378,40 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                         .boxed()
                         .await?
                     };
+                    let initial_raw_hits = all_hits.len();
                     let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
-                    if let Some(active_filter) = request.filter.as_ref()
-                        && merged_hits.len() < request.top_k
+                    if request.filter.is_some()
                         && let Some(routed) = routed_indices.as_deref()
                     {
-                        let mut remaining = resolve_progressive_remaining_shards(
+                        let mut planner = FilteredExpansionPlanner::new(
                             api,
                             record,
+                            None,
                             prepared_vector,
                             routed,
+                            request.filter.as_ref(),
+                            eligibility.as_ref(),
+                            consistency,
+                            &mut snapshot_age_ms,
+                            initial_probed,
+                            initial_raw_hits,
                         )
                         .await?;
-                        if let Some(eligibility_mask) = eligibility.as_ref() {
-                            remaining.retain(|&idx| eligibility_mask.allows(idx));
-                        } else if let ReadConsistency::Eventual { max_staleness_ms } = consistency {
-                            let compiled =
-                                s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-                            if !compiled.is_always_true() {
-                                remaining.retain(|&idx| {
-                                    match engine
-                                        .shard_filter_definitely_empty_cached_eventual_compiled(
-                                            &shards[idx],
-                                            max_staleness_ms,
-                                            &compiled,
-                                            active_filter,
-                                        ) {
-                                        Some(skipped_age) => {
-                                            snapshot_age_ms = snapshot_age_ms.max(skipped_age);
-                                            false
-                                        }
-                                        None => true,
-                                    }
-                                });
-                            }
-                        }
-                        let mut offset = 0usize;
-                        for wave_size in
-                            progressive_expansion_wave_sizes(remaining.len(), routed.len())
+                        while let Some(batch_indices) =
+                            planner.next_batch(&merged_hits, request.top_k)
                         {
-                            if merged_hits.len() >= request.top_k {
-                                break;
-                            }
-                            let wave_indices = &remaining[offset..offset + wave_size];
-                            offset += wave_size;
                             let (extra_snapshots, extra_age) = select_sharded_query_snapshots_for(
                                 engine,
                                 principal,
                                 record,
                                 consistency,
-                                Some(wave_indices),
+                                Some(&batch_indices),
                             )
                             .await?;
                             snapshot_age_ms = snapshot_age_ms.max(extra_age);
                             probed_indices.extend(extra_snapshots.keys().copied());
+                            let batch_probed = extra_snapshots.len();
                             let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
                                 .into_iter()
                                 .map(|(idx, cut)| (shards[idx].clone(), cut))
@@ -1266,10 +1428,12 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                 .boxed()
                                 .await?
                             };
+                            let batch_raw_hits = extra_hits.len();
                             scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
                             shard_maps.extend(extra_maps);
                             merged_hits.extend(extra_hits);
                             merged_hits = merge_vector_hits(merged_hits, request.top_k);
+                            planner.record_round(batch_probed, batch_raw_hits);
                         }
                     }
                     Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors, snapshot_age_ms))
@@ -1414,6 +1578,7 @@ pub(super) async fn execute_native_query_sharded(
                         Arc::clone(&prepared),
                         async {
                             let prepared_vector = prepared.vector();
+                            let initial_probed = targets.len();
                             let (all_hits, mut shard_maps, mut scanned_vectors) =
                                 probe_vector_snapshots(
                                     engine,
@@ -1424,43 +1589,32 @@ pub(super) async fn execute_native_query_sharded(
                                 )
                                 .boxed()
                                 .await?;
+                            let initial_raw_hits = all_hits.len();
                             let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
                             if request.filter.is_some()
-                                && merged_hits.len() < request.top_k
                                 && let Some(routed) = routed_indices.as_deref()
                             {
-                                let mut remaining = match routed_tree.as_deref() {
-                                    Some(tree) => remaining_shards_with_tree(
-                                        Some(tree),
-                                        shards,
-                                        record.schema.metric,
-                                        prepared_vector,
-                                        routed,
-                                    ),
-                                    None => {
-                                        resolve_progressive_remaining_shards(
-                                            api,
-                                            record,
-                                            prepared_vector,
-                                            routed,
-                                        )
-                                        .await?
-                                    }
-                                };
-                                if let Some(eligibility_mask) = eligibility.as_ref() {
-                                    remaining.retain(|&idx| eligibility_mask.allows(idx));
-                                }
-                                let mut offset = 0usize;
-                                for wave_size in
-                                    progressive_expansion_wave_sizes(remaining.len(), routed.len())
+                                let mut ignored_age = 0u64;
+                                let mut planner = FilteredExpansionPlanner::new(
+                                    api,
+                                    record,
+                                    routed_tree.as_deref(),
+                                    prepared_vector,
+                                    routed,
+                                    request.filter.as_ref(),
+                                    eligibility.as_ref(),
+                                    consistency,
+                                    &mut ignored_age,
+                                    initial_probed,
+                                    initial_raw_hits,
+                                )
+                                .await?;
+                                while let Some(batch_indices) =
+                                    planner.next_batch(&merged_hits, request.top_k)
                                 {
-                                    if merged_hits.len() >= request.top_k {
-                                        break;
-                                    }
-                                    let wave_indices = &remaining[offset..offset + wave_size];
-                                    offset += wave_size;
-                                    let extra_targets: Vec<(IndexId, Snapshot)> = wave_indices
+                                    let batch_probed = batch_indices.len();
+                                    let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
                                         .iter()
                                         .map(|&idx| (shards[idx].clone(), snapshots[idx].clone()))
                                         .collect();
@@ -1474,10 +1628,12 @@ pub(super) async fn execute_native_query_sharded(
                                         )
                                         .boxed()
                                         .await?;
+                                    let batch_raw_hits = extra_hits.len();
                                     scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
                                     shard_maps.extend(extra_maps);
                                     merged_hits.extend(extra_hits);
                                     merged_hits = merge_vector_hits(merged_hits, request.top_k);
+                                    planner.record_round(batch_probed, batch_raw_hits);
                                 }
                             }
                             Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors))
@@ -1639,15 +1795,14 @@ pub(super) async fn execute_native_query_sharded(
                     snapshots,
                     request.filter.as_ref(),
                 );
-                let routed_indices = resolve_global_tree_routes_with_eligibility(
+                let (routed_indices, routed_tree) = resolve_global_tree_routes_with_eligibility(
                     api,
                     record,
                     vector,
                     request.filter.is_some(),
                     vector_eligibility.as_ref(),
                 )
-                .await?
-                .0;
+                .await?;
                 let (merged_lexical, merged_vector, shard_maps) =
                     s3v_query::snapshot::with_skip_matched_records(
                         !need_docs,
@@ -1710,6 +1865,7 @@ pub(super) async fn execute_native_query_sharded(
 
                                 let mut shard_lexical = Vec::with_capacity(shard_len);
                                 let mut all_vector_hits = Vec::new();
+                                let mut initial_vec_probed = 0usize;
                                 let mut shard_maps = Vec::with_capacity(shard_len * 2);
                                 while let Some((stats, lex_hits, lex_docs, vec_hits, vec_docs)) =
                                     stream.try_next().await?
@@ -1719,10 +1875,11 @@ pub(super) async fn execute_native_query_sharded(
                                     if !lex_docs.is_empty() {
                                         shard_maps.push(Arc::new(lex_docs));
                                     }
-                                    if let Some(vec_docs) = vec_docs
-                                        && !vec_docs.is_empty()
-                                    {
-                                        shard_maps.push(vec_docs);
+                                    if let Some(vec_docs) = vec_docs {
+                                        initial_vec_probed += 1;
+                                        if !vec_docs.is_empty() {
+                                            shard_maps.push(vec_docs);
+                                        }
                                     }
                                 }
 
@@ -1730,17 +1887,34 @@ pub(super) async fn execute_native_query_sharded(
                                     shard_lexical,
                                     request.top_k,
                                 );
+                                let initial_vec_raw_hits = all_vector_hits.len();
                                 let mut merged_vector =
                                     merge_vector_hits(all_vector_hits, request.top_k);
                                 if request.filter.is_some()
-                                    && merged_vector.len() < request.top_k
                                     && let Some(routed) = routed_indices.as_deref()
                                 {
-                                    let remaining = remaining_shard_indices(shard_len, routed);
-                                    if !remaining.is_empty() {
-                                        let extra_targets: Vec<(IndexId, Snapshot)> = remaining
-                                            .into_iter()
-                                            .map(|idx| {
+                                    let mut ignored_age = 0u64;
+                                    let mut planner = FilteredExpansionPlanner::new(
+                                        api,
+                                        record,
+                                        routed_tree.as_deref(),
+                                        prepared_vector,
+                                        routed,
+                                        request.filter.as_ref(),
+                                        vector_eligibility.as_ref(),
+                                        consistency,
+                                        &mut ignored_age,
+                                        initial_vec_probed,
+                                        initial_vec_raw_hits,
+                                    )
+                                    .await?;
+                                    while let Some(batch_indices) =
+                                        planner.next_batch(&merged_vector, request.top_k)
+                                    {
+                                        let batch_probed = batch_indices.len();
+                                        let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
+                                            .iter()
+                                            .map(|&idx| {
                                                 (shards[idx].clone(), snapshots[idx].clone())
                                             })
                                             .collect();
@@ -1753,10 +1927,12 @@ pub(super) async fn execute_native_query_sharded(
                                         )
                                         .boxed()
                                         .await?;
+                                        let batch_raw_hits = extra_hits.len();
                                         shard_maps.extend(extra_maps);
                                         merged_vector.extend(extra_hits);
                                         merged_vector =
                                             merge_vector_hits(merged_vector, request.top_k);
+                                        planner.record_round(batch_probed, batch_raw_hits);
                                     }
                                 }
                                 Ok::<_, Error>((merged_lexical, merged_vector, shard_maps))
@@ -2839,7 +3015,7 @@ mod tests {
             ..Default::default()
         };
         let engine = Arc::new(
-            Engine::new(metadata, blobs)
+            Engine::new(metadata.clone(), blobs.clone())
                 .with_checkpoint_cache(16 * 1024 * 1024)
                 .with_shared_checkpoint_loads(true)
                 .with_hierarchical_ivf(hier_opts)
@@ -3107,7 +3283,7 @@ mod tests {
             ..s3v_index::HierarchicalTrainingOptions::default()
         };
         let engine = Arc::new(
-            Engine::new(metadata, blobs)
+            Engine::new(metadata.clone(), blobs.clone())
                 .with_checkpoint_cache(16 * 1024 * 1024)
                 .with_shared_checkpoint_loads(true)
                 .with_hierarchical_ivf(hier_opts)
@@ -3344,5 +3520,1094 @@ mod tests {
         .unwrap();
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].key, "s2-unindexed-match");
+    }
+
+    #[test]
+    fn should_expand_filtered_wave_covers_selectivity_and_signed_distance_cases() {
+        use crate::model::Metric;
+
+        struct ExpandCase {
+            name: &'static str,
+            merged_len: usize,
+            top_k: usize,
+            has_remaining: bool,
+            round_probed: usize,
+            round_raw_hits: usize,
+            prev_kth_dist: Option<f64>,
+            curr_kth_dist: Option<f64>,
+            next_shard_dist: Option<f64>,
+            expected: bool,
+        }
+
+        let cases = [
+            ExpandCase {
+                name: "broad_10pct_high_saturation_stops",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 80,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.35),
+                next_shard_dist: Some(0.80),
+                expected: false,
+            },
+            ExpandCase {
+                name: "broad_10pct_tight_centroid_overlap_expands",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 72,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.50),
+                next_shard_dist: Some(0.52),
+                expected: true,
+            },
+            ExpandCase {
+                name: "sparse_scattered_1pct_expands",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 32,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.65),
+                next_shard_dist: Some(0.80),
+                expected: true,
+            },
+            ExpandCase {
+                name: "clustered_1pct_all_cluster_shards_covered_stops",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 32,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.30),
+                next_shard_dist: Some(0.90),
+                expected: false,
+            },
+            ExpandCase {
+                name: "clustered_1pct_close_unprobed_centroid_expands",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 20,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.55),
+                next_shard_dist: Some(0.75),
+                expected: true,
+            },
+            ExpandCase {
+                name: "clustered_1pct_expansion_improved_kth_continues",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 10,
+                prev_kth_dist: Some(0.95),
+                curr_kth_dist: Some(0.40),
+                next_shard_dist: Some(0.92),
+                expected: true,
+            },
+            ExpandCase {
+                name: "flat_distance_1pct_expands",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 32,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.85),
+                next_shard_dist: Some(0.88),
+                expected: true,
+            },
+            ExpandCase {
+                name: "proven_empty_0pct_stops_even_underfilled",
+                merged_len: 0,
+                top_k: 10,
+                has_remaining: false,
+                round_probed: 8,
+                round_raw_hits: 0,
+                prev_kth_dist: None,
+                curr_kth_dist: None,
+                next_shard_dist: None,
+                expected: false,
+            },
+            ExpandCase {
+                name: "underfilled_with_remaining_always_expands",
+                merged_len: 4,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 4,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.20),
+                next_shard_dist: Some(5.00),
+                expected: true,
+            },
+            ExpandCase {
+                name: "signed_dot_product_close_negative_expands",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 24,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(-0.80),
+                next_shard_dist: Some(-0.70),
+                expected: true,
+            },
+            ExpandCase {
+                name: "signed_dot_product_separated_small_negative_stops",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 24,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(-0.80),
+                next_shard_dist: Some(-0.10),
+                expected: false,
+            },
+            ExpandCase {
+                name: "signed_dot_product_separated_large_negative_stops",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 24,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(-100.0),
+                next_shard_dist: Some(-20.0),
+                expected: false,
+            },
+            ExpandCase {
+                name: "signed_dot_product_close_large_negative_expands",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 24,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(-100.0),
+                next_shard_dist: Some(-95.0),
+                expected: true,
+            },
+            ExpandCase {
+                name: "non_finite_next_centroid_stops_when_full",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 10,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.10),
+                next_shard_dist: Some(f64::INFINITY),
+                expected: false,
+            },
+        ];
+
+        for case in &cases {
+            let actual = should_expand_filtered_wave(
+                case.merged_len,
+                case.top_k,
+                case.has_remaining,
+                case.round_probed,
+                case.round_raw_hits,
+                case.prev_kth_dist,
+                case.curr_kth_dist,
+                case.next_shard_dist,
+            );
+            assert_eq!(actual, case.expected, "case '{}' mismatch", case.name);
+        }
+
+        assert_eq!(normalize_l0_centroid_distance(Metric::Cosine, 1.6), 0.8);
+        assert_eq!(normalize_l0_centroid_distance(Metric::Euclidean, 1.6), 1.6);
+        assert_eq!(
+            normalize_l0_centroid_distance(Metric::Cosine, f64::INFINITY),
+            f64::INFINITY
+        );
+    }
+
+    async fn setup_freshness_sharded_fixture(
+        tenant_name: &str,
+        global_tree_probes: usize,
+    ) -> (
+        Arc<crate::metadata::memory::MemoryMetadata>,
+        Arc<crate::storage::ObjectStoreBlob>,
+        Arc<Engine>,
+        Arc<Api>,
+        Principal,
+        IndexRecord,
+        Vec<IndexId>,
+    ) {
+        use crate::{
+            api::ApiConfig,
+            catalog::MemoryCatalog,
+            metadata::memory::MemoryMetadata,
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 4_096,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 16,
+            seed: 99,
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(metadata.clone(), blobs.clone())
+                .with_checkpoint_cache(16 * 1024 * 1024)
+                .with_shared_checkpoint_loads(true)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(64)
+                .with_exrabitq4_compact_candidates(Some(64), true),
+        );
+        let api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "freshness-gate3".into(),
+                },
+            )
+            .unwrap()
+            .with_global_tree_shard_probes(global_tree_probes),
+        );
+        let principal = Principal::local(tenant_name.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let shards = vec![
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "fr-s0".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "fr-s1".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "fr-s2".into(),
+            },
+        ];
+        for (shard_idx, shard_id) in shards.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "w1")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+            for i in 0..s3v_index::MIN_RECORDS {
+                let tag = if shard_idx == 0 && i == 0 {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                let vector = if shard_idx == 0 {
+                    vec![1.0, (i % 5) as f32 * 0.01, 0.0, 0.0]
+                } else if shard_idx == 1 {
+                    vec![0.0, 1.0, (i % 5) as f32 * 0.01, 0.0]
+                } else {
+                    vec![0.0, 0.0, 1.0, (i % 5) as f32 * 0.01]
+                };
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("s{shard_idx}-doc-{i:04}"),
+                        vector,
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!(tag))]),
+                        text: None,
+                    },
+                });
+            }
+            for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                engine
+                    .apply(
+                        &principal,
+                        shard_id,
+                        &writer,
+                        &format!("seed-{shard_idx}-{chunk_idx}"),
+                        chunk.to_vec(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+        let record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "fr-idx".into(),
+            id: shards[0].clone(),
+            shard_ids: shards.clone(),
+            shard_buckets: Vec::new(),
+            shard_routing: Default::default(),
+            schema,
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+        (metadata, blobs, engine, api, principal, record, shards)
+    }
+
+    async fn warm_shard_dirs_and_eventual_cache(
+        engine: &Engine,
+        principal: &Principal,
+        record: &IndexRecord,
+        shards: &[IndexId],
+    ) -> BTreeMap<usize, Snapshot> {
+        let (snaps, _) = select_sharded_query_snapshots_for(
+            engine,
+            principal,
+            record,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 30_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut stage = VectorReadStage::default();
+        for (idx, shard_id) in shards.iter().enumerate() {
+            let _ = engine
+                .query_vector_documents_on_snapshot(
+                    shard_id,
+                    snaps[&idx].clone(),
+                    &[1.0, 0.0, 0.0, 0.0],
+                    4,
+                    None,
+                    &mut stage,
+                )
+                .await
+                .unwrap();
+        }
+        snaps
+    }
+
+    fn make_alpha_query_request(
+        index_name: &str,
+        vector: Vec<f32>,
+        filter: Filter,
+    ) -> NativeQueryRequest {
+        NativeQueryRequest {
+            namespace: crate::api::native::NamespaceRef {
+                namespace: "bucket".into(),
+                index: index_name.into(),
+            },
+            mode: NativeQueryMode::Vector,
+            vector: Some(vector),
+            text_query: None,
+            top_k: 10,
+            filter: Some(filter),
+            fusion: crate::text::FusionStrategy::default(),
+            include_metadata: false,
+            include_vector: false,
+            include_text: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn gate3_freshness_insert_into_empty_shard_strong_and_eventual() {
+        use crate::model::{Document, Mutation};
+
+        let (_, _, engine, api, principal, record, shards) =
+            setup_freshness_sharded_fixture("tenant-gate3-insert", 1).await;
+        let initial_snaps =
+            warm_shard_dirs_and_eventual_cache(&engine, &principal, &record, &shards).await;
+
+        let alpha_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("alpha"),
+        };
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(&alpha_filter);
+
+        // Baseline: shards 1 and 2 are proven empty in both snapshot and cached eventual views.
+        assert!(engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[1],
+            &initial_snaps[&1],
+            &compiled,
+            &alpha_filter,
+        ));
+        assert!(
+            engine
+                .shard_filter_definitely_empty_cached_eventual_compiled(
+                    &shards[1],
+                    30_000,
+                    &compiled,
+                    &alpha_filter,
+                )
+                .is_some()
+        );
+
+        // Insert a matching document into previously empty shard 1 (WAL tail > indexed_through).
+        let writer1 = engine
+            .claim_writer(&principal, &shards[1], "w1")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shards[1],
+                &writer1,
+                "insert-s1-alpha",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "s1-fresh-alpha".into(),
+                        vector: vec![0.0, 1.0, 0.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Strong read path: zero false exclusions on snapshot + eligibility + full sharded query.
+        let (strong_snaps, _) =
+            select_sharded_query_snapshots(&engine, &principal, &record, ReadConsistency::Strong)
+                .await
+                .unwrap();
+        assert!(!engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[1],
+            &strong_snaps[1],
+            &compiled,
+            &alpha_filter,
+        ));
+        let strong_elig = ShardFilterEligibility::from_snapshots(
+            &engine,
+            &shards,
+            &strong_snaps,
+            Some(&alpha_filter),
+        )
+        .unwrap();
+        assert!(strong_elig.allows(1));
+        let (strong_resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &strong_snaps,
+            ReadConsistency::Strong,
+            0,
+            make_alpha_query_request(&record.name, vec![0.0, 1.0, 0.0, 0.0], alpha_filter.clone()),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            strong_resp.hits.iter().any(|h| h.key == "s1-fresh-alpha"),
+            "strong query must return newly inserted s1 match, got {:?}",
+            strong_resp.hits
+        );
+
+        // Eventual path: expired staleness refuses stale exclusion, refreshes snapshot with WAL tail,
+        // and subsequent Eventual queries also see WAL tail > indexed_through with zero false exclusions.
+        tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+        assert_eq!(
+            engine.shard_filter_definitely_empty_cached_eventual_compiled(
+                &shards[1],
+                100,
+                &compiled,
+                &alpha_filter,
+            ),
+            None
+        );
+        let expired_elig =
+            ShardFilterEligibility::from_eventual_cache(&engine, &shards, 100, Some(&alpha_filter))
+                .unwrap();
+        assert!(expired_elig.allows(1));
+
+        let (fresh_eventual_snaps, fresh_age) = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &record,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 100,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.shard_filter_definitely_empty_cached_eventual_compiled(
+                &shards[1],
+                30_000,
+                &compiled,
+                &alpha_filter,
+            ),
+            None,
+            "refreshed cached eventual snapshot with WAL tail must never exclude shard 1"
+        );
+        let refreshed_elig = ShardFilterEligibility::from_eventual_cache(
+            &engine,
+            &shards,
+            30_000,
+            Some(&alpha_filter),
+        )
+        .unwrap();
+        assert!(refreshed_elig.allows(1));
+        let (ev_resp, _, _) = execute_native_vector_query_sharded_with_eligibility(
+            &api,
+            &principal,
+            &record,
+            Some(vec![0]),
+            BTreeMap::from([(0usize, fresh_eventual_snaps[&0].clone())]),
+            ReadConsistency::Eventual {
+                max_staleness_ms: 30_000,
+            },
+            fresh_age,
+            Some(refreshed_elig),
+            make_alpha_query_request(&record.name, vec![0.0, 1.0, 0.0, 0.0], alpha_filter),
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ev_resp.hits.iter().any(|h| h.key == "s1-fresh-alpha"),
+            "eventual query after refresh must return s1 match, got {:?}",
+            ev_resp.hits
+        );
+    }
+
+    #[tokio::test]
+    async fn gate3_freshness_metadata_update_and_compaction_transition() {
+        use crate::model::{Document, Mutation};
+
+        let (_, _, engine, api, principal, record, shards) =
+            setup_freshness_sharded_fixture("tenant-gate3-update-compact", 1).await;
+        let _initial_snaps =
+            warm_shard_dirs_and_eventual_cache(&engine, &principal, &record, &shards).await;
+
+        let alpha_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("alpha"),
+        };
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(&alpha_filter);
+
+        // 1. Metadata update turning a previously non-matching doc in shard 2 into a match.
+        let writer2 = engine
+            .claim_writer(&principal, &shards[2], "w1")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shards[2],
+                &writer2,
+                "update-s2-to-alpha",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "s2-doc-0000".into(),
+                        vector: vec![0.0, 0.0, 1.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+
+        let (strong_snaps, _) =
+            select_sharded_query_snapshots(&engine, &principal, &record, ReadConsistency::Strong)
+                .await
+                .unwrap();
+        assert!(!engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[2],
+            &strong_snaps[2],
+            &compiled,
+            &alpha_filter,
+        ));
+        let strong_elig = ShardFilterEligibility::from_snapshots(
+            &engine,
+            &shards,
+            &strong_snaps,
+            Some(&alpha_filter),
+        )
+        .unwrap();
+        assert!(strong_elig.allows(2));
+
+        tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+        let _ = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &record,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 100,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.shard_filter_definitely_empty_cached_eventual_compiled(
+                &shards[2],
+                30_000,
+                &compiled,
+                &alpha_filter,
+            ),
+            None
+        );
+
+        let (strong_resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &strong_snaps,
+            ReadConsistency::Strong,
+            0,
+            make_alpha_query_request(&record.name, vec![0.0, 0.0, 1.0, 0.0], alpha_filter.clone()),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            strong_resp.hits.iter().any(|h| h.key == "s2-doc-0000"),
+            "metadata update to match must be returned on Strong, got {:?}",
+            strong_resp.hits
+        );
+
+        // 2. Delete + re-insert followed by checkpoint compaction transition.
+        engine
+            .apply(
+                &principal,
+                &shards[2],
+                &writer2,
+                "delete-s2-doc-0000",
+                vec![Mutation::Delete {
+                    key: "s2-doc-0000".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shards[2], &writer2, 1)
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shards[2],
+                &writer2,
+                "reinsert-s2-doc-0000",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "s2-doc-0000".into(),
+                        vector: vec![0.0, 0.0, 1.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shards[2], &writer2, 2)
+            .await
+            .unwrap();
+
+        let (post_cp_snaps, _) =
+            select_sharded_query_snapshots(&engine, &principal, &record, ReadConsistency::Strong)
+                .await
+                .unwrap();
+        // Before directory warmup on new manifest C2: cache miss must fail open (not exclude).
+        assert!(!engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[2],
+            &post_cp_snaps[2],
+            &compiled,
+            &alpha_filter,
+        ));
+        // Warm new checkpoint C2 directory and refresh eventual snapshot cache.
+        tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+        let _ = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &record,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 100,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut stage = VectorReadStage::default();
+        let _ = engine
+            .query_vector_documents_on_snapshot(
+                &shards[2],
+                post_cp_snaps[2].clone(),
+                &[0.0, 0.0, 1.0, 0.0],
+                4,
+                None,
+                &mut stage,
+            )
+            .await
+            .unwrap();
+
+        assert!(!engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[2],
+            &post_cp_snaps[2],
+            &compiled,
+            &alpha_filter,
+        ));
+        assert_eq!(
+            engine.shard_filter_definitely_empty_cached_eventual_compiled(
+                &shards[2],
+                30_000,
+                &compiled,
+                &alpha_filter,
+            ),
+            None
+        );
+        let post_cp_elig = ShardFilterEligibility::from_eventual_cache(
+            &engine,
+            &shards,
+            30_000,
+            Some(&alpha_filter),
+        )
+        .unwrap();
+        assert!(post_cp_elig.allows(2));
+
+        let (post_cp_resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &post_cp_snaps,
+            ReadConsistency::Strong,
+            0,
+            make_alpha_query_request(&record.name, vec![0.0, 0.0, 1.0, 0.0], alpha_filter),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            post_cp_resp.hits.iter().any(|h| h.key == "s2-doc-0000"),
+            "compacted post-reinsert match must be returned, got {:?}",
+            post_cp_resp.hits
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate3_freshness_global_read_tree_refresh_and_writer_lease_handoff() {
+        use crate::{
+            checkpoint::build_and_publish_global_read_tree,
+            model::{Document, Mutation},
+        };
+
+        let (metadata, blobs, engine, api, principal, record, shards) =
+            setup_freshness_sharded_fixture("tenant-gate3-tree-handoff", 1).await;
+
+        let tree1 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            principal.tenant(),
+            &record.id.index,
+            &record.schema,
+            &shards,
+            3,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tree1.shard_count, 3);
+
+        // Warm GlobalReadTree cache (v1) and shard directories + eventual snapshot cache.
+        let loaded1 = api
+            .load_cached_global_tree(principal.tenant(), &record.id.index)
+            .await
+            .unwrap()
+            .expect("tree v1 cached");
+        let _ = warm_shard_dirs_and_eventual_cache(&engine, &principal, &record, &shards).await;
+
+        let alpha_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("alpha"),
+        };
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(&alpha_filter);
+
+        // Writer loss / lease handoff: new owner w2 claims lease on shard 2, fencing old owner w1.
+        let stale_w1 = engine
+            .claim_writer(&principal, &shards[2], "w1")
+            .await
+            .unwrap();
+        let w2 = engine
+            .claim_writer(&principal, &shards[2], "w2")
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .apply(
+                    &principal,
+                    &shards[2],
+                    &stale_w1,
+                    "fenced-write",
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: "s2-fenced".into(),
+                            vector: vec![0.0, 0.0, 1.0, 0.0],
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .is_err(),
+            "old writer w1 must be fenced after lease handoff to w2"
+        );
+
+        engine
+            .apply(
+                &principal,
+                &shards[2],
+                &w2,
+                "handoff-w2-alpha",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "s2-w2-handoff-alpha".into(),
+                        vector: vec![0.0, 0.0, 1.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha"))]),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Verify Strong path sees w2 write immediately before checkpoint or tree refresh.
+        let (strong_snaps, _) =
+            select_sharded_query_snapshots(&engine, &principal, &record, ReadConsistency::Strong)
+                .await
+                .unwrap();
+        assert!(!engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[2],
+            &strong_snaps[2],
+            &compiled,
+            &alpha_filter,
+        ));
+        let strong_elig = ShardFilterEligibility::from_snapshots(
+            &engine,
+            &shards,
+            &strong_snaps,
+            Some(&alpha_filter),
+        )
+        .unwrap();
+        assert!(strong_elig.allows(2));
+        let (pre_tree_resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &strong_snaps,
+            ReadConsistency::Strong,
+            0,
+            make_alpha_query_request(&record.name, vec![0.0, 0.0, 1.0, 0.0], alpha_filter.clone()),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            pre_tree_resp
+                .hits
+                .iter()
+                .any(|h| h.key == "s2-w2-handoff-alpha"),
+            "stale GlobalReadTree v1 must still expand to w2 handoff doc, got {:?}",
+            pre_tree_resp.hits
+        );
+
+        // Checkpoint via w2 and publish refreshed GlobalReadTree v2.
+        engine
+            .checkpoint(&principal, &shards[2], &w2, 1)
+            .await
+            .unwrap();
+        let tree2 = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            principal.tenant(),
+            &record.id.index,
+            &record.schema,
+            &shards,
+            3,
+            1,
+        )
+        .await
+        .unwrap();
+
+        // Advance tokio clock past GlobalTreeCache TTL so api loads refreshed GlobalReadTree v2.
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        let loaded2 = api
+            .load_cached_global_tree(principal.tenant(), &record.id.index)
+            .await
+            .unwrap()
+            .expect("tree v2 loaded after TTL");
+        assert!(!Arc::ptr_eq(&loaded1, &loaded2));
+        assert!(loaded2.manifest.created_at_ms >= loaded1.manifest.created_at_ms);
+        assert_eq!(loaded2.manifest.shard_count, tree2.shard_count);
+
+        // Refresh Strong snapshots and verify post-checkpoint + post-tree-refresh query returns w2 match.
+        let (post_snaps, _) =
+            select_sharded_query_snapshots(&engine, &principal, &record, ReadConsistency::Strong)
+                .await
+                .unwrap();
+        assert!(!engine.shard_filter_definitely_empty_on_snapshot_compiled(
+            &shards[2],
+            &post_snaps[2],
+            &compiled,
+            &alpha_filter,
+        ));
+        let (post_tree_resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &post_snaps,
+            ReadConsistency::Strong,
+            0,
+            make_alpha_query_request(&record.name, vec![0.0, 0.0, 1.0, 0.0], alpha_filter),
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            post_tree_resp
+                .hits
+                .iter()
+                .any(|h| h.key == "s2-w2-handoff-alpha"),
+            "refreshed GlobalReadTree v2 query must return w2 match, got {:?}",
+            post_tree_resp.hits
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_expansion_covers_query_vectors_and_hybrid_paths() {
+        use crate::{
+            checkpoint::build_and_publish_global_read_tree,
+            model::{Document, Mutation},
+        };
+
+        let (metadata, blobs, engine, api, principal, record, shards) =
+            setup_freshness_sharded_fixture("tenant-gate2-all-paths", 1).await;
+
+        let writer2 = engine
+            .claim_writer(&principal, &shards[2], "w1")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shards[2],
+                &writer2,
+                "seed-s2-target",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "s2-sparse-hit".into(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("rare-hit"))]),
+                        text: Some("quantum retrieval signal".into()),
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shards[2], &writer2, 1)
+            .await
+            .unwrap();
+
+        let _ = build_and_publish_global_read_tree(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            principal.tenant(),
+            &record.id.index,
+            &record.schema,
+            &shards,
+            3,
+            1,
+        )
+        .await
+        .unwrap();
+
+        let rare_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("rare-hit"),
+        };
+        let mut stage = VectorReadStage::default();
+        let (vec_hits, vec_docs, _) = query_vectors_sharded(
+            &api,
+            &principal,
+            &record,
+            &[0.0, 1.0, 0.0, 0.0],
+            5,
+            Some(&rare_filter),
+            None,
+            &mut stage,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vec_hits.len(), 1);
+        assert_eq!(vec_hits[0].key, "s2-sparse-hit");
+        assert!(vec_docs.contains_key("s2-sparse-hit"));
+
+        #[cfg(feature = "lexical-search")]
+        {
+            let (strong_snaps, _) = select_sharded_query_snapshots(
+                &engine,
+                &principal,
+                &record,
+                ReadConsistency::Strong,
+            )
+            .await
+            .unwrap();
+            let hybrid_req = NativeQueryRequest {
+                namespace: crate::api::native::NamespaceRef {
+                    namespace: "bucket".into(),
+                    index: record.name.clone(),
+                },
+                mode: NativeQueryMode::Hybrid,
+                vector: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                text_query: Some("quantum".into()),
+                top_k: 5,
+                filter: Some(rare_filter),
+                fusion: crate::text::FusionStrategy::default(),
+                include_metadata: false,
+                include_vector: false,
+                include_text: false,
+            };
+            let (hybrid_resp, _) = execute_native_query_sharded(
+                &api,
+                &record,
+                &strong_snaps,
+                ReadConsistency::Strong,
+                0,
+                hybrid_req,
+                None,
+                Vec::new(),
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(hybrid_resp.hits.len(), 1);
+            assert_eq!(hybrid_resp.hits[0].key, "s2-sparse-hit");
+        }
     }
 }

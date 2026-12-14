@@ -223,6 +223,21 @@ impl LoadedGlobalReadTree {
         query: &[f32],
         already_probed: &[usize],
     ) -> Vec<usize> {
+        self.route_remaining_shards_with_distances(metric, query, already_probed)
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Return all shards not in `already_probed` paired with their minimum `L0` centroid
+    /// distance in ascending proximity order, followed deterministically by any uncovered shard
+    /// ordinals in ascending order with `f64::INFINITY`.
+    pub fn route_remaining_shards_with_distances(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        already_probed: &[usize],
+    ) -> Vec<(usize, f64)> {
         let shard_count = self.manifest.shard_count;
         if shard_count == 0 {
             return Vec::new();
@@ -236,18 +251,52 @@ impl LoadedGlobalReadTree {
         let mut remaining =
             Vec::with_capacity(shard_count.saturating_sub(already_probed.len().min(shard_count)));
         if !self.l0_centers.is_empty() {
-            for idx in self.route_shards_with_ratio(metric, query, shard_count, f64::INFINITY) {
-                if idx < shard_count && seen.insert(idx) {
-                    remaining.push(idx);
+            let ranked = self.rank_l0_groups(metric, query, self.l0_centers.len());
+            match ranked {
+                RankedL0Groups::F32(rows) => {
+                    self.collect_remaining_with_distances(
+                        &rows,
+                        shard_count,
+                        &mut seen,
+                        &mut remaining,
+                    );
+                }
+                RankedL0Groups::F64(rows) => {
+                    self.collect_remaining_with_distances(
+                        &rows,
+                        shard_count,
+                        &mut seen,
+                        &mut remaining,
+                    );
                 }
             }
         }
         for idx in 0..shard_count {
             if seen.insert(idx) {
-                remaining.push(idx);
+                remaining.push((idx, f64::INFINITY));
             }
         }
         remaining
+    }
+
+    fn collect_remaining_with_distances<D: Copy + Into<f64>>(
+        &self,
+        ranked: &[(usize, D)],
+        shard_count: usize,
+        seen: &mut ShardSeenSet,
+        remaining: &mut Vec<(usize, f64)>,
+    ) {
+        for &(group, dist) in ranked {
+            let dist = dist.into();
+            let Some(shards) = self.manifest.coarse_shard_routing.get(group) else {
+                continue;
+            };
+            for &shard_idx in shards {
+                if shard_idx < shard_count && seen.insert(shard_idx) {
+                    remaining.push((shard_idx, dist));
+                }
+            }
+        }
     }
 
     fn rank_l0_groups(&self, metric: Metric, query: &[f32], top_k: usize) -> RankedL0Groups {
@@ -3666,6 +3715,19 @@ mod tests {
         };
         let q = [0.0_f32, 0.0, 0.0, 0.0];
         assert_eq!(
+            tree.route_remaining_shards_with_distances(Metric::Euclidean, &q, &[9, 7, 999]),
+            vec![
+                (3, 1.0),
+                (1, 9.0),
+                (0, f64::INFINITY),
+                (2, f64::INFINITY),
+                (4, f64::INFINITY),
+                (5, f64::INFINITY),
+                (6, f64::INFINITY),
+                (8, f64::INFINITY),
+            ]
+        );
+        assert_eq!(
             tree.route_remaining_shards(Metric::Euclidean, &q, &[9, 7, 999]),
             vec![3, 1, 0, 2, 4, 5, 6, 8]
         );
@@ -3673,6 +3735,17 @@ mod tests {
         assert_eq!(
             tree.route_remaining_shards(Metric::Euclidean, &q, &[]),
             vec![9, 3, 7, 1, 0, 2, 4, 5, 6, 8]
+        );
+
+        // Multi-assign shard keeps minimum L0 centroid distance across groups.
+        let mut multi_tree = tree;
+        multi_tree.manifest.coarse_shard_routing = vec![vec![9, 1], vec![3], vec![7], vec![1]];
+        let with_multi =
+            multi_tree.route_remaining_shards_with_distances(Metric::Euclidean, &q, &[9]);
+        assert_eq!(
+            &with_multi[..3],
+            &[(1, 0.0), (3, 1.0), (7, 4.0)],
+            "multi-assigned shard 1 must take minimum distance from group 0"
         );
     }
 }

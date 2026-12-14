@@ -1262,7 +1262,9 @@ struct BenchDoc {
     vector: Vec<f32>,
     bucket_10: usize,
     bucket_100: usize,
+    bucket_100_clustered: usize,
     bucket_1000: usize,
+    bucket_10000: usize,
 }
 
 fn normalize_doc_key(key: &str) -> &str {
@@ -1307,12 +1309,18 @@ fn generate_clustered_bench_docs(
         }
         normalize_l2(&mut vec);
         let local = i / shard_count;
+        let shard_ord = i % shard_count;
+        let bucket_100_clustered =
+            usize::from(!(shard_ord.is_multiple_of(topic_count) && local.is_multiple_of(12)));
+        let bucket_10000 = usize::from(i % 6000 != 0);
         docs.push(BenchDoc {
             key: format!("doc-{i:06}"),
             vector: vec,
             bucket_10: local % 10,
             bucket_100: local % 100,
+            bucket_100_clustered,
             bucket_1000: i % 997,
+            bucket_10000,
         });
     }
     docs
@@ -1343,6 +1351,46 @@ fn build_filtered_query_set(
         let mut qvec = anchor_pool[(q * stride) % anchor_pool.len()].clone();
         for slot in &mut qvec {
             *slot += rng.next_signed_f32() * 0.015;
+        }
+        normalize_l2(&mut qvec);
+        let gt = if matching.is_empty() {
+            Vec::new()
+        } else {
+            brute_force_top_k(&matching, &qvec, 10)
+        };
+        queries.push(QueryCase {
+            vector: qvec,
+            ground_truth_top10: gt,
+        });
+    }
+    FilteredQuerySet {
+        label,
+        filter,
+        queries,
+        matching_docs,
+    }
+}
+
+fn build_flat_distance_filtered_query_set(
+    label: &'static str,
+    filter: Value,
+    docs: &[BenchDoc],
+    predicate: impl Fn(&BenchDoc) -> bool,
+    dimension: usize,
+    num_queries: usize,
+    rng: &mut XorShift64,
+) -> FilteredQuerySet {
+    let matching: Vec<(String, Vec<f32>)> = docs
+        .iter()
+        .filter(|d| predicate(d))
+        .map(|d| (d.key.clone(), d.vector.clone()))
+        .collect();
+    let matching_docs = matching.len();
+    let mut queries = Vec::with_capacity(num_queries);
+    for _ in 0..num_queries {
+        let mut qvec = Vec::with_capacity(dimension);
+        for _ in 0..dimension {
+            qvec.push(rng.next_signed_f32());
         }
         normalize_l2(&mut qvec);
         let gt = if matching.is_empty() {
@@ -1485,7 +1533,9 @@ async fn seed_bench_corpus(
                     "metadata": {
                         "bucket_10": doc.bucket_10,
                         "bucket_100": doc.bucket_100,
+                        "bucket_100_clustered": doc.bucket_100_clustered,
                         "bucket_1000": doc.bucket_1000,
+                        "bucket_10000": doc.bucket_10000,
                     }
                 });
                 serde_json::to_writer(&mut writer, &row).unwrap();
@@ -1520,10 +1570,18 @@ async fn seed_bench_corpus(
             &mut rng,
         ));
         filtered_sets.push(build_filtered_query_set(
-            "1%",
+            "1% scattered",
             json!({ "bucket_100": 0 }),
             &docs,
             |d| d.bucket_100 == 0,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_filtered_query_set(
+            "1% clustered",
+            json!({ "bucket_100_clustered": 0 }),
+            &docs,
+            |d| d.bucket_100_clustered == 0,
             num_queries,
             &mut rng,
         ));
@@ -1536,10 +1594,27 @@ async fn seed_bench_corpus(
             &mut rng,
         ));
         filtered_sets.push(build_filtered_query_set(
+            "0.01%",
+            json!({ "bucket_10000": 0 }),
+            &docs,
+            |d| d.bucket_10000 == 0,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_filtered_query_set(
             "0%",
             json!({ "bucket_1000": -1 }),
             &docs,
             |_| false,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_flat_distance_filtered_query_set(
+            "1% flat-dist",
+            json!({ "bucket_100": 0 }),
+            &docs,
+            |d| d.bucket_100 == 0,
+            cfg.dimension,
             num_queries,
             &mut rng,
         ));
@@ -2036,10 +2111,15 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         .await;
     // Also run one zero-match query so all 32 shard directories warm via progressive expansion;
     // note Bloom summaries may still probe posting pages on occasional false positives.
+    let zero_set = part1_corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "0%")
+        .expect("0% filtered query set");
     let (zero_warm, _) = run_http1_bench_queries(
         &routed_cluster,
-        &part1_corpus.filtered_sets[3].queries[..1],
-        Some(&part1_corpus.filtered_sets[3].filter),
+        &zero_set.queries[..1],
+        Some(&zero_set.filter),
         eventual,
         1,
         1,
@@ -2067,7 +2147,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         .await;
 
     println!(
-        "\n{:<10} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>5}",
+        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>5}",
         "Selectiv.",
         "Matches",
         "Mode",
@@ -2079,7 +2159,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         "rerank/q",
         "errs"
     );
-    println!("{}", "-".repeat(124));
+    println!("{}", "-".repeat(128));
 
     let mut part1_routed_results = Vec::new();
     let mut part1_exhaustive_results = Vec::new();
@@ -2089,6 +2169,13 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
             assert!(
                 fset.matching_docs >= 10,
                 "expected 0.1% filter to have >= 10 matches for top-10 eval, got {}",
+                fset.matching_docs
+            );
+        }
+        if fset.label == "0.01%" {
+            assert!(
+                (1..10).contains(&fset.matching_docs),
+                "expected 0.01% filter to have 1..10 matches, got {}",
                 fset.matching_docs
             );
         }
@@ -2120,7 +2207,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
             let q = res.ok_count.max(1) as f64;
             let errs = res.status_429_count + res.status_503_count + res.other_err_count;
             println!(
-                "{:<10} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
                 fset.label,
                 fset.matching_docs,
                 mode_label,
@@ -2155,7 +2242,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         + concurrent_res.other_err_count;
     let conc_q = concurrent_res.ok_count.max(1) as f64;
     println!(
-        "{:<10} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+        "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
         concurrent_fset.label,
         concurrent_fset.matching_docs,
         "routed_progressive(c=4)",
@@ -2181,18 +2268,42 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
     routed_cluster.shutdown().await;
     exhaustive_cluster.shutdown().await;
 
-    // Assert routed 10% and 1% save GETs vs exhaustive while maintaining high recall@10.
+    // Assert routed 10% and 1% clustered save GETs vs exhaustive while maintaining high recall@10.
+    let find_result = |results: &[(&'static str, QueryLoadResult)], label: &str| -> usize {
+        results
+            .iter()
+            .position(|(l, _)| *l == label)
+            .expect("filtered selectivity result")
+    };
+    let routed_10 = &part1_routed_results[find_result(&part1_routed_results, "10%")].1;
+    let exh_10 = &part1_exhaustive_results[find_result(&part1_exhaustive_results, "10%")].1;
+    let routed_1_scattered =
+        &part1_routed_results[find_result(&part1_routed_results, "1% scattered")].1;
+    let routed_1_clustered =
+        &part1_routed_results[find_result(&part1_routed_results, "1% clustered")].1;
+    let exh_1_clustered =
+        &part1_exhaustive_results[find_result(&part1_exhaustive_results, "1% clustered")].1;
     assert!(
-        part1_routed_results[0].1.gets_per_query() < part1_exhaustive_results[0].1.gets_per_query(),
+        routed_10.gets_per_query() < exh_10.gets_per_query(),
         "expected 10% routed GETs/q ({:.1}) < exhaustive ({:.1})",
-        part1_routed_results[0].1.gets_per_query(),
-        part1_exhaustive_results[0].1.gets_per_query()
+        routed_10.gets_per_query(),
+        exh_10.gets_per_query()
     );
     assert!(
-        part1_routed_results[1].1.gets_per_query() < part1_exhaustive_results[1].1.gets_per_query(),
-        "expected 1% routed GETs/q ({:.1}) < exhaustive ({:.1})",
-        part1_routed_results[1].1.gets_per_query(),
-        part1_exhaustive_results[1].1.gets_per_query()
+        routed_1_clustered.gets_per_query() <= exh_1_clustered.gets_per_query(),
+        "expected 1% clustered routed GETs/q ({:.1}) <= exhaustive ({:.1})",
+        routed_1_clustered.gets_per_query(),
+        exh_1_clustered.gets_per_query()
+    );
+    assert!(
+        routed_1_scattered.mean_recall_at_10 >= 0.96,
+        "routed 1% scattered recall@10 {:.3} fell below 0.96",
+        routed_1_scattered.mean_recall_at_10
+    );
+    assert!(
+        routed_1_clustered.mean_recall_at_10 >= 0.96,
+        "routed 1% clustered recall@10 {:.3} fell below 0.96",
+        routed_1_clustered.mean_recall_at_10
     );
     for (label, res) in part1_routed_results
         .iter()

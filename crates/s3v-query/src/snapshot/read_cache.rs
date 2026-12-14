@@ -5,7 +5,7 @@ use super::{
 };
 use parking_lot::{Mutex as ParkingMutex, MutexGuard as ParkingMutexGuard, RwLock};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
     num::NonZeroUsize,
     sync::{
@@ -196,6 +196,7 @@ pub(super) type PoolTrimmer = Box<dyn Fn(usize) -> TrimOutcome + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PoolEvictionTier {
+    Rerank,
     Bulk,
     Metadata,
 }
@@ -204,8 +205,10 @@ pub(super) enum PoolEvictionTier {
 pub(super) struct SharedSnapshotBytePool {
     limit: usize,
     used_bytes: AtomicUsize,
+    rerank_cursor: AtomicUsize,
     bulk_cursor: AtomicUsize,
     meta_cursor: AtomicUsize,
+    rerank_trimmers: RwLock<Vec<PoolTrimmer>>,
     bulk_trimmers: RwLock<Vec<PoolTrimmer>>,
     meta_trimmers: RwLock<Vec<PoolTrimmer>>,
 }
@@ -215,8 +218,10 @@ impl SharedSnapshotBytePool {
         Arc::new(Self {
             limit,
             used_bytes: AtomicUsize::new(0),
+            rerank_cursor: AtomicUsize::new(0),
             bulk_cursor: AtomicUsize::new(0),
             meta_cursor: AtomicUsize::new(0),
+            rerank_trimmers: RwLock::new(Vec::new()),
             bulk_trimmers: RwLock::new(Vec::new()),
             meta_trimmers: RwLock::new(Vec::new()),
         })
@@ -261,6 +266,7 @@ impl SharedSnapshotBytePool {
 
     pub(super) fn register_trimmer(&self, tier: PoolEvictionTier, trimmer: PoolTrimmer) {
         match tier {
+            PoolEvictionTier::Rerank => self.rerank_trimmers.write().push(trimmer),
             PoolEvictionTier::Bulk => self.bulk_trimmers.write().push(trimmer),
             PoolEvictionTier::Metadata => self.meta_trimmers.write().push(trimmer),
         }
@@ -319,6 +325,9 @@ impl SharedSnapshotBytePool {
     pub(super) fn evict_to_make_room(&self, charge: usize) -> bool {
         if charge > self.limit {
             return false;
+        }
+        if self.trim_ring(&self.rerank_trimmers, &self.rerank_cursor, charge) {
+            return true;
         }
         if self.trim_ring(&self.bulk_trimmers, &self.bulk_cursor, charge) {
             return true;
@@ -1125,44 +1134,58 @@ pub(super) struct CachedCandidateBatch(pub(super) Arc<dyn ProtectedCandidateBatc
 
 const RERANK_KEY_INDEX_MIN_DOCS: usize = 16;
 
-/// Open-addressed `u32` hash index mapping document keys to indices in `CachedRerankPage::0`.
+static EMPTY_METADATA: std::sync::LazyLock<BTreeMap<String, serde_json::Value>> =
+    std::sync::LazyLock::new(BTreeMap::new);
+
+#[inline]
+fn slab_range(ends: &[u32], row: usize) -> std::ops::Range<usize> {
+    let start = if row == 0 { 0 } else { ends[row - 1] as usize };
+    let end = ends[row] as usize;
+    start..end
+}
+
+/// Open-addressed `u32` hash index mapping document keys to row indices in [`CachedRerankPage`].
 /// Capacity is a power of two at <= 50% load factor; `0` means empty and `1 + idx` encodes `idx`.
 pub(super) struct RerankKeyIndex {
-    buckets: Vec<u32>,
+    buckets: Box<[u32]>,
 }
 
 impl RerankKeyIndex {
-    fn build(docs: &[Arc<s3v_proto::VersionedDocument>]) -> Option<Self> {
-        if docs.len() < RERANK_KEY_INDEX_MIN_DOCS || docs.len() >= u32::MAX as usize {
+    fn build(len: usize, keys: &[u8], key_ends: &[u32]) -> Option<Self> {
+        if len < RERANK_KEY_INDEX_MIN_DOCS || len >= u32::MAX as usize {
             return None;
         }
-        let cap = docs
-            .len()
+        let cap = len
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)?;
         let mut buckets = vec![0_u32; cap];
         let mask = cap - 1;
-        for (idx, doc) in docs.iter().enumerate() {
-            let mut pos = (cache_key_hash(doc.document.key.as_str()) as usize) & mask;
+        for idx in 0..len {
+            let key_bytes = &keys[slab_range(key_ends, idx)];
+            let key_str = std::str::from_utf8(key_bytes).expect("valid UTF-8 rerank key");
+            let mut pos = (cache_key_hash(key_str) as usize) & mask;
             while buckets[pos] != 0 {
                 pos = (pos + 1) & mask;
             }
             buckets[pos] = (idx + 1) as u32;
         }
-        Some(Self { buckets })
+        Some(Self {
+            buckets: buckets.into_boxed_slice(),
+        })
     }
 
     #[inline]
-    fn lookup(&self, docs: &[Arc<s3v_proto::VersionedDocument>], key: &str) -> Option<usize> {
+    fn lookup(&self, keys: &[u8], key_ends: &[u32], key: &str) -> Option<usize> {
         let mask = self.buckets.len() - 1;
         let mut pos = (cache_key_hash(key) as usize) & mask;
+        let key_bytes = key.as_bytes();
         loop {
             let encoded = self.buckets[pos];
             if encoded == 0 {
                 return None;
             }
             let idx = (encoded - 1) as usize;
-            if docs[idx].document.key == key {
+            if &keys[slab_range(key_ends, idx)] == key_bytes {
                 return Some(idx);
             }
             pos = (pos + 1) & mask;
@@ -1177,115 +1200,376 @@ impl RerankKeyIndex {
     }
 }
 
-pub(super) struct CachedRerankMeta {
-    pub(super) inv_norms: Option<Vec<f64>>,
-    pub(super) prevalidated: bool,
+/// Slab-packed canonical rerank documents loaded into `compact_rerank_pages`.
+/// Uses an open-addressed `u32` hash index for pages with `>= 16` docs and binary search for smaller pages.
+pub(super) struct CachedRerankPage {
+    len: usize,
+    dim: usize,
+    keys: Box<[u8]>,
+    key_ends: Box<[u32]>,
+    sequences: Box<[u64]>,
+    vectors: Box<[f32]>,
+    vector_ends: Option<Box<[u32]>>,
+    metadata_json: Box<[u8]>,
+    metadata_ends: Box<[u32]>,
+    texts: Box<[u8]>,
+    text_ends: Box<[u32]>,
+    has_text: Option<Box<[u8]>>,
+    inv_norms: Option<Box<[f64]>>,
+    prevalidated: bool,
     pub(super) key_index: Option<RerankKeyIndex>,
 }
 
-/// Sorted vector of shared canonical rerank documents loaded into `compact_rerank_pages`.
-/// Uses an open-addressed `u32` hash index for pages with `>= 16` docs and binary search for smaller pages.
-pub(super) struct CachedRerankPage(
-    pub(super) Vec<Arc<s3v_proto::VersionedDocument>>,
-    pub(super) CachedRerankMeta,
-);
-
 impl CachedRerankPage {
-    #[cfg(test)]
-    fn unvalidated(docs: Vec<Arc<s3v_proto::VersionedDocument>>) -> Self {
-        let key_index = RerankKeyIndex::build(&docs);
-        Self(
-            docs,
-            CachedRerankMeta {
-                inv_norms: None,
-                prevalidated: false,
-                key_index,
-            },
-        )
-    }
-
-    fn validated(docs: Vec<Arc<s3v_proto::VersionedDocument>>, metric: s3v_proto::Metric) -> Self {
-        let inv_norms = (metric == s3v_proto::Metric::Cosine).then(|| {
-            docs.iter()
-                .map(|r| 1.0 / crate::vector_l2_norm(&r.document.vector))
-                .collect()
-        });
-        let key_index = RerankKeyIndex::build(&docs);
-        Self(
-            docs,
-            CachedRerankMeta {
+    fn from_docs(
+        docs: impl ExactSizeIterator<Item = s3v_proto::VersionedDocument>,
+        metric: Option<s3v_proto::Metric>,
+        prevalidated: bool,
+    ) -> Self {
+        let len = docs.len();
+        if len == 0 {
+            let inv_norms = (metric == Some(s3v_proto::Metric::Cosine)).then(Box::default);
+            return Self {
+                len: 0,
+                dim: 0,
+                keys: Box::default(),
+                key_ends: Box::default(),
+                sequences: Box::default(),
+                vectors: Box::default(),
+                vector_ends: None,
+                metadata_json: Box::default(),
+                metadata_ends: Box::default(),
+                texts: Box::default(),
+                text_ends: Box::default(),
+                has_text: None,
                 inv_norms,
-                prevalidated: true,
-                key_index,
-            },
-        )
+                prevalidated,
+                key_index: None,
+            };
+        }
+
+        let mut keys = Vec::new();
+        let mut key_ends = Vec::with_capacity(len);
+        let mut sequences = Vec::with_capacity(len);
+        let mut vectors = Vec::new();
+        let mut first_dim: Option<usize> = None;
+        let mut vector_ends: Option<Vec<u32>> = None;
+        let mut metadata_json = Vec::new();
+        let mut metadata_ends = Vec::new();
+        let mut any_metadata = false;
+        let mut texts = Vec::new();
+        let mut text_ends = Vec::new();
+        let mut has_text: Option<Vec<u8>> = None;
+        let compute_inv_norms = metric == Some(s3v_proto::Metric::Cosine);
+        let mut inv_norms = if compute_inv_norms {
+            Vec::with_capacity(len)
+        } else {
+            Vec::new()
+        };
+
+        for (row, doc) in docs.enumerate() {
+            keys.extend_from_slice(doc.document.key.as_bytes());
+            key_ends.push(u32::try_from(keys.len()).expect("rerank key slab fits u32"));
+            sequences.push(doc.sequence);
+
+            let doc_dim = doc.document.vector.len();
+            match first_dim {
+                None => {
+                    first_dim = Some(doc_dim);
+                    vectors.reserve(len.saturating_mul(doc_dim));
+                }
+                Some(expected_dim) if doc_dim != expected_dim && vector_ends.is_none() => {
+                    let mut ends = Vec::with_capacity(len);
+                    for prev in 1..=row {
+                        ends.push(
+                            u32::try_from(prev.saturating_mul(expected_dim))
+                                .expect("rerank vector slab fits u32"),
+                        );
+                    }
+                    vector_ends = Some(ends);
+                }
+                _ => {}
+            }
+            if compute_inv_norms {
+                inv_norms.push(1.0 / crate::vector_l2_norm(&doc.document.vector));
+            }
+            vectors.extend_from_slice(&doc.document.vector);
+            if let Some(ends) = vector_ends.as_mut() {
+                ends.push(u32::try_from(vectors.len()).expect("rerank vector slab fits u32"));
+            }
+
+            if !doc.document.metadata.is_empty() {
+                if !any_metadata {
+                    any_metadata = true;
+                    metadata_ends.reserve(len);
+                    metadata_ends.resize(row, 0);
+                }
+                serde_json::to_writer(&mut metadata_json, &doc.document.metadata)
+                    .expect("rerank metadata JSON serialization");
+            }
+            if any_metadata {
+                metadata_ends.push(
+                    u32::try_from(metadata_json.len()).expect("rerank metadata slab fits u32"),
+                );
+            }
+
+            if let Some(text) = doc.document.text.as_deref() {
+                if has_text.is_none() {
+                    text_ends.reserve(len);
+                    text_ends.resize(row, 0);
+                    has_text = Some(vec![0_u8; len.div_ceil(8)]);
+                }
+                if let Some(bitset) = has_text.as_mut() {
+                    bitset[row >> 3] |= 1_u8 << (row & 7);
+                }
+                texts.extend_from_slice(text.as_bytes());
+            }
+            if has_text.is_some() {
+                text_ends.push(u32::try_from(texts.len()).expect("rerank text slab fits u32"));
+            }
+        }
+
+        let dim = if vector_ends.is_some() {
+            0
+        } else {
+            first_dim.unwrap_or(0)
+        };
+        let keys = keys.into_boxed_slice();
+        let key_ends = key_ends.into_boxed_slice();
+        let key_index = RerankKeyIndex::build(len, &keys, &key_ends);
+        Self {
+            len,
+            dim,
+            keys,
+            key_ends,
+            sequences: sequences.into_boxed_slice(),
+            vectors: vectors.into_boxed_slice(),
+            vector_ends: vector_ends.map(Vec::into_boxed_slice),
+            metadata_json: metadata_json.into_boxed_slice(),
+            metadata_ends: metadata_ends.into_boxed_slice(),
+            texts: texts.into_boxed_slice(),
+            text_ends: text_ends.into_boxed_slice(),
+            has_text: has_text.map(Vec::into_boxed_slice),
+            inv_norms: compute_inv_norms.then(|| inv_norms.into_boxed_slice()),
+            prevalidated,
+            key_index,
+        }
     }
 
     #[cfg(test)]
     pub(super) fn from_sorted_vec(records: Vec<s3v_proto::VersionedDocument>) -> Self {
-        Self::unvalidated(records.into_iter().map(Arc::new).collect())
+        Self::from_docs(records.into_iter(), None, false)
     }
 
     #[cfg(test)]
     pub(super) fn from_records(records: Records) -> Self {
-        Self::unvalidated(records.into_values().map(Arc::new).collect())
+        Self::from_docs(records.into_values(), None, false)
     }
 
     pub(super) fn from_validated_sorted_vec(
         records: Vec<s3v_proto::VersionedDocument>,
         metric: s3v_proto::Metric,
     ) -> Self {
-        Self::validated(records.into_iter().map(Arc::new).collect(), metric)
+        Self::from_docs(records.into_iter(), Some(metric), true)
     }
 
     pub(super) fn from_validated_records(records: Records, metric: s3v_proto::Metric) -> Self {
-        Self::validated(records.into_values().map(Arc::new).collect(), metric)
+        Self::from_docs(records.into_values(), Some(metric), true)
     }
 
-    pub(super) fn get_with_inv_norm(
-        &self,
-        key: &str,
-    ) -> Option<(&Arc<s3v_proto::VersionedDocument>, Option<f64>, bool)> {
-        let idx = if let Some(key_index) = self.1.key_index.as_ref() {
-            key_index.lookup(&self.0, key)?
-        } else {
-            self.0
-                .binary_search_by(|record| record.document.key.as_str().cmp(key))
-                .ok()?
-        };
-        let inv_norm = self.1.inv_norms.as_ref().map(|norms| norms[idx]);
-        Some((&self.0[idx], inv_norm, self.1.prevalidated))
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
     }
 
     #[inline]
-    pub(super) fn get_with_inv_norm_hinted(
+    pub(super) fn prevalidated(&self) -> bool {
+        self.prevalidated
+    }
+
+    #[inline]
+    fn key_bytes_at(&self, row: usize) -> &[u8] {
+        &self.keys[slab_range(&self.key_ends, row)]
+    }
+
+    #[inline]
+    fn metadata_bytes_at(&self, row: usize) -> &[u8] {
+        if self.metadata_ends.is_empty() {
+            &[]
+        } else {
+            &self.metadata_json[slab_range(&self.metadata_ends, row)]
+        }
+    }
+
+    #[inline]
+    fn text_at(&self, row: usize) -> crate::Result<Option<&str>> {
+        let Some(has_text) = self.has_text.as_deref() else {
+            return Ok(None);
+        };
+        if (has_text[row >> 3] & (1_u8 << (row & 7))) == 0 {
+            return Ok(None);
+        }
+        let slice = &self.texts[slab_range(&self.text_ends, row)];
+        std::str::from_utf8(slice)
+            .map(Some)
+            .map_err(|_| crate::QueryError::Corrupt("corrupt cached rerank text".into()))
+    }
+
+    pub(super) fn lookup_row_by_key(&self, key: &str) -> Option<usize> {
+        if let Some(key_index) = self.key_index.as_ref() {
+            return key_index.lookup(&self.keys, &self.key_ends, key);
+        }
+        let key_bytes = key.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.key_bytes_at(mid).cmp(key_bytes) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn lookup_row(
         &self,
         key: &str,
         sequence: u64,
         row_hint: Option<u32>,
-    ) -> Option<(&Arc<s3v_proto::VersionedDocument>, Option<f64>, bool)> {
+    ) -> Option<usize> {
         if let Some(row) = row_hint
             && let Ok(idx) = usize::try_from(row)
-            && let Some(record) = self.0.get(idx)
-            && record.sequence == sequence
-            && record.document.key == key
+            && idx < self.len
+            && self.sequences[idx] == sequence
+            && self.key_bytes_at(idx) == key.as_bytes()
         {
-            let inv_norm = self.1.inv_norms.as_ref().map(|norms| norms[idx]);
-            return Some((record, inv_norm, self.1.prevalidated));
+            return Some(idx);
         }
-        self.get_with_inv_norm(key)
-            .filter(|(record, _, _)| record.sequence == sequence)
+        let idx = self.lookup_row_by_key(key)?;
+        (self.sequences[idx] == sequence).then_some(idx)
+    }
+
+    #[inline]
+    pub(super) fn key_at(&self, row: usize) -> &str {
+        std::str::from_utf8(self.key_bytes_at(row)).expect("valid UTF-8 rerank key")
+    }
+
+    #[inline]
+    pub(super) fn sequence_at(&self, row: usize) -> u64 {
+        self.sequences[row]
+    }
+
+    #[inline]
+    pub(super) fn vector_at(&self, row: usize) -> &[f32] {
+        debug_assert!(row < self.len);
+        if let Some(ends) = self.vector_ends.as_deref() {
+            &self.vectors[slab_range(ends, row)]
+        } else {
+            let start = row * self.dim;
+            &self.vectors[start..start + self.dim]
+        }
+    }
+
+    #[inline]
+    pub(super) fn inv_norm_at(&self, row: usize) -> Option<f64> {
+        self.inv_norms.as_deref().map(|norms| norms[row])
+    }
+
+    pub(super) fn matches_filter_at(
+        &self,
+        row: usize,
+        filter: &s3v_filter::Filter,
+    ) -> crate::Result<bool> {
+        let span = self.metadata_bytes_at(row);
+        if span.is_empty() {
+            return Ok(crate::matches(filter, &EMPTY_METADATA));
+        }
+        let metadata: BTreeMap<String, serde_json::Value> = serde_json::from_slice(span)
+            .map_err(|_| crate::QueryError::Corrupt("corrupt cached rerank metadata".into()))?;
+        Ok(crate::matches(filter, &metadata))
+    }
+
+    pub(super) fn materialize_document_at(
+        &self,
+        row: usize,
+    ) -> crate::Result<s3v_proto::VersionedDocument> {
+        let span = self.metadata_bytes_at(row);
+        let metadata: BTreeMap<String, serde_json::Value> = if span.is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_slice(span)
+                .map_err(|_| crate::QueryError::Corrupt("corrupt cached rerank metadata".into()))?
+        };
+        let text = self.text_at(row)?.map(str::to_owned);
+        Ok(s3v_proto::VersionedDocument {
+            sequence: self.sequences[row],
+            document: s3v_proto::Document {
+                key: self.key_at(row).to_owned(),
+                vector: self.vector_at(row).to_vec(),
+                metadata,
+                text,
+            },
+        })
     }
 
     pub(super) fn inv_norms_bytes(&self) -> usize {
-        self.1.inv_norms.as_ref().map_or(0, |norms| {
+        self.inv_norms.as_ref().map_or(0, |norms| {
             norms.len().saturating_mul(std::mem::size_of::<f64>())
         })
     }
 
     pub(super) fn meta_bytes(&self) -> usize {
         self.inv_norms_bytes()
-            .saturating_add(self.1.key_index.as_ref().map_or(0, RerankKeyIndex::bytes))
+            .saturating_add(self.key_index.as_ref().map_or(0, RerankKeyIndex::bytes))
+    }
+
+    pub(super) fn resident_bytes_estimate(&self) -> usize {
+        let total = std::mem::size_of::<Self>()
+            .saturating_add(self.keys.len())
+            .saturating_add(
+                self.key_ends
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.sequences
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(
+                self.vectors
+                    .len()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(self.vector_ends.as_ref().map_or(0, |ends| {
+                ends.len().saturating_mul(std::mem::size_of::<u32>())
+            }))
+            .saturating_add(self.metadata_json.len())
+            .saturating_add(
+                self.metadata_ends
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(self.texts.len())
+            .saturating_add(
+                self.text_ends
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(self.has_text.as_ref().map_or(0, |bits| bits.len()))
+            .saturating_add(self.meta_bytes());
+        total.max(1024)
+    }
+
+    #[cfg(test)]
+    pub(super) fn corrupt_metadata_json_for_test(&mut self, bytes: &[u8]) {
+        self.metadata_json = bytes.to_vec().into_boxed_slice();
+        let end = u32::try_from(bytes.len()).expect("corrupt test bytes fit u32");
+        self.metadata_ends = vec![end; self.len].into_boxed_slice();
     }
 }
 
@@ -2627,5 +2911,52 @@ mod tests {
         assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Freed(100));
         assert_eq!(cache.bytes(), 100);
         assert_eq!(pool.used_bytes(), 100);
+    }
+
+    #[test]
+    fn byte_pool_evicts_rerank_before_bulk_before_metadata() {
+        let pool = SharedSnapshotBytePool::new(120);
+        assert!(pool.try_reserve(120));
+
+        let order = Arc::new(ParkingMutex::new(Vec::new()));
+        let rerank_remaining = Arc::new(AtomicUsize::new(40));
+        let bulk_remaining = Arc::new(AtomicUsize::new(40));
+        let meta_remaining = Arc::new(AtomicUsize::new(40));
+
+        for (tier, name, rem_ref) in [
+            (PoolEvictionTier::Rerank, "rerank", &rerank_remaining),
+            (PoolEvictionTier::Bulk, "bulk", &bulk_remaining),
+            (PoolEvictionTier::Metadata, "metadata", &meta_remaining),
+        ] {
+            let order_c = Arc::clone(&order);
+            let rem_c = Arc::clone(rem_ref);
+            let pool_c = Arc::clone(&pool);
+            pool.register_trimmer(
+                tier,
+                Box::new(move |_| {
+                    let cur = rem_c.load(SeqCst);
+                    if cur == 0 {
+                        return TrimOutcome::Empty;
+                    }
+                    rem_c.store(0, SeqCst);
+                    order_c.lock().push(name);
+                    pool_c.release(cur);
+                    TrimOutcome::Freed(cur)
+                }),
+            );
+        }
+
+        // Requesting 30 bytes trims only Rerank.
+        assert!(pool.evict_to_make_room(30));
+        assert_eq!(*order.lock(), vec!["rerank"]);
+        assert_eq!(rerank_remaining.load(SeqCst), 0);
+        assert_eq!(bulk_remaining.load(SeqCst), 40);
+        assert_eq!(meta_remaining.load(SeqCst), 40);
+
+        // Requesting 110 bytes (with 80 currently used: 40 bulk + 40 metadata) trims Bulk then Metadata.
+        assert!(pool.evict_to_make_room(110));
+        assert_eq!(*order.lock(), vec!["rerank", "bulk", "metadata"]);
+        assert_eq!(bulk_remaining.load(SeqCst), 0);
+        assert_eq!(meta_remaining.load(SeqCst), 0);
     }
 }
