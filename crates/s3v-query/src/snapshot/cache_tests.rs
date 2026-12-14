@@ -2402,22 +2402,18 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
         Arc::new(UnitObserver),
         false,
     );
-    let canonical_budget = budget - (budget / 8) - (budget / 4);
-    assert_eq!(cache.compact_candidates.budget, canonical_budget / 4);
-    assert_eq!(cache.compact_rerank_pages.budget, canonical_budget * 5 / 16);
-    assert_eq!(
-        cache.hierarchical_l1_partitions.budget,
-        canonical_budget / 8
-    );
-    assert_eq!(cache.delta_overlays.budget, canonical_budget / 8);
+    assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
+    assert_eq!(cache.compact_rerank_pages.budget, budget * 3 / 4);
+    assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 2);
+    assert_eq!(cache.centroid_directories.budget, budget / 4);
+    assert_eq!(cache.delta_overlays.budget, budget / 4);
     assert!(
-        cache.compact_candidates.budget
-            + cache.compact_rerank_pages.budget
-            + cache.hierarchical_l1_partitions.budget
-            + cache.centroid_directories.budget
-            + cache.delta_overlays.budget
-            <= canonical_budget,
-        "all primary ANN sub-cache budgets including delta_overlays must fit within canonical_budget"
+        cache.compact_candidates.budget <= budget
+            && cache.compact_rerank_pages.budget <= budget
+            && cache.hierarchical_l1_partitions.budget <= budget
+            && cache.centroid_directories.budget <= budget
+            && cache.delta_overlays.budget <= budget,
+        "all elastic ANN sub-cache ceilings must fit within aggregate pool budget"
     );
 
     // Equal cap (8192 == 8192) disables per-tenant tracking, unlocking lockless shared_get.
@@ -4879,4 +4875,151 @@ fn cached_rerank_page_get_with_inv_norm_hinted_handles_hits_fallbacks_and_mismat
             }
         }
     }
+}
+
+struct ElasticPoolBatch;
+
+impl ProtectedCandidateBatch for ElasticPoolBatch {
+    fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_growth() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let budget = 64 * 1024usize;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_ckpt = |i: usize| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: "elastic-tenant".into(),
+                index: format!("idx-{i:03}"),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/{i}/manifest"),
+                    sha256: format!("{i:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    };
+    let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
+        checkpoint: make_ckpt(i),
+        object: ObjectRef {
+            key: format!("checkpoints/{i}/{kind}"),
+            sha256: format!("{i:064x}"),
+            bytes: 256,
+        },
+    };
+
+    // 1. Verify compact_candidates grows elastically beyond budget/2 (44 KiB > 32 KiB)
+    // when wal/replayed/filtered are idle, while resident_bytes stays <= budget.
+    for i in 0..11usize {
+        cache.compact_candidates.remember(
+            make_page_key(i, "cand-grow"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+        assert!(cache.resident_bytes() <= budget);
+    }
+    assert_eq!(cache.compact_candidates.bytes(), 44 * 1024);
+    assert!(cache.resident_bytes() == 44 * 1024 && cache.resident_bytes() <= budget);
+
+    // 2. Clear and populate Metadata tier (dirs + L1 partitions = 24 KiB) + Bulk tier
+    // (compact_candidates = 40 KiB) cleanly up to the exact 64 KiB aggregate budget.
+    let fresh = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    for i in 0..4usize {
+        let ckpt = make_ckpt(i);
+        let obj = ckpt.manifest.object.clone();
+        fresh.centroid_directories.remember(
+            ckpt.clone(),
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            2048,
+        );
+        fresh.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: ckpt,
+                l0: 0,
+            },
+            HierarchicalL1Partition::new(0, Vec::new(), None, false),
+            4096,
+        );
+    }
+    assert_eq!(fresh.centroid_directories.bytes(), 8 * 1024);
+    assert_eq!(fresh.hierarchical_l1_partitions.bytes(), 16 * 1024);
+
+    for i in 0..10usize {
+        fresh.compact_candidates.remember(
+            make_page_key(i, "bulk-cand"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+        assert!(fresh.resident_bytes() <= budget);
+    }
+    assert_eq!(fresh.resident_bytes(), budget);
+
+    // Inserting 24 KiB of Bulk compact_rerank_pages must evict Bulk compact_candidates first
+    // while keeping ALL Metadata entries (centroid_directories + hierarchical_l1_partitions).
+    for i in 0..6usize {
+        fresh.compact_rerank_pages.remember(
+            make_page_key(i, "bulk-rerank"),
+            crate::snapshot::CachedRerankPage::from_records(Records::new()),
+            4096,
+        );
+        assert!(fresh.resident_bytes() <= budget);
+    }
+    assert_eq!(
+        fresh.centroid_directories.bytes(),
+        8 * 1024,
+        "centroid_directories must survive Bulk-tier pressure"
+    );
+    assert_eq!(
+        fresh.hierarchical_l1_partitions.bytes(),
+        16 * 1024,
+        "hierarchical_l1_partitions must survive Bulk-tier pressure"
+    );
+    assert!(fresh.compact_candidates.bytes() < 40 * 1024);
+
+    // 3. Once a Bulk request needs more room than the entire Bulk ring holds (48 KiB fits
+    // compact_rerank_pages' 3/4 ceiling, leaving <= 16 KiB for Metadata), Bulk drains to 0
+    // and Metadata trims cleanly so aggregate resident_bytes <= budget always holds.
+    fresh.compact_rerank_pages.remember(
+        make_page_key(99, "bulk-rerank-large"),
+        crate::snapshot::CachedRerankPage::from_records(Records::new()),
+        48 * 1024,
+    );
+    assert!(fresh.resident_bytes() <= budget);
+    assert_eq!(fresh.compact_candidates.bytes(), 0);
+    assert!(
+        fresh.centroid_directories.bytes() + fresh.hierarchical_l1_partitions.bytes() < 24 * 1024,
+        "Metadata tier must trim cleanly once Bulk ring is exhausted"
+    );
 }

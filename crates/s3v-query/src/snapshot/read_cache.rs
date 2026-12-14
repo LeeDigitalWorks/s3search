@@ -187,12 +187,20 @@ impl EvictLock {
 
 type PoolTrimmer = Box<dyn Fn() -> usize + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolEvictionTier {
+    Bulk,
+    Metadata,
+}
+
 /// Process-local aggregate byte cap shared across all resident sub-caches of one `SnapshotCache`.
 pub(super) struct SharedSnapshotBytePool {
     limit: usize,
     used_bytes: AtomicUsize,
-    trim_cursor: AtomicUsize,
-    trimmers: RwLock<Vec<PoolTrimmer>>,
+    bulk_cursor: AtomicUsize,
+    meta_cursor: AtomicUsize,
+    bulk_trimmers: RwLock<Vec<PoolTrimmer>>,
+    meta_trimmers: RwLock<Vec<PoolTrimmer>>,
 }
 
 impl SharedSnapshotBytePool {
@@ -200,8 +208,10 @@ impl SharedSnapshotBytePool {
         Arc::new(Self {
             limit,
             used_bytes: AtomicUsize::new(0),
-            trim_cursor: AtomicUsize::new(0),
-            trimmers: RwLock::new(Vec::new()),
+            bulk_cursor: AtomicUsize::new(0),
+            meta_cursor: AtomicUsize::new(0),
+            bulk_trimmers: RwLock::new(Vec::new()),
+            meta_trimmers: RwLock::new(Vec::new()),
         })
     }
 
@@ -242,21 +252,26 @@ impl SharedSnapshotBytePool {
         }
     }
 
-    pub(super) fn register_trimmer(&self, trimmer: PoolTrimmer) {
-        self.trimmers.write().push(trimmer);
+    pub(super) fn register_trimmer(&self, tier: PoolEvictionTier, trimmer: PoolTrimmer) {
+        match tier {
+            PoolEvictionTier::Bulk => self.bulk_trimmers.write().push(trimmer),
+            PoolEvictionTier::Metadata => self.meta_trimmers.write().push(trimmer),
+        }
     }
 
-    pub(super) fn evict_to_make_room(&self, charge: usize) -> bool {
-        if charge > self.limit {
-            return false;
-        }
-        let trimmers = self.trimmers.read();
+    fn trim_ring(
+        &self,
+        ring: &RwLock<Vec<PoolTrimmer>>,
+        cursor: &AtomicUsize,
+        charge: usize,
+    ) -> bool {
+        let trimmers = ring.read();
         let len = trimmers.len();
         if len == 0 {
             return self.has_room(charge);
         }
         while !self.has_room(charge) {
-            let start = self.trim_cursor.fetch_add(1, Relaxed) % len;
+            let start = cursor.fetch_add(1, Relaxed) % len;
             let mut freed_in_pass = 0usize;
             for offset in 0..len {
                 let idx = (start + offset) % len;
@@ -270,6 +285,16 @@ impl SharedSnapshotBytePool {
             }
         }
         self.has_room(charge)
+    }
+
+    pub(super) fn evict_to_make_room(&self, charge: usize) -> bool {
+        if charge > self.limit {
+            return false;
+        }
+        if self.trim_ring(&self.bulk_trimmers, &self.bulk_cursor, charge) {
+            return true;
+        }
+        self.trim_ring(&self.meta_trimmers, &self.meta_cursor, charge)
     }
 }
 
@@ -1268,8 +1293,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
     }
 
-    pub(super) fn attach_byte_pool(&mut self, pool: Arc<SharedSnapshotBytePool>)
-    where
+    pub(super) fn attach_byte_pool(
+        &mut self,
+        pool: Arc<SharedSnapshotBytePool>,
+        tier: PoolEvictionTier,
+    ) where
         K: Send + Sync + 'static,
         V: Send + Sync + 'static,
     {
@@ -1281,47 +1309,50 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let lock_w = Arc::downgrade(&self.evict_lock);
         let tenant_w = Arc::downgrade(&self.track_tenant);
         let pool_w = Arc::downgrade(&pool);
-        pool.register_trimmer(Box::new(move || {
-            let (
-                Some(stripes),
-                Some(total_entries),
-                Some(total_bytes),
-                Some(access_clock),
-                Some(evict_lock),
-                Some(track_tenant),
-                Some(pool),
-            ) = (
-                stripes_w.upgrade(),
-                entries_w.upgrade(),
-                bytes_w.upgrade(),
-                clock_w.upgrade(),
-                lock_w.upgrade(),
-                tenant_w.upgrade(),
-                pool_w.upgrade(),
-            )
-            else {
-                return 0;
-            };
-            if total_entries.load(Acquire) == 0 {
-                return 0;
-            }
-            let Some(_evict) = evict_lock.try_acquire() else {
-                return 0;
-            };
-            let mut evicted = Vec::with_capacity(1);
-            let freed = evict_oldest_across_stripes_from_parts(
-                &stripes,
-                &total_entries,
-                &total_bytes,
-                &access_clock,
-                track_tenant.load(Acquire),
-                Some(&pool),
-                &mut evicted,
-            );
-            drop(_evict);
-            drop(evicted);
-            freed
-        }));
+        pool.register_trimmer(
+            tier,
+            Box::new(move || {
+                let (
+                    Some(stripes),
+                    Some(total_entries),
+                    Some(total_bytes),
+                    Some(access_clock),
+                    Some(evict_lock),
+                    Some(track_tenant),
+                    Some(pool),
+                ) = (
+                    stripes_w.upgrade(),
+                    entries_w.upgrade(),
+                    bytes_w.upgrade(),
+                    clock_w.upgrade(),
+                    lock_w.upgrade(),
+                    tenant_w.upgrade(),
+                    pool_w.upgrade(),
+                )
+                else {
+                    return 0;
+                };
+                if total_entries.load(Acquire) == 0 {
+                    return 0;
+                }
+                let Some(_evict) = evict_lock.try_acquire() else {
+                    return 0;
+                };
+                let mut evicted = Vec::with_capacity(1);
+                let freed = evict_oldest_across_stripes_from_parts(
+                    &stripes,
+                    &total_entries,
+                    &total_bytes,
+                    &access_clock,
+                    track_tenant.load(Acquire),
+                    Some(&pool),
+                    &mut evicted,
+                );
+                drop(_evict);
+                drop(evicted);
+                freed
+            }),
+        );
         self.byte_pool = Some(pool);
     }
 

@@ -123,15 +123,18 @@ impl ColumnarRerankIndexCache {
             byte_pool: Some(Arc::clone(pool)),
         }));
         let inner_w = Arc::downgrade(&inner);
-        pool.register_trimmer(Box::new(move || {
-            let Some(inner) = inner_w.upgrade() else {
-                return 0;
-            };
-            let Some(mut guard) = inner.try_lock() else {
-                return 0;
-            };
-            guard.pop_lru_one()
-        }));
+        pool.register_trimmer(
+            super::read_cache::PoolEvictionTier::Metadata,
+            Box::new(move || {
+                let Some(inner) = inner_w.upgrade() else {
+                    return 0;
+                };
+                let Some(mut guard) = inner.try_lock() else {
+                    return 0;
+                };
+                guard.pop_lru_one()
+            }),
+        );
         Self { inner }
     }
 
@@ -399,9 +402,12 @@ impl SnapshotCache {
         let replay_budget = if reuse_replay { budget / 4 } else { 0 };
         let filtered_budget = if reuse_replay { budget / 8 } else { budget / 4 };
         let canonical_budget = budget - wal_budget - replay_budget - filtered_budget;
-        let centroid_dir_budget = canonical_budget / 8;
-        let compact_rerank_budget = canonical_budget * 5 / 16;
-        let columnar_index_budget = canonical_budget / 16;
+        let centroid_dir_budget = budget / 4;
+        let compact_candidates_budget = budget * 3 / 4;
+        let compact_rerank_budget = budget * 3 / 4;
+        let hierarchical_l1_budget = budget / 2;
+        let delta_overlay_budget = budget / 4;
+        let columnar_index_budget = budget / 8;
         let filtered_entries =
             (filtered_budget / FILTERED_CACHE_BYTES_PER_ENTRY).clamp(1, MAX_FILTERED_CACHE_ENTRIES);
         let centroid_page_scratch = SharedCentroidPageScratchBudget::new(metrics.clone());
@@ -450,9 +456,9 @@ impl SnapshotCache {
         );
         let mut centroid_pages = ReadCache::new(wal_budget - 2 * (wal_budget / 16));
         let mut compact_candidates = ReadCache::with_capacity(
-            canonical_budget / 4,
+            compact_candidates_budget,
             scaled_cache_entries(
-                canonical_budget / 4,
+                compact_candidates_budget,
                 COMPACT_CACHE_BYTES_PER_ENTRY,
                 1024,
                 MAX_SCALED_CACHE_ENTRIES,
@@ -473,18 +479,18 @@ impl SnapshotCache {
             ColumnarRerankIndexCache::with_budget(0, &byte_pool)
         };
         let mut hierarchical_l1_partitions = ReadCache::with_capacity(
-            canonical_budget / 8,
+            hierarchical_l1_budget,
             scaled_cache_entries(
-                canonical_budget / 8,
+                hierarchical_l1_budget,
                 COMPACT_CACHE_BYTES_PER_ENTRY,
                 1024,
                 MAX_SCALED_CACHE_ENTRIES,
             ),
         );
         let mut delta_overlays = ReadCache::with_capacity(
-            canonical_budget / 8,
+            delta_overlay_budget,
             scaled_cache_entries(
-                canonical_budget / 8,
+                delta_overlay_budget,
                 COMPACT_CACHE_BYTES_PER_ENTRY,
                 1024,
                 MAX_SCALED_CACHE_ENTRIES,
@@ -492,22 +498,23 @@ impl SnapshotCache {
         );
         let mut filtered_pages = ReadCache::with_capacity(filtered_budget, filtered_entries);
         if attach_pool {
-            checkpoints.attach_byte_pool(Arc::clone(&byte_pool));
-            packed_manifests.attach_byte_pool(Arc::clone(&byte_pool));
-            packed_pages.attach_byte_pool(Arc::clone(&byte_pool));
-            packed_point_records.attach_byte_pool(Arc::clone(&byte_pool));
-            wal.attach_byte_pool(Arc::clone(&byte_pool));
+            use super::read_cache::PoolEvictionTier::{Bulk, Metadata};
+            checkpoints.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            packed_manifests.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            packed_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            packed_point_records.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            wal.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             if let Some(replayed_cache) = &mut replayed {
-                replayed_cache.attach_byte_pool(Arc::clone(&byte_pool));
+                replayed_cache.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             }
-            centroids.attach_byte_pool(Arc::clone(&byte_pool));
-            centroid_directories.attach_byte_pool(Arc::clone(&byte_pool));
-            centroid_pages.attach_byte_pool(Arc::clone(&byte_pool));
-            compact_candidates.attach_byte_pool(Arc::clone(&byte_pool));
-            compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool));
-            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool));
-            delta_overlays.attach_byte_pool(Arc::clone(&byte_pool));
-            filtered_pages.attach_byte_pool(Arc::clone(&byte_pool));
+            centroids.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            centroid_directories.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            centroid_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
         }
         Self {
             factory,
@@ -712,7 +719,10 @@ impl SnapshotCache {
             let mut summaries =
                 ReadCache::with_capacity(bytes, (bytes / 512).clamp(1, WAL_CACHE_MAX_ENTRIES));
             if self.configured_budget > 0 {
-                summaries.attach_byte_pool(Arc::clone(&self.byte_pool));
+                summaries.attach_byte_pool(
+                    Arc::clone(&self.byte_pool),
+                    super::read_cache::PoolEvictionTier::Bulk,
+                );
             }
             self.wal_key_summaries = Some(summaries);
             self.newest_first_keys = true;
@@ -778,7 +788,10 @@ impl SnapshotCache {
         let mut live_wal =
             ReadCache::with_capacity(bytes, (bytes / 1024).min(WAL_CACHE_MAX_ENTRIES));
         if self.configured_budget > 0 {
-            live_wal.attach_byte_pool(Arc::clone(&self.byte_pool));
+            live_wal.attach_byte_pool(
+                Arc::clone(&self.byte_pool),
+                super::read_cache::PoolEvictionTier::Bulk,
+            );
         }
         self.live_wal = Some(live_wal);
         self.apply_per_tenant_budget();
@@ -902,7 +915,10 @@ impl SnapshotCache {
         };
         let mut checkpoints = ReadCache::new(self.checkpoints.budget - reserved);
         if self.configured_budget > 0 {
-            checkpoints.attach_byte_pool(Arc::clone(&self.byte_pool));
+            checkpoints.attach_byte_pool(
+                Arc::clone(&self.byte_pool),
+                super::read_cache::PoolEvictionTier::Bulk,
+            );
         }
         self.checkpoints = checkpoints;
         self.cache_packed_pages = cache_pages;
