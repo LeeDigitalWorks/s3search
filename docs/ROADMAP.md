@@ -18,13 +18,19 @@
 
 - **Dual API & Agent Memory Listeners:** S3 Vectors compatible `s3search-api`, Native Hybrid Search & Agent Memory `s3search-native-api` ([OpenAPI spec](openapi/native-v1.yaml)), and the MCP adapter ([`s3search-mcp`](../integrations/s3search-mcp/README.md)).
 
-- **Hybrid Retrieval & Local Caching:** Format-16 tree manifests, 2-level hierarchical IVF, `RaBitQ` / `Int8` / `OneBit` quantization, Tantivy BM25 + RRF/linear fusion, and encrypted NVMe L2 S3-FIFO disk caching.
+- **Hybrid Retrieval & Local Caching:** Sharded tree manifests, 2-level hierarchical IVF, `RaBitQ` / `Int8` / `OneBit` quantization, Tantivy BM25 + RRF/linear fusion, and encrypted NVMe L2 S3-FIFO disk caching.
 
 - **Horizontal & Multi-Bucket Scale:** `K`-shard logical routing, per-tenant multi-bucket striping, linearizable strong-read coalescing, and decoupled Global Read Tree shard pruning.
 
 - **Composition & Shared-Ingress Overlays:** Public `RuntimeHooks` / `RuntimeBuilder` binary embedding plus `base`, `single-worker`, and [`shared-gateway`](../kubernetes/overlays/shared-gateway/kustomization.yaml) Kubernetes manifests.
 
 ## Planned `v1.x` OSS Milestones
+
+- **Columnar Rerank, Selective Range Reads & `ExRaBitQ` Integration:** Wire the `ExRaBitQ` (`2`-bit / `4`-bit) residual quantizer, `S3VR\x01` columnar metadata-free rerank codec, and chunk-authenticated `S3SE` byte-range decryption into live query execution with verified header caching, manifest-bound object digest validation, and end-to-end physical GET telemetry.
+
+- **Maintenance Durability, Fencing & Incremental Partitioning:** Resumable paginated orphan scanning with routing-tree artifact cleanup, predecessor-fenced `GlobalReadTree` CAS publication, localized immutable `L1` partition splits with delta routing updates, and persisted shard lexical statistics for accurate distributed BM25/hybrid scoring.
+
+- **Runtime & Query Execution Isolation:** Separate operational health/metrics executors from storage I/O and CPU search pools, optimize filter-selectivity planning, and add a binary vector query fast path to cut request JSON parsing overhead.
 
 - **Typed SDKs & AI Framework Integrations:** First-class Python, TypeScript, and Go SDKs alongside LangChain, LlamaIndex, and MCP agent-memory templates.
 
