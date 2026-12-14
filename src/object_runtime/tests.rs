@@ -99,13 +99,14 @@ fn production_raw_read_policy_is_explicit_shared_and_reported() {
 
 #[test]
 fn serving_policy_accepts_only_qualification_overrides() {
-    for value in [None, Some("ann_first")] {
-        assert_eq!(
-            filtered_query_route_from(value).unwrap(),
-            FilteredQueryRoute::AnnFirst
-        );
+    for (value, expected) in [
+        (None, FilteredQueryRoute::AnnFirst),
+        (Some("ann_first"), FilteredQueryRoute::AnnFirst),
+        (Some("planner"), FilteredQueryRoute::Planner),
+    ] {
+        assert_eq!(filtered_query_route_from(value).unwrap(), expected);
     }
-    for value in ["exact", "ann", "planner", "unknown"] {
+    for value in ["exact", "ann", "unknown"] {
         assert!(matches!(
             filtered_query_route_from(Some(value)),
             Err(Error::Invalid(_))

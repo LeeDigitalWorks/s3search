@@ -1257,6 +1257,12 @@ impl Catalog for ObjectCatalog {
                 let mut shard_record = index.record.clone();
                 shard_record.id = shard_id.clone();
                 shard_record.shard_ids.clear();
+                if shard_pos > 0 {
+                    // Retain full logical tags and filter metadata keys on the primary receipt only
+                    // so 1,024-shard secondary receipts cannot multiply them past the CAS byte cap.
+                    shard_record.tags.clear();
+                    shard_record.non_filterable_metadata_keys.clear();
+                }
                 if let Some(bucket_name) = index.record.shard_buckets.get(shard_pos) {
                     shard_record.shard_buckets = vec![bucket_name.clone()];
                 } else {
@@ -2883,5 +2889,98 @@ mod tests {
             .complete_index_retirement(tenant, &retired_idx.effective_shards()[0])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tagged_1024_shard_index_deletes_and_reopens_within_cas_ceiling() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "tagged1024", None).unwrap());
+        let pool_16: Vec<String> = (0..16).map(|i| format!("b-{i:02}")).collect();
+        let catalog = ObjectCatalog::new(backend.clone(), "tagged1024", None, metadata.clone())
+            .unwrap()
+            .with_bucket_pool(pool_16);
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let tenant = "tenant-tagged-1024";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+
+        let big_tags: BTreeMap<String, String> = (0..4)
+            .map(|i| (format!("tag-key-{i}"), "x".repeat(256)))
+            .collect();
+        let non_filterable: Vec<String> = (0..10)
+            .map(|i| format!("non_filterable_long_field_{i:02}"))
+            .collect();
+
+        catalog
+            .change(tenant, |state| {
+                let b = state.buckets.get_mut("bucket").unwrap();
+                let ids = ObjectCatalog::balanced_shard_ids(tenant, 1024);
+                let shard_buckets = ids
+                    .iter()
+                    .map(|sid| {
+                        format!(
+                            "b-{:02}",
+                            s3v_format::bucket_index_for_index(&sid.index, 16)
+                        )
+                    })
+                    .collect();
+                let record = IndexRecord {
+                    bucket: "bucket".into(),
+                    name: "tagged-idx".into(),
+                    id: ids[0].clone(),
+                    shard_ids: ids,
+                    shard_buckets,
+                    shard_routing: ShardRouting::HashTag,
+                    schema: schema.clone(),
+                    created_at_ms: 1,
+                    non_filterable_metadata_keys: non_filterable.clone(),
+                    tags: big_tags.clone(),
+                };
+                b.indexes.insert(
+                    "tagged-idx".into(),
+                    CatalogIndex {
+                        record,
+                        phase: IndexPhase::Active,
+                    },
+                );
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+
+        let rec = catalog
+            .get_index(tenant, "bucket", "tagged-idx")
+            .await
+            .unwrap();
+        for shard_id in rec.effective_shards() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+
+        catalog
+            .guarded_delete_index(tenant, "bucket", "tagged-idx", &rec.id)
+            .await
+            .unwrap();
+
+        let reopened = ObjectCatalog::new(backend, "tagged1024", None, metadata).unwrap();
+        let state = reopened.read(tenant).await.unwrap();
+        let bytes = serde_json::to_vec(&state).unwrap().len();
+        assert!(
+            bytes < s3v_proto::MAX_BATCH_BYTES - 16,
+            "deleted 1024 tagged index CAS size {bytes} exceeded limit"
+        );
+        assert_eq!(state.deleted_indexes.len(), 1024);
+        let primary = &state.deleted_indexes[&rec.id.index];
+        assert_eq!(primary.record.tags, big_tags);
+        assert_eq!(primary.record.non_filterable_metadata_keys, non_filterable);
+        for secondary_id in rec.effective_shards().iter().skip(1) {
+            let entry = &state.deleted_indexes[&secondary_id.index];
+            assert!(entry.secondary_shard);
+            assert!(entry.record.tags.is_empty());
+            assert!(entry.record.non_filterable_metadata_keys.is_empty());
+        }
     }
 }

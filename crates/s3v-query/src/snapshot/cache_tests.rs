@@ -5759,10 +5759,11 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
         })
         .collect();
     let pool = super::read_cache::SharedSnapshotBytePool::new(1024 * 1024);
+    let derived_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut page = CachedRerankPage::from_validated_sorted_vec(docs_mixed.clone(), Metric::Cosine);
     let base_charge = page.resident_bytes_estimate();
     assert!(pool.try_reserve(base_charge));
-    page.attach_derived_pool(Arc::clone(&pool), None);
+    page.attach_derived_pool(Arc::clone(&pool), Some(Arc::clone(&derived_counter)));
 
     let f_tier = s3v_filter::Filter::Eq {
         field: "tier".into(),
@@ -5791,14 +5792,42 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
     assert_eq!(page.is_derived_column_fallback("nested"), Some(true));
     let reserved_for_tier = page.derived_reserved_bytes();
     assert!(reserved_for_tier > 0);
+    assert_eq!(
+        derived_counter.load(std::sync::atomic::Ordering::Acquire),
+        reserved_for_tier
+    );
     assert_eq!(pool.used_bytes(), base_charge + reserved_for_tier);
     drop(page);
     pool.release(base_charge);
+    assert_eq!(
+        derived_counter.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "derived component counter must return to 0 on Drop"
+    );
     assert_eq!(
         pool.used_bytes(),
         0,
         "derived bytes must be released on Drop"
     );
+
+    // Pre-build pool exhaustion guard skips building/storing PoolDenied slots cleanly.
+    let full_pool = super::read_cache::SharedSnapshotBytePool::new(128);
+    assert!(full_pool.try_reserve(128));
+    let mut guarded_page =
+        CachedRerankPage::from_validated_sorted_vec(docs_mixed.clone(), Metric::Cosine);
+    let guarded_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    guarded_page.attach_derived_pool(Arc::clone(&full_pool), Some(Arc::clone(&guarded_counter)));
+    assert!(
+        !guarded_page
+            .matches_filter_at_with_derived(0, &f_tier, true)
+            .unwrap()
+    );
+    assert_eq!(guarded_page.is_derived_column_fallback("tier"), None);
+    assert_eq!(
+        guarded_counter.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    full_pool.release(128);
 
     // 2. High-cardinality > 1024 distinct strings on large page falls back cleanly.
     let docs_large: Vec<VersionedDocument> = (0..2200)

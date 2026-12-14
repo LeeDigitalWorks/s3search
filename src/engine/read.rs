@@ -646,13 +646,16 @@ impl Engine {
                 && filter.is_some()
                 && let Some(cache) = ann_cache
             {
-                let plan = query::snapshot::plan_filtered_query(
-                    blobs,
-                    id,
-                    &snapshot,
-                    cache,
-                    ann_request,
-                    observation.as_ref().map(|observation| observation.work()),
+                let plan = s3v_query::snapshot::with_hierarchical_l0_probes(
+                    self.hierarchical_l0_probes,
+                    query::snapshot::plan_filtered_query(
+                        blobs,
+                        id,
+                        &snapshot,
+                        cache,
+                        ann_request,
+                        observation.as_ref().map(|observation| observation.work()),
+                    ),
                 )
                 .await?;
                 if let Some(observation) = observation.as_mut() {

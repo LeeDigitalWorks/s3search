@@ -738,3 +738,115 @@ async fn shared_packed_manifest_warm_rechecks_current_root() {
     );
     assert!(reports.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn planner_scopes_configured_hierarchical_l0_probes() {
+    let backend = Arc::new(InMemory::new());
+    let id = IndexId {
+        tenant: "synthetic".into(),
+        index: "hier-l0-scope".into(),
+    };
+    let metadata = Arc::new(ObjectMetadata::new(backend.clone(), "hier-l0", None).unwrap());
+    let blobs = Arc::new(ObjectStoreBlob::new(backend));
+    let hier_options = s3v_index::HierarchicalTrainingOptions {
+        target_posting_bytes: 512,
+        l0_clusters: 4,
+        l1_per_l0: 4,
+        samples_per_centroid: 16,
+        seed: 42,
+        ..Default::default()
+    };
+    let writer_engine = Engine::new(metadata.clone(), blobs.clone())
+        .with_hierarchical_ivf(hier_options)
+        .unwrap()
+        .with_vector_only_checkpoints(true);
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: DIMENSION,
+        metric: Metric::Euclidean,
+    };
+    writer_engine
+        .create_index(&principal, &id, &schema)
+        .await
+        .unwrap();
+    let writer = writer_engine
+        .claim_writer(&principal, &id, "writer")
+        .await
+        .unwrap();
+    for start in (0..s3v_index::MIN_RECORDS).step_by(32) {
+        let mutations = (start..start + 32)
+            .map(|row| {
+                let mut doc = fixture_document(row, row % 4 == 0);
+                doc.vector[1] = (row % 8) as f32 * 5.0;
+                Mutation::Upsert { document: doc }
+            })
+            .collect();
+        writer_engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                &format!("hbatch-{start}"),
+                mutations,
+            )
+            .await
+            .unwrap();
+    }
+    writer_engine
+        .checkpoint(&principal, &id, &writer, 0)
+        .await
+        .unwrap();
+
+    let rare = filter("rare");
+    let mut estimates = Vec::new();
+    for l0_probes in [1usize, 3] {
+        let reports = Arc::new(Mutex::new(Vec::<FilteredQueryReport>::new()));
+        let capture = Arc::clone(&reports);
+        let metrics = Arc::new(Metrics::default());
+        metrics.set_filtered_query_observer(Some(Arc::new(move |report| {
+            capture.lock().unwrap().push(report);
+        })));
+        let reader = Engine::with_metrics(metadata.clone(), blobs.clone(), metrics)
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+            .with_hierarchical_l0_probes(l0_probes)
+            .unwrap()
+            .with_centroid_probes(16)
+            .with_filtered_query_route(FilteredQueryRoute::Planner);
+        // Warm the reader's hierarchical L1 partition cache via the initial query, then clear
+        // captured reports so the second query runs with warm L1 partition metadata in cache.
+        let _ = reader
+            .query_vector_documents(
+                &principal,
+                &id,
+                &ORIGIN,
+                5,
+                Some(&rare),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+        reports.lock().unwrap().clear();
+        let _ = reader
+            .query_vector_documents(
+                &principal,
+                &id,
+                &ORIGIN,
+                5,
+                Some(&rare),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+        let taken = reports.lock().unwrap();
+        assert_eq!(taken.len(), 1);
+        estimates.push(taken[0].ann_estimate.expect("hierarchical ann_estimate"));
+    }
+    assert!(
+        estimates[1].pages > estimates[0].pages,
+        "expected l0_probes=3 ann_estimate pages ({}) > l0_probes=1 ({})",
+        estimates[1].pages,
+        estimates[0].pages
+    );
+}

@@ -3074,7 +3074,10 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                                 )
                             };
                             if cache.configured_budget > 0 {
-                                page.attach_derived_pool(Arc::clone(&cache.byte_pool), None);
+                                page.attach_derived_pool(
+                                    Arc::clone(&cache.byte_pool),
+                                    Some(Arc::clone(&cache.derived_filter_bytes)),
+                                );
                             }
                             cache.metrics.observe_compact_page_read("rerank");
                             let charge = rerank_records_charge(&page);

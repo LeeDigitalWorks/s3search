@@ -963,7 +963,20 @@ fn merge_vector_hits(hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
     )
 }
 
-/// Stateless merged lexicographical pagination across all `K` shards using `after_key`.
+/// Stateless merged lexicographical pagination across all `K` shards using `after_key`,
+/// bounding retained memory per request to at most `max_results + 1` records.
+fn merge_shard_list_page(
+    merged: &mut Vec<VersionedDocument>,
+    page: Vec<VersionedDocument>,
+    max_results: usize,
+) {
+    let limit = max_results.saturating_add(1);
+    merged.extend(page);
+    merged.sort_by(|a, b| a.document.key.cmp(&b.document.key));
+    merged.dedup_by(|a, b| a.document.key == b.document.key);
+    merged.truncate(limit);
+}
+
 pub(super) async fn list_vectors_sharded(
     engine: &Engine,
     principal: &Principal,
@@ -991,12 +1004,10 @@ pub(super) async fn list_vectors_sharded(
     }))
     .buffer_unordered(shard_engine_op_fanout(engine));
 
-    let mut merged = Vec::new();
+    let mut merged = Vec::with_capacity(max_results.saturating_add(1));
     while let Some(page) = stream.try_next().await? {
-        merged.extend(page);
+        merge_shard_list_page(&mut merged, page, max_results);
     }
-    merged.sort_by(|a, b| a.document.key.cmp(&b.document.key));
-    merged.dedup_by(|a, b| a.document.key == b.document.key);
     let has_more = merged.len() > max_results;
     merged.truncate(max_results);
     Ok((merged, has_more))
@@ -2105,6 +2116,43 @@ mod tests {
         assert!(!rem_1024.contains(&1023));
         assert!(rem_1024.contains(&513));
         assert!(rem_1024.contains(&1022));
+    }
+
+    #[test]
+    fn merge_shard_list_page_stays_bounded_dedups_and_tracks_has_more() {
+        let doc = |key: &str, seq: u64| VersionedDocument {
+            document: crate::model::Document {
+                key: key.into(),
+                vector: vec![1.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+            sequence: seq,
+        };
+        let mut merged = Vec::with_capacity(4);
+        merge_shard_list_page(
+            &mut merged,
+            vec![doc("k-05", 1), doc("k-02", 2), doc("k-08", 3)],
+            3,
+        );
+        assert_eq!(merged.len(), 3);
+        // Interleaved and duplicate keys across subsequent pages must stay bounded at max_results + 1 = 4.
+        merge_shard_list_page(
+            &mut merged,
+            vec![doc("k-02", 9), doc("k-01", 4), doc("k-04", 5)],
+            3,
+        );
+        assert_eq!(merged.len(), 4);
+        let keys: Vec<&str> = merged.iter().map(|d| d.document.key.as_str()).collect();
+        assert_eq!(keys, vec!["k-01", "k-02", "k-04", "k-05"]);
+
+        merge_shard_list_page(&mut merged, vec![doc("k-03", 6), doc("k-00", 7)], 3);
+        assert_eq!(merged.len(), 4);
+        let has_more = merged.len() > 3;
+        merged.truncate(3);
+        assert!(has_more);
+        let final_keys: Vec<&str> = merged.iter().map(|d| d.document.key.as_str()).collect();
+        assert_eq!(final_keys, vec!["k-00", "k-01", "k-02"]);
     }
 
     #[test]

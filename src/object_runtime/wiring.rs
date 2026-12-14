@@ -450,8 +450,9 @@ pub(super) fn slot_protocol_from(setting: &str, value: Option<&str>) -> Result<(
 pub(super) fn filtered_query_route_from(value: Option<&str>) -> Result<FilteredQueryRoute> {
     match value {
         None | Some("ann_first") => Ok(FilteredQueryRoute::AnnFirst),
+        Some("planner") => Ok(FilteredQueryRoute::Planner),
         Some(_) => Err(Error::Invalid(
-            "S3SEARCH_FILTERED_QUERY_ROUTE overrides require a qualification image and a recognized route".into(),
+            "S3SEARCH_FILTERED_QUERY_ROUTE must be ann_first or planner".into(),
         )),
     }
 }

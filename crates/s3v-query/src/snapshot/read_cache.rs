@@ -2590,6 +2590,16 @@ impl CachedRerankPage {
             }
         }
 
+        let min_reserve = self.len().max(64);
+        if cache
+            .byte_pool
+            .as_ref()
+            .is_some_and(|pool| !pool.has_room(min_reserve))
+        {
+            drop(_build_guard);
+            return self.matches_filter_json_at(row, filter);
+        }
+
         let built = self.build_derived_column(field)?;
         let entry = match built {
             BuiltDerivedColumn::FallbackJson => DerivedColumnEntry::FallbackJson,

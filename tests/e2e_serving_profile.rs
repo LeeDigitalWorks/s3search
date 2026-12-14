@@ -2344,6 +2344,11 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
     let exh_1_clustered =
         &part1_exhaustive_results[find_result(&part1_exhaustive_results, "1% clustered")].1;
     assert!(
+        routed_100.mean_recall_at_10 >= 0.96,
+        "routed 100% broad recall@10 {:.3} fell below 0.96",
+        routed_100.mean_recall_at_10
+    );
+    assert!(
         routed_100.gets_per_query() * 2.5 < exh_100.gets_per_query(),
         "expected 100% broad routed GETs/q ({:.1}) to avoid expansion waves vs exhaustive ({:.1})",
         routed_100.gets_per_query(),
@@ -3412,6 +3417,17 @@ async fn e2e_filtered_768d_profile() {
     let routed_1_clustered = &routed_results[find_result(&routed_results, "1% clustered")].1;
     let routed_0 = &routed_results[find_result(&routed_results, "0%")].1;
 
+    assert!(
+        routed_100.mean_recall_at_10 >= 0.96,
+        "expected 768d 100% broad routed recall@10 ({:.3}) >= 0.96",
+        routed_100.mean_recall_at_10
+    );
+    assert!(
+        routed_100.mean_recall_at_10 + 0.02 >= exh_100.mean_recall_at_10,
+        "expected 768d 100% broad routed recall@10 ({:.3}) within 0.02 of exhaustive ({:.3})",
+        routed_100.mean_recall_at_10,
+        exh_100.mean_recall_at_10
+    );
     assert!(
         routed_100.gets_per_query() * 2.5 < exh_100.gets_per_query(),
         "expected 100% broad routed GETs/q ({:.1}) to avoid expansion waves vs exhaustive ({:.1})",

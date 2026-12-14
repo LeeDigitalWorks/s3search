@@ -456,6 +456,7 @@ impl SnapshotCache {
         let budget_bytes = self.configured_budget;
         let compact_candidates = self.compact_candidates.total_bytes_handle();
         let compact_rerank = self.compact_rerank_pages.total_bytes_handle();
+        let derived_filter_bytes = Arc::clone(&self.derived_filter_bytes);
         let centroid_directories = self.centroid_directories.total_bytes_handle();
         let packed_manifests = self.packed_manifests.total_bytes_handle();
         let hierarchical_l1 = self.hierarchical_l1_partitions.total_bytes_handle();
@@ -481,7 +482,9 @@ impl SnapshotCache {
             budget_bytes,
             total_bytes: pool.used_bytes(),
             compact_candidates_bytes: compact_candidates.load(Acquire),
-            compact_rerank_bytes: compact_rerank.load(Acquire),
+            compact_rerank_bytes: compact_rerank
+                .load(Acquire)
+                .saturating_add(derived_filter_bytes.load(Acquire)),
             centroid_directories_bytes: centroid_directories.load(Acquire),
             packed_manifests_bytes: packed_manifests.load(Acquire),
             hierarchical_l1_bytes: hierarchical_l1.load(Acquire),
@@ -662,6 +665,7 @@ impl SnapshotCache {
             compact_candidates,
             compact_candidate_loads: CoalescedLoads::default(),
             compact_rerank_pages,
+            derived_filter_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             compact_rerank_loads: CoalescedLoads::default(),
             compact_rerank_two_hit: parking_lot::Mutex::new(lru::LruCache::new(
                 NonZeroUsize::new(MAX_RERANK_TWO_HIT_ENTRIES)

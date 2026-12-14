@@ -159,6 +159,7 @@ pub struct SnapshotCache {
     compact_candidates: ReadCache<CheckpointPageKey, CachedCandidateBatch>,
     compact_candidate_loads: CoalescedLoads<CheckpointPageKey, CachedCandidateBatch>,
     compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
+    derived_filter_bytes: Arc<std::sync::atomic::AtomicUsize>,
     compact_rerank_loads: CoalescedLoads<CheckpointPageKey, CachedRerankPage>,
     compact_rerank_two_hit: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, ()>>,
     compact_wave_scratch: parking_lot::Mutex<Vec<compact_search::CompactWaveScratch>>,
