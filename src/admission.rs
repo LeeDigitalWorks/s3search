@@ -35,6 +35,8 @@ pub enum AdmissionError {
     CredentialRevoked,
     #[error("tenant concurrency exhausted")]
     TenantConcurrency,
+    #[error("credential concurrency exhausted")]
+    CredentialConcurrency,
     #[error("allocation refresh capacity exhausted")]
     RefreshBusy,
     #[error("invalid allocation lease")]
@@ -89,11 +91,13 @@ struct State {
     refreshes: usize,
     cursor: usize,
     sequence: u64,
+    per_credential_foreground_concurrency: Option<u32>,
 }
 struct Tenant {
     policy: Option<EffectivePolicy>,
     classes: [Class; 5],
     active: [u32; 5],
+    active_by_credential: BTreeMap<String, u32>,
 }
 struct Class {
     lease: Option<LocalLease>,
@@ -130,6 +134,7 @@ pub struct AdmissionPermit {
     inner: Arc<Inner>,
     tenant: String,
     budget: BudgetClass,
+    credential: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionSnapshot {
@@ -183,6 +188,7 @@ impl LocalAdmission {
                     policy: None,
                     classes: std::array::from_fn(|_| Class::new()),
                     active: [0; 5],
+                    active_by_credential: BTreeMap::new(),
                 },
             );
         }
@@ -197,9 +203,25 @@ impl LocalAdmission {
                     refreshes: 0,
                     cursor: 0,
                     sequence: 0,
+                    per_credential_foreground_concurrency: None,
                 }),
             }),
         })
+    }
+    /// Cap concurrent active foreground requests per credential key inside each tenant while
+    /// keeping `BudgetClass::Maintenance` completely isolated.
+    pub fn with_per_credential_concurrency(self, limit: u32) -> AdmissionResult<Self> {
+        if limit == 0 {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| AdmissionError::StateUnavailable)?;
+        state.per_credential_foreground_concurrency = Some(limit);
+        drop(state);
+        Ok(self)
     }
     pub fn cell(&self) -> &str {
         &self.inner.config.cell
@@ -231,6 +253,7 @@ impl LocalAdmission {
             return Err(AdmissionError::InvalidInput);
         }
         let (mut state, now) = self.locked()?;
+        let cred_ceiling = state.per_credential_foreground_concurrency;
         let tenant_state = state
             .tenants
             .get_mut(tenant)
@@ -279,6 +302,18 @@ impl LocalAdmission {
         if active >= ceiling.min(lease.wire.concurrency) {
             return Err(AdmissionError::TenantConcurrency);
         }
+        if budget != BudgetClass::Maintenance
+            && let (Some(cred_limit), Some(cred)) = (cred_ceiling, credential)
+        {
+            let cred_active = tenant_state
+                .active_by_credential
+                .get(cred)
+                .copied()
+                .unwrap_or(0);
+            if cred_active >= cred_limit {
+                return Err(AdmissionError::CredentialConcurrency);
+            }
+        }
         let limit = &lease.wire.policy.limits.budgets[budget.index()];
         let elapsed = now.saturating_sub(lease.refill_at).as_nanos();
         lease.bucket = lease
@@ -295,10 +330,22 @@ impl LocalAdmission {
         lease.bucket -= required;
         lease.remaining -= weight;
         tenant_state.active[budget.index()] += 1;
+        let tracked_cred = (budget != BudgetClass::Maintenance)
+            .then_some(credential)
+            .flatten()
+            .map(str::to_owned);
+        if let Some(ref cred) = tracked_cred {
+            tenant_state
+                .active_by_credential
+                .entry(cred.clone())
+                .and_modify(|count| *count += 1)
+                .or_insert(1);
+        }
         Ok(AdmissionPermit {
             inner: self.inner.clone(),
             tenant: tenant.into(),
             budget,
+            credential: tracked_cred,
         })
     }
     /// Candidates only; beginning refresh performs the bounded single-flight claim.
@@ -616,6 +663,14 @@ impl Drop for AdmissionPermit {
         {
             tenant.active[self.budget.index()] =
                 tenant.active[self.budget.index()].saturating_sub(1);
+            if let Some(cred) = &self.credential
+                && let Some(count) = tenant.active_by_credential.get_mut(cred)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    tenant.active_by_credential.remove(cred);
+                }
+            }
         }
     }
 }
@@ -672,5 +727,127 @@ mod retry_tests {
             .begin_refresh("tenant", BudgetClass::Query)
             .unwrap();
         assert_eq!(next.allocation_id(), id);
+    }
+
+    #[test]
+    fn per_credential_concurrency_fairness_drop_release_and_maintenance_isolation() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 2,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock,
+        )
+        .unwrap();
+        assert!(matches!(
+            LocalAdmission::new(
+                AdmissionConfig {
+                    cell: "fixture".into(),
+                    process: uuid::Uuid::new_v4().to_string(),
+                    tenants: vec!["tenant".into()],
+                    tenant_foreground_concurrency: 4,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 2,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(Clock::default()),
+            )
+            .unwrap()
+            .with_per_credential_concurrency(0),
+            Err(AdmissionError::InvalidInput)
+        ));
+        let admission = admission.with_per_credential_concurrency(2).unwrap();
+
+        let install = |class: BudgetClass, concurrency: u32, revoked: Vec<String>| {
+            let mut limits = Limits::development();
+            limits.max_concurrency = 4;
+            let attempt = admission.begin_refresh("tenant", class).unwrap();
+            let lease = AllocationLease {
+                allocation_id: attempt.allocation_id().into(),
+                tenant: "tenant".into(),
+                cell: admission.cell().into(),
+                process: admission.process().into(),
+                budget: class,
+                epoch: 1,
+                policy_revision: 1,
+                issued_at_ms: 60_000,
+                expires_at_ms: 90_000,
+                window: 1,
+                units: 64,
+                concurrency,
+                policy: EffectivePolicy {
+                    tenant: "tenant".into(),
+                    revision: 1,
+                    tier: TierRef {
+                        tenant: None,
+                        id: "pro".into(),
+                        version: 1,
+                    },
+                    status: TenantStatus::Active,
+                    limits,
+                    revoked_access_keys: revoked,
+                    effective_by_ms: 30_000,
+                },
+            };
+            admission.install(&attempt, lease).unwrap();
+        };
+        install(BudgetClass::Query, 4, vec!["REVOKED_KEY".into()]);
+        install(BudgetClass::Maintenance, 1, vec!["REVOKED_KEY".into()]);
+
+        // Busy credential hits per-credential cap (2) while quiet credential on the same tenant succeeds.
+        let p1 = admission
+            .admit("tenant", Some("CRED_BUSY"), BudgetClass::Query, 1)
+            .unwrap();
+        let p2 = admission
+            .admit("tenant", Some("CRED_BUSY"), BudgetClass::Query, 1)
+            .unwrap();
+        assert_eq!(
+            admission
+                .admit("tenant", Some("CRED_BUSY"), BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::CredentialConcurrency)
+        );
+        let q1 = admission
+            .admit("tenant", Some("CRED_QUIET"), BudgetClass::Query, 1)
+            .unwrap();
+        let q2 = admission
+            .admit("tenant", Some("CRED_QUIET"), BudgetClass::Query, 1)
+            .unwrap();
+        // Whole-tenant foreground concurrency is now 4/4, yet Maintenance remains completely isolated.
+        assert_eq!(
+            admission
+                .admit("tenant", Some("CRED_THIRD"), BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let _maint = admission
+            .admit("tenant", Some("CRED_BUSY"), BudgetClass::Maintenance, 1)
+            .unwrap();
+
+        // Revoked key fails closed.
+        assert_eq!(
+            admission
+                .admit("tenant", Some("REVOKED_KEY"), BudgetClass::Maintenance, 1)
+                .err(),
+            Some(AdmissionError::CredentialRevoked)
+        );
+
+        // Dropping permits releases both tenant and per-credential slots immediately.
+        drop(p1);
+        drop(q1);
+        let p3 = admission
+            .admit("tenant", Some("CRED_BUSY"), BudgetClass::Query, 1)
+            .unwrap();
+        drop((p2, p3, q2));
+        let snap = admission.snapshot().unwrap();
+        assert_eq!(snap.active_requests, 1); // only _maint active
     }
 }

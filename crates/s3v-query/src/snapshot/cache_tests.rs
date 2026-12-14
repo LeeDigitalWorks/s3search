@@ -2416,7 +2416,7 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
     );
     assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
     assert_eq!(cache.compact_rerank_pages.budget, budget / 2);
-    assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 2);
+    assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 3);
     assert_eq!(cache.centroid_directories.budget, budget / 2);
     assert_eq!(cache.delta_overlays.budget, budget / 4);
     assert!(
@@ -5124,10 +5124,13 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
         48 * 1024,
     );
     assert!(fresh.resident_bytes() <= budget);
-    assert_eq!(fresh.checkpoints.bytes(), 0);
+    assert!(
+        fresh.checkpoints.bytes() + fresh.hierarchical_l1_partitions.bytes() <= 16 * 1024,
+        "Bulk tier must trim down to preserve Metadata and Rerank headroom"
+    );
     assert!(
         fresh.centroid_directories.bytes() + fresh.hierarchical_l1_partitions.bytes() < 24 * 1024,
-        "Metadata tier must trim cleanly once Bulk ring is exhausted"
+        "Aggregate directory + L1 footprint must contract cleanly under heavy Bulk pressure"
     );
 }
 
@@ -5208,7 +5211,8 @@ fn snapshot_cache_byte_pool_evicts_rerank_before_bulk_before_metadata() {
     assert_eq!(cache.compact_rerank_pages.bytes(), 24 * 1024);
     assert_eq!(cache.resident_bytes(), budget);
 
-    // 1. Pressure from Bulk (16 KiB) must drain Rerank first without touching Bulk or Metadata.
+    // 1. Pressure from Bulk (16 KiB) trims Rerank surplus (24 KiB -> 16 KiB = budget / 4 floor)
+    // and then trims cold Bulk entries (keeping Bulk at 32 KiB) while protecting Rerank floor and Metadata.
     for i in 10..14usize {
         cache.compact_candidates.remember(
             make_page_key(i, "bulk-cand-pressure"),
@@ -5217,12 +5221,12 @@ fn snapshot_cache_byte_pool_evicts_rerank_before_bulk_before_metadata() {
         );
         assert!(cache.resident_bytes() <= budget);
     }
-    assert_eq!(cache.compact_rerank_pages.bytes(), 8 * 1024);
-    assert_eq!(cache.compact_candidates.bytes(), 40 * 1024);
+    assert_eq!(cache.compact_rerank_pages.bytes(), budget / 4);
+    assert_eq!(cache.compact_candidates.bytes(), 32 * 1024);
     assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
 
-    // 2. Further Bulk pressure (16 KiB) finishes draining Rerank (8 KiB -> 0), then trims Bulk
-    // while Metadata (16 KiB) remains untouched.
+    // 2. Further Bulk pressure (16 KiB) keeps Rerank protected at budget / 4 (16 KiB)
+    // and Metadata untouched at 16 KiB while churning within Bulk's 32 KiB share.
     for i in 20..24usize {
         cache.compact_candidates.remember(
             make_page_key(i, "bulk-cand-pressure-2"),
@@ -5231,6 +5235,18 @@ fn snapshot_cache_byte_pool_evicts_rerank_before_bulk_before_metadata() {
         );
         assert!(cache.resident_bytes() <= budget);
     }
+    assert_eq!(cache.compact_rerank_pages.bytes(), budget / 4);
+    assert_eq!(cache.compact_candidates.bytes(), 32 * 1024);
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
+
+    // 3. Only when a single Bulk entry (48 KiB) exceeds budget - Metadata - rerank_floor
+    // does Rerank yield below floor so aggregate resident_bytes <= budget always holds.
+    cache.compact_candidates.remember(
+        make_page_key(99, "bulk-cand-oversized"),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        48 * 1024,
+    );
+    assert!(cache.resident_bytes() <= budget);
     assert_eq!(cache.compact_rerank_pages.bytes(), 0);
     assert_eq!(cache.compact_candidates.bytes(), 48 * 1024);
     assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
@@ -5762,7 +5778,7 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
     let derived_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut page = CachedRerankPage::from_validated_sorted_vec(docs_mixed.clone(), Metric::Cosine);
     let base_charge = page.resident_bytes_estimate();
-    assert!(pool.try_reserve(base_charge));
+    assert!(pool.try_reserve(super::read_cache::PoolEvictionTier::Rerank, base_charge));
     page.attach_derived_pool(Arc::clone(&pool), Some(Arc::clone(&derived_counter)));
 
     let f_tier = s3v_filter::Filter::Eq {
@@ -5798,7 +5814,7 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
     );
     assert_eq!(pool.used_bytes(), base_charge + reserved_for_tier);
     drop(page);
-    pool.release(base_charge);
+    pool.release(super::read_cache::PoolEvictionTier::Rerank, base_charge);
     assert_eq!(
         derived_counter.load(std::sync::atomic::Ordering::Acquire),
         0,
@@ -5812,7 +5828,7 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
 
     // Pre-build pool exhaustion guard skips building/storing PoolDenied slots cleanly.
     let full_pool = super::read_cache::SharedSnapshotBytePool::new(128);
-    assert!(full_pool.try_reserve(128));
+    assert!(full_pool.try_reserve(super::read_cache::PoolEvictionTier::Bulk, 128));
     let mut guarded_page =
         CachedRerankPage::from_validated_sorted_vec(docs_mixed.clone(), Metric::Cosine);
     let guarded_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5827,7 +5843,7 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
         guarded_counter.load(std::sync::atomic::Ordering::Acquire),
         0
     );
-    full_pool.release(128);
+    full_pool.release(super::read_cache::PoolEvictionTier::Bulk, 128);
 
     // 2. High-cardinality > 1024 distinct strings on large page falls back cleanly.
     let docs_large: Vec<VersionedDocument> = (0..2200)
@@ -5864,7 +5880,10 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
         CachedRerankPage::from_validated_sorted_vec(tight_docs.clone(), Metric::Cosine);
     let tight_base = tight_page.resident_bytes_estimate();
     let tight_pool = super::read_cache::SharedSnapshotBytePool::new(tight_base + 4096);
-    assert!(tight_pool.try_reserve(tight_base + 4064));
+    assert!(tight_pool.try_reserve(
+        super::read_cache::PoolEvictionTier::Rerank,
+        tight_base + 4064
+    ));
     tight_page.attach_derived_pool(Arc::clone(&tight_pool), None);
     for (row, doc) in tight_docs.iter().enumerate() {
         let expected = s3v_filter::matches(&f_tier, &doc.document.metadata);
@@ -5878,7 +5897,7 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
     assert_eq!(tight_page.derived_reserved_bytes(), 0);
     assert!(tight_pool.used_bytes() <= tight_pool.limit());
     // Free external headroom and verify the same page recovers and caches the column.
-    tight_pool.release(4064);
+    tight_pool.release(super::read_cache::PoolEvictionTier::Rerank, 4064);
     assert_eq!(
         tight_page
             .matches_filter_at_with_derived(0, &f_tier, true)
@@ -5887,7 +5906,7 @@ fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhausti
     );
     assert!(tight_page.derived_reserved_bytes() > 0);
     drop(tight_page);
-    tight_pool.release(tight_base);
+    tight_pool.release(super::read_cache::PoolEvictionTier::Rerank, tight_base);
     assert_eq!(tight_pool.used_bytes(), 0);
 
     // 4. Corrupt JSON fails closed on Path B as well.
@@ -5925,4 +5944,143 @@ async fn derived_filter_columns_task_local_scopes_without_mutating_default() {
     })
     .await;
     assert!(super::compact_search::derived_filter_columns_enabled());
+}
+
+#[test]
+fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst() {
+    use s3v_proto::{Metric, VersionedDocument, model::FORMAT_VERSION};
+
+    let budget = 256 * 1024;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        false,
+    );
+    let id = IndexId {
+        tenant: "t-burst".into(),
+        index: "idx-burst".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let manifest = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 100,
+        object: ObjectRef {
+            key: "checkpoints/burst/manifest".into(),
+            sha256: "a".repeat(64),
+            bytes: 128,
+        },
+    };
+    let ckpt = CheckpointKey::new(id, schema, manifest);
+
+    let make_rerank_page = |i: usize| {
+        CachedRerankPage::from_validated_sorted_vec(
+            vec![VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: s3v_proto::Document {
+                    key: format!("doc-{i:04}"),
+                    vector: vec![1.0; 8],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            }],
+            Metric::Cosine,
+        )
+    };
+
+    // 1. Warm Rerank to ~50% of aggregate pool (128 KiB of 256 KiB).
+    let entry_charge = 8 * 1024;
+    for i in 0..16 {
+        let key = CheckpointPageKey {
+            checkpoint: ckpt.clone(),
+            object: ObjectRef {
+                key: format!("rerank/hot-{i}"),
+                sha256: format!("{i:064x}"),
+                bytes: entry_charge as u64,
+            },
+        };
+        cache
+            .compact_rerank_pages
+            .remember(key, make_rerank_page(i), entry_charge);
+    }
+    let rerank_warm_bytes = cache.compact_rerank_pages.bytes();
+    assert_eq!(rerank_warm_bytes, 128 * 1024);
+
+    // 2. Flood Hierarchical L1 + Compact Candidates (Bulk tier) past pool limit.
+    let l1_budget = cache.hierarchical_l1_partitions.budget;
+    assert_eq!(l1_budget, budget / 3);
+    for i in 0..24 {
+        let pk = HierarchicalPartitionKey {
+            checkpoint: ckpt.clone(),
+            l0: i,
+        };
+        let part = super::HierarchicalL1Partition::new(i, Vec::new(), None, false);
+        cache
+            .hierarchical_l1_partitions
+            .remember(pk, part, entry_charge);
+    }
+    for i in 0..16 {
+        let pk = CheckpointPageKey {
+            checkpoint: ckpt.clone(),
+            object: ObjectRef {
+                key: format!("cand/flood-{i}"),
+                sha256: format!("{:064x}", 100 + i),
+                bytes: entry_charge as u64,
+            },
+        };
+        cache.centroid_pages.remember(
+            pk,
+            super::CentroidPageData::from_records(Vec::new(), 64),
+            entry_charge,
+        );
+    }
+
+    // Rerank floor (>= budget / 4 = 64 KiB) must be protected and pool total must never exceed budget.
+    let stats_during = cache.stats();
+    assert!(
+        stats_during.total_bytes <= stats_during.budget_bytes,
+        "pool exceeded limit: {:?}",
+        stats_during
+    );
+    assert!(
+        stats_during.compact_rerank_bytes >= budget / 4,
+        "rerank dropped below floor during filtered/bulk burst: {} < {}",
+        stats_during.compact_rerank_bytes,
+        budget / 4
+    );
+
+    // 3. Simulate draining Rerank below floor externally, then resume Rerank inserts post-burst:
+    //    Rerank must reclaim room from Bulk and climb back above `budget / 4` cleanly.
+    cache.compact_rerank_pages.trim_to_locked(entry_charge * 2);
+    assert!(cache.compact_rerank_pages.bytes() <= entry_charge * 2);
+    for i in 100..112 {
+        let key = CheckpointPageKey {
+            checkpoint: ckpt.clone(),
+            object: ObjectRef {
+                key: format!("rerank/recover-{i}"),
+                sha256: format!("{i:064x}"),
+                bytes: entry_charge as u64,
+            },
+        };
+        cache
+            .compact_rerank_pages
+            .remember(key, make_rerank_page(i), entry_charge);
+    }
+    let stats_after = cache.stats();
+    assert!(
+        stats_after.total_bytes <= stats_after.budget_bytes,
+        "pool exceeded limit post-burst: {:?}",
+        stats_after
+    );
+    assert!(
+        stats_after.compact_rerank_bytes >= budget / 4,
+        "rerank failed to recover above floor post-burst (stayed cannibalized): {} < {}",
+        stats_after.compact_rerank_bytes,
+        budget / 4
+    );
 }

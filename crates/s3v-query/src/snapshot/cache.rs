@@ -60,7 +60,7 @@ impl ColumnarRerankIndexCacheInner {
         self.bytes_atomic
             .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
-            pool.release(charge);
+            pool.release(super::read_cache::PoolEvictionTier::Metadata, charge);
         }
         true
     }
@@ -73,7 +73,7 @@ impl ColumnarRerankIndexCacheInner {
         self.bytes_atomic
             .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
-            pool.release(charge);
+            pool.release(super::read_cache::PoolEvictionTier::Metadata, charge);
         }
         charge
     }
@@ -202,7 +202,7 @@ impl ColumnarRerankIndexCache {
                 return;
             }
             if !pool.has_room(charge) {
-                pool.evict_to_make_room(charge);
+                pool.evict_to_make_room(charge, super::read_cache::PoolEvictionTier::Metadata);
             }
         }
         let mut guard = self.inner.lock();
@@ -217,10 +217,10 @@ impl ColumnarRerankIndexCache {
             }
         }
         if let Some(pool) = &pool
-            && !pool.try_reserve(charge)
+            && !pool.try_reserve(super::read_cache::PoolEvictionTier::Metadata, charge)
         {
             drop(guard);
-            if !pool.evict_to_make_room(charge) {
+            if !pool.evict_to_make_room(charge, super::read_cache::PoolEvictionTier::Metadata) {
                 return;
             }
             guard = self.inner.lock();
@@ -234,7 +234,7 @@ impl ColumnarRerankIndexCache {
                     return;
                 }
             }
-            if !pool.try_reserve(charge) {
+            if !pool.try_reserve(super::read_cache::PoolEvictionTier::Metadata, charge) {
                 return;
             }
         }
@@ -243,7 +243,7 @@ impl ColumnarRerankIndexCache {
         if let Some((_, (_, old_charge))) = evicted {
             guard.bytes -= old_charge;
             if let Some(pool) = &guard.byte_pool {
-                pool.release(old_charge);
+                pool.release(super::read_cache::PoolEvictionTier::Metadata, old_charge);
             }
         }
         guard
@@ -262,7 +262,7 @@ impl ColumnarRerankIndexCache {
         if freed > 0
             && let Some(pool) = &guard.byte_pool
         {
-            pool.release(freed);
+            pool.release(super::read_cache::PoolEvictionTier::Metadata, freed);
         }
     }
 
@@ -519,20 +519,19 @@ impl SnapshotCache {
         let centroid_dir_budget = budget / 2;
         let compact_candidates_budget = budget * 3 / 4;
         let compact_rerank_budget = budget / 2;
-        let hierarchical_l1_budget = budget / 2;
+        let hierarchical_l1_budget = budget / 3;
         let delta_overlay_budget = budget / 4;
         let columnar_index_budget = budget / 8;
-        let filtered_entries =
-            (filtered_budget / FILTERED_CACHE_BYTES_PER_ENTRY).clamp(1, MAX_FILTERED_CACHE_ENTRIES);
+        let packed_manifest_budget = (budget / 8).max(canonical_budget / 16);
         let centroid_page_scratch = SharedCentroidPageScratchBudget::new(metrics.clone());
         let decoded_centroid_pages = SharedDecodedCentroidPageBudget::new(metrics.clone());
         let byte_pool = super::read_cache::SharedSnapshotBytePool::new(budget);
         let attach_pool = budget > 0;
         let mut checkpoints = ReadCache::new(canonical_budget);
         let mut packed_manifests = ReadCache::with_capacity(
-            canonical_budget / 16,
+            packed_manifest_budget,
             scaled_cache_entries(
-                canonical_budget / 16,
+                packed_manifest_budget,
                 COMPACT_CACHE_BYTES_PER_ENTRY,
                 512,
                 MAX_DIRECTORY_CACHE_ENTRIES,
@@ -610,6 +609,8 @@ impl SnapshotCache {
                 MAX_SCALED_CACHE_ENTRIES,
             ),
         );
+        let filtered_entries =
+            (filtered_budget / FILTERED_CACHE_BYTES_PER_ENTRY).clamp(1, MAX_FILTERED_CACHE_ENTRIES);
         let mut filtered_pages = ReadCache::with_capacity(filtered_budget, filtered_entries);
         if attach_pool {
             use super::read_cache::PoolEvictionTier::{Bulk, Metadata, Rerank};
@@ -626,7 +627,7 @@ impl SnapshotCache {
             centroid_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Rerank);
-            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
         }
@@ -1459,6 +1460,34 @@ impl SnapshotCache {
             .await
     }
 
+    pub(super) async fn canonical_view_for_planning(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<ProtectedView> {
+        if let Some(directory) = self.centroid_directories.get(key) {
+            return Ok(directory.as_ref().clone());
+        }
+        if let Some(manifest) = self.packed_manifests.get(key)
+            && let Some(view) = manifest.as_ref()
+        {
+            return Ok(view.clone());
+        }
+        if !self.share_checkpoint_loads {
+            self.metrics
+                .observe_checkpoint_load("packed_manifest_fetch");
+            return self
+                .factory
+                .open_canonical_view(store, &key.index, &key.schema, &key.manifest)
+                .await;
+        }
+        let manifest = self.packed_manifest(store, key.clone()).await?;
+        if let Some(view) = manifest.as_ref() {
+            return Ok(view.clone());
+        }
+        Ok(self.centroid_directory(store, key).await?.as_ref().clone())
+    }
+
     pub(super) fn cached_packed_page(
         &self,
         key: &CheckpointKey,
@@ -1872,13 +1901,19 @@ impl SnapshotCache {
         for docs in page_docs {
             let mut pa = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
             let charge_a = pa.resident_bytes_estimate();
-            assert!(pool_a.try_reserve(charge_a), "pool_a reserve base page");
+            assert!(
+                pool_a.try_reserve(super::read_cache::PoolEvictionTier::Rerank, charge_a),
+                "pool_a reserve base page"
+            );
             pa.attach_derived_pool(Arc::clone(&pool_a), None);
             pages_a.push(pa);
 
             let mut pb = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
             let charge_b = pb.resident_bytes_estimate();
-            assert!(pool_b.try_reserve(charge_b), "pool_b reserve base page");
+            assert!(
+                pool_b.try_reserve(super::read_cache::PoolEvictionTier::Rerank, charge_b),
+                "pool_b reserve base page"
+            );
             pb.attach_derived_pool(Arc::clone(&pool_b), None);
             base_page_bytes += charge_b;
             pages_b.push(pb);

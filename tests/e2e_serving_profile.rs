@@ -4021,3 +4021,210 @@ async fn e2e_routing_cost_across_512_boundary() {
         );
     }
 }
+
+/// Regression replay for Wave 32-33 post-burst recovery and warm 0%-match zero-GET caching:
+///   warm unfiltered sweep -> warm 0%-match burst -> broad/selective filtered burst -> post-burst warm sweep.
+/// Validates that:
+///   1) repeated 0%-match planner queries incur 0 storage GETs once warmed (`canonical_view_for_planning`), and
+///   2) `hierarchical_l1_partitions` Bulk eviction protects compact rerank floor so post-burst QPS recovers >= 80%.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Post-burst warm recovery and 0%-match planner caching replay"]
+async fn e2e_post_burst_warm_recovery_profile() {
+    let t_total = Instant::now();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+    let cfg = BenchSeedConfig {
+        shard_count: 32,
+        dimension: 768,
+        total_vectors: 12_000,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 32_768,
+        samples_per_centroid: 16,
+        global_tree_groups: 32,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0768,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 16).await;
+
+    let opts = ServingOptions {
+        cache_bytes: 32 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: 8,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let cluster = BenchCluster::start_with_filtered_route_and_metrics(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &opts,
+        cfg.shard_count,
+        FilteredQueryRoute::Planner,
+        Arc::new(Metrics::default()),
+    )
+    .await;
+
+    let unfiltered = corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "100% broad")
+        .map(|f| f.queries.as_slice())
+        .expect("100% broad query set for unfiltered sweeps");
+    assert!(
+        !unfiltered.is_empty(),
+        "expected non-empty 100% broad query set"
+    );
+
+    cluster.warm_directory_and_tree(unfiltered, eventual).await;
+    let (pre_warm, _) =
+        run_http1_bench_queries(&cluster, unfiltered, None, eventual, 8, 48, true).await;
+    let pre_errs = pre_warm.status_429_count + pre_warm.status_503_count + pre_warm.other_err_count;
+    assert_eq!(pre_warm.ok_count, 48, "pre-burst warm ok_count");
+    assert_eq!(pre_errs, 0, "pre-burst warm errors");
+
+    let zero_set = corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "0%")
+        .expect("0% filtered query set");
+    let (zero_probe, _) = run_http1_bench_queries(
+        &cluster,
+        &zero_set.queries[..1],
+        Some(&zero_set.filter),
+        eventual,
+        1,
+        1,
+        true,
+    )
+    .await;
+    assert_eq!(zero_probe.ok_count, 1, "zero-match warmup ok");
+
+    let (zero_burst, _) = run_http1_bench_queries(
+        &cluster,
+        &zero_set.queries,
+        Some(&zero_set.filter),
+        eventual,
+        8,
+        16,
+        true,
+    )
+    .await;
+    let zero_errs =
+        zero_burst.status_429_count + zero_burst.status_503_count + zero_burst.other_err_count;
+    assert_eq!(zero_burst.ok_count, 16, "zero-match burst ok_count");
+    assert_eq!(zero_errs, 0, "zero-match burst errors");
+    assert_eq!(
+        zero_burst.telemetry.total_get_ops(),
+        0,
+        "warm 0%-match burst should incur 0 S3 GET ops, got {} (full={} range={} ranges={})",
+        zero_burst.telemetry.total_get_ops(),
+        zero_burst.telemetry.get_calls,
+        zero_burst.telemetry.get_range_calls,
+        zero_burst.telemetry.get_ranges_calls
+    );
+
+    println!(
+        "\n=== Post-Burst Warm Recovery Replay ({} shards, {}d ExRaBitQ4+F16, cache=32MiB) ===",
+        cfg.shard_count, cfg.dimension
+    );
+    println!(
+        "{:<18} | {:>5} | {:>5} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9}",
+        "Phase", "ok", "errs", "QPS", "p50", "p95", "GETs/q", "GETs_tot"
+    );
+    println!("{}", "-".repeat(88));
+    println!(
+        "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+        "pre_warm_unfilt",
+        pre_warm.ok_count,
+        pre_errs,
+        pre_warm.qps,
+        pre_warm.latency.p50_ms,
+        pre_warm.latency.p95_ms,
+        pre_warm.gets_per_query(),
+        pre_warm.telemetry.total_get_ops(),
+    );
+    println!(
+        "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+        "warm_zero_burst",
+        zero_burst.ok_count,
+        zero_errs,
+        zero_burst.qps,
+        zero_burst.latency.p50_ms,
+        zero_burst.latency.p95_ms,
+        zero_burst.gets_per_query(),
+        zero_burst.telemetry.total_get_ops(),
+    );
+
+    for wanted_label in ["100% broad", "10%", "1% clustered"] {
+        let fset = corpus
+            .filtered_sets
+            .iter()
+            .find(|f| f.label == wanted_label)
+            .unwrap_or_else(|| panic!("missing filtered set {wanted_label}"));
+        let (burst_res, _) = run_http1_bench_queries(
+            &cluster,
+            &fset.queries,
+            Some(&fset.filter),
+            eventual,
+            8,
+            32,
+            true,
+        )
+        .await;
+        let burst_errs =
+            burst_res.status_429_count + burst_res.status_503_count + burst_res.other_err_count;
+        println!(
+            "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+            wanted_label,
+            burst_res.ok_count,
+            burst_errs,
+            burst_res.qps,
+            burst_res.latency.p50_ms,
+            burst_res.latency.p95_ms,
+            burst_res.gets_per_query(),
+            burst_res.telemetry.total_get_ops(),
+        );
+        assert_eq!(burst_res.ok_count, 32, "{wanted_label} burst ok_count");
+        assert_eq!(burst_errs, 0, "{wanted_label} burst errors");
+    }
+
+    let (post_warm, _) =
+        run_http1_bench_queries(&cluster, unfiltered, None, eventual, 8, 48, true).await;
+    let post_errs =
+        post_warm.status_429_count + post_warm.status_503_count + post_warm.other_err_count;
+    println!(
+        "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+        "post_burst_warm",
+        post_warm.ok_count,
+        post_errs,
+        post_warm.qps,
+        post_warm.latency.p50_ms,
+        post_warm.latency.p95_ms,
+        post_warm.gets_per_query(),
+        post_warm.telemetry.total_get_ops(),
+    );
+    assert_eq!(post_warm.ok_count, 48, "post-burst warm ok_count");
+    assert_eq!(post_errs, 0, "post-burst warm errors");
+    assert!(
+        post_warm.qps >= pre_warm.qps * 0.80,
+        "post-burst QPS {:.1} dropped below 80% of pre-burst QPS {:.1}",
+        post_warm.qps,
+        pre_warm.qps
+    );
+
+    cluster.shutdown().await;
+    println!(
+        "\ne2e_post_burst_warm_recovery_profile completed in {:.2}s (post/pre={:.2}x)",
+        t_total.elapsed().as_secs_f64(),
+        post_warm.qps / pre_warm.qps.max(1e-6),
+    );
+}

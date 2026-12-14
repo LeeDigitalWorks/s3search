@@ -229,6 +229,8 @@ fn progressive_expansion_wave_sizes(total_remaining: usize, initial_probed: usiz
 }
 
 const FILTERED_HIGH_SATURATION_THRESHOLD: f64 = 0.75;
+const FILTERED_HIGH_SATURATION_MAX_EXTRA_WAVES: usize = 1;
+const FILTERED_HIGH_SATURATION_IMPROVE_RATIO: f64 = 0.90;
 const FILTERED_SPARSE_SEPARATION_RATIO: f64 = 0.45;
 
 #[inline]
@@ -246,6 +248,7 @@ fn should_expand_filtered_wave(
     has_remaining: bool,
     round_probed: usize,
     round_raw_hits: usize,
+    high_sat_expansions: usize,
     prev_kth_dist: Option<f64>,
     curr_kth_dist: Option<f64>,
     next_shard_dist: Option<f64>,
@@ -277,7 +280,9 @@ fn should_expand_filtered_wave(
     };
     let relative_gap = (next_dist - kth_dist) / scale;
     if saturation >= FILTERED_HIGH_SATURATION_THRESHOLD {
-        return kth_improved && next_dist < kth_dist - eps;
+        return high_sat_expansions < FILTERED_HIGH_SATURATION_MAX_EXTRA_WAVES
+            && kth_improved
+            && next_dist < kth_dist * FILTERED_HIGH_SATURATION_IMPROVE_RATIO - eps;
     }
     let expansion_improved = prev_kth_dist.is_some() && kth_improved && round_raw_hits > 0;
     relative_gap <= FILTERED_SPARSE_SEPARATION_RATIO || expansion_improved
@@ -368,6 +373,7 @@ struct FilteredExpansionPlanner {
     curr_kth_dist: Option<f64>,
     round_probed: usize,
     round_raw_hits: usize,
+    high_sat_expansions: usize,
 }
 
 impl FilteredExpansionPlanner {
@@ -407,6 +413,7 @@ impl FilteredExpansionPlanner {
             curr_kth_dist: None,
             round_probed: initial_probed,
             round_raw_hits: initial_raw_hits,
+            high_sat_expansions: 0,
         })
     }
 
@@ -420,11 +427,19 @@ impl FilteredExpansionPlanner {
             has_remaining,
             self.round_probed,
             self.round_raw_hits,
+            self.high_sat_expansions,
             self.prev_kth_dist,
             curr_kth_dist,
             next_shard_dist,
         ) {
             return None;
+        }
+        let capacity = self.round_probed.saturating_mul(top_k);
+        if capacity == 0
+            || (self.round_raw_hits as f64) / (capacity as f64)
+                >= FILTERED_HIGH_SATURATION_THRESHOLD
+        {
+            self.high_sat_expansions += 1;
         }
         let batch_len = *self.batch_sizes.get(self.batch_cursor)?;
         self.batch_cursor += 1;
@@ -3589,6 +3604,7 @@ mod tests {
             has_remaining: bool,
             round_probed: usize,
             round_raw_hits: usize,
+            high_sat_expansions: usize,
             prev_kth_dist: Option<f64>,
             curr_kth_dist: Option<f64>,
             next_shard_dist: Option<f64>,
@@ -3603,6 +3619,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 80,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.35),
                 next_shard_dist: Some(0.80),
@@ -3615,10 +3632,24 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 72,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.50),
-                next_shard_dist: Some(0.45),
+                next_shard_dist: Some(0.40),
                 expected: true,
+            },
+            ExpandCase {
+                name: "broad_high_saturation_stops_after_one_extra_wave",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 80,
+                high_sat_expansions: 1,
+                prev_kth_dist: Some(0.60),
+                curr_kth_dist: Some(0.50),
+                next_shard_dist: Some(0.40),
+                expected: false,
             },
             ExpandCase {
                 name: "broad_100pct_near_centroid_stops",
@@ -3627,9 +3658,10 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 80,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.50),
-                next_shard_dist: Some(0.50),
+                next_shard_dist: Some(0.48),
                 expected: false,
             },
             ExpandCase {
@@ -3639,6 +3671,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 32,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.65),
                 next_shard_dist: Some(0.80),
@@ -3651,6 +3684,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 32,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.30),
                 next_shard_dist: Some(0.90),
@@ -3663,6 +3697,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 20,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.55),
                 next_shard_dist: Some(0.75),
@@ -3675,6 +3710,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 10,
+                high_sat_expansions: 0,
                 prev_kth_dist: Some(0.95),
                 curr_kth_dist: Some(0.40),
                 next_shard_dist: Some(0.92),
@@ -3687,6 +3723,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 32,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.85),
                 next_shard_dist: Some(0.88),
@@ -3699,6 +3736,7 @@ mod tests {
                 has_remaining: false,
                 round_probed: 8,
                 round_raw_hits: 0,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: None,
                 next_shard_dist: None,
@@ -3711,6 +3749,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 4,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.20),
                 next_shard_dist: Some(5.00),
@@ -3723,6 +3762,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 24,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(-0.80),
                 next_shard_dist: Some(-0.70),
@@ -3735,6 +3775,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 24,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(-0.80),
                 next_shard_dist: Some(-0.10),
@@ -3747,6 +3788,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 24,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(-100.0),
                 next_shard_dist: Some(-20.0),
@@ -3759,6 +3801,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 24,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(-100.0),
                 next_shard_dist: Some(-95.0),
@@ -3771,6 +3814,7 @@ mod tests {
                 has_remaining: true,
                 round_probed: 8,
                 round_raw_hits: 10,
+                high_sat_expansions: 0,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.10),
                 next_shard_dist: Some(f64::INFINITY),
@@ -3785,6 +3829,7 @@ mod tests {
                 case.has_remaining,
                 case.round_probed,
                 case.round_raw_hits,
+                case.high_sat_expansions,
                 case.prev_kth_dist,
                 case.curr_kth_dist,
                 case.next_shard_dist,

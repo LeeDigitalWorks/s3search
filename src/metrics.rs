@@ -137,6 +137,8 @@ pub struct MetricsInner {
     api_duration: Histogram,
     api_inflight: IntGauge,
     admission_decisions: IntCounterVec,
+    admission_workload: IntCounterVec,
+    admission_enforced: IntGauge,
     admission_duration: Histogram,
     policy_refresh: IntCounterVec,
     pub(super) policy_rpc_handles:
@@ -846,6 +848,19 @@ impl Default for MetricsInner {
             &["outcome"],
         )
         .expect("static metric");
+        let admission_workload = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_workload_total",
+                "Weighted admission decisions by workload class and fixed outcome.",
+            ),
+            &["workload", "outcome"],
+        )
+        .expect("static metric");
+        let admission_enforced = IntGauge::new(
+            "s3search_admission_enforced",
+            "Whether weighted admission control is active on this API instance (1=enabled, 0=disabled).",
+        )
+        .expect("static metric");
         let admission_duration = Histogram::with_opts(
             HistogramOpts::new(
                 "s3search_admission_duration_seconds",
@@ -868,6 +883,12 @@ impl Default for MetricsInner {
             .register(Box::new(admission_decisions.clone()))
             .expect("unique metric");
         registry
+            .register(Box::new(admission_workload.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(admission_enforced.clone()))
+            .expect("unique metric");
+        registry
             .register(Box::new(admission_duration.clone()))
             .expect("unique metric");
         registry
@@ -883,6 +904,7 @@ impl Default for MetricsInner {
             "blocked",
             "revoked",
             "concurrency",
+            "caller_concurrency",
             "invalid",
         ] {
             admission_decisions.with_label_values(&[outcome]);
@@ -1163,6 +1185,8 @@ impl Default for MetricsInner {
             api_duration,
             api_inflight,
             admission_decisions,
+            admission_workload,
+            admission_enforced,
             admission_duration,
             policy_refresh,
             policy_rpc_handles,
@@ -1290,25 +1314,21 @@ impl Metrics {
             .with_label_values(&[if success { "ok" } else { "failed" }])
             .inc();
     }
-    pub fn observe_admission<T>(
+    pub fn set_admission_enforced(&self, enforced: bool) {
+        self.admission_enforced.set(i64::from(enforced));
+    }
+
+    pub fn observe_admission_workload<T>(
         &self,
+        workload: &'static str,
         result: &crate::admission::AdmissionResult<T>,
         elapsed: Duration,
     ) {
-        use crate::admission::AdmissionError as A;
-        let outcome = match result {
-            Ok(_) => "allow",
-            Err(A::UnknownTenant) => "unknown_tenant",
-            Err(A::PolicyUnavailable) => "unavailable",
-            Err(A::LeaseExpired) => "expired",
-            Err(A::BudgetExhausted) => "budget_exhausted",
-            Err(A::RateLimited { .. }) => "rate_limited",
-            Err(A::Blocked) => "blocked",
-            Err(A::CredentialRevoked) => "revoked",
-            Err(A::TenantConcurrency) => "concurrency",
-            Err(_) => "invalid",
-        };
+        let outcome = admission_outcome_label(result);
         self.admission_decisions.with_label_values(&[outcome]).inc();
+        self.admission_workload
+            .with_label_values(&[workload, outcome])
+            .inc();
         self.admission_duration.observe(elapsed.as_secs_f64());
     }
     pub(crate) fn observe_maintenance_item_success(
@@ -1896,6 +1916,23 @@ impl Metrics {
     #[cfg(test)]
     pub(crate) fn encode_for_test(&self) -> Result<Vec<u8>> {
         self.encode()
+    }
+}
+
+fn admission_outcome_label<T>(result: &crate::admission::AdmissionResult<T>) -> &'static str {
+    use crate::admission::AdmissionError as A;
+    match result {
+        Ok(_) => "allow",
+        Err(A::UnknownTenant) => "unknown_tenant",
+        Err(A::PolicyUnavailable) => "unavailable",
+        Err(A::LeaseExpired) => "expired",
+        Err(A::BudgetExhausted) => "budget_exhausted",
+        Err(A::RateLimited { .. }) => "rate_limited",
+        Err(A::Blocked) => "blocked",
+        Err(A::CredentialRevoked) => "revoked",
+        Err(A::TenantConcurrency) => "concurrency",
+        Err(A::CredentialConcurrency) => "caller_concurrency",
+        Err(_) => "invalid",
     }
 }
 

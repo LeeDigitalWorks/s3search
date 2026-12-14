@@ -426,22 +426,7 @@ pub async fn plan_filtered_query<'query>(
         return Ok(plan);
     };
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
-    let directory = match cache.centroid_directories.get(&key) {
-        Some(directory) => directory.as_ref().clone(),
-        None => match cache
-            .packed_manifests
-            .get(&key)
-            .and_then(|manifest| manifest.as_ref().clone())
-        {
-            Some(directory) => directory,
-            None => {
-                cache
-                    .factory
-                    .open_canonical_view(blobs, id, &snapshot.schema, manifest)
-                    .await?
-            }
-        },
-    };
+    let directory = cache.canonical_view_for_planning(blobs, &key).await?;
     let mut wal_gets = 0;
     let mut wal_bytes = 0_u64;
     for wal in snapshot
@@ -535,33 +520,43 @@ pub async fn plan_filtered_query<'query>(
         {
             Some((0, 0_u64, 0_u64, 0_usize))
         } else {
-            (0..directory.page_count()).try_fold(
-                (0_usize, 0_u64, 0_u64, 0_usize),
-                |(pages, bytes, plaintext, resident), ordinal| {
-                    let page = directory.page_identity(ordinal);
-                    let may_match = if let Some(bits) = directory.page_filter_bits(ordinal) {
-                        compiled.may_match(bits)
-                    } else {
-                        page.summary?;
-                        directory.page_may_match(ordinal, filter)
-                    };
-                    if may_match {
-                        let hit = check_packed_cache
-                            && cache.packed_pages.peek(&CheckpointPageKey {
-                                checkpoint: key.clone(),
-                                object: page.object.clone(),
-                            });
-                        Some((
-                            pages + 1,
-                            bytes.saturating_add(page.object.bytes),
-                            plaintext.saturating_add(page.bytes),
-                            resident + usize::from(hit),
-                        ))
-                    } else {
-                        Some((pages, bytes, plaintext, resident))
+            let has_ann_index =
+                directory.clusters().is_some() || directory.hierarchical_l0_centers().is_some();
+            let max_exact_scan_pages = request
+                .probes
+                .max(HIERARCHICAL_RESIDENT_PACKED_PAGE_LIMIT)
+                .saturating_mul(4)
+                .max(64);
+            let mut acc = Some((0_usize, 0_u64, 0_u64, 0_usize));
+            for ordinal in 0..directory.page_count() {
+                let page = directory.page_identity(ordinal);
+                let may_match = if let Some(bits) = directory.page_filter_bits(ordinal) {
+                    compiled.may_match(bits)
+                } else if page.summary.is_some() {
+                    directory.page_may_match(ordinal, filter)
+                } else {
+                    acc = None;
+                    break;
+                };
+                if may_match {
+                    let hit = check_packed_cache
+                        && cache.packed_pages.peek(&CheckpointPageKey {
+                            checkpoint: key.clone(),
+                            object: page.object.clone(),
+                        });
+                    if let Some((pages, bytes, plaintext, resident)) = acc.as_mut() {
+                        *pages += 1;
+                        *bytes = bytes.saturating_add(page.object.bytes);
+                        *plaintext = plaintext.saturating_add(page.bytes);
+                        *resident += usize::from(hit);
+                        if request.probes > 0 && has_ann_index && *pages > max_exact_scan_pages {
+                            acc = None;
+                            break;
+                        }
                     }
-                },
-            )
+                }
+            }
+            acc
         };
         plan.packed = packed
             .map(|(pages, bytes, plaintext, resident)| estimate(pages, bytes, plaintext, resident));
@@ -1926,5 +1921,293 @@ mod tests {
         assert_eq!(zero_packed.pages, 0);
         assert_eq!(zero_packed.cold_gets, 1); // 1 WAL batch
         assert_eq!(zero_packed.estimated_score_work, 2 * 8);
+    }
+
+    struct CountingManifestFactory {
+        view: ProtectedView,
+        manifest_opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::ProtectedCheckpointFactory for CountingManifestFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+        ) -> Result<(
+            std::collections::BTreeMap<String, s3v_proto::VersionedDocument>,
+            Option<super::super::TextArchiveData>,
+        )> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+        ) -> Result<(
+            std::collections::BTreeMap<String, s3v_proto::VersionedDocument>,
+            u64,
+        )> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+            _: &std::collections::BTreeSet<&str>,
+        ) -> Result<std::collections::BTreeMap<String, s3v_proto::VersionedDocument>> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+            _: &str,
+            _: usize,
+            _: &std::collections::BTreeSet<&str>,
+        ) -> Result<std::collections::BTreeMap<String, s3v_proto::VersionedDocument>> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.manifest_opens
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(std::sync::Arc::clone(&self.view))
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_caches_canonical_manifest_for_repeated_zero_match_and_filtered_calls() {
+        use super::super::UnitObserver;
+        use s3v_proto::{IndexSchema, ManifestRef, Metric};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let coord_loads = Arc::new(AtomicUsize::new(0));
+        let view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: (0..8)
+                .map(|i| (make_test_obj(&format!("pk-{i}"), 2048), 4096_u64))
+                .collect(),
+            matching_pages: 0,
+            clusters: None,
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: true,
+            coord_loads,
+        });
+        let mut cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(CountingManifestFactory {
+                view,
+                manifest_opens: Arc::clone(&opens),
+            }),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(false);
+
+        let id = IndexId {
+            tenant: "t-zero".into(),
+            index: "idx-zero".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Euclidean,
+        };
+        let snapshot = Snapshot {
+            wal_floor: 100,
+            schema,
+            manifest: Some(ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 100,
+                object: make_test_obj("manifest-zero-cached", 64),
+            }),
+            wal: Vec::new(),
+            cursor: 100,
+            slot_cut: None,
+        };
+        let filter = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(-1),
+        };
+        let qv = [0.0_f32; 8];
+        for _ in 0..10 {
+            let plan = plan_filtered_query(
+                &PlannerNoopRead,
+                &id,
+                &snapshot,
+                &cache,
+                CentroidQuery {
+                    vector: &qv,
+                    top_k: 10,
+                    probes: 8,
+                    filter: Some(&filter),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.decision(), QueryRouteDecision::PackedExact);
+            assert_eq!(plan.reason(), QueryRouteChoiceReason::PackedZeroPages);
+        }
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "10 repeated planner calls must open the manifest only once and hit packed_manifests thereafter"
+        );
+    }
+
+    #[tokio::test]
+    async fn packed_search_skips_cpu_permit_for_empty_zero_match_and_preserves_query_validation() {
+        use super::super::UnitObserver;
+        use s3v_proto::{IndexSchema, ManifestRef, Metric};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let coord_loads = Arc::new(AtomicUsize::new(0));
+        let view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: (0..4)
+                .map(|i| (make_test_obj(&format!("pk-empty-{i}"), 2048), 4096_u64))
+                .collect(),
+            matching_pages: 0,
+            clusters: None,
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: true,
+            coord_loads,
+        });
+        let factory = Arc::new(CountingManifestFactory {
+            view,
+            manifest_opens: Arc::clone(&opens),
+        });
+        let mut cache =
+            SnapshotCache::new(8 * 1024 * 1024, factory.clone(), Arc::new(UnitObserver));
+        cache.share_checkpoint_loads(false);
+        let budget = super::super::SharedWalBatchBudget::new(Arc::new(UnitObserver));
+
+        let id = IndexId {
+            tenant: "t-empty".into(),
+            index: "idx-empty".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Euclidean,
+        };
+        let snapshot = Snapshot {
+            wal_floor: 100,
+            schema,
+            manifest: Some(ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 100,
+                object: make_test_obj("manifest-empty-packed", 64),
+            }),
+            wal: Vec::new(),
+            cursor: 100,
+            slot_cut: None,
+        };
+        let filter = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(-1),
+        };
+        let valid_q = [0.0_f32; 8];
+        let plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &snapshot,
+            &cache,
+            CentroidQuery {
+                vector: &valid_q,
+                top_k: 10,
+                probes: 8,
+                filter: Some(&filter),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.decision(), QueryRouteDecision::PackedExact);
+
+        let zero_cpu = Arc::new(tokio::sync::Semaphore::new(0));
+        let (hits, matches) = super::super::search_packed_snapshot_planned(
+            &PlannerNoopRead,
+            factory.as_ref(),
+            &id,
+            snapshot.clone(),
+            Some(&cache),
+            &budget,
+            zero_cpu.clone(),
+            crate::VectorQuery {
+                vector: &valid_q,
+                top_k: 10,
+                filter: Some(&filter),
+            },
+            None,
+            Some(&plan),
+        )
+        .await
+        .expect("empty zero-match packed search must succeed with 0 CPU permits")
+        .expect("packed view present");
+        assert!(hits.is_empty());
+        assert!(matches.is_empty());
+
+        let bad_dim = [0.0_f32; 7];
+        let bad_dim_err = super::super::search_packed_snapshot_planned(
+            &PlannerNoopRead,
+            factory.as_ref(),
+            &id,
+            snapshot.clone(),
+            Some(&cache),
+            &budget,
+            zero_cpu.clone(),
+            crate::VectorQuery {
+                vector: &bad_dim,
+                top_k: 10,
+                filter: Some(&filter),
+            },
+            None,
+            Some(&plan),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_dim_err, super::super::Error::Invalid(_)));
+
+        let nan_q = [f32::NAN; 8];
+        let nan_err = super::super::search_packed_snapshot_planned(
+            &PlannerNoopRead,
+            factory.as_ref(),
+            &id,
+            snapshot,
+            Some(&cache),
+            &budget,
+            zero_cpu,
+            crate::VectorQuery {
+                vector: &nan_q,
+                top_k: 10,
+                filter: Some(&filter),
+            },
+            None,
+            Some(&plan),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(nan_err, super::super::Error::Invalid(_)));
     }
 }

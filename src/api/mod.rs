@@ -622,6 +622,7 @@ impl From<CatalogError> for Failure {
 }
 impl Api {
     pub fn with_admission(mut self, admission: Arc<crate::admission::LocalAdmission>) -> Self {
+        self.metrics().set_admission_enforced(true);
         self.admission = Some(admission);
         self
     }
@@ -657,7 +658,7 @@ impl Api {
         idempotency_key: Option<&str>,
         request_id: String,
     ) -> ApiResponse {
-        let _permit = match self.admit_operation(principal, credential, operation) {
+        let _permit = match self.admit_operation(principal, credential, operation, body) {
             Ok(permit) => permit,
             Err(error) => return admission_response(error, request_id),
         };
@@ -684,7 +685,7 @@ impl Api {
         idempotency_key: Option<&str>,
         request_id: String,
     ) -> http::WireResponse {
-        let _permit = match self.admit_operation(principal, credential, operation) {
+        let _permit = match self.admit_operation(principal, credential, operation, body) {
             Ok(permit) => permit,
             Err(error) => return admission_response(error, request_id).into(),
         };
@@ -742,18 +743,21 @@ impl Api {
         principal: &Principal,
         credential: &str,
         operation: &str,
+        body: &[u8],
     ) -> std::result::Result<
         Option<crate::admission::AdmissionPermit>,
         crate::admission::AdmissionError,
     > {
-        self.admit_budget(principal, credential, operation_budget(operation))
+        let (class, workload) = classify_s3v_operation(operation, body);
+        self.admit_budget_weighted(principal, credential, class, workload)
     }
 
-    pub(super) fn admit_budget(
+    pub(super) fn admit_budget_weighted(
         &self,
         principal: &Principal,
         credential: &str,
         class: crate::policy::BudgetClass,
+        workload: AdmissionWorkloadClass,
     ) -> std::result::Result<
         Option<crate::admission::AdmissionPermit>,
         crate::admission::AdmissionError,
@@ -762,8 +766,14 @@ impl Api {
             return Ok(None);
         };
         let start = std::time::Instant::now();
-        let result = admission.admit(principal.tenant(), Some(credential), class, 1);
-        self.metrics().observe_admission(&result, start.elapsed());
+        let result = admission.admit(
+            principal.tenant(),
+            Some(credential),
+            class,
+            workload.units(),
+        );
+        self.metrics()
+            .observe_admission_workload(workload.label(), &result, start.elapsed());
         result.map(Some)
     }
 
@@ -1840,6 +1850,98 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdmissionWorkloadClass {
+    PointRead,
+    VectorQuery,
+    FilteredOrHybridQuery,
+    BatchQuery(usize),
+    Mutation { batch_len: usize },
+    Admin,
+}
+
+impl AdmissionWorkloadClass {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::PointRead => "point_read",
+            Self::VectorQuery => "vector_query",
+            Self::FilteredOrHybridQuery => "filtered_or_hybrid_query",
+            Self::BatchQuery(_) => "batch_query",
+            Self::Mutation { .. } => "mutation",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub(super) fn units(self) -> u64 {
+        match self {
+            Self::PointRead | Self::VectorQuery | Self::Admin => 1,
+            Self::FilteredOrHybridQuery => 4,
+            Self::BatchQuery(len) => u64::try_from(len).unwrap_or(16).clamp(1, 16),
+            Self::Mutation { batch_len } => u64::try_from(batch_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct S3vQueryWorkloadPeek {
+    #[serde(default)]
+    filter: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct S3vPutWorkloadPeek {
+    #[serde(default)]
+    vectors: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct S3vDeleteWorkloadPeek {
+    #[serde(default)]
+    keys: Vec<serde::de::IgnoredAny>,
+}
+
+fn classify_s3v_operation(
+    operation: &str,
+    body: &[u8],
+) -> (crate::policy::BudgetClass, AdmissionWorkloadClass) {
+    let op = operation.strip_prefix('/').unwrap_or(operation);
+    let class = operation_budget(op);
+    let workload = match op {
+        "GetVectors"
+        | "GetVectorBucket"
+        | "GetIndex"
+        | "ListVectorBuckets"
+        | "ListIndexes"
+        | "GetVectorBucketPolicy"
+        | "ListTagsForResource" => AdmissionWorkloadClass::PointRead,
+        "ListVectors" => AdmissionWorkloadClass::VectorQuery,
+        "QueryVectors" => {
+            if serde_json::from_slice::<S3vQueryWorkloadPeek>(body)
+                .ok()
+                .is_some_and(|peek| peek.filter.is_some())
+            {
+                AdmissionWorkloadClass::FilteredOrHybridQuery
+            } else {
+                AdmissionWorkloadClass::VectorQuery
+            }
+        }
+        "PutVectors" => {
+            let batch_len = serde_json::from_slice::<S3vPutWorkloadPeek>(body)
+                .map_or(1, |peek| peek.vectors.len());
+            AdmissionWorkloadClass::Mutation { batch_len }
+        }
+        "DeleteVectors" => {
+            let batch_len = serde_json::from_slice::<S3vDeleteWorkloadPeek>(body)
+                .map_or(1, |peek| peek.keys.len());
+            AdmissionWorkloadClass::Mutation { batch_len }
+        }
+        _ => AdmissionWorkloadClass::Admin,
+    };
+    (class, workload)
+}
+
 fn operation_budget(operation: &str) -> crate::policy::BudgetClass {
     use crate::policy::BudgetClass as B;
     match operation.strip_prefix('/').unwrap_or(operation) {
@@ -1883,6 +1985,12 @@ pub(super) fn admission_response(
             429,
             "TooManyRequestsException",
             "Tenant concurrency exhausted",
+            Some(100),
+        ),
+        A::CredentialConcurrency => (
+            429,
+            "TooManyRequestsException",
+            "Credential concurrency exhausted",
             Some(100),
         ),
         A::Blocked => (
@@ -2527,5 +2635,134 @@ mod query_capacity_tests {
                 .is_none()
         );
         assert_eq!(backing.head_gets.load(AtomicOrdering::SeqCst), 4);
+    }
+}
+
+#[cfg(test)]
+mod admission_metrics_tests {
+    use super::*;
+
+    struct ZeroClock;
+    impl crate::admission::AdmissionClock for ZeroClock {
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    #[test]
+    fn admission_metrics_enforced_workload_and_zero_credential_labels() {
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blob = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(Engine::new(metadata, blob));
+        let plain_api = Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: "us-west-2".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "api".into(),
+            },
+        )
+        .unwrap();
+        let before = String::from_utf8(plain_api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(
+            before.contains("s3search_admission_enforced 0"),
+            "expected admission_enforced 0 before with_admission: {before}"
+        );
+
+        let proc_id = uuid::Uuid::new_v4().to_string();
+        let admission = Arc::new(
+            crate::admission::LocalAdmission::new(
+                crate::admission::AdmissionConfig {
+                    cell: "cell_a".into(),
+                    process: proc_id.clone(),
+                    tenants: vec!["tenant_a".into()],
+                    tenant_foreground_concurrency: 4,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 2,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(ZeroClock),
+            )
+            .unwrap()
+            .with_per_credential_concurrency(1)
+            .unwrap(),
+        );
+        let attempt = admission
+            .begin_refresh("tenant_a", crate::policy::BudgetClass::Query)
+            .unwrap();
+        let mut limits = crate::policy::Limits::development();
+        limits.max_concurrency = 4;
+        limits.budgets[crate::policy::BudgetClass::Query.index()].burst = 8;
+        admission
+            .install(
+                &attempt,
+                crate::policy::AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: "tenant_a".into(),
+                    cell: "cell_a".into(),
+                    process: proc_id,
+                    budget: crate::policy::BudgetClass::Query,
+                    epoch: 1,
+                    policy_revision: 1,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 8,
+                    concurrency: 4,
+                    policy: crate::policy::EffectivePolicy {
+                        tenant: "tenant_a".into(),
+                        revision: 1,
+                        tier: crate::policy::TierRef {
+                            tenant: None,
+                            id: "std".into(),
+                            version: 1,
+                        },
+                        status: crate::policy::TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+
+        let api = plain_api.with_admission(admission);
+        let principal = Principal::local("tenant_a".into()).unwrap();
+        let permit = api
+            .admit_budget_weighted(
+                &principal,
+                "SENSITIVE_KEY_ALPHA",
+                crate::policy::BudgetClass::Query,
+                AdmissionWorkloadClass::FilteredOrHybridQuery,
+            )
+            .unwrap();
+        let rejected = api.admit_budget_weighted(
+            &principal,
+            "SENSITIVE_KEY_ALPHA",
+            crate::policy::BudgetClass::Query,
+            AdmissionWorkloadClass::PointRead,
+        );
+        assert!(matches!(
+            rejected,
+            Err(crate::admission::AdmissionError::CredentialConcurrency)
+        ));
+        drop(permit);
+
+        let after = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(after.contains("s3search_admission_enforced 1"));
+        assert!(after.contains(
+            r#"s3search_admission_workload_total{outcome="allow",workload="filtered_or_hybrid_query"} 1"#
+        ));
+        assert!(after.contains(
+            r#"s3search_admission_workload_total{outcome="caller_concurrency",workload="point_read"} 1"#
+        ));
+        assert!(
+            !after.contains("SENSITIVE_KEY_ALPHA"),
+            "credential key leaked into Prometheus metrics: {after}"
+        );
     }
 }

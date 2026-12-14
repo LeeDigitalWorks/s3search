@@ -2983,4 +2983,184 @@ mod tests {
             assert!(entry.record.non_filterable_metadata_keys.is_empty());
         }
     }
+
+    #[tokio::test]
+    async fn catalog_4096_resource_headroom_and_cas_conflict_with_1024_shards() {
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "cas4096", None).unwrap());
+        let pool_16: Vec<String> = (0..16).map(|i| format!("b-{i:02}")).collect();
+        let catalog = Arc::new(
+            ObjectCatalog::new(backend, "cas4096", None, metadata.clone())
+                .unwrap()
+                .with_bucket_pool(pool_16),
+        );
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let tenant = "tenant-cas-4096";
+        catalog
+            .create_bucket(tenant, "primary-bucket")
+            .await
+            .unwrap();
+
+        for i in 0..2 {
+            let rec = catalog
+                .create_sharded_index(
+                    tenant,
+                    "primary-bucket",
+                    &format!("idx-1k-{i}"),
+                    &schema,
+                    Vec::new(),
+                    1024,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rec.shard_count(), 1024);
+        }
+        // Populate 3 fill buckets (1024 + 1024 + 1019) -> 1 + 2 + 3 + 3067 = 3073 resources
+        // while remaining comfortably below MAX_BATCH_BYTES - 16 even under concurrent mutations.
+        for b_idx in 0..3 {
+            catalog
+                .create_bucket(tenant, &format!("fill-bkt-{b_idx}"))
+                .await
+                .unwrap();
+        }
+        catalog
+            .change(tenant, |state| {
+                for (b_idx, count) in [(0usize, 1024usize), (1, 1024), (2, 1019)] {
+                    let b_name = format!("fill-bkt-{b_idx}");
+                    let indexes = &mut state.buckets.get_mut(&b_name).unwrap().indexes;
+                    for j in 0..count {
+                        let idx_name = format!("fill-{b_idx}-{j:04}");
+                        let id = IndexId {
+                            tenant: tenant.into(),
+                            index: uuid::Uuid::new_v4().simple().to_string(),
+                        };
+                        indexes.insert(
+                            idx_name.clone(),
+                            CatalogIndex {
+                                record: IndexRecord {
+                                    bucket: b_name.clone(),
+                                    name: idx_name,
+                                    id,
+                                    shard_ids: Vec::new(),
+                                    shard_buckets: Vec::new(),
+                                    shard_routing: ShardRouting::HashTag,
+                                    schema: schema.clone(),
+                                    created_at_ms: 1,
+                                    non_filterable_metadata_keys: Vec::new(),
+                                    tags: BTreeMap::new(),
+                                },
+                                phase: IndexPhase::Active,
+                            },
+                        );
+                    }
+                }
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+
+        let seeded_state = catalog.read(tenant).await.unwrap();
+        assert_eq!(seeded_state.resource_count(), 3073);
+
+        // Concurrent bucket and multi-shard index mutations contend on the same tenant catalog CAS object.
+        let mut futs = Vec::new();
+        for b in 0..4 {
+            let catalog = Arc::clone(&catalog);
+            futs.push(tokio::spawn(async move {
+                catalog
+                    .create_bucket(tenant, &format!("extra-b-{b}"))
+                    .await
+                    .map(|_| 1usize)
+            }));
+        }
+        for i in 0..4 {
+            let catalog = Arc::clone(&catalog);
+            let schema = schema.clone();
+            futs.push(tokio::spawn(async move {
+                catalog
+                    .create_sharded_index(
+                        tenant,
+                        "primary-bucket",
+                        &format!("concurrent-64-{i}"),
+                        &schema,
+                        Vec::new(),
+                        64,
+                    )
+                    .await
+                    .map(|_| 1usize)
+            }));
+        }
+
+        let mut added_entries = 0usize;
+        for handle in futs {
+            added_entries += handle.await.unwrap().unwrap();
+        }
+        assert_eq!(added_entries, 8);
+
+        let after_cas = catalog.read(tenant).await.unwrap();
+        assert_eq!(after_cas.resource_count(), 3073 + 8);
+        assert!(after_cas.resource_count() < MAX_TENANT_RESOURCES);
+        let encoded_bytes = serde_json::to_vec(&after_cas).unwrap().len();
+        assert!(
+            encoded_bytes < s3v_proto::MAX_BATCH_BYTES - 16,
+            "CAS payload size {encoded_bytes} approached limit"
+        );
+        // Remaining 1,015 slots reject a new 1,024-shard creation cleanly without mutation.
+        assert!(matches!(
+            catalog
+                .create_sharded_index(
+                    tenant,
+                    "primary-bucket",
+                    "overflow-1024",
+                    &schema,
+                    Vec::new(),
+                    1024,
+                )
+                .await,
+            Err(CatalogError::Capacity)
+        ));
+
+        // Retire one 64-shard index and drain its shards; verify capacity is reclaimed cleanly.
+        let retired = catalog
+            .get_index(tenant, "primary-bucket", "concurrent-64-0")
+            .await
+            .unwrap();
+        for shard_id in retired.effective_shards() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+        catalog
+            .guarded_delete_index(tenant, "primary-bucket", "concurrent-64-0", &retired.id)
+            .await
+            .unwrap();
+        let after_delete = catalog.read(tenant).await.unwrap();
+        assert_eq!(after_delete.resource_count(), 3073 + 8 + 63);
+        for shard_id in retired.effective_shards() {
+            catalog
+                .complete_index_retirement(tenant, shard_id)
+                .await
+                .unwrap();
+        }
+        let after_retire = catalog.read(tenant).await.unwrap();
+        assert!(after_retire.resource_count() <= 3073 + 8);
+        assert_eq!(
+            catalog
+                .create_sharded_index(
+                    tenant,
+                    "primary-bucket",
+                    "replacement-64",
+                    &schema,
+                    Vec::new(),
+                    64,
+                )
+                .await
+                .unwrap()
+                .shard_count(),
+            64
+        );
+    }
 }

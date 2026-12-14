@@ -1,7 +1,7 @@
 use super::{
     CheckpointKey, Error, FilteredQueryPlan, IndexId, MaterializationTiming, Mutation,
     ProtectedCheckpointFactory, Records, Result, SharedWalBatchBudget, Snapshot, SnapshotCache,
-    SnapshotReadRef, load_wal, read_cpu_permit,
+    SnapshotReadRef, load_wal,
 };
 use futures::{StreamExt, TryStreamExt};
 use std::{
@@ -109,6 +109,16 @@ pub async fn search_packed_snapshot_planned(
         top_k,
         filter,
     } = request;
+    // Validate vector dimension/finiteness, top_k, and filter even when 0 pages and empty WAL match.
+    let _ = crate::score_records(&snapshot.schema, std::iter::empty(), vector, top_k, filter)?;
+    let cpu_wait = cache
+        .map(|c| c.centroid_scoring_cpu_wait)
+        .filter(|wait| !wait.is_zero())
+        .unwrap_or_else(|| {
+            super::wal_replay::MATERIALIZED_READ_CPU_WAIT
+                .try_with(|wait| *wait)
+                .unwrap_or_default()
+        });
     let mut hits = Vec::new();
     let mut matches = BTreeMap::new();
     let mut sequences = HashSet::new();
@@ -180,11 +190,21 @@ pub async fn search_packed_snapshot_planned(
             }
             records
         };
+        if records.is_empty() {
+            continue;
+        }
         let started = timing.is_some().then(Instant::now);
         let schema = schema.clone();
         let vector = vector.clone();
         let filter = filter.clone();
-        let permit = read_cpu_permit(cpu.clone(), timing.as_deref_mut(), "packed_scoring")?;
+        let permit = super::wal_replay::bounded_read_cpu_permit(
+            cpu.clone(),
+            timing.as_deref_mut(),
+            "packed_scoring",
+            cpu_wait,
+            None,
+        )
+        .await?;
         let superseded = (ordinal != page_count).then(|| changed.clone());
         let (page_hits, page_matches) = tokio::task::spawn_blocking(move || {
             let _permit = permit;

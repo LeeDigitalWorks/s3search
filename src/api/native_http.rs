@@ -5,7 +5,7 @@
 use crate::{
     Error, Result,
     api::{
-        Api, MAX_PUT_VECTORS_BODY_BYTES, admission_response,
+        AdmissionWorkloadClass, Api, MAX_PUT_VECTORS_BODY_BYTES, admission_response,
         auth::{
             BearerAction, BearerScope, SigV4Verifier, SignedRequest, decode_percent_utf8,
             is_native_documents_upsert_path,
@@ -460,10 +460,16 @@ async fn dispatch_inner(
                 &request_id,
             );
         };
-        let _admission_permit = match serving.api().admit_budget(
+        let content_type = parts
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        let workload = classify_native_workload(&route, content_type, &body);
+        let _admission_permit = match serving.api().admit_budget_weighted(
             &principal,
             &authenticated.access_key,
             route.budget_class(),
+            workload,
         ) {
             Ok(permit) => permit,
             Err(err) => {
@@ -480,10 +486,6 @@ async fn dispatch_inner(
         let idempotency_key = parts
             .headers
             .get("idempotency-key")
-            .and_then(|value| value.to_str().ok());
-        let content_type = parts
-            .headers
-            .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
         let shard_hint = resolve_shard_hint(&parts.headers, &principal, &route);
         let native = NativeApi::new(serving.shared_api()).with_limits(state.native_limits);
@@ -2094,6 +2096,121 @@ fn is_binary_query_content_type(content_type: Option<&str>) -> bool {
         let media_type = raw.split(';').next().unwrap_or(raw).trim();
         media_type.eq_ignore_ascii_case(NATIVE_BINARY_QUERY_CONTENT_TYPE)
     })
+}
+
+fn extract_query_meta_slice<'a>(content_type: Option<&str>, body: &'a [u8]) -> &'a [u8] {
+    if !is_binary_query_content_type(content_type) {
+        return body;
+    }
+    if body.len() < BINARY_QUERY_HEADER_BYTES || &body[..5] != BINARY_QUERY_MAGIC {
+        return &[];
+    }
+    let meta_json_len = u32::from_le_bytes([body[5], body[6], body[7], body[8]]) as usize;
+    match BINARY_QUERY_HEADER_BYTES.checked_add(meta_json_len) {
+        Some(meta_end) if meta_end <= body.len() => &body[BINARY_QUERY_HEADER_BYTES..meta_end],
+        _ => &[],
+    }
+}
+
+#[derive(Deserialize)]
+struct NativeQueryWorkloadPeek {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    filter: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    facets: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct NativeQueryBatchWorkloadPeek {
+    #[serde(default)]
+    queries: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct NativeUpsertDocumentsPeek {
+    #[serde(default)]
+    documents: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct NativeDeleteDocumentsPeek {
+    #[serde(default)]
+    keys: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct NativeUpsertMemoriesPeek {
+    #[serde(default)]
+    memories: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct NativeIdsPeek {
+    #[serde(default)]
+    ids: Vec<serde::de::IgnoredAny>,
+}
+
+fn classify_query_meta(meta_json: &[u8]) -> AdmissionWorkloadClass {
+    if serde_json::from_slice::<NativeQueryWorkloadPeek>(meta_json)
+        .ok()
+        .is_some_and(|peek| {
+            peek.filter.is_some()
+                || !peek.facets.is_empty()
+                || matches!(peek.mode.as_deref(), Some("lexical" | "hybrid"))
+        })
+    {
+        AdmissionWorkloadClass::FilteredOrHybridQuery
+    } else {
+        AdmissionWorkloadClass::VectorQuery
+    }
+}
+
+fn classify_native_workload(
+    route: &NativeRoute,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> AdmissionWorkloadClass {
+    match route {
+        NativeRoute::ListNamespaces { .. }
+        | NativeRoute::GetNamespace(_)
+        | NativeRoute::FetchDocuments(_)
+        | NativeRoute::FetchMemories(_) => AdmissionWorkloadClass::PointRead,
+        NativeRoute::QueryNamespace(_) => {
+            classify_query_meta(extract_query_meta_slice(content_type, body))
+        }
+        NativeRoute::RecallMemories(_) => classify_query_meta(body),
+        NativeRoute::QueryBatchNamespace(_) => {
+            let len = serde_json::from_slice::<NativeQueryBatchWorkloadPeek>(body)
+                .map_or(1, |peek| peek.queries.len());
+            AdmissionWorkloadClass::BatchQuery(len)
+        }
+        NativeRoute::UpsertDocuments(_) => {
+            let batch_len = serde_json::from_slice::<NativeUpsertDocumentsPeek>(body)
+                .map_or(1, |peek| peek.documents.len());
+            AdmissionWorkloadClass::Mutation { batch_len }
+        }
+        NativeRoute::DeleteDocuments(_) => {
+            let batch_len = serde_json::from_slice::<NativeDeleteDocumentsPeek>(body)
+                .map_or(1, |peek| peek.keys.len());
+            AdmissionWorkloadClass::Mutation { batch_len }
+        }
+        NativeRoute::UpsertMemories(_) => {
+            let batch_len = serde_json::from_slice::<NativeUpsertMemoriesPeek>(body)
+                .map_or(1, |peek| peek.memories.len());
+            AdmissionWorkloadClass::Mutation { batch_len }
+        }
+        NativeRoute::SupersedeMemory(_) => AdmissionWorkloadClass::Mutation { batch_len: 1 },
+        NativeRoute::DeleteMemories(_) => {
+            let batch_len =
+                serde_json::from_slice::<NativeIdsPeek>(body).map_or(1, |peek| peek.ids.len());
+            AdmissionWorkloadClass::Mutation { batch_len }
+        }
+        NativeRoute::CreateNamespace(_) | NativeRoute::DeleteNamespace(_) => {
+            AdmissionWorkloadClass::Admin
+        }
+    }
 }
 
 /// Encodes a binary vector query payload (`S3QB\x01`) from JSON metadata and an `f32` vector.
@@ -4324,5 +4441,195 @@ mod tests {
             .unwrap();
         let bad_resp = app.oneshot(bad_req).await.unwrap();
         assert_eq!(bad_resp.status(), 400);
+    }
+
+    #[test]
+    fn native_workload_classification_table() {
+        let s3qb_unfiltered = encode_binary_query_body(br#"{"top_k":10}"#, &[1.0, 2.0]).unwrap();
+        let s3qb_filtered = encode_binary_query_body(
+            br#"{"top_k":10,"filter":{"tenant_tag":"alpha"}}"#,
+            &[1.0, 2.0],
+        )
+        .unwrap();
+        let s3qb_malformed = build_binary_query_frame_raw(BINARY_QUERY_MAGIC, u32::MAX, 2, b"{}");
+        let docs_64 = serde_json::to_vec(&serde_json::json!({
+            "documents": (0..64).map(|i| serde_json::json!({"id": format!("k{i}")})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let docs_500 = serde_json::to_vec(&serde_json::json!({
+            "documents": (0..500).map(|i| serde_json::json!({"id": format!("k{i}")})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let keys_16 = serde_json::to_vec(&serde_json::json!({
+            "keys": (0..16).map(|i| format!("k{i}")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let keys_64 = serde_json::to_vec(&serde_json::json!({
+            "keys": (0..64).map(|i| format!("k{i}")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let batch_5 = serde_json::to_vec(&serde_json::json!({
+            "queries": vec![serde_json::json!({"top_k": 5}); 5]
+        }))
+        .unwrap();
+        let batch_24 = serde_json::to_vec(&serde_json::json!({
+            "queries": vec![serde_json::json!({"top_k": 5}); 24]
+        }))
+        .unwrap();
+
+        struct Case<'a> {
+            name: &'static str,
+            route: NativeRoute,
+            content_type: Option<&'static str>,
+            body: &'a [u8],
+            expected_label: &'static str,
+            expected_units: u64,
+        }
+
+        let ns = "ns".to_string();
+        let cases = [
+            Case {
+                name: "json_unfiltered_vector_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"vector":[1.0,2.0],"top_k":10}"#,
+                expected_label: "vector_query",
+                expected_units: 1,
+            },
+            Case {
+                name: "json_filtered_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"vector":[1.0,2.0],"top_k":10,"filter":{"tag":"a"}}"#,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "json_hybrid_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"mode":"hybrid","vector":[1.0,2.0],"text_query":"hi","top_k":10}"#,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "json_lexical_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"mode":"lexical","text_query":"hi","top_k":10}"#,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "json_faceted_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"vector":[1.0,2.0],"top_k":10,"facets":["tag"]}"#,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "s3qb_unfiltered_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some(NATIVE_BINARY_QUERY_CONTENT_TYPE),
+                body: &s3qb_unfiltered,
+                expected_label: "vector_query",
+                expected_units: 1,
+            },
+            Case {
+                name: "s3qb_filtered_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some(NATIVE_BINARY_QUERY_CONTENT_TYPE),
+                body: &s3qb_filtered,
+                expected_label: "filtered_or_hybrid_query",
+                expected_units: 4,
+            },
+            Case {
+                name: "s3qb_malformed_fallback",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some(NATIVE_BINARY_QUERY_CONTENT_TYPE),
+                body: &s3qb_malformed,
+                expected_label: "vector_query",
+                expected_units: 1,
+            },
+            Case {
+                name: "json_malformed_query_fallback",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: b"{not-json",
+                expected_label: "vector_query",
+                expected_units: 1,
+            },
+            Case {
+                name: "query_batch_5",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: &batch_5,
+                expected_label: "batch_query",
+                expected_units: 5,
+            },
+            Case {
+                name: "query_batch_capped_at_16",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: &batch_24,
+                expected_label: "batch_query",
+                expected_units: 16,
+            },
+            Case {
+                name: "upsert_64_docs",
+                route: NativeRoute::UpsertDocuments(ns.clone()),
+                content_type: Some("application/json"),
+                body: &docs_64,
+                expected_label: "mutation",
+                expected_units: 4,
+            },
+            Case {
+                name: "upsert_500_docs_capped_at_16",
+                route: NativeRoute::UpsertDocuments(ns.clone()),
+                content_type: Some("application/json"),
+                body: &docs_500,
+                expected_label: "mutation",
+                expected_units: 16,
+            },
+            Case {
+                name: "delete_16_docs_weight_1",
+                route: NativeRoute::DeleteDocuments(ns.clone()),
+                content_type: Some("application/json"),
+                body: &keys_16,
+                expected_label: "mutation",
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_64_docs_weight_4",
+                route: NativeRoute::DeleteDocuments(ns.clone()),
+                content_type: Some("application/json"),
+                body: &keys_64,
+                expected_label: "mutation",
+                expected_units: 4,
+            },
+            Case {
+                name: "fetch_documents_point_read",
+                route: NativeRoute::FetchDocuments(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"keys":["k1"]}"#,
+                expected_label: "point_read",
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_namespace_admin",
+                route: NativeRoute::DeleteNamespace(ns),
+                content_type: None,
+                body: b"",
+                expected_label: "admin",
+                expected_units: 1,
+            },
+        ];
+
+        for case in cases {
+            let class = classify_native_workload(&case.route, case.content_type, case.body);
+            assert_eq!(class.label(), case.expected_label, "case {}", case.name);
+            assert_eq!(class.units(), case.expected_units, "case {}", case.name);
+        }
     }
 }
