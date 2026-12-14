@@ -16,7 +16,7 @@ use s3v_proto::ObjectRef;
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -507,11 +507,26 @@ impl CiphertextCache {
                 }
                 Err(_) => return Err(()),
             };
-            let mut bytes = Vec::with_capacity(len);
-            file.take((len as u64).saturating_add(1))
-                .read_to_end(&mut bytes)
-                .map_err(|_| ())?;
-            if bytes.len() == len && checksum(&bytes) == digest {
+            let file_len = file.metadata().map_err(|_| ())?.len();
+            if file_len != len as u64 {
+                return Ok(CacheReadOutcome::Corrupt);
+            }
+            let mut bytes = vec![0u8; len];
+            #[cfg(unix)]
+            let read_result = std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, 0);
+            #[cfg(not(unix))]
+            let read_result = {
+                let mut file = file;
+                std::io::Read::read_exact(&mut file, &mut bytes)
+            };
+            match read_result {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(CacheReadOutcome::Corrupt);
+                }
+                Err(_) => return Err(()),
+            }
+            if checksum(&bytes) == digest {
                 Ok(CacheReadOutcome::Hit(Bytes::from(bytes)))
             } else {
                 Ok(CacheReadOutcome::Corrupt)

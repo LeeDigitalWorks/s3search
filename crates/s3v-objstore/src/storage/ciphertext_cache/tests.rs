@@ -722,3 +722,157 @@ async fn persistent_torn_wal_first_line_compacts_restores_pending_on_error_and_l
         CacheReadOutcome::Hit(blocked_bytes)
     );
 }
+
+fn sized_ciphertext_fixture(size: usize, fill: u8) -> (ObjectRef, Bytes) {
+    let mut data = vec![fill; size];
+    data[..4].copy_from_slice(b"S3SE");
+    for (idx, byte) in data[4..].iter_mut().enumerate() {
+        *byte = fill.wrapping_add((idx % 251) as u8);
+    }
+    let bytes = Bytes::from(data);
+    let reference = ObjectRef {
+        key: String::new(),
+        bytes: bytes.len() as u64,
+        sha256: checksum(&bytes),
+    };
+    (reference, bytes)
+}
+
+#[tokio::test]
+async fn pread_exact_size_hit_returns_exact_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let (cache, observations) = cache(root.path(), 16, 0);
+    for (size, fill) in [(5, 0x11), (4096, 0x22), (16 * 1024 + 7, 0x33)] {
+        let (reference, expected) = sized_ciphertext_fixture(size, fill);
+        assert_eq!(
+            cache.insert(&reference, expected.clone()).await,
+            CacheWriteOutcome::Stored
+        );
+        assert_eq!(cache.get(&reference).await, CacheReadOutcome::Hit(expected));
+    }
+    assert_eq!(observations.events.lock().unwrap()[&("read", "hit")], 3);
+}
+
+#[tokio::test]
+async fn pread_truncated_file_returns_corrupt_and_repairs_on_next_fetch() {
+    let root = tempfile::tempdir().unwrap();
+    let (cache, _observations) = cache(root.path(), 8, 0);
+    let (reference, expected) = sized_ciphertext_fixture(8192 + 19, 0x41);
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+
+    let path = cache.cached_file(&reference).unwrap();
+    for truncated_len in [expected.len() as u64 - 1, 0] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(truncated_len)
+            .unwrap();
+        assert_eq!(cache.get(&reference).await, CacheReadOutcome::Corrupt);
+    }
+
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+    assert_eq!(cache.get(&reference).await, CacheReadOutcome::Hit(expected));
+}
+
+#[tokio::test]
+async fn pread_oversized_file_returns_corrupt_before_buffer_read() {
+    let root = tempfile::tempdir().unwrap();
+    let (cache, _observations) = cache(root.path(), 2, 0);
+    let (reference, expected) = sized_ciphertext_fixture(4096 + 13, 0x57);
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+
+    // Mismatched huge reference length must return Corrupt from metadata before
+    // allocating the read buffer.
+    let huge_ref = ObjectRef {
+        key: String::new(),
+        bytes: (usize::MAX / 2) as u64,
+        sha256: reference.sha256.clone(),
+    };
+    assert_eq!(cache.get(&huge_ref).await, CacheReadOutcome::Corrupt);
+
+    // Appending a single trailing byte while leaving the valid prefix intact must
+    // still fail the pre-read file length check and return Corrupt.
+    let path = cache.cached_file(&reference).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0xAA])
+        .unwrap();
+    assert_eq!(cache.get(&reference).await, CacheReadOutcome::Corrupt);
+
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+    assert_eq!(cache.get(&reference).await, CacheReadOutcome::Hit(expected));
+}
+
+#[tokio::test]
+async fn pread_bit_flipped_byte_returns_corrupt() {
+    let root = tempfile::tempdir().unwrap();
+    let (cache, _observations) = cache(root.path(), 2, 0);
+    let (reference, expected) = sized_ciphertext_fixture(4096 + 5, 0x6b);
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+
+    let path = cache.cached_file(&reference).unwrap();
+    let mut on_disk = std::fs::read(&path).unwrap();
+    assert_eq!(on_disk.len(), expected.len());
+    let mid = on_disk.len() / 2;
+    on_disk[mid] ^= 0x01;
+    std::fs::write(&path, &on_disk).unwrap();
+
+    assert_eq!(cache.get(&reference).await, CacheReadOutcome::Corrupt);
+}
+
+#[tokio::test]
+async fn pread_concurrent_parallel_reads_succeed_with_identical_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let tasks = 16usize;
+    let cache = CiphertextCache::new_with_options(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 32,
+            minimum_available_bytes: 0,
+        },
+        None,
+        tasks,
+        false,
+    )
+    .unwrap();
+    let (reference, expected) = sized_ciphertext_fixture(64 * 1024 + 13, 0x7c);
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(tasks));
+    let mut join_set = tokio::task::JoinSet::new();
+    for _ in 0..tasks {
+        let cache = cache.clone();
+        let reference = reference.clone();
+        let barrier = barrier.clone();
+        join_set.spawn(async move {
+            barrier.wait().await;
+            cache.get(&reference).await
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        let outcome = result.unwrap();
+        assert_eq!(outcome, CacheReadOutcome::Hit(expected.clone()));
+    }
+}

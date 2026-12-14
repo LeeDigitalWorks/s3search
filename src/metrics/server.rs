@@ -19,7 +19,89 @@ use tokio::{
 const HTTP_CONCURRENCY: usize = 8;
 pub(super) const HEADER_LIMIT: usize = 4096;
 const HTTP_DEADLINE: Duration = Duration::from_secs(2);
+const OPS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 type SharedProbe = Arc<Mutex<Option<Arc<OnceCell<bool>>>>>;
+
+struct RuntimeGuard(Option<tokio::runtime::Runtime>);
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            shutdown_runtime_detached(runtime);
+        }
+    }
+}
+
+fn shutdown_runtime_on_thread(
+    runtime: tokio::runtime::Runtime,
+    notify: impl FnOnce() + Send + 'static,
+) -> std::result::Result<(), tokio::runtime::Runtime> {
+    let slot = Arc::new(Mutex::new(Some(runtime)));
+    let thread_slot = Arc::clone(&slot);
+    if std::thread::Builder::new()
+        .name("s3search-ops-shutdown".into())
+        .spawn(move || {
+            if let Some(rt) = thread_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                rt.shutdown_timeout(OPS_SHUTDOWN_TIMEOUT);
+            }
+            notify();
+        })
+        .is_ok()
+    {
+        Ok(())
+    } else {
+        let rt = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("runtime stays in slot when thread spawn fails");
+        Err(rt)
+    }
+}
+
+fn shutdown_runtime_detached(runtime: tokio::runtime::Runtime) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        runtime.shutdown_timeout(OPS_SHUTDOWN_TIMEOUT);
+        return;
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    match shutdown_runtime_on_thread(runtime, move || {
+        let _ = done_tx.send(());
+    }) {
+        Ok(()) => {
+            let _ = done_rx.recv_timeout(OPS_SHUTDOWN_TIMEOUT + Duration::from_millis(100));
+        }
+        Err(rt) => {
+            // Cannot drop a Tokio runtime directly inside an async runtime without panicking.
+            std::mem::forget(rt);
+        }
+    }
+}
+
+async fn shutdown_runtime_async(runtime: tokio::runtime::Runtime) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        runtime.shutdown_timeout(OPS_SHUTDOWN_TIMEOUT);
+        return;
+    }
+    let (done_tx, done_rx) = oneshot::channel();
+    match shutdown_runtime_on_thread(runtime, move || {
+        let _ = done_tx.send(());
+    }) {
+        Ok(()) => {
+            let _ =
+                tokio::time::timeout(OPS_SHUTDOWN_TIMEOUT + Duration::from_millis(100), done_rx)
+                    .await;
+        }
+        Err(rt) => {
+            // Cannot drop a Tokio runtime directly inside an async runtime without panicking.
+            std::mem::forget(rt);
+        }
+    }
+}
 
 struct ProbeSlotGuard {
     slot: SharedProbe,
@@ -71,12 +153,79 @@ async fn run_readiness_probe(check: Readiness, inflight: &SharedProbe) -> bool {
     matches!(result, Ok(true))
 }
 
+async fn serve_loop(
+    listener: TcpListener,
+    metrics: Arc<Metrics>,
+    readiness: Option<Readiness>,
+    ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+    prometheus_enabled: bool,
+    stopped: &mut oneshot::Receiver<()>,
+) {
+    let permits = Arc::new(Semaphore::new(HTTP_CONCURRENCY));
+    let inflight_probe: SharedProbe = Arc::new(Mutex::new(None));
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut *stopped => break,
+            Some(_) = clients.join_next(), if !clients.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((mut socket, _)) = accepted else {
+                    break;
+                };
+                // JoinSet also stays bounded when completed tasks have not yet been reaped.
+                if clients.len() >= HTTP_CONCURRENCY {
+                    let _ = tokio::time::timeout(
+                        HTTP_DEADLINE,
+                        response(
+                            &mut socket,
+                            "503 Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            b"busy\n",
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let metrics = metrics.clone();
+                let readiness = readiness.clone();
+                let inflight_probe = Arc::clone(&inflight_probe);
+                let ready = Arc::clone(&ready);
+                let draining = Arc::clone(&draining);
+                clients.spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::time::timeout(
+                        HTTP_DEADLINE,
+                        serve(
+                            socket,
+                            metrics,
+                            readiness,
+                            inflight_probe,
+                            ready,
+                            draining,
+                            prometheus_enabled,
+                        ),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
+}
+
 pub struct MetricsServer {
     address: SocketAddr,
     ready: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 pub(crate) type Readiness = Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
@@ -115,53 +264,81 @@ impl MetricsServer {
                 "readiness listener must use loopback".into(),
             ));
         }
-        let listener = TcpListener::bind(address)
-            .await
-            .map_err(|_| Error::Dependency("metrics listener bind failed".into()))?;
-        let address = listener
-            .local_addr()
-            .map_err(|_| Error::Dependency("metrics listener address failed".into()))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("s3search-ops")
+            .build()
+            .map_err(|_| Error::Dependency("metrics runtime creation failed".into()))?;
+        let mut runtime_guard = RuntimeGuard(Some(runtime));
         let ready = Arc::new(AtomicBool::new(initial_ready));
         let draining = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) = oneshot::channel();
         let (stop, mut stopped) = oneshot::channel();
-        let task = tokio::spawn({
-            let ready = Arc::clone(&ready);
-            let draining = Arc::clone(&draining);
-            async move {
-                let permits = Arc::new(Semaphore::new(HTTP_CONCURRENCY));
-                let inflight_probe: SharedProbe = Arc::new(Mutex::new(None));
-                let mut clients = JoinSet::new();
-                loop {
-                    tokio::select! {biased;
-                        _=&mut stopped=>break,
-                        Some(_)=clients.join_next(),if !clients.is_empty()=>{},
-                        accepted=listener.accept()=>{
-                            let Ok((mut socket,_))=accepted else {break;};
-                            // JoinSet also stays bounded when completed tasks have not yet been reaped.
-                            if clients.len()>=HTTP_CONCURRENCY {let _=tokio::time::timeout(HTTP_DEADLINE,response(&mut socket,"503 Service Unavailable","text/plain; charset=utf-8",b"busy\n")).await;continue;}
-                            let Ok(permit)=permits.clone().try_acquire_owned() else {continue;};
-                            let metrics=metrics.clone();
-                            let readiness=readiness.clone();
-                            let inflight_probe=Arc::clone(&inflight_probe);
-                            let ready=Arc::clone(&ready);
-                            let draining=Arc::clone(&draining);
-                            clients.spawn(async move {
-                                let _permit=permit;
-                                let _=tokio::time::timeout(HTTP_DEADLINE,serve(socket,metrics,readiness,inflight_probe,ready,draining,prometheus_enabled)).await;
-                            });
+        let task = runtime_guard
+            .0
+            .as_ref()
+            .expect("ops runtime initialized")
+            .spawn({
+                let ready = Arc::clone(&ready);
+                let draining = Arc::clone(&draining);
+                async move {
+                    let listener = match TcpListener::bind(address).await {
+                        Ok(listener) => listener,
+                        Err(_) => {
+                            let _ = init_tx.send(Err(Error::Dependency(
+                                "metrics listener bind failed".into(),
+                            )));
+                            return;
                         }
+                    };
+                    let address = match listener.local_addr() {
+                        Ok(address) => address,
+                        Err(_) => {
+                            let _ = init_tx.send(Err(Error::Dependency(
+                                "metrics listener address failed".into(),
+                            )));
+                            return;
+                        }
+                    };
+                    if init_tx.send(Ok(address)).is_err() {
+                        return;
                     }
+                    serve_loop(
+                        listener,
+                        metrics,
+                        readiness,
+                        ready,
+                        draining,
+                        prometheus_enabled,
+                        &mut stopped,
+                    )
+                    .await;
                 }
-                clients.abort_all();
-                while clients.join_next().await.is_some() {}
+            });
+        let address = match init_rx.await {
+            Ok(Ok(address)) => address,
+            Ok(Err(err)) => {
+                if let Some(runtime) = runtime_guard.0.take() {
+                    shutdown_runtime_async(runtime).await;
+                }
+                return Err(err);
             }
-        });
+            Err(_) => {
+                if let Some(runtime) = runtime_guard.0.take() {
+                    shutdown_runtime_async(runtime).await;
+                }
+                return Err(Error::Dependency("metrics listener startup failed".into()));
+            }
+        };
+        let runtime = runtime_guard.0.take();
         Ok(Self {
             address,
             ready,
             draining,
             stop: Some(stop),
             task: Some(task),
+            runtime,
         })
     }
     pub(crate) fn set_ready(&self, ready: bool) {
@@ -177,11 +354,27 @@ impl MetricsServer {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(task) = self.task.take() {
-            task.await
-                .map_err(|_| Error::Dependency("metrics shutdown failed".into()))?;
+        let task_result = if let Some(mut task) = self.task.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                match tokio::time::timeout(OPS_SHUTDOWN_TIMEOUT, &mut task).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(Error::Dependency("metrics shutdown failed".into())),
+                    Err(_) => {
+                        task.abort();
+                        Err(Error::Dependency("metrics shutdown timed out".into()))
+                    }
+                }
+            } else {
+                task.await
+                    .map_err(|_| Error::Dependency("metrics shutdown failed".into()))
+            }
+        } else {
+            Ok(())
+        };
+        if let Some(runtime) = self.runtime.take() {
+            shutdown_runtime_async(runtime).await;
         }
-        Ok(())
+        task_result
     }
 }
 impl Drop for MetricsServer {
@@ -191,6 +384,9 @@ impl Drop for MetricsServer {
         }
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        if let Some(runtime) = self.runtime.take() {
+            shutdown_runtime_detached(runtime);
         }
     }
 }

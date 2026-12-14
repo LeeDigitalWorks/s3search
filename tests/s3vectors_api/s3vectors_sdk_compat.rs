@@ -18,7 +18,11 @@ use s3search::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc};
+use std::{io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 
 const REGION: &str = "us-west-2";
 const ACCOUNT_ID: &str = "123456789012";
@@ -97,14 +101,12 @@ fn canonical_tags_uri_and_query(target: &str) -> (String, String) {
     (canonical_uri, canonical_query)
 }
 
-async fn send_signed(
-    client: &reqwest::Client,
-    addr: SocketAddr,
+fn build_signed_headers(
     creds: &Creds<'_>,
     method: &str,
     target: &str,
     body: Option<&[u8]>,
-) -> (u16, Option<String>, Option<String>, Value) {
+) -> (String, Vec<(String, String)>) {
     let body_bytes = body.unwrap_or(b"");
     let now = time::OffsetDateTime::now_utc();
     let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
@@ -168,6 +170,235 @@ async fn send_signed(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
         creds.access_key
     );
+    (auth, hdrs)
+}
+
+fn try_decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..line_end])
+            .expect("chunk size line must be UTF-8")
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let chunk_len = usize::from_str_radix(size_line, 16).expect("chunk size must be valid hex");
+        rest = &rest[line_end + 2..];
+        if chunk_len == 0 {
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(out);
+            }
+            return None;
+        }
+        if rest.len() < chunk_len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..chunk_len]);
+        assert_eq!(
+            &rest[chunk_len..chunk_len + 2],
+            b"\r\n",
+            "missing CRLF after HTTP/1.1 chunk"
+        );
+        rest = &rest[chunk_len + 2..];
+    }
+}
+
+fn try_parse_http1_response(
+    raw_resp: &[u8],
+    eof: bool,
+) -> Option<(u16, Option<String>, Option<String>, Value)> {
+    let header_end = raw_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head_str =
+        std::str::from_utf8(&raw_resp[..header_end]).expect("HTTP/1.1 headers must be UTF-8");
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().expect("missing HTTP/1.1 status line");
+    assert!(
+        status_line.starts_with("HTTP/1."),
+        "unexpected HTTP status line: {status_line}"
+    );
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("missing HTTP status code")
+        .parse()
+        .expect("invalid HTTP status code");
+
+    let mut req_id = None;
+    let mut err_type = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        let (name, val) = line
+            .split_once(':')
+            .expect("malformed HTTP/1.1 response header");
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("x-amzn-requestid") {
+            req_id = Some(val.to_owned());
+        } else if name.eq_ignore_ascii_case("x-amzn-errortype") {
+            err_type = Some(val.to_owned());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = Some(val.parse().expect("invalid content-length"));
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+        }
+    }
+
+    let raw_body = &raw_resp[header_end + 4..];
+    let decoded;
+    let body_slice = if is_chunked {
+        decoded = try_decode_chunked_body(raw_body)?;
+        decoded.as_slice()
+    } else if let Some(len) = content_length {
+        if raw_body.len() < len {
+            if eof {
+                panic!(
+                    "truncated HTTP/1.1 response body: expected {len}, got {}",
+                    raw_body.len()
+                );
+            }
+            return None;
+        }
+        &raw_body[..len]
+    } else if eof {
+        raw_body
+    } else {
+        return None;
+    };
+    let json = serde_json::from_slice(body_slice).unwrap_or_else(|_| json!({}));
+    Some((status, req_id, err_type, json))
+}
+
+/// Sends a signed raw HTTP/1.1 request while concurrently reading the response so an
+/// intentional early 4xx close on an oversized body does not fail the client write loop.
+async fn send_signed_raw_http1(
+    addr: SocketAddr,
+    creds: &Creds<'_>,
+    method: &str,
+    target: &str,
+    body_bytes: &[u8],
+) -> (u16, Option<String>, Option<String>, Value) {
+    use std::fmt::Write as _;
+
+    let (auth, hdrs) = build_signed_headers(creds, method, target, Some(body_bytes));
+    let mut head = format!("{method} {target} HTTP/1.1\r\nauthorization: {auth}\r\n");
+    for (k, v) in &hdrs {
+        let _ = write!(&mut head, "{k}: {v}\r\n");
+    }
+    if !creds.sign_session_token
+        && let Some(token) = creds.session_token
+    {
+        let _ = write!(&mut head, "x-amz-security-token: {token}\r\n");
+    }
+    let _ = write!(
+        &mut head,
+        "content-length: {}\r\nconnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("raw HTTP/1.1 connect");
+    let (mut reader, mut writer) = stream.into_split();
+
+    let write_fut = async {
+        if let Err(err) = writer.write_all(head.as_bytes()).await {
+            assert!(
+                matches!(
+                    err.kind(),
+                    ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                ),
+                "raw HTTP/1.1 header write failed: {err}"
+            );
+            let _ = writer.shutdown().await;
+            return;
+        }
+        let _ = writer.flush().await;
+        tokio::task::yield_now().await;
+        for chunk in body_bytes.chunks(16 * 1024) {
+            if let Err(err) = writer.write_all(chunk).await {
+                assert!(
+                    matches!(
+                        err.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                    ),
+                    "raw HTTP/1.1 body write failed: {err}"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let _ = writer.shutdown().await;
+    };
+
+    let read_fut = async {
+        let mut raw_resp = Vec::new();
+        let mut buf = [0u8; 4096];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => {
+                        return try_parse_http1_response(&raw_resp, true)
+                            .expect("empty or incomplete raw HTTP/1.1 response");
+                    }
+                    Ok(n) => {
+                        raw_resp.extend_from_slice(&buf[..n]);
+                        if let Some(parsed) = try_parse_http1_response(&raw_resp, false) {
+                            return parsed;
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::BrokenPipe
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        if let Some(parsed) = try_parse_http1_response(&raw_resp, true) {
+                            return parsed;
+                        }
+                        panic!("raw HTTP/1.1 response read failed before complete response: {err}");
+                    }
+                    Err(err) => panic!("raw HTTP/1.1 response read failed: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("raw HTTP/1.1 response read timed out")
+    };
+
+    tokio::pin!(write_fut);
+    tokio::pin!(read_fut);
+    let mut write_done = false;
+    loop {
+        tokio::select! {
+            parsed = &mut read_fut => return parsed,
+            () = &mut write_fut, if !write_done => {
+                write_done = true;
+            }
+        }
+    }
+}
+
+async fn send_signed(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    creds: &Creds<'_>,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+) -> (u16, Option<String>, Option<String>, Value) {
+    let body_bytes = body.unwrap_or(b"");
+    let (auth, hdrs) = build_signed_headers(creds, method, target, body);
 
     let url = format!("http://{addr}{target}");
     let req_method = method.parse::<reqwest::Method>().unwrap();
@@ -312,16 +543,16 @@ async fn aws_s3vectors_wire_protocol_conformance_suite() {
 
     // Non-PutVectors >1 MiB body limit stays enforced at 1 MiB.
     let too_big_bucket_body = vec![b' '; 1024 * 1024 + 1];
-    let (oversized_status, _, oversized_err, _) = send_signed(
-        &client,
+    let (oversized_status, oversized_req_id, oversized_err, _) = send_signed_raw_http1(
         addr,
         &creds,
         "POST",
         "/CreateVectorBucket",
-        Some(&too_big_bucket_body),
+        &too_big_bucket_body,
     )
     .await;
     assert_eq!(oversized_status, 400);
+    assert!(oversized_req_id.is_some());
     assert_eq!(oversized_err.as_deref(), Some("ValidationException"));
 
     // 2. Bucket policies (`PutVectorBucketPolicy`, `GetVectorBucketPolicy`, `DeleteVectorBucketPolicy`).

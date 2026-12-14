@@ -471,6 +471,119 @@ pub(crate) mod parser_tests {
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         server.shutdown().await.unwrap();
     }
+
+    struct ReleaseOnDrop(Option<std::sync::mpsc::SyncSender<()>>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn sync_http_get(addr: SocketAddr, path: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+            .expect("ops server connect within 200ms");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn ops_server_serves_livez_and_metrics_while_caller_runtime_blocked() {
+        let caller_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        caller_rt.block_on(async {
+            let server =
+                MetricsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::new(Metrics::default()))
+                    .await
+                    .unwrap();
+            let addr = server.local_addr();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let probe_thread = std::thread::spawn(move || {
+                let _release = ReleaseOnDrop(Some(release_tx));
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("caller worker must enter blocking wait");
+                let start = std::time::Instant::now();
+                let livez = sync_http_get(addr, "/livez");
+                let metrics = sync_http_get(addr, "/metrics");
+                let elapsed = start.elapsed();
+                assert!(
+                    livez.starts_with("HTTP/1.1 200 OK\r\n"),
+                    "unexpected /livez response: {livez}"
+                );
+                assert!(livez.ends_with("\r\n\r\nlive\n"));
+                assert!(
+                    metrics.starts_with("HTTP/1.1 200 OK\r\n"),
+                    "unexpected /metrics response: {metrics}"
+                );
+                assert!(metrics.contains("s3search_"));
+                assert!(
+                    elapsed < Duration::from_millis(200),
+                    "ops probes took {elapsed:?} while caller runtime was blocked"
+                );
+            });
+            entered_tx.send(()).unwrap();
+            // Block the single caller worker thread completely until probes finish.
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("probe thread must release blocked caller worker");
+            probe_thread.join().unwrap();
+            server.shutdown().await.unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn ops_server_bind_error_returns_err_without_panicking() {
+        let first =
+            MetricsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::new(Metrics::default()))
+                .await
+                .unwrap();
+        let err = match MetricsServer::bind(first.local_addr(), Arc::new(Metrics::default())).await
+        {
+            Ok(_) => panic!("second bind on occupied loopback port must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Dependency(_)), "got {err:?}");
+        first.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ops_server_drop_inside_async_and_paused_runtime_never_panics() {
+        let server =
+            MetricsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::new(Metrics::default()))
+                .await
+                .unwrap();
+        let addr = server.local_addr();
+        assert!(
+            sync_http_get(addr, "/livez").starts_with("HTTP/1.1 200 OK\r\n"),
+            "server must serve before drop"
+        );
+        drop(server);
+        assert!(
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "listener must be closed after Drop inside paused async runtime"
+        );
+    }
+
     proptest! {
         #[test]
         fn bounded_header_classification_never_panics(bytes in proptest::collection::vec(any::<u8>(),0..=HEADER_LIMIT)) {
