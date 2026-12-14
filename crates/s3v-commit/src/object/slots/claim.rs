@@ -783,24 +783,30 @@ impl SlotRuntime {
         Ok(())
     }
 
-    pub(super) fn bound_fenced_claims_for_index(
-        claims: &mut BTreeMap<(IndexId, String, u64), ApiClaim>,
+    pub(super) fn ensure_fenced_claim_capacity(
+        claims: &mut BTreeMap<(IndexId, String, u64, u64), ApiClaim>,
         id: &IndexId,
-    ) {
-        let count = claims.keys().filter(|(idx, _, _)| idx == id).count();
-        if count < MAX_FENCED_CLAIMS_PER_INDEX {
-            return;
-        }
-        let to_remove = (count + 1) - MAX_FENCED_CLAIMS_PER_INDEX;
-        let mut keys_for_idx: Vec<(u64, String)> = claims
-            .keys()
-            .filter(|(idx, _, _)| idx == id)
-            .map(|(_, owner, epoch)| (*epoch, owner.clone()))
+        durable_fence_epoch: u64,
+        durable_attempt_id: Option<&str>,
+    ) -> Result<()> {
+        let obsolete: Vec<(IndexId, String, u64, u64)> = claims
+            .iter()
+            .filter(|((idx, _, epoch, _), claim)| {
+                idx == id
+                    && *epoch < durable_fence_epoch
+                    && durable_attempt_id != Some(claim.attempt_id.as_str())
+            })
+            .map(|(key, _)| key.clone())
             .collect();
-        keys_for_idx.sort();
-        for (epoch, owner) in keys_for_idx.into_iter().take(to_remove) {
-            claims.remove(&(id.clone(), owner, epoch));
+        for key in obsolete {
+            claims.remove(&key);
         }
+        if claims.keys().filter(|(idx, _, _, _)| idx == id).count() >= MAX_FENCED_CLAIMS_PER_INDEX {
+            return Err(CommitError::Capacity(
+                "fenced writer claim capacity exceeded".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn claim_writer_for_fence_epoch_inner(
@@ -838,12 +844,15 @@ impl SlotRuntime {
                 self.verify_active_lease(id, lease_owner, lease_epoch)
                     .await?;
             }
-            if let Some((writer, _)) = self.reusable_writer(id, owner).await? {
+            if lease_auth.is_none()
+                && let Some((writer, _)) = self.reusable_writer(id, owner).await?
+            {
                 return Ok(writer);
             }
 
             let allocation = &before.selected.control.allocation;
-            let claim_key = (id.clone(), owner.to_owned(), fence_epoch);
+            let lease_epoch_key = lease_auth.map_or(0, |(_, epoch)| epoch);
+            let claim_key = (id.clone(), owner.to_owned(), fence_epoch, lease_epoch_key);
 
             // Recover an in-flight admission from this runtime that succeeded durably before
             // `finish_claim` could publish the active attempt locally.
@@ -858,23 +867,26 @@ impl SlotRuntime {
                 self.fenced_claims
                     .lock()
                     .await
-                    .retain(|(idx, _, epoch), _| !(idx == id && (*epoch <= fence_epoch)));
+                    .retain(|(idx, _, epoch, le), _| {
+                        !(idx == id && (*epoch, *le) <= (fence_epoch, lease_epoch_key))
+                    });
                 return Ok(token);
             }
 
-            let durable_fence_epoch = match allocation {
-                SlotAllocation::Vacant {} => 0,
+            let (durable_fence_epoch, durable_attempt_id) = match allocation {
+                SlotAllocation::Vacant {} => (0, None),
                 SlotAllocation::Allocated { writer }
                     if before.state.writer.is_none()
                         && before.state.claims == 0
                         && writer.epoch >= 1
                         && writer.owner == "index_initializer" =>
                 {
-                    0
+                    (0, Some(writer.attempt_id.as_str()))
                 }
-                SlotAllocation::Allocated { writer } => {
-                    crate::parse_cell_fence_epoch(&writer.owner).unwrap_or(0)
-                }
+                SlotAllocation::Allocated { writer } => (
+                    crate::parse_cell_fence_epoch(&writer.owner).unwrap_or(0),
+                    Some(writer.attempt_id.as_str()),
+                ),
             };
             if durable_fence_epoch > fence_epoch {
                 self.fenced_claims.lock().await.remove(&claim_key);
@@ -914,7 +926,12 @@ impl SlotRuntime {
                         return Err(CommitError::Fenced);
                     }
                 } else {
-                    Self::bound_fenced_claims_for_index(&mut claims, id);
+                    Self::ensure_fenced_claim_capacity(
+                        &mut claims,
+                        id,
+                        durable_fence_epoch,
+                        durable_attempt_id,
+                    )?;
                     let fresh = ApiClaim::new(allocation.clone());
                     claims.insert(claim_key.clone(), fresh.clone());
                     fresh
@@ -927,7 +944,9 @@ impl SlotRuntime {
             self.fenced_claims
                 .lock()
                 .await
-                .retain(|(idx, _, epoch), _| !(idx == id && *epoch <= fence_epoch));
+                .retain(|(idx, _, epoch, le), _| {
+                    !(idx == id && (*epoch, *le) <= (fence_epoch, lease_epoch_key))
+                });
             Ok(token)
         })
         .await

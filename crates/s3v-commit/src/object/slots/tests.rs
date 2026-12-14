@@ -6939,7 +6939,7 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
         .fenced_claims
         .lock()
         .await
-        .insert((id.clone(), "cf2__api".into(), 2), claim.clone());
+        .insert((id.clone(), "cf2__api".into(), 2, 0), claim.clone());
     let admitted = runtime
         .admit_writer(before, "cf2__api", &claim)
         .await
@@ -6953,13 +6953,12 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
             .await,
         Err(CommitError::Fenced)
     ));
-    assert!(
-        runtime
-            .fenced_claims
-            .lock()
-            .await
-            .contains_key(&(id.clone(), "cf2__api".into(), 2))
-    );
+    assert!(runtime.fenced_claims.lock().await.contains_key(&(
+        id.clone(),
+        "cf2__api".into(),
+        2,
+        0
+    )));
 
     // Retry claim_writer_for_fence_epoch on the same runtime: must resume the in-flight admission
     // without self-fencing or advancing another slot epoch.
@@ -6988,7 +6987,7 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     assert_eq!(peer_w2.epoch, 4);
 
     runtime.fenced_claims.lock().await.insert(
-        (id.clone(), "cf3__api".into(), 3),
+        (id.clone(), "cf3__api".into(), 3, 0),
         ApiClaim {
             predecessor: SlotAllocation::Vacant {},
             attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -7010,7 +7009,7 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
         .unwrap();
     assert_eq!(peer_w3.epoch, 6);
     third_runtime.fenced_claims.lock().await.insert(
-        (id.clone(), "cf3__api".into(), 3),
+        (id.clone(), "cf3__api".into(), 3, 0),
         ApiClaim {
             predecessor: SlotAllocation::Vacant {},
             attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -7030,7 +7029,8 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
             third_runtime.fenced_claims.lock().await.contains_key(&(
                 id.clone(),
                 "cf3__api".into(),
-                3
+                3,
+                0
             )),
             "retry {retry} must retain rejected predecessor binding"
         );
@@ -7042,33 +7042,57 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
             if writer.owner == "cf3__api" && writer.epoch == peer_w3.epoch
     ));
 
-    // Bounding: inserting > MAX_FENCED_CLAIMS_PER_INDEX entries evicts the lowest fence_epoch.
+    // Saturation without durable advance must NOT evict gen-3's predecessor binding; instead,
+    // higher-gen claims fail closed with Capacity until durable_fence_epoch advances past gen 3.
     {
         let mut claims = third_runtime.fenced_claims.lock().await;
-        claims.clear();
-        for epoch in 1..=(super::MAX_FENCED_CLAIMS_PER_INDEX as u64) {
+        for epoch in 4..=(super::MAX_FENCED_CLAIMS_PER_INDEX as u64 + 2) {
             claims.insert(
-                (id.clone(), format!("cf{epoch}__api"), epoch),
+                (id.clone(), format!("cf{epoch}__api"), epoch, 0),
                 ApiClaim::new(SlotAllocation::Vacant {}),
             );
         }
-        SlotRuntime::bound_fenced_claims_for_index(&mut claims, &id);
-        claims.insert(
-            (
-                id.clone(),
-                format!("cf{}__api", super::MAX_FENCED_CLAIMS_PER_INDEX + 1),
-                (super::MAX_FENCED_CLAIMS_PER_INDEX + 1) as u64,
-            ),
-            ApiClaim::new(SlotAllocation::Vacant {}),
-        );
         assert_eq!(claims.len(), super::MAX_FENCED_CLAIMS_PER_INDEX);
-        assert!(!claims.contains_key(&(id.clone(), "cf1__api".into(), 1)));
-        assert!(claims.contains_key(&(
-            id,
-            format!("cf{}__api", super::MAX_FENCED_CLAIMS_PER_INDEX + 1),
-            (super::MAX_FENCED_CLAIMS_PER_INDEX + 1) as u64,
-        )));
     }
+    assert!(matches!(
+        third_runtime
+            .claim_writer_for_fence_epoch(&id, "cf19__api", 19)
+            .await,
+        Err(CommitError::Capacity(_))
+    ));
+    assert!(matches!(
+        third_runtime
+            .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
+            .await,
+        Err(CommitError::Fenced)
+    ));
+    assert!(third_runtime.fenced_claims.lock().await.contains_key(&(
+        id.clone(),
+        "cf3__api".into(),
+        3,
+        0
+    )));
+    let durable_still = other_runtime.load(&id).await.unwrap();
+    assert!(matches!(
+        &durable_still.selected.control.allocation,
+        SlotAllocation::Allocated { writer }
+            if writer.owner == "cf3__api" && writer.epoch == peer_w3.epoch
+    ));
+
+    // Once durable control advances to gen 4, gen 3 becomes provably obsolete so gen 19 can
+    // prune it safely and succeed.
+    let peer_w4 = other_runtime
+        .claim_writer_for_fence_epoch(&id, "cf4__api", 4)
+        .await
+        .unwrap();
+    assert_eq!(peer_w4.epoch, 7);
+    let w19 = third_runtime
+        .claim_writer_for_fence_epoch(&id, "cf19__api", 19)
+        .await
+        .unwrap();
+    assert_eq!(w19.owner, "cf19__api");
+    assert_eq!(w19.epoch, 8);
+    assert!(third_runtime.fenced_claims.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -7215,7 +7239,12 @@ async fn stale_lease_paused_after_validation_cannot_displace_standby_slot_claim(
                 .await
         }
     });
-    paused_store.paused.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        paused_store.paused.notified(),
+    )
+    .await
+    .expect("task_a should pause inside CONTROL conditional PUT");
     clock.0.store(100_000 + ttl_ms, Ordering::SeqCst);
     paused_store.resume.notify_one();
     assert!(matches!(
@@ -7243,7 +7272,12 @@ async fn stale_lease_paused_after_validation_cannot_displace_standby_slot_claim(
         }
     });
     // Task A passed initial check #1 cleanly and is now paused on check #2 inside admit_writer_checked.
-    paused_store.paused.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        paused_store.paused.notified(),
+    )
+    .await
+    .expect("task_a should pause inside CONTROL conditional PUT");
 
     // Lease expires; Runtime B takes over the lease and claims durable slot owner cf1__writer-b.
     let now_b = now2 + ttl_ms;
@@ -7262,12 +7296,216 @@ async fn stale_lease_paused_after_validation_cannot_displace_standby_slot_claim(
     // Resume Runtime A: it must fail Fenced without displacing Runtime B's cf1__writer-b slot.
     paused_store.pause_on_lease_get.store(0, Ordering::SeqCst);
     paused_store.resume.notify_one();
-    assert!(matches!(task_a.await.unwrap(), Err(CommitError::Fenced)));
+    let a_result = tokio::time::timeout(std::time::Duration::from_secs(5), task_a)
+        .await
+        .expect("task_a should finish after resume")
+        .unwrap();
+    assert!(matches!(a_result, Err(CommitError::Fenced)));
 
     let final_loaded = rt_b.load(&id).await.unwrap();
     assert!(matches!(
         &final_loaded.selected.control.allocation,
         SlotAllocation::Allocated { writer }
             if writer.owner == "cf1__writer-b" && writer.epoch == tok_b.epoch
+    ));
+}
+
+#[tokio::test]
+async fn returning_lease_holder_mints_new_fence_blocking_paused_stale_admit() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct PauseClock(std::sync::atomic::AtomicU64);
+    impl crate::Clock for PauseClock {
+        fn now_ms(&self) -> Result<u64> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ControlPutPauseStore {
+        inner: Arc<object_store::memory::InMemory>,
+        pause_on_control_put: AtomicUsize,
+        control_puts: AtomicUsize,
+        paused: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl std::fmt::Display for ControlPutPauseStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ControlPutPauseStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ControlPutPauseStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            if !location.as_ref().contains("writer-lease")
+                && matches!(opts.mode, PutMode::Update(_))
+            {
+                let target = self.pause_on_control_put.load(Ordering::SeqCst);
+                if target > 0 {
+                    let count = self.control_puts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == target {
+                        self.paused.notify_one();
+                        self.resume.notified().await;
+                    }
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let shared_inner = Arc::new(object_store::memory::InMemory::new());
+    let paused_store = Arc::new(ControlPutPauseStore {
+        inner: shared_inner.clone(),
+        pause_on_control_put: AtomicUsize::new(0),
+        control_puts: AtomicUsize::new(0),
+        paused: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let clock = Arc::new(PauseClock(std::sync::atomic::AtomicU64::new(100_000)));
+    let mut rt_a = SlotRuntime::new(paused_store.clone(), "returning-lease", None, false).unwrap();
+    rt_a.clock = clock.clone();
+    let rt_a = Arc::new(rt_a);
+    let mut rt_b = SlotRuntime::new(shared_inner, "returning-lease", None, false).unwrap();
+    rt_b.clock = clock.clone();
+    let rt_b = Arc::new(rt_b);
+    let id = IndexId {
+        tenant: "acme".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    rt_b.create_index(&id, &schema).await.unwrap();
+    let ttl_ms = 5_000;
+
+    // 1. Runtime B acquires lease #1 and claims durable slot allocation P (epoch 2).
+    let lease_b1 = rt_b
+        .claims
+        .acquire_writer_lease(&id, "writer-b", "http://127.0.0.1:9002", 100_000, ttl_ms)
+        .await
+        .unwrap();
+    let tok_b1 = rt_b
+        .claim_writer_for_lease_fence(&id, 1, "writer-b", lease_b1.epoch)
+        .await
+        .unwrap();
+    assert_eq!(tok_b1.owner, "cf1__writer-b");
+    assert_eq!(tok_b1.epoch, 2);
+
+    // 2. Lease #1 expires; Runtime A acquires lease #2 and pauses inside CONTROL conditional PUT
+    // after passing both verify_active_lease checks with predecessor = P.
+    let now_a = 100_000 + ttl_ms;
+    clock.0.store(now_a, Ordering::SeqCst);
+    let lease_a = rt_a
+        .claims
+        .takeover_expired_writer_lease(&id, "writer-a", "http://127.0.0.1:9001", now_a, ttl_ms)
+        .await
+        .unwrap();
+    paused_store.control_puts.store(0, Ordering::SeqCst);
+    paused_store.pause_on_control_put.store(1, Ordering::SeqCst);
+    let task_a = tokio::spawn({
+        let rt_a = rt_a.clone();
+        let id = id.clone();
+        async move {
+            rt_a.claim_writer_for_lease_fence(&id, 1, "writer-a", lease_a.epoch)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        paused_store.paused.notified(),
+    )
+    .await
+    .expect("task_a should pause inside CONTROL conditional PUT");
+
+    // 3. Lease #2 expires; Runtime B returns and acquires lease #3. Returning lease holder B must
+    // NOT short-circuit reusable_writer: it must mint durable allocation P' (epoch 3 > 2).
+    let now_b2 = now_a + ttl_ms;
+    clock.0.store(now_b2, Ordering::SeqCst);
+    let lease_b2 = rt_b
+        .claims
+        .takeover_expired_writer_lease(&id, "writer-b", "http://127.0.0.1:9002", now_b2, ttl_ms)
+        .await
+        .unwrap();
+    let tok_b2 = rt_b
+        .claim_writer_for_lease_fence(&id, 1, "writer-b", lease_b2.epoch)
+        .await
+        .unwrap();
+    assert_eq!(tok_b2.owner, "cf1__writer-b");
+    assert_eq!(tok_b2.epoch, 3);
+
+    // 4. Resume A's in-flight conditional PUT: P -> P' already changed CONTROL, so A's CAS loses
+    // and predecessor P != P' forces Err(CommitError::Fenced).
+    paused_store.pause_on_control_put.store(0, Ordering::SeqCst);
+    paused_store.resume.notify_one();
+    let a_result = tokio::time::timeout(std::time::Duration::from_secs(5), task_a)
+        .await
+        .expect("task_a should finish after resume")
+        .unwrap();
+    assert!(matches!(a_result, Err(CommitError::Fenced)));
+
+    let final_loaded = rt_b.load(&id).await.unwrap();
+    assert!(matches!(
+        &final_loaded.selected.control.allocation,
+        SlotAllocation::Allocated { writer }
+            if writer.owner == "cf1__writer-b" && writer.epoch == tok_b2.epoch
     ));
 }

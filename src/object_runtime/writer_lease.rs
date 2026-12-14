@@ -21,6 +21,7 @@ struct HeldLease {
     lease: WriterLease,
     slot_claimed: bool,
     claimed_fence_epoch: Option<u64>,
+    claimed_lease_epoch: Option<u64>,
 }
 
 /// Maintains active object-backed [`WriterLease`] ownership across configured indexes.
@@ -278,6 +279,7 @@ impl WriterLeaseSupervisor {
                         Ok(lease) => {
                             let claim_res = if current.slot_claimed
                                 && current.claimed_fence_epoch == required_fence_epoch
+                                && current.claimed_lease_epoch == Some(lease.epoch)
                             {
                                 Ok(())
                             } else {
@@ -292,6 +294,7 @@ impl WriterLeaseSupervisor {
                                             lease: lease.clone(),
                                             slot_claimed: true,
                                             claimed_fence_epoch: required_fence_epoch,
+                                            claimed_lease_epoch: Some(lease.epoch),
                                         },
                                     );
                                     owned_ready.insert(id.clone(), lease.clone());
@@ -313,6 +316,7 @@ impl WriterLeaseSupervisor {
                                             lease: lease.clone(),
                                             slot_claimed: false,
                                             claimed_fence_epoch: None,
+                                            claimed_lease_epoch: None,
                                         },
                                     );
                                     unready.insert(id.clone());
@@ -364,6 +368,7 @@ impl WriterLeaseSupervisor {
                                             lease: lease.clone(),
                                             slot_claimed: true,
                                             claimed_fence_epoch: required_fence_epoch,
+                                            claimed_lease_epoch: Some(lease.epoch),
                                         },
                                     );
                                     owned_ready.insert(id.clone(), lease.clone());
@@ -384,6 +389,7 @@ impl WriterLeaseSupervisor {
                                             lease: lease.clone(),
                                             slot_claimed: false,
                                             claimed_fence_epoch: None,
+                                            claimed_lease_epoch: None,
                                         },
                                     );
                                     unready.insert(id.clone());
