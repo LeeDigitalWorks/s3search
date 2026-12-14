@@ -1314,13 +1314,30 @@ mod tests {
         engine.evict_tenant_cache("tenant-disk");
         assert!(!tmp.path().read_dir().unwrap().any(|e| {
             e.ok().is_some_and(|e| {
-                e.path().is_dir()
+                !e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".purging-"))
+                    && e.path().is_dir()
                     && e.path()
                         .read_dir()
                         .map(|mut d| d.next().is_some())
                         .unwrap_or(false)
             })
         }));
+        let purge_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tmp.path().read_dir().unwrap().any(|e| {
+            e.ok().is_some_and(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".purging-"))
+            })
+        }) {
+            assert!(
+                tokio::time::Instant::now() < purge_deadline,
+                "timed out waiting for off-thread `.purging-*` removal"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
         let no_ram_engine = Engine::new(metadata, blobs)
             .with_vector_only_checkpoints(true)
             .with_checkpoint_cache(0)

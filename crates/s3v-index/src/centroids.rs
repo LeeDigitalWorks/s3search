@@ -155,7 +155,7 @@ fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
-fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f32; 4] {
+pub fn dot_f32_4x8(c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32], q: &[f32]) -> [f32; 4] {
     let n = q.len();
     let (qc, q_rem) = q[..n].as_chunks::<8>();
     let (c0c, c0_rem) = c0[..n].as_chunks::<8>();
@@ -228,7 +228,7 @@ fn squared_dist_from_dot_f32(
     q: &[f32],
     q_norm_sq: f32,
     dot: f32,
-) -> Option<f64> {
+) -> Option<f32> {
     let sum_sq = center_norm_sq + q_norm_sq;
     let approx = sum_sq - 2.0_f32 * dot;
     let dist = if approx.is_finite() && sum_sq.is_finite() && approx > sum_sq * 1e-4_f32 {
@@ -239,7 +239,42 @@ fn squared_dist_from_dot_f32(
     if !dist.is_finite() {
         return None;
     }
-    Some(f64::from(dist))
+    Some(dist)
+}
+
+const STACK_RANK_CAP: usize = 64;
+
+#[inline]
+fn cmp_ranked_f32(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering {
+    a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+}
+
+#[inline]
+fn sift_down_max_ranked(heap: &mut [(usize, f32)], mut idx: usize) {
+    let len = heap.len();
+    loop {
+        let left = 2 * idx + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let mut largest = left;
+        if right < len && cmp_ranked_f32(&heap[right], &heap[left]) == std::cmp::Ordering::Greater {
+            largest = right;
+        }
+        if cmp_ranked_f32(&heap[largest], &heap[idx]) != std::cmp::Ordering::Greater {
+            break;
+        }
+        heap.swap(idx, largest);
+        idx = largest;
+    }
+}
+
+#[inline]
+fn heapify_max_ranked(heap: &mut [(usize, f32)]) {
+    for idx in (0..heap.len() / 2).rev() {
+        sift_down_max_ranked(heap, idx);
+    }
 }
 
 /// Contiguous flat `f32` centroid matrix with precomputed squared norms for fast
@@ -327,8 +362,10 @@ impl FlatCentersF32 {
     /// Returns `None` if `vector` length/values or any intermediate `f32` arithmetic overflows,
     /// allowing callers to fall back seamlessly to `f64` ranking.
     pub fn rank(&self, metric: Metric, vector: &[f32], top_k: usize) -> Option<Vec<usize>> {
-        self.rank_with_distances(metric, vector, top_k)
-            .map(|rows| rows.into_iter().map(|(idx, _)| idx).collect())
+        if self.count == 0 || top_k == 0 {
+            return Some(Vec::new());
+        }
+        self.with_normalized_query(metric, vector, |q| self.rank_prepared_indices(q, top_k))
     }
 
     /// Ranks centers using a pre-validated, metric-normalized `f32` query slice, skipping
@@ -340,8 +377,7 @@ impl FlatCentersF32 {
         if q.len() != self.dimension {
             return None;
         }
-        self.rank_prepared_scored(q, top_k)
-            .map(|rows| rows.into_iter().map(|(idx, _)| idx).collect())
+        self.rank_prepared_indices(q, top_k)
     }
 
     /// Ranks centers against `vector`, returning up to `top_k` `(ordinal, squared_distance)`
@@ -355,6 +391,15 @@ impl FlatCentersF32 {
         if self.count == 0 || top_k == 0 {
             return Some(Vec::new());
         }
+        self.with_normalized_query(metric, vector, |q| self.rank_prepared_scored(q, top_k))
+    }
+
+    fn with_normalized_query<R>(
+        &self,
+        metric: Metric,
+        vector: &[f32],
+        f: impl FnOnce(&[f32]) -> Option<R>,
+    ) -> Option<R> {
         if vector.len() != self.dimension || vector.iter().any(|x| !x.is_finite()) {
             return None;
         }
@@ -379,7 +424,7 @@ impl FlatCentersF32 {
                     }
                     *dst = v;
                 }
-                return self.rank_prepared_scored(&q_buf[..self.dimension], top_k);
+                return f(&q_buf[..self.dimension]);
             }
             let mut q_vec = Vec::with_capacity(self.dimension);
             for &x in vector {
@@ -389,18 +434,21 @@ impl FlatCentersF32 {
                 }
                 q_vec.push(v);
             }
-            return self.rank_prepared_scored(&q_vec, top_k);
+            return f(&q_vec);
         }
-        self.rank_prepared_scored(vector, top_k)
+        f(vector)
     }
 
-    fn rank_prepared_scored(&self, q: &[f32], top_k: usize) -> Option<Vec<(usize, f32)>> {
+    #[inline]
+    fn visit_squared_distances<F>(&self, q: &[f32], mut on_score: F) -> Option<()>
+    where
+        F: FnMut(usize, f32),
+    {
         let dim = self.dimension;
         let q_norm_sq = dot_f32_8(q, q);
         if !q_norm_sq.is_finite() {
             return None;
         }
-        let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(self.count);
         let mut i = 0;
         while i + 4 <= self.count {
             let b0 = i * dim;
@@ -412,43 +460,68 @@ impl FlatCentersF32 {
             let slices = [c0, c1, c2, c3];
             for (lane, &dot) in dots.iter().enumerate() {
                 let idx = i + lane;
-                let sum_sq = self.center_norm_sq[idx] + q_norm_sq;
-                let approx = sum_sq - 2.0_f32 * dot;
-                let dist = if approx.is_finite() && sum_sq.is_finite() && approx >= sum_sq * 1e-3 {
-                    approx
-                } else {
-                    squared_distance_f32(slices[lane], q)
-                };
-                if !dist.is_finite() {
-                    return None;
-                }
-                ranked.push((idx, dist));
+                let dist = squared_dist_from_dot_f32(
+                    slices[lane],
+                    self.center_norm_sq[idx],
+                    q,
+                    q_norm_sq,
+                    dot,
+                )?;
+                on_score(idx, dist);
             }
             i += 4;
         }
         while i < self.count {
             let center = &self.centers_flat[i * dim..(i + 1) * dim];
-            let sum_sq = self.center_norm_sq[i] + q_norm_sq;
-            let approx = sum_sq - 2.0_f32 * dot_f32_8(center, q);
-            let dist = if approx.is_finite() && sum_sq.is_finite() && approx >= sum_sq * 1e-3 {
-                approx
-            } else {
-                squared_distance_f32(center, q)
-            };
-            if !dist.is_finite() {
-                return None;
-            }
-            ranked.push((i, dist));
+            let dot = dot_f32_8(center, q);
+            let dist =
+                squared_dist_from_dot_f32(center, self.center_norm_sq[i], q, q_norm_sq, dot)?;
+            on_score(i, dist);
             i += 1;
         }
-        let keep = top_k.min(ranked.len());
+        Some(())
+    }
+
+    fn rank_prepared_indices(&self, q: &[f32], top_k: usize) -> Option<Vec<usize>> {
+        let keep = top_k.min(self.count);
+        if keep == 0 {
+            return Some(Vec::new());
+        }
+        if keep <= STACK_RANK_CAP {
+            let mut heap = [(0_usize, 0.0_f32); STACK_RANK_CAP];
+            let mut len = 0_usize;
+            self.visit_squared_distances(q, |idx, dist| {
+                if len < keep {
+                    heap[len] = (idx, dist);
+                    len += 1;
+                    if len == keep {
+                        heapify_max_ranked(&mut heap[..keep]);
+                    }
+                } else if cmp_ranked_f32(&(idx, dist), &heap[0]) == std::cmp::Ordering::Less {
+                    heap[0] = (idx, dist);
+                    sift_down_max_ranked(&mut heap[..keep], 0);
+                }
+            })?;
+            let top = &mut heap[..len];
+            top.sort_by(cmp_ranked_f32);
+            return Some(top.iter().map(|&(idx, _)| idx).collect());
+        }
+        self.rank_prepared_scored(q, keep)
+            .map(|rows| rows.into_iter().map(|(idx, _)| idx).collect())
+    }
+
+    fn rank_prepared_scored(&self, q: &[f32], top_k: usize) -> Option<Vec<(usize, f32)>> {
+        let keep = top_k.min(self.count);
+        if keep == 0 {
+            return Some(Vec::new());
+        }
+        let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(self.count);
+        self.visit_squared_distances(q, |idx, dist| ranked.push((idx, dist)))?;
         if keep < ranked.len() {
-            ranked.select_nth_unstable_by(keep, |a, b| {
-                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
-            });
+            ranked.select_nth_unstable_by(keep - 1, cmp_ranked_f32);
             ranked.truncate(keep);
         }
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_by(cmp_ranked_f32);
         Some(ranked)
     }
 
@@ -496,45 +569,8 @@ impl FlatCentersF32 {
     }
 
     fn squared_distances_prepared(&self, q: &[f32]) -> Option<Vec<f64>> {
-        let dim = self.dimension;
-        let q_norm_sq = dot_f32_8(q, q);
-        if !q_norm_sq.is_finite() {
-            return None;
-        }
         let mut out = Vec::with_capacity(self.count);
-        let mut i = 0;
-        while i + 4 <= self.count {
-            let b0 = i * dim;
-            let c0 = &self.centers_flat[b0..b0 + dim];
-            let c1 = &self.centers_flat[b0 + dim..b0 + 2 * dim];
-            let c2 = &self.centers_flat[b0 + 2 * dim..b0 + 3 * dim];
-            let c3 = &self.centers_flat[b0 + 3 * dim..b0 + 4 * dim];
-            let dots = dot_f32_4x8(c0, c1, c2, c3, q);
-            let slices = [c0, c1, c2, c3];
-            for (lane, &dot) in dots.iter().enumerate() {
-                let idx = i + lane;
-                out.push(squared_dist_from_dot_f32(
-                    slices[lane],
-                    self.center_norm_sq[idx],
-                    q,
-                    q_norm_sq,
-                    dot,
-                )?);
-            }
-            i += 4;
-        }
-        while i < self.count {
-            let center = &self.centers_flat[i * dim..(i + 1) * dim];
-            let dot = dot_f32_8(center, q);
-            out.push(squared_dist_from_dot_f32(
-                center,
-                self.center_norm_sq[i],
-                q,
-                q_norm_sq,
-                dot,
-            )?);
-            i += 1;
-        }
+        self.visit_squared_distances(q, |_, dist| out.push(f64::from(dist)))?;
         Some(out)
     }
 }
@@ -871,5 +907,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flat_centers_f32_rank_selection_handles_boundaries_ties_and_large_top_k() {
+        // Construct centers whose distances against `query = [0.0; 9]` have deliberate
+        // ties and an element at `keep - 1` vs `keep` to exercise `select_nth_unstable_by(keep - 1)`
+        // and the stack-heap (`<= 64`) vs full-buffer (`> 64`) paths.
+        let dim = 9;
+        let query = vec![0.0_f32; dim];
+
+        // 1) Small dataset with ties and distinct orderings across 4-center SIMD + remainder.
+        // Center squared distances from 0:
+        // idx 0: 9.0, idx 1: 4.0, idx 2: 4.0 (tie with 1), idx 3: 1.0,
+        // idx 4: 4.0 (tie with 1, 2), idx 5: 0.0, idx 6: 16.0
+        let norms = [3.0_f64, 2.0, 2.0, 1.0, 2.0, 0.0, 4.0];
+        let small_rows: Vec<Vec<f64>> = norms
+            .iter()
+            .map(|&v| {
+                let mut row = vec![0.0_f64; dim];
+                row[0] = v;
+                row
+            })
+            .collect();
+        let small = FlatCentersF32::from_f64_rows(&small_rows).unwrap();
+        let full_expected = [
+            (5_usize, 0.0_f32),
+            (3, 1.0),
+            (1, 4.0),
+            (2, 4.0),
+            (4, 4.0),
+            (0, 9.0),
+            (6, 16.0),
+        ];
+        // Table-driven boundary cases: keep=0, keep=1, ties straddling keep, keep=len-1, keep=len, >len.
+        let cases = [
+            ("keep_0", 0_usize),
+            ("keep_1", 1),
+            ("keep_2_before_tie", 2),
+            ("keep_3_tie_edge_first", 3),
+            ("keep_4_tie_edge_middle", 4),
+            ("keep_5_after_tie", 5),
+            ("keep_len_minus_1", small.count() - 1),
+            ("keep_len", small.count()),
+            ("keep_above_len", small.count() + 4),
+        ];
+        for (name, top_k) in cases {
+            let keep = top_k.min(small.count());
+            let exp_scored: Vec<(usize, f32)> = full_expected[..keep].to_vec();
+            let exp_indices: Vec<usize> = exp_scored.iter().map(|&(i, _)| i).collect();
+
+            assert_eq!(
+                small.rank_prepared_scored(&query, top_k).unwrap(),
+                exp_scored,
+                "case={name} rank_prepared_scored"
+            );
+            assert_eq!(
+                small
+                    .rank_with_distances(Metric::Euclidean, &query, top_k)
+                    .unwrap(),
+                exp_scored,
+                "case={name} rank_with_distances"
+            );
+            assert_eq!(
+                small.rank(Metric::Euclidean, &query, top_k).unwrap(),
+                exp_indices,
+                "case={name} rank"
+            );
+            assert_eq!(
+                small.rank_prepared(&query, top_k).unwrap(),
+                exp_indices,
+                "case={name} rank_prepared"
+            );
+        }
+
+        // 2) Large dataset crossing STACK_RANK_CAP (64) to exercise both stack-heap and
+        // `select_nth_unstable_by(keep - 1)` on larger `top_k`.
+        let large_count = 83_usize;
+        let large_rows: Vec<Vec<f64>> = (0..large_count)
+            .map(|c| {
+                let mut row = vec![0.0_f64; dim];
+                // Non-monotonic distances with deliberate ties every 7 rows.
+                row[0] = ((c * 13) % 19) as f64;
+                row[1] = 0.5;
+                row
+            })
+            .collect();
+        let large = FlatCentersF32::from_f64_rows(&large_rows).unwrap();
+        let all_dists = large.squared_distances_for_f32(&query).unwrap();
+        let mut ref_all: Vec<(usize, f32)> = all_dists
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (i, d as f32))
+            .collect();
+        ref_all.sort_by(cmp_ranked_f32);
+
+        for (name, top_k) in [
+            ("large_0", 0_usize),
+            ("large_1", 1),
+            ("large_64_stack_cap", STACK_RANK_CAP),
+            ("large_65_heap_spill", STACK_RANK_CAP + 1),
+            ("large_len_minus_1", large_count - 1),
+            ("large_len", large_count),
+        ] {
+            let keep = top_k.min(large_count);
+            let exp_scored = ref_all[..keep].to_vec();
+            let exp_indices: Vec<usize> = exp_scored.iter().map(|&(i, _)| i).collect();
+            assert_eq!(
+                large
+                    .rank_with_distances(Metric::Euclidean, &query, top_k)
+                    .unwrap(),
+                exp_scored,
+                "case={name} rank_with_distances"
+            );
+            assert_eq!(
+                large.rank(Metric::Euclidean, &query, top_k).unwrap(),
+                exp_indices,
+                "case={name} rank"
+            );
+            assert_eq!(
+                large.rank_prepared(&query, top_k).unwrap(),
+                exp_indices,
+                "case={name} rank_prepared"
+            );
+        }
+
+        // Verify overflow/non-finite rejection still returns None across all centers even when keep=1.
+        let mut bad_q = vec![0.0_f32; dim];
+        bad_q[0] = f32::NAN;
+        assert!(small.rank_prepared(&bad_q, 1).is_none());
+        assert!(small.rank(Metric::Euclidean, &bad_q, 1).is_none());
+        assert!(
+            small
+                .rank_with_distances(Metric::Euclidean, &bad_q, 1)
+                .is_none()
+        );
     }
 }

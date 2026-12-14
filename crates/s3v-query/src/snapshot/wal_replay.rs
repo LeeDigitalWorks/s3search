@@ -2,11 +2,13 @@ use super::{
     CheckpointKey, Error, IndexId, IndexSchema, Mutation, ProtectedCheckpointFactory,
     ReadCpuPermit, Records, Result, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotReadRef,
     SnapshotRecords, TextArchiveData, VersionedDocument, WalFlightParticipant, WalKey, WalRef,
-    checkpoint_cpu_trace, read_cpu_trace, wal_batch_budget, wal_key_summary::WalKeySummary,
+    checkpoint_cpu_trace, read_cache, read_cpu_trace, wal_batch_budget,
+    wal_key_summary::WalKeySummary,
 };
 use futures::StreamExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{Hash, Hasher},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -766,6 +768,49 @@ impl Drop for WalFetchTiming<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WalKeyRef<'a> {
+    index: &'a IndexId,
+    schema: &'a IndexSchema,
+    reference: &'a WalRef,
+}
+
+impl Hash for WalKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.schema.hash(state);
+        read_cache::hash_object_ref_fast(&self.reference.object, state);
+        self.reference.token.hash(state);
+        self.reference.request_id.hash(state);
+        self.reference.digest.hash(state);
+        self.reference.slot.hash(state);
+    }
+}
+
+impl read_cache::KeyEquivalent<WalKey> for WalKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &WalKey) -> bool {
+        self.index == &key.index && self.schema == &key.schema && self.reference == &key.reference
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        &self.index.tenant
+    }
+}
+
+fn live_wal_verified_ref(
+    cache: Option<&SnapshotCache>,
+    key_ref: &WalKeyRef<'_>,
+    owner: &SharedWalBatchBudget,
+) -> Option<Arc<wal_batch_budget::BudgetedWalBatch>> {
+    let live_wal = cache?.live_wal.as_ref()?;
+    let entry = live_wal.get_ref(key_ref)?;
+    let batch = entry.lock().expect("live WAL batch").batch.upgrade()?;
+    batch.reserved_by(owner).then_some(batch)
+}
+
 async fn fetch_wal<'a>(
     blobs: SnapshotReadRef<'_>,
     id: &IndexId,
@@ -781,55 +826,54 @@ async fn fetch_wal<'a>(
             .as_ref()
             .is_none_or(|(owner, _)| owner.shares_budget_with(budget))
     });
+    let key_ref = WalKeyRef {
+        index: id,
+        schema,
+        reference,
+    };
+    if let Some(batch) = cache.and_then(|cache| cache.wal.get_ref(&key_ref)) {
+        return Ok((reference, None, WalRead::Cached(batch)));
+    }
+    if let Some(batch) = live_wal_verified_ref(cache, &key_ref, budget) {
+        return Ok((reference, None, WalRead::Live(batch, None)));
+    }
     let key = cache.map(|_| WalKey {
         index: id.clone(),
         schema: schema.clone(),
         reference: reference.clone(),
     });
-    let live = || cache?.live_wal.as_ref()?.verified(key.as_ref()?, budget);
-    let read = match cache
-        .zip(key.as_ref())
-        .and_then(|(cache, key)| cache.wal.get(key))
-    {
-        Some(batch) => WalRead::Cached(batch),
-        None => {
-            if let Some(batch) = live() {
-                return Ok((reference, key, WalRead::Live(batch, None)));
-            }
-            let fetch = async {
-                if let Some(attempts) = attempts {
-                    attempts.fetch_add(1, Relaxed);
-                }
-                blobs.get(&reference.object).await
-            };
-            let fetch_key = key.as_ref();
-            let fetch = || async move {
-                match cache
-                    .and_then(|cache| cache.wal_loads.as_ref())
-                    .zip(fetch_key)
-                {
-                    Some((loads, key)) => loads.read(key, fetch).await,
-                    None => fetch.await,
-                }
-            };
-            let participant = cache.and_then(|cache| {
-                let (_, slots) = cache.wal_decode_flights.as_ref()?;
-                cache.live_wal.as_ref()?.participate(key.as_ref()?, slots)
-            });
-            // Any waiter may initialize when the preceding initializer cancels.
-            // A participant holds no GET permit while waiting on either cell.
-            let bytes = match &participant {
-                Some(p) => p.flight.payload.get_or_try_init(fetch).await?.clone(),
-                None => fetch().await?,
-            };
-            if participant.is_some() {
-                WalRead::Fetched(bytes, participant)
-            } else {
-                match live() {
-                    Some(batch) => WalRead::Live(batch, Some(bytes.len())),
-                    None => WalRead::Fetched(bytes, None),
-                }
-            }
+    let fetch = async {
+        if let Some(attempts) = attempts {
+            attempts.fetch_add(1, Relaxed);
+        }
+        blobs.get(&reference.object).await
+    };
+    let fetch_key = key.as_ref();
+    let fetch = || async move {
+        match cache
+            .and_then(|cache| cache.wal_loads.as_ref())
+            .zip(fetch_key)
+        {
+            Some((loads, key)) => loads.read(key, fetch).await,
+            None => fetch.await,
+        }
+    };
+    let participant = cache.and_then(|cache| {
+        let (_, slots) = cache.wal_decode_flights.as_ref()?;
+        cache.live_wal.as_ref()?.participate(key.as_ref()?, slots)
+    });
+    // Any waiter may initialize when the preceding initializer cancels.
+    // A participant holds no GET permit while waiting on either cell.
+    let bytes = match &participant {
+        Some(p) => p.flight.payload.get_or_try_init(fetch).await?.clone(),
+        None => fetch().await?,
+    };
+    let read = if participant.is_some() {
+        WalRead::Fetched(bytes, participant)
+    } else {
+        match cache.and_then(|cache| cache.live_wal.as_ref()?.verified(key.as_ref()?, budget)) {
+            Some(batch) => WalRead::Live(batch, Some(bytes.len())),
+            None => WalRead::Fetched(bytes, None),
         }
     };
     Ok((reference, key, read))
@@ -914,10 +958,23 @@ pub(super) async fn load_wal_refs(
                 continue;
             }
             WalRead::Cached(batch) => {
-                if let Some((owner, identity)) = cache.zip(key.as_ref())
+                if let Some(owner) = cache
                     && let Some(summaries) = &owner.wal_key_summaries
+                    && reference.slot.is_some()
                 {
-                    WalKeySummary::remember(summaries, &owner.wal, identity, batch.batch());
+                    let key_ref = WalKeyRef {
+                        index: id,
+                        schema,
+                        reference,
+                    };
+                    if summaries.get_ref(&key_ref).is_none() {
+                        let identity = WalKey {
+                            index: id.clone(),
+                            schema: schema.clone(),
+                            reference: reference.clone(),
+                        };
+                        WalKeySummary::remember(summaries, &owner.wal, &identity, batch.batch());
+                    }
                 }
                 if let Some(timing) = timing.as_mut() {
                     timing.summary.wal_cache_hits += 1;
@@ -1514,5 +1571,151 @@ mod slice2_wal_replay_tests {
         assert_eq!(view.delta_key_reads.load(Ordering::SeqCst), 1);
         // Mixed chunk: slot1 was skipped by WalKeySummary; only slot2 was fetched!
         assert_eq!(store.fetched.lock().unwrap().as_slice(), &[slot2_key]);
+    }
+
+    #[tokio::test]
+    async fn wal_key_ref_matches_owned_wal_key_hash_and_hits_resident_and_live_caches() {
+        use super::super::{
+            WalBatch,
+            read_cache::{KeyEquivalent, cache_key_hash},
+        };
+
+        let id = IndexId {
+            tenant: "tenant-wal-ref".into(),
+            index: "idx-wal-ref".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let reference = WalRef {
+            request_id: "req-1".into(),
+            digest: "4".repeat(64),
+            object: ObjectRef {
+                key: s3v_format::layout::slot_key(&id, 7).unwrap(),
+                sha256: "5".repeat(64),
+                bytes: 128,
+            },
+            slot: Some(7),
+            token: CommitToken {
+                first_sequence: 10,
+                last_sequence: 10,
+            },
+        };
+        let owned = WalKey {
+            index: id.clone(),
+            schema: schema.clone(),
+            reference: reference.clone(),
+        };
+        let borrowed = WalKeyRef {
+            index: &id,
+            schema: &schema,
+            reference: &reference,
+        };
+        assert_eq!(cache_key_hash(&borrowed), cache_key_hash(&owned));
+        assert!(borrowed.equivalent(&owned));
+        assert_eq!(borrowed.tenant(), KeyEquivalent::tenant(&owned));
+
+        let factory = Arc::new(RecordFactory {
+            view: Arc::new(OverlapKeyView {
+                page: (
+                    ObjectRef {
+                        key: "unused".into(),
+                        sha256: "1".repeat(64),
+                        bytes: 1,
+                    },
+                    BTreeMap::new(),
+                ),
+                delta_entered: Arc::new(Notify::new()),
+                page_entered: Arc::new(Notify::new()),
+                delta_release: Arc::new(Notify::new()),
+                page_release: Arc::new(Notify::new()),
+                page_key_reads: AtomicUsize::new(0),
+                delta_key_reads: AtomicUsize::new(0),
+            }),
+            record_view_opens: AtomicUsize::new(0),
+        });
+        let mut cache = SnapshotCache::new(1024 * 1024, factory, Arc::new(UnitObserver));
+        cache.enable_wal_key_summaries();
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: "req-1".into(),
+            mutations: vec![Mutation::Delete { key: "k1".into() }],
+        };
+        let retained = cache.wal.remember(
+            owned.clone(),
+            budget.retain(batch, reference.object.bytes).unwrap(),
+            1024,
+        );
+
+        let store = MapWalStore {
+            blobs: Mutex::new(HashMap::new()),
+            fetched: Mutex::new(Vec::new()),
+        };
+        let (_, returned_key, read) = fetch_wal(
+            &store,
+            &id,
+            &schema,
+            &reference,
+            Some(&cache),
+            None,
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert!(returned_key.is_none());
+        assert!(matches!(read, WalRead::Cached(_)));
+
+        // Loading via load_wal_refs on a resident hit still populates missing WalKeySummary.
+        let loaded = load_wal_refs(
+            &store,
+            &id,
+            &schema,
+            std::slice::from_ref(&reference),
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            cache
+                .wal_key_summaries
+                .as_ref()
+                .unwrap()
+                .get_ref(&borrowed)
+                .is_some()
+        );
+
+        // Live WAL hit (uncached resident WAL, live_wal holds weak ref while `retained` is alive).
+        let live_cache = SnapshotCache::new_uncached_with_verified_wal_reuse(
+            1024 * 1024,
+            cache.factory.clone(),
+            Arc::new(UnitObserver),
+        );
+        live_cache
+            .live_wal
+            .as_ref()
+            .unwrap()
+            .observe(&owned, &retained);
+        let (_, live_key, live_read) = fetch_wal(
+            &store,
+            &id,
+            &schema,
+            &reference,
+            Some(&live_cache),
+            None,
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert!(live_key.is_none());
+        assert!(matches!(live_read, WalRead::Live(_, None)));
+        assert!(store.fetched.lock().unwrap().is_empty());
     }
 }

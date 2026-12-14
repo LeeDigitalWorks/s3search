@@ -34,10 +34,8 @@ pub struct DecodedCentroidPageReservation {
 }
 
 fn checked_sum(bytes: impl IntoIterator<Item = usize>) -> Result<usize> {
-    bytes.into_iter().try_fold(0usize, |total, bytes| {
-        total
-            .checked_add(bytes)
-            .ok_or_else(|| Error::Invalid("decoded centroid page charge overflow".into()))
+    crate::checked_byte_sum(bytes, || {
+        Error::Invalid("decoded centroid page charge overflow".into())
     })
 }
 
@@ -52,16 +50,12 @@ pub(super) fn centroid_page_charge(stats: PackedRecordsStats, dimension: usize) 
         .header_bytes
         .checked_mul(2)
         .ok_or_else(|| Error::Invalid("decoded centroid page charge overflow".into()))?;
-    if !(1..=s3v_format::MAX_DIMENSION).contains(&dimension) {
-        return Err(Error::Invalid(
-            "decoded centroid dimension must be 1..=4096".into(),
-        ));
-    }
-    let vectors = stats
-        .record_count
-        .checked_mul(dimension)
-        .and_then(|elements| elements.checked_mul(size_of::<f32>()))
-        .ok_or_else(|| Error::Invalid("decoded centroid page charge overflow".into()))?;
+    let vectors = crate::checked_f32_vector_bytes(
+        stats.record_count,
+        dimension,
+        |_| Error::Invalid("decoded centroid dimension must be 1..=4096".into()),
+        |_, _| Error::Invalid("decoded centroid page charge overflow".into()),
+    )?;
     checked_sum([inline_records, decoded_strings, vectors])
 }
 

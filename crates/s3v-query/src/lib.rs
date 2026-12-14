@@ -111,6 +111,76 @@ pub struct SearchHit {
     pub sequence: u64,
 }
 
+/// Deterministic total ordering for search hits: ascending distance (`f64::total_cmp`),
+/// breaking ties by ascending document key.
+#[inline]
+pub fn compare_search_hits(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+    a.distance
+        .total_cmp(&b.distance)
+        .then_with(|| a.key.cmp(&b.key))
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchHitDedupOrder {
+    /// Keep the lowest tie-breaker rank per key regardless of distance.
+    ByRank,
+    /// Keep the lowest `(distance, tie_rank)` per key.
+    ByDistanceThenRank,
+}
+
+#[doc(hidden)]
+pub fn dedup_and_select_top_hits(
+    mut tagged_hits: Vec<(SearchHit, usize)>,
+    top_k: usize,
+    dedup_order: SearchHitDedupOrder,
+) -> Vec<SearchHit> {
+    if top_k == 0 || tagged_hits.is_empty() {
+        return Vec::new();
+    }
+    tagged_hits.sort_unstable_by(|a, b| {
+        a.0.key.cmp(&b.0.key).then_with(|| match dedup_order {
+            SearchHitDedupOrder::ByRank => a.1.cmp(&b.1),
+            SearchHitDedupOrder::ByDistanceThenRank => {
+                a.0.distance
+                    .total_cmp(&b.0.distance)
+                    .then_with(|| a.1.cmp(&b.1))
+            }
+        })
+    });
+    tagged_hits.dedup_by(|a, b| a.0.key == b.0.key);
+    if tagged_hits.len() > top_k {
+        tagged_hits.select_nth_unstable_by(top_k - 1, |a, b| compare_search_hits(&a.0, &b.0));
+        tagged_hits.truncate(top_k);
+    }
+    tagged_hits.sort_unstable_by(|a, b| compare_search_hits(&a.0, &b.0));
+    tagged_hits.into_iter().map(|(hit, _)| hit).collect()
+}
+
+pub(crate) fn checked_byte_sum(
+    bytes: impl IntoIterator<Item = usize>,
+    on_overflow: impl Fn() -> QueryError,
+) -> Result<usize> {
+    bytes.into_iter().try_fold(0usize, |total, bytes| {
+        total.checked_add(bytes).ok_or_else(&on_overflow)
+    })
+}
+
+pub(crate) fn checked_f32_vector_bytes(
+    count: usize,
+    dimension: usize,
+    on_invalid_dimension: impl FnOnce(usize) -> QueryError,
+    on_overflow: impl FnOnce(usize, usize) -> QueryError,
+) -> Result<usize> {
+    if !(1..=s3v_format::MAX_DIMENSION).contains(&dimension) {
+        return Err(on_invalid_dimension(dimension));
+    }
+    count
+        .checked_mul(dimension)
+        .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| on_overflow(count, dimension))
+}
+
 /// Validate complete retained membership before filtering to a checkpoint tail.
 /// Object payload integrity and expected index scope remain engine obligations.
 pub fn validate_original_wal_tail_membership(snapshot: &Snapshot) -> Result<()> {
@@ -774,6 +844,99 @@ fn rank_records<'a>(
     Ok((eligible, hits))
 }
 
+#[derive(Clone, Copy)]
+enum CosineNormScale {
+    InvNorm,
+    Norm,
+}
+
+impl CosineNormScale {
+    #[inline]
+    fn score(self, dot: f64, inv_query_norm: f64, norm_value: f64) -> f64 {
+        let ratio = match self {
+            Self::InvNorm => dot * inv_query_norm * norm_value,
+            Self::Norm => dot * inv_query_norm / norm_value,
+        };
+        1.0 - ratio.clamp(-1.0, 1.0)
+    }
+}
+
+struct CosineBatch4<'a> {
+    slots: [Option<(&'a VersionedDocument, f64)>; 4],
+    len: usize,
+}
+
+impl<'a> CosineBatch4<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: [None; 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        record: &'a VersionedDocument,
+        norm_value: f64,
+        vector: &[f32],
+        inv_query_norm: f64,
+        scale: CosineNormScale,
+        top_k: usize,
+        hits: &mut Vec<(&'a VersionedDocument, f64)>,
+    ) {
+        self.slots[self.len] = Some((record, norm_value));
+        self.len += 1;
+        if self.len == 4 {
+            let [
+                Some((r0, n0)),
+                Some((r1, n1)),
+                Some((r2, n2)),
+                Some((r3, n3)),
+            ] = self.slots
+            else {
+                unreachable!();
+            };
+            let dots = cosine_dot_4_unrolled(
+                vector,
+                &r0.document.vector,
+                &r1.document.vector,
+                &r2.document.vector,
+                &r3.document.vector,
+            );
+            let rows = [(r0, n0), (r1, n1), (r2, n2), (r3, n3)];
+            for (idx, (rec, norm)) in rows.into_iter().enumerate() {
+                let score = scale.score(dots[idx], inv_query_norm, norm);
+                push_top_k_hit(hits, top_k, &rec.document.key, rec, score);
+            }
+            self.slots = [None; 4];
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn flush(
+        &mut self,
+        vector: &[f32],
+        inv_query_norm: f64,
+        scale: CosineNormScale,
+        top_k: usize,
+        hits: &mut Vec<(&'a VersionedDocument, f64)>,
+    ) {
+        for slot in &mut self.slots[..self.len] {
+            let Some((rec, norm)) = slot.take() else {
+                unreachable!();
+            };
+            let dot = cosine_dot_unrolled(vector, &rec.document.vector);
+            let score = scale.score(dot, inv_query_norm, norm);
+            push_top_k_hit(hits, top_k, &rec.document.key, rec, score);
+        }
+        self.len = 0;
+    }
+}
+
 #[doc(hidden)]
 pub fn score_prevalidated_and_overlay_records<'a>(
     schema: &IndexSchema,
@@ -785,18 +948,54 @@ pub fn score_prevalidated_and_overlay_records<'a>(
 ) -> Result<Vec<SearchHit>> {
     let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
     let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
-    for (record, inv_norm) in prevalidated {
-        if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
-            continue;
+    if schema.metric == Metric::Cosine {
+        let mut cosine_batch = CosineBatch4::new();
+        for (record, inv_norm) in prevalidated {
+            if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
+                continue;
+            }
+            if let Some(inv_norm) = inv_norm {
+                cosine_batch.push(
+                    record,
+                    inv_norm,
+                    vector,
+                    inv_query_norm,
+                    CosineNormScale::InvNorm,
+                    top_k,
+                    &mut hits,
+                );
+            } else {
+                let score = score_candidate(
+                    Metric::Cosine,
+                    vector,
+                    inv_query_norm,
+                    &record.document.vector,
+                    None,
+                );
+                push_top_k_hit(&mut hits, top_k, &record.document.key, record, score);
+            }
         }
-        let score = score_candidate(
-            schema.metric,
+        cosine_batch.flush(
             vector,
             inv_query_norm,
-            &record.document.vector,
-            inv_norm,
+            CosineNormScale::InvNorm,
+            top_k,
+            &mut hits,
         );
-        push_top_k_hit(&mut hits, top_k, &record.document.key, record, score);
+    } else {
+        for (record, inv_norm) in prevalidated {
+            if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
+                continue;
+            }
+            let score = score_candidate(
+                schema.metric,
+                vector,
+                inv_query_norm,
+                &record.document.vector,
+                inv_norm,
+            );
+            push_top_k_hit(&mut hits, top_k, &record.document.key, record, score);
+        }
     }
     for (key, record) in unvalidated {
         // Fail closed even when a corrupt record would be excluded by the filter.
@@ -872,6 +1071,34 @@ fn vector_l2_norm_f64(vector: &[f32]) -> f64 {
     (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem).sqrt()
 }
 
+fn cosine_dot_4_unrolled(
+    query: &[f32],
+    c0: &[f32],
+    c1: &[f32],
+    c2: &[f32],
+    c3: &[f32],
+) -> [f64; 4] {
+    let n = query.len();
+    if c0.len() != n || c1.len() != n || c2.len() != n || c3.len() != n {
+        return [
+            cosine_dot_f64(query, c0),
+            cosine_dot_f64(query, c1),
+            cosine_dot_f64(query, c2),
+            cosine_dot_f64(query, c3),
+        ];
+    }
+    let dots = s3v_index::dot_f32_4x8(c0, c1, c2, c3, query);
+    let rows = [c0, c1, c2, c3];
+    core::array::from_fn(|i| {
+        let dot = dots[i];
+        if dot.is_finite() && dot.abs() <= 1e30 {
+            f64::from(dot)
+        } else {
+            cosine_dot_f64(query, rows[i])
+        }
+    })
+}
+
 fn cosine_dot_unrolled(query: &[f32], candidate: &[f32]) -> f64 {
     let dot_f32 = reduce_f32_2x8(query, candidate, accum_f32_8, |vq, vc, rem| {
         vq.mul_add(vc, rem)
@@ -926,7 +1153,38 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
     let skip_empty = skip_keys.is_empty();
     let mut hits: Vec<(&VersionedDocument, f64)> = Vec::with_capacity(top_k);
     let mut eligible = 0;
-    for (idx, record) in records.iter().enumerate() {
+    if schema.metric == Metric::Cosine
+        && let Some(Some(norms)) = prevalidated
+    {
+        let mut cosine_batch = CosineBatch4::new();
+        for (idx, record) in records.iter().enumerate() {
+            if !skip_empty && skip_keys.contains(&record.document.key) {
+                continue;
+            }
+            if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
+                continue;
+            }
+            eligible += 1;
+            cosine_batch.push(
+                record,
+                norms[idx],
+                vector,
+                inv_query_norm,
+                CosineNormScale::Norm,
+                top_k,
+                &mut hits,
+            );
+        }
+        cosine_batch.flush(
+            vector,
+            inv_query_norm,
+            CosineNormScale::Norm,
+            top_k,
+            &mut hits,
+        );
+        return Ok((eligible, hits));
+    }
+    for record in records {
         let key = &record.document.key;
         if !skip_empty && skip_keys.contains(key) {
             continue;
@@ -943,16 +1201,10 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
         let candidate = &record.document.vector;
         let score = match schema.metric {
             Metric::Euclidean => euclidean_squared_unrolled(vector, candidate),
-            Metric::Cosine => match prevalidated {
-                Some(Some(norms)) => {
-                    let dot = cosine_dot_unrolled(vector, candidate);
-                    1.0 - (dot * inv_query_norm / norms[idx]).clamp(-1.0, 1.0)
-                }
-                _ => {
-                    let (dot, norm_sq) = cosine_dot_and_norm_unrolled(vector, candidate);
-                    1.0 - (dot * inv_query_norm / norm_sq.sqrt()).clamp(-1.0, 1.0)
-                }
-            },
+            Metric::Cosine => {
+                let (dot, norm_sq) = cosine_dot_and_norm_unrolled(vector, candidate);
+                1.0 - (dot * inv_query_norm / norm_sq.sqrt()).clamp(-1.0, 1.0)
+            }
         };
         push_top_k_hit(&mut hits, top_k, key, record, score);
     }
@@ -1597,5 +1849,264 @@ mod original_wal_association_tests {
         )
         .unwrap_err();
         assert!(matches!(err, QueryError::Invalid(_)));
+    }
+
+    #[test]
+    fn cosine_dot_4_unrolled_matches_scalar_f64_across_dimensions_and_overflow() {
+        for dim in [13_usize, 768_usize] {
+            let query: Vec<f32> = (0..dim)
+                .map(|i| (((i * 7) % 13) as f32 - 6.0) * 0.35 + 0.1)
+                .collect();
+            let rows: [Vec<f32>; 4] = core::array::from_fn(|r| {
+                (0..dim)
+                    .map(|i| (((i * (r + 3) + r * 5) % 17) as f32 - 8.0) * 0.25 + 0.05)
+                    .collect()
+            });
+            let got = cosine_dot_4_unrolled(&query, &rows[0], &rows[1], &rows[2], &rows[3]);
+            for (idx, row) in rows.iter().enumerate() {
+                let expected: f64 = query
+                    .iter()
+                    .zip(row)
+                    .map(|(&q, &c)| f64::from(q) * f64::from(c))
+                    .sum();
+                assert!(
+                    (got[idx] - expected).abs() <= expected.abs().max(1.0) * 1e-5,
+                    "dim={dim} row={idx}: got {} vs expected {expected}",
+                    got[idx]
+                );
+            }
+        }
+
+        // Near-overflow row (> 1e30 in f32) and f32-overflowing cancellation row fall back to f64.
+        let mut q = vec![1.0_f32; 13];
+        q[0] = 1e20;
+        let mut r0 = vec![1.0_f32; 13];
+        r0[0] = 1e15; // product = 1e35 > 1e30 -> f64 fallback
+        let mut r1 = vec![0.5_f32; 13];
+        r1[0] = 1e20;
+        r1[1] = 1e20;
+        let mut q_cancel = q.clone();
+        q_cancel[1] = -1e20; // r1 dot: +1e40 - 1e40 = NaN in f32 -> f64 fallback
+        let r2 = vec![0.25_f32; 13];
+        let mut r3 = vec![2.0_f32; 13];
+        r3[0] = 0.0;
+        let got = cosine_dot_4_unrolled(&q_cancel, &r0, &r1, &r2, &r3);
+        for (idx, row) in [&r0, &r1, &r2, &r3].into_iter().enumerate() {
+            let expected: f64 = q_cancel
+                .iter()
+                .zip(row.iter())
+                .map(|(&qv, &cv)| f64::from(qv) * f64::from(cv))
+                .sum();
+            assert!(
+                (got[idx] - expected).abs() <= expected.abs().max(1.0) * 1e-6,
+                "overflow row={idx}: got {} vs expected {expected}",
+                got[idx]
+            );
+        }
+
+        // Dimension mismatch falls back safely without panicking.
+        let mismatched = vec![2.0_f32; 5];
+        let short_q = vec![1.0_f32; 13];
+        let got_mismatch = cosine_dot_4_unrolled(&short_q, &mismatched, &r2, &r3, &r2);
+        assert_eq!(got_mismatch[0], cosine_dot_f64(&short_q, &mismatched));
+        assert_eq!(got_mismatch[1], cosine_dot_f64(&short_q, &r2));
+        assert_eq!(got_mismatch[2], cosine_dot_f64(&short_q, &r3));
+    }
+
+    #[test]
+    fn batched_cosine_scoring_matches_scalar_f64_reference_for_768d_13d_ties_and_near_overflow() {
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("keep".into()),
+        };
+        let make_doc = |key: &str, seq: u64, vector: Vec<f32>, tag: &str| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector,
+                metadata: BTreeMap::from([("tag".into(), serde_json::Value::String(tag.into()))]),
+                text: None,
+            },
+        };
+        let scalar_cosine_distance = |q: &[f32], c: &[f32]| -> f64 {
+            let q_norm: f64 = q
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
+            let c_norm: f64 = c
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
+            let dot: f64 = q
+                .iter()
+                .zip(c)
+                .map(|(&qv, &cv)| f64::from(qv) * f64::from(cv))
+                .sum();
+            1.0 - (dot / (q_norm * c_norm)).clamp(-1.0, 1.0)
+        };
+
+        for dim in [13_usize, 768_usize] {
+            let schema = IndexSchema {
+                version: 1,
+                dimension: dim,
+                metric: Metric::Cosine,
+            };
+            let query: Vec<f32> = (0..dim).map(|i| ((i % 7) as f32) * 0.25 + 0.5).collect();
+            let tied_vec: Vec<f32> = (0..dim).map(|i| ((i % 5) as f32) * 0.3 + 1.0).collect();
+
+            // 11 kept records (2 full 4-batches + 3 remainder), plus filtered and skipped records.
+            let mut records = vec![
+                make_doc("tie-b", 1, tied_vec.clone(), "keep"),
+                make_doc("tie-a", 2, tied_vec.clone(), "keep"),
+                make_doc("skip-me", 3, query.clone(), "keep"),
+                make_doc("drop-me", 4, query.clone(), "drop"),
+            ];
+            for idx in 0..8_usize {
+                let mut vec: Vec<f32> = (0..dim)
+                    .map(|j| (((j + idx * 3) % 11) as f32) * 0.2 + 0.4)
+                    .collect();
+                if idx == 5 {
+                    // Near-overflow components still valid as finite f32s.
+                    vec.fill(1e16_f32);
+                    vec[0] = 2e16_f32;
+                }
+                records.push(make_doc(
+                    &format!("rec-{idx:02}"),
+                    (idx as u64) + 10,
+                    vec,
+                    "keep",
+                ));
+            }
+            records.push(make_doc(
+                "rec-tail",
+                99,
+                (0..dim).map(|j| ((j % 3) as f32) + 0.5).collect(),
+                "keep",
+            ));
+
+            let skip = BTreeSet::from(["skip-me".to_string()]);
+            let norms: Vec<f64> = records
+                .iter()
+                .map(|r| vector_l2_norm(&r.document.vector))
+                .collect();
+
+            let mut expected: Vec<(&VersionedDocument, f64)> = records
+                .iter()
+                .filter(|r| !skip.contains(&r.document.key))
+                .filter(|r| matches(&filter, &r.document.metadata))
+                .map(|r| (r, scalar_cosine_distance(&query, &r.document.vector)))
+                .collect();
+            let expected_eligible = expected.len();
+            expected.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.0.document.key.cmp(&b.0.document.key))
+            });
+            expected.truncate(6);
+
+            let (actual_eligible, actual_page) = rank_prevalidated_centroid_page(
+                &schema,
+                &records,
+                Some(Some(&norms)),
+                &skip,
+                &query,
+                6,
+                Some(&filter),
+            )
+            .unwrap();
+            assert_eq!(actual_eligible, expected_eligible);
+            assert_eq!(actual_page.len(), expected.len());
+            for ((a_doc, a_dist), (e_doc, e_dist)) in actual_page.iter().zip(&expected) {
+                assert_eq!(a_doc.document.key, e_doc.document.key, "dim={dim}");
+                assert!(
+                    (*a_dist - *e_dist).abs() < 1e-5,
+                    "dim={dim} key={}: {a_dist} vs {e_dist}",
+                    a_doc.document.key
+                );
+            }
+
+            let prevalidated_iter = records
+                .iter()
+                .zip(norms.iter())
+                .filter(|(r, _)| !skip.contains(&r.document.key))
+                .map(|(r, &norm)| (r, Some(1.0 / norm)));
+            let overlay_hits = score_prevalidated_and_overlay_records(
+                &schema,
+                prevalidated_iter,
+                std::iter::empty(),
+                &query,
+                6,
+                Some(&filter),
+            )
+            .unwrap();
+            assert_eq!(overlay_hits.len(), expected.len());
+            for (a, (e_doc, e_dist)) in overlay_hits.iter().zip(&expected) {
+                assert_eq!(a.key, e_doc.document.key, "dim={dim}");
+                assert!(
+                    (a.distance - *e_dist).abs() < 1e-5,
+                    "dim={dim} overlay key={}: {} vs {e_dist}",
+                    a.key,
+                    a.distance
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dedup_and_select_top_hits_handles_both_orders_and_partial_selection() {
+        let hit = |key: &str, distance: f64, sequence: u64| SearchHit {
+            key: key.into(),
+            distance,
+            sequence,
+        };
+        assert!(dedup_and_select_top_hits(Vec::new(), 5, SearchHitDedupOrder::ByRank).is_empty());
+        assert!(
+            dedup_and_select_top_hits(
+                vec![(hit("a", 0.1, 1), 0)],
+                0,
+                SearchHitDedupOrder::ByDistanceThenRank,
+            )
+            .is_empty()
+        );
+
+        let by_rank = dedup_and_select_top_hits(
+            vec![
+                (hit("dup", 10.0, 1), 0),
+                (hit("dup", 0.1, 2), 1),
+                (hit("k-b", 0.5, 3), 2),
+                (hit("k-a", 0.5, 4), 3),
+                (hit("k-c", 0.2, 5), 4),
+            ],
+            3,
+            SearchHitDedupOrder::ByRank,
+        );
+        assert_eq!(
+            by_rank,
+            vec![hit("k-c", 0.2, 5), hit("k-a", 0.5, 4), hit("k-b", 0.5, 3)]
+        );
+
+        let by_dist_then_rank = dedup_and_select_top_hits(
+            vec![
+                (hit("dup", 0.25, 11), 0),
+                (hit("dup", 0.25, 22), 1),
+                (hit("dup", 0.1, 33), 2),
+                (hit("tie", 0.25, 44), 3),
+                (hit("tie", 0.25, 55), 4),
+                (hit("neg-zero", -0.0, 66), 5),
+                (hit("pos-zero", 0.0, 77), 6),
+            ],
+            4,
+            SearchHitDedupOrder::ByDistanceThenRank,
+        );
+        assert_eq!(
+            by_dist_then_rank,
+            vec![
+                hit("neg-zero", -0.0, 66),
+                hit("pos-zero", 0.0, 77),
+                hit("dup", 0.1, 33),
+                hit("tie", 0.25, 44),
+            ]
+        );
     }
 }

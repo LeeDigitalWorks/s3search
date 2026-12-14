@@ -66,10 +66,8 @@ impl CompactCandidates {
 }
 
 fn checked_sum(bytes: impl IntoIterator<Item = usize>) -> Result<usize> {
-    bytes.into_iter().try_fold(0usize, |total, bytes| {
-        total
-            .checked_add(bytes)
-            .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))
+    crate::checked_byte_sum(bytes, || {
+        Error::Invalid("compact ANN workspace charge overflow".into())
     })
 }
 
@@ -93,18 +91,11 @@ pub(super) fn candidate_charge(limit: usize) -> Result<usize> {
 }
 
 pub(super) fn selected_record_charge(count: usize, dimension: usize) -> Result<usize> {
-    if !(1..=s3v_format::MAX_DIMENSION).contains(&dimension) {
-        return Err(Error::Invalid(
-            "compact rerank dimension must be 1..=4096".into(),
-        ));
-    }
     // The protected reader has already validated its canonical records. This
     // conservative bound includes inline document state, one document key, vector
     // elements, optional text and the complete encoded metadata bound (which
     // includes metadata names and scalar string payloads, not map allocation).
-    let vector = dimension
-        .checked_mul(size_of::<f32>())
-        .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))?;
+    let vector = vector_charge(1, dimension)?;
     let per_record = checked_sum([
         size_of::<VersionedDocument>(),
         s3v_filter::MAX_ID_BYTES,
@@ -154,15 +145,12 @@ pub(super) fn page_charge(
 }
 
 fn vector_charge(count: usize, dimension: usize) -> Result<usize> {
-    if !(1..=s3v_format::MAX_DIMENSION).contains(&dimension) {
-        return Err(Error::Invalid(
-            "compact rerank dimension must be 1..=4096".into(),
-        ));
-    }
-    count
-        .checked_mul(dimension)
-        .and_then(|elements| elements.checked_mul(size_of::<f32>()))
-        .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))
+    crate::checked_f32_vector_bytes(
+        count,
+        dimension,
+        |_| Error::Invalid("compact rerank dimension must be 1..=4096".into()),
+        |_, _| Error::Invalid("compact ANN workspace charge overflow".into()),
+    )
 }
 
 pub(super) type CanonicalStats = s3v_format::checkpoint::CanonicalPageStats;

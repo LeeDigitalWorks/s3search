@@ -26,11 +26,286 @@ pub(super) fn tenant_lexical_dir(root: &Path, tenant: &str) -> PathBuf {
 }
 
 static LEXICAL_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LEXICAL_PURGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAX_PENDING_LEXICAL_PURGES: usize = 64;
+const MAX_PENDING_RESCAN_ROOTS: usize = 32;
+const MAX_LEXICAL_PURGE_ATTEMPTS: u32 = 5;
+
+struct PendingLexicalPurge {
+    path: PathBuf,
+    attempts: u32,
+}
+
+enum PurgeWork {
+    Dir(PendingLexicalPurge),
+    RescanRoot(PathBuf),
+}
+
+struct LexicalPurgeQueue {
+    pending: std::collections::VecDeque<PendingLexicalPurge>,
+    rescan_roots: std::collections::VecDeque<PathBuf>,
+    worker_alive: bool,
+    in_flight: usize,
+}
+
+static LEXICAL_PURGE_QUEUE: std::sync::Mutex<LexicalPurgeQueue> =
+    std::sync::Mutex::new(LexicalPurgeQueue {
+        pending: std::collections::VecDeque::new(),
+        rescan_roots: std::collections::VecDeque::new(),
+        worker_alive: false,
+        in_flight: 0,
+    });
+static LEXICAL_PURGE_WORK_CV: std::sync::Condvar = std::sync::Condvar::new();
+static LEXICAL_PURGE_IDLE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+struct ResetPurgeWorkerAlive {
+    active: bool,
+}
+
+impl Drop for ResetPurgeWorkerAlive {
+    fn drop(&mut self) {
+        if self.active {
+            let mut queue = LEXICAL_PURGE_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue.worker_alive = false;
+            queue.in_flight = 0;
+            LEXICAL_PURGE_IDLE_CV.notify_all();
+        }
+    }
+}
+
+fn is_purging_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| s.starts_with(".purging-"))
+}
+
+fn finish_lexical_purge_step() {
+    let mut queue = LEXICAL_PURGE_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    queue.in_flight = queue.in_flight.saturating_sub(1);
+    if queue.pending.is_empty() && queue.rescan_roots.is_empty() && queue.in_flight == 0 {
+        LEXICAL_PURGE_IDLE_CV.notify_all();
+    }
+}
+
+fn enqueue_rescan_root_locked(queue: &mut LexicalPurgeQueue, root: PathBuf) {
+    if queue.rescan_roots.iter().any(|existing| existing == &root) {
+        return;
+    }
+    if queue.rescan_roots.len() >= MAX_PENDING_RESCAN_ROOTS {
+        queue.rescan_roots.pop_front();
+    }
+    queue.rescan_roots.push_back(root);
+}
+
+fn sweep_purging_dirs_in_root(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if is_purging_dir_name(&entry.file_name()) {
+            let path = entry.path();
+            if path.is_dir() && std::fs::remove_dir_all(&path).is_err() {
+                let mut queue = LEXICAL_PURGE_QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                enqueue_pending_purge_locked(
+                    &mut queue,
+                    root,
+                    PendingLexicalPurge { path, attempts: 1 },
+                );
+            }
+        }
+    }
+}
+
+fn enqueue_pending_purge_locked(
+    queue: &mut LexicalPurgeQueue,
+    root: &Path,
+    item: PendingLexicalPurge,
+) {
+    if queue
+        .pending
+        .iter()
+        .any(|existing| existing.path == item.path)
+    {
+        return;
+    }
+    if queue.pending.len() >= MAX_PENDING_LEXICAL_PURGES {
+        enqueue_rescan_root_locked(queue, root.to_path_buf());
+        return;
+    }
+    queue.pending.push_back(item);
+}
+
+fn lexical_purge_worker_loop() {
+    let _guard = ResetPurgeWorkerAlive { active: true };
+    loop {
+        let work = {
+            let mut queue = LEXICAL_PURGE_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(item) = queue.pending.pop_front() {
+                    queue.in_flight = queue.in_flight.saturating_add(1);
+                    break PurgeWork::Dir(item);
+                }
+                if let Some(root) = queue.rescan_roots.pop_front() {
+                    queue.in_flight = queue.in_flight.saturating_add(1);
+                    break PurgeWork::RescanRoot(root);
+                }
+                if queue.in_flight == 0 {
+                    LEXICAL_PURGE_IDLE_CV.notify_all();
+                }
+                queue = LEXICAL_PURGE_WORK_CV
+                    .wait(queue)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match work {
+            PurgeWork::Dir(mut item) => {
+                if let Err(err) = std::fs::remove_dir_all(&item.path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    item.attempts = item.attempts.saturating_add(1);
+                    if item.attempts < MAX_LEXICAL_PURGE_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        let root = item
+                            .path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| item.path.clone());
+                        let mut queue = LEXICAL_PURGE_QUEUE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        enqueue_pending_purge_locked(&mut queue, &root, item);
+                    }
+                }
+                finish_lexical_purge_step();
+            }
+            PurgeWork::RescanRoot(root) => {
+                sweep_purging_dirs_in_root(&root);
+                finish_lexical_purge_step();
+            }
+        }
+    }
+}
+
+fn ensure_lexical_purge_worker_locked(queue: &mut LexicalPurgeQueue) -> bool {
+    if queue.worker_alive {
+        return true;
+    }
+    match std::thread::Builder::new()
+        .name("s3search-lexical-purge".into())
+        .spawn(lexical_purge_worker_loop)
+    {
+        Ok(_) => {
+            queue.worker_alive = true;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+fn schedule_purging_dir_cleanup(path: PathBuf) {
+    let mut queue = LEXICAL_PURGE_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.clone());
+    if !ensure_lexical_purge_worker_locked(&mut queue) {
+        return;
+    }
+    enqueue_pending_purge_locked(&mut queue, &root, PendingLexicalPurge { path, attempts: 0 });
+    LEXICAL_PURGE_WORK_CV.notify_one();
+}
+
+#[cfg(test)]
+pub(crate) fn wait_for_lexical_cache_purges_blocking_for_test() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut queue = LEXICAL_PURGE_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while !(queue.pending.is_empty() && queue.rescan_roots.is_empty() && queue.in_flight == 0) {
+        let now = std::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for off-thread lexical purge worker"
+        );
+        let (next_queue, timeout) = LEXICAL_PURGE_IDLE_CV
+            .wait_timeout(queue, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        queue = next_queue;
+        assert!(
+            !timeout.timed_out()
+                || (queue.pending.is_empty()
+                    && queue.rescan_roots.is_empty()
+                    && queue.in_flight == 0),
+            "timed out waiting for off-thread lexical purge worker"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn wait_for_lexical_cache_purges_for_test() {
+    let _ = tokio::task::spawn_blocking(wait_for_lexical_cache_purges_blocking_for_test).await;
+}
+
+fn rename_tenant_dir_for_purge(root: &Path, tenant: &str) -> Option<PathBuf> {
+    let tenant_dir = tenant_lexical_dir(root, tenant);
+    let _guard = LEXICAL_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !tenant_dir.exists() {
+        return None;
+    }
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = LEXICAL_PURGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let purging_dir = root.join(format!(".purging-{pid}-{seq}"));
+        match std::fs::rename(&tenant_dir, &purging_dir) {
+            Ok(()) => return Some(purging_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Some(tenant_dir),
+        }
+    }
+    Some(tenant_dir)
+}
 
 /// Remove all staged disk-backed lexical packs owned by `tenant`.
 pub(crate) fn purge_tenant_lexical_cache(root: &Path, tenant: &str) {
-    let _guard = LEXICAL_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = std::fs::remove_dir_all(tenant_lexical_dir(root, tenant));
+    let Some(purging_dir) = rename_tenant_dir_for_purge(root, tenant) else {
+        return;
+    };
+    let mut queue = LEXICAL_PURGE_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !ensure_lexical_purge_worker_locked(&mut queue) {
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&purging_dir);
+        return;
+    }
+    enqueue_pending_purge_locked(
+        &mut queue,
+        root,
+        PendingLexicalPurge {
+            path: purging_dir,
+            attempts: 0,
+        },
+    );
+    LEXICAL_PURGE_WORK_CV.notify_one();
 }
 
 #[cfg(feature = "lexical-search")]
@@ -373,6 +648,25 @@ pub(super) fn dir_total_bytes(dir: &Path) -> std::io::Result<u64> {
 }
 
 #[cfg(feature = "lexical-search")]
+fn dir_tree_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_tree_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+#[cfg(feature = "lexical-search")]
 fn touch_marker_mtime(pack_dir: &Path) {
     if let Ok(file) = std::fs::OpenOptions::new()
         .write(true)
@@ -401,6 +695,13 @@ fn evict_lexical_cache_to_budget_locked(
     for tenant_entry in tenants.flatten() {
         let tenant_path = tenant_entry.path();
         if !tenant_path.is_dir() {
+            continue;
+        }
+        if is_purging_dir_name(&tenant_entry.file_name()) {
+            // Pending purges still occupy disk until deleted off-thread; charge their bytes
+            // against the physical budget and ensure they are scheduled for cleanup.
+            total_bytes = total_bytes.saturating_add(dir_tree_bytes(&tenant_path));
+            schedule_purging_dir_cleanup(tenant_path);
             continue;
         }
         let Ok(packs) = std::fs::read_dir(&tenant_path) else {
@@ -561,4 +862,121 @@ pub(super) fn ensure_staged_pack_dir_with_limit(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_tenant_lexical_cache_renames_and_cleans_up_outside_tokio() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tenant_dir = tenant_lexical_dir(tmp.path(), "tenant-sync-purge");
+        std::fs::create_dir_all(tenant_dir.join("pack-1")).unwrap();
+        std::fs::write(tenant_dir.join("pack-1/data.bin"), b"payload").unwrap();
+
+        purge_tenant_lexical_cache(tmp.path(), "tenant-sync-purge");
+
+        assert!(!tenant_dir.exists());
+        wait_for_lexical_cache_purges_blocking_for_test();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_tenant_lexical_cache_offloads_and_drains_under_tokio() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tenant_dir = tenant_lexical_dir(tmp.path(), "tenant-async-purge");
+        std::fs::create_dir_all(tenant_dir.join("pack-1")).unwrap();
+        std::fs::write(tenant_dir.join("pack-1/data.bin"), b"payload").unwrap();
+
+        purge_tenant_lexical_cache(tmp.path(), "tenant-async-purge");
+
+        assert!(!tenant_dir.exists());
+        wait_for_lexical_cache_purges_for_test().await;
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(feature = "lexical-search")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_ignores_purging_dirs_in_budget_and_handles_concurrent_rename_recreate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // A `.purging-*` sibling dir still consumes physical disk until deleted, so it must
+        // count toward physical budget AND be scheduled for cleanup on eviction scans.
+        let stale_purging = root.join(".purging-stale-999");
+        std::fs::create_dir_all(stale_purging.join("fake-pack")).unwrap();
+        std::fs::write(stale_purging.join("fake-pack/blob.bin"), vec![1u8; 4096]).unwrap();
+
+        let make_file = |name: &str, size: usize| TextFile {
+            name: name.into(),
+            bytes: vec![b'a'; size],
+        };
+        let archive = TextArchive {
+            format_version: 1,
+            files: vec![make_file("seg.idx", 512)],
+        };
+        let keep_dir = root.join("unused-keep");
+        {
+            let guard = LEXICAL_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !evict_lexical_cache_to_budget_locked(&guard, root, &keep_dir, 512, 1024),
+                "`.purging-*` dirs still occupying disk must count against physical byte cap"
+            );
+        }
+        wait_for_lexical_cache_purges_for_test().await;
+        assert!(
+            !stale_purging.exists(),
+            "abandoned `.purging-*` dir scheduled during budget check must be cleaned up"
+        );
+
+        let staged = ensure_staged_pack_dir_with_limit(root, "tenant-race", &archive, 1024)
+            .expect("staging should succeed once `.purging-*` dir finishes draining");
+        assert!(staged.exists());
+
+        // Exercise > MAX_PENDING_LEXICAL_PURGES queue overflow + rescan sweep alongside recreate.
+        for i in 0..(MAX_PENDING_LEXICAL_PURGES + 8) {
+            let dir = tenant_lexical_dir(root, &format!("overflow-tenant-{i}"));
+            std::fs::create_dir_all(dir.join("pack")).unwrap();
+            std::fs::write(dir.join("pack/data.bin"), b"overflow").unwrap();
+            purge_tenant_lexical_cache(root, &format!("overflow-tenant-{i}"));
+        }
+        wait_for_lexical_cache_purges_for_test().await;
+        let leftover_overflow = std::fs::read_dir(root).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".purging-"))
+        });
+        assert!(!leftover_overflow);
+
+        // Exercise concurrent purge + immediate recreate across multiple iterations.
+        for round in 0..8 {
+            let tenant = format!("tenant-concurrent-{}", round % 2);
+            let a = archive.clone();
+            let root_purge = root.to_path_buf();
+            let root_stage = root.to_path_buf();
+            let tenant_purge = tenant.clone();
+            let tenant_stage = tenant.clone();
+            let ((), staged_res) = tokio::join!(
+                async move { purge_tenant_lexical_cache(&root_purge, &tenant_purge) },
+                async move { ensure_staged_pack_dir_with_limit(&root_stage, &tenant_stage, &a, 4096) },
+            );
+            assert!(
+                staged_res.is_some(),
+                "concurrent purge + recreate round {round} must succeed"
+            );
+        }
+
+        purge_tenant_lexical_cache(root, "tenant-concurrent-0");
+        purge_tenant_lexical_cache(root, "tenant-concurrent-1");
+        assert!(!tenant_lexical_dir(root, "tenant-concurrent-0").exists());
+        assert!(!tenant_lexical_dir(root, "tenant-concurrent-1").exists());
+        wait_for_lexical_cache_purges_for_test().await;
+        let has_active_purging = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .any(|entry| is_purging_dir_name(&entry.file_name()));
+        assert!(!has_active_purging);
+    }
 }

@@ -529,15 +529,9 @@ fn merge_search_results(
     for (idx, hit) in extra_hits.into_iter().enumerate() {
         merged.push((hit, best_len + idx));
     }
-    merged.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then_with(|| a.1.cmp(&b.1)));
-    merged.dedup_by(|a, b| a.0.key == b.0.key);
-    merged.sort_unstable_by(|a, b| {
-        a.0.distance
-            .total_cmp(&b.0.distance)
-            .then_with(|| a.0.key.cmp(&b.0.key))
-    });
-    merged.truncate(top_k);
-    best_hits.extend(merged.into_iter().map(|(hit, _)| hit));
+    let merged_hits =
+        crate::dedup_and_select_top_hits(merged, top_k, crate::SearchHitDedupOrder::ByRank);
+    best_hits.extend(merged_hits);
     if super::prepared_query::skip_matched_records() {
         if !best_records.is_empty() {
             *best_records = Arc::clone(&compact_search::EMPTY_RECORDS);
@@ -755,6 +749,32 @@ mod tests {
         );
         assert_eq!(recs.get("k-shared").unwrap().sequence, 13);
         assert_eq!(recs.get("k-shared").unwrap().document.vector[0], 3.0);
+        // Verify partial selection when merged unique keys exceed top_k.
+        let mut many_best: Vec<SearchHit> = (0..12)
+            .map(|i| hit(&format!("b-{i:02}"), (12 - i) as f64, i as u64 + 1))
+            .collect();
+        let many_extra: Vec<SearchHit> = (6..18)
+            .map(|i| hit(&format!("b-{i:02}"), 0.01, i as u64 + 100))
+            .collect();
+        let mut expected_many_best = many_best.clone();
+        let mut many_recs = Arc::new(Records::new());
+        let mut expected_many_recs = Arc::new(Records::new());
+        let empty_recs = Records::new();
+        merge_search_results(
+            &mut many_best,
+            &mut many_recs,
+            many_extra.clone(),
+            &empty_recs,
+            5,
+        );
+        merge_search_results_reference(
+            &mut expected_many_best,
+            &mut expected_many_recs,
+            many_extra,
+            &empty_recs,
+            5,
+        );
+        assert_eq!(many_best, expected_many_best);
     }
 
     #[tokio::test]

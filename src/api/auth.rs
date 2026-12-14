@@ -1098,7 +1098,7 @@ impl SigV4Verifier {
         {
             return Err(AuthError::Malformed);
         }
-        let payload_hash = hex(&Sha256::digest(request.body));
+        let payload_hash = s3v_format::encode_hex_lower(&Sha256::digest(request.body));
         if let Some(declared) = headers.get("x-amz-content-sha256") {
             if declared == "UNSIGNED-PAYLOAD" || declared.starts_with("STREAMING-") {
                 return Err(AuthError::Unsupported);
@@ -1121,7 +1121,7 @@ impl SigV4Verifier {
         let scope = parts[1..].join("/");
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
-            hex(&Sha256::digest(canonical.as_bytes()))
+            s3v_format::encode_hex_lower(&Sha256::digest(canonical.as_bytes()))
         );
         query::validate_request_id(parts[0]).map_err(|_| AuthError::Malformed)?;
         Ok(SigningInput {
@@ -1577,8 +1577,9 @@ fn decode_lower_hex_32(input: &str) -> Option<[u8; 32]> {
 fn decode_signature(input: &str) -> Result<[u8; 32], AuthError> {
     decode_lower_hex_32(input).ok_or(AuthError::Malformed)
 }
+#[cfg(test)]
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    s3v_format::encode_hex_lower(bytes)
 }
 
 pub(super) fn decode_percent_utf8(input: &str) -> Result<String, AuthError> {

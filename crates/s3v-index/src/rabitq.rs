@@ -36,6 +36,12 @@ pub struct NibbleTables {
 }
 
 impl NibbleTables {
+    /// Returns the padded rotated dimension expected by `self`.
+    #[inline]
+    pub fn padded_dim(&self) -> usize {
+        self.padded_dim
+    }
+
     /// Builds nibble lookup tables once per rotated query residual `q_rot`.
     pub fn from_rotated(q_rot: &[f64]) -> Result<Self> {
         let padded_dim = validate_rotated_dim_len(q_rot.len())?;
@@ -203,6 +209,12 @@ pub struct NibbleTablesF32 {
 }
 
 impl NibbleTablesF32 {
+    /// Returns the padded rotated dimension expected by `self`.
+    #[inline]
+    pub fn padded_dim(&self) -> usize {
+        self.padded_dim
+    }
+
     /// Builds `f32` nibble lookup tables from a rotated query residual `q_rot`.
     /// Returns `Ok(None)` if any entry overflows finite `f32` so callers can fall back to `f64`.
     pub fn from_rotated(q_rot: &[f64]) -> Result<Option<Self>> {

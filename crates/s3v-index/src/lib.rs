@@ -13,6 +13,8 @@ pub mod rabitq;
 mod training;
 
 pub use candidate_bundles::{Bundle, BundleProfile, OVERHEAD as BUNDLE_OVERHEAD};
+#[doc(hidden)]
+pub use centroids::dot_f32_4x8;
 pub use centroids::{Centroids, FlatCentersF32, MIN_RECORDS, coordinates, squared_distance};
 pub use compact_candidates::{Encoding, Page as CompactPage};
 pub(crate) use error::corrupt;

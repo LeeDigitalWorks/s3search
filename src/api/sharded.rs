@@ -18,7 +18,7 @@ use crate::{
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -451,40 +451,20 @@ pub(super) async fn query_vectors_sharded(
     Ok((merged_hits, winning_records, scanned))
 }
 
-fn merge_vector_hits(mut hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
+fn merge_vector_hits(hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
     if top_k == 0 || hits.is_empty() {
         return Vec::new();
     }
-    hits.sort_by(|a, b| {
-        a.distance
-            .total_cmp(&b.distance)
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    let mut out = Vec::with_capacity(top_k.min(hits.len()));
-    if top_k <= 32 {
-        for hit in hits {
-            if !out
-                .iter()
-                .any(|existing: &SearchHit| existing.key == hit.key)
-            {
-                out.push(hit);
-                if out.len() == top_k {
-                    break;
-                }
-            }
-        }
-    } else {
-        let mut seen = HashSet::with_capacity(top_k);
-        for hit in hits {
-            if seen.insert(hit.key.clone()) {
-                out.push(hit);
-                if out.len() == top_k {
-                    break;
-                }
-            }
-        }
-    }
-    out
+    let tagged = hits
+        .into_iter()
+        .enumerate()
+        .map(|(idx, hit)| (hit, idx))
+        .collect();
+    s3v_query::dedup_and_select_top_hits(
+        tagged,
+        top_k,
+        s3v_query::SearchHitDedupOrder::ByDistanceThenRank,
+    )
 }
 
 /// Stateless merged lexicographical pagination across all `K` shards using `after_key`.
@@ -1456,6 +1436,51 @@ mod tests {
         assert_eq!(merged_large.len(), 40);
         assert_eq!(merged_large[0].key, "k-00");
         assert_eq!(merged_large[39].key, "k-39");
+
+        // Equal-distance duplicate keys preserve first-hit provenance, and -0.0 < +0.0.
+        let tie_hits = vec![
+            SearchHit {
+                key: "k-dup".into(),
+                distance: 0.25,
+                sequence: 10,
+            },
+            SearchHit {
+                key: "k-dup".into(),
+                distance: 0.25,
+                sequence: 20,
+            },
+            SearchHit {
+                key: "k-pos".into(),
+                distance: 0.0,
+                sequence: 30,
+            },
+            SearchHit {
+                key: "k-neg".into(),
+                distance: -0.0,
+                sequence: 40,
+            },
+        ];
+        assert_eq!(
+            merge_vector_hits(tie_hits, 3),
+            vec![
+                SearchHit {
+                    key: "k-neg".into(),
+                    distance: -0.0,
+                    sequence: 40,
+                },
+                SearchHit {
+                    key: "k-pos".into(),
+                    distance: 0.0,
+                    sequence: 30,
+                },
+                SearchHit {
+                    key: "k-dup".into(),
+                    distance: 0.25,
+                    sequence: 10,
+                },
+            ]
+        );
+        assert!(merge_vector_hits(Vec::new(), 5).is_empty());
     }
 
     #[test]

@@ -298,16 +298,12 @@ impl<'a> CandidateFrame<'a> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn score_threshold_prepared_with_tables<F, V>(
+    pub(crate) fn score_threshold_with_cluster_scorer<F, V>(
         &self,
+        scorer: &mut s3v_index::compact_candidates::PreparedClusterScorer<'_, 4>,
         center: Option<&[f64]>,
         metric: Metric,
         vector: &[f32],
-        prevalidated_query_norm: Option<Option<f64>>,
-        q_rot: Option<&[f64]>,
-        c_rot: Option<&[f64]>,
-        precomputed_q_rel_norm_sq: Option<f64>,
-        precomputed_tables: Option<&s3v_index::compact_candidates::PreparedRaBitQTables<4>>,
         page_count: usize,
         cursor: u64,
         cutoff: &mut f64,
@@ -340,20 +336,7 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                Ok(page.score_with_threshold_prepared_with_tables::<4, _, _>(
-                    center,
-                    metric,
-                    vector,
-                    prevalidated_query_norm,
-                    q_rot,
-                    c_rot,
-                    precomputed_q_rel_norm_sq,
-                    precomputed_tables,
-                    cutoff,
-                    has_changed,
-                    is_changed,
-                    visit,
-                )?)
+                Ok(scorer.score_page(page, cutoff, has_changed, is_changed, visit)?)
             }
         }
     }

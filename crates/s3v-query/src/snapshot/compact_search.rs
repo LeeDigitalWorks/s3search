@@ -1039,15 +1039,22 @@ impl CompactScoringScratch {
 
 struct CompactWaveScratch {
     scoring: CompactScoringScratch,
+    cluster_scratch: s3v_index::compact_candidates::ClusterScoringScratch<4>,
     wave_nonempty: Vec<usize>,
     targets: Vec<SelectedClusterTarget>,
     scored_batches: Vec<ScoredBatchItem>,
 }
 
 impl CompactWaveScratch {
-    fn new(enable_tables: bool, dimension: usize) -> Self {
+    fn new(encoding: s3v_index::Encoding, enable_tables: bool, dimension: usize) -> Self {
+        let cluster_scratch = if encoding == s3v_index::Encoding::RaBitQ && enable_tables {
+            s3v_index::compact_candidates::ClusterScoringScratch::new()
+        } else {
+            s3v_index::compact_candidates::ClusterScoringScratch::with_capacity(encoding, dimension)
+        };
         Self {
             scoring: CompactScoringScratch::new(enable_tables, dimension),
+            cluster_scratch,
             wave_nonempty: Vec::new(),
             targets: Vec::new(),
             scored_batches: Vec::new(),
@@ -1095,20 +1102,16 @@ fn score_compact_frame(
     ctx: &CompactScoreContext<'_>,
     target: &SelectedClusterTarget,
     frame: &super::ports::CandidateFrame<'_>,
-    tables: Option<&s3v_index::compact_candidates::PreparedRaBitQTables<4>>,
+    scorer: &mut s3v_index::compact_candidates::PreparedClusterScorer<'_, 4>,
     cutoff: &mut f64,
     candidates_in: &mut compact_workspace::CompactCandidates,
 ) -> Result<bool> {
     let target_cluster = CompactCandidate::from_cluster(target.local.then_some(target.index));
-    frame.score_threshold_prepared_with_tables(
+    frame.score_threshold_with_cluster_scorer(
+        scorer,
         target.center.as_deref(),
         ctx.metric,
         ctx.vector,
-        ctx.prevalidated_query_norm,
-        ctx.q_rot,
-        None,
-        Some(target.q_rel_norm_sq),
-        tables,
         target.page_count,
         ctx.cursor,
         cutoff,
@@ -1266,6 +1269,7 @@ pub(super) async fn search_compact_pages_timed(
     let mut misses: Vec<(ObjectRef, usize)> = Vec::new();
     let mut nonempty: Vec<bool> = Vec::new();
     let mut scoring_scratch = CompactWaveScratch::new(
+        encoding,
         encoding == s3v_index::Encoding::RaBitQ && q_rot_f32.is_some(),
         vector.len(),
     );
@@ -1485,6 +1489,7 @@ pub(super) async fn search_compact_pages_timed(
                 let result = (|| {
                     let CompactWaveScratch {
                         scoring,
+                        cluster_scratch,
                         wave_nonempty,
                         targets,
                         scored_batches,
@@ -1528,11 +1533,23 @@ pub(super) async fn search_compact_pages_timed(
                                 q_rot_f32.as_deref(),
                                 target.c_rot.as_deref(),
                             )?;
+                            let mut scorer = cluster_scratch.prepare(
+                                encoding,
+                                vector.len(),
+                                target.center.as_deref(),
+                                ctx.metric,
+                                ctx.vector,
+                                ctx.prevalidated_query_norm,
+                                ctx.q_rot,
+                                None,
+                                Some(target.q_rel_norm_sq),
+                                tables,
+                            )?;
                             if score_compact_frame(
                                 &ctx,
                                 target,
                                 &frame,
-                                tables,
+                                &mut scorer,
                                 &mut cutoff,
                                 &mut candidates_in,
                             )? {
@@ -1548,6 +1565,18 @@ pub(super) async fn search_compact_pages_timed(
                                 q_rot_f32.as_deref(),
                                 target.c_rot.as_deref(),
                             )?;
+                            let mut scorer = cluster_scratch.prepare(
+                                encoding,
+                                vector.len(),
+                                target.center.as_deref(),
+                                ctx.metric,
+                                ctx.vector,
+                                ctx.prevalidated_query_norm,
+                                ctx.q_rot,
+                                None,
+                                Some(target.q_rel_norm_sq),
+                                tables,
+                            )?;
                             let mut found = false;
                             for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
                                 found = true;
@@ -1555,7 +1584,7 @@ pub(super) async fn search_compact_pages_timed(
                                     &ctx,
                                     target,
                                     frame,
-                                    tables,
+                                    &mut scorer,
                                     &mut cutoff,
                                     &mut candidates_in,
                                 )? {
