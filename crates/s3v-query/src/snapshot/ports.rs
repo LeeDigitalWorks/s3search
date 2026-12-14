@@ -323,6 +323,13 @@ impl<'a> CandidateFrame<'a> {
         }
     }
 
+    pub(crate) fn decoded_len(&self) -> Option<usize> {
+        match self.inner {
+            CandidateFrameInner::Decoded(page) => Some(page.len()),
+            CandidateFrameInner::Plaintext { .. } => None,
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer<F, V>(
@@ -407,7 +414,7 @@ where
                 }
                 eligible = true;
                 visit(row_in_page, ordinal, sequence, key, distance, cutoff);
-            } else if !eligible && has_changed && !is_changed(key) {
+            } else if !eligible && (!has_changed || !is_changed(key)) {
                 eligible = true;
             }
         },

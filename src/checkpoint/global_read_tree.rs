@@ -170,6 +170,41 @@ impl LoadedGlobalReadTree {
             .unwrap_or_default()
     }
 
+    /// Return all shards not in `already_probed`, ordered by descending `GlobalReadTree`
+    /// centroid proximity, followed deterministically by any uncovered shard ordinals in ascending order.
+    pub fn route_remaining_shards(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        already_probed: &[usize],
+    ) -> Vec<usize> {
+        let shard_count = self.manifest.shard_count;
+        if shard_count == 0 {
+            return Vec::new();
+        }
+        let mut seen = ShardSeenSet::new(shard_count);
+        for &idx in already_probed {
+            if idx < shard_count {
+                seen.insert(idx);
+            }
+        }
+        let mut remaining =
+            Vec::with_capacity(shard_count.saturating_sub(already_probed.len().min(shard_count)));
+        if !self.l0_centers.is_empty() {
+            for idx in self.route_shards_with_ratio(metric, query, shard_count, f64::INFINITY) {
+                if idx < shard_count && seen.insert(idx) {
+                    remaining.push(idx);
+                }
+            }
+        }
+        for idx in 0..shard_count {
+            if seen.insert(idx) {
+                remaining.push(idx);
+            }
+        }
+        remaining
+    }
+
     fn rank_l0_groups(&self, metric: Metric, query: &[f32], top_k: usize) -> RankedL0Groups {
         if let Some(flat) = self.l0_centers_f32.as_ref()
             && let Some(rows) = flat.rank_with_distances(metric, query, top_k.min(flat.count()))
@@ -3534,5 +3569,53 @@ mod tests {
             assert!(heap_seen.insert(idx));
             assert!(!heap_seen.insert(idx));
         }
+    }
+
+    #[test]
+    fn route_remaining_shards_orders_by_proximity_excludes_probed_and_falls_back() {
+        let shard_count = 10usize;
+        // Group 0 -> shard 9, Group 1 -> shard 3, Group 2 -> shard 7, Group 3 -> shard 1.
+        // Shards {0, 2, 4, 5, 6, 8} are omitted from coarse routing to exercise fallback order.
+        let centers = vec![
+            vec![0.0, 0.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![2.0, 0.0, 0.0, 0.0],
+            vec![3.0, 0.0, 0.0, 0.0],
+        ];
+        let routing = vec![vec![9], vec![3], vec![7], vec![1]];
+        let manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: "t".into(),
+            logical_index: "i".into(),
+            shard_count,
+            shard_ids: (0..shard_count)
+                .map(|i| IndexId {
+                    tenant: "t".into(),
+                    index: format!("s{i:03}"),
+                })
+                .collect(),
+            l0_count: centers.len(),
+            l0_centers: Vec::new(),
+            coarse_shard_routing: routing,
+            shard_manifest_digests: Vec::new(),
+            shard_rep_counts: Vec::new(),
+            shard_rep_objects: Vec::new(),
+            created_at_ms: 1,
+        };
+        let tree = LoadedGlobalReadTree {
+            manifest,
+            l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers,
+        };
+        let q = [0.0_f32, 0.0, 0.0, 0.0];
+        assert_eq!(
+            tree.route_remaining_shards(Metric::Euclidean, &q, &[9, 7, 999]),
+            vec![3, 1, 0, 2, 4, 5, 6, 8]
+        );
+        // Empty already_probed emits proximity-ordered routed shards followed by uncovered ordinals.
+        assert_eq!(
+            tree.route_remaining_shards(Metric::Euclidean, &q, &[]),
+            vec![9, 3, 7, 1, 0, 2, 4, 5, 6, 8]
+        );
     }
 }

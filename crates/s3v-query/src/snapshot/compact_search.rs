@@ -1,11 +1,12 @@
 use super::{
     CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, CheckpointPageKeyRef,
     Error, FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming,
-    PhaseTimer, PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView, Records,
-    Result, SelectedRerankCandidate, SelectedRerankRequest, SharedCentroidPageScratchBudget,
-    SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotRead,
-    SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit, centroid_page_budget,
-    compact_workspace, json_value_charge, read_cpu_permit, replay_cache, route_plan,
+    PhaseTimer, PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView,
+    ReadCpuPermit, Records, Result, SelectedRerankCandidate, SelectedRerankRequest,
+    SharedCentroidPageScratchBudget, SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot,
+    SnapshotCache, SnapshotRead, SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit,
+    centroid_page_budget, compact_workspace, json_value_charge, read_cpu_permit, replay_cache,
+    route_plan,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
@@ -17,6 +18,7 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 const DEFAULT_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(5);
+const COMPACT_PIPELINE_MIN_BATCH: usize = 4;
 
 pub(super) static EMPTY_RECORDS: std::sync::LazyLock<Arc<Records>> =
     std::sync::LazyLock::new(|| Arc::new(Records::new()));
@@ -57,6 +59,32 @@ enum GlobalSubmitOutcome {
     Ready(Option<Vec<usize>>),
 }
 
+struct GlobalApproxCutoffInner {
+    encoding: Option<s3v_index::Encoding>,
+    mixed_encoding: bool,
+    best: Vec<(f64, u64)>,
+}
+
+/// Bounded cross-wave approximate candidate cutoff shared across sequential
+/// `GlobalRerankCoordinator` waves when total probed shards exceed one wave.
+pub struct GlobalApproxCutoff {
+    budget: usize,
+    inner: Mutex<GlobalApproxCutoffInner>,
+}
+
+impl GlobalApproxCutoff {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            inner: Mutex::new(GlobalApproxCutoffInner {
+                encoding: None,
+                mixed_encoding: false,
+                best: Vec::new(),
+            }),
+        }
+    }
+}
+
 /// Coordinates global top-`global_budget` compact-rerank selection across concurrent shards
 /// so distant shards skip expensive canonical rerank page GETs. Supports bounded straggler
 /// quorum release using an upper-bound cutoff watermark so healthy shards do not stall
@@ -64,16 +92,31 @@ enum GlobalSubmitOutcome {
 pub struct GlobalRerankCoordinator {
     global_budget: usize,
     quorum_grace: Duration,
+    cutoff: Option<Arc<GlobalApproxCutoff>>,
     inner: Mutex<GlobalRerankInner>,
     notify: Notify,
 }
 
 impl GlobalRerankCoordinator {
     pub fn new(expected_shards: usize, global_budget: usize) -> Self {
-        Self::with_quorum_grace(
+        Self::with_quorum_grace_and_cutoff(
             expected_shards,
             global_budget,
             DEFAULT_GLOBAL_RERANK_QUORUM_GRACE,
+            None,
+        )
+    }
+
+    pub fn new_with_cutoff(
+        expected_shards: usize,
+        global_budget: usize,
+        cutoff: Option<Arc<GlobalApproxCutoff>>,
+    ) -> Self {
+        Self::with_quorum_grace_and_cutoff(
+            expected_shards,
+            global_budget,
+            DEFAULT_GLOBAL_RERANK_QUORUM_GRACE,
+            cutoff,
         )
     }
 
@@ -82,12 +125,23 @@ impl GlobalRerankCoordinator {
         global_budget: usize,
         quorum_grace: Duration,
     ) -> Self {
+        Self::with_quorum_grace_and_cutoff(expected_shards, global_budget, quorum_grace, None)
+    }
+
+    pub fn with_quorum_grace_and_cutoff(
+        expected_shards: usize,
+        global_budget: usize,
+        quorum_grace: Duration,
+        cutoff: Option<Arc<GlobalApproxCutoff>>,
+    ) -> Self {
         let slots = (0..expected_shards)
             .map(|_| GlobalSlotState::Pending)
             .collect();
+        let has_cutoff = cutoff.is_some();
         Self {
             global_budget,
             quorum_grace,
+            cutoff,
             inner: Mutex::new(GlobalRerankInner {
                 slots,
                 pending_count: expected_shards,
@@ -95,7 +149,7 @@ impl GlobalRerankCoordinator {
                 submitted_count: 0,
                 quorum_deadline: None,
                 quorum_watermark: None,
-                skip_pruning: expected_shards <= 1 || global_budget == 0,
+                skip_pruning: (expected_shards <= 1 && !has_cutoff) || global_budget == 0,
                 selection: None,
             }),
             notify: Notify::new(),
@@ -126,7 +180,12 @@ impl GlobalRerankCoordinator {
         }
     }
 
-    fn finalize_locked(inner: &mut GlobalRerankInner, global_budget: usize, is_quorum: bool) {
+    fn finalize_locked(
+        inner: &mut GlobalRerankInner,
+        global_budget: usize,
+        cutoff: Option<&GlobalApproxCutoff>,
+        is_quorum: bool,
+    ) {
         if inner.selection.is_some() || inner.quorum_watermark.is_some() || inner.skip_pruning {
             return;
         }
@@ -139,25 +198,53 @@ impl GlobalRerankCoordinator {
             })
             .sum();
         let mut expected_encoding: Option<s3v_index::Encoding> = None;
-        let mut combined: Vec<(f64, u64, usize, usize)> = Vec::with_capacity(total_scores);
+        let mut combined: Vec<(f64, u64, usize, usize)> =
+            Vec::with_capacity(total_scores.saturating_add(cutoff.map_or(0, |c| c.budget)));
         for (slot, state) in inner.slots.iter().enumerate() {
             if let GlobalSlotState::Submitted { encoding, scores } = state {
                 if let Some(first) = expected_encoding {
                     if *encoding != first {
                         inner.skip_pruning = true;
+                        inner.quorum_deadline = None;
+                        if let Some(shared) = cutoff {
+                            let mut shared_inner = shared
+                                .inner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            shared_inner.mixed_encoding = true;
+                            shared_inner.best.clear();
+                        }
                         return;
                     }
                 } else {
                     expected_encoding = Some(*encoding);
                 }
                 for &(distance, sequence, local_idx) in scores {
-                    combined.push((distance, sequence, slot, local_idx));
+                    combined.push((distance, sequence, slot + 1, local_idx));
                 }
             }
         }
         if is_quorum && expected_encoding.is_none() {
             inner.quorum_deadline = None;
             return;
+        }
+        let mut cutoff_guard = cutoff.map(|shared| {
+            shared
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let (Some(shared_inner), Some(enc)) = (cutoff_guard.as_deref_mut(), expected_encoding) {
+            if !shared_inner.mixed_encoding && shared_inner.encoding.is_some_and(|prev| prev != enc)
+            {
+                shared_inner.mixed_encoding = true;
+                shared_inner.best.clear();
+            } else if !shared_inner.mixed_encoding {
+                for &(distance, sequence) in &shared_inner.best {
+                    // Slot order `0` lets existing cross-wave survivors win exact `(distance, sequence)` ties.
+                    combined.push((distance, sequence, 0, 0));
+                }
+            }
         }
         let cmp = |a: &(f64, u64, usize, usize), b: &(f64, u64, usize, usize)| {
             a.0.total_cmp(&b.0)
@@ -181,9 +268,25 @@ impl GlobalRerankCoordinator {
         } else {
             None
         };
+        if let (Some(shared_inner), Some(enc)) = (cutoff_guard.as_deref_mut(), expected_encoding)
+            && !shared_inner.mixed_encoding
+            && let Some(shared) = cutoff
+        {
+            shared_inner.encoding = Some(enc);
+            shared_inner.best.clear();
+            shared_inner.best.extend(
+                combined
+                    .iter()
+                    .take(shared.budget)
+                    .map(|&(distance, sequence, ..)| (distance, sequence)),
+            );
+        }
+        drop(cutoff_guard);
         let mut selection = vec![Vec::new(); inner.slots.len()];
-        for (_, _, slot, local_idx) in combined {
-            selection[slot].push(local_idx);
+        for (_, _, slot_plus_one, local_idx) in combined {
+            if slot_plus_one > 0 {
+                selection[slot_plus_one - 1].push(local_idx);
+            }
         }
         inner.selection = Some(selection);
         if is_quorum && let Some(encoding) = expected_encoding {
@@ -234,7 +337,12 @@ impl GlobalRerankCoordinator {
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.left_count += 1;
                 if inner.pending_count == 0 {
-                    Self::finalize_locked(&mut inner, self.global_budget, false);
+                    Self::finalize_locked(
+                        &mut inner,
+                        self.global_budget,
+                        self.cutoff.as_deref(),
+                        false,
+                    );
                     true
                 } else {
                     let prev_deadline = inner.quorum_deadline;
@@ -261,7 +369,7 @@ impl GlobalRerankCoordinator {
     ) -> Option<Vec<usize>> {
         let immediate = {
             let mut inner = self.inner.lock().expect("global rerank lock");
-            if let Some(watermark) = inner.quorum_watermark {
+            if inner.skip_pruning {
                 let slot_state = inner.slots.get_mut(slot)?;
                 if !matches!(*slot_state, GlobalSlotState::Pending) {
                     return None;
@@ -269,11 +377,16 @@ impl GlobalRerankCoordinator {
                 *slot_state = GlobalSlotState::Left;
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.left_count += 1;
-                let kept = if inner.skip_pruning {
-                    None
-                } else {
-                    Self::select_late_against_watermark(&watermark, encoding, scores)
-                };
+                GlobalSubmitOutcome::Ready(None)
+            } else if let Some(watermark) = inner.quorum_watermark {
+                let slot_state = inner.slots.get_mut(slot)?;
+                if !matches!(*slot_state, GlobalSlotState::Pending) {
+                    return None;
+                }
+                *slot_state = GlobalSlotState::Left;
+                inner.pending_count = inner.pending_count.saturating_sub(1);
+                inner.left_count += 1;
+                let kept = Self::select_late_against_watermark(&watermark, encoding, scores);
                 GlobalSubmitOutcome::Ready(kept)
             } else {
                 let slot_state = inner.slots.get_mut(slot)?;
@@ -284,7 +397,12 @@ impl GlobalRerankCoordinator {
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.submitted_count += 1;
                 if inner.pending_count == 0 {
-                    Self::finalize_locked(&mut inner, self.global_budget, false);
+                    Self::finalize_locked(
+                        &mut inner,
+                        self.global_budget,
+                        self.cutoff.as_deref(),
+                        false,
+                    );
                     GlobalSubmitOutcome::Wait { notify: true }
                 } else {
                     let prev_deadline = inner.quorum_deadline;
@@ -305,7 +423,10 @@ impl GlobalRerankCoordinator {
         loop {
             let (deadline, notified) = {
                 let mut inner = self.inner.lock().expect("global rerank lock");
-                if inner.pending_count == 0 || inner.quorum_watermark.is_some() {
+                if inner.pending_count == 0
+                    || inner.quorum_watermark.is_some()
+                    || inner.skip_pruning
+                {
                     if inner.skip_pruning {
                         return None;
                     }
@@ -333,7 +454,12 @@ impl GlobalRerankCoordinator {
                                     && !inner.skip_pruning
                                     && inner.quorum_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
                                 {
-                                    Self::finalize_locked(&mut inner, self.global_budget, true);
+                                    Self::finalize_locked(
+                                        &mut inner,
+                                        self.global_budget,
+                                        self.cutoff.as_deref(),
+                                        true,
+                                    );
                                     finalize_notify = true;
                                 }
                             }
@@ -1629,6 +1755,7 @@ fn score_compact_frame(
     scorer: &mut s3v_index::compact_candidates::PreparedClusterScorer<'_, 4>,
     cutoff: &mut f64,
     candidates_in: &mut compact_workspace::CompactCandidates,
+    candidates_truncated: &mut bool,
 ) -> Result<bool> {
     if target.page_count > usize::from(u16::MAX) + 1 {
         return Err(Error::Corrupt(
@@ -1636,7 +1763,10 @@ fn score_compact_frame(
         ));
     }
     let target_cluster = CompactCandidate::from_cluster(target.local.then_some(target.index))?;
-    frame.score_threshold_with_cluster_scorer(
+    let was_full_before = candidates_in.values.len() >= ctx.limit;
+    let prev_len = candidates_in.values.len();
+    let mut visited_overflow = false;
+    let eligible = frame.score_threshold_with_cluster_scorer(
         scorer,
         target.center.as_deref(),
         ctx.metric,
@@ -1673,6 +1803,7 @@ fn score_compact_frame(
                 }
                 return;
             }
+            visited_overflow = true;
             let Some(worst) = candidates_in.values.peek() else {
                 return;
             };
@@ -1692,7 +1823,322 @@ fn score_compact_frame(
                 .peek_distance()
                 .expect("non-empty heap");
         },
-    )
+    )?;
+    if visited_overflow
+        || (was_full_before && eligible)
+        || (prev_len < ctx.limit
+            && candidates_in.values.len() == ctx.limit
+            && frame.decoded_len().is_none_or(|n| n > ctx.limit - prev_len))
+    {
+        *candidates_truncated = true;
+    }
+    Ok(eligible)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_compact_scoring_batch(
+    scoring_scratch: &mut CompactWaveScratch,
+    ready_batches: &mut Vec<(usize, Arc<dyn ProtectedCandidateBatch>)>,
+    clusters: &[&s3v_index::centroid_blocks::Cluster],
+    use_precomputed_dists: bool,
+    coordinates: &[f64],
+    can_omit_center_base: bool,
+    cluster_rotations: &[Option<&Arc<[f32]>>],
+    cluster_centers: &[&Arc<[f64]>],
+    schema_dim: usize,
+    checkpoint_page_count: usize,
+    colocated_reranks: &mut BTreeMap<(usize, usize), bytes::Bytes>,
+) {
+    scoring_scratch.targets.clear();
+    scoring_scratch
+        .targets
+        .reserve(scoring_scratch.cluster_batch_pairs.len());
+    scoring_scratch.scored_batches.clear();
+    scoring_scratch.scored_batches.reserve(ready_batches.len());
+    for (batch_idx, batch) in ready_batches.drain(..) {
+        let can_omit_center = can_omit_center_base && batch.supports_prepared_rabitq();
+        let colocated_slice = batch.colocated_rerank_slice();
+        let start = scoring_scratch.targets.len();
+        for &(_, index, page_idx) in
+            &scoring_scratch.cluster_batch_pairs[scoring_scratch.batch_ranges[batch_idx].clone()]
+        {
+            let (orig_idx, ranked_dist_sq) = scoring_scratch.ranked[index];
+            let cluster = clusters[orig_idx];
+            let dist_sq = if use_precomputed_dists
+                && (!ranked_dist_sq.is_finite() || ranked_dist_sq <= 1e-4)
+            {
+                s3v_index::squared_distance(&cluster.center, coordinates)
+            } else {
+                ranked_dist_sq
+            };
+            let local = !cluster.rerank_pages.is_empty();
+            let page_count = if local {
+                cluster.rerank_pages.len()
+            } else {
+                checkpoint_page_count
+            };
+            let page_row_offset = if local {
+                cluster
+                    .posting_row_offsets
+                    .get(page_idx)
+                    .copied()
+                    .or_else(|| (cluster.pages.len() == 1).then_some(0))
+            } else {
+                None
+            };
+            if let Some(ref slice) = colocated_slice
+                && local
+            {
+                let rerank_ordinal = if cluster.rerank_pages.len() == 1 {
+                    0
+                } else {
+                    page_idx
+                };
+                if rerank_ordinal < cluster.rerank_pages.len() {
+                    colocated_reranks
+                        .entry((index, rerank_ordinal))
+                        .or_insert_with(|| slice.clone());
+                }
+            }
+            let c_rot = cluster_rotations
+                .get(orig_idx)
+                .and_then(|rot| *rot)
+                .map(Arc::clone);
+            let center = if can_omit_center
+                && c_rot.is_some()
+                && dist_sq.is_finite()
+                && cluster.center.len() == schema_dim
+            {
+                ClusterCenter::None
+            } else if let Some(shared) = cluster_centers.get(orig_idx) {
+                ClusterCenter::Shared(Arc::clone(*shared))
+            } else {
+                ClusterCenter::Owned(cluster.center.clone())
+            };
+            scoring_scratch.targets.push(SelectedClusterTarget {
+                index,
+                member: orig_idx,
+                center,
+                c_rot,
+                q_rel_norm_sq: dist_sq,
+                local,
+                page_count,
+                page_row_offset,
+            });
+        }
+        let end = scoring_scratch.targets.len();
+        scoring_scratch.scored_batches.push(ScoredBatchItem {
+            clusters: start..end,
+            batch,
+        });
+    }
+}
+
+type CompactScoringWorkerOutput = Result<(
+    compact_workspace::CompactCandidates,
+    CompactWaveScratch,
+    bool,
+)>;
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_compact_scoring_worker(
+    permit: ReadCpuPermit,
+    mut worker_scratch: CompactWaveScratch,
+    mut candidates_in: compact_workspace::CompactCandidates,
+    clear_wave_nonempty: bool,
+    wave_len: usize,
+    limit: usize,
+    encoding: s3v_index::Encoding,
+    vector: Arc<[f32]>,
+    metric: s3v_proto::Metric,
+    prevalidated_query_norm: Option<Option<f64>>,
+    q_rot: Option<Arc<[f64]>>,
+    q_rot_f32: Option<Arc<[f32]>>,
+    cursor: u64,
+    overlay_ref: Arc<replay_cache::ReplayOverlay>,
+    #[cfg(test)] workspace: SharedCompactWorkspaceBudget,
+) -> (
+    tokio::sync::oneshot::Receiver<CompactScoringWorkerOutput>,
+    tokio::task::JoinHandle<()>,
+) {
+    let has_changed = !overlay_ref.changed.is_empty();
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut batch_truncated = false;
+        let result = (|| {
+            let CompactWaveScratch {
+                scoring,
+                cluster_scratch,
+                wave_nonempty,
+                targets,
+                scored_batches,
+                cluster_scratch_untouched,
+                ..
+            } = &mut worker_scratch;
+            if clear_wave_nonempty {
+                wave_nonempty.clear();
+                wave_nonempty.reserve(wave_len);
+            }
+            let mut cutoff = if candidates_in.values.len() == limit {
+                candidates_in
+                    .values
+                    .peek_distance()
+                    .expect("non-empty heap")
+            } else {
+                f64::INFINITY
+            };
+            let ctx = CompactScoreContext {
+                vector: &vector,
+                metric,
+                prevalidated_query_norm,
+                q_rot: q_rot.as_deref(),
+                cursor,
+                has_changed,
+                changed: &overlay_ref.changed,
+                limit,
+            };
+            for item in scored_batches.iter() {
+                let item_targets = &targets[item.clusters.clone()];
+                if item_targets.is_empty() {
+                    continue;
+                }
+                if item_targets.len() == 1 {
+                    let target = &item_targets[0];
+                    let Some(frame) = item.batch.frame_for_member(target.member)? else {
+                        return Err(Error::Corrupt(
+                            "candidate bundle missing selected centroid".into(),
+                        ));
+                    };
+                    let tables = scoring.fill_tables(
+                        encoding,
+                        vector.len(),
+                        q_rot_f32.as_deref(),
+                        target.c_rot.as_deref(),
+                    )?;
+                    if tables.is_none() {
+                        *cluster_scratch_untouched = false;
+                    }
+                    let mut scorer = cluster_scratch.prepare(
+                        encoding,
+                        vector.len(),
+                        target.center.as_deref(),
+                        ctx.metric,
+                        ctx.vector,
+                        ctx.prevalidated_query_norm,
+                        ctx.q_rot,
+                        None,
+                        Some(target.q_rel_norm_sq),
+                        tables,
+                    )?;
+                    if score_compact_frame(
+                        &ctx,
+                        target,
+                        &frame,
+                        &mut scorer,
+                        &mut cutoff,
+                        &mut candidates_in,
+                        &mut batch_truncated,
+                    )? {
+                        wave_nonempty.push(target.index);
+                    }
+                    continue;
+                }
+                let frames = item.batch.frames(item_targets[0].member)?;
+                for target in item_targets {
+                    let tables = scoring.fill_tables(
+                        encoding,
+                        vector.len(),
+                        q_rot_f32.as_deref(),
+                        target.c_rot.as_deref(),
+                    )?;
+                    if tables.is_none() {
+                        *cluster_scratch_untouched = false;
+                    }
+                    let mut scorer = cluster_scratch.prepare(
+                        encoding,
+                        vector.len(),
+                        target.center.as_deref(),
+                        ctx.metric,
+                        ctx.vector,
+                        ctx.prevalidated_query_norm,
+                        ctx.q_rot,
+                        None,
+                        Some(target.q_rel_norm_sq),
+                        tables,
+                    )?;
+                    let mut found = false;
+                    for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
+                        found = true;
+                        if score_compact_frame(
+                            &ctx,
+                            target,
+                            frame,
+                            &mut scorer,
+                            &mut cutoff,
+                            &mut candidates_in,
+                            &mut batch_truncated,
+                        )? {
+                            wave_nonempty.push(target.index);
+                        }
+                    }
+                    if !found {
+                        return Err(Error::Corrupt(
+                            "candidate bundle missing selected centroid".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        // Release batch Arcs and target vectors before returning reusable capacity.
+        worker_scratch.scored_batches.clear();
+        worker_scratch.targets.clear();
+        #[cfg(test)]
+        let result = workspace.complete_scoring_for_test(result, candidates_in.values.len());
+        match result {
+            Ok(()) => {
+                if let Err(unsent) =
+                    reply.send(Ok((candidates_in, worker_scratch, batch_truncated)))
+                    && let Ok((candidates_in, worker_scratch, _)) = unsent
+                {
+                    drop(worker_scratch);
+                    compact_workspace::release_candidates_for_worker(candidates_in);
+                }
+            }
+            Err(error) => {
+                drop(worker_scratch);
+                compact_workspace::release_candidates_for_worker(candidates_in);
+                let _ = reply.send(Err(error));
+            }
+        }
+        #[cfg(test)]
+        workspace.after_worker_for_test();
+    });
+    (receive, worker)
+}
+
+fn finalize_compact_wave_remaining(
+    scratch: &mut CompactWaveScratch,
+    wave_len: usize,
+    next: usize,
+    remaining: &mut usize,
+) {
+    scratch.nonempty.clear();
+    scratch.nonempty.resize(wave_len, false);
+    for &index in &scratch.wave_nonempty {
+        scratch.nonempty[index - next] = true;
+    }
+    *remaining = remaining.saturating_sub(
+        scratch
+            .nonempty
+            .iter()
+            .filter(|&&eligible| eligible)
+            .count(),
+    );
+    scratch.cluster_batch_pairs.clear();
+    scratch.batch_ranges.clear();
+    scratch.nonempty.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1711,8 +2157,47 @@ pub(super) async fn search_compact_pages_timed(
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
     overlay: Arc<replay_cache::ReplayOverlay>,
-    mut timing: Option<&mut MaterializationTiming>,
+    timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>)> {
+    let (hits, records, _) = search_compact_pages_timed_with_truncation(
+        blobs,
+        cache,
+        cpu,
+        workspace,
+        key,
+        checkpoint,
+        encoding,
+        clusters,
+        cluster_rotations,
+        cluster_centers,
+        cluster_distances,
+        request,
+        rerank,
+        overlay,
+        timing,
+    )
+    .await?;
+    Ok((hits, records))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_compact_pages_timed_with_truncation(
+    blobs: SnapshotReadRef<'_>,
+    cache: &SnapshotCache,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    key: &CheckpointKey,
+    checkpoint: &dyn ProtectedCheckpointView,
+    encoding: s3v_index::Encoding,
+    clusters: &[&s3v_index::centroid_blocks::Cluster],
+    cluster_rotations: &[Option<&Arc<[f32]>>],
+    cluster_centers: &[&Arc<[f64]>],
+    cluster_distances: &[f64],
+    request: crate::CentroidQuery<'_>,
+    rerank: Option<usize>,
+    overlay: Arc<replay_cache::ReplayOverlay>,
+    mut timing: Option<&mut MaterializationTiming>,
+) -> Result<(Vec<crate::SearchHit>, Arc<Records>, bool)> {
     use s3v_index::{coordinates, squared_distance};
 
     let overlay_eligible = match request.filter {
@@ -1823,6 +2308,7 @@ pub(super) async fn search_compact_pages_timed(
         let sorted_prefix = prepare_ranked_clusters(ranked, partial_probes);
         (ranked.len(), sorted_prefix)
     };
+    let mut candidates_truncated = false;
     let mut remaining = request.probes.min(total_ranked);
     let mut next = 0;
     let mut refs: Vec<&ObjectRef> = Vec::new();
@@ -1920,16 +2406,176 @@ pub(super) async fn search_compact_pages_timed(
             !scratch.misses.is_empty()
         };
 
-        if has_misses {
-            let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
-            let fetch_window = cache.centroid_read_window.max(1);
+        let cpu_wait = if cache.centroid_scoring_cpu_wait.is_zero() {
+            MATERIALIZED_READ_CPU_WAIT
+                .try_with(|wait| *wait)
+                .unwrap_or_default()
+        } else {
+            cache.centroid_scoring_cpu_wait
+        };
+        let prevalidated_query_norm = prepared
+            .as_deref()
+            .filter(|p| p.is_valid_query())
+            .map(|p| p.query_norm());
+        let checkpoint_page_count = checkpoint.page_count();
+        let can_omit_center_base = q_rot_f32.is_some();
+
+        let should_pipeline = {
             let scratch = scoring_scratch_guard
                 .scratch
-                .as_mut()
+                .as_ref()
                 .expect("compact scratch present");
-            let misses = &mut scratch.misses;
-            let batch_items = &mut scratch.batch_items;
-            let mut fetched = futures::stream::iter(misses.drain(..))
+            has_misses
+                && (!scratch.batch_items.is_empty()
+                    || scratch.misses.len() > COMPACT_PIPELINE_MIN_BATCH)
+        };
+
+        if !should_pipeline {
+            let mut ready_batches = if has_misses {
+                let fetch =
+                    PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
+                let fetch_window = cache.centroid_read_window.max(1);
+                let misses_owned: Vec<(ObjectRef, usize)> = {
+                    let scratch = scoring_scratch_guard
+                        .scratch
+                        .as_mut()
+                        .expect("compact scratch present");
+                    scratch.misses.drain(..).collect()
+                };
+                let fetched = futures::stream::iter(misses_owned)
+                    .map(|(reference, batch_idx)| async move {
+                        let page_key = CheckpointPageKey {
+                            checkpoint: key.clone(),
+                            object: reference.clone(),
+                        };
+                        let cached = cache
+                            .compact_candidate_loads
+                            .get_or_init(page_key.clone(), || {}, async {
+                                if cache_candidates
+                                    && let Some(cached) = cache.compact_candidates.get(&page_key)
+                                {
+                                    return Ok(cached);
+                                }
+                                let batch = {
+                                    let _read = cache
+                                        .centroid_reads
+                                        .acquire()
+                                        .await
+                                        .expect("cache owns semaphore");
+                                    checkpoint
+                                        .read_candidate_batch(blobs, &reference, encoding)
+                                        .await?
+                                };
+                                cache.metrics.observe_compact_page_read("candidate");
+                                let wrapped = CachedCandidateBatch(batch);
+                                if cache_candidates {
+                                    let charge = usize::try_from(reference.bytes)
+                                        .unwrap_or(usize::MAX)
+                                        .max(1024);
+                                    Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
+                                } else {
+                                    Ok(Arc::new(wrapped))
+                                }
+                            })
+                            .await?;
+                        Ok::<_, Error>((batch_idx, Arc::clone(&cached.0)))
+                    })
+                    .buffer_unordered(fetch_window);
+                let items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
+                    fetched.try_collect().await?;
+                drop(fetch);
+                items
+            } else {
+                let scratch = scoring_scratch_guard
+                    .scratch
+                    .as_mut()
+                    .expect("compact scratch present");
+                std::mem::take(&mut scratch.batch_items)
+            };
+            if !ready_batches.is_empty() {
+                let permit = bounded_read_cpu_permit(
+                    cpu.clone(),
+                    timing.as_deref_mut(),
+                    "bundle_scoring",
+                    cpu_wait,
+                    bundle_wait.as_mut(),
+                )
+                .await?;
+                let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
+                let worker_scratch = {
+                    let scoring_scratch = scoring_scratch_guard
+                        .scratch
+                        .as_mut()
+                        .expect("compact scratch present before worker dispatch");
+                    prepare_compact_scoring_batch(
+                        scoring_scratch,
+                        &mut ready_batches,
+                        clusters,
+                        use_precomputed_dists,
+                        coordinates,
+                        can_omit_center_base,
+                        cluster_rotations,
+                        cluster_centers,
+                        key.schema.dimension,
+                        checkpoint_page_count,
+                        &mut colocated_reranks,
+                    );
+                    if !has_misses
+                        && scoring_scratch.batch_items.capacity() < ready_batches.capacity()
+                    {
+                        scoring_scratch.batch_items = ready_batches;
+                    }
+                    scoring_scratch_guard
+                        .scratch
+                        .take()
+                        .expect("compact scratch present before spawn_blocking")
+                };
+                let (receive, worker) = spawn_compact_scoring_worker(
+                    permit,
+                    worker_scratch,
+                    candidates,
+                    true,
+                    wave_len,
+                    limit,
+                    encoding,
+                    vector.clone(),
+                    key.schema.metric,
+                    prevalidated_query_norm,
+                    q_rot.clone(),
+                    q_rot_f32.clone(),
+                    cursor,
+                    overlay.clone(),
+                    #[cfg(test)]
+                    workspace.clone(),
+                );
+                let worker_result = receive
+                    .await
+                    .map_err(|_| Error::Dependency("compact candidate scoring failed".into()));
+                let _ = worker.await;
+                let (updated, mut updated_scratch, truncated) = worker_result??;
+                candidates = updated;
+                candidates_truncated |= truncated;
+                finalize_compact_wave_remaining(
+                    &mut updated_scratch,
+                    wave_len,
+                    next,
+                    &mut remaining,
+                );
+                scoring_scratch_guard.scratch = Some(updated_scratch);
+            }
+        } else {
+            let fetch_window = cache.centroid_read_window.max(1);
+            let microbatch_cap = (fetch_window / 2).clamp(COMPACT_PIPELINE_MIN_BATCH, 8);
+            let (mut ready_batches, misses_owned) = {
+                let scratch = scoring_scratch_guard
+                    .scratch
+                    .as_mut()
+                    .expect("compact scratch present");
+                let hits = std::mem::take(&mut scratch.batch_items);
+                let misses: Vec<(ObjectRef, usize)> = scratch.misses.drain(..).collect();
+                (hits, misses)
+            };
+            let mut fetched = futures::stream::iter(misses_owned)
                 .map(|(reference, batch_idx)| async move {
                     let page_key = CheckpointPageKey {
                         checkpoint: key.clone(),
@@ -1968,323 +2614,140 @@ pub(super) async fn search_compact_pages_timed(
                     Ok::<_, Error>((batch_idx, Arc::clone(&cached.0)))
                 })
                 .buffer_unordered(fetch_window);
-            while let Some(item) = fetched.try_next().await? {
-                batch_items.push(item);
+            let mut fetched_done = false;
+            let mut is_first_microbatch = true;
+            let mut scored_any_microbatch = false;
+
+            while !ready_batches.is_empty() || !fetched_done {
+                if ready_batches.is_empty() {
+                    let fetch =
+                        PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
+                    while ready_batches.len() < COMPACT_PIPELINE_MIN_BATCH {
+                        match fetched.try_next().await {
+                            Ok(Some(item)) => ready_batches.push(item),
+                            Ok(None) => {
+                                fetched_done = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if !fetched_done {
+                        while ready_batches.len() < microbatch_cap {
+                            match fetched.try_next().now_or_never() {
+                                Some(Ok(Some(item))) => ready_batches.push(item),
+                                Some(Ok(None)) => {
+                                    fetched_done = true;
+                                    break;
+                                }
+                                Some(Err(err)) => return Err(err),
+                                None => break,
+                            }
+                        }
+                    }
+                    drop(fetch);
+                }
+                if ready_batches.is_empty() {
+                    break;
+                }
+                scored_any_microbatch = true;
+                let permit = bounded_read_cpu_permit(
+                    cpu.clone(),
+                    timing.as_deref_mut(),
+                    "bundle_scoring",
+                    cpu_wait,
+                    bundle_wait.as_mut(),
+                )
+                .await?;
+                let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
+                let worker_scratch = {
+                    let scoring_scratch = scoring_scratch_guard
+                        .scratch
+                        .as_mut()
+                        .expect("compact scratch present before worker dispatch");
+                    prepare_compact_scoring_batch(
+                        scoring_scratch,
+                        &mut ready_batches,
+                        clusters,
+                        use_precomputed_dists,
+                        coordinates,
+                        can_omit_center_base,
+                        cluster_rotations,
+                        cluster_centers,
+                        key.schema.dimension,
+                        checkpoint_page_count,
+                        &mut colocated_reranks,
+                    );
+                    scoring_scratch_guard
+                        .scratch
+                        .take()
+                        .expect("compact scratch present before spawn_blocking")
+                };
+                let (mut receive, worker) = spawn_compact_scoring_worker(
+                    permit,
+                    worker_scratch,
+                    candidates,
+                    is_first_microbatch,
+                    wave_len,
+                    limit,
+                    encoding,
+                    vector.clone(),
+                    key.schema.metric,
+                    prevalidated_query_norm,
+                    q_rot.clone(),
+                    q_rot_f32.clone(),
+                    cursor,
+                    overlay.clone(),
+                    #[cfg(test)]
+                    workspace.clone(),
+                );
+                is_first_microbatch = false;
+
+                let mut next_ready: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> = Vec::new();
+                let mut fetch_err: Option<Error> = None;
+                let worker_result = loop {
+                    if fetched_done || fetch_err.is_some() || next_ready.len() >= fetch_window {
+                        break receive.await;
+                    }
+                    tokio::select! {
+                        biased;
+                        res = &mut receive => break res,
+                        item = fetched.try_next() => match item {
+                            Ok(Some(batch)) => next_ready.push(batch),
+                            Ok(None) => fetched_done = true,
+                            Err(err) => fetch_err = Some(err),
+                        }
+                    }
+                };
+                let _ = worker.await;
+                let (updated, updated_scratch, truncated) = match (
+                    worker_result
+                        .map_err(|_| Error::Dependency("compact candidate scoring failed".into())),
+                    fetch_err,
+                ) {
+                    (Ok(Ok(parts)), None) => parts,
+                    (Ok(Ok((updated, updated_scratch, _))), Some(err)) => {
+                        candidates = updated;
+                        scoring_scratch_guard.scratch = Some(updated_scratch);
+                        drop(candidates);
+                        return Err(err);
+                    }
+                    (Ok(Err(worker_err)), _) => return Err(worker_err),
+                    (Err(_), Some(err)) => return Err(err),
+                    (Err(recv_err), None) => return Err(recv_err),
+                };
+                candidates = updated;
+                candidates_truncated |= truncated;
+                scoring_scratch_guard.scratch = Some(updated_scratch);
+                ready_batches = next_ready;
             }
-            drop(fetch);
-        }
-
-        let has_batches = !scoring_scratch_guard
-            .scratch
-            .as_ref()
-            .expect("compact scratch present")
-            .batch_items
-            .is_empty();
-        if has_batches {
-            let cpu_wait = if cache.centroid_scoring_cpu_wait.is_zero() {
-                MATERIALIZED_READ_CPU_WAIT
-                    .try_with(|wait| *wait)
-                    .unwrap_or_default()
-            } else {
-                cache.centroid_scoring_cpu_wait
-            };
-
-            let permit = bounded_read_cpu_permit(
-                cpu.clone(),
-                timing.as_deref_mut(),
-                "bundle_scoring",
-                cpu_wait,
-                bundle_wait.as_mut(),
-            )
-            .await?;
-            let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
-            {
-                let scoring_scratch = scoring_scratch_guard
+            if scored_any_microbatch {
+                let scratch = scoring_scratch_guard
                     .scratch
                     .as_mut()
-                    .expect("compact scratch present before worker dispatch");
-                scoring_scratch.targets.clear();
-                scoring_scratch
-                    .targets
-                    .reserve(scoring_scratch.cluster_batch_pairs.len());
-                scoring_scratch.scored_batches.clear();
-                scoring_scratch
-                    .scored_batches
-                    .reserve(scoring_scratch.batch_items.len());
-                for (batch_idx, batch) in scoring_scratch.batch_items.drain(..) {
-                    let can_omit_center = q_rot_f32.is_some() && batch.supports_prepared_rabitq();
-                    let colocated_slice = batch.colocated_rerank_slice();
-                    let start = scoring_scratch.targets.len();
-                    for &(_, index, page_idx) in &scoring_scratch.cluster_batch_pairs
-                        [scoring_scratch.batch_ranges[batch_idx].clone()]
-                    {
-                        let (orig_idx, ranked_dist_sq) = scoring_scratch.ranked[index];
-                        let cluster = clusters[orig_idx];
-                        let dist_sq = if use_precomputed_dists
-                            && (!ranked_dist_sq.is_finite() || ranked_dist_sq <= 1e-4)
-                        {
-                            squared_distance(&cluster.center, coordinates)
-                        } else {
-                            ranked_dist_sq
-                        };
-                        let local = !cluster.rerank_pages.is_empty();
-                        let page_count = if local {
-                            cluster.rerank_pages.len()
-                        } else {
-                            checkpoint.page_count()
-                        };
-                        let page_row_offset = if local {
-                            cluster
-                                .posting_row_offsets
-                                .get(page_idx)
-                                .copied()
-                                .or_else(|| (cluster.pages.len() == 1).then_some(0))
-                        } else {
-                            None
-                        };
-                        if let Some(ref slice) = colocated_slice
-                            && local
-                        {
-                            let rerank_ordinal = if cluster.rerank_pages.len() == 1 {
-                                0
-                            } else {
-                                page_idx
-                            };
-                            if rerank_ordinal < cluster.rerank_pages.len() {
-                                colocated_reranks
-                                    .entry((index, rerank_ordinal))
-                                    .or_insert_with(|| slice.clone());
-                            }
-                        }
-                        let c_rot = cluster_rotations
-                            .get(orig_idx)
-                            .and_then(|rot| *rot)
-                            .map(Arc::clone);
-                        let center = if can_omit_center
-                            && c_rot.is_some()
-                            && dist_sq.is_finite()
-                            && cluster.center.len() == key.schema.dimension
-                        {
-                            ClusterCenter::None
-                        } else if let Some(shared) = cluster_centers.get(orig_idx) {
-                            ClusterCenter::Shared(Arc::clone(*shared))
-                        } else {
-                            ClusterCenter::Owned(cluster.center.clone())
-                        };
-                        scoring_scratch.targets.push(SelectedClusterTarget {
-                            index,
-                            member: orig_idx,
-                            center,
-                            c_rot,
-                            q_rel_norm_sq: dist_sq,
-                            local,
-                            page_count,
-                            page_row_offset,
-                        });
-                    }
-                    let end = scoring_scratch.targets.len();
-                    scoring_scratch.scored_batches.push(ScoredBatchItem {
-                        clusters: start..end,
-                        batch,
-                    });
-                }
-                // Clear host-only buffers before handing scratch to the blocking worker.
-                scoring_scratch.batch_items.clear();
-                scoring_scratch.misses.clear();
-                scoring_scratch.cluster_batch_pairs.clear();
-                scoring_scratch.batch_ranges.clear();
-                scoring_scratch.nonempty.clear();
+                    .expect("compact scratch present after pipelined wave");
+                finalize_compact_wave_remaining(scratch, wave_len, next, &mut remaining);
             }
-            let vector = vector.clone();
-            let prevalidated_query_norm = prepared
-                .as_deref()
-                .filter(|p| p.is_valid_query())
-                .map(|p| p.query_norm());
-            let q_rot = q_rot.clone();
-            let q_rot_f32 = q_rot_f32.clone();
-            let metric = key.schema.metric;
-            let overlay_ref = overlay.clone();
-            let has_changed = !overlay_ref.changed.is_empty();
-            #[cfg(test)]
-            let workspace = workspace.clone();
-            let mut candidates_in = candidates;
-            let mut worker_scratch = scoring_scratch_guard
-                .scratch
-                .take()
-                .expect("compact scratch present before spawn_blocking");
-            let (reply, receive) = tokio::sync::oneshot::channel();
-            let worker = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let result = (|| {
-                    let CompactWaveScratch {
-                        scoring,
-                        cluster_scratch,
-                        wave_nonempty,
-                        targets,
-                        scored_batches,
-                        cluster_scratch_untouched,
-                        ..
-                    } = &mut worker_scratch;
-                    wave_nonempty.clear();
-                    wave_nonempty.reserve(wave_len);
-                    let mut cutoff = if candidates_in.values.len() == limit {
-                        candidates_in
-                            .values
-                            .peek_distance()
-                            .expect("non-empty heap")
-                    } else {
-                        f64::INFINITY
-                    };
-                    let ctx = CompactScoreContext {
-                        vector: &vector,
-                        metric,
-                        prevalidated_query_norm,
-                        q_rot: q_rot.as_deref(),
-                        cursor,
-                        has_changed,
-                        changed: &overlay_ref.changed,
-                        limit,
-                    };
-                    for item in scored_batches.iter() {
-                        let item_targets = &targets[item.clusters.clone()];
-                        if item_targets.is_empty() {
-                            continue;
-                        }
-                        if item_targets.len() == 1 {
-                            let target = &item_targets[0];
-                            let Some(frame) = item.batch.frame_for_member(target.member)? else {
-                                return Err(Error::Corrupt(
-                                    "candidate bundle missing selected centroid".into(),
-                                ));
-                            };
-                            let tables = scoring.fill_tables(
-                                encoding,
-                                vector.len(),
-                                q_rot_f32.as_deref(),
-                                target.c_rot.as_deref(),
-                            )?;
-                            if tables.is_none() {
-                                *cluster_scratch_untouched = false;
-                            }
-                            let mut scorer = cluster_scratch.prepare(
-                                encoding,
-                                vector.len(),
-                                target.center.as_deref(),
-                                ctx.metric,
-                                ctx.vector,
-                                ctx.prevalidated_query_norm,
-                                ctx.q_rot,
-                                None,
-                                Some(target.q_rel_norm_sq),
-                                tables,
-                            )?;
-                            if score_compact_frame(
-                                &ctx,
-                                target,
-                                &frame,
-                                &mut scorer,
-                                &mut cutoff,
-                                &mut candidates_in,
-                            )? {
-                                wave_nonempty.push(target.index);
-                            }
-                            continue;
-                        }
-                        let frames = item.batch.frames(item_targets[0].member)?;
-                        for target in item_targets {
-                            let tables = scoring.fill_tables(
-                                encoding,
-                                vector.len(),
-                                q_rot_f32.as_deref(),
-                                target.c_rot.as_deref(),
-                            )?;
-                            if tables.is_none() {
-                                *cluster_scratch_untouched = false;
-                            }
-                            let mut scorer = cluster_scratch.prepare(
-                                encoding,
-                                vector.len(),
-                                target.center.as_deref(),
-                                ctx.metric,
-                                ctx.vector,
-                                ctx.prevalidated_query_norm,
-                                ctx.q_rot,
-                                None,
-                                Some(target.q_rel_norm_sq),
-                                tables,
-                            )?;
-                            let mut found = false;
-                            for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
-                                found = true;
-                                if score_compact_frame(
-                                    &ctx,
-                                    target,
-                                    frame,
-                                    &mut scorer,
-                                    &mut cutoff,
-                                    &mut candidates_in,
-                                )? {
-                                    wave_nonempty.push(target.index);
-                                }
-                            }
-                            if !found {
-                                return Err(Error::Corrupt(
-                                    "candidate bundle missing selected centroid".into(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                // Release batch Arcs and target vectors before returning reusable capacity.
-                worker_scratch.scored_batches.clear();
-                worker_scratch.targets.clear();
-                #[cfg(test)]
-                let result =
-                    workspace.complete_scoring_for_test(result, candidates_in.values.len());
-                match result {
-                    Ok(()) => {
-                        if let Err(unsent) = reply.send(Ok((candidates_in, worker_scratch)))
-                            && let Ok((candidates_in, worker_scratch)) = unsent
-                        {
-                            drop(worker_scratch);
-                            compact_workspace::release_candidates_for_worker(candidates_in);
-                        }
-                    }
-                    Err(error) => {
-                        drop(worker_scratch);
-                        compact_workspace::release_candidates_for_worker(candidates_in);
-                        let _ = reply.send(Err(error));
-                    }
-                }
-                #[cfg(test)]
-                workspace.after_worker_for_test();
-            });
-
-            let worker_result = receive
-                .await
-                .map_err(|_| Error::Dependency("compact candidate scoring failed".into()));
-            // Join worker before propagating errors or returning CPU capacity to callers.
-            let _ = worker.await;
-            let (updated, updated_scratch) = worker_result??;
-            candidates = updated;
-            scoring_scratch_guard.scratch = Some(updated_scratch);
-            let scratch = scoring_scratch_guard
-                .scratch
-                .as_mut()
-                .expect("compact scratch present after worker return");
-            scratch.nonempty.clear();
-            scratch.nonempty.resize(wave_len, false);
-            for &index in &scratch.wave_nonempty {
-                scratch.nonempty[index - next] = true;
-            }
-            remaining = remaining.saturating_sub(
-                scratch
-                    .nonempty
-                    .iter()
-                    .filter(|&&eligible| eligible)
-                    .count(),
-            );
         }
         next = end;
     }
@@ -2324,7 +2787,7 @@ pub(super) async fn search_compact_pages_timed(
         drop(candidate_reservation);
         drop(scoring_scratch_guard);
         if overlay.records.is_empty() {
-            return Ok((Vec::new(), Arc::clone(&EMPTY_RECORDS)));
+            return Ok((Vec::new(), Arc::clone(&EMPTY_RECORDS), candidates_truncated));
         }
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
         let hits = crate::score_records(
@@ -2335,7 +2798,7 @@ pub(super) async fn search_compact_pages_timed(
             request.filter,
         )?;
         if super::prepared_query::skip_matched_records() {
-            return Ok((hits, Arc::clone(&EMPTY_RECORDS)));
+            return Ok((hits, Arc::clone(&EMPTY_RECORDS), candidates_truncated));
         }
         let matched = hits
             .iter()
@@ -2348,7 +2811,7 @@ pub(super) async fn search_compact_pages_timed(
                 (hit.key.clone(), record)
             })
             .collect();
-        return Ok((hits, Arc::new(matched)));
+        return Ok((hits, Arc::new(matched), candidates_truncated));
     }
 
     let selected_count = candidate_vec.len();
@@ -2695,7 +3158,7 @@ pub(super) async fn search_compact_pages_timed(
         request.filter,
     )?;
     if super::prepared_query::skip_matched_records() {
-        return Ok((hits, Arc::clone(&EMPTY_RECORDS)));
+        return Ok((hits, Arc::clone(&EMPTY_RECORDS), candidates_truncated));
     }
     let matched: Records = if prevalidated_records.len() + unvalidated_records.len() <= 128 {
         hits.iter()
@@ -2735,7 +3198,7 @@ pub(super) async fn search_compact_pages_timed(
             })
             .collect()
     };
-    Ok((hits, Arc::new(matched)))
+    Ok((hits, Arc::new(matched), candidates_truncated))
 }
 
 pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize {
@@ -3364,6 +3827,457 @@ mod global_rerank_tests {
         tx_gt.send(()).unwrap();
         let r3 = straggler_gt.await.unwrap();
         assert_eq!(sorted_opt(r3), Some(vec![1, 2]));
+    }
+
+    #[tokio::test]
+    async fn global_approx_cutoff_prunes_multi_wave_192_shards_as_superset() {
+        let budget = 16usize;
+        let shard_count = 192usize;
+        let all_scores: Vec<Vec<(f64, u64, usize)>> = (0..shard_count)
+            .map(|shard| {
+                // First wave has crisp near candidates (0.01..0.16); wave 2 has one close tie/winner
+                // (0.015 on shard 65); wave 3 has only distant candidates (0.50..0.90).
+                if shard < 16 {
+                    vec![
+                        (0.01 * (shard as f64 + 1.0), (shard as u64) + 1, 0),
+                        (0.80 + 0.001 * shard as f64, (shard as u64) + 1000, 1),
+                    ]
+                } else if shard == 65 {
+                    vec![(0.015, 5000, 0), (0.95, 5001, 1)]
+                } else {
+                    vec![
+                        (0.50 + 0.001 * shard as f64, (shard as u64) + 2000, 0),
+                        (0.75 + 0.001 * shard as f64, (shard as u64) + 3000, 1),
+                    ]
+                }
+            })
+            .collect();
+
+        // Monolithic reference over all 192 shards.
+        let mono_coord = Arc::new(GlobalRerankCoordinator::new(shard_count, budget));
+        let mono_futs = all_scores.iter().enumerate().map(|(slot, scores)| {
+            let coord = Arc::clone(&mono_coord);
+            let scores = scores.clone();
+            with_global_rerank_shard(coord.clone(), slot, async move {
+                coord
+                    .submit_and_wait(slot, s3v_index::Encoding::ExRaBitQ4, scores)
+                    .await
+                    .unwrap()
+            })
+        });
+        let mono_kept = futures::future::join_all(mono_futs).await;
+
+        // Multi-wave (3 x 64 shards) sharing GlobalApproxCutoff.
+        let cutoff = Arc::new(GlobalApproxCutoff::new(budget));
+        let mut wave_kept = Vec::with_capacity(shard_count);
+        for wave in all_scores.chunks(64) {
+            let coord = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+                wave.len(),
+                budget,
+                Some(Arc::clone(&cutoff)),
+            ));
+            let futs = wave.iter().enumerate().map(|(slot, scores)| {
+                let c = Arc::clone(&coord);
+                let scores = scores.clone();
+                with_global_rerank_shard(c.clone(), slot, async move {
+                    c.submit_and_wait(slot, s3v_index::Encoding::ExRaBitQ4, scores)
+                        .await
+                        .unwrap()
+                })
+            });
+            wave_kept.extend(futures::future::join_all(futs).await);
+        }
+
+        // 1) Multi-wave kept set is a 100% superset of monolithic kept set.
+        for (shard, (mono, wave)) in mono_kept.iter().zip(&wave_kept).enumerate() {
+            for idx in mono {
+                assert!(
+                    wave.contains(idx),
+                    "shard {shard} missing monolithic survivor {idx}"
+                );
+            }
+        }
+        // 2) Close candidate in wave 2 (shard 65) survives.
+        assert!(wave_kept[65].contains(&0));
+        // 3) All distant shards in wave 3 (128..192) skip rerank completely!
+        for (shard, kept) in wave_kept.iter().enumerate().take(shard_count).skip(128) {
+            assert!(
+                kept.is_empty(),
+                "expected wave-3 distant shard {shard} to prune to 0, got {kept:?}"
+            );
+        }
+
+        // Single-shard trailing wave with prior cutoff (e.g. 65 shards = 64 + 1) still prunes!
+        let cutoff_trail = Arc::new(GlobalApproxCutoff::new(1));
+        let c1 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            1,
+            Some(Arc::clone(&cutoff_trail)),
+        ));
+        let _ = tokio::join!(
+            with_global_rerank_shard(c1.clone(), 0, async {
+                c1.submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![(0.05, 1, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(c1.clone(), 1, async {
+                c1.submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![(0.90, 2, 0)])
+                    .await
+            }),
+        );
+        let c_tail = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            1,
+            1,
+            Some(Arc::clone(&cutoff_trail)),
+        ));
+        let tail_kept = with_global_rerank_shard(c_tail.clone(), 0, async {
+            c_tail
+                .submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![(0.80, 3, 0)])
+                .await
+        })
+        .await;
+        assert_eq!(tail_kept, Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn global_approx_cutoff_handles_mixed_encoding_and_quorum_across_waves() {
+        tokio::time::pause();
+        // Mixed encodings across waves must disable cross-wave seeding safely without dropping
+        // current-wave uniform candidates or panicking.
+        let cutoff = Arc::new(GlobalApproxCutoff::new(1));
+        let w1 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            1,
+            Some(Arc::clone(&cutoff)),
+        ));
+        let (r0, r1) = tokio::join!(
+            with_global_rerank_shard(w1.clone(), 0, async {
+                w1.submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.01, 1, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(w1.clone(), 1, async {
+                w1.submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.50, 2, 0)])
+                    .await
+            }),
+        );
+        assert_eq!(r0, Some(vec![0]));
+        assert_eq!(r1, Some(vec![]));
+
+        let w2 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            1,
+            Some(Arc::clone(&cutoff)),
+        ));
+        let (e0, e1) = tokio::join!(
+            with_global_rerank_shard(w2.clone(), 0, async {
+                w2.submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![(0.80, 3, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(w2.clone(), 1, async {
+                w2.submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![(0.95, 4, 0)])
+                    .await
+            }),
+        );
+        // Must still prune uniformly within Wave 2 rather than pruning Wave 2 against RaBitQ 0.01.
+        assert_eq!(e0, Some(vec![0]));
+        assert_eq!(e1, Some(vec![]));
+
+        // Quorum grace inside Wave 1 still publishes cutoff for Wave 2 cleanly.
+        let cutoff_q = Arc::new(GlobalApproxCutoff::new(2));
+        let coord_q = Arc::new(GlobalRerankCoordinator::with_quorum_grace_and_cutoff(
+            4,
+            2,
+            Duration::from_millis(5),
+            Some(Arc::clone(&cutoff_q)),
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let coord_s = Arc::clone(&coord_q);
+        let straggler = tokio::spawn(with_global_rerank_shard(coord_s.clone(), 3, async move {
+            let _ = rx.await;
+            coord_s
+                .submit_and_wait(3, s3v_index::Encoding::RaBitQ, vec![(0.90, 99, 0)])
+                .await
+        }));
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                with_global_rerank_shard(coord_q.clone(), 0, async {
+                    coord_q
+                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.05, 1, 0)])
+                        .await
+                }),
+                with_global_rerank_shard(coord_q.clone(), 1, async {
+                    coord_q
+                        .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.10, 2, 0)])
+                        .await
+                }),
+                with_global_rerank_shard(coord_q.clone(), 2, async {
+                    coord_q
+                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(0.40, 3, 0)])
+                        .await
+                }),
+            )
+        })
+        .await
+        .expect("wave 1 quorum releases");
+        tx.send(()).unwrap();
+        assert_eq!(straggler.await.unwrap(), Some(Vec::new()));
+
+        let wave2_q = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&cutoff_q)),
+        ));
+        let (q0, q1) = tokio::join!(
+            with_global_rerank_shard(wave2_q.clone(), 0, async {
+                wave2_q
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.02, 10, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(wave2_q.clone(), 1, async {
+                wave2_q
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.60, 11, 0)])
+                    .await
+            }),
+        );
+        assert_eq!(q0, Some(vec![0]));
+        assert_eq!(q1, Some(Vec::new()));
+
+        // Verify cross-wave exact `(distance, sequence)` ties prefer existing prior-wave
+        // survivors rather than causing redundant canonical GETs on tied later-wave rows.
+        let tie_cutoff = Arc::new(GlobalApproxCutoff::new(2));
+        let tie_w1 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&tie_cutoff)),
+        ));
+        let (tw1_a, tw1_b) = tokio::join!(
+            with_global_rerank_shard(tie_w1.clone(), 0, async {
+                tie_w1
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.05, 1, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(tie_w1.clone(), 1, async {
+                tie_w1
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.10, 2, 0)])
+                    .await
+            }),
+        );
+        assert_eq!(tw1_a, Some(vec![0]));
+        assert_eq!(tw1_b, Some(vec![0]));
+        let tie_w2 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&tie_cutoff)),
+        ));
+        let (tw2_a, tw2_b) = tokio::join!(
+            with_global_rerank_shard(tie_w2.clone(), 0, async {
+                tie_w2
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.10, 2, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(tie_w2.clone(), 1, async {
+                tie_w2
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.20, 3, 0)])
+                    .await
+            }),
+        );
+        assert_eq!(tw2_a, Some(Vec::new()));
+        assert_eq!(tw2_b, Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn mixed_encoding_quorum_releases_waiters_before_straggler_without_spinning() {
+        tokio::time::pause();
+        let coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace(
+            4,
+            2,
+            Duration::from_millis(5),
+        ));
+        let (straggler_tx, straggler_rx) = tokio::sync::oneshot::channel::<()>();
+        let coord_s = Arc::clone(&coord);
+        let straggler = tokio::spawn(with_global_rerank_shard(coord_s.clone(), 3, async move {
+            let _ = straggler_rx.await;
+            coord_s
+                .submit_and_wait(3, s3v_index::Encoding::RaBitQ, vec![(0.9, 9, 0)])
+                .await
+        }));
+
+        let waiter_fut = async {
+            tokio::join!(
+                with_global_rerank_shard(coord.clone(), 0, async {
+                    coord
+                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.05, 1, 0)])
+                        .await
+                }),
+                with_global_rerank_shard(coord.clone(), 1, async {
+                    coord
+                        .submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![(0.06, 2, 0)])
+                        .await
+                }),
+                with_global_rerank_shard(coord.clone(), 2, async {
+                    coord
+                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(0.10, 3, 0)])
+                        .await
+                }),
+            )
+        };
+        tokio::pin!(waiter_fut);
+        // Poll once to register all three fast shards before advancing paused clock past quorum grace.
+        assert!(futures::poll!(waiter_fut.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(6)).await;
+        let (r0, r1, r2) = tokio::time::timeout(Duration::from_millis(50), waiter_fut)
+            .await
+            .expect("mixed-encoding quorum must release waiters immediately without spinning");
+        assert_eq!((r0, r1, r2), (None, None, None));
+
+        straggler_tx.send(()).unwrap();
+        let r3 = tokio::time::timeout(Duration::from_millis(50), straggler)
+            .await
+            .expect("straggler must exit without waiting after skip_pruning is set")
+            .unwrap();
+        assert_eq!(r3, None);
+    }
+
+    #[test]
+    fn score_compact_frame_flags_plaintext_truncation_when_heap_full() {
+        use crate::snapshot::CandidateFrame;
+        use s3v_index::Encoding;
+        use s3v_index::compact_candidates;
+        use s3v_proto::{Document, Metric};
+
+        let dim = 2usize;
+        let center = vec![0.0_f64, 0.0];
+        let docs = [
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "k0".into(),
+                    vector: vec![0.1, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: Document {
+                    key: "k1".into(),
+                    vector: vec![5.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        ];
+        let p0 = compact_candidates::encode(
+            Encoding::Int8,
+            &center,
+            dim,
+            std::iter::once((0u32, &docs[0])),
+        )
+        .unwrap();
+        let p1 = compact_candidates::encode(
+            Encoding::Int8,
+            &center,
+            dim,
+            std::iter::once((0u32, &docs[1])),
+        )
+        .unwrap();
+        let decoded0 = compact_candidates::decode_owned(&p0, Encoding::Int8, dim).unwrap();
+        let query = vec![0.0_f32, 0.0];
+        let prepared = crate::snapshot::PreparedVectorQuery::new(Metric::Euclidean, dim, &query);
+        let changed = BTreeSet::new();
+        let ctx = CompactScoreContext {
+            metric: Metric::Euclidean,
+            vector: &query,
+            prevalidated_query_norm: Some(prepared.query_norm()),
+            q_rot: None,
+            cursor: 10,
+            limit: 1,
+            has_changed: false,
+            changed: &changed,
+        };
+        let target0 = SelectedClusterTarget {
+            index: 0,
+            member: 0,
+            center: ClusterCenter::Shared(Arc::from(center.clone())),
+            c_rot: None,
+            q_rel_norm_sq: 0.0,
+            local: true,
+            page_count: 1,
+            page_row_offset: Some(0),
+        };
+        let target1 = SelectedClusterTarget {
+            index: 1,
+            member: 1,
+            center: ClusterCenter::Shared(Arc::from(center)),
+            c_rot: None,
+            q_rel_norm_sq: 0.0,
+            local: true,
+            page_count: 1,
+            page_row_offset: Some(0),
+        };
+        let mut cluster_scratch = s3v_index::compact_candidates::ClusterScoringScratch::default();
+        let workspace = SharedCompactWorkspaceBudget::with_capacity(
+            8 * 1024 * 1024,
+            Arc::new(crate::snapshot::UnitObserver),
+        )
+        .unwrap();
+        let mut candidates = workspace.candidates(1).unwrap();
+        let mut cutoff = f64::INFINITY;
+        let mut truncated = false;
+        let mut scorer0 = cluster_scratch
+            .prepare(
+                Encoding::Int8,
+                dim,
+                target0.center.as_deref(),
+                ctx.metric,
+                ctx.vector,
+                ctx.prevalidated_query_norm,
+                ctx.q_rot,
+                None,
+                Some(target0.q_rel_norm_sq),
+                None,
+            )
+            .unwrap();
+        let e0 = score_compact_frame(
+            &ctx,
+            &target0,
+            &CandidateFrame::from_decoded(&decoded0),
+            &mut scorer0,
+            &mut cutoff,
+            &mut candidates,
+            &mut truncated,
+        )
+        .unwrap();
+        assert!(e0);
+        assert!(!truncated);
+
+        // Plaintext frame whose row exceeds cutoff with empty `changed` must still mark
+        // `candidates_truncated = true` when the heap is already full.
+        let mut scorer1 = cluster_scratch
+            .prepare(
+                Encoding::Int8,
+                dim,
+                target1.center.as_deref(),
+                ctx.metric,
+                ctx.vector,
+                ctx.prevalidated_query_norm,
+                ctx.q_rot,
+                None,
+                Some(target1.q_rel_norm_sq),
+                None,
+            )
+            .unwrap();
+        let e1 = score_compact_frame(
+            &ctx,
+            &target1,
+            &CandidateFrame::from_plaintext(&p1, Encoding::Int8),
+            &mut scorer1,
+            &mut cutoff,
+            &mut candidates,
+            &mut truncated,
+        )
+        .unwrap();
+        assert!(e1);
+        assert!(truncated);
     }
 
     #[test]
@@ -4384,5 +5298,452 @@ mod colocated_rerank_tests {
         assert_eq!(view2.full_rerank_reads.load(Ordering::SeqCst), 1);
         assert_eq!(view2.full_rerank_via_colocated.load(Ordering::SeqCst), 1);
         assert_eq!(view2.remote_store_gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_posting_fetch_overlaps_scoring_releases_cpu_on_wait_and_propagates_late_error()
+     {
+        use crate::snapshot::CompactPageKind;
+        use s3v_index::compact_candidates::{self, OwnedPage};
+
+        struct PipelinedView {
+            clusters_list: Vec<Cluster>,
+            batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
+            docs: Vec<VersionedDocument>,
+            cpu: Arc<Semaphore>,
+            slow_started: Arc<Notify>,
+            slow_notify: Arc<Notify>,
+            gate_seen: Arc<AtomicUsize>,
+            fail_key: Option<String>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for PipelinedView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.clusters_list[0].rerank_pages[0],
+                    watermark: self.docs.len() as u64,
+                    first: &self.docs[0].document.key,
+                    last: &self.docs.last().unwrap().document.key,
+                    bytes: 128,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                Some(&self.clusters_list)
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, ordinal: usize) -> Result<Records> {
+                assert_eq!(ordinal, 0);
+                Ok(self
+                    .docs
+                    .iter()
+                    .map(|r| (r.document.key.clone(), r.clone()))
+                    .collect())
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                Ok(self.docs.clone())
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                ordinal: usize,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                assert_eq!(ordinal, 0);
+                let records: Records = self
+                    .docs
+                    .iter()
+                    .map(|r| (r.document.key.clone(), r.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: records.len(),
+                        header_bytes: 64,
+                    },
+                    records.len(),
+                    CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(records, res))
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                let key_filter = &reference.key;
+                let map: Records = self
+                    .docs
+                    .iter()
+                    .filter(|r| {
+                        key_filter == "rerank-0"
+                            || format!("cand-{}", r.document.key) == *key_filter
+                    })
+                    .map(|r| (r.document.key.clone(), r.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                if reference.key == "cand-k5" {
+                    // Slowest page waits for explicit test notification AND verifies CPU permit is
+                    // free before completing so pipelined wait never holds CPU permits across I/O.
+                    self.slow_started.notify_one();
+                    self.slow_notify.notified().await;
+                    assert_eq!(
+                        self.cpu.available_permits(),
+                        1,
+                        "CPU permit must be available while waiting on slow miss"
+                    );
+                    if self.fail_key.as_deref() == Some("cand-k5") {
+                        return Err(Error::Corrupt("late posting batch corrupt".into()));
+                    }
+                } else {
+                    tokio::task::yield_now().await;
+                }
+                self.gate_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.batches[&reference.key]))
+            }
+        }
+
+        struct PipeBatch {
+            member: usize,
+            page: OwnedPage,
+        }
+        impl ProtectedCandidateBatch for PipeBatch {
+            fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+                Ok(vec![(
+                    self.member,
+                    CandidateFrame::from_decoded(&self.page),
+                )])
+            }
+            fn frame_for_member(&self, _: usize) -> Result<Option<CandidateFrame<'_>>> {
+                Ok(Some(CandidateFrame::from_decoded(&self.page)))
+            }
+        }
+
+        let docs: Vec<VersionedDocument> = (0..6)
+            .map(|i| VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: Document {
+                    key: format!("k{i}"),
+                    vector: vec![(i as f32) * 0.25, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let rerank_ref = ObjectRef {
+            key: "rerank-0".into(),
+            bytes: 1,
+            sha256: String::new(),
+        };
+        let mut clusters = Vec::new();
+        let mut batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>> = HashMap::new();
+        for (i, doc) in docs.iter().enumerate() {
+            let center = vec![(i as f64) * 0.25, 0.0];
+            let payload = compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                std::iter::once((0u32, doc)),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+            let key = format!("cand-k{i}");
+            clusters.push(Cluster {
+                center,
+                pages: vec![ObjectRef {
+                    key: key.clone(),
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![rerank_ref.clone()],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            });
+            batches.insert(
+                key,
+                Arc::new(PipeBatch {
+                    member: i,
+                    page: owned,
+                }),
+            );
+        }
+
+        let id = IndexId {
+            tenant: "pipe-ns".into(),
+            index: "pipe-idx".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 6,
+            object: ObjectRef {
+                key: "pipe-manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id, schema, manifest);
+        let mut cache_init = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache_init.share_checkpoint_loads(true);
+        let cache = Arc::new(cache_init);
+        // Pre-warm cand-k0 in cache so Case 1 tests mixed hit + 5 misses pipelining!
+        cache.compact_candidates.remember(
+            CheckpointPageKey {
+                checkpoint: key.clone(),
+                object: clusters[0].pages[0].clone(),
+            },
+            crate::snapshot::CachedCandidateBatch(Arc::clone(&batches["cand-k0"])),
+            1024,
+        );
+
+        let workspace =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(1));
+        let slow_started = Arc::new(Notify::new());
+        let slow_notify = Arc::new(Notify::new());
+        let gate_seen = Arc::new(AtomicUsize::new(0));
+        let view = Arc::new(PipelinedView {
+            clusters_list: clusters.clone(),
+            batches: batches.clone(),
+            docs: docs.clone(),
+            cpu: Arc::clone(&cpu),
+            slow_started: Arc::clone(&slow_started),
+            slow_notify: Arc::clone(&slow_notify),
+            gate_seen: Arc::clone(&gate_seen),
+            fail_key: None,
+        });
+        let changed = BTreeSet::new();
+        let req = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 2,
+            probes: 6,
+            filter: None,
+        };
+        let (gate, control) = crate::snapshot::compact_workspace::CompactWorkspaceGate::channel();
+        let mut gated_ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        gated_ws.set_workspace_gate(gate);
+
+        let v_clone = Arc::clone(&view);
+        let c_clone = cache.clone();
+        let cpu_clone = Arc::clone(&cpu);
+        let key_clone = key.clone();
+        let task = tokio::spawn(async move {
+            let refs: Vec<&Cluster> = v_clone.clusters_list.iter().collect();
+            let ch = BTreeSet::new();
+            search_compact_pages(
+                &DummyStore,
+                &c_clone,
+                cpu_clone,
+                &gated_ws,
+                &key_clone,
+                v_clone.as_ref(),
+                Encoding::Int8,
+                &refs,
+                req,
+                Some(2),
+                Records::new(),
+                &ch,
+            )
+            .await
+        });
+
+        // First Scored event fires for pre-warmed hit cand-k0 BEFORE slow_notify releases cand-k5;
+        // once both cand-k0 and cand-k1..k4 have returned their CPU permits (worker_returned == 2),
+        // release slow_notify so cand-k5 verifies CPU permit == 1 while waiting on network I/O.
+        let ev1 = tokio::task::spawn_blocking(move || {
+            let mut scored_batches = 0usize;
+            let mut worker_returned = 0usize;
+            while let Ok(ev) = control.events.recv_timeout(Duration::from_secs(2)) {
+                match ev {
+                    crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
+                        scored_batches += 1;
+                    }
+                    crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
+                        worker_returned += 1;
+                        let _ = control.release.send(());
+                        if worker_returned == 2 {
+                            slow_notify.notify_one();
+                        }
+                        continue;
+                    }
+                    crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkspaceReleased => {
+                        let _ = control.release.send(());
+                        break;
+                    }
+                }
+                let _ = control.release.send(());
+            }
+            assert!(
+                scored_batches >= 2,
+                "cached hit and fast misses must score before slow miss finishes (scored={scored_batches})"
+            );
+        });
+        let (hits, _) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("pipelined search timed out")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ev1)
+            .await
+            .expect("observer timed out")
+            .unwrap();
+        assert_eq!(hits[0].key, "k0");
+        assert_eq!(hits[1].key, "k1");
+
+        // Case 2: Late corruption on cand-k5 MUST fail closed even after cand-k0..k4 fill heap!
+        let cold_cache = SnapshotCache::new(0, Arc::new(DummyFactory), Arc::new(UnitObserver));
+        let slow_started2 = Arc::new(Notify::new());
+        let slow_notify2 = Arc::new(Notify::new());
+        let view_err = Arc::new(PipelinedView {
+            clusters_list: clusters,
+            batches,
+            docs,
+            cpu: Arc::clone(&cpu),
+            slow_started: Arc::clone(&slow_started2),
+            slow_notify: Arc::clone(&slow_notify2),
+            gate_seen: Arc::new(AtomicUsize::new(0)),
+            fail_key: Some("cand-k5".into()),
+        });
+        let (gate2, control2) = crate::snapshot::compact_workspace::CompactWorkspaceGate::channel();
+        let mut gated_ws2 =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        gated_ws2.set_workspace_gate(gate2);
+        let notify_err = tokio::spawn({
+            let started = Arc::clone(&slow_started2);
+            let n = Arc::clone(&slow_notify2);
+            let cpu_check = Arc::clone(&cpu);
+            async move {
+                started.notified().await;
+                let returned = tokio::task::spawn_blocking(move || {
+                    let mut saw_returned = false;
+                    while let Ok(ev) = control2.events.recv_timeout(Duration::from_secs(2)) {
+                        match ev {
+                            crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
+                                saw_returned = true;
+                                let _ = control2.release.send(());
+                                break;
+                            }
+                            crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkspaceReleased => {
+                                let _ = control2.release.send(());
+                                break;
+                            }
+                            crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
+                                let _ = control2.release.send(());
+                            }
+                        }
+                    }
+                    // Drain any trailing gate events cleanly after WorkerReturned.
+                    tokio::task::spawn_blocking(move || {
+                        while control2.events.recv_timeout(Duration::from_millis(200)).is_ok() {
+                            let _ = control2.release.send(());
+                        }
+                    });
+                    saw_returned
+                })
+                .await
+                .unwrap();
+                assert!(
+                    returned,
+                    "expected initial microbatch to fill heap and return"
+                );
+                // Confirm worker CPU permit actually dropped before releasing slow miss.
+                let _p = tokio::time::timeout(Duration::from_secs(2), cpu_check.acquire())
+                    .await
+                    .expect("CPU permit must drop after WorkerReturned")
+                    .unwrap();
+                drop(_p);
+                n.notify_one();
+            }
+        });
+        let refs_err: Vec<&Cluster> = view_err.clusters_list.iter().collect();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            search_compact_pages(
+                &DummyStore,
+                &cold_cache,
+                cpu,
+                &gated_ws2,
+                &key,
+                view_err.as_ref(),
+                Encoding::Int8,
+                &refs_err,
+                req,
+                Some(2),
+                Records::new(),
+                &changed,
+            ),
+        )
+        .await
+        .expect("late-error pipelined search timed out")
+        .unwrap_err();
+        tokio::time::timeout(Duration::from_secs(5), notify_err)
+            .await
+            .expect("notify_err timed out")
+            .unwrap();
+        let _ = workspace;
+        assert!(err.to_string().contains("late posting batch corrupt"));
     }
 }

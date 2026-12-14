@@ -255,24 +255,25 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         } else {
             base_rerank
         };
-        let (mut best_hits, mut best_records) = compact_search::search_compact_pages_timed(
-            blobs,
-            cache,
-            cpu.clone(),
-            workspace,
-            key,
-            directory,
-            encoding,
-            &initial_clusters,
-            &initial_rotations,
-            &initial_centers,
-            initial_distances.as_deref().unwrap_or(&[]),
-            request,
-            rerank_limit,
-            Arc::clone(&overlay),
-            timing.as_deref_mut(),
-        )
-        .await?;
+        let (mut best_hits, mut best_records, initial_truncated) =
+            compact_search::search_compact_pages_timed_with_truncation(
+                blobs,
+                cache,
+                cpu.clone(),
+                workspace,
+                key,
+                directory,
+                encoding,
+                &initial_clusters,
+                &initial_rotations,
+                &initial_centers,
+                initial_distances.as_deref().unwrap_or(&[]),
+                request,
+                rerank_limit,
+                Arc::clone(&overlay),
+                timing.as_deref_mut(),
+            )
+            .await?;
 
         if request.filter.is_some() && best_hits.len() < request.top_k {
             let expanded_rerank = Some(
@@ -283,7 +284,8 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     .min(max_candidates)
                     .max(request.top_k),
             );
-            if !initial_clusters.is_empty() && expanded_rerank != rerank_limit {
+            if initial_truncated && !initial_clusters.is_empty() && expanded_rerank != rerank_limit
+            {
                 let (retry_hits, retry_records) = compact_search::search_compact_pages_timed(
                     blobs,
                     cache,
@@ -577,6 +579,94 @@ fn collect_eligible_clusters<'a>(
     clusters
 }
 
+struct EligibleClusterCollector<'a> {
+    clusters: Vec<&'a Cluster>,
+    rotations: Vec<Option<&'a Arc<[f32]>>>,
+    centers: Vec<&'a Arc<[f64]>>,
+    flat_distances: Vec<f64>,
+    all_flat_ok: bool,
+    rotation_dim: usize,
+}
+
+impl<'a> EligibleClusterCollector<'a> {
+    fn with_capacity(total_clusters: usize, rotation_dim: usize) -> Self {
+        Self {
+            clusters: Vec::with_capacity(total_clusters),
+            rotations: if rotation_dim > 0 {
+                Vec::with_capacity(total_clusters)
+            } else {
+                Vec::new()
+            },
+            centers: if rotation_dim == 0 {
+                Vec::with_capacity(total_clusters)
+            } else {
+                Vec::new()
+            },
+            flat_distances: Vec::new(),
+            all_flat_ok: true,
+            rotation_dim,
+        }
+    }
+
+    fn reserve_distances(&mut self, count: usize) {
+        if self.flat_distances.capacity() == 0 {
+            self.flat_distances.reserve(count);
+        }
+    }
+
+    fn push(
+        &mut self,
+        cluster: &'a Cluster,
+        idx: usize,
+        rots: Option<&'a [Arc<[f32]>]>,
+        shared: Option<&'a [Arc<[f64]>]>,
+        dist: Option<f64>,
+    ) {
+        self.clusters.push(cluster);
+        if let Some(d) = dist {
+            self.flat_distances.push(d);
+        }
+        if self.rotation_dim > 0 {
+            self.rotations.push(rots.and_then(|slice| slice.get(idx)));
+        } else if let Some(shared_slice) = shared {
+            self.centers.push(&shared_slice[idx]);
+        }
+    }
+
+    fn finish(self) -> EligibleClusterSelection<'a> {
+        let distances = self.all_flat_ok.then_some(self.flat_distances);
+        (self.clusters, self.rotations, self.centers, distances)
+    }
+}
+
+fn flat_partition_distances(
+    partition: &HierarchicalL1Partition,
+    coordinates: &[f64],
+    prepared_f32: Option<&[f32]>,
+    subset: Option<&[usize]>,
+    expected_len: usize,
+    all_flat_ok: &mut bool,
+) -> Option<Vec<f64>> {
+    if !*all_flat_ok {
+        return None;
+    }
+    let result = partition.flat_centers().and_then(|flat| match subset {
+        Some(indices) => prepared_f32
+            .and_then(|pf32| flat.squared_distances_for_f32_subset(pf32, indices))
+            .or_else(|| flat.squared_distances_for_coordinates_subset(coordinates, indices)),
+        None => prepared_f32
+            .and_then(|pf32| flat.squared_distances_for_f32(pf32))
+            .or_else(|| flat.squared_distances_for_coordinates(coordinates)),
+    });
+    match result {
+        Some(dists) if dists.len() == expected_len => Some(dists),
+        _ => {
+            *all_flat_ok = false;
+            None
+        }
+    }
+}
+
 fn collect_eligible_clusters_with_rotations<'a>(
     partitions: &'a [Arc<HierarchicalL1Partition>],
     rotation_dim: usize,
@@ -585,58 +675,84 @@ fn collect_eligible_clusters_with_rotations<'a>(
     filter: Option<&s3v_filter::Filter>,
 ) -> EligibleClusterSelection<'a> {
     let total_clusters: usize = partitions.iter().map(|p| p.clusters.len()).sum();
-    let mut clusters = Vec::with_capacity(total_clusters);
-    let mut rotations = if rotation_dim > 0 {
-        Vec::with_capacity(total_clusters)
-    } else {
-        Vec::new()
-    };
-    let mut centers = if rotation_dim == 0 {
-        Vec::with_capacity(total_clusters)
-    } else {
-        Vec::new()
-    };
-    let mut flat_distances = Vec::new();
-    let mut all_flat_ok = true;
+    let mut collector = EligibleClusterCollector::with_capacity(total_clusters, rotation_dim);
+    let mut eligible_indices = Vec::new();
     for partition in partitions {
+        let cluster_count = partition.clusters.len();
+        if cluster_count == 0 {
+            continue;
+        }
+        if let Some(active_filter) = filter {
+            eligible_indices.clear();
+            for (idx, cluster) in partition.clusters.iter().enumerate() {
+                if cluster.may_match(active_filter) {
+                    eligible_indices.push(idx);
+                }
+            }
+            if eligible_indices.is_empty() {
+                continue;
+            }
+            let rots = (rotation_dim > 0)
+                .then(|| partition.rotated_centers_f32(rotation_dim))
+                .flatten();
+            let shared = (rotation_dim == 0).then(|| partition.shared_centers());
+            if eligible_indices.len().saturating_mul(4) <= cluster_count {
+                let subset_dists = flat_partition_distances(
+                    partition,
+                    coordinates,
+                    prepared_f32,
+                    Some(&eligible_indices),
+                    eligible_indices.len(),
+                    &mut collector.all_flat_ok,
+                );
+                if subset_dists.is_some() {
+                    collector.reserve_distances(eligible_indices.len());
+                }
+                for (pos, &idx) in eligible_indices.iter().enumerate() {
+                    let dist = subset_dists.as_ref().map(|dists| dists[pos]);
+                    collector.push(&partition.clusters[idx], idx, rots, shared, dist);
+                }
+                continue;
+            }
+            let part_dists = flat_partition_distances(
+                partition,
+                coordinates,
+                prepared_f32,
+                None,
+                cluster_count,
+                &mut collector.all_flat_ok,
+            );
+            if part_dists.is_some() {
+                collector.reserve_distances(eligible_indices.len());
+            }
+            for &idx in &eligible_indices {
+                let dist = part_dists.as_ref().map(|dists| dists[idx]);
+                collector.push(&partition.clusters[idx], idx, rots, shared, dist);
+            }
+            continue;
+        }
+
         let rots = (rotation_dim > 0)
             .then(|| partition.rotated_centers_f32(rotation_dim))
             .flatten();
         let shared = (rotation_dim == 0).then(|| partition.shared_centers());
-        let part_dists = if all_flat_ok && !partition.clusters.is_empty() {
-            match partition.flat_centers().and_then(|flat| {
-                prepared_f32
-                    .and_then(|pf32| flat.squared_distances_for_f32(pf32))
-                    .or_else(|| flat.squared_distances_for_coordinates(coordinates))
-            }) {
-                Some(dists) if dists.len() == partition.clusters.len() => Some(dists),
-                _ => {
-                    all_flat_ok = false;
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let part_dists = flat_partition_distances(
+            partition,
+            coordinates,
+            prepared_f32,
+            None,
+            cluster_count,
+            &mut collector.all_flat_ok,
+        );
+        if part_dists.is_some() {
+            collector.reserve_distances(total_clusters);
+        }
         for (idx, cluster) in partition.clusters.iter().enumerate() {
-            if filter.is_none_or(|f| cluster.may_match(f)) {
-                clusters.push(cluster);
-                if let Some(dists) = &part_dists {
-                    if flat_distances.capacity() == 0 {
-                        flat_distances.reserve(total_clusters);
-                    }
-                    flat_distances.push(dists[idx]);
-                }
-                if rotation_dim > 0 {
-                    rotations.push(rots.and_then(|slice| slice.get(idx)));
-                } else if let Some(shared_slice) = shared {
-                    centers.push(&shared_slice[idx]);
-                }
-            }
+            let dist = part_dists.as_ref().map(|dists| dists[idx]);
+            collector.push(cluster, idx, rots, shared, dist);
         }
     }
-    let distances = all_flat_ok.then_some(flat_distances);
-    (clusters, rotations, centers, distances)
+    collector.finish()
 }
 
 fn merge_search_results(
@@ -1488,7 +1604,7 @@ mod tests {
         .unwrap();
         let cpu = Arc::new(Semaphore::new(1));
         let workspace = super::super::SharedCompactWorkspaceBudget::with_capacity(
-            4 * 1024 * 1024,
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
             Arc::new(super::super::UnitObserver),
         )
         .unwrap();
@@ -1582,5 +1698,510 @@ mod tests {
                 .contains("L1 partition should not be loaded")
         );
         assert_eq!(missing_summary_loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn selective_filter_subset_centroid_distances_match_full_scan() {
+        let mut clusters = Vec::with_capacity(12);
+        for i in 0..12 {
+            let mut hints = s3v_index::centroid_blocks::ClusterFilterHints::default();
+            let mut meta = BTreeMap::new();
+            meta.insert("tier".to_string(), serde_json::json!("common"));
+            if i == 2 || i == 9 {
+                meta.insert("rare".to_string(), serde_json::json!(true));
+            }
+            hints.observe_metadata(&meta);
+            let mut center = vec![0.0_f64; 16];
+            center[0] = (i as f64) * 0.25 + 0.1;
+            center[3] = ((i * 5) % 11) as f64 * 0.1;
+            clusters.push(Cluster {
+                center,
+                pages: Vec::new(),
+                encoding: Some(s3v_index::Encoding::Int8),
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: Some(hints),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            });
+        }
+        let partition = Arc::new(HierarchicalL1Partition::new(
+            0,
+            clusters,
+            Some(s3v_index::Encoding::Int8),
+            false,
+        ));
+        let filter = s3v_filter::Filter::Exists {
+            field: "rare".into(),
+            exists: true,
+        };
+        let coords = vec![0.3_f64; 16];
+        let q_f32: Vec<f32> = coords.iter().map(|&v| v as f32).collect();
+        let partitions = [partition];
+
+        // 2/12 clusters match (<= 25%): exercises FlatCentersF32 subset distance kernel.
+        let (sel_clusters, _, _, sel_dists) = collect_eligible_clusters_with_rotations(
+            &partitions,
+            0,
+            &coords,
+            Some(&q_f32),
+            Some(&filter),
+        );
+        assert_eq!(sel_clusters.len(), 2);
+        let full_dists = partitions[0]
+            .flat_centers()
+            .unwrap()
+            .squared_distances_for_f32(&q_f32)
+            .unwrap();
+        assert_eq!(sel_dists.unwrap(), vec![full_dists[2], full_dists[9]]);
+
+        // Empty filter match skips distance calculation cleanly without panicking.
+        let none_filter = s3v_filter::Filter::Exists {
+            field: "platinum".into(),
+            exists: true,
+        };
+        let (empty_clusters, _, _, empty_dists) = collect_eligible_clusters_with_rotations(
+            &partitions,
+            0,
+            &coords,
+            Some(&q_f32),
+            Some(&none_filter),
+        );
+        assert!(empty_clusters.is_empty());
+        assert_eq!(empty_dists, Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn filtered_underfill_skips_non_truncated_retry_and_keeps_truncated_retry() {
+        use crate::snapshot::{ProtectedCheckpointFactory, SnapshotRead, SnapshotReadRef};
+        use bytes::Bytes;
+        use s3v_proto::*;
+        use std::{
+            collections::{BTreeSet, HashMap},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct NoopStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for NoopStore {
+            async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                unreachable!()
+            }
+        }
+        struct EmptyFactory;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for EmptyFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<super::super::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<super::super::ProtectedView> {
+                unreachable!()
+            }
+        }
+
+        struct RetryBatch {
+            page: s3v_index::compact_candidates::OwnedPage,
+        }
+        impl super::super::ProtectedCandidateBatch for RetryBatch {
+            fn frames(&self, _: usize) -> Result<Vec<(usize, super::super::CandidateFrame<'_>)>> {
+                Ok(vec![(
+                    0,
+                    super::super::CandidateFrame::from_decoded(&self.page),
+                )])
+            }
+            fn frame_for_member(
+                &self,
+                _: usize,
+            ) -> Result<Option<super::super::CandidateFrame<'_>>> {
+                Ok(Some(super::super::CandidateFrame::from_decoded(&self.page)))
+            }
+        }
+
+        struct PartitionTestView {
+            l0_centers: Vec<Vec<f64>>,
+            partitions: Vec<Arc<HierarchicalL1Partition>>,
+            batches: HashMap<String, Arc<dyn super::super::ProtectedCandidateBatch>>,
+            docs: Vec<VersionedDocument>,
+            cand_reads: Arc<HashMap<String, AtomicUsize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for PartitionTestView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> super::super::CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                l0: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                Ok(Arc::clone(&self.partitions[l0]))
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                Some(s3v_index::Encoding::Int8)
+            }
+            async fn read_page(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &super::super::SharedDecodedCentroidPageBudget,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                Ok(self.docs.clone())
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                _: usize,
+                _: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                workspace: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                let target_prefix = if reference.key.starts_with("rerank-0") {
+                    "p0-"
+                } else {
+                    "p1-"
+                };
+                let map: Records = self
+                    .docs
+                    .iter()
+                    .filter(|d| d.document.key.starts_with(target_prefix))
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    super::super::CompactPageKind::Canonical,
+                )?;
+                Ok(super::super::CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn super::super::ProtectedCandidateBatch>> {
+                self.cand_reads[&reference.key].fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.batches[&reference.key]))
+            }
+        }
+
+        let make_part = |prefix: &str, l0: usize, n_miss: usize, n_hit: usize| {
+            let mut docs = Vec::new();
+            for i in 0..n_miss {
+                docs.push(VersionedDocument {
+                    sequence: (i + 1) as u64,
+                    document: Document {
+                        key: format!("{prefix}miss-{i}"),
+                        vector: vec![0.05 + (i as f32) * 0.01, 0.0],
+                        metadata: BTreeMap::from([("tag".to_string(), serde_json::json!("skip"))]),
+                        text: None,
+                    },
+                });
+            }
+            for j in 0..n_hit {
+                let seq = (n_miss + j + 1) as u64;
+                docs.push(VersionedDocument {
+                    sequence: seq,
+                    document: Document {
+                        key: format!("{prefix}hit-{j}"),
+                        vector: vec![1.0 + (j as f32) * 0.05, 0.0],
+                        metadata: BTreeMap::from([("tag".to_string(), serde_json::json!("keep"))]),
+                        text: None,
+                    },
+                });
+            }
+            let payload = s3v_index::compact_candidates::encode(
+                s3v_index::Encoding::Int8,
+                &[0.0, 0.0],
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let page =
+                s3v_index::compact_candidates::decode_owned(&payload, s3v_index::Encoding::Int8, 2)
+                    .unwrap();
+            let cand_key = format!("cand-{l0}");
+            let rerank_key = format!("rerank-{l0}");
+            let cluster = Cluster {
+                center: vec![if l0 == 0 { 0.0 } else { 5.0 }, 0.0],
+                pages: vec![ObjectRef {
+                    key: cand_key.clone(),
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                encoding: Some(s3v_index::Encoding::Int8),
+                rerank_pages: vec![ObjectRef {
+                    key: rerank_key,
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            };
+            let part = Arc::new(HierarchicalL1Partition::new(
+                l0,
+                vec![cluster],
+                Some(s3v_index::Encoding::Int8),
+                false,
+            ));
+            (cand_key, part, Arc::new(RetryBatch { page }), docs)
+        };
+
+        let store = NoopStore;
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("keep"),
+        };
+        let req = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 4,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let budget = super::super::SharedWalBatchBudget::with_capacity(
+            4 * 1024 * 1024,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let workspace = super::super::SharedCompactWorkspaceBudget::with_capacity(
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 256,
+            object: ObjectRef {
+                key: "hier-retry-manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snap = Snapshot {
+            wal_floor: 256,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 256,
+            slot_cut: None,
+        };
+
+        // Case A: Non-truncated underfill (L0[0] has only 2 docs total < Int8 default rerank 32):
+        // must skip redundant expanded_rerank retry on L0[0] (cand-0 read ONCE) and expand to L0[1].
+        let (k0a, p0a, b0a, mut d0a) = make_part("p0-", 0, 1, 1);
+        let (k1a, p1a, b1a, d1a) = make_part("p1-", 1, 0, 3);
+        d0a.extend(d1a);
+        let reads_a = Arc::new(HashMap::from([
+            (k0a.clone(), AtomicUsize::new(0)),
+            (k1a.clone(), AtomicUsize::new(0)),
+        ]));
+        let view_a: super::super::ProtectedView = Arc::new(PartitionTestView {
+            l0_centers: vec![vec![0.0, 0.0], vec![5.0, 0.0]],
+            partitions: vec![p0a, p1a],
+            batches: HashMap::from([
+                (
+                    k0a.clone(),
+                    b0a as Arc<dyn super::super::ProtectedCandidateBatch>,
+                ),
+                (
+                    k1a.clone(),
+                    b1a as Arc<dyn super::super::ProtectedCandidateBatch>,
+                ),
+            ]),
+            docs: d0a,
+            cand_reads: Arc::clone(&reads_a),
+        });
+        let id_a = IndexId {
+            tenant: "t-a".into(),
+            index: "idx-a".into(),
+        };
+        let key_a =
+            super::super::CheckpointKey::new(id_a.clone(), schema.clone(), manifest.clone());
+        // share_checkpoint_loads defaults to false so cache_packed_pages=false (cand_reads
+        // counts every batch read), while centroid_directories retains view_a.
+        let cache_a = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(super::super::UnitObserver),
+        );
+        cache_a.centroid_directories.remember(key_a, view_a, 1024);
+        let (hits_a, _) = search_hierarchical_snapshot(
+            &store,
+            &id_a,
+            &snap,
+            &cache_a,
+            &budget,
+            cpu.clone(),
+            &workspace,
+            None,
+            req,
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("hierarchical search result");
+        assert_eq!(hits_a.len(), 4);
+        assert_eq!(reads_a[&k0a].load(Ordering::SeqCst), 1);
+        assert_eq!(reads_a[&k1a].load(Ordering::SeqCst), 1);
+
+        // Case B: Truncated underfill (L0[0] has 36 misses closer than 4 hits, exceeding Int8 default
+        // rerank=32): MUST run expanded_rerank retry (cand-0 read TWICE) and recover all 4 hits in L0[0]
+        // without needing L0[1]!
+        let (k0b, p0b, b0b, mut d0b) = make_part("p0-", 0, 36, 4);
+        let (k1b, p1b, b1b, d1b) = make_part("p1-", 1, 0, 4);
+        d0b.extend(d1b);
+        let reads_b = Arc::new(HashMap::from([
+            (k0b.clone(), AtomicUsize::new(0)),
+            (k1b.clone(), AtomicUsize::new(0)),
+        ]));
+        let view_b: super::super::ProtectedView = Arc::new(PartitionTestView {
+            l0_centers: vec![vec![0.0, 0.0], vec![5.0, 0.0]],
+            partitions: vec![p0b, p1b],
+            batches: HashMap::from([
+                (
+                    k0b.clone(),
+                    b0b as Arc<dyn super::super::ProtectedCandidateBatch>,
+                ),
+                (
+                    k1b.clone(),
+                    b1b as Arc<dyn super::super::ProtectedCandidateBatch>,
+                ),
+            ]),
+            docs: d0b,
+            cand_reads: Arc::clone(&reads_b),
+        });
+        let id_b = IndexId {
+            tenant: "t-b".into(),
+            index: "idx-b".into(),
+        };
+        let key_b = super::super::CheckpointKey::new(id_b.clone(), schema, manifest);
+        let cache_b = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(super::super::UnitObserver),
+        );
+        cache_b.centroid_directories.remember(key_b, view_b, 1024);
+        let (hits_b, _) = search_hierarchical_snapshot(
+            &store, &id_b, &snap, &cache_b, &budget, cpu, &workspace, None, req, 1, None,
+        )
+        .await
+        .unwrap()
+        .expect("hierarchical search result");
+        assert_eq!(hits_b.len(), 4);
+        assert!(
+            hits_b.iter().all(|h| h.key.starts_with("p0-hit-")),
+            "hits_b={hits_b:?} k0_reads={} k1_reads={}",
+            reads_b[&k0b].load(Ordering::SeqCst),
+            reads_b[&k1b].load(Ordering::SeqCst),
+        );
+        assert_eq!(reads_b[&k0b].load(Ordering::SeqCst), 2);
+        assert_eq!(reads_b[&k1b].load(Ordering::SeqCst), 0);
     }
 }

@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 const BULK_LOAD_USAGE: &str = "\
 usage: s3search-api bulk-load [options]
 
-Stream input vectors into Format-16 + Hierarchical IVF (RaBitQ/Int8/F32) shards
+Stream input vectors into tree-manifest Hierarchical IVF (RaBitQ/Int8/F32) shards
 with bounded RAM and atomic generation-1 commit via metadata.seed_bulk_manifest.
 
 Options:

@@ -61,8 +61,9 @@ pub(in crate::snapshot) use compact_search::{
     CentroidScoringGate, centroid_identity_charge, search_centroid_pages,
 };
 pub use compact_search::{
-    GlobalRerankCoordinator, search_centroid_snapshot, search_centroid_snapshot_observed,
-    search_centroid_snapshot_planned, search_compact_pages, with_global_rerank_shard,
+    GlobalApproxCutoff, GlobalRerankCoordinator, search_centroid_snapshot,
+    search_centroid_snapshot_observed, search_centroid_snapshot_planned, search_compact_pages,
+    with_global_rerank_shard,
 };
 pub use compact_workspace::{
     CompactPageKind, CompactWorkspaceReservation, DEFAULT_COMPACT_WORKSPACE_BYTES,

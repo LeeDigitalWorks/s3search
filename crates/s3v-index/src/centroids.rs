@@ -534,26 +534,69 @@ impl FlatCentersF32 {
         if self.count == 0 {
             return Some(Vec::new());
         }
+        self.with_f64_coords_as_f32(coords, |q| self.squared_distances_prepared(q))
+    }
+
+    /// Computes squared Euclidean distances from a pre-validated, metric-normalized `f32` query
+    /// slice to the centers at `indices`, returning `None` on dimension mismatch, out-of-bounds
+    /// index, or non-finite values.
+    pub fn squared_distances_for_f32_subset(
+        &self,
+        q: &[f32],
+        indices: &[usize],
+    ) -> Option<Vec<f64>> {
+        if q.len() != self.dimension {
+            return None;
+        }
+        if indices.is_empty() {
+            return dot_f32_8(q, q).is_finite().then(Vec::new);
+        }
+        self.squared_distances_prepared_subset(q, indices)
+    }
+
+    /// Computes squared Euclidean distances from `coords` to the centers at `indices`, returning
+    /// `None` on dimension mismatch, out-of-bounds index, non-finite inputs, or `f32` overflow.
+    pub fn squared_distances_for_coordinates_subset(
+        &self,
+        coords: &[f64],
+        indices: &[usize],
+    ) -> Option<Vec<f64>> {
+        if coords.len() != self.dimension {
+            return None;
+        }
+        self.with_f64_coords_as_f32(coords, |q| {
+            if indices.is_empty() {
+                return Some(Vec::new());
+            }
+            self.squared_distances_prepared_subset(q, indices)
+        })
+    }
+
+    fn with_f64_coords_as_f32<R>(
+        &self,
+        coords: &[f64],
+        f: impl FnOnce(&[f32]) -> Option<R>,
+    ) -> Option<R> {
         if self.dimension <= 1024 {
             let mut q_buf = [0.0_f32; 1024];
             for (dst, &v) in q_buf[..self.dimension].iter_mut().zip(coords) {
-                let f = v as f32;
-                if !v.is_finite() || !f.is_finite() {
+                let narrowed = v as f32;
+                if !v.is_finite() || !narrowed.is_finite() {
                     return None;
                 }
-                *dst = f;
+                *dst = narrowed;
             }
-            return self.squared_distances_prepared(&q_buf[..self.dimension]);
+            return f(&q_buf[..self.dimension]);
         }
         let mut q_vec = Vec::with_capacity(self.dimension);
         for &v in coords {
-            let f = v as f32;
-            if !v.is_finite() || !f.is_finite() {
+            let narrowed = v as f32;
+            if !v.is_finite() || !narrowed.is_finite() {
                 return None;
             }
-            q_vec.push(f);
+            q_vec.push(narrowed);
         }
-        self.squared_distances_prepared(&q_vec)
+        f(&q_vec)
     }
 
     /// Computes squared Euclidean distances from a pre-validated, metric-normalized `f32` query
@@ -571,6 +614,56 @@ impl FlatCentersF32 {
     fn squared_distances_prepared(&self, q: &[f32]) -> Option<Vec<f64>> {
         let mut out = Vec::with_capacity(self.count);
         self.visit_squared_distances(q, |_, dist| out.push(f64::from(dist)))?;
+        Some(out)
+    }
+
+    fn squared_distances_prepared_subset(&self, q: &[f32], indices: &[usize]) -> Option<Vec<f64>> {
+        let dim = self.dimension;
+        let q_norm_sq = dot_f32_8(q, q);
+        if !q_norm_sq.is_finite() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(indices.len());
+        let mut i = 0;
+        while i + 4 <= indices.len() {
+            let i0 = indices[i];
+            let i1 = indices[i + 1];
+            let i2 = indices[i + 2];
+            let i3 = indices[i + 3];
+            if i0 >= self.count || i1 >= self.count || i2 >= self.count || i3 >= self.count {
+                return None;
+            }
+            let c0 = &self.centers_flat[i0 * dim..(i0 + 1) * dim];
+            let c1 = &self.centers_flat[i1 * dim..(i1 + 1) * dim];
+            let c2 = &self.centers_flat[i2 * dim..(i2 + 1) * dim];
+            let c3 = &self.centers_flat[i3 * dim..(i3 + 1) * dim];
+            let dots = dot_f32_4x8(c0, c1, c2, c3, q);
+            let slices = [c0, c1, c2, c3];
+            let ids = [i0, i1, i2, i3];
+            for (lane, &dot) in dots.iter().enumerate() {
+                let dist = squared_dist_from_dot_f32(
+                    slices[lane],
+                    self.center_norm_sq[ids[lane]],
+                    q,
+                    q_norm_sq,
+                    dot,
+                )?;
+                out.push(f64::from(dist));
+            }
+            i += 4;
+        }
+        while i < indices.len() {
+            let idx = indices[i];
+            if idx >= self.count {
+                return None;
+            }
+            let center = &self.centers_flat[idx * dim..(idx + 1) * dim];
+            let dot = dot_f32_8(center, q);
+            let dist =
+                squared_dist_from_dot_f32(center, self.center_norm_sq[idx], q, q_norm_sq, dot)?;
+            out.push(f64::from(dist));
+            i += 1;
+        }
         Some(out)
     }
 }
@@ -1040,6 +1133,52 @@ mod tests {
         assert!(
             small
                 .rank_with_distances(Metric::Euclidean, &bad_q, 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn flat_centers_subset_distances_match_full_scan() {
+        let dim = 24;
+        let rows: Vec<Vec<f64>> = (0..13)
+            .map(|c| {
+                let mut row = vec![0.0_f64; dim];
+                row[0] = (c as f64) * 0.7 - 2.0;
+                row[5] = ((c * 3) % 7) as f64;
+                row[19] = 0.25 * (c as f64);
+                row
+            })
+            .collect();
+        let flat = FlatCentersF32::from_f64_rows(&rows).unwrap();
+        let q_f32: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.1 - 0.5).collect();
+        let q_f64: Vec<f64> = q_f32.iter().map(|&v| f64::from(v)).collect();
+        let full = flat.squared_distances_for_f32(&q_f32).unwrap();
+
+        for (name, indices, expect_some) in [
+            ("empty", vec![], true),
+            ("single", vec![7], true),
+            ("four_lane_exact", vec![11, 2, 9, 4], true),
+            ("five_with_tail", vec![12, 0, 5, 3, 8], true),
+            ("oob_index", vec![1, 13, 2], false),
+        ] {
+            let f32_res = flat.squared_distances_for_f32_subset(&q_f32, &indices);
+            let f64_res = flat.squared_distances_for_coordinates_subset(&q_f64, &indices);
+            assert_eq!(f32_res.is_some(), expect_some, "case={name} f32");
+            assert_eq!(f64_res.is_some(), expect_some, "case={name} f64");
+            if expect_some {
+                let expected: Vec<f64> = indices.iter().map(|&i| full[i]).collect();
+                assert_eq!(f32_res.unwrap(), expected, "case={name} f32 values");
+                assert_eq!(f64_res.unwrap(), expected, "case={name} f64 values");
+            }
+        }
+        let mut bad_q = q_f32.clone();
+        bad_q[2] = f32::NAN;
+        assert!(
+            flat.squared_distances_for_f32_subset(&bad_q, &[0])
+                .is_none()
+        );
+        assert!(
+            flat.squared_distances_for_f32_subset(&q_f32[..dim - 1], &[0])
                 .is_none()
         );
     }
