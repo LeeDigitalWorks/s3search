@@ -472,6 +472,18 @@ pub trait ProtectedCheckpointView: Send + Sync {
     fn packed(&self) -> bool;
     fn page_count(&self) -> usize;
     fn page_may_match(&self, ordinal: usize, filter: &s3v_filter::Filter) -> bool;
+    fn aggregate_page_filter(&self) -> Option<&s3v_format::checkpoint::PageFilter> {
+        None
+    }
+    fn packed_totals(&self) -> Option<(usize, u64, u64)> {
+        None
+    }
+    fn page_filter_bits(&self, _ordinal: usize) -> Option<&s3v_format::checkpoint::PageFilter> {
+        None
+    }
+    fn resident_bytes_estimate(&self) -> usize {
+        0
+    }
     fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_>;
     /// This view's rankable clusters, with center coordinates present.
     fn clusters(&self) -> Option<&[Cluster]>;

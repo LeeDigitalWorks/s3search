@@ -27,7 +27,8 @@ mod tests;
 use collectors::{
     AnnQueryWorkspaceCollector, ConditionalOperationCollector, DecodedValueCollector,
     ImmutableIoCollector, READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE,
-    RegisteredImmutableIoCollector, reader_pin_operation_label,
+    RegisteredImmutableIoCollector, SnapshotCacheCollector, SnapshotCacheStatsReporter,
+    reader_pin_operation_label,
 };
 use filtered_queries::{FilteredQueryMetrics, FilteredQueryObservation};
 pub use filtered_queries::{
@@ -116,6 +117,7 @@ pub struct MetricsInner {
     decoded_wal_batch_state: IntGaugeVec,
     ann_query_workspace_budget: Arc<RwLock<Option<Arc<SharedAnnQueryWorkspaceBudget>>>>,
     decoded_value_budget: Arc<RwLock<Option<Arc<SharedDecodedValueBudget>>>>,
+    snapshot_cache_reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
     compact_workspace_reservations: IntCounterVec,
     compact_workspace_state: IntGaugeVec,
     centroid_query_routes: IntCounterVec,
@@ -1000,6 +1002,12 @@ impl Default for MetricsInner {
                 decoded_value_budget.clone(),
             )))
             .expect("unique metric");
+        let snapshot_cache_reporter = Arc::new(RwLock::new(None));
+        registry
+            .register(Box::new(SnapshotCacheCollector::new(
+                snapshot_cache_reporter.clone(),
+            )))
+            .expect("unique metric");
         // This vector is published only through explicit observable-budget
         // registration. Raw Arc registration stays gauge-only.
         let conditional_operation_rejections = IntCounterVec::new(
@@ -1135,6 +1143,7 @@ impl Default for MetricsInner {
             decoded_wal_batch_state,
             ann_query_workspace_budget,
             decoded_value_budget,
+            snapshot_cache_reporter,
             compact_workspace_reservations,
             compact_workspace_state,
             centroid_query_routes,
@@ -1240,6 +1249,12 @@ impl Metrics {
     pub(crate) fn set_decoded_value_budget(&self, budget: Arc<SharedDecodedValueBudget>) {
         if let Ok(mut attached) = self.decoded_value_budget.write() {
             *attached = Some(budget);
+        }
+    }
+
+    pub(crate) fn set_snapshot_cache_reporter(&self, reporter: Option<SnapshotCacheStatsReporter>) {
+        if let Ok(mut attached) = self.snapshot_cache_reporter.write() {
+            *attached = reporter;
         }
     }
 

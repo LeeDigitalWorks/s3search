@@ -1596,11 +1596,46 @@ impl NativeApi {
                 .vector
                 .as_deref()
                 .expect("validated vector query input");
-            let routed_indices = super::sharded::resolve_global_tree_routes(
+            let eligibility = match options.consistency {
+                ReadConsistency::Eventual { max_staleness_ms } => {
+                    super::sharded::ShardFilterEligibility::from_eventual_cache(
+                        &self.engine,
+                        record.effective_shards(),
+                        max_staleness_ms,
+                        request.filter.as_ref(),
+                    )
+                }
+                ReadConsistency::Strong => None,
+            };
+            if eligibility
+                .as_ref()
+                .is_some_and(super::sharded::ShardFilterEligibility::is_empty)
+            {
+                return Ok((
+                    NativeQueryResponse {
+                        mode: request.mode,
+                        metric: record.schema.metric,
+                        consistency: options.consistency,
+                        snapshot_age_ms: eligibility.as_ref().map_or(
+                            0,
+                            super::sharded::ShardFilterEligibility::skipped_max_age_ms,
+                        ),
+                        hits: Vec::new(),
+                        facets: BTreeMap::new(),
+                    },
+                    QueryMeterStats {
+                        scanned_vectors: 0,
+                        lexical_docs_scored: 0,
+                        queried_bytes: (vector.len() as u64).saturating_mul(4),
+                    },
+                ));
+            }
+            let (routed_indices, _) = super::sharded::resolve_global_tree_routes_with_eligibility(
                 &self.api,
                 record,
                 vector,
                 request.filter.is_some(),
+                eligibility.as_ref(),
             )
             .await?;
             let select_fut = super::sharded::select_sharded_query_snapshots_for(
@@ -1619,20 +1654,22 @@ impl NativeApi {
             } else {
                 select_fut.await?
             };
-            let (response, meter_stats, _) = super::sharded::execute_native_vector_query_sharded(
-                &self.api,
-                principal,
-                record,
-                routed_indices,
-                selected_snapshots,
-                options.consistency,
-                snapshot_age_ms,
-                request,
-                options.facets,
-                self.limits.max_facet_buckets_per_field,
-            )
-            .boxed()
-            .await?;
+            let (response, meter_stats, _) =
+                super::sharded::execute_native_vector_query_sharded_with_eligibility(
+                    &self.api,
+                    principal,
+                    record,
+                    routed_indices,
+                    selected_snapshots,
+                    options.consistency,
+                    snapshot_age_ms,
+                    eligibility,
+                    request,
+                    options.facets,
+                    self.limits.max_facet_buckets_per_field,
+                )
+                .boxed()
+                .await?;
             return Ok((response, meter_stats));
         }
 

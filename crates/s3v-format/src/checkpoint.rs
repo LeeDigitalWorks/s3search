@@ -109,11 +109,15 @@ impl RecordPageRange {
     pub fn set_filter_bits(&mut self, filter_bits: Option<PageFilter>) {
         self.filter_bits = filter_bits;
     }
+
+    pub fn key_buffer_bytes(&self) -> usize {
+        self.first.capacity().saturating_add(self.last.capacity())
+    }
 }
 
 /// A fixed-size Bloom filter over the page's metadata equality terms.
 /// The bit array remains private so callers cannot forge a summary.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageFilter([u64; 4]);
 
 impl PageFilter {
@@ -123,6 +127,12 @@ impl PageFilter {
             summary.insert(record);
         }
         summary
+    }
+
+    pub fn union_assign(&mut self, other: &Self) {
+        for (dst, src) in self.0.iter_mut().zip(other.0) {
+            *dst |= src;
+        }
     }
 
     fn positions(term: u64) -> [usize; 3] {
@@ -160,6 +170,161 @@ impl PageFilter {
             | Exists { .. } => true,
             And { filters } => filters.iter().all(|filter| self.may_match(filter)),
             Or { filters } => filters.iter().any(|filter| self.may_match(filter)),
+        }
+    }
+}
+
+/// Precompiled query filter over [`PageFilter`] Bloom summaries.
+///
+/// Precomputes SHA-256 term bitmasks once per query and folds nested
+/// boolean identities so per-page pruning uses only bitwise checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledPageFilter {
+    AlwaysTrue,
+    Never,
+    Mask([u64; 4]),
+    And(Vec<CompiledPageFilter>),
+    Or(Vec<CompiledPageFilter>),
+}
+
+impl CompiledPageFilter {
+    fn term_mask(field: &str, value: &serde_json::Value) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        for bit in PageFilter::positions(term(field, value)) {
+            mask[bit / 64] |= 1u64 << (bit % 64);
+        }
+        mask
+    }
+
+    pub fn compile(filter: &Filter) -> Self {
+        match filter {
+            Filter::Eq { field, value } => Self::Mask(Self::term_mask(field, value)),
+            Filter::NumericEq { field, value } => Self::Mask(Self::term_mask(
+                field,
+                &serde_json::Value::Number(value.clone()),
+            )),
+            Filter::In { field, values } => {
+                let mut masks: Vec<[u64; 4]> = Vec::new();
+                for value in values {
+                    let mask = Self::term_mask(field, value);
+                    if !masks.contains(&mask) {
+                        masks.push(mask);
+                    }
+                }
+                match masks.len() {
+                    0 => Self::Never,
+                    1 => Self::Mask(masks[0]),
+                    _ => Self::Or(masks.into_iter().map(Self::Mask).collect()),
+                }
+            }
+            Filter::Ne { .. }
+            | Filter::NumericNe { .. }
+            | Filter::Gt { .. }
+            | Filter::Gte { .. }
+            | Filter::Lt { .. }
+            | Filter::Lte { .. }
+            | Filter::Nin { .. }
+            | Filter::Exists { .. } => Self::AlwaysTrue,
+            Filter::And { filters } => Self::compile_and(filters),
+            Filter::Or { filters } => Self::compile_or(filters),
+        }
+    }
+
+    fn compile_and(filters: &[Filter]) -> Self {
+        let mut combined_mask = [0u64; 4];
+        let mut has_mask = false;
+        let mut rest = Vec::new();
+        for filter in filters {
+            match Self::compile(filter) {
+                Self::Never => return Self::Never,
+                Self::AlwaysTrue => {}
+                Self::Mask(mask) => {
+                    has_mask = true;
+                    for (dst, src) in combined_mask.iter_mut().zip(mask) {
+                        *dst |= src;
+                    }
+                }
+                Self::And(children) => {
+                    for child in children {
+                        match child {
+                            Self::Never => return Self::Never,
+                            Self::AlwaysTrue => {}
+                            Self::Mask(mask) => {
+                                has_mask = true;
+                                for (dst, src) in combined_mask.iter_mut().zip(mask) {
+                                    *dst |= src;
+                                }
+                            }
+                            other => rest.push(other),
+                        }
+                    }
+                }
+                other @ Self::Or(_) => rest.push(other),
+            }
+        }
+        if rest.is_empty() {
+            if has_mask {
+                Self::Mask(combined_mask)
+            } else {
+                Self::AlwaysTrue
+            }
+        } else if !has_mask && rest.len() == 1 {
+            rest.pop().expect("single child")
+        } else {
+            let mut out = Vec::with_capacity(rest.len() + usize::from(has_mask));
+            if has_mask {
+                out.push(Self::Mask(combined_mask));
+            }
+            out.extend(rest);
+            Self::And(out)
+        }
+    }
+
+    fn compile_or(filters: &[Filter]) -> Self {
+        let mut rest = Vec::new();
+        for filter in filters {
+            match Self::compile(filter) {
+                Self::AlwaysTrue => return Self::AlwaysTrue,
+                Self::Never => {}
+                Self::Or(children) => {
+                    for child in children {
+                        match child {
+                            Self::AlwaysTrue => return Self::AlwaysTrue,
+                            Self::Never => {}
+                            other => rest.push(other),
+                        }
+                    }
+                }
+                other => rest.push(other),
+            }
+        }
+        match rest.len() {
+            0 => Self::Never,
+            1 => rest.pop().expect("single child"),
+            _ => Self::Or(rest),
+        }
+    }
+
+    pub fn is_always_true(&self) -> bool {
+        matches!(self, Self::AlwaysTrue)
+    }
+
+    pub fn is_never(&self) -> bool {
+        matches!(self, Self::Never)
+    }
+
+    pub fn may_match(&self, bits: &PageFilter) -> bool {
+        match self {
+            Self::AlwaysTrue => true,
+            Self::Never => false,
+            Self::Mask(mask) => {
+                (bits.0[0] & mask[0] == mask[0])
+                    && (bits.0[1] & mask[1] == mask[1])
+                    && (bits.0[2] & mask[2] == mask[2])
+                    && (bits.0[3] & mask[3] == mask[3])
+            }
+            Self::And(filters) => filters.iter().all(|filter| filter.may_match(bits)),
+            Self::Or(filters) => filters.iter().any(|filter| filter.may_match(bits)),
         }
     }
 }
@@ -216,7 +381,7 @@ fn decode<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageFilter, RecordPageRange, term};
+    use super::{CompiledPageFilter, PageFilter, RecordPageRange, term};
     use crate::{FormatError, ValidationError};
     use s3v_filter::Filter;
     use s3v_proto::{Document, VersionedDocument};
@@ -450,6 +615,328 @@ mod tests {
             assert!(
                 summary.may_match(&conservative),
                 "page summary must remain conservative for {conservative:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_page_filter_matches_page_filter_across_all_variants_and_identities() {
+        let records = [
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "k1".into(),
+                    vector: vec![1.0],
+                    text: None,
+                    metadata: BTreeMap::from([
+                        ("tier".into(), json!("gold")),
+                        ("zero".into(), json!(0)),
+                        ("large".into(), json!(9_007_199_254_740_992_u64)),
+                        ("rounded".into(), json!(9_007_199_254_740_993_u64)),
+                        ("flag".into(), json!(true)),
+                    ]),
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: Document {
+                    key: "k2".into(),
+                    vector: vec![2.0],
+                    text: None,
+                    metadata: BTreeMap::from([
+                        ("tier".into(), json!("silver")),
+                        ("neg".into(), json!(-12.5)),
+                        ("nil".into(), json!(null)),
+                    ]),
+                },
+            },
+        ];
+
+        let summaries = [
+            PageFilter::default(),
+            PageFilter::from_records([&records[0]]),
+            PageFilter::from_records([&records[1]]),
+            PageFilter::from_records(records.iter()),
+        ];
+
+        let eq_gold = Filter::Eq {
+            field: "tier".into(),
+            value: json!("gold"),
+        };
+        let eq_absent = Filter::Eq {
+            field: "tier".into(),
+            value: json!("platinum"),
+        };
+        let eq_neg_zero = Filter::Eq {
+            field: "zero".into(),
+            value: json!(-0.0),
+        };
+        let num_zero = Filter::NumericEq {
+            field: "zero".into(),
+            value: serde_json::Number::from_f64(0.0).unwrap(),
+        };
+        let eq_large = Filter::Eq {
+            field: "large".into(),
+            value: json!(9_007_199_254_740_992_u64),
+        };
+        let eq_rounded = Filter::NumericEq {
+            field: "rounded".into(),
+            value: serde_json::Number::from_f64(9_007_199_254_740_992.0).unwrap(),
+        };
+        let empty_in = Filter::In {
+            field: "tier".into(),
+            values: Vec::new(),
+        };
+        let in_set = Filter::In {
+            field: "tier".into(),
+            values: vec![json!("bronze"), json!("gold")],
+        };
+        let in_zero = Filter::In {
+            field: "zero".into(),
+            values: vec![json!(-0.0), json!(0)],
+        };
+        let empty_and = Filter::And {
+            filters: Vec::new(),
+        };
+        let empty_or = Filter::Or {
+            filters: Vec::new(),
+        };
+        let conservative_leaves = [
+            Filter::Ne {
+                field: "tier".into(),
+                value: json!("gold"),
+            },
+            Filter::NumericNe {
+                field: "zero".into(),
+                value: serde_json::Number::from(0),
+            },
+            Filter::Gt {
+                field: "zero".into(),
+                value: serde_json::Number::from(1),
+            },
+            Filter::Gte {
+                field: "zero".into(),
+                value: serde_json::Number::from(1),
+            },
+            Filter::Lt {
+                field: "zero".into(),
+                value: serde_json::Number::from(1),
+            },
+            Filter::Lte {
+                field: "zero".into(),
+                value: serde_json::Number::from(1),
+            },
+            Filter::Nin {
+                field: "tier".into(),
+                values: vec![json!("gold")],
+            },
+            Filter::Exists {
+                field: "missing".into(),
+                exists: false,
+            },
+        ];
+
+        assert!(CompiledPageFilter::compile(&empty_and).is_always_true());
+        assert!(CompiledPageFilter::compile(&empty_or).is_never());
+        assert!(CompiledPageFilter::compile(&empty_in).is_never());
+        for leaf in &conservative_leaves {
+            assert!(CompiledPageFilter::compile(leaf).is_always_true());
+        }
+
+        // Algebraic identity simplifications.
+        let always_and = Filter::And {
+            filters: vec![eq_gold.clone(), conservative_leaves[0].clone()],
+        };
+        assert_eq!(
+            CompiledPageFilter::compile(&always_and),
+            CompiledPageFilter::compile(&eq_gold)
+        );
+        let never_and = Filter::And {
+            filters: vec![eq_gold.clone(), empty_in.clone()],
+        };
+        assert!(CompiledPageFilter::compile(&never_and).is_never());
+        let always_or = Filter::Or {
+            filters: vec![eq_gold.clone(), conservative_leaves[2].clone()],
+        };
+        assert!(CompiledPageFilter::compile(&always_or).is_always_true());
+        let never_or = Filter::Or {
+            filters: vec![eq_gold.clone(), empty_or.clone()],
+        };
+        assert_eq!(
+            CompiledPageFilter::compile(&never_or),
+            CompiledPageFilter::compile(&eq_gold)
+        );
+        // Equivalent signed-zero values deduplicate to a single Mask.
+        assert_eq!(
+            CompiledPageFilter::compile(&in_zero),
+            CompiledPageFilter::compile(&eq_neg_zero)
+        );
+
+        let mut all_filters = vec![
+            eq_gold.clone(),
+            eq_absent.clone(),
+            eq_neg_zero.clone(),
+            num_zero.clone(),
+            eq_large.clone(),
+            eq_rounded.clone(),
+            empty_in.clone(),
+            in_set.clone(),
+            in_zero.clone(),
+            empty_and,
+            empty_or,
+            always_and,
+            never_and,
+            always_or,
+            never_or,
+        ];
+        all_filters.extend(conservative_leaves.iter().cloned());
+
+        let base = vec![
+            eq_gold.clone(),
+            eq_absent.clone(),
+            num_zero,
+            empty_in,
+            in_set,
+            conservative_leaves[0].clone(),
+            conservative_leaves[7].clone(),
+        ];
+        for a in &base {
+            for b in &base {
+                all_filters.push(Filter::And {
+                    filters: vec![a.clone(), b.clone()],
+                });
+                all_filters.push(Filter::Or {
+                    filters: vec![a.clone(), b.clone()],
+                });
+                all_filters.push(Filter::And {
+                    filters: vec![
+                        a.clone(),
+                        Filter::Or {
+                            filters: vec![b.clone(), eq_large.clone()],
+                        },
+                    ],
+                });
+                all_filters.push(Filter::Or {
+                    filters: vec![
+                        a.clone(),
+                        Filter::And {
+                            filters: vec![b.clone(), eq_rounded.clone()],
+                        },
+                    ],
+                });
+            }
+        }
+
+        for filter in &all_filters {
+            let compiled = CompiledPageFilter::compile(filter);
+            for summary in &summaries {
+                assert_eq!(
+                    compiled.may_match(summary),
+                    summary.may_match(filter),
+                    "compiled mismatch for {filter:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_filter_union_assign_preserves_zero_false_negatives_across_pages() {
+        let p0 = [VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "a".into(),
+                vector: vec![1.0],
+                text: None,
+                metadata: BTreeMap::from([("region".into(), json!("us")), ("n".into(), json!(10))]),
+            },
+        }];
+        let p1 = [VersionedDocument {
+            sequence: 2,
+            document: Document {
+                key: "b".into(),
+                vector: vec![2.0],
+                text: None,
+                metadata: BTreeMap::from([
+                    ("region".into(), json!("eu")),
+                    ("large".into(), json!(9_007_199_254_740_993_u64)),
+                ]),
+            },
+        }];
+        let p2 = [VersionedDocument {
+            sequence: 3,
+            document: Document {
+                key: "c".into(),
+                vector: vec![3.0],
+                text: None,
+                metadata: BTreeMap::from([
+                    ("zero".into(), json!(-0.0)),
+                    ("ok".into(), json!(true)),
+                ]),
+            },
+        }];
+
+        let mut agg = PageFilter::default();
+        for page in [&p0[..], &p1[..], &p2[..]] {
+            let pf = PageFilter::from_records(page);
+            agg.union_assign(&pf);
+        }
+
+        let matching_filters = [
+            Filter::Eq {
+                field: "region".into(),
+                value: json!("us"),
+            },
+            Filter::Eq {
+                field: "region".into(),
+                value: json!("eu"),
+            },
+            Filter::NumericEq {
+                field: "n".into(),
+                value: serde_json::Number::from_f64(10.0).unwrap(),
+            },
+            Filter::NumericEq {
+                field: "large".into(),
+                value: serde_json::Number::from_f64(9_007_199_254_740_992.0).unwrap(),
+            },
+            Filter::Eq {
+                field: "zero".into(),
+                value: json!(0),
+            },
+            Filter::And {
+                filters: vec![
+                    Filter::Eq {
+                        field: "region".into(),
+                        value: json!("us"),
+                    },
+                    Filter::Eq {
+                        field: "ok".into(),
+                        value: json!(true),
+                    },
+                ],
+            },
+            Filter::Or {
+                filters: vec![
+                    Filter::Eq {
+                        field: "region".into(),
+                        value: json!("ap"),
+                    },
+                    Filter::Eq {
+                        field: "region".into(),
+                        value: json!("eu"),
+                    },
+                ],
+            },
+        ];
+
+        for filter in &matching_filters {
+            let compiled = CompiledPageFilter::compile(filter);
+            assert!(
+                agg.may_match(filter),
+                "aggregate PageFilter dropped matching filter {filter:?}"
+            );
+            assert!(
+                compiled.may_match(&agg),
+                "CompiledPageFilter dropped matching filter {filter:?}"
             );
         }
     }

@@ -433,6 +433,18 @@ async fn independent_wal_replacement_recovers_without_fencing_page_values() {
         wal_bytes as i64,
         0,
     );
+    let expected: String = expected
+        .split_inclusive('\n')
+        .map(|line| {
+            if let Some(prefix) = line.strip_prefix("s3search_snapshot_cache_bytes{")
+                && let Some((labels, _)) = prefix.split_once("} ")
+            {
+                format!("s3search_snapshot_cache_bytes{{{labels}}} 0\n")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
     assert_eq!(encoded_metrics(&metrics), expected);
     drop(page);
     assert_eq!(page_owner.reserved_bytes(), 0);

@@ -12,7 +12,9 @@ use s3v_objstore::{
     ConditionalAdmissionRejection, ConditionalOperation, ConditionalOperationBudget,
     ImmutableIoBudget, ImmutableIoWaitOutcome,
 };
-use s3v_query::snapshot::{SharedAnnQueryWorkspaceBudget, SharedDecodedValueBudget};
+use s3v_query::snapshot::{
+    SharedAnnQueryWorkspaceBudget, SharedDecodedValueBudget, SnapshotCacheStats,
+};
 use std::{
     sync::{Arc, RwLock},
     time::Duration,
@@ -30,29 +32,105 @@ pub(super) enum CollectionPoint {
 #[cfg(test)]
 pub(super) type CollectionHook = Arc<dyn Fn(CollectionPoint) + Send + Sync>;
 
-fn fixed_gauge_samples(state: &IntGaugeVec, values: &[(&str, usize)]) -> Vec<MetricFamily> {
+pub(super) type SnapshotCacheStatsReporter = Arc<dyn Fn() -> SnapshotCacheStats + Send + Sync>;
+
+fn fixed_label_gauge_samples(
+    state: &IntGaugeVec,
+    label_name: &str,
+    values: &[(&str, usize)],
+) -> Vec<MetricFamily> {
     let mut families = state.collect();
     assert_eq!(families.len(), 1, "one initialized gauge family");
     // The shared state supplies descriptors and initialized prototypes only.
     // Each gather owns the values returned here; older scrapes cannot overwrite
     // newer ones between sampling and materializing the metric family.
     for metric in families[0].mut_metric() {
-        let kind = metric
+        let key = metric
             .get_label()
             .iter()
-            .find(|label| label.name() == "kind")
+            .find(|label| label.name() == label_name)
             .map(|label| label.value())
-            .expect("fixed gauge samples require a kind label");
+            .expect("fixed gauge samples require target label");
         let (_, value) = values
             .iter()
-            .find(|(candidate, _)| *candidate == kind)
-            .expect("fixed gauge sample kind must have a supplied value");
+            .find(|(candidate, _)| *candidate == key)
+            .expect("fixed gauge sample label must have a supplied value");
         metric.set_gauge(prometheus::proto::Gauge {
             value: Some(i64::try_from(*value).unwrap_or(i64::MAX) as f64),
             ..Default::default()
         });
     }
     families
+}
+
+fn fixed_gauge_samples(state: &IntGaugeVec, values: &[(&str, usize)]) -> Vec<MetricFamily> {
+    fixed_label_gauge_samples(state, "kind", values)
+}
+
+pub(super) struct SnapshotCacheCollector {
+    reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    state: IntGaugeVec,
+}
+
+impl SnapshotCacheCollector {
+    pub(super) fn new(reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_snapshot_cache_bytes",
+                "Logical pool-accounted resident bytes across SnapshotCache sub-caches.",
+            ),
+            &["cache"],
+        )
+        .expect("static snapshot cache byte metric descriptor");
+        for label in [
+            "budget",
+            "total",
+            "compact_candidates",
+            "compact_rerank",
+            "centroid_directories",
+            "packed_manifests",
+            "hierarchical_l1",
+            "filtered_pages",
+            "columnar_rerank",
+            "delta_overlays",
+            "other",
+        ] {
+            state.with_label_values(&[label]);
+        }
+        Self { reporter, state }
+    }
+}
+
+impl Collector for SnapshotCacheCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.state.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let reporter = self
+            .reporter
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let stats = reporter.map_or_else(SnapshotCacheStats::default, |report| report());
+        fixed_label_gauge_samples(
+            &self.state,
+            "cache",
+            &[
+                ("budget", stats.budget_bytes),
+                ("total", stats.total_bytes),
+                ("compact_candidates", stats.compact_candidates_bytes),
+                ("compact_rerank", stats.compact_rerank_bytes),
+                ("centroid_directories", stats.centroid_directories_bytes),
+                ("packed_manifests", stats.packed_manifests_bytes),
+                ("hierarchical_l1", stats.hierarchical_l1_bytes),
+                ("filtered_pages", stats.filtered_pages_bytes),
+                ("columnar_rerank", stats.columnar_rerank_bytes),
+                ("delta_overlays", stats.delta_overlays_bytes),
+                ("other", stats.other_bytes),
+            ],
+        )
+    }
 }
 
 pub(super) struct AnnQueryWorkspaceCollector {

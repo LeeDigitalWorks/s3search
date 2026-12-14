@@ -2252,8 +2252,13 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         None
     };
     let use_precomputed_dists = cluster_distances.len() == clusters.len();
-    let max_candidates =
-        compact_workspace::max_selected_candidates_for_budget(workspace, key.schema.dimension);
+    let skip_matched = super::prepared_query::skip_matched_records();
+    let max_candidates = compact_workspace::max_selected_candidates_for_budget_with_payload(
+        workspace,
+        key.schema.dimension,
+        !skip_matched,
+        !skip_matched,
+    );
     let limit = rerank
         .unwrap_or_else(|| {
             match encoding {
@@ -3226,29 +3231,39 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
 }
 
 pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize {
-    let mut total = 0usize;
+    let mut total = records
+        .0
+        .capacity()
+        .saturating_mul(size_of::<Arc<VersionedDocument>>());
     for record in &records.0 {
-        let doc_bytes = record
-            .document
-            .key
-            .len()
+        let metadata_bytes = if record.document.metadata.is_empty() {
+            0usize
+        } else {
+            // `std::collections::BTreeMap` allocates ~640B for its first LeafNode plus key/value buffers.
+            let entries: usize = record
+                .document
+                .metadata
+                .iter()
+                .map(|(k, v)| {
+                    32usize
+                        .saturating_add(k.capacity())
+                        .saturating_add(2usize.saturating_mul(json_value_charge(v)))
+                })
+                .sum();
+            640usize.saturating_add(entries)
+        };
+        let doc_bytes = 128usize
+            .saturating_add(record.document.key.capacity())
             .saturating_add(
                 record
                     .document
                     .vector
-                    .len()
+                    .capacity()
                     .saturating_mul(size_of::<f32>()),
             )
-            .saturating_add(
-                record
-                    .document
-                    .metadata
-                    .iter()
-                    .map(|(k, v)| k.len().saturating_add(json_value_charge(v)))
-                    .sum(),
-            )
-            .saturating_add(record.document.text.as_deref().map_or(0, str::len));
-        total = total.saturating_add(doc_bytes.saturating_add(64));
+            .saturating_add(metadata_bytes)
+            .saturating_add(record.document.text.as_ref().map_or(0, String::capacity));
+        total = total.saturating_add(doc_bytes);
     }
     total.saturating_add(records.meta_bytes()).max(1024)
 }

@@ -27,7 +27,7 @@ pub use s3v_query::snapshot::{
     MAX_COMPACT_WORKSPACE_BYTES, MAX_DECODED_CENTROID_PAGE_BYTES, MAX_DECODED_VALUE_BYTES,
     MAX_WAL_BATCH_BUDGET_BYTES, SharedAnnQueryWorkspaceBudget, SharedCentroidPageScratchBudget,
     SharedCompactWorkspaceBudget, SharedDecodedCentroidPageBudget, SharedDecodedValueBudget,
-    SharedWalBatchBudget, SnapshotRecords,
+    SharedWalBatchBudget, SnapshotCacheStats, SnapshotRecords,
 };
 
 pub fn compact_workspace_budget(
@@ -377,6 +377,21 @@ impl SnapshotCache {
 
     pub(crate) fn prewarmer(&self) -> Option<SnapshotPrewarmer> {
         self.inner.prewarmer()
+    }
+
+    pub(crate) fn stats_reporter(&self) -> Arc<dyn Fn() -> SnapshotCacheStats + Send + Sync> {
+        self.inner.stats_reporter()
+    }
+
+    pub(crate) fn cached_shard_filter_definitely_empty_compiled(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
+        filter: &crate::query::Filter,
+    ) -> bool {
+        self.inner
+            .cached_shard_filter_definitely_empty_compiled(index, snapshot, compiled, filter)
     }
 
     pub(crate) fn cached_shard_filter_definitely_empty(

@@ -380,6 +380,8 @@ impl Engine {
             if let Some(per_tenant) = self.per_tenant_cache_budget {
                 cache.set_per_tenant_budget(per_tenant);
             }
+            self.metrics
+                .set_snapshot_cache_reporter(Some(cache.stats_reporter()));
             self.checkpoint_cache = Some(cache);
             self.ram_cache_enabled = true;
             #[cfg(feature = "lexical-search")]
@@ -390,6 +392,7 @@ impl Engine {
             }
         } else {
             self.prewarm_tracker.invalidate_all();
+            self.metrics.set_snapshot_cache_reporter(None);
             self.checkpoint_cache = None;
             self.eventual_snapshot_cache.write().clear();
             self.ram_cache_enabled = false;
@@ -787,7 +790,10 @@ impl Engine {
 
     pub fn with_protected_ann_reads(mut self, permits: usize) -> Self {
         if let Some(cache) = self.checkpoint_cache.take() {
-            self.checkpoint_cache = Some(cache.with_protected_ann_reads(permits));
+            let updated = cache.with_protected_ann_reads(permits);
+            self.metrics
+                .set_snapshot_cache_reporter(Some(updated.stats_reporter()));
+            self.checkpoint_cache = Some(updated);
         }
         self
     }
@@ -841,6 +847,8 @@ impl Engine {
         }
         self.eviction_epochs.bump_all();
         self.eventual_snapshot_flights.lock().clear();
+        self.metrics
+            .set_snapshot_cache_reporter(Some(cache.stats_reporter()));
         self.checkpoint_cache = Some(cache);
         self.eventual_snapshot_cache.write().clear();
         self.ram_cache_enabled = false;
@@ -1141,52 +1149,7 @@ impl Engine {
                         })
                     };
                     if let Some((elapsed, snapshot)) = hit {
-                        if max_age >= Duration::from_millis(200)
-                            && elapsed >= max_age / 2
-                            && let Ok(permit) =
-                                self.eventual_snapshot_bg_sem.clone().try_acquire_owned()
-                        {
-                            let inserted = {
-                                let mut inflight = self.eventual_snapshot_bg_inflight.lock();
-                                inflight.insert(id.clone())
-                            };
-                            if inserted {
-                                let metadata = self.metadata.clone();
-                                let cache = self.eventual_snapshot_cache.clone();
-                                let eviction_epochs = self.eviction_epochs.clone();
-                                let bg_inflight = self.eventual_snapshot_bg_inflight.clone();
-                                let snapshot_pending_wait = self.snapshot_pending_wait;
-                                let id = id.clone();
-                                let fill_epoch = eviction_epochs.epoch_of(&id.tenant);
-                                let guard = EventualBgRefreshGuard {
-                                    inflight: bg_inflight,
-                                    id: id.clone(),
-                                };
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let _guard = guard;
-                                    if let Ok(fresh) = s3v_objstore::with_snapshot_pending_wait(
-                                        snapshot_pending_wait,
-                                        metadata.snapshot(&id),
-                                    )
-                                    .await
-                                    {
-                                        let fresh = CachedSnapshot::new(fresh);
-                                        let mut cache = cache.write();
-                                        if eviction_epochs.epoch_of(&id.tenant) == fill_epoch
-                                            && cache.peek(&id).is_none_or(|(_, existing)| {
-                                                fresh.cursor >= existing.cursor
-                                            })
-                                        {
-                                            cache.put(
-                                                id.clone(),
-                                                (std::time::Instant::now(), fresh),
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                        }
+                        self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age);
                         return Ok((snapshot.into_snapshot(), elapsed.as_millis() as u64));
                     }
                 }
@@ -1291,6 +1254,70 @@ impl Engine {
         Ok(())
     }
 
+    fn maybe_schedule_eventual_bg_refresh(
+        &self,
+        id: &IndexId,
+        elapsed: Duration,
+        max_age: Duration,
+    ) {
+        if max_age < Duration::from_millis(200) || elapsed < max_age / 2 {
+            return;
+        }
+        let Ok(permit) = self.eventual_snapshot_bg_sem.clone().try_acquire_owned() else {
+            return;
+        };
+        let inserted = {
+            let mut inflight = self.eventual_snapshot_bg_inflight.lock();
+            inflight.insert(id.clone())
+        };
+        if !inserted {
+            return;
+        }
+        let metadata = self.metadata.clone();
+        let cache = self.eventual_snapshot_cache.clone();
+        let eviction_epochs = self.eviction_epochs.clone();
+        let bg_inflight = self.eventual_snapshot_bg_inflight.clone();
+        let snapshot_pending_wait = self.snapshot_pending_wait;
+        let id = id.clone();
+        let fill_epoch = eviction_epochs.epoch_of(&id.tenant);
+        let guard = EventualBgRefreshGuard {
+            inflight: bg_inflight,
+            id: id.clone(),
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = guard;
+            if let Ok(fresh) = s3v_objstore::with_snapshot_pending_wait(
+                snapshot_pending_wait,
+                metadata.snapshot(&id),
+            )
+            .await
+            {
+                let fresh = CachedSnapshot::new(fresh);
+                let mut cache = cache.write();
+                if eviction_epochs.epoch_of(&id.tenant) == fill_epoch
+                    && cache
+                        .peek(&id)
+                        .is_none_or(|(_, existing)| fresh.cursor >= existing.cursor)
+                {
+                    cache.put(id.clone(), (std::time::Instant::now(), fresh));
+                }
+            }
+        });
+    }
+
+    pub fn shard_filter_definitely_empty_on_snapshot_compiled(
+        &self,
+        id: &IndexId,
+        cut: &Snapshot,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
+        filter: &crate::query::Filter,
+    ) -> bool {
+        self.checkpoint_cache.as_ref().is_some_and(|cache| {
+            cache.cached_shard_filter_definitely_empty_compiled(id, cut, compiled, filter)
+        })
+    }
+
     pub fn shard_filter_definitely_empty_on_snapshot(
         &self,
         id: &IndexId,
@@ -1302,10 +1329,11 @@ impl Engine {
             .is_some_and(|cache| cache.cached_shard_filter_definitely_empty(id, cut, filter))
     }
 
-    pub fn shard_filter_definitely_empty_cached_eventual(
+    pub fn shard_filter_definitely_empty_cached_eventual_compiled(
         &self,
         id: &IndexId,
         max_staleness_ms: u64,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
         filter: &crate::query::Filter,
     ) -> Option<u64> {
         if !self.ram_cache_enabled {
@@ -1316,13 +1344,36 @@ impl Engine {
             let cache = self.eventual_snapshot_cache.read();
             cache.peek(id).and_then(|(fetched_at, snapshot)| {
                 let elapsed = fetched_at.elapsed();
-                (elapsed <= max_age).then(|| (elapsed.as_millis() as u64, Arc::clone(&snapshot.0)))
+                (elapsed <= max_age).then(|| (elapsed, Arc::clone(&snapshot.0)))
             })
         };
-        hit.and_then(|(age_ms, snapshot)| {
-            self.shard_filter_definitely_empty_on_snapshot(id, snapshot.as_ref(), filter)
-                .then_some(age_ms)
-        })
+        if let Some((elapsed, snapshot)) = hit {
+            self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age);
+            if self.shard_filter_definitely_empty_on_snapshot_compiled(
+                id,
+                snapshot.as_ref(),
+                compiled,
+                filter,
+            ) {
+                return Some(elapsed.as_millis() as u64);
+            }
+        }
+        None
+    }
+
+    pub fn shard_filter_definitely_empty_cached_eventual(
+        &self,
+        id: &IndexId,
+        max_staleness_ms: u64,
+        filter: &crate::query::Filter,
+    ) -> Option<u64> {
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
+        self.shard_filter_definitely_empty_cached_eventual_compiled(
+            id,
+            max_staleness_ms,
+            &compiled,
+            filter,
+        )
     }
 }
 

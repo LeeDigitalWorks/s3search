@@ -217,9 +217,12 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 prepared_f32,
                 request.filter,
             );
-        let max_candidates = compact_workspace::max_selected_candidates_for_budget(
+        let skip_matched = super::prepared_query::skip_matched_records();
+        let max_candidates = compact_workspace::max_selected_candidates_for_budget_with_payload(
             workspace,
             snapshot.schema.dimension,
+            !skip_matched,
+            !skip_matched,
         );
         let default_rerank = match encoding {
             s3v_index::Encoding::Int8 => 32,
@@ -439,14 +442,49 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     Ok((best_hits, best_records))
 }
 
+pub(super) fn all_packed_pages_summarized_zero_match_compiled(
+    directory: &dyn ProtectedCheckpointView,
+    compiled: &s3v_format::checkpoint::CompiledPageFilter,
+    filter: &s3v_filter::Filter,
+) -> bool {
+    if compiled.is_always_true() {
+        return false;
+    }
+    if compiled.is_never() {
+        if directory.packed_totals().is_some() {
+            return true;
+        }
+        return (0..directory.page_count()).all(|ordinal| {
+            !directory.page_may_match(ordinal, filter)
+                && directory.page_identity(ordinal).summary.is_some()
+        });
+    }
+    if let Some(agg) = directory.aggregate_page_filter() {
+        if !compiled.may_match(agg) {
+            return true;
+        }
+        return (0..directory.page_count()).all(|ordinal| {
+            directory
+                .page_filter_bits(ordinal)
+                .is_some_and(|bits| !compiled.may_match(bits))
+        });
+    }
+    (0..directory.page_count()).all(|ordinal| {
+        if let Some(bits) = directory.page_filter_bits(ordinal) {
+            !compiled.may_match(bits)
+        } else {
+            !directory.page_may_match(ordinal, filter)
+                && directory.page_identity(ordinal).summary.is_some()
+        }
+    })
+}
+
 pub(super) fn all_packed_pages_summarized_zero_match(
     directory: &dyn ProtectedCheckpointView,
     filter: &s3v_filter::Filter,
 ) -> bool {
-    (0..directory.page_count()).all(|ordinal| {
-        !directory.page_may_match(ordinal, filter)
-            && directory.page_identity(ordinal).summary.is_some()
-    })
+    let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
+    all_packed_pages_summarized_zero_match_compiled(directory, &compiled, filter)
 }
 
 fn top_probe_clusters<'a>(

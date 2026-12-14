@@ -871,4 +871,53 @@ mod disk_cache_observation_tests {
             );
         }
     }
+
+    #[test]
+    fn snapshot_cache_collector_exports_all_subcache_gauges_and_resets_when_cleared() {
+        let metrics = Metrics::default();
+        let initial = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(initial.contains("s3search_snapshot_cache_bytes{cache=\"budget\"} 0\n"));
+        assert!(initial.contains("s3search_snapshot_cache_bytes{cache=\"total\"} 0\n"));
+
+        metrics.set_snapshot_cache_reporter(Some(Arc::new(|| {
+            s3v_query::snapshot::SnapshotCacheStats {
+                budget_bytes: 6_442_450_944,
+                total_bytes: 1_234_567,
+                compact_candidates_bytes: 100,
+                compact_rerank_bytes: 200,
+                centroid_directories_bytes: 300,
+                packed_manifests_bytes: 400,
+                hierarchical_l1_bytes: 500,
+                filtered_pages_bytes: 600,
+                columnar_rerank_bytes: 700,
+                delta_overlays_bytes: 800,
+                other_bytes: 900,
+            }
+        })));
+        let live = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for (label, value) in [
+            ("budget", 6_442_450_944_usize),
+            ("total", 1_234_567),
+            ("compact_candidates", 100),
+            ("compact_rerank", 200),
+            ("centroid_directories", 300),
+            ("packed_manifests", 400),
+            ("hierarchical_l1", 500),
+            ("filtered_pages", 600),
+            ("columnar_rerank", 700),
+            ("delta_overlays", 800),
+            ("other", 900),
+        ] {
+            assert!(
+                live.contains(&format!(
+                    "s3search_snapshot_cache_bytes{{cache=\"{label}\"}} {value}\n"
+                )),
+                "missing snapshot cache gauge for cache={label}"
+            );
+        }
+
+        metrics.set_snapshot_cache_reporter(None);
+        let cleared = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(cleared.contains("s3search_snapshot_cache_bytes{cache=\"total\"} 0\n"));
+    }
 }

@@ -138,6 +138,22 @@ impl LoadedGlobalReadTree {
         max_shards: usize,
         distance_ratio: f64,
     ) -> Vec<usize> {
+        self.route_shards_with_filter(metric, query, max_shards, distance_ratio, |_| true)
+    }
+
+    /// Filter-aware variant of [`Self::route_shards_with_ratio`]; only shards where
+    /// `allow_shard(shard_idx)` returns `true` count toward `max_shards`. When
+    /// `distance_ratio` is non-finite and fewer than `max_shards` eligible shards were
+    /// found in `coarse_shard_routing`, falls back in ascending ordinal order across
+    /// remaining eligible shards so no uncovered eligible shard is dropped.
+    pub fn route_shards_with_filter(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        max_shards: usize,
+        distance_ratio: f64,
+        mut allow_shard: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
         let shard_count = self.manifest.shard_count;
         if max_shards == 0 || shard_count == 0 || self.l0_centers.is_empty() {
             return Vec::new();
@@ -159,15 +175,44 @@ impl LoadedGlobalReadTree {
         } else {
             None
         };
-        if let Some(out) = self.collect_ranked_shards(&ranked, shard_count, cap, min_probes, cutoff)
-        {
+        if let Some(out) = self.collect_ranked_shards(
+            &ranked,
+            shard_count,
+            cap,
+            min_probes,
+            cutoff,
+            &mut allow_shard,
+        ) {
             return out;
         }
-        // Only if partial top_l0_bound had high shard overlap and did not hit cap or cutoff,
-        // rank all remaining L0 centroids cleanly.
+        // Only if partial top_l0_bound had high shard overlap (or filtered pruning) and did
+        // not hit cap or cutoff, rank all remaining L0 centroids cleanly.
         let full = self.rank_l0_groups(metric, query, self.l0_centers.len());
-        self.collect_ranked_shards(&full, shard_count, cap, min_probes, cutoff)
-            .unwrap_or_default()
+        let mut out = self
+            .collect_ranked_shards(
+                &full,
+                shard_count,
+                cap,
+                min_probes,
+                cutoff,
+                &mut allow_shard,
+            )
+            .unwrap_or_default();
+        if cutoff.is_none() && out.len() < cap {
+            let mut seen = ShardSeenSet::new(shard_count);
+            for &idx in &out {
+                seen.insert(idx);
+            }
+            for shard_idx in 0..shard_count {
+                if seen.insert(shard_idx) && allow_shard(shard_idx) {
+                    out.push(shard_idx);
+                    if out.len() == cap {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Return all shards not in `already_probed`, ordered by descending `GlobalReadTree`
@@ -226,13 +271,14 @@ impl LoadedGlobalReadTree {
         cap: usize,
         min_probes: usize,
         cutoff: Option<f64>,
+        allow_shard: &mut impl FnMut(usize) -> bool,
     ) -> Option<Vec<usize>> {
         match ranked {
             RankedL0Groups::F32(rows) => {
-                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff)
+                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff, allow_shard)
             }
             RankedL0Groups::F64(rows) => {
-                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff)
+                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff, allow_shard)
             }
         }
     }
@@ -244,6 +290,7 @@ impl LoadedGlobalReadTree {
         cap: usize,
         min_probes: usize,
         cutoff: Option<f64>,
+        allow_shard: &mut impl FnMut(usize) -> bool,
     ) -> Option<Vec<usize>> {
         let mut out = Vec::with_capacity(cap);
         let mut seen = ShardSeenSet::new(shard_count);
@@ -259,7 +306,7 @@ impl LoadedGlobalReadTree {
                 continue;
             };
             for &shard_idx in shards {
-                if shard_idx < shard_count && seen.insert(shard_idx) {
+                if shard_idx < shard_count && allow_shard(shard_idx) && seen.insert(shard_idx) {
                     out.push(shard_idx);
                     if out.len() == cap {
                         return Some(out);
@@ -2562,6 +2609,16 @@ mod tests {
         let kept = tree.route_shards(Metric::Euclidean, &tight, 6);
         assert!(kept.len() >= 2 && kept.len() < 6);
         assert!(kept.contains(&0) && kept.contains(&1));
+
+        // Filter-aware routing skips proven-empty shards and finds singleton shard 5 even when
+        // query is anchored on center 0 (with cap = 2).
+        let singleton =
+            tree.route_shards_with_filter(Metric::Euclidean, &tight, 2, f64::INFINITY, |s| s == 5);
+        assert_eq!(singleton, vec![5]);
+        assert!(
+            tree.route_shards_with_filter(Metric::Euclidean, &tight, 2, f64::INFINITY, |_| false)
+                .is_empty()
+        );
     }
 
     #[tokio::test]

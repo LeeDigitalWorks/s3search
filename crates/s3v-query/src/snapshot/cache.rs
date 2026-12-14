@@ -46,6 +46,7 @@ pub struct CachedColumnarRerankIndex {
 struct ColumnarRerankIndexCacheInner {
     entries: lru::LruCache<String, (Arc<CachedColumnarRerankIndex>, usize)>,
     bytes: usize,
+    bytes_atomic: Arc<std::sync::atomic::AtomicUsize>,
     byte_budget: usize,
     byte_pool: Option<Arc<super::read_cache::SharedSnapshotBytePool>>,
 }
@@ -56,6 +57,8 @@ impl ColumnarRerankIndexCacheInner {
             return false;
         };
         self.bytes -= charge;
+        self.bytes_atomic
+            .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
             pool.release(charge);
         }
@@ -67,11 +70,29 @@ impl ColumnarRerankIndexCacheInner {
             return 0;
         };
         self.bytes -= charge;
+        self.bytes_atomic
+            .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
             pool.release(charge);
         }
         charge
     }
+}
+
+/// Aggregate pool-accounted byte counters for one [`SnapshotCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotCacheStats {
+    pub budget_bytes: usize,
+    pub total_bytes: usize,
+    pub compact_candidates_bytes: usize,
+    pub compact_rerank_bytes: usize,
+    pub centroid_directories_bytes: usize,
+    pub packed_manifests_bytes: usize,
+    pub hierarchical_l1_bytes: usize,
+    pub filtered_pages_bytes: usize,
+    pub columnar_rerank_bytes: usize,
+    pub delta_overlays_bytes: usize,
+    pub other_bytes: usize,
 }
 
 /// Bounded instance-owned LRU cache of parsed columnar rerank page directories keyed by SHA-256.
@@ -103,6 +124,7 @@ impl ColumnarRerankIndexCache {
                         .expect("non-zero columnar rerank index cache capacity"),
                 ),
                 bytes: 0,
+                bytes_atomic: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 byte_budget: usize::MAX,
                 byte_pool: None,
             })),
@@ -119,23 +141,40 @@ impl ColumnarRerankIndexCache {
                     .expect("non-zero columnar rerank index cache capacity"),
             ),
             bytes: 0,
+            bytes_atomic: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             byte_budget,
             byte_pool: Some(Arc::clone(pool)),
         }));
         let inner_w = Arc::downgrade(&inner);
         pool.register_trimmer(
             super::read_cache::PoolEvictionTier::Metadata,
-            Box::new(move || {
+            Box::new(move |_target_bytes| {
                 let Some(inner) = inner_w.upgrade() else {
-                    return 0;
+                    return super::read_cache::TrimOutcome::Empty;
                 };
                 let Some(mut guard) = inner.try_lock() else {
-                    return 0;
+                    return super::read_cache::TrimOutcome::Busy;
                 };
-                guard.pop_lru_one()
+                let freed = guard.pop_lru_one();
+                if freed > 0 {
+                    super::read_cache::TrimOutcome::Freed(freed)
+                } else {
+                    super::read_cache::TrimOutcome::Empty
+                }
             }),
         );
         Self { inner }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .bytes_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn bytes_handle(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.inner.lock().bytes_atomic)
     }
 
     pub fn get(&self, sha256: &str) -> Option<Arc<CachedColumnarRerankIndex>> {
@@ -153,10 +192,7 @@ impl ColumnarRerankIndexCache {
             if guard.byte_budget == 0 || charge > guard.byte_budget {
                 return;
             }
-            if guard.entries.contains(&sha256) {
-                if let Some((existing, _)) = guard.entries.get_mut(&sha256) {
-                    *existing = entry;
-                }
+            if guard.entries.get(&sha256).is_some() {
                 return;
             }
             guard.byte_pool.clone()
@@ -170,7 +206,7 @@ impl ColumnarRerankIndexCache {
             }
         }
         let mut guard = self.inner.lock();
-        if guard.entries.contains(&sha256) {
+        if guard.entries.get(&sha256).is_some() {
             return;
         }
         while guard.entries.len() >= MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES
@@ -188,7 +224,7 @@ impl ColumnarRerankIndexCache {
                 return;
             }
             guard = self.inner.lock();
-            if guard.entries.contains(&sha256) {
+            if guard.entries.get(&sha256).is_some() {
                 return;
             }
             while guard.entries.len() >= MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES
@@ -210,6 +246,9 @@ impl ColumnarRerankIndexCache {
                 pool.release(old_charge);
             }
         }
+        guard
+            .bytes_atomic
+            .store(guard.bytes, std::sync::atomic::Ordering::Release);
     }
 
     pub fn clear(&self) {
@@ -217,6 +256,9 @@ impl ColumnarRerankIndexCache {
         let freed = guard.bytes;
         guard.entries.clear();
         guard.bytes = 0;
+        guard
+            .bytes_atomic
+            .store(0, std::sync::atomic::Ordering::Release);
         if freed > 0
             && let Some(pool) = &guard.byte_pool
         {
@@ -266,7 +308,9 @@ fn scaled_cache_entries(
 }
 
 fn centroid_directory_charge(key: &CheckpointKey, directory: &ProtectedView) -> usize {
-    1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes()
+    directory
+        .resident_bytes_estimate()
+        .max(1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes())
 }
 
 /// Non-blocking handle for prewarming a snapshot's centroid directory after commit.
@@ -347,13 +391,17 @@ impl SnapshotCache {
     }
 
     /// Return `true` without performing I/O when a cached packed checkpoint
-    /// directory proves all pages fail `filter` and no WAL or delta overlay exists.
-    pub fn cached_shard_filter_definitely_empty(
+    /// directory proves all pages fail `compiled` and no WAL or delta overlay exists.
+    pub fn cached_shard_filter_definitely_empty_compiled(
         &self,
         index: &IndexId,
         snapshot: &Snapshot,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
         filter: &s3v_filter::Filter,
     ) -> bool {
+        if compiled.is_always_true() {
+            return false;
+        }
         let Some(manifest) = &snapshot.manifest else {
             return false;
         };
@@ -372,15 +420,78 @@ impl SnapshotCache {
         };
         dir.packed()
             && !dir.has_delta_overlay()
-            && super::hierarchical_search::all_packed_pages_summarized_zero_match(
+            && super::hierarchical_search::all_packed_pages_summarized_zero_match_compiled(
                 dir.as_ref().as_ref(),
+                compiled,
                 filter,
             )
+    }
+
+    /// Return `true` without performing I/O when a cached packed checkpoint
+    /// directory proves all pages fail `filter` and no WAL or delta overlay exists.
+    pub fn cached_shard_filter_definitely_empty(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+        filter: &s3v_filter::Filter,
+    ) -> bool {
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
+        self.cached_shard_filter_definitely_empty_compiled(index, snapshot, &compiled, filter)
     }
 
     /// Total resident bytes currently accounted across all sub-caches of this `SnapshotCache`.
     pub fn resident_bytes(&self) -> usize {
         self.byte_pool.used_bytes()
+    }
+
+    /// Current byte-accounting breakdown across the shared pool and sub-caches.
+    pub fn stats(&self) -> SnapshotCacheStats {
+        (self.stats_reporter())()
+    }
+
+    /// Lock-free reporter closure capturing the underlying atomic counters of this cache.
+    pub fn stats_reporter(&self) -> Arc<dyn Fn() -> SnapshotCacheStats + Send + Sync> {
+        use std::sync::atomic::Ordering::Acquire;
+        let pool = Arc::clone(&self.byte_pool);
+        let budget_bytes = self.configured_budget;
+        let compact_candidates = self.compact_candidates.total_bytes_handle();
+        let compact_rerank = self.compact_rerank_pages.total_bytes_handle();
+        let centroid_directories = self.centroid_directories.total_bytes_handle();
+        let packed_manifests = self.packed_manifests.total_bytes_handle();
+        let hierarchical_l1 = self.hierarchical_l1_partitions.total_bytes_handle();
+        let filtered_pages = self.filtered_pages.total_bytes_handle();
+        let columnar_rerank = self.columnar_rerank_indexes.bytes_handle();
+        let delta_overlays = self.delta_overlays.total_bytes_handle();
+        let other_handles: Vec<Arc<std::sync::atomic::AtomicUsize>> = [
+            Some(self.checkpoints.total_bytes_handle()),
+            Some(self.packed_pages.total_bytes_handle()),
+            Some(self.packed_point_records.total_bytes_handle()),
+            Some(self.wal.total_bytes_handle()),
+            Some(self.centroids.total_bytes_handle()),
+            Some(self.centroid_pages.total_bytes_handle()),
+            self.replayed.as_ref().map(|c| c.total_bytes_handle()),
+            self.wal_key_summaries
+                .as_ref()
+                .map(|c| c.total_bytes_handle()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Arc::new(move || SnapshotCacheStats {
+            budget_bytes,
+            total_bytes: pool.used_bytes(),
+            compact_candidates_bytes: compact_candidates.load(Acquire),
+            compact_rerank_bytes: compact_rerank.load(Acquire),
+            centroid_directories_bytes: centroid_directories.load(Acquire),
+            packed_manifests_bytes: packed_manifests.load(Acquire),
+            hierarchical_l1_bytes: hierarchical_l1.load(Acquire),
+            filtered_pages_bytes: filtered_pages.load(Acquire),
+            columnar_rerank_bytes: columnar_rerank.load(Acquire),
+            delta_overlays_bytes: delta_overlays.load(Acquire),
+            other_bytes: other_handles.iter().fold(0usize, |acc, handle| {
+                acc.saturating_add(handle.load(Acquire))
+            }),
+        })
     }
 
     pub fn new(
@@ -402,7 +513,7 @@ impl SnapshotCache {
         let replay_budget = if reuse_replay { budget / 4 } else { 0 };
         let filtered_budget = if reuse_replay { budget / 8 } else { budget / 4 };
         let canonical_budget = budget - wal_budget - replay_budget - filtered_budget;
-        let centroid_dir_budget = budget / 4;
+        let centroid_dir_budget = budget / 2;
         let compact_candidates_budget = budget * 3 / 4;
         let compact_rerank_budget = budget * 3 / 4;
         let hierarchical_l1_budget = budget / 2;
@@ -1249,6 +1360,13 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
     ) -> Result<Arc<Option<ProtectedView>>> {
+        if self.share_checkpoint_loads
+            && let Some(directory) = self.centroid_directories.get(&key)
+        {
+            return Ok(Arc::new(
+                directory.packed().then(|| directory.as_ref().clone()),
+            ));
+        }
         if let Some(manifest) = self.packed_manifests.get(&key) {
             return Ok(manifest);
         }
@@ -1258,13 +1376,21 @@ impl SnapshotCache {
             return self.open_packed(store, &key).await.map(Arc::new);
         }
         let fetch = async {
+            if let Some(directory) = self.centroid_directories.get(&key) {
+                return Ok(Arc::new(
+                    directory.packed().then(|| directory.as_ref().clone()),
+                ));
+            }
             if let Some(manifest) = self.packed_manifests.get(&key) {
                 return Ok(manifest);
             }
             self.metrics
                 .observe_checkpoint_load("packed_manifest_fetch");
             let result = self.open_packed(store, &key).await?;
-            let charge = 1024 + 4 * key.manifest.object.bytes as usize;
+            let charge = result
+                .as_ref()
+                .map_or(1024, |view| view.resident_bytes_estimate())
+                .max(1024 + 4 * key.manifest.object.bytes as usize);
             Ok(self.packed_manifests.remember(key.clone(), result, charge))
         };
         self.packed_manifest_loads
@@ -1284,6 +1410,13 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
     ) -> Result<Arc<Option<ProtectedView>>> {
+        if self.share_checkpoint_loads
+            && let Some(directory) = self.centroid_directories.get(&key)
+        {
+            return Ok(Arc::new(
+                directory.packed().then(|| directory.as_ref().clone()),
+            ));
+        }
         if let Some(manifest) = self.packed_manifests.get(&key) {
             return Ok(manifest);
         }
@@ -1293,13 +1426,21 @@ impl SnapshotCache {
             return self.open_packed_records(store, &key).await.map(Arc::new);
         }
         let fetch = async {
+            if let Some(directory) = self.centroid_directories.get(&key) {
+                return Ok(Arc::new(
+                    directory.packed().then(|| directory.as_ref().clone()),
+                ));
+            }
             if let Some(manifest) = self.packed_manifests.get(&key) {
                 return Ok(manifest);
             }
             self.metrics
                 .observe_checkpoint_load("packed_manifest_fetch");
             let result = self.open_packed_records(store, &key).await?;
-            let charge = 1024 + 4 * key.manifest.object.bytes as usize;
+            let charge = result
+                .as_ref()
+                .map_or(1024, |view| view.resident_bytes_estimate())
+                .max(1024 + 4 * key.manifest.object.bytes as usize);
             Ok(self.packed_manifests.remember(key.clone(), result, charge))
         };
         self.packed_manifest_loads

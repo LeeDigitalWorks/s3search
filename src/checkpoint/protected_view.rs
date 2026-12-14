@@ -17,6 +17,7 @@ use crate::{
 };
 use bytes::Bytes;
 use s3v_filter::Filter;
+use s3v_format::checkpoint::{PageFilter, RecordPageRange};
 use s3v_query::{
     QueryError,
     snapshot::{
@@ -36,26 +37,270 @@ use std::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RootCheckpointFactory;
 
-struct RootCheckpointView(
-    Checkpoint,
-    std::sync::OnceLock<Option<s3v_index::FlatCentersF32>>,
-);
+struct RootCheckpointView {
+    checkpoint: Checkpoint,
+    l0_centers_f32: std::sync::OnceLock<Option<s3v_index::FlatCentersF32>>,
+    aggregate_page_filter: Option<PageFilter>,
+    packed_totals: Option<(usize, u64, u64)>,
+    resident_bytes: usize,
+}
+
+fn object_ref_heap_bytes(reference: &ObjectRef) -> usize {
+    reference
+        .key
+        .capacity()
+        .saturating_add(reference.sha256.capacity())
+}
+
+fn object_vec_bytes(refs: &[ObjectRef], capacity: usize) -> usize {
+    refs.iter().fold(
+        capacity.saturating_mul(size_of::<ObjectRef>()),
+        |acc, reference| acc.saturating_add(object_ref_heap_bytes(reference)),
+    )
+}
+
+fn file_ref_heap_bytes(file: &super::FileRef) -> usize {
+    file.name
+        .capacity()
+        .saturating_add(file.sha256.capacity())
+        .saturating_add(object_vec_bytes(&file.chunks, file.chunks.capacity()))
+}
+
+fn lexical_pack_heap_bytes(pack: &super::LexicalCheckpointPack) -> usize {
+    let files_bytes = pack.files.iter().fold(
+        pack.files
+            .capacity()
+            .saturating_mul(size_of::<super::FileRef>()),
+        |acc, file| acc.saturating_add(file_ref_heap_bytes(file)),
+    );
+    files_bytes
+        .saturating_add(object_ref_heap_bytes(&pack.members))
+        .saturating_add(object_vec_bytes(
+            &pack.members_extra_chunks,
+            pack.members_extra_chunks.capacity(),
+        ))
+        .saturating_add(pack.members_sha256.as_ref().map_or(0, String::capacity))
+}
+
+fn record_page_ranges_bytes(ranges: &[RecordPageRange], capacity: usize) -> usize {
+    ranges.iter().fold(
+        capacity.saturating_mul(size_of::<RecordPageRange>()),
+        |acc, range| acc.saturating_add(range.key_buffer_bytes()),
+    )
+}
+
+fn cluster_heap_bytes(cluster: &s3v_index::centroid_blocks::Cluster) -> usize {
+    let hints_bytes = cluster.filter_hints.as_ref().map_or(0, |hints| {
+        hints.fields.iter().fold(
+            hints.fields.len().saturating_mul(
+                size_of::<(String, s3v_index::centroid_blocks::ClusterFieldHint)>()
+                    .saturating_add(16),
+            ),
+            |acc, (name, _)| acc.saturating_add(name.capacity()),
+        )
+    });
+    cluster
+        .center
+        .capacity()
+        .saturating_mul(size_of::<f64>())
+        .saturating_add(object_vec_bytes(&cluster.pages, cluster.pages.capacity()))
+        .saturating_add(object_vec_bytes(
+            &cluster.rerank_pages,
+            cluster.rerank_pages.capacity(),
+        ))
+        .saturating_add(
+            cluster
+                .filter_terms
+                .as_ref()
+                .map_or(0, |terms| terms.capacity().saturating_mul(size_of::<u64>())),
+        )
+        .saturating_add(hints_bytes)
+        .saturating_add(
+            cluster
+                .columnar_rerank_meta
+                .capacity()
+                .saturating_mul(size_of::<s3v_format::ColumnarRerankPageMeta>()),
+        )
+        .saturating_add(
+            cluster
+                .posting_row_offsets
+                .capacity()
+                .saturating_mul(size_of::<u32>()),
+        )
+}
+
+fn checkpoint_resident_bytes(checkpoint: &Checkpoint) -> usize {
+    let base = size_of::<Checkpoint>().saturating_add(1024);
+    let records_pages = object_vec_bytes(
+        &checkpoint.records_pages,
+        checkpoint.records_pages.capacity(),
+    );
+    let record_page_ranges = checkpoint.record_page_ranges.as_ref().map_or(0, |ranges| {
+        record_page_ranges_bytes(ranges, ranges.capacity())
+    });
+    let page_watermarks = checkpoint
+        .page_watermarks
+        .as_ref()
+        .map_or(0, |wm| wm.capacity().saturating_mul(size_of::<u64>()));
+    let record_directory = checkpoint.record_directory.as_ref().map_or(0, |dir| {
+        dir.iter().fold(
+            dir.capacity()
+                .saturating_mul(size_of::<super::tree_manifest::RecordDirChunkRef>()),
+            |acc, entry| {
+                acc.saturating_add(object_ref_heap_bytes(&entry.object))
+                    .saturating_add(entry.first_key.capacity())
+                    .saturating_add(entry.last_key.capacity())
+            },
+        )
+    });
+    let centroid_directory = checkpoint
+        .centroid_directory
+        .as_ref()
+        .map_or(0, |dir| object_vec_bytes(dir, dir.capacity()));
+    let scaled_flat = checkpoint.scaled_flat.as_ref().map_or(0, |dir| {
+        object_vec_bytes(&dir.centers, dir.centers.capacity())
+    });
+    let hierarchical_ivf = checkpoint.hierarchical_ivf.as_ref().map_or(0, |dir| {
+        object_vec_bytes(&dir.l0_centers, dir.l0_centers.capacity())
+            .saturating_add(object_vec_bytes(
+                &dir.l1_partitions,
+                dir.l1_partitions.capacity(),
+            ))
+            .saturating_add(
+                dir.l1_partition_watermarks
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+    });
+    let delta_segments = checkpoint.delta_segments.as_ref().map_or(0, |deltas| {
+        deltas.iter().fold(
+            deltas
+                .capacity()
+                .saturating_mul(size_of::<super::delta_segments::DeltaSegmentRef>()),
+            |acc, seg| {
+                acc.saturating_add(object_vec_bytes(
+                    &seg.records_pages,
+                    seg.records_pages.capacity(),
+                ))
+                .saturating_add(record_page_ranges_bytes(
+                    &seg.record_page_ranges,
+                    seg.record_page_ranges.capacity(),
+                ))
+                .saturating_add(seg.tombstones.as_ref().map_or(0, object_ref_heap_bytes))
+            },
+        )
+    });
+    let text_files = checkpoint.text_files.iter().fold(
+        checkpoint
+            .text_files
+            .capacity()
+            .saturating_mul(size_of::<super::FileRef>()),
+        |acc, file| acc.saturating_add(file_ref_heap_bytes(file)),
+    );
+    let lexical_pack = checkpoint
+        .lexical_pack
+        .as_ref()
+        .map_or(0, lexical_pack_heap_bytes);
+    let lexical_packs = checkpoint.lexical_packs.as_ref().map_or(0, |packs| {
+        packs.iter().fold(
+            packs
+                .capacity()
+                .saturating_mul(size_of::<super::tree_manifest::LexicalShardPack>()),
+            |acc, entry| acc.saturating_add(lexical_pack_heap_bytes(&entry.pack)),
+        )
+    });
+    let centroids = checkpoint.centroids.as_ref().map_or(0, |clusters| {
+        clusters.iter().fold(
+            clusters
+                .capacity()
+                .saturating_mul(size_of::<s3v_index::centroid_blocks::Cluster>()),
+            |acc, cluster| acc.saturating_add(cluster_heap_bytes(cluster)),
+        )
+    });
+    let l0_centers_cache = checkpoint.l0_centers_cache.as_ref().map_or(0, |cache| {
+        let f64_bytes = cache.iter().fold(
+            cache.capacity().saturating_mul(size_of::<Vec<f64>>()),
+            |acc, center| acc.saturating_add(center.capacity().saturating_mul(size_of::<f64>())),
+        );
+        let lazy_f32_bytes = checkpoint.hierarchical_ivf.as_ref().map_or(0, |dir| {
+            dir.l0_count
+                .saturating_mul(checkpoint.schema.dimension)
+                .saturating_mul(size_of::<f32>())
+        });
+        f64_bytes.saturating_add(lazy_f32_bytes)
+    });
+
+    base.saturating_add(records_pages)
+        .saturating_add(record_page_ranges)
+        .saturating_add(page_watermarks)
+        .saturating_add(record_directory)
+        .saturating_add(centroid_directory)
+        .saturating_add(scaled_flat)
+        .saturating_add(hierarchical_ivf)
+        .saturating_add(delta_segments)
+        .saturating_add(text_files)
+        .saturating_add(lexical_pack)
+        .saturating_add(lexical_packs)
+        .saturating_add(centroids)
+        .saturating_add(l0_centers_cache)
+}
+
+fn compute_packed_summaries(
+    checkpoint: &Checkpoint,
+) -> (Option<PageFilter>, Option<(usize, u64, u64)>) {
+    if !checkpoint.packed() {
+        return (None, None);
+    }
+    let Some(ranges) = checkpoint.record_page_ranges.as_ref() else {
+        return (None, None);
+    };
+    if ranges.len() != checkpoint.records_pages.len() {
+        return (None, None);
+    }
+    let mut aggregate = PageFilter::default();
+    let mut total_object_bytes = 0u64;
+    let mut total_plaintext_bytes = 0u64;
+    for (object, range) in checkpoint.records_pages.iter().zip(ranges) {
+        let Some(bits) = range.filter_bits() else {
+            return (None, None);
+        };
+        aggregate.union_assign(bits);
+        total_object_bytes = total_object_bytes.saturating_add(object.bytes);
+        total_plaintext_bytes = total_plaintext_bytes.saturating_add(range.plaintext_bytes());
+    }
+    (
+        Some(aggregate),
+        Some((
+            checkpoint.records_pages.len(),
+            total_object_bytes,
+            total_plaintext_bytes,
+        )),
+    )
+}
 
 impl RootCheckpointView {
     fn new(checkpoint: Checkpoint) -> Self {
-        Self(checkpoint, std::sync::OnceLock::new())
+        let (aggregate_page_filter, packed_totals) = compute_packed_summaries(&checkpoint);
+        let resident_bytes = checkpoint_resident_bytes(&checkpoint);
+        Self {
+            checkpoint,
+            l0_centers_f32: std::sync::OnceLock::new(),
+            aggregate_page_filter,
+            packed_totals,
+            resident_bytes,
+        }
     }
 
     fn needs_coordinates(&self) -> bool {
-        if self.0.centroid_directory.is_some() && self.0.centroids.is_none() {
+        if self.checkpoint.centroid_directory.is_some() && self.checkpoint.centroids.is_none() {
             return true;
         }
-        if self.0.hierarchical_ivf.is_some() {
-            return self.0.l0_centers_cache.is_none();
+        if self.checkpoint.hierarchical_ivf.is_some() {
+            return self.checkpoint.l0_centers_cache.is_none();
         }
-        self.0.scaled_flat.is_some()
+        self.checkpoint.scaled_flat.is_some()
             && self
-                .0
+                .checkpoint
                 .centroids
                 .as_deref()
                 .and_then(|clusters| clusters.first())
@@ -268,24 +513,54 @@ macro_rules! impl_protected_view {
         #[async_trait::async_trait]
         impl ProtectedCheckpointView for $owner {
             fn packed(&self) -> bool {
-                self.0.packed()
+                self.checkpoint.packed()
             }
 
             fn page_count(&self) -> usize {
-                self.0.records_pages.len()
+                self.checkpoint.records_pages.len()
             }
 
             fn page_may_match(&self, ordinal: usize, filter: &Filter) -> bool {
-                self.0.record_page_ranges.as_ref().expect("packed ranges")[ordinal]
+                self.checkpoint
+                    .record_page_ranges
+                    .as_ref()
+                    .expect("packed ranges")[ordinal]
                     .may_match(filter)
             }
 
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                self.aggregate_page_filter.as_ref()
+            }
+
+            fn packed_totals(&self) -> Option<(usize, u64, u64)> {
+                self.packed_totals
+            }
+
+            fn page_filter_bits(&self, ordinal: usize) -> Option<&PageFilter> {
+                self.checkpoint
+                    .record_page_ranges
+                    .as_ref()
+                    .and_then(|ranges| ranges.get(ordinal))
+                    .and_then(|range| range.filter_bits())
+            }
+
+            fn resident_bytes_estimate(&self) -> usize {
+                self.resident_bytes
+            }
+
             fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
-                let range = &self.0.record_page_ranges.as_ref().expect("packed ranges")[ordinal];
-                let watermark =
-                    self.0.page_watermarks.as_ref().expect("packed watermarks")[ordinal];
+                let range = &self
+                    .checkpoint
+                    .record_page_ranges
+                    .as_ref()
+                    .expect("packed ranges")[ordinal];
+                let watermark = self
+                    .checkpoint
+                    .page_watermarks
+                    .as_ref()
+                    .expect("packed watermarks")[ordinal];
                 CanonicalPageIdentity {
-                    object: &self.0.records_pages[ordinal],
+                    object: &self.checkpoint.records_pages[ordinal],
                     watermark,
                     first: range.first(),
                     last: range.last(),
@@ -298,11 +573,11 @@ macro_rules! impl_protected_view {
                 if self.needs_coordinates() {
                     return None;
                 }
-                self.0.centroids.as_deref()
+                self.checkpoint.centroids.as_deref()
             }
 
             fn posting_metadata(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
-                self.0.centroids.as_deref()
+                self.checkpoint.centroids.as_deref()
             }
 
             async fn with_centroid_coordinates(
@@ -313,7 +588,7 @@ macro_rules! impl_protected_view {
                     return Ok(None);
                 }
                 let store = QueryStore::new(store);
-                let mut checkpoint = self.0.clone();
+                let mut checkpoint = self.checkpoint.clone();
                 if checkpoint.centroid_directory.is_some() && checkpoint.centroids.is_none() {
                     super::tree_manifest::hydrate_checkpoint(&store, &mut checkpoint)
                         .await
@@ -342,19 +617,19 @@ macro_rules! impl_protected_view {
             }
 
             fn external_centroid_bytes(&self) -> usize {
-                if self.0.hierarchical_ivf.is_some() {
+                if self.checkpoint.hierarchical_ivf.is_some() {
                     return self
-                        .0
+                        .checkpoint
                         .l0_centers_cache
                         .iter()
                         .flatten()
                         .map(|center| center.capacity() * size_of::<f64>())
                         .sum();
                 }
-                if self.0.scaled_flat.is_none() {
+                if self.checkpoint.scaled_flat.is_none() {
                     return 0;
                 }
-                self.0
+                self.checkpoint
                     .centroids
                     .iter()
                     .flatten()
@@ -363,22 +638,22 @@ macro_rules! impl_protected_view {
             }
 
             fn scaled_flat(&self) -> bool {
-                self.0.scaled_flat.is_some()
+                self.checkpoint.scaled_flat.is_some()
             }
 
             fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
-                self.0.l0_centers_cache.as_deref()
+                self.checkpoint.l0_centers_cache.as_deref()
             }
 
             fn hierarchical_l0_centers_f32(&self) -> Option<&s3v_index::FlatCentersF32> {
-                let rows = self.0.l0_centers_cache.as_deref()?;
-                self.1
+                let rows = self.checkpoint.l0_centers_cache.as_deref()?;
+                self.l0_centers_f32
                     .get_or_init(|| s3v_index::FlatCentersF32::from_f64_rows(rows))
                     .as_ref()
             }
 
             fn hierarchical_l0_count(&self) -> usize {
-                self.0
+                self.checkpoint
                     .hierarchical_ivf
                     .as_ref()
                     .map_or(0, |directory| directory.l0_count)
@@ -389,18 +664,23 @@ macro_rules! impl_protected_view {
                 store: SnapshotReadRef<'_>,
                 l0: usize,
             ) -> QueryResult<Arc<s3v_query::snapshot::HierarchicalL1Partition>> {
-                let directory = self.0.hierarchical_ivf.as_ref().ok_or_else(|| {
+                let directory = self.checkpoint.hierarchical_ivf.as_ref().ok_or_else(|| {
                     QueryError::backend(corrupt("checkpoint lacks hierarchical L1 partitions"))
                 })?;
                 let store = QueryStore::new(store);
-                super::hierarchical_ivf::load_l1_partition(&store, &self.0.schema, directory, l0)
-                    .await
-                    .map(Arc::new)
-                    .map_err(QueryError::backend)
+                super::hierarchical_ivf::load_l1_partition(
+                    &store,
+                    &self.checkpoint.schema,
+                    directory,
+                    l0,
+                )
+                .await
+                .map(Arc::new)
+                .map_err(QueryError::backend)
             }
 
             fn has_delta_overlay(&self) -> bool {
-                self.0
+                self.checkpoint
                     .delta_segments
                     .as_deref()
                     .is_some_and(|deltas| !deltas.is_empty())
@@ -410,14 +690,14 @@ macro_rules! impl_protected_view {
                 &self,
                 store: SnapshotReadRef<'_>,
             ) -> QueryResult<(BTreeSet<String>, Records)> {
-                let Some(deltas) = self.0.delta_segments.as_deref() else {
+                let Some(deltas) = self.checkpoint.delta_segments.as_deref() else {
                     return Ok((BTreeSet::new(), std::collections::BTreeMap::new()));
                 };
                 let store = QueryStore::new(store);
                 super::delta_segments::load_delta_overlay(
                     &store,
-                    &self.0.index,
-                    &self.0.schema,
+                    &self.checkpoint.index,
+                    &self.checkpoint.schema,
                     deltas,
                 )
                 .await
@@ -429,14 +709,14 @@ macro_rules! impl_protected_view {
                 store: SnapshotReadRef<'_>,
                 keys: &BTreeSet<&str>,
             ) -> QueryResult<(BTreeSet<String>, Records)> {
-                let Some(deltas) = self.0.delta_segments.as_deref() else {
+                let Some(deltas) = self.checkpoint.delta_segments.as_deref() else {
                     return Ok((BTreeSet::new(), std::collections::BTreeMap::new()));
                 };
                 let store = QueryStore::new(store);
                 super::delta_segments::load_delta_overlay_for_keys(
                     &store,
-                    &self.0.index,
-                    &self.0.schema,
+                    &self.checkpoint.index,
+                    &self.checkpoint.schema,
                     deltas,
                     keys,
                 )
@@ -445,7 +725,7 @@ macro_rules! impl_protected_view {
             }
 
             fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
-                self.0.compact_encoding()
+                self.checkpoint.compact_encoding()
             }
 
             async fn read_page(
@@ -454,7 +734,7 @@ macro_rules! impl_protected_view {
                 ordinal: usize,
             ) -> QueryResult<Records> {
                 let store = QueryStore::new(store);
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 let (records, _) = read_record_pages(
                     &store,
                     &checkpoint.index,
@@ -474,7 +754,7 @@ macro_rules! impl_protected_view {
                 ordinal: usize,
                 keys: &BTreeSet<&str>,
             ) -> QueryResult<Records> {
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 let Some(reference) = checkpoint.records_pages.get(ordinal) else {
                     return Err(QueryError::backend(corrupt(
                         "record page ordinal out of bounds",
@@ -547,9 +827,9 @@ macro_rules! impl_protected_view {
                 store: SnapshotReadRef<'_>,
                 reference: &ObjectRef,
             ) -> QueryResult<CentroidPageData> {
-                require_centroid_reference(&self.0, reference, false)?;
+                require_centroid_reference(&self.checkpoint, reference, false)?;
                 let store = QueryStore::new(store);
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 let page = read_centroid_page(
                     &store,
                     &checkpoint.index,
@@ -571,9 +851,9 @@ macro_rules! impl_protected_view {
                 reference: &ObjectRef,
                 budget: &SharedDecodedCentroidPageBudget,
             ) -> QueryResult<CentroidPageData> {
-                require_centroid_reference(&self.0, reference, false)?;
+                require_centroid_reference(&self.checkpoint, reference, false)?;
                 let store = QueryStore::new(store);
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 let page = read_centroid_page_with_budget(
                     &store,
                     &checkpoint.index,
@@ -599,9 +879,9 @@ macro_rules! impl_protected_view {
                 store: SnapshotReadRef<'_>,
                 reference: &ObjectRef,
             ) -> QueryResult<Vec<VersionedDocument>> {
-                require_centroid_reference(&self.0, reference, true)?;
+                require_centroid_reference(&self.checkpoint, reference, true)?;
                 let store = QueryStore::new(store);
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 read_rerank_page(
                     &store,
                     &checkpoint.index,
@@ -620,7 +900,7 @@ macro_rules! impl_protected_view {
                 workspace: &SharedCompactWorkspaceBudget,
             ) -> QueryResult<CompactPageRecords> {
                 let store = QueryStore::new(store);
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 let (records, _, reservation) = read_record_pages_with_workspace(
                     &store,
                     &checkpoint.index,
@@ -645,13 +925,13 @@ macro_rules! impl_protected_view {
                 reference: &ObjectRef,
                 workspace: &SharedCompactWorkspaceBudget,
             ) -> QueryResult<CompactPageRecords> {
-                require_centroid_reference(&self.0, reference, true)?;
+                require_centroid_reference(&self.checkpoint, reference, true)?;
                 let store = QueryStore::new(store);
                 read_rerank_page_with_workspace(
                     &store,
-                    &self.0.index,
-                    &self.0.schema,
-                    self.0.centroid_page_watermark(reference),
+                    &self.checkpoint.index,
+                    &self.checkpoint.schema,
+                    self.checkpoint.centroid_page_watermark(reference),
                     reference,
                     workspace,
                 )
@@ -666,14 +946,14 @@ macro_rules! impl_protected_view {
                 request: s3v_query::snapshot::SelectedRerankRequest<'_>,
                 workspace: &SharedCompactWorkspaceBudget,
             ) -> QueryResult<CompactPageRecords> {
-                require_centroid_reference(&self.0, reference, true)?;
+                require_centroid_reference(&self.checkpoint, reference, true)?;
                 let store = QueryStore::new(store);
                 let prefer_columnar = self.rerank_page_prefers_selective(reference);
                 read_rerank_page_selected_with_workspace(
                     &store,
-                    &self.0.index,
-                    &self.0.schema,
-                    self.0.centroid_page_watermark(reference),
+                    &self.checkpoint.index,
+                    &self.checkpoint.schema,
+                    self.checkpoint.centroid_page_watermark(reference),
                     reference,
                     prefer_columnar,
                     request,
@@ -684,7 +964,7 @@ macro_rules! impl_protected_view {
             }
 
             fn rerank_page_prefers_selective(&self, reference: &ObjectRef) -> bool {
-                self.0
+                self.checkpoint
                     .hierarchical_ivf
                     .as_ref()
                     .is_some_and(|dir| dir.columnar_rerank.is_some() && dir.local_rerank)
@@ -698,7 +978,7 @@ macro_rules! impl_protected_view {
                 reference: &ObjectRef,
                 encoding: s3v_index::Encoding,
             ) -> QueryResult<Arc<dyn ProtectedCandidateBatch>> {
-                let checkpoint = &self.0;
+                let checkpoint = &self.checkpoint;
                 require_centroid_reference(checkpoint, reference, false)?;
                 if checkpoint.compact_encoding() != Some(encoding) {
                     return Err(QueryError::backend(corrupt("candidate encoding mismatch")));
@@ -728,6 +1008,7 @@ macro_rules! impl_protected_view {
                     bundled,
                     colocated_rerank,
                     decoded: std::sync::OnceLock::new(),
+                    decode_lock: parking_lot::Mutex::new(()),
                 }))
             }
         }
@@ -838,6 +1119,7 @@ struct RootCandidateBatch {
     bundled: bool,
     colocated_rerank: Option<Bytes>,
     decoded: std::sync::OnceLock<Vec<(usize, s3v_index::compact_candidates::OwnedPage)>>,
+    decode_lock: parking_lot::Mutex<()>,
 }
 
 impl RootCandidateBatch {
@@ -845,6 +1127,10 @@ impl RootCandidateBatch {
         // This synchronous entry point runs under the query's existing CPU permit.
         // Cache decoded & validated OwnedPages after the first load while keeping malformed
         // compact frames deferred to scoring, preserving the bundle-only framing error boundary.
+        if let Some(cached) = self.decoded.get() {
+            return Ok(Ok(cached.as_slice()));
+        }
+        let _guard = self.decode_lock.lock();
         if let Some(cached) = self.decoded.get() {
             return Ok(Ok(cached.as_slice()));
         }
@@ -1363,7 +1649,7 @@ mod tests {
                     &id,
                     &schema,
                     2,
-                    &view.0,
+                    &view.checkpoint,
                     RecordSelection::Ordinal(0),
                     Some(&workspace),
                     true,
@@ -1393,16 +1679,16 @@ mod tests {
                 let mut invalid_legacy = legacy.clone();
                 invalid_legacy[sequence_start] = b'3';
                 assert_eq!(legacy.len(), invalid_legacy.len());
-                view.0.records_pages[0] =
+                view.checkpoint.records_pages[0] =
                     blobs.put(&legacy_key, invalid_legacy.into()).await.unwrap();
-                view.0.record_page_ranges.as_mut().unwrap()[0]
+                view.checkpoint.record_page_ranges.as_mut().unwrap()[0]
                     .set_plaintext_bytes(legacy.len() as u64);
                 let result = read_record_pages_with_workspace(
                     &blobs,
                     &id,
                     &schema,
                     2,
-                    &view.0,
+                    &view.checkpoint,
                     RecordSelection::Ordinal(0),
                     Some(&workspace),
                     true,
@@ -1562,7 +1848,7 @@ mod tests {
             posting_row_offsets: Vec::new(),
         };
         let mut view = RootCheckpointView::new(base);
-        view.0.centroids = Some(vec![cluster(vec![reference.clone()])]);
+        view.checkpoint.centroids = Some(vec![cluster(vec![reference.clone()])]);
 
         let (metrics, budget) = decoded_centroid_test_budget(8192, shared_owner);
         let page = view
@@ -1699,6 +1985,7 @@ mod tests {
             bundled: false,
             colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
         };
         let frames = unbundled.frames(41).unwrap();
         assert_eq!(frames.len(), 1);
@@ -1712,6 +1999,7 @@ mod tests {
             bundled: true,
             colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
         };
         let Err(error) = bundled.frames(0) else {
             panic!("malformed bundle must fail during synchronous frame decoding");
@@ -1953,6 +2241,7 @@ mod tests {
             bundled: true,
             colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
         };
         assert!(bundled.frame_for_member(0).unwrap().is_some());
         assert!(bundled.frame_for_member(1).unwrap().is_some());
@@ -1966,6 +2255,7 @@ mod tests {
             bundled: false,
             colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
         };
         assert!(unbundled.frame_for_member(7).unwrap().is_some());
         assert_eq!(unbundled.frames(7).unwrap().len(), 1);
@@ -2009,6 +2299,7 @@ mod tests {
                 bundled: false,
                 colocated_rerank: Some(Bytes::from(vec![0u8; 256])),
                 decoded: std::sync::OnceLock::new(),
+                decode_lock: parking_lot::Mutex::new(()),
             };
             let pre_estimate = batch.resident_bytes_estimate();
             assert_eq!(batch.frames(0).unwrap().len(), 1);
@@ -2071,6 +2362,7 @@ mod tests {
             bundled: true,
             colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
         };
         let pre_bundled = bundled.resident_bytes_estimate();
         assert_eq!(bundled.frames(0).unwrap().len(), 2);
@@ -2079,5 +2371,285 @@ mod tests {
             pre_bundled >= actual_bundled,
             "bundled pre-decode estimate {pre_bundled} must cover actual {actual_bundled}"
         );
+    }
+
+    #[tokio::test]
+    async fn root_checkpoint_view_precomputes_packed_summaries_and_resident_bytes() {
+        let blobs = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "precomputed-view".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let mut records = BTreeMap::new();
+        // Create enough records across multiple packed pages with distinct metadata.
+        for i in 0..80u64 {
+            let key = format!("key-{i:04}");
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: i + 1,
+                    document: Document {
+                        key,
+                        vector: vec![i as f32, (i % 7) as f32],
+                        metadata: BTreeMap::from([
+                            (
+                                "tier".into(),
+                                serde_json::json!(if i < 40 { "gold" } else { "silver" }),
+                            ),
+                            ("idx".into(), serde_json::json!(i)),
+                        ]),
+                        text: None,
+                    },
+                },
+            );
+        }
+        let object = save_vector_checkpoint(
+            &blobs,
+            &id,
+            &Snapshot {
+                wal_floor: 0,
+                schema: schema.clone(),
+                cursor: 80,
+                wal: vec![],
+                manifest: None,
+                slot_cut: None,
+            },
+            &BTreeSet::new(),
+            records.clone(),
+            &crate::checkpoint::BuildPageBudget::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut checkpoint = read_manifest(&blobs, &id, &schema, 80, &object)
+            .await
+            .unwrap();
+        // Force at least two pages by cloning/adjusting if encoded into 1, or verify with real pages.
+        let base_view = RootCheckpointView::new(checkpoint.clone());
+        assert!(base_view.packed());
+        let expected_obj_bytes: u64 = checkpoint.records_pages.iter().map(|o| o.bytes).sum();
+        let expected_plain_bytes: u64 = checkpoint
+            .record_page_ranges
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(RecordPageRange::plaintext_bytes)
+            .sum();
+        assert_eq!(
+            base_view.packed_totals(),
+            Some((
+                checkpoint.records_pages.len(),
+                expected_obj_bytes,
+                expected_plain_bytes
+            ))
+        );
+        let mut expected_agg = PageFilter::default();
+        for ordinal in 0..checkpoint.records_pages.len() {
+            let bits = base_view
+                .page_filter_bits(ordinal)
+                .expect("packed page has filter_bits");
+            expected_agg.union_assign(bits);
+        }
+        assert_eq!(base_view.aggregate_page_filter(), Some(&expected_agg));
+        assert!(
+            base_view
+                .page_filter_bits(checkpoint.records_pages.len())
+                .is_none()
+        );
+        assert!(base_view.resident_bytes_estimate() > size_of::<Checkpoint>() + 1024);
+
+        // Resident bytes grow proportionally when hydrated pages and centroids are added.
+        let mut expanded = checkpoint.clone();
+        let page0 = expanded.records_pages[0].clone();
+        let range0 = expanded.record_page_ranges.as_ref().unwrap()[0].clone();
+        for _ in 0..16 {
+            expanded.records_pages.push(page0.clone());
+            expanded
+                .record_page_ranges
+                .as_mut()
+                .unwrap()
+                .push(range0.clone());
+            expanded.page_watermarks.as_mut().unwrap().push(80);
+        }
+        expanded.centroids = Some(
+            (0..8)
+                .map(|i| s3v_index::centroid_blocks::Cluster {
+                    center: vec![i as f64; 32],
+                    pages: vec![page0.clone()],
+                    encoding: Some(s3v_index::Encoding::Int8),
+                    rerank_pages: Vec::new(),
+                    filter_terms: Some(vec![1, 2, 3, 4]),
+                    filter_hints: None,
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: vec![0],
+                })
+                .collect(),
+        );
+        let expanded_view = RootCheckpointView::new(expanded);
+        assert!(
+            expanded_view.resident_bytes_estimate() > base_view.resident_bytes_estimate() + 2048
+        );
+
+        // Missing filter_bits on any page makes both aggregate_page_filter and packed_totals None.
+        let mut partial = checkpoint.clone();
+        let ranges = partial.record_page_ranges.as_mut().unwrap();
+        let second = ranges[0].clone();
+        partial.records_pages.push(partial.records_pages[0].clone());
+        ranges.push(second);
+        partial.page_watermarks.as_mut().unwrap().push(80);
+        partial.record_page_ranges.as_mut().unwrap()[0].set_filter_bits(None);
+        let partial_view = RootCheckpointView::new(partial);
+        assert!(partial_view.aggregate_page_filter().is_none());
+        assert!(partial_view.packed_totals().is_none());
+        assert!(partial_view.page_filter_bits(0).is_none());
+        assert!(partial_view.page_filter_bits(1).is_some());
+
+        // Zero-page packed checkpoint yields empty PageFilter and zero totals.
+        checkpoint.records_pages.clear();
+        checkpoint.record_page_ranges.as_mut().unwrap().clear();
+        checkpoint.page_watermarks.as_mut().unwrap().clear();
+        let empty_packed_view = RootCheckpointView::new(checkpoint);
+        let empty_pf = PageFilter::default();
+        assert_eq!(empty_packed_view.aggregate_page_filter(), Some(&empty_pf));
+        assert_eq!(empty_packed_view.packed_totals(), Some((0, 0, 0)));
+
+        // Non-packed checkpoint yields None for packed summaries.
+        let legacy_id = IndexId {
+            tenant: "synthetic".into(),
+            index: "legacy-precomputed".into(),
+        };
+        let archive = TextArchive {
+            format_version: crate::model::FORMAT_VERSION,
+            files: vec![],
+        };
+        let legacy_obj = save_checkpoint(&blobs, &legacy_id, &schema, 80, &records, &archive)
+            .await
+            .unwrap();
+        let legacy_ckpt = read_manifest(&blobs, &legacy_id, &schema, 80, &legacy_obj)
+            .await
+            .unwrap();
+        let legacy_view = RootCheckpointView::new(legacy_ckpt);
+        assert!(!legacy_view.packed());
+        assert!(legacy_view.aggregate_page_filter().is_none());
+        assert!(legacy_view.packed_totals().is_none());
+        assert!(legacy_view.page_filter_bits(0).is_none());
+        assert!(legacy_view.resident_bytes_estimate() > size_of::<Checkpoint>() + 1024);
+    }
+
+    #[test]
+    fn candidate_batch_concurrent_decoded_frames_single_flight() {
+        let doc = |key: &str, seq: u64, vector: Vec<f32>| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector,
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let r0 = doc("a", 1, vec![1.0, 0.0]);
+        let r1 = doc("b", 2, vec![0.0, 1.0]);
+        let f0 = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::Int8,
+            Metric::Euclidean,
+            &[1.0, 0.0],
+            2,
+            [(0u32, &r0)],
+        )
+        .unwrap();
+        let f1 = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::Int8,
+            Metric::Euclidean,
+            &[0.0, 1.0],
+            2,
+            [(1u32, &r1)],
+        )
+        .unwrap();
+        let mut clusters = vec![
+            s3v_index::centroid_blocks::PlannedCluster {
+                center: vec![1.0, 0.0],
+                pages: vec![f0],
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            },
+            s3v_index::centroid_blocks::PlannedCluster {
+                center: vec![0.0, 1.0],
+                pages: vec![f1],
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            },
+        ];
+        let bundles = crate::checkpoint::candidate_bundles::pack(
+            &mut clusters,
+            crate::checkpoint::BundleProfile::Standard,
+        );
+        let (bundled_payload, _) = bundles.into_iter().next().unwrap().into_parts();
+
+        let batch = Arc::new(RootCandidateBatch {
+            payload: bundled_payload,
+            encoding: s3v_index::Encoding::Int8,
+            dimension: 2,
+            bundled: true,
+            colocated_rerank: None,
+            decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
+        });
+
+        let threads = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let batch = Arc::clone(&batch);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let frames = batch.frames(0).unwrap();
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0].0, 0);
+                assert_eq!(frames[1].0, 1);
+                let single = batch.frame_for_member(tid % 2).unwrap();
+                assert!(single.is_some());
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let cached = batch.decoded.get().expect("OnceLock populated");
+        assert_eq!(cached.len(), 2);
+
+        // Malformed compact frames remain non-sticky under concurrent calls.
+        let malformed = Arc::new(RootCandidateBatch {
+            payload: Bytes::from_static(b"not-a-valid-compact-frame"),
+            encoding: s3v_index::Encoding::Int8,
+            dimension: 2,
+            bundled: false,
+            colocated_rerank: None,
+            decoded: std::sync::OnceLock::new(),
+            decode_lock: parking_lot::Mutex::new(()),
+        });
+        let barrier2 = Arc::new(std::sync::Barrier::new(4));
+        let mut bad_handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let malformed = Arc::clone(&malformed);
+            let barrier2 = Arc::clone(&barrier2);
+            bad_handles.push(std::thread::spawn(move || {
+                barrier2.wait();
+                let result = malformed.decoded_frames(3).unwrap();
+                assert!(result.is_err());
+            }));
+        }
+        for handle in bad_handles {
+            handle.join().unwrap();
+        }
+        assert!(malformed.decoded.get().is_none());
     }
 }

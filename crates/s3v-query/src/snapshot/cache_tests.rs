@@ -1104,7 +1104,7 @@ mod wal_batch_lifetime {
         struct Refused;
         #[async_trait::async_trait]
         impl SnapshotRead for Refused {
-            async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
                 Err(Error::Capacity("storage pending operation limit".into()))
             }
         }
@@ -2132,14 +2132,24 @@ fn rerank_records_charge_accounts_decoded_ram_without_encoded_double_count() {
             text: Some("hello".into()),
         },
     };
-    let expected_doc_bytes = "doc-0001".len()
-        + 768 * std::mem::size_of::<f32>()
-        + ("tag".len() + crate::snapshot::json_value_charge(&serde_json::json!("alpha")))
-        + "hello".len();
     let page = CachedRerankPage::from_sorted_vec(vec![doc]);
-    assert_eq!(
-        crate::snapshot::compact_search::rerank_records_charge(&page),
-        (expected_doc_bytes + 64).max(1024)
+    let stored = &page.0[0].document;
+    let tag_key_cap = stored.metadata.keys().next().unwrap().capacity();
+    let expected = page.0.capacity() * std::mem::size_of::<Arc<VersionedDocument>>()
+        + 128
+        + stored.key.capacity()
+        + stored.vector.capacity() * std::mem::size_of::<f32>()
+        + (640
+            + 32
+            + tag_key_cap
+            + 2 * crate::snapshot::json_value_charge(&serde_json::json!("alpha")))
+        + stored.text.as_ref().map_or(0, String::capacity)
+        + page.meta_bytes();
+    let charge = crate::snapshot::compact_search::rerank_records_charge(&page);
+    assert_eq!(charge, expected.max(1024));
+    assert!(
+        charge > 768 * std::mem::size_of::<f32>() + 640 + 128,
+        "must include Arc and BTreeMap node overhead"
     );
 }
 
@@ -2405,7 +2415,7 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
     assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
     assert_eq!(cache.compact_rerank_pages.budget, budget * 3 / 4);
     assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 2);
-    assert_eq!(cache.centroid_directories.budget, budget / 4);
+    assert_eq!(cache.centroid_directories.budget, budget / 2);
     assert_eq!(cache.delta_overlays.budget, budget / 4);
     assert!(
         cache.compact_candidates.budget <= budget
@@ -5022,4 +5032,191 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
         fresh.centroid_directories.bytes() + fresh.hierarchical_l1_partitions.bytes() < 24 * 1024,
         "Metadata tier must trim cleanly once Bulk ring is exhausted"
     );
+}
+
+#[test]
+fn columnar_rerank_index_cache_duplicate_put_preserves_charge_and_pool() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let budget = 256 * 1024;
+    let cache = SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_entry = |key_prefix: &str| {
+        Arc::new(crate::snapshot::cache::CachedColumnarRerankIndex {
+            header: s3v_format::ColumnarRerankHeader {
+                index: IndexId {
+                    tenant: "t".into(),
+                    index: "idx".into(),
+                },
+                schema: schema.clone(),
+                cursor: 1,
+                precision: s3v_format::VectorStoragePrecision::F32,
+                row_count: 2,
+                total_bytes: 128,
+                key_offsets_offset: 0,
+                key_offsets_len: 8,
+                sorted_keys_offset: 8,
+                sorted_keys_len: 8,
+                sequences_offset: 16,
+                sequences_len: 16,
+                vectors_offset: 32,
+                vectors_len: 64,
+                metadata_offsets_offset: 96,
+                metadata_offsets_len: 8,
+                metadata_blob_offset: 104,
+                metadata_blob_len: 24,
+            },
+            keys: vec![format!("{key_prefix}-0"), format!("{key_prefix}-1")],
+            sequences: vec![1, 2],
+        })
+    };
+
+    let sha = "a".repeat(64);
+    let first = make_entry("first");
+    cache
+        .columnar_rerank_indexes()
+        .put(sha.clone(), Arc::clone(&first));
+    let initial_stats = cache.stats();
+    assert!(initial_stats.columnar_rerank_bytes > 0);
+    assert_eq!(
+        initial_stats.total_bytes,
+        initial_stats.columnar_rerank_bytes
+    );
+
+    let different_cap = make_entry("much-longer-duplicate-key-prefix");
+    cache
+        .columnar_rerank_indexes()
+        .put(sha.clone(), different_cap);
+    let after_stats = cache.stats();
+    assert_eq!(
+        after_stats.columnar_rerank_bytes, initial_stats.columnar_rerank_bytes,
+        "duplicate put must not drift columnar cache bytes"
+    );
+    assert_eq!(
+        after_stats.total_bytes, initial_stats.total_bytes,
+        "duplicate put must not drift pool bytes"
+    );
+    let got = cache.columnar_rerank_indexes().get(&sha).unwrap();
+    assert!(Arc::ptr_eq(&got, &first));
+}
+
+#[test]
+fn snapshot_cache_stats_and_reporter_match_subcache_bytes() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let budget = 256 * 1024;
+    let cache = SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let reporter = cache.stats_reporter();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t".into(),
+            index: "idx".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "checkpoints/0/manifest".into(),
+                sha256: "b".repeat(64),
+                bytes: 256,
+            },
+        },
+    );
+    let page_key = CheckpointPageKey {
+        checkpoint: ckpt.clone(),
+        object: ObjectRef {
+            key: "checkpoints/0/cand".into(),
+            sha256: "c".repeat(64),
+            bytes: 512,
+        },
+    };
+    cache.compact_candidates.remember(
+        page_key,
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        4096,
+    );
+    cache.centroid_directories.remember(
+        ckpt,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: ObjectRef {
+                key: "checkpoints/0/p0".into(),
+                sha256: "d".repeat(64),
+                bytes: 128,
+            },
+        }),
+        2048,
+    );
+
+    let stats = reporter();
+    assert_eq!(stats, cache.stats());
+    assert_eq!(stats.budget_bytes, budget);
+    assert_eq!(stats.compact_candidates_bytes, 4096);
+    assert_eq!(stats.centroid_directories_bytes, 2048);
+    assert_eq!(stats.total_bytes, 6144);
+}
+
+#[tokio::test]
+async fn packed_manifest_reuses_cached_centroid_directory_without_duplicating_pool_bytes() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let mut cache = SnapshotCache::new(256 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    cache.share_checkpoint_loads(false);
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let obj = ObjectRef {
+        key: "checkpoints/0/manifest".into(),
+        sha256: "e".repeat(64),
+        bytes: 256,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t".into(),
+            index: "idx".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: obj.clone(),
+        },
+    );
+    cache.centroid_directories.remember(
+        ckpt.clone(),
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj,
+        }),
+        4096,
+    );
+    struct PanicStore;
+    #[async_trait::async_trait]
+    impl super::SnapshotRead for PanicStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            panic!("packed_manifest must reuse cached centroid_directories without S3 read");
+        }
+    }
+    let manifest = cache.packed_manifest(&PanicStore, ckpt).await.unwrap();
+    assert!(manifest.is_some());
+    assert_eq!(cache.stats().packed_manifests_bytes, 0);
+    assert_eq!(cache.resident_bytes(), 4096);
 }

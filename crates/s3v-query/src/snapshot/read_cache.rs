@@ -185,7 +185,14 @@ impl EvictLock {
     }
 }
 
-type PoolTrimmer = Box<dyn Fn() -> usize + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrimOutcome {
+    Freed(usize),
+    Busy,
+    Empty,
+}
+
+pub(super) type PoolTrimmer = Box<dyn Fn(usize) -> TrimOutcome + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PoolEvictionTier {
@@ -265,22 +272,44 @@ impl SharedSnapshotBytePool {
         cursor: &AtomicUsize,
         charge: usize,
     ) -> bool {
+        const MAX_BUSY_RETRIES: usize = 4;
         let trimmers = ring.read();
         let len = trimmers.len();
         if len == 0 {
             return self.has_room(charge);
         }
+        let mut busy_retries = 0usize;
         while !self.has_room(charge) {
             let start = cursor.fetch_add(1, Relaxed) % len;
-            let mut freed_in_pass = 0usize;
+            let mut saw_freed = 0usize;
+            let mut saw_busy = false;
             for offset in 0..len {
                 let idx = (start + offset) % len;
-                freed_in_pass = freed_in_pass.saturating_add(trimmers[idx]());
+                let deficit = self
+                    .used_bytes
+                    .load(Acquire)
+                    .saturating_add(charge)
+                    .saturating_sub(self.limit)
+                    .max(1);
+                match trimmers[idx](deficit) {
+                    TrimOutcome::Freed(freed) => {
+                        saw_freed = saw_freed.saturating_add(freed);
+                    }
+                    TrimOutcome::Busy => {
+                        saw_busy = true;
+                    }
+                    TrimOutcome::Empty => {}
+                }
                 if self.has_room(charge) {
                     return true;
                 }
             }
-            if freed_in_pass == 0 {
+            if saw_freed > 0 {
+                busy_retries = 0;
+            } else if saw_busy && busy_retries < MAX_BUSY_RETRIES {
+                busy_retries += 1;
+                std::thread::yield_now();
+            } else {
                 break;
             }
         }
@@ -1311,7 +1340,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let pool_w = Arc::downgrade(&pool);
         pool.register_trimmer(
             tier,
-            Box::new(move || {
+            Box::new(move |target_bytes| {
                 let (
                     Some(stripes),
                     Some(total_entries),
@@ -1330,27 +1359,32 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     pool_w.upgrade(),
                 )
                 else {
-                    return 0;
+                    return TrimOutcome::Empty;
                 };
                 if total_entries.load(Acquire) == 0 {
-                    return 0;
+                    return TrimOutcome::Empty;
                 }
                 let Some(_evict) = evict_lock.try_acquire() else {
-                    return 0;
+                    return TrimOutcome::Busy;
                 };
-                let mut evicted = Vec::with_capacity(1);
-                let freed = evict_oldest_across_stripes_from_parts(
+                let mut evicted = Vec::new();
+                let freed = evict_up_to_target_across_stripes_from_parts(
                     &stripes,
                     &total_entries,
                     &total_bytes,
                     &access_clock,
                     track_tenant.load(Acquire),
                     Some(&pool),
+                    target_bytes,
                     &mut evicted,
                 );
                 drop(_evict);
                 drop(evicted);
-                freed
+                if freed > 0 {
+                    TrimOutcome::Freed(freed)
+                } else {
+                    TrimOutcome::Empty
+                }
             }),
         );
         self.byte_pool = Some(pool);
@@ -1362,6 +1396,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
 
     pub(super) fn bytes(&self) -> usize {
         self.total_bytes.load(Acquire)
+    }
+
+    pub(super) fn total_bytes_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.total_bytes)
     }
 
     #[cfg(test)]
@@ -1639,15 +1677,38 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     fn evict_oldest_across_stripes_collecting(&self, evicted: &mut Vec<CacheEntry<K, V>>) -> bool {
-        evict_oldest_across_stripes_from_parts(
+        let before = evicted.len();
+        evict_across_stripes_from_parts(
             &self.stripes,
             &self.total_entries,
             &self.total_bytes,
             &self.access_clock,
             self.per_tenant_budget.is_some(),
             self.byte_pool.as_deref(),
+            usize::MAX,
+            1,
             evicted,
-        ) > 0
+        );
+        evicted.len() > before
+    }
+
+    fn evict_up_to_target_across_stripes_collecting(
+        &self,
+        target_bytes: usize,
+        evicted: &mut Vec<CacheEntry<K, V>>,
+    ) -> usize {
+        let before = evicted.len();
+        evict_up_to_target_across_stripes_from_parts(
+            &self.stripes,
+            &self.total_entries,
+            &self.total_bytes,
+            &self.access_clock,
+            self.per_tenant_budget.is_some(),
+            self.byte_pool.as_deref(),
+            target_bytes,
+            evicted,
+        );
+        evicted.len() - before
     }
 
     fn evict_oldest_for_tenant_across_stripes_collecting(
@@ -1702,10 +1763,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     ) -> usize {
         let mut evicted = 0usize;
         while self.total_bytes.load(Acquire) > bytes {
-            if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
+            let target_bytes = self.total_bytes.load(Acquire).saturating_sub(bytes).max(1);
+            let removed =
+                self.evict_up_to_target_across_stripes_collecting(target_bytes, evicted_entries);
+            if removed == 0 {
                 break;
             }
-            evicted += 1;
+            evicted += removed;
         }
         evicted
     }
@@ -1960,7 +2024,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if self.try_reserve_under_stripe_lock(charge, budget) {
                 break;
             }
-            if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
+            let cur_bytes = self.total_bytes.load(Acquire);
+            let removed = if cur_bytes.saturating_add(charge) > budget {
+                let target_bytes = cur_bytes
+                    .saturating_add(charge)
+                    .saturating_sub(budget)
+                    .max(1);
+                self.evict_up_to_target_across_stripes_collecting(target_bytes, evicted_entries)
+            } else {
+                usize::from(self.evict_oldest_across_stripes_collecting(evicted_entries))
+            };
+            if removed == 0 {
                 if self.byte_pool.is_some() {
                     return Err((key, value));
                 }
@@ -1971,7 +2045,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 }
                 spins = spins.saturating_add(1);
             } else {
-                evicted += 1;
+                evicted += removed;
                 spins = 0;
             }
         }
@@ -1991,44 +2065,132 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 }
 
-fn evict_oldest_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
+const EVICT_CANDIDATE_BATCH: usize = 8;
+
+#[allow(clippy::too_many_arguments)]
+fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
     stripes: &[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES],
     total_entries: &AtomicUsize,
     total_bytes: &AtomicUsize,
     access_clock: &AtomicU64,
     track_tenant: bool,
     byte_pool: Option<&SharedSnapshotBytePool>,
+    target_bytes: usize,
     evicted: &mut Vec<CacheEntry<K, V>>,
 ) -> usize {
-    let mut best: Option<((bool, u8, u64), usize)> = None;
+    evict_across_stripes_from_parts(
+        stripes,
+        total_entries,
+        total_bytes,
+        access_clock,
+        track_tenant,
+        byte_pool,
+        target_bytes,
+        usize::MAX,
+        evicted,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
+    stripes: &[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES],
+    total_entries: &AtomicUsize,
+    total_bytes: &AtomicUsize,
+    access_clock: &AtomicU64,
+    track_tenant: bool,
+    byte_pool: Option<&SharedSnapshotBytePool>,
+    target_bytes: usize,
+    max_victims: usize,
+    evicted: &mut Vec<CacheEntry<K, V>>,
+) -> usize {
+    if target_bytes == 0 || max_victims == 0 {
+        return 0;
+    }
+    let mut candidates = [(false, 0u8, 0u64, 0usize); READ_CACHE_STRIPES];
+    let mut candidate_len = 0usize;
     for (idx, stripe_lock) in stripes.iter().enumerate() {
         let stripe = stripe_lock.read();
         let has_cold = stripe.entries.has_cold();
         if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
-            let candidate = (!has_cold, tail_freq, entry.access_seq);
-            if best.is_none_or(|(best_key, _)| candidate < best_key) {
-                best = Some((candidate, idx));
+            candidates[candidate_len] = (!has_cold, tail_freq, entry.access_seq, idx);
+            candidate_len += 1;
+        }
+    }
+    if candidate_len == 0 {
+        return 0;
+    }
+    let batch_len = candidate_len.min(EVICT_CANDIDATE_BATCH).min(max_victims);
+    if batch_len == 1 {
+        if let Some(best) = candidates[..candidate_len].iter().copied().min() {
+            candidates[0] = best;
+        }
+    } else {
+        if candidate_len > batch_len {
+            candidates[..candidate_len].select_nth_unstable(batch_len - 1);
+        }
+        candidates[..batch_len].sort_unstable();
+    }
+
+    let mut freed = 0usize;
+    let mut removed = 0usize;
+    let mut active = [true; EVICT_CANDIDATE_BATCH];
+    let mut stripe_has_cold = [false; EVICT_CANDIDATE_BATCH];
+    for (slot, &(not_cold, _, _, _)) in candidates[..batch_len].iter().enumerate() {
+        stripe_has_cold[slot] = !not_cold;
+    }
+    let mut active_count = batch_len;
+    // Drain cold stripes first (only popping while a stripe still holds cold entries) before
+    // round-robining through remaining warm stripes in the batch.
+    for cold_only in [true, false] {
+        while freed < target_bytes && removed < max_victims && active_count > 0 {
+            let mut progressed = false;
+            for (slot, &(_, _, _, idx)) in candidates[..batch_len].iter().enumerate() {
+                if !active[slot] || (cold_only && !stripe_has_cold[slot]) {
+                    continue;
+                }
+                let mut skipped_warm = false;
+                let (entry, still_cold) = {
+                    let mut stripe = stripes[idx].write();
+                    if cold_only && !stripe.entries.has_cold() {
+                        skipped_warm = true;
+                        (None, false)
+                    } else {
+                        let popped = stripe.evict_oldest(track_tenant, access_clock);
+                        (popped, stripe.entries.has_cold())
+                    }
+                };
+                stripe_has_cold[slot] = still_cold;
+                if skipped_warm {
+                    continue;
+                }
+                let Some(entry) = entry else {
+                    active[slot] = false;
+                    active_count -= 1;
+                    continue;
+                };
+                progressed = true;
+                let charge = entry.charge;
+                evicted.push(entry);
+                removed += 1;
+                freed = freed.saturating_add(charge);
+                if freed >= target_bytes || removed >= max_victims {
+                    break;
+                }
+            }
+            if !progressed {
+                break;
             }
         }
     }
-    let Some((_, idx)) = best else {
-        return 0;
-    };
-    let entry = {
-        let mut stripe = stripes[idx].write();
-        stripe.evict_oldest(track_tenant, access_clock)
-    };
-    let Some(entry) = entry else {
-        return 0;
-    };
-    let charge = entry.charge;
-    evicted.push(entry);
-    total_entries.fetch_sub(1, Release);
-    total_bytes.fetch_sub(charge, Release);
-    if let Some(pool) = byte_pool {
-        pool.release(charge);
+
+    if removed > 0 {
+        total_entries.fetch_sub(removed, Release);
+        total_bytes.fetch_sub(freed, Release);
+        if let Some(pool) = byte_pool {
+            pool.release(freed);
+        }
     }
-    charge
+    freed
 }
 
 impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
@@ -2265,5 +2427,205 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
             self.record_tenant_access(&tenant, &key_arc, seq);
         }
         replaced
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn keys_in_stripe(stripe: usize, count: usize, start_from: usize) -> Vec<usize> {
+        (start_from..)
+            .filter(|k| cache_stripe_index(k) == stripe)
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn batched_stripe_eviction_orders_coldest_and_evicts_round_robin_up_to_target() {
+        let pool = SharedSnapshotBytePool::new(10_000);
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let mut cache = ReadCache::<usize, DropCounter>::with_capacity(10_000, 64);
+        cache.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        // Populate 3 distinct stripes with 2 entries each (100 bytes per entry).
+        let s0 = keys_in_stripe(0, 2, 0);
+        let s1 = keys_in_stripe(1, 2, 0);
+        let s2 = keys_in_stripe(2, 2, 0);
+        cache.remember(s0[0], DropCounter(Arc::clone(&dropped)), 100);
+        cache.remember(s0[1], DropCounter(Arc::clone(&dropped)), 100);
+        cache.remember(s1[0], DropCounter(Arc::clone(&dropped)), 100);
+        cache.remember(s1[1], DropCounter(Arc::clone(&dropped)), 100);
+        cache.remember(s2[0], DropCounter(Arc::clone(&dropped)), 100);
+        cache.remember(s2[1], DropCounter(Arc::clone(&dropped)), 100);
+
+        // Warm stripe 1 completely so it has !has_cold = true (evicted last).
+        assert!(cache.get(&s1[0]).is_some());
+        assert!(cache.get(&s1[1]).is_some());
+
+        // Target 250 bytes: should take 1 from stripe 0 (oldest cold), 1 from stripe 2 (next cold),
+        // then wrap around to take the 2nd entry from stripe 0 (300 >= 250), leaving stripe 1 intact.
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            evict_up_to_target_across_stripes_from_parts(
+                &cache.stripes,
+                &cache.total_entries,
+                &cache.total_bytes,
+                &cache.access_clock,
+                false,
+                cache.byte_pool.as_deref(),
+                250,
+                &mut evicted,
+            )
+        };
+        assert_eq!(freed, 300);
+        assert_eq!(evicted.len(), 3);
+        assert_eq!(
+            dropped.load(SeqCst),
+            0,
+            "destructors must run after lock release"
+        );
+        drop(evicted);
+        assert_eq!(dropped.load(SeqCst), 3);
+
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.bytes(), 300);
+        assert_eq!(pool.used_bytes(), 300);
+        assert!(cache.peek(&s1[0]));
+        assert!(cache.peek(&s1[1]));
+        assert!(cache.peek(&s2[1]));
+    }
+
+    #[test]
+    fn batched_stripe_eviction_caps_candidate_batch_at_eight_stripes() {
+        let mut cache = ReadCache::<usize, usize>::with_capacity(10_000, 64);
+        cache.set_per_tenant_budget(Some(10_000));
+        for stripe in 0..10 {
+            let key = keys_in_stripe(stripe, 1, 0)[0];
+            cache.remember(key, stripe, 100);
+        }
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            evict_up_to_target_across_stripes_from_parts(
+                &cache.stripes,
+                &cache.total_entries,
+                &cache.total_bytes,
+                &cache.access_clock,
+                true,
+                None,
+                1_000,
+                &mut evicted,
+            )
+        };
+        assert_eq!(freed, 800);
+        assert_eq!(evicted.len(), 8);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 200);
+        assert_eq!(cache.tenant_bytes(TEST_SCOPE_INDEX.tenant.as_str()), 200);
+    }
+
+    #[test]
+    fn byte_pool_trim_ring_retries_transient_busy_without_spilling_to_metadata() {
+        let pool = SharedSnapshotBytePool::new(100);
+        assert!(pool.try_reserve(90));
+
+        let bulk_calls = Arc::new(AtomicUsize::new(0));
+        let meta_calls = Arc::new(AtomicUsize::new(0));
+        let seen_targets = Arc::new(ParkingMutex::new(Vec::new()));
+
+        let bulk_calls_c = Arc::clone(&bulk_calls);
+        let seen_targets_c = Arc::clone(&seen_targets);
+        let pool_c = Arc::clone(&pool);
+        pool.register_trimmer(
+            PoolEvictionTier::Bulk,
+            Box::new(move |target_bytes| {
+                seen_targets_c.lock().push(target_bytes);
+                let call = bulk_calls_c.fetch_add(1, SeqCst);
+                if call < 3 {
+                    TrimOutcome::Busy
+                } else {
+                    pool_c.release(40);
+                    TrimOutcome::Freed(40)
+                }
+            }),
+        );
+
+        let meta_calls_c = Arc::clone(&meta_calls);
+        let pool_m = Arc::clone(&pool);
+        pool.register_trimmer(
+            PoolEvictionTier::Metadata,
+            Box::new(move |_| {
+                meta_calls_c.fetch_add(1, SeqCst);
+                pool_m.release(50);
+                TrimOutcome::Freed(50)
+            }),
+        );
+
+        assert!(pool.evict_to_make_room(50));
+        assert_eq!(bulk_calls.load(SeqCst), 4);
+        assert_eq!(meta_calls.load(SeqCst), 0);
+        assert_eq!(*seen_targets.lock(), vec![40, 40, 40, 40]);
+
+        // Persistent Busy past MAX_BUSY_RETRIES (4 retries = 5 total passes) spills to Metadata.
+        let pool2 = SharedSnapshotBytePool::new(100);
+        assert!(pool2.try_reserve(90));
+        let bulk2 = Arc::new(AtomicUsize::new(0));
+        let meta2 = Arc::new(AtomicUsize::new(0));
+        let bulk2_c = Arc::clone(&bulk2);
+        pool2.register_trimmer(
+            PoolEvictionTier::Bulk,
+            Box::new(move |_| {
+                bulk2_c.fetch_add(1, SeqCst);
+                TrimOutcome::Busy
+            }),
+        );
+        let meta2_c = Arc::clone(&meta2);
+        let pool2_m = Arc::clone(&pool2);
+        pool2.register_trimmer(
+            PoolEvictionTier::Metadata,
+            Box::new(move |_| {
+                meta2_c.fetch_add(1, SeqCst);
+                pool2_m.release(40);
+                TrimOutcome::Freed(40)
+            }),
+        );
+        assert!(pool2.evict_to_make_room(50));
+        assert_eq!(bulk2.load(SeqCst), 5);
+        assert_eq!(meta2.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn read_cache_trimmer_reports_empty_busy_and_freed_outcomes() {
+        let pool = SharedSnapshotBytePool::new(200);
+        let mut cache = ReadCache::<usize, usize>::with_capacity(200, 16);
+        cache.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        // Empty cache returns TrimOutcome::Empty.
+        assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Empty);
+
+        let k1 = keys_in_stripe(0, 1, 0)[0];
+        let k2 = keys_in_stripe(1, 1, 0)[0];
+        cache.remember(k1, 1, 100);
+        cache.remember(k2, 2, 100);
+
+        // Held evict_lock returns TrimOutcome::Busy.
+        let guard = cache.evict_lock.acquire();
+        assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Busy);
+        drop(guard);
+
+        // Unlocked cache trims up to target_bytes and returns TrimOutcome::Freed.
+        assert_eq!(pool.bulk_trimmers.read()[0](100), TrimOutcome::Freed(100));
+        assert_eq!(cache.bytes(), 100);
+        assert_eq!(pool.used_bytes(), 100);
     }
 }

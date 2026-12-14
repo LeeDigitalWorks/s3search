@@ -263,6 +263,139 @@ async fn resolve_progressive_remaining_shards(
     ))
 }
 
+/// Precomputed per-query shard eligibility after summary-based negative pruning.
+/// Distinguishes a proven-empty shard set (`eligible_count == 0`) from an absent
+/// `GlobalReadTree` so proven-empty queries short-circuit without falling back to
+/// exhaustive probing.
+pub(super) struct ShardFilterEligibility {
+    bits: Vec<u64>,
+    shard_count: usize,
+    eligible_count: usize,
+    skipped_max_age_ms: u64,
+}
+
+impl ShardFilterEligibility {
+    fn from_predicate(
+        shard_count: usize,
+        mut check_skip: impl FnMut(usize) -> Option<u64>,
+    ) -> Self {
+        let mut bits = vec![0u64; shard_count.div_ceil(64)];
+        let mut eligible_count = 0usize;
+        let mut skipped_max_age_ms = 0u64;
+        for idx in 0..shard_count {
+            if let Some(skipped_age) = check_skip(idx) {
+                skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
+            } else {
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+                eligible_count += 1;
+            }
+        }
+        Self {
+            bits,
+            shard_count,
+            eligible_count,
+            skipped_max_age_ms,
+        }
+    }
+
+    pub(super) fn from_eventual_cache(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: Option<&Filter>,
+    ) -> Option<Self> {
+        let active_filter = filter?;
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        if compiled.is_always_true() {
+            return None;
+        }
+        Some(Self::from_predicate(shards.len(), |idx| {
+            engine.shard_filter_definitely_empty_cached_eventual_compiled(
+                &shards[idx],
+                max_staleness_ms,
+                &compiled,
+                active_filter,
+            )
+        }))
+    }
+
+    pub(super) fn from_snapshots(
+        engine: &Engine,
+        shards: &[IndexId],
+        snapshots: &[Snapshot],
+        filter: Option<&Filter>,
+    ) -> Option<Self> {
+        let active_filter = filter?;
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        if compiled.is_always_true() {
+            return None;
+        }
+        Some(Self::from_predicate(shards.len(), |idx| {
+            engine
+                .shard_filter_definitely_empty_on_snapshot_compiled(
+                    &shards[idx],
+                    &snapshots[idx],
+                    &compiled,
+                    active_filter,
+                )
+                .then_some(0)
+        }))
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.eligible_count == 0
+    }
+
+    #[inline]
+    pub(super) fn pruned_any(&self) -> bool {
+        self.eligible_count < self.shard_count
+    }
+
+    #[inline]
+    pub(super) fn eligible_count(&self) -> usize {
+        self.eligible_count
+    }
+
+    #[inline]
+    pub(super) fn skipped_max_age_ms(&self) -> u64 {
+        self.skipped_max_age_ms
+    }
+
+    #[inline]
+    pub(super) fn allows(&self, idx: usize) -> bool {
+        idx < self.shard_count && ((self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0)
+    }
+
+    pub(super) fn eligible_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.eligible_count);
+        for idx in 0..self.shard_count {
+            if self.allows(idx) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+}
+
+fn route_shards_for_tree_with_filter(
+    tree: &crate::checkpoint::LoadedGlobalReadTree,
+    metric: crate::model::Metric,
+    vector: &[f32],
+    max_probes: usize,
+    filtered: bool,
+    eligible: Option<&ShardFilterEligibility>,
+) -> Vec<usize> {
+    if filtered {
+        tree.route_shards_with_filter(metric, vector, max_probes, f64::INFINITY, |idx| {
+            eligible.is_none_or(|e| e.allows(idx))
+        })
+    } else {
+        tree.route_shards(metric, vector, max_probes)
+    }
+}
+
+#[cfg(test)]
 fn route_shards_for_tree(
     tree: &crate::checkpoint::LoadedGlobalReadTree,
     metric: crate::model::Metric,
@@ -270,11 +403,87 @@ fn route_shards_for_tree(
     max_probes: usize,
     filtered: bool,
 ) -> Vec<usize> {
-    if filtered {
-        tree.route_shards_with_ratio(metric, vector, max_probes, f64::INFINITY)
-    } else {
-        tree.route_shards(metric, vector, max_probes)
+    route_shards_for_tree_with_filter(tree, metric, vector, max_probes, filtered, None)
+}
+
+pub(super) async fn resolve_global_tree_routes_with_eligibility(
+    api: &Api,
+    record: &IndexRecord,
+    vector: &[f32],
+    filtered: bool,
+    eligible: Option<&ShardFilterEligibility>,
+) -> Result<(
+    Option<Vec<usize>>,
+    Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
+)> {
+    let shards = record.effective_shards();
+    if eligible.is_some_and(ShardFilterEligibility::is_empty) {
+        return Ok((Some(Vec::new()), None));
     }
+    let max_probes = api.global_tree_shard_probes;
+    if filtered && let Some(eligibility) = eligible.filter(|e| e.pruned_any()) {
+        if eligibility.eligible_count() <= max_probes {
+            return Ok((Some(eligibility.eligible_indices()), None));
+        }
+    } else if shards.len() <= max_probes {
+        return Ok((None, None));
+    }
+    let Some(tree) = api
+        .load_cached_global_tree(&record.id.tenant, &record.id.index)
+        .await?
+    else {
+        return Ok((
+            filtered
+                .then(|| {
+                    eligible
+                        .filter(|e| e.pruned_any())
+                        .map(ShardFilterEligibility::eligible_indices)
+                })
+                .flatten(),
+            None,
+        ));
+    };
+    if tree.manifest.shard_count != shards.len()
+        || !tree.manifest.shard_ids.iter().eq(shards.iter())
+    {
+        return Ok((
+            filtered
+                .then(|| {
+                    eligible
+                        .filter(|e| e.pruned_any())
+                        .map(ShardFilterEligibility::eligible_indices)
+                })
+                .flatten(),
+            None,
+        ));
+    }
+    let routed = shard_target_indices(
+        shards.len(),
+        Some(&route_shards_for_tree_with_filter(
+            &tree,
+            record.schema.metric,
+            vector,
+            max_probes,
+            filtered,
+            eligible,
+        )),
+    );
+    if routed.is_empty() {
+        return Ok((
+            filtered
+                .then(|| {
+                    eligible
+                        .filter(|e| e.pruned_any())
+                        .map(ShardFilterEligibility::eligible_indices)
+                })
+                .flatten(),
+            None,
+        ));
+    }
+    if !filtered && routed.len() >= shards.len() {
+        return Ok((None, None));
+    }
+    Ok((Some(routed), Some(tree)))
 }
 
 async fn resolve_global_tree_routes_with_tree(
@@ -286,46 +495,7 @@ async fn resolve_global_tree_routes_with_tree(
     Option<Vec<usize>>,
     Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
 )> {
-    let shards = record.effective_shards();
-    let max_probes = api.global_tree_shard_probes;
-    if shards.len() <= max_probes {
-        return Ok((None, None));
-    }
-    let Some(tree) = api
-        .load_cached_global_tree(&record.id.tenant, &record.id.index)
-        .await?
-    else {
-        return Ok((None, None));
-    };
-    if tree.manifest.shard_count != shards.len()
-        || !tree.manifest.shard_ids.iter().eq(shards.iter())
-    {
-        return Ok((None, None));
-    }
-    let routed = shard_target_indices(
-        shards.len(),
-        Some(&route_shards_for_tree(
-            &tree,
-            record.schema.metric,
-            vector,
-            max_probes,
-            filtered,
-        )),
-    );
-    if routed.is_empty() || routed.len() >= shards.len() {
-        return Ok((None, None));
-    }
-    Ok((Some(routed), Some(tree)))
-}
-
-pub(super) async fn resolve_global_tree_routes(
-    api: &Api,
-    record: &IndexRecord,
-    vector: &[f32],
-    filtered: bool,
-) -> Result<Option<Vec<usize>>> {
-    let (routed, _) = resolve_global_tree_routes_with_tree(api, record, vector, filtered).await?;
-    Ok(routed)
+    resolve_global_tree_routes_with_eligibility(api, record, vector, filtered, None).await
 }
 
 pub(super) fn global_rerank_limits(
@@ -768,12 +938,22 @@ async fn probe_vector_snapshots(
     u64,
 )> {
     let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
-        targets
-            .into_iter()
-            .filter(|(shard_id, cut)| {
-                !engine.shard_filter_definitely_empty_on_snapshot(shard_id, cut, active_filter)
-            })
-            .collect()
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        if compiled.is_always_true() {
+            targets
+        } else {
+            targets
+                .into_iter()
+                .filter(|(shard_id, cut)| {
+                    !engine.shard_filter_definitely_empty_on_snapshot_compiled(
+                        shard_id,
+                        cut,
+                        &compiled,
+                        active_filter,
+                    )
+                })
+                .collect()
+        }
     } else {
         targets
     };
@@ -937,7 +1117,7 @@ fn build_native_vector_outcome(
 /// expanding snapshot selection and probes to remaining shards only when filtered underfill
 /// occurs.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_native_vector_query_sharded(
+pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
     api: &Api,
     principal: &Principal,
     record: &IndexRecord,
@@ -945,6 +1125,7 @@ pub(super) async fn execute_native_vector_query_sharded(
     initial_snapshots: BTreeMap<usize, Snapshot>,
     consistency: ReadConsistency,
     snapshot_age_ms: u64,
+    eligibility: Option<ShardFilterEligibility>,
     request: NativeQueryRequest,
     facet_fields: Vec<String>,
     max_facet_buckets_per_field: usize,
@@ -957,6 +1138,33 @@ pub(super) async fn execute_native_vector_query_sharded(
         .vector
         .as_deref()
         .expect("validated vector query input");
+    let mut snapshot_age_ms = snapshot_age_ms.max(
+        eligibility
+            .as_ref()
+            .map_or(0, ShardFilterEligibility::skipped_max_age_ms),
+    );
+    if eligibility
+        .as_ref()
+        .is_some_and(ShardFilterEligibility::is_empty)
+        || initial_snapshots.is_empty()
+    {
+        return Ok((
+            NativeQueryResponse {
+                mode: request.mode,
+                metric: record.schema.metric,
+                consistency,
+                snapshot_age_ms,
+                hits: Vec::new(),
+                facets: BTreeMap::new(),
+            },
+            QueryMeterStats {
+                scanned_vectors: 0,
+                lexical_docs_scored: 0,
+                queried_bytes: (vector.len() as u64).saturating_mul(4),
+            },
+            Vec::new(),
+        ));
+    }
     let shards = record.effective_shards();
     let mut probed_indices: Vec<usize> = initial_snapshots.keys().copied().collect();
     let targets: Vec<(IndexId, Snapshot)> = initial_snapshots
@@ -968,7 +1176,6 @@ pub(super) async fn execute_native_vector_query_sharded(
         record.schema.dimension,
         vector,
     ));
-    let mut snapshot_age_ms = snapshot_age_ms;
     let (merged_hits, shard_maps, scanned_vectors, snapshot_age_ms) =
         s3v_query::snapshot::with_skip_matched_records(
             !need_docs,
@@ -1001,20 +1208,28 @@ pub(super) async fn execute_native_vector_query_sharded(
                             routed,
                         )
                         .await?;
-                        if let ReadConsistency::Eventual { max_staleness_ms } = consistency {
-                            remaining.retain(|&idx| {
-                                match engine.shard_filter_definitely_empty_cached_eventual(
-                                    &shards[idx],
-                                    max_staleness_ms,
-                                    active_filter,
-                                ) {
-                                    Some(skipped_age) => {
-                                        snapshot_age_ms = snapshot_age_ms.max(skipped_age);
-                                        false
+                        if let Some(eligibility_mask) = eligibility.as_ref() {
+                            remaining.retain(|&idx| eligibility_mask.allows(idx));
+                        } else if let ReadConsistency::Eventual { max_staleness_ms } = consistency {
+                            let compiled =
+                                s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+                            if !compiled.is_always_true() {
+                                remaining.retain(|&idx| {
+                                    match engine
+                                        .shard_filter_definitely_empty_cached_eventual_compiled(
+                                            &shards[idx],
+                                            max_staleness_ms,
+                                            &compiled,
+                                            active_filter,
+                                        ) {
+                                        Some(skipped_age) => {
+                                            snapshot_age_ms = snapshot_age_ms.max(skipped_age);
+                                            false
+                                        }
+                                        None => true,
                                     }
-                                    None => true,
-                                }
-                            });
+                                });
+                            }
                         }
                         let mut offset = 0usize;
                         for wave_size in
@@ -1090,6 +1305,36 @@ pub(super) async fn execute_native_vector_query_sharded(
     ))
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_native_vector_query_sharded(
+    api: &Api,
+    principal: &Principal,
+    record: &IndexRecord,
+    routed_indices: Option<Vec<usize>>,
+    initial_snapshots: BTreeMap<usize, Snapshot>,
+    consistency: ReadConsistency,
+    snapshot_age_ms: u64,
+    request: NativeQueryRequest,
+    facet_fields: Vec<String>,
+    max_facet_buckets_per_field: usize,
+) -> Result<(NativeQueryResponse, QueryMeterStats, Vec<usize>)> {
+    execute_native_vector_query_sharded_with_eligibility(
+        api,
+        principal,
+        record,
+        routed_indices,
+        initial_snapshots,
+        consistency,
+        snapshot_age_ms,
+        None,
+        request,
+        facet_fields,
+        max_facet_buckets_per_field,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_native_query_sharded(
     api: &Api,
@@ -1114,14 +1359,49 @@ pub(super) async fn execute_native_query_sharded(
                 .vector
                 .as_deref()
                 .expect("validated vector query input");
+            let eligibility = ShardFilterEligibility::from_snapshots(
+                engine,
+                shards,
+                snapshots,
+                request.filter.as_ref(),
+            );
+            if eligibility
+                .as_ref()
+                .is_some_and(ShardFilterEligibility::is_empty)
+            {
+                let (hits, stats) = build_native_vector_outcome(
+                    Vec::new(),
+                    &[],
+                    0,
+                    vector.len(),
+                    &request,
+                    need_docs,
+                )?;
+                return Ok((
+                    NativeQueryResponse {
+                        mode: request.mode,
+                        metric: record.schema.metric,
+                        consistency,
+                        snapshot_age_ms,
+                        hits,
+                        facets: BTreeMap::new(),
+                    },
+                    stats,
+                ));
+            }
             let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
                 record.schema.metric,
                 record.schema.dimension,
                 vector,
             ));
-            let (routed_indices, routed_tree) =
-                resolve_global_tree_routes_with_tree(api, record, vector, request.filter.is_some())
-                    .await?;
+            let (routed_indices, routed_tree) = resolve_global_tree_routes_with_eligibility(
+                api,
+                record,
+                vector,
+                request.filter.is_some(),
+                eligibility.as_ref(),
+            )
+            .await?;
             let initial_indices = shard_target_indices(shard_len, routed_indices.as_deref());
             let targets: Vec<(IndexId, Snapshot)> = initial_indices
                 .into_iter()
@@ -1146,7 +1426,7 @@ pub(super) async fn execute_native_query_sharded(
                                 .await?;
                             let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
-                            if let Some(active_filter) = request.filter.as_ref()
+                            if request.filter.is_some()
                                 && merged_hits.len() < request.top_k
                                 && let Some(routed) = routed_indices.as_deref()
                             {
@@ -1168,13 +1448,9 @@ pub(super) async fn execute_native_query_sharded(
                                         .await?
                                     }
                                 };
-                                remaining.retain(|&idx| {
-                                    !engine.shard_filter_definitely_empty_on_snapshot(
-                                        &shards[idx],
-                                        &snapshots[idx],
-                                        active_filter,
-                                    )
-                                });
+                                if let Some(eligibility_mask) = eligibility.as_ref() {
+                                    remaining.retain(|&idx| eligibility_mask.allows(idx));
+                                }
                                 let mut offset = 0usize;
                                 for wave_size in
                                     progressive_expansion_wave_sizes(remaining.len(), routed.len())
@@ -1357,9 +1633,21 @@ pub(super) async fn execute_native_query_sharded(
                     record.schema.dimension,
                     vector,
                 ));
-                let routed_indices =
-                    resolve_global_tree_routes(api, record, vector, request.filter.is_some())
-                        .await?;
+                let vector_eligibility = ShardFilterEligibility::from_snapshots(
+                    engine,
+                    shards,
+                    snapshots,
+                    request.filter.as_ref(),
+                );
+                let routed_indices = resolve_global_tree_routes_with_eligibility(
+                    api,
+                    record,
+                    vector,
+                    request.filter.is_some(),
+                    vector_eligibility.as_ref(),
+                )
+                .await?
+                .0;
                 let (merged_lexical, merged_vector, shard_maps) =
                     s3v_query::snapshot::with_skip_matched_records(
                         !need_docs,
@@ -1373,9 +1661,11 @@ pub(super) async fn execute_native_query_sharded(
                                     let cut_vec = cut_lex.clone();
                                     let shard_id_vec = shard_id.clone();
                                     let filter = request.filter.as_ref();
-                                    let run_vec = routed_indices
-                                        .as_deref()
-                                        .is_none_or(|indices| indices.binary_search(&idx).is_ok());
+                                    let run_vec =
+                                        vector_eligibility.as_ref().is_none_or(|e| e.allows(idx))
+                                            && routed_indices.as_deref().is_none_or(|indices| {
+                                                indices.binary_search(&idx).is_ok()
+                                            });
                                     async move {
                                         let lex_fut = engine.lexical_snapshot_observed(
                                             &shard_id,
@@ -2799,5 +3089,260 @@ mod tests {
         let filtered = route_shards_for_tree(&tree, Metric::Euclidean, &query, 6, true);
         assert_eq!(filtered.len(), 6);
         assert_eq!(&filtered[..2], &[0, 1]);
+    }
+
+    #[tokio::test]
+    async fn sharded_eligibility_prunes_empty_singleton_and_preserves_unindexed_wal() {
+        use crate::{
+            api::ApiConfig,
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric},
+        };
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            l0_clusters: 2,
+            ..s3v_index::HierarchicalTrainingOptions::default()
+        };
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(16 * 1024 * 1024)
+                .with_shared_checkpoint_loads(true)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(64)
+                .with_exrabitq4_compact_candidates(Some(64), true),
+        );
+        let api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "elig-test".into(),
+                },
+            )
+            .unwrap()
+            .with_global_tree_shard_probes(1),
+        );
+        let principal = Principal::local("tenant-elig".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let shards = [
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "el-s0".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "el-s1".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "el-s2".into(),
+            },
+        ];
+        for (shard_idx, shard_id) in shards.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+            for i in 0..s3v_index::MIN_RECORDS {
+                let tag = if shard_idx == 0 && i < 4 {
+                    "only-s0"
+                } else {
+                    "other"
+                };
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("s{shard_idx}-doc-{i:04}"),
+                        vector: vec![1.0, (i % 7) as f32 * 0.01, 0.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!(tag))]),
+                        text: None,
+                    },
+                });
+            }
+            for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                engine
+                    .apply(
+                        &principal,
+                        shard_id,
+                        &writer,
+                        &format!("seed-{shard_idx}-{chunk_idx}"),
+                        chunk.to_vec(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+        let record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "el-idx".into(),
+            id: shards[0].clone(),
+            shard_ids: shards.to_vec(),
+            shard_buckets: Vec::new(),
+            shard_routing: Default::default(),
+            schema,
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+
+        // Warm centroid directories for all 3 shards.
+        let (snaps_map, _) = select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &record,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 10_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut stage = VectorReadStage::default();
+        for idx in 0..shards.len() {
+            let _ = engine
+                .query_vector_documents_on_snapshot(
+                    &shards[idx],
+                    snaps_map[&idx].clone(),
+                    &[1.0, 0.0, 0.0, 0.0],
+                    4,
+                    None,
+                    &mut stage,
+                )
+                .await
+                .unwrap();
+        }
+
+        // 1. Proven-empty filter across all cached shards returns Some([]) and zero hits without probing.
+        let zero_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("missing-everywhere"),
+        };
+        let empty_elig = ShardFilterEligibility::from_eventual_cache(
+            &engine,
+            &shards,
+            10_000,
+            Some(&zero_filter),
+        )
+        .expect("compiled filter must produce eligibility");
+        assert!(empty_elig.is_empty());
+        let (routed_empty, _) = resolve_global_tree_routes_with_eligibility(
+            &api,
+            &record,
+            &[1.0, 0.0, 0.0, 0.0],
+            true,
+            Some(&empty_elig),
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed_empty, Some(Vec::new()));
+
+        // 2. Singleton filter (`only-s0`) selects only shard 0 before routing even with max_probes=1.
+        let s0_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("only-s0"),
+        };
+        let s0_elig =
+            ShardFilterEligibility::from_eventual_cache(&engine, &shards, 10_000, Some(&s0_filter))
+                .unwrap();
+        assert_eq!(s0_elig.eligible_indices(), vec![0]);
+        let (routed_s0, _) = resolve_global_tree_routes_with_eligibility(
+            &api,
+            &record,
+            &[1.0, 0.0, 0.0, 0.0],
+            true,
+            Some(&s0_elig),
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed_s0, Some(vec![0]));
+
+        // 3. Unindexed WAL upsert on shard 2 prevents false-negative pruning on stronger snapshot cut.
+        let writer2 = engine
+            .claim_writer(&principal, &shards[2], "w")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shards[2],
+                &writer2,
+                "unindexed-hit",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "s2-unindexed-match".into(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        metadata: BTreeMap::from([(
+                            "tag".into(),
+                            serde_json::json!("missing-everywhere"),
+                        )]),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let (strong_snaps, _) =
+            select_sharded_query_snapshots(&engine, &principal, &record, ReadConsistency::Strong)
+                .await
+                .unwrap();
+        let strong_elig = ShardFilterEligibility::from_snapshots(
+            &engine,
+            &shards,
+            &strong_snaps,
+            Some(&zero_filter),
+        )
+        .unwrap();
+        assert!(
+            !strong_elig.is_empty() && strong_elig.allows(2),
+            "shard with unindexed WAL must remain eligible for zero false negatives"
+        );
+        let req = NativeQueryRequest {
+            namespace: crate::api::native::NamespaceRef {
+                namespace: "bucket".into(),
+                index: "el-idx".into(),
+            },
+            mode: NativeQueryMode::Vector,
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            text_query: None,
+            top_k: 4,
+            filter: Some(zero_filter),
+            fusion: crate::text::FusionStrategy::default(),
+            include_metadata: false,
+            include_vector: false,
+            include_text: false,
+        };
+        let (resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &strong_snaps,
+            ReadConsistency::Strong,
+            0,
+            req,
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].key, "s2-unindexed-match");
     }
 }

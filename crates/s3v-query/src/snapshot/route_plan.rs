@@ -158,12 +158,19 @@ pub async fn plan_filtered_query<'query>(
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
     let directory = match cache.centroid_directories.get(&key) {
         Some(directory) => directory.as_ref().clone(),
-        None => {
-            cache
-                .factory
-                .open_canonical_view(blobs, id, &snapshot.schema, manifest)
-                .await?
-        }
+        None => match cache
+            .packed_manifests
+            .get(&key)
+            .and_then(|manifest| manifest.as_ref().clone())
+        {
+            Some(directory) => directory,
+            None => {
+                cache
+                    .factory
+                    .open_canonical_view(blobs, id, &snapshot.schema, manifest)
+                    .await?
+            }
+        },
     };
     let mut wal_gets = 0;
     let mut wal_bytes = 0_u64;
@@ -209,22 +216,50 @@ pub async fn plan_filtered_query<'query>(
         route
     };
     if directory.packed() {
-        let packed = (0..directory.page_count()).try_fold(
-            (0, 0_u64, 0_u64),
-            |(pages, bytes, plaintext), ordinal| {
-                let page = directory.page_identity(ordinal);
-                page.summary?;
-                if directory.page_may_match(ordinal, filter) {
-                    Some((
-                        pages + 1,
-                        bytes.saturating_add(page.object.bytes),
-                        plaintext.saturating_add(page.bytes),
-                    ))
-                } else {
-                    Some((pages, bytes, plaintext))
-                }
-            },
-        );
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
+        let packed = if compiled.is_always_true() {
+            directory.packed_totals().or_else(|| {
+                (0..directory.page_count()).try_fold(
+                    (0, 0_u64, 0_u64),
+                    |(pages, bytes, plaintext), ordinal| {
+                        let page = directory.page_identity(ordinal);
+                        page.summary?;
+                        Some((
+                            pages + 1,
+                            bytes.saturating_add(page.object.bytes),
+                            plaintext.saturating_add(page.bytes),
+                        ))
+                    },
+                )
+            })
+        } else if directory
+            .aggregate_page_filter()
+            .is_some_and(|agg| !compiled.may_match(agg))
+        {
+            Some((0, 0_u64, 0_u64))
+        } else {
+            (0..directory.page_count()).try_fold(
+                (0, 0_u64, 0_u64),
+                |(pages, bytes, plaintext), ordinal| {
+                    let page = directory.page_identity(ordinal);
+                    let may_match = if let Some(bits) = directory.page_filter_bits(ordinal) {
+                        compiled.may_match(bits)
+                    } else {
+                        page.summary?;
+                        directory.page_may_match(ordinal, filter)
+                    };
+                    if may_match {
+                        Some((
+                            pages + 1,
+                            bytes.saturating_add(page.object.bytes),
+                            plaintext.saturating_add(page.bytes),
+                        ))
+                    } else {
+                        Some((pages, bytes, plaintext))
+                    }
+                },
+            )
+        };
         plan.packed = packed.map(|(pages, bytes, plaintext)| estimate(pages, bytes, plaintext));
     }
     if request.probes > 0

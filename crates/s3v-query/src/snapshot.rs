@@ -47,7 +47,9 @@ mod wal_replay;
 pub use ann_query_workspace_budget::{
     MAX_ANN_QUERY_WORKSPACE_BYTES, SharedAnnQueryWorkspaceBudget,
 };
-pub use cache::{CachedColumnarRerankIndex, ColumnarRerankIndexCache, SnapshotPrewarmer};
+pub use cache::{
+    CachedColumnarRerankIndex, ColumnarRerankIndexCache, SnapshotCacheStats, SnapshotPrewarmer,
+};
 pub(in crate::snapshot) use cache::{
     centroid_page_scratch_charge, json_value_charge, record_charge,
 };

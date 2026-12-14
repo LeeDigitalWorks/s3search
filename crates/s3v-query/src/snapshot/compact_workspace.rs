@@ -124,16 +124,29 @@ pub(super) fn selected_record_charge_with_payload(
         .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))
 }
 
+#[cfg(test)]
 pub(super) fn selected_record_charge(count: usize, dimension: usize) -> Result<usize> {
     selected_record_charge_with_payload(count, dimension, true, true)
 }
 
+pub(super) fn max_selected_candidates_for_budget_with_payload(
+    workspace: &SharedCompactWorkspaceBudget,
+    dimension: usize,
+    include_metadata: bool,
+    include_text: bool,
+) -> usize {
+    let per_record =
+        selected_record_charge_with_payload(1, dimension, include_metadata, include_text)
+            .unwrap_or(usize::MAX);
+    ((workspace.capacity_bytes() / 2) / per_record.max(1)).max(1)
+}
+
+#[cfg(test)]
 pub(super) fn max_selected_candidates_for_budget(
     workspace: &SharedCompactWorkspaceBudget,
     dimension: usize,
 ) -> usize {
-    let per_record = selected_record_charge(1, dimension).unwrap_or(usize::MAX);
-    ((workspace.capacity_bytes() / 2) / per_record.max(1)).max(1)
+    max_selected_candidates_for_budget_with_payload(workspace, dimension, true, true)
 }
 
 pub(super) type PageStats = s3v_format::checkpoint::PackedRecordsStats;

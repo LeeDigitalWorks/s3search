@@ -2152,11 +2152,14 @@ async fn share_checkpoint_loads_defaults_to_manifest_only_and_preserves_explicit
         .unwrap();
     assert_eq!(manifest.generation, 1);
 
+    // When shared checkpoint loads are enabled (`None`, `"manifest"`, `"1"`), the initial ANN
+    // probe caches the validated view in `centroid_directories`, so falling back to packed reads
+    // reuses it with zero duplicate `packed_manifest_fetch` calls; `Some("0")` disables sharing.
     for (mode, expected_manifests_after_two, expect_pages_cached) in [
-        (None, 1u64, false),
-        (Some("manifest"), 1, false),
+        (None, 0u64, false),
+        (Some("manifest"), 0, false),
         (Some("0"), 2, false),
-        (Some("1"), 1, true),
+        (Some("1"), 0, true),
     ] {
         let metrics = Arc::new(Metrics::default());
         let reader = Engine::with_metrics(metadata.clone(), blobs.clone(), metrics.clone())

@@ -1177,3 +1177,49 @@ fn selected_record_charge_with_payload_omits_unused_text_and_metadata() {
         "invalid_zero_dimension"
     );
 }
+
+#[test]
+fn max_selected_candidates_for_budget_with_payload_scales_and_stays_within_half_budget() {
+    let observer = Arc::new(WorkspaceObserver::default());
+    let workspace = SharedCompactWorkspaceBudget::with_capacity(
+        DEFAULT_COMPACT_WORKSPACE_BYTES,
+        observer.clone(),
+    )
+    .unwrap();
+    let dim = 128usize;
+
+    let slim_limit = max_selected_candidates_for_budget_with_payload(&workspace, dim, false, false);
+    let meta_limit = max_selected_candidates_for_budget_with_payload(&workspace, dim, true, false);
+    let text_limit = max_selected_candidates_for_budget_with_payload(&workspace, dim, false, true);
+    let full_limit = max_selected_candidates_for_budget_with_payload(&workspace, dim, true, true);
+    assert_eq!(
+        full_limit,
+        max_selected_candidates_for_budget(&workspace, dim)
+    );
+    assert!(slim_limit > meta_limit);
+    assert!(slim_limit > text_limit);
+    assert!(slim_limit > full_limit);
+
+    let half_capacity = workspace.capacity_bytes() / 2;
+    for (name, limit, include_metadata, include_text) in [
+        ("neither_text_nor_metadata", slim_limit, false, false),
+        ("metadata_only", meta_limit, true, false),
+        ("text_only", text_limit, false, true),
+        ("both_text_and_metadata", full_limit, true, true),
+    ] {
+        let charge =
+            selected_record_charge_with_payload(limit, dim, include_metadata, include_text)
+                .unwrap_or_else(|err| panic!("{name}: unexpected charge error {err:?}"));
+        assert!(
+            charge <= half_capacity,
+            "{name}: charge {charge} exceeded half capacity {half_capacity}"
+        );
+    }
+
+    // Small capacity clamps to at least 1 candidate.
+    let tiny = SharedCompactWorkspaceBudget::with_capacity(64, observer).unwrap();
+    assert_eq!(
+        max_selected_candidates_for_budget_with_payload(&tiny, dim, false, false),
+        1
+    );
+}
