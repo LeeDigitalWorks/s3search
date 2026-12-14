@@ -5342,7 +5342,6 @@ mod colocated_rerank_tests {
             clusters_list: Vec<Cluster>,
             batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
             docs: Vec<VersionedDocument>,
-            cpu: Arc<Semaphore>,
             slow_started: Arc<Notify>,
             slow_notify: Arc<Notify>,
             gate_seen: Arc<AtomicUsize>,
@@ -5461,15 +5460,10 @@ mod colocated_rerank_tests {
                 _: Encoding,
             ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
                 if reference.key == "cand-k5" {
-                    // Slowest page waits for explicit test notification AND verifies CPU permit is
-                    // free before completing so pipelined wait never holds CPU permits across I/O.
+                    // Slowest page waits for explicit test notification so callers verify CPU
+                    // permits drop across slow I/O before waking this miss.
                     self.slow_started.notify_one();
                     self.slow_notify.notified().await;
-                    assert_eq!(
-                        self.cpu.available_permits(),
-                        1,
-                        "CPU permit must be available while waiting on slow miss"
-                    );
                     if self.fail_key.as_deref() == Some("cand-k5") {
                         return Err(Error::Corrupt("late posting batch corrupt".into()));
                     }
@@ -5598,7 +5592,6 @@ mod colocated_rerank_tests {
             clusters_list: clusters.clone(),
             batches: batches.clone(),
             docs: docs.clone(),
-            cpu: Arc::clone(&cpu),
             slow_started: Arc::clone(&slow_started),
             slow_notify: Arc::clone(&slow_notify),
             gate_seen: Arc::clone(&gate_seen),
@@ -5671,7 +5664,7 @@ mod colocated_rerank_tests {
                                     cpu_ev1.acquire(),
                                 )
                                 .await
-                                .expect("CPU permit must drop after WorkerReturned")
+                                .expect("CPU permit must be available while waiting on slow miss")
                                 .unwrap();
                             });
                         }
@@ -5709,7 +5702,6 @@ mod colocated_rerank_tests {
             clusters_list: clusters,
             batches,
             docs,
-            cpu: Arc::clone(&cpu),
             slow_started: Arc::clone(&slow_started2),
             slow_notify: Arc::clone(&slow_notify2),
             gate_seen: Arc::new(AtomicUsize::new(0)),
