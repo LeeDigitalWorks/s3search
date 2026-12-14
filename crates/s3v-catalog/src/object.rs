@@ -2658,4 +2658,230 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn sharded_1024_cas_payload_size_and_tenant_resource_budget_with_retirement() {
+        assert_eq!(s3v_format::MAX_LOGICAL_SHARDS, 1024);
+        assert_eq!(MAX_TENANT_RESOURCES, 4096);
+        let max_cas_bytes = s3v_proto::MAX_BATCH_BYTES - 16;
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let pool_16: Vec<String> = (0..16).map(|i| format!("b-{i:02}")).collect();
+
+        // 1. Measure serialized CAS payload bytes at 512 vs 1,024 shards.
+        let measure_single_index_bytes = |shard_count: usize| {
+            let pool_16 = pool_16.clone();
+            let schema = schema.clone();
+            async move {
+                let backend = Arc::new(InMemory::new());
+                let metadata = Arc::new(
+                    s3v_commit::ObjectMetadata::new(backend.clone(), "cas", None).unwrap(),
+                );
+                let catalog = ObjectCatalog::new(backend, "cas", None, metadata)
+                    .unwrap()
+                    .with_bucket_pool(pool_16);
+                let tenant = "tenant-cas";
+                catalog.create_bucket(tenant, "bucket").await.unwrap();
+                let rec = catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "bucket",
+                        &format!("idx-{shard_count}"),
+                        &schema,
+                        Vec::new(),
+                        shard_count,
+                        ShardRouting::HashTag,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rec.shard_count(), shard_count);
+                let state = catalog.read(tenant).await.unwrap();
+                serde_json::to_vec(&state).unwrap().len()
+            }
+        };
+        let bytes_512 = measure_single_index_bytes(512).await;
+        let bytes_1024 = measure_single_index_bytes(1024).await;
+        assert!(bytes_1024 > bytes_512);
+        assert!(
+            bytes_1024 * 4 < max_cas_bytes,
+            "1024-shard CAS payload ({bytes_1024} bytes vs 512-shard {bytes_512} bytes) should retain >=4x headroom under {max_cas_bytes}"
+        );
+
+        // 2. Verify MAX_TENANT_RESOURCES = 4096 across active, initializing, and retiring 1024-shard indexes.
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "budget1024", None).unwrap());
+        let catalog = ObjectCatalog::new(backend, "budget1024", None, metadata.clone())
+            .unwrap()
+            .with_bucket_pool(pool_16);
+        let tenant = "tenant-1024";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+
+        // Out-of-range shard_count (> MAX_LOGICAL_SHARDS) fails immediately before mutating catalog state.
+        for bad in [s3v_format::MAX_LOGICAL_SHARDS + 1, usize::MAX] {
+            assert!(matches!(
+                catalog
+                    .create_sharded_index(tenant, "bucket", "bad-idx", &schema, Vec::new(), bad)
+                    .await,
+                Err(CatalogError::Invalid(_))
+            ));
+        }
+
+        // Create an active 1,024-shard index and a deleted 1,024-shard index so both
+        // active sharded entries and pending retirement receipts are serialized via real CAS writes.
+        let active_idx = catalog
+            .create_sharded_index_with_routing(
+                tenant,
+                "bucket",
+                "idx-1024-active",
+                &schema,
+                Vec::new(),
+                1024,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        assert_eq!(active_idx.shard_count(), 1024);
+        assert_eq!(active_idx.shard_buckets.len(), 1024);
+
+        let retired_idx = catalog
+            .create_sharded_index_with_routing(
+                tenant,
+                "bucket",
+                "idx-1024-retire",
+                &schema,
+                Vec::new(),
+                1024,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        for shard_id in retired_idx.effective_shards() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+        catalog
+            .guarded_delete_index(tenant, "bucket", "idx-1024-retire", &retired_idx.id)
+            .await
+            .unwrap();
+        let after_delete = catalog.read(tenant).await.unwrap();
+        assert_eq!(after_delete.deleted_indexes.len(), 1024);
+        let active_plus_retired_bytes = serde_json::to_vec(&after_delete).unwrap().len();
+        println!(
+            "Catalog CAS payload bytes: 512-shard={bytes_512}, 1024-shard={bytes_1024}, 1024-active+1024-retired={active_plus_retired_bytes}, max={max_cas_bytes}"
+        );
+        assert!(
+            active_plus_retired_bytes < max_cas_bytes,
+            "1024 active + 1024 pending retired entries ({active_plus_retired_bytes} bytes) must fit CAS ceiling ({max_cas_bytes})"
+        );
+
+        // Complete retirement for secondary shards 1..1023 on the lean catalog first so primary
+        // receipt [0] (`cleanup_pending=true`) + secondary [1023] remain un-compactable.
+        for shard_id in &retired_idx.effective_shards()[1..1023] {
+            catalog
+                .complete_index_retirement(tenant, shard_id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(catalog.read(tenant).await.unwrap().deleted_indexes.len(), 2);
+
+        // Seed Active + Initializing entries across 3 extra buckets (each <= MAX_CATALOG_ITEMS=1024)
+        // so resource_count() = 4 buckets + 1 (active_idx) + 3066 (Active/Initializing) + 2 (pending) = 3073,
+        // meaning a new 1,024-shard index requires 3073 + 1024 = 4097 > MAX_TENANT_RESOURCES (4096).
+        catalog
+            .change(tenant, |state| {
+                for (b_idx, count) in [(0usize, 1024usize), (1, 1024), (2, 1018)] {
+                    let b_name = format!("fill-bkt-{b_idx}");
+                    let mut indexes = BTreeMap::new();
+                    for j in 0..count {
+                        let idx_name = format!("fill-{b_idx}-{j:04}");
+                        let id = IndexId {
+                            tenant: tenant.into(),
+                            index: uuid::Uuid::new_v4().simple().to_string(),
+                        };
+                        let phase = if j % 4 == 0 {
+                            IndexPhase::Initializing
+                        } else {
+                            IndexPhase::Active
+                        };
+                        indexes.insert(
+                            idx_name.clone(),
+                            CatalogIndex {
+                                record: IndexRecord {
+                                    bucket: b_name.clone(),
+                                    name: idx_name,
+                                    id,
+                                    shard_ids: Vec::new(),
+                                    shard_buckets: Vec::new(),
+                                    shard_routing: ShardRouting::KeyHash,
+                                    schema: schema.clone(),
+                                    created_at_ms: 1,
+                                    non_filterable_metadata_keys: Vec::new(),
+                                    tags: BTreeMap::new(),
+                                },
+                                phase,
+                            },
+                        );
+                    }
+                    state.buckets.insert(
+                        b_name.clone(),
+                        StoredBucket {
+                            record: BucketRecord {
+                                name: b_name,
+                                id: uuid::Uuid::new_v4().simple().to_string(),
+                                created_at_ms: 1,
+                                policy: None,
+                                tags: BTreeMap::new(),
+                            },
+                            indexes,
+                        },
+                    );
+                }
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+
+        let state_before_overflow = catalog.read(tenant).await.unwrap();
+        assert_eq!(state_before_overflow.resource_count(), 3073);
+        assert!(matches!(
+            catalog
+                .create_sharded_index(tenant, "bucket", "overflow-1024", &schema, Vec::new(), 1024)
+                .await,
+            Err(CatalogError::Capacity)
+        ));
+        let state_after_overflow = catalog.read(tenant).await.unwrap();
+        assert_eq!(
+            state_after_overflow.revision, state_before_overflow.revision,
+            "rejected capacity overflow must not mutate catalog revision"
+        );
+
+        // Drain the final pending secondary shard [1023]: resource_count drops 3073 -> 3072,
+        // allowing a 1,024-shard creation at exact 3072 + 1024 == 4096 == MAX_TENANT_RESOURCES.
+        catalog
+            .complete_index_retirement(tenant, &retired_idx.effective_shards()[1023])
+            .await
+            .unwrap();
+        let state_after_drain = catalog.read(tenant).await.unwrap();
+        assert_eq!(state_after_drain.deleted_indexes.len(), 1);
+        assert_eq!(state_after_drain.resource_count(), 3072);
+        let fits_after_drain = catalog
+            .create_sharded_index(
+                tenant,
+                "bucket",
+                "post-drain-1024",
+                &schema,
+                Vec::new(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fits_after_drain.shard_count(), 1024);
+        catalog
+            .complete_index_retirement(tenant, &retired_idx.effective_shards()[0])
+            .await
+            .unwrap();
+    }
 }

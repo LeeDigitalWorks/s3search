@@ -47,8 +47,9 @@ use s3search::{
     auth::{BearerCredential, LocalCredential, SigV4Verifier},
     catalog::{IndexRecord, ObjectCatalog},
     checkpoint::{
-        BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement,
-        build_and_publish_global_read_tree, bulk_load_shards,
+        BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement, GlobalReadTreeManifest,
+        LoadedGlobalReadTree, build_and_publish_global_read_tree, bulk_load_shards,
+        global_read_tree::GLOBAL_READ_TREE_FORMAT_VERSION,
     },
     crypto::{
         CHUNK_BYTES, EnvelopeCodec, KeyContext, PhysicalReadPolicy, PhysicalReadStrategy,
@@ -57,11 +58,11 @@ use s3search::{
     engine::{Engine, EngineLimits, FilteredQueryRoute, Principal, ReadConsistency},
     metadata::object::ObjectMetadata,
     metrics::{FilteredQueryReport, Metrics},
-    model::{IndexSchema, Metric},
+    model::{IndexId, IndexSchema, Metric},
     storage::{ImmutableIoBudget, ObjectStoreBlob},
 };
 use s3v_format::{ShardRouting, VectorStoragePrecision, layout::encryption_context};
-use s3v_index::HierarchicalTrainingOptions;
+use s3v_index::{FlatCentersF32, HierarchicalTrainingOptions};
 use s3v_objstore::ConditionalOperationBudget;
 use s3v_query::snapshot::SnapshotCache;
 use serde_json::{Value, json};
@@ -3892,4 +3893,115 @@ async fn e2e_planner_and_physical_read_replay() {
         "\ne2e_planner_and_physical_read_replay completed in {:.2}s",
         t_total.elapsed().as_secs_f64()
     );
+}
+
+/// Benchmarks `LoadedGlobalReadTree::route_shards` latency across the 512-shard inline/heap
+/// boundary (`[511, 512, 513, 768, 1024]`) for both warm summaries and missing-summary fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Benchmarks GlobalReadTree routing latency across 511..1024 inline/heap shard boundary"]
+async fn e2e_routing_cost_across_512_boundary() {
+    let dim = 64usize;
+    let probes = 8usize;
+    let iters = 20_000usize;
+    println!(
+        "\n=== GlobalReadTree Routing Cost Across 512-Shard Inline Boundary (probes={probes}, iters={iters}) ==="
+    );
+    println!(
+        "{:<8} | {:<10} | {:>12} | {:>12}",
+        "Shards", "Bitset", "Warm (us/q)", "Fallback (us/q)"
+    );
+    println!("{}", "-".repeat(52));
+
+    let mut rng = XorShift64(0x1024_0512_2026);
+    let mut query: Vec<f32> = (0..dim).map(|_| rng.next_signed_f32()).collect();
+    normalize_l2(&mut query);
+
+    for &shard_count in &[511usize, 512, 513, 768, 1024] {
+        let l0_count = shard_count.max(32);
+        let mut centers = Vec::with_capacity(l0_count);
+        let mut routing = Vec::with_capacity(l0_count);
+        for g in 0..l0_count {
+            let mut v = vec![0.0_f64; dim];
+            v[g % dim] = 1.0 + (g / dim) as f64 * 0.1;
+            centers.push(v);
+            routing.push(vec![
+                g % shard_count,
+                (g + 7) % shard_count,
+                (g + 31) % shard_count,
+            ]);
+        }
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|i| IndexId {
+                tenant: TENANT.into(),
+                index: format!("s{i:04}"),
+            })
+            .collect();
+        let warm_tree = LoadedGlobalReadTree {
+            manifest: GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: TENANT.into(),
+                logical_index: "idx-routing-bench".into(),
+                shard_count,
+                shard_ids: shard_ids.clone(),
+                l0_count,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: routing,
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            },
+            l0_centers_f32: FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers.clone(),
+        };
+        let fallback_tree = LoadedGlobalReadTree {
+            manifest: GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: TENANT.into(),
+                logical_index: "idx-routing-bench".into(),
+                shard_count,
+                shard_ids,
+                l0_count,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: vec![Vec::new(); l0_count],
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            },
+            l0_centers_f32: FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers,
+        };
+
+        let mut warm_chk = 0usize;
+        let t_warm = Instant::now();
+        for _ in 0..iters {
+            let got =
+                warm_tree.route_shards_with_ratio(Metric::Cosine, &query, probes, f64::INFINITY);
+            assert_eq!(got.len(), probes);
+            warm_chk = warm_chk.wrapping_add(got[0]);
+        }
+        let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let mut fb_chk = 0usize;
+        let t_fb = Instant::now();
+        for _ in 0..iters {
+            let got = fallback_tree.route_shards_with_ratio(
+                Metric::Cosine,
+                &query,
+                probes,
+                f64::INFINITY,
+            );
+            assert_eq!(got.len(), probes);
+            fb_chk = fb_chk.wrapping_add(got[0]);
+        }
+        let fb_us = t_fb.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        std::hint::black_box((warm_chk, fb_chk));
+
+        let bitset_kind = if shard_count <= 512 { "inline" } else { "heap" };
+        println!(
+            "{:<8} | {:<10} | {:>12.3} | {:>12.3}",
+            shard_count, bitset_kind, warm_us, fb_us
+        );
+    }
 }

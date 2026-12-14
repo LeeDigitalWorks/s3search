@@ -74,7 +74,7 @@ pub struct LoadedGlobalReadTree {
 
 pub const DEFAULT_ROUTE_DISTANCE_RATIO: f64 = 1.6;
 
-const _: () = assert!(MAX_LOGICAL_SHARDS <= 512);
+const INLINE_SHARD_BITS: usize = 512;
 
 enum ShardSeenSet {
     Inline([u64; 8]),
@@ -83,7 +83,7 @@ enum ShardSeenSet {
 
 impl ShardSeenSet {
     fn new(shard_count: usize) -> Self {
-        if shard_count <= MAX_LOGICAL_SHARDS {
+        if shard_count <= INLINE_SHARD_BITS {
             Self::Inline([0u64; 8])
         } else {
             Self::Heap(vec![0u64; shard_count.div_ceil(64)])
@@ -3577,7 +3577,7 @@ mod tests {
             (tree_f32, tree_f64)
         };
 
-        for shard_count in [8usize, 64, 256, 512] {
+        for shard_count in [8usize, 64, 256, 512, 1024] {
             let l0_count = shard_count.max(24);
             let mut centers = Vec::with_capacity(l0_count);
             let mut routing = Vec::with_capacity(l0_count);
@@ -3674,6 +3674,86 @@ mod tests {
         for idx in [0, 511, 512, 599] {
             assert!(heap_seen.insert(idx));
             assert!(!heap_seen.insert(idx));
+        }
+
+        let mut max_seen = ShardSeenSet::new(MAX_LOGICAL_SHARDS);
+        assert!(matches!(max_seen, ShardSeenSet::Heap(_)));
+        for idx in [0, 511, 512, 1023] {
+            assert!(max_seen.insert(idx));
+            assert!(!max_seen.insert(idx));
+        }
+    }
+
+    #[test]
+    fn route_shards_crossing_inline_boundary() {
+        for shard_count in [511usize, 512, 513, 768, 1023, 1024] {
+            let l0_count = shard_count.max(32);
+            let mut centers = Vec::with_capacity(l0_count);
+            let mut routing = Vec::with_capacity(l0_count);
+            for g in 0..l0_count {
+                centers.push(vec![g as f64 * 0.25, 0.0, 0.0, 0.0]);
+                let shards = match g {
+                    0 => vec![shard_count - 1, shard_count / 2, 0],
+                    1 => vec![0, shard_count - 1, 511.min(shard_count - 1), 1],
+                    2 => vec![512.min(shard_count - 1), 2],
+                    _ => vec![g % shard_count, (g + 3) % shard_count],
+                };
+                routing.push(shards);
+            }
+            let manifest = GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: "t".into(),
+                logical_index: "i".into(),
+                shard_count,
+                shard_ids: (0..shard_count)
+                    .map(|i| IndexId {
+                        tenant: "t".into(),
+                        index: format!("s{i:04}"),
+                    })
+                    .collect(),
+                l0_count,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: routing,
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            };
+            let tree_f32 = LoadedGlobalReadTree {
+                manifest: manifest.clone(),
+                l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+                l0_centers: centers.clone(),
+            };
+            assert!(tree_f32.l0_centers_f32.is_some());
+            let tree_f64 = LoadedGlobalReadTree {
+                manifest,
+                l0_centers_f32: None,
+                l0_centers: centers,
+            };
+            let q = [0.0_f32, 0.0, 0.0, 0.0];
+            let got_f32 = tree_f32.route_shards_with_ratio(Metric::Euclidean, &q, 8, f64::INFINITY);
+            let got_f64 = tree_f64.route_shards_with_ratio(Metric::Euclidean, &q, 8, f64::INFINITY);
+            assert_eq!(got_f32, got_f64, "shard_count={shard_count}");
+            assert_eq!(got_f32.len(), 8, "shard_count={shard_count}");
+            let unique: std::collections::BTreeSet<usize> = got_f32.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                got_f32.len(),
+                "duplicate shards for {shard_count}"
+            );
+            assert!(
+                got_f32.iter().all(|&s| s < shard_count),
+                "out-of-range shard for {shard_count}"
+            );
+            assert_eq!(
+                got_f32[0],
+                shard_count - 1,
+                "high shard missing for {shard_count}"
+            );
+
+            let all_probed =
+                tree_f32.route_shards_with_ratio(Metric::Euclidean, &q, shard_count, f64::INFINITY);
+            assert_eq!(all_probed.len(), shard_count, "shard_count={shard_count}");
         }
     }
 

@@ -2096,6 +2096,15 @@ mod tests {
         assert!(!rem_600.contains(&512));
         assert!(!rem_600.contains(&599));
         assert!(rem_600.contains(&513));
+
+        let rem_1024 = remaining_shard_indices(1024, &[0, 511, 512, 1023, 2048]);
+        assert_eq!(rem_1024.len(), 1020);
+        assert!(!rem_1024.contains(&0));
+        assert!(!rem_1024.contains(&511));
+        assert!(!rem_1024.contains(&512));
+        assert!(!rem_1024.contains(&1023));
+        assert!(rem_1024.contains(&513));
+        assert!(rem_1024.contains(&1022));
     }
 
     #[test]

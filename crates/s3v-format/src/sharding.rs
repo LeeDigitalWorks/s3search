@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Maximum number of physical shards permitted for one sharded logical index.
-pub const MAX_LOGICAL_SHARDS: usize = 512;
+pub const MAX_LOGICAL_SHARDS: usize = 1024;
 
 /// Key-to-shard routing strategy for sharded logical indexes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn max_logical_shards_matches_contract() {
-        assert_eq!(MAX_LOGICAL_SHARDS, 512);
+        assert_eq!(MAX_LOGICAL_SHARDS, 1024);
     }
 
     #[test]
@@ -165,6 +165,7 @@ mod tests {
         for valid_key in [
             "s0__doc",
             "s511__bulk-00000000000007ea-000000000000",
+            "s1023__bulk-00000000000007ea-000000000000",
             "ht_cluster-42__alpha",
         ] {
             s3v_filter::validate_key(valid_key).expect("delimiter keys pass validate_key");
@@ -184,6 +185,18 @@ mod tests {
         assert_eq!(
             shard_for_key_with_routing("s512__doc", 512, ShardRouting::HashTag),
             shard_for_key("s512__doc", 512)
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s512__doc", 1024, ShardRouting::HashTag),
+            512
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s1023__doc", 1024, ShardRouting::HashTag),
+            1023
+        );
+        assert_eq!(
+            shard_for_key_with_routing("s1024__doc", 1024, ShardRouting::HashTag),
+            shard_for_key("s1024__doc", 1024)
         );
         assert_eq!(
             shard_for_key_with_routing("s01__doc", 512, ShardRouting::HashTag),
@@ -228,6 +241,40 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ShardRouting>("\"key_hash\"").unwrap(),
             ShardRouting::KeyHash
+        );
+    }
+
+    #[test]
+    fn pre_existing_256_and_512_shard_mappings_remain_unchanged() {
+        for (key, s256, s512, s1024) in [
+            ("doc-alpha", 16usize, 272usize, 272usize),
+            ("doc-beta", 134, 134, 646),
+            ("user-42", 109, 365, 365),
+            ("cluster-99", 55, 55, 567),
+        ] {
+            assert_eq!(shard_for_key(key, 256), s256, "key={key} shards=256");
+            assert_eq!(shard_for_key(key, 512), s512, "key={key} shards=512");
+            assert_eq!(shard_for_key(key, 1024), s1024, "key={key} shards=1024");
+            assert_eq!(
+                shard_for_key_with_routing(key, 256, ShardRouting::KeyHash),
+                s256
+            );
+            assert_eq!(
+                shard_for_key_with_routing(key, 512, ShardRouting::HashTag),
+                s512
+            );
+        }
+        assert_eq!(
+            shard_for_key_with_routing("ht_cluster-99__a", 256, ShardRouting::HashTag),
+            55
+        );
+        assert_eq!(
+            shard_for_key_with_routing("ht_cluster-99__a", 512, ShardRouting::HashTag),
+            55
+        );
+        assert_eq!(
+            shard_for_key_with_routing("ht_cluster-99__a", 1024, ShardRouting::HashTag),
+            567
         );
     }
 }

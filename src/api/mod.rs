@@ -870,7 +870,7 @@ impl Api {
         self
     }
 
-    /// Configures the default shard count for newly created logical indexes (`1..=512`).
+    /// Configures the default shard count for newly created logical indexes (`1..=1024`).
     pub fn with_default_index_shards(mut self, shards: usize) -> crate::Result<Self> {
         if !(1..=s3v_format::MAX_LOGICAL_SHARDS).contains(&shards) {
             return Err(Error::Invalid(format!(
@@ -886,7 +886,7 @@ impl Api {
         self.default_index_shards
     }
 
-    /// Configures how many coarse-routed shards to probe when a Global Read Tree is present (`1..=512`).
+    /// Configures how many coarse-routed shards to probe when a Global Read Tree is present (`1..=1024`).
     pub fn with_global_tree_shard_probes(mut self, probes: usize) -> Self {
         self.global_tree_shard_probes = probes.clamp(1, s3v_format::MAX_LOGICAL_SHARDS);
         self

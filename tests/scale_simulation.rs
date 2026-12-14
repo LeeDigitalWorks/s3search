@@ -507,7 +507,7 @@ fn run_suite_a() -> Vec<FanoutSimResult> {
 }
 
 fn run_suite_b() -> (Vec<PlacementRoutingEval>, Vec<PlacementRoutingEval>) {
-    let shard_count = MAX_LOGICAL_SHARDS; // 512
+    let shard_count = 512;
     let dim = 24usize;
     let num_clusters = 32usize;
     let vecs_per_cluster = 512usize; // 16,384 total vectors (~32 vectors/shard)
@@ -631,7 +631,7 @@ fn run_suite_c() -> Vec<CompactionEnvelope> {
 
 #[test]
 fn suite_a_shard_fanout_and_bucket_rps_saturation_model() {
-    assert_eq!(MAX_LOGICAL_SHARDS, 512);
+    assert_eq!(MAX_LOGICAL_SHARDS, 1024);
     let results = run_suite_a();
     assert_eq!(results.len(), 4 * 3 * 3 * 5);
 

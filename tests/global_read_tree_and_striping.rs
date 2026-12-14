@@ -1094,14 +1094,14 @@ async fn global_read_tree_64_shard_prunes_to_8_probes_with_high_recall_and_hybri
 
 #[tokio::test]
 async fn billion_scale_format16_max_shards_and_multi_bucket_32_64_routing_invariants() {
-    assert_eq!(MAX_LOGICAL_SHARDS, 512);
+    assert_eq!(MAX_LOGICAL_SHARDS, 1024);
     assert_eq!(MAX_TREE_PACKED_RECORD_PAGES, 65_536);
     assert_eq!(MAX_BATCH_BYTES, 1_048_576);
     assert_eq!(MAX_TREE_CANONICAL_BYTES, 65_536u64 * 1_048_576u64);
 
-    // Canonical billion-scale capacity invariant: 512 shards * 64 GiB/shard == 32 TiB (> 1B-2B x 768d).
+    // Canonical billion-scale capacity invariant: 1024 shards * 64 GiB/shard == 64 TiB (> 1B-2B x 768d).
     let canonical_cluster_bytes = MAX_LOGICAL_SHARDS as u128 * MAX_TREE_CANONICAL_BYTES as u128;
-    assert_eq!(canonical_cluster_bytes, 32u128 * 1024 * 1024 * 1024 * 1024);
+    assert_eq!(canonical_cluster_bytes, 64u128 * 1024 * 1024 * 1024 * 1024);
     let one_billion_768d_bytes = 1_000_000_000u128 * 768 * 4;
     let two_billion_768d_bytes = 2_000_000_000u128 * 768 * 4;
     assert!(canonical_cluster_bytes > two_billion_768d_bytes);

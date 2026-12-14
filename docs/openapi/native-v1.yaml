@@ -1018,7 +1018,7 @@ components:
         shard_count:
           type: integer
           minimum: 1
-          maximum: 512
+          maximum: 1024
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
     NamespaceDescriptor:
@@ -1048,7 +1048,7 @@ components:
         shard_count:
           type: integer
           minimum: 1
-          maximum: 512
+          maximum: 1024
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
     ListNamespacesResponse:

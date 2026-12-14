@@ -1,7 +1,8 @@
 //! End-to-end integration tests for K-shard logical index routing
 //! across S3Vectors and Native HTTP/API data planes (`K = 8` and `K = 16`).
 
-use object_store::memory::InMemory;
+use futures::TryStreamExt;
+use object_store::{ObjectStore, memory::InMemory};
 use s3search::{
     api::{
         Api, ApiConfig, ApiResponse, NativeApi,
@@ -17,7 +18,10 @@ use s3search::{
     storage::ObjectStoreBlob,
     text::FusionStrategy,
 };
-use s3v_format::{MAX_LOGICAL_SHARDS, shard_for_key, shard_idempotency_token};
+use s3v_format::{
+    MAX_LOGICAL_SHARDS, ShardRouting, shard_for_key, shard_for_key_with_routing,
+    shard_idempotency_token,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -966,4 +970,258 @@ async fn sharded_k8_native_api_vector_facets_and_parallel_bm25_rrf_linear_hybrid
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn logical_shard_boundary_lifecycle_and_invalid_count_rejection() {
+    assert_eq!(MAX_LOGICAL_SHARDS, 1024);
+    let backend = Arc::new(InMemory::new());
+    let metadata = Arc::new(ObjectMetadata::new(backend.clone(), "sh-boundary", None).unwrap());
+    let catalog = Arc::new(
+        ObjectCatalog::new(backend.clone(), "sh-boundary", None, metadata.clone()).unwrap(),
+    );
+    let store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+    let engine = Arc::new(Engine::new(metadata.clone(), store.clone()));
+    let api = Arc::new(
+        Api::new(engine, catalog.clone(), api_config())
+            .unwrap()
+            .with_default_index_shards(8)
+            .unwrap()
+            .with_global_tree_shard_probes(16),
+    );
+    let native = NativeApi::new(Arc::clone(&api));
+    let principal = Principal::local("tenant-boundary".into()).unwrap();
+    let bucket = "boundary-bkt";
+    dispatch_ok(
+        &api,
+        &principal,
+        "CreateVectorBucket",
+        json!({ "vectorBucketName": bucket }),
+    )
+    .await;
+
+    // Invalid shard_count (0 and MAX_LOGICAL_SHARDS + 1) must fail before allocating shards or catalog entries.
+    let objs_before: Vec<_> = backend.list(None).try_collect().await.unwrap();
+    let list_before = catalog
+        .list_indexes(principal.tenant(), bucket, ListRequest::default())
+        .await
+        .unwrap();
+    assert!(list_before.items.is_empty());
+
+    for bad in [0usize, MAX_LOGICAL_SHARDS + 1] {
+        let s3v_resp = dispatch_raw(
+            &api,
+            &principal,
+            "CreateIndex",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": format!("bad-s3v-{bad}"),
+                "dimension": 4,
+                "distanceMetric": "cosine",
+                "dataType": "float32",
+                "shard_count": bad,
+            }),
+        )
+        .await;
+        assert_eq!(
+            s3v_resp.status, 400,
+            "S3Vectors expected 400 for shard_count={bad}"
+        );
+
+        let nat_err = native
+            .create_namespace_with_options(
+                &principal,
+                &NamespaceRef {
+                    namespace: bucket.into(),
+                    index: format!("bad-nat-{bad}"),
+                },
+                &IndexSchema {
+                    version: FORMAT_VERSION,
+                    dimension: 4,
+                    metric: Metric::Cosine,
+                },
+                Vec::new(),
+                Some(bad),
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(nat_err, s3search::Error::Invalid(_)),
+            "Native expected Invalid for shard_count={bad}, got {nat_err:?}"
+        );
+    }
+    let objs_after: Vec<_> = backend.list(None).try_collect().await.unwrap();
+    assert_eq!(
+        objs_before.len(),
+        objs_after.len(),
+        "rejected invalid shard_count must not allocate metadata objects"
+    );
+    assert!(
+        catalog
+            .list_indexes(principal.tenant(), bucket, ListRequest::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    // Lifecycle across boundary shard counts: [1, 511, 512, 513, 768, 1023, 1024].
+    // Each shard count runs in its own isolated tenant so accumulated pending retirement receipts
+    // do not trip one tenant's MAX_TENANT_RESOURCES ceiling across independent test cases.
+    for &shards in &[1usize, 511, 512, 513, 768, 1023, 1024] {
+        let principal = Principal::local(format!("tenant-boundary-{shards}")).unwrap();
+        dispatch_ok(
+            &api,
+            &principal,
+            "CreateVectorBucket",
+            json!({ "vectorBucketName": bucket }),
+        )
+        .await;
+        let idx_name = format!("bndry-{shards}");
+        dispatch_ok(
+            &api,
+            &principal,
+            "CreateIndex",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx_name,
+                "dimension": 4,
+                "distanceMetric": "cosine",
+                "dataType": "float32",
+                "shard_count": shards,
+                "shard_routing": "hash_tag",
+            }),
+        )
+        .await;
+
+        let rec = catalog
+            .get_index(principal.tenant(), bucket, &idx_name)
+            .await
+            .unwrap();
+        assert_eq!(rec.shard_count(), shards);
+        assert_eq!(rec.effective_shards().len(), shards);
+
+        // Route keys touching ordinal 0, middle, and highest ordinal `shards - 1`, plus key_hash/hash_tag.
+        let low_key = "s0__low-doc".to_owned();
+        let mid_ord = shards / 2;
+        let mid_key = format!("s{mid_ord}__mid-doc");
+        let high_ord = shards - 1;
+        let high_key = format!("s{high_ord}__high-doc");
+        let tag_key = "ht_group-a__tagged".to_owned();
+        assert_eq!(
+            shard_for_key_with_routing(&low_key, shards, ShardRouting::HashTag),
+            0
+        );
+        assert_eq!(
+            shard_for_key_with_routing(&mid_key, shards, ShardRouting::HashTag),
+            mid_ord
+        );
+        assert_eq!(
+            shard_for_key_with_routing(&high_key, shards, ShardRouting::HashTag),
+            high_ord
+        );
+        assert_eq!(
+            shard_for_key_with_routing(&tag_key, shards, ShardRouting::HashTag),
+            shard_for_key("group-a", shards)
+        );
+
+        let keys = vec![
+            low_key.clone(),
+            mid_key.clone(),
+            high_key.clone(),
+            tag_key.clone(),
+        ];
+        let vecs: Vec<Value> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                json!({
+                    "key": k,
+                    "data": { "float32": unit_vector(4, i + 1, i % 4) },
+                    "metadata": { "shard_count": shards as i64 }
+                })
+            })
+            .collect();
+        dispatch_ok(
+            &api,
+            &principal,
+            "PutVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx_name,
+                "vectors": vecs,
+            }),
+        )
+        .await;
+
+        let got = dispatch_ok(
+            &api,
+            &principal,
+            "GetVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx_name,
+                "keys": keys,
+                "returnData": true,
+                "returnMetadata": true,
+            }),
+        )
+        .await;
+        assert_eq!(got["vectors"].as_array().unwrap().len(), 4);
+
+        let listed = dispatch_ok(
+            &api,
+            &principal,
+            "ListIndexes",
+            json!({ "vectorBucketName": bucket, "prefix": idx_name }),
+        )
+        .await;
+        assert_eq!(listed["indexes"].as_array().unwrap().len(), 1);
+
+        // Reopen catalog + Api on same backend to verify recovery/reopen state.
+        let reopened_meta =
+            Arc::new(ObjectMetadata::new(backend.clone(), "sh-boundary", None).unwrap());
+        let reopened_cat = Arc::new(
+            ObjectCatalog::new(backend.clone(), "sh-boundary", None, reopened_meta.clone())
+                .unwrap(),
+        );
+        let reopened_store =
+            Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let reopened_engine = Arc::new(Engine::new(reopened_meta, reopened_store));
+        let reopened_api =
+            Arc::new(Api::new(reopened_engine, reopened_cat.clone(), api_config()).unwrap());
+        let after_reopen = dispatch_ok(
+            &reopened_api,
+            &principal,
+            "GetVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx_name,
+                "keys": [high_key],
+                "returnData": false,
+                "returnMetadata": true,
+            }),
+        )
+        .await;
+        assert_eq!(after_reopen["vectors"].as_array().unwrap().len(), 1);
+
+        // Clean retirement.
+        dispatch_ok(
+            &reopened_api,
+            &principal,
+            "DeleteIndex",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx_name,
+            }),
+        )
+        .await;
+        assert!(
+            reopened_cat
+                .get_index(principal.tenant(), bucket, &idx_name)
+                .await
+                .is_err()
+        );
+    }
 }
