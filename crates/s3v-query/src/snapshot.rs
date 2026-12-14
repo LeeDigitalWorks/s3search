@@ -125,6 +125,7 @@ pub struct SnapshotCache {
     factory: Arc<dyn ProtectedCheckpointFactory>,
     metrics: Arc<dyn SnapshotObserver>,
     configured_budget: usize,
+    byte_pool: Arc<read_cache::SharedSnapshotBytePool>,
     per_tenant_budget: Option<usize>,
     checkpoints: ReadCache<CheckpointKey, Records>,
     checkpoint_loads: CoalescedLoads<CheckpointKey, Records>,

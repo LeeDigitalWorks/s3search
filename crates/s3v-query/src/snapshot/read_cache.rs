@@ -179,10 +179,97 @@ impl EvictLock {
         Ok(self.0.lock())
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn try_acquire(&self) -> Option<ParkingMutexGuard<'_, ()>> {
         self.0.try_lock()
+    }
+}
+
+type PoolTrimmer = Box<dyn Fn() -> usize + Send + Sync>;
+
+/// Process-local aggregate byte cap shared across all resident sub-caches of one `SnapshotCache`.
+pub(super) struct SharedSnapshotBytePool {
+    limit: usize,
+    used_bytes: AtomicUsize,
+    trim_cursor: AtomicUsize,
+    trimmers: RwLock<Vec<PoolTrimmer>>,
+}
+
+impl SharedSnapshotBytePool {
+    pub(super) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used_bytes: AtomicUsize::new(0),
+            trim_cursor: AtomicUsize::new(0),
+            trimmers: RwLock::new(Vec::new()),
+        })
+    }
+
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(super) fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Acquire)
+    }
+
+    pub(super) fn has_room(&self, charge: usize) -> bool {
+        self.used_bytes.load(Acquire).saturating_add(charge) <= self.limit
+    }
+
+    pub(super) fn try_reserve(&self, charge: usize) -> bool {
+        loop {
+            let cur = self.used_bytes.load(Acquire);
+            let Some(next) = cur.checked_add(charge) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            if self
+                .used_bytes
+                .compare_exchange_weak(cur, next, SeqCst, Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    pub(super) fn release(&self, freed: usize) {
+        if freed > 0 {
+            self.used_bytes.fetch_sub(freed, Release);
+        }
+    }
+
+    pub(super) fn register_trimmer(&self, trimmer: PoolTrimmer) {
+        self.trimmers.write().push(trimmer);
+    }
+
+    pub(super) fn evict_to_make_room(&self, charge: usize) -> bool {
+        if charge > self.limit {
+            return false;
+        }
+        let trimmers = self.trimmers.read();
+        let len = trimmers.len();
+        if len == 0 {
+            return self.has_room(charge);
+        }
+        while !self.has_room(charge) {
+            let start = self.trim_cursor.fetch_add(1, Relaxed) % len;
+            let mut freed_in_pass = 0usize;
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                freed_in_pass = freed_in_pass.saturating_add(trimmers[idx]());
+                if self.has_room(charge) {
+                    return true;
+                }
+            }
+            if freed_in_pass == 0 {
+                break;
+            }
+        }
+        self.has_room(charge)
     }
 }
 
@@ -190,12 +277,14 @@ pub(super) struct ReadCache<K, V> {
     pub(super) budget: usize,
     max_entries: usize,
     pub(super) per_tenant_budget: Option<usize>,
+    track_tenant: Arc<AtomicBool>,
     total_bytes: Arc<AtomicUsize>,
     total_entries: Arc<AtomicUsize>,
     access_clock: Arc<AtomicU64>,
     pub(super) evicting: Arc<AtomicBool>,
     pub(super) evict_lock: Arc<EvictLock>,
     pub(super) stripes: Arc<[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES]>,
+    byte_pool: Option<Arc<SharedSnapshotBytePool>>,
 }
 
 impl<K, V> Clone for ReadCache<K, V> {
@@ -204,12 +293,14 @@ impl<K, V> Clone for ReadCache<K, V> {
             budget: self.budget,
             max_entries: self.max_entries,
             per_tenant_budget: self.per_tenant_budget,
+            track_tenant: Arc::clone(&self.track_tenant),
             total_bytes: Arc::clone(&self.total_bytes),
             total_entries: Arc::clone(&self.total_entries),
             access_clock: Arc::clone(&self.access_clock),
             evicting: Arc::clone(&self.evicting),
             evict_lock: Arc::clone(&self.evict_lock),
             stripes: Arc::clone(&self.stripes),
+            byte_pool: self.byte_pool.clone(),
         }
     }
 }
@@ -1166,13 +1257,72 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             budget,
             max_entries,
             per_tenant_budget: None,
+            track_tenant: Arc::new(AtomicBool::new(false)),
             total_bytes: Arc::new(AtomicUsize::new(0)),
             total_entries: Arc::new(AtomicUsize::new(0)),
             access_clock: Arc::new(AtomicU64::new(1)),
             evicting: Arc::new(AtomicBool::new(false)),
             evict_lock: Arc::new(EvictLock::new()),
             stripes: Arc::new(stripes),
+            byte_pool: None,
         }
+    }
+
+    pub(super) fn attach_byte_pool(&mut self, pool: Arc<SharedSnapshotBytePool>)
+    where
+        K: Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        debug_assert_eq!(self.total_bytes.load(Acquire), 0);
+        let stripes_w = Arc::downgrade(&self.stripes);
+        let entries_w = Arc::downgrade(&self.total_entries);
+        let bytes_w = Arc::downgrade(&self.total_bytes);
+        let clock_w = Arc::downgrade(&self.access_clock);
+        let lock_w = Arc::downgrade(&self.evict_lock);
+        let tenant_w = Arc::downgrade(&self.track_tenant);
+        let pool_w = Arc::downgrade(&pool);
+        pool.register_trimmer(Box::new(move || {
+            let (
+                Some(stripes),
+                Some(total_entries),
+                Some(total_bytes),
+                Some(access_clock),
+                Some(evict_lock),
+                Some(track_tenant),
+                Some(pool),
+            ) = (
+                stripes_w.upgrade(),
+                entries_w.upgrade(),
+                bytes_w.upgrade(),
+                clock_w.upgrade(),
+                lock_w.upgrade(),
+                tenant_w.upgrade(),
+                pool_w.upgrade(),
+            )
+            else {
+                return 0;
+            };
+            if total_entries.load(Acquire) == 0 {
+                return 0;
+            }
+            let Some(_evict) = evict_lock.try_acquire() else {
+                return 0;
+            };
+            let mut evicted = Vec::with_capacity(1);
+            let freed = evict_oldest_across_stripes_from_parts(
+                &stripes,
+                &total_entries,
+                &total_bytes,
+                &access_clock,
+                track_tenant.load(Acquire),
+                Some(&pool),
+                &mut evicted,
+            );
+            drop(_evict);
+            drop(evicted);
+            freed
+        }));
+        self.byte_pool = Some(pool);
     }
 
     fn next_seq(&self) -> u64 {
@@ -1220,6 +1370,16 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             .map(|entry| f(entry.value.as_ref()))
     }
 
+    pub(super) fn peek_clone(&self, key: &K) -> Option<Arc<V>> {
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        self.stripes[idx]
+            .read()
+            .entries
+            .peek_hashed(hash, key)
+            .map(|entry| Arc::clone(&entry.value))
+    }
+
     pub(super) fn find_max_by<T, B: Ord>(
         &self,
         mut predicate: impl FnMut(&K, &V) -> bool,
@@ -1244,6 +1404,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn set_per_tenant_budget(&mut self, bytes: Option<usize>) {
         let was_none = self.per_tenant_budget.is_none();
         self.per_tenant_budget = bytes;
+        self.track_tenant.store(bytes.is_some(), Release);
         if let Some(cap) = bytes {
             let mut evicted_entries = Vec::new();
             {
@@ -1345,6 +1506,9 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         if total_removed > 0 {
             self.total_entries.fetch_sub(total_removed, Release);
             self.total_bytes.fetch_sub(total_freed, Release);
+            if let Some(pool) = &self.byte_pool {
+                pool.release(total_freed);
+            }
         }
         total_removed
     }
@@ -1417,7 +1581,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             {
                 continue;
             }
-            loop {
+            let reserved_local = loop {
                 let cur_bytes = self.total_bytes.load(Acquire);
                 if cur_bytes.saturating_add(charge) > budget {
                     self.total_entries.fetch_sub(1, Release);
@@ -1428,40 +1592,31 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     .compare_exchange_weak(cur_bytes, cur_bytes + charge, SeqCst, Relaxed)
                     .is_ok()
                 {
-                    return true;
+                    break true;
                 }
+            };
+            if reserved_local
+                && let Some(pool) = &self.byte_pool
+                && !pool.try_reserve(charge)
+            {
+                self.total_bytes.fetch_sub(charge, Release);
+                self.total_entries.fetch_sub(1, Release);
+                return false;
             }
+            return true;
         }
     }
 
     fn evict_oldest_across_stripes_collecting(&self, evicted: &mut Vec<CacheEntry<K, V>>) -> bool {
-        let mut best: Option<((bool, u8, u64), usize)> = None;
-        for (idx, stripe_lock) in self.stripes.iter().enumerate() {
-            let stripe = stripe_lock.read();
-            let has_cold = stripe.entries.has_cold();
-            if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
-                let candidate = (!has_cold, tail_freq, entry.access_seq);
-                if best.is_none_or(|(best_key, _)| candidate < best_key) {
-                    best = Some((candidate, idx));
-                }
-            }
-        }
-        let Some((_, idx)) = best else {
-            return false;
-        };
-        let track_tenant = self.per_tenant_budget.is_some();
-        let entry = {
-            let mut stripe = self.stripes[idx].write();
-            stripe.evict_oldest(track_tenant, &self.access_clock)
-        };
-        let Some(entry) = entry else {
-            return false;
-        };
-        let charge = entry.charge;
-        evicted.push(entry);
-        self.total_entries.fetch_sub(1, Release);
-        self.total_bytes.fetch_sub(charge, Release);
-        true
+        evict_oldest_across_stripes_from_parts(
+            &self.stripes,
+            &self.total_entries,
+            &self.total_bytes,
+            &self.access_clock,
+            self.per_tenant_budget.is_some(),
+            self.byte_pool.as_deref(),
+            evicted,
+        ) > 0
     }
 
     fn evict_oldest_for_tenant_across_stripes_collecting(
@@ -1503,6 +1658,9 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         evicted.push(entry);
         self.total_entries.fetch_sub(1, Release);
         self.total_bytes.fetch_sub(charge, Release);
+        if let Some(pool) = &self.byte_pool {
+            pool.release(charge);
+        }
         true
     }
 
@@ -1559,6 +1717,10 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
         if charge > budget
             || budget == 0
+            || self
+                .byte_pool
+                .as_ref()
+                .is_some_and(|pool| charge > pool.limit())
             || self
                 .per_tenant_budget
                 .is_some_and(|cap| charge > cap || cap == 0)
@@ -1627,22 +1789,48 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             }
         }
 
-        let mut evicted_entries = Vec::new();
-        let result = {
-            let _evict = self.evict_lock.acquire();
-            self.evicting.store(true, SeqCst);
-            let _reset = ResetEvictingFlag(&self.evicting);
-            self.remember_with_budget_collecting(
-                key,
-                value,
-                charge,
-                budget,
-                trace,
-                &mut evicted_entries,
-            )
-        };
-        drop(evicted_entries);
-        result
+        if let Some(pool) = &self.byte_pool
+            && !pool.has_room(charge)
+        {
+            pool.evict_to_make_room(charge);
+        }
+        let mut pending_key = key;
+        let mut pending_value = value;
+        for attempt in 0..8 {
+            let mut evicted_entries = Vec::new();
+            let outcome = {
+                let _evict = self.evict_lock.acquire();
+                self.evicting.store(true, SeqCst);
+                let _reset = ResetEvictingFlag(&self.evicting);
+                self.remember_with_budget_collecting(
+                    pending_key,
+                    pending_value,
+                    charge,
+                    budget,
+                    trace.as_deref_mut(),
+                    &mut evicted_entries,
+                )
+            };
+            drop(evicted_entries);
+            match outcome {
+                Ok(cached) => return cached,
+                Err((ret_key, ret_val)) => {
+                    pending_key = ret_key;
+                    pending_value = ret_val;
+                    let made_room = self
+                        .byte_pool
+                        .as_ref()
+                        .is_some_and(|pool| pool.evict_to_make_room(charge));
+                    if !made_room && attempt >= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(t) = trace {
+            t.bypassed += 1;
+        }
+        pending_value
     }
 
     pub(super) fn remember_with_budget_locked(
@@ -1651,19 +1839,44 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         value: Arc<V>,
         charge: usize,
         budget: usize,
-        trace: Option<&mut WalRetentionTiming>,
+        mut trace: Option<&mut WalRetentionTiming>,
     ) -> Arc<V> {
+        if charge > budget
+            || budget == 0
+            || self
+                .byte_pool
+                .as_ref()
+                .is_some_and(|pool| charge > pool.limit())
+        {
+            if let Some(t) = trace {
+                t.bypassed += 1;
+            }
+            return value;
+        }
+        if let Some(pool) = &self.byte_pool
+            && !pool.has_room(charge)
+        {
+            pool.evict_to_make_room(charge);
+        }
         let mut evicted_entries = Vec::new();
-        let result = self.remember_with_budget_collecting(
+        let outcome = self.remember_with_budget_collecting(
             key,
             value,
             charge,
             budget,
-            trace,
+            trace.as_deref_mut(),
             &mut evicted_entries,
         );
         drop(evicted_entries);
-        result
+        match outcome {
+            Ok(cached) => cached,
+            Err((_, ret_val)) => {
+                if let Some(t) = trace {
+                    t.bypassed += 1;
+                }
+                ret_val
+            }
+        }
     }
 
     fn remember_with_budget_collecting(
@@ -1674,7 +1887,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         budget: usize,
         trace: Option<&mut WalRetentionTiming>,
         evicted_entries: &mut Vec<CacheEntry<K, V>>,
-    ) -> Arc<V> {
+    ) -> Result<Arc<V>, (K, Arc<V>)> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
@@ -1697,7 +1910,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 }
                 drop(stripe);
                 drop(value);
-                return existing_val;
+                return Ok(existing_val);
             }
         }
         let mut evicted = 0usize;
@@ -1717,6 +1930,9 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 break;
             }
             if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
+                if self.byte_pool.is_some() {
+                    return Err((key, value));
+                }
                 if spins < 4 {
                     std::hint::spin_loop();
                 } else {
@@ -1740,8 +1956,48 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         if let Some(old) = replaced {
             evicted_entries.push(old);
         }
-        value
+        Ok(value)
     }
+}
+
+fn evict_oldest_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
+    stripes: &[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES],
+    total_entries: &AtomicUsize,
+    total_bytes: &AtomicUsize,
+    access_clock: &AtomicU64,
+    track_tenant: bool,
+    byte_pool: Option<&SharedSnapshotBytePool>,
+    evicted: &mut Vec<CacheEntry<K, V>>,
+) -> usize {
+    let mut best: Option<((bool, u8, u64), usize)> = None;
+    for (idx, stripe_lock) in stripes.iter().enumerate() {
+        let stripe = stripe_lock.read();
+        let has_cold = stripe.entries.has_cold();
+        if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
+            let candidate = (!has_cold, tail_freq, entry.access_seq);
+            if best.is_none_or(|(best_key, _)| candidate < best_key) {
+                best = Some((candidate, idx));
+            }
+        }
+    }
+    let Some((_, idx)) = best else {
+        return 0;
+    };
+    let entry = {
+        let mut stripe = stripes[idx].write();
+        stripe.evict_oldest(track_tenant, access_clock)
+    };
+    let Some(entry) = entry else {
+        return 0;
+    };
+    let charge = entry.charge;
+    evicted.push(entry);
+    total_entries.fetch_sub(1, Release);
+    total_bytes.fetch_sub(charge, Release);
+    if let Some(pool) = byte_pool {
+        pool.release(charge);
+    }
+    charge
 }
 
 impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {

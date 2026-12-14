@@ -1111,3 +1111,69 @@ async fn multi_page_candidate_wave_acquires_single_cpu_permit_without_starvation
         "entire 3-page candidate wave must acquire CPU scoring permit exactly once"
     );
 }
+
+#[test]
+fn selected_record_charge_with_payload_omits_unused_text_and_metadata() {
+    let observer = Arc::new(WorkspaceObserver::default());
+    let dim = 4usize;
+    let base_per_record =
+        size_of::<VersionedDocument>() + s3v_filter::MAX_ID_BYTES + dim * size_of::<f32>();
+
+    let cases = [
+        (
+            "neither_text_nor_metadata",
+            3usize,
+            false,
+            false,
+            3 * base_per_record,
+        ),
+        (
+            "metadata_only",
+            3,
+            true,
+            false,
+            3 * (base_per_record + s3v_filter::MAX_METADATA_BYTES),
+        ),
+        (
+            "text_only",
+            3,
+            false,
+            true,
+            3 * (base_per_record + s3v_format::MAX_TEXT_BYTES),
+        ),
+        (
+            "both_text_and_metadata",
+            3,
+            true,
+            true,
+            selected_record_charge(3, dim).unwrap(),
+        ),
+        ("zero_count", 0, true, true, 0),
+    ];
+
+    for (name, count, include_metadata, include_text, expected) in cases {
+        let charge =
+            selected_record_charge_with_payload(count, dim, include_metadata, include_text)
+                .unwrap_or_else(|err| panic!("{name}: unexpected error {err:?}"));
+        assert_eq!(charge, expected, "{name}");
+
+        let owner =
+            SharedCompactWorkspaceBudget::with_capacity(charge.max(1), observer.clone()).unwrap();
+        let _res = owner
+            .select_records_with_payload(count, dim, include_metadata, include_text)
+            .unwrap_or_else(|err| panic!("{name}: reserve failed {err:?}"));
+    }
+
+    assert!(
+        selected_record_charge_with_payload(usize::MAX, dim, false, false).is_err(),
+        "overflow_without_text_or_metadata"
+    );
+    assert!(
+        selected_record_charge_with_payload(usize::MAX, dim, true, false).is_err(),
+        "overflow_metadata_only"
+    );
+    assert!(
+        selected_record_charge_with_payload(1, 0, false, false).is_err(),
+        "invalid_zero_dimension"
+    );
+}

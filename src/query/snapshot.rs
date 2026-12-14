@@ -379,6 +379,16 @@ impl SnapshotCache {
         self.inner.prewarmer()
     }
 
+    pub(crate) fn cached_shard_filter_definitely_empty(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+        filter: &crate::query::Filter,
+    ) -> bool {
+        self.inner
+            .cached_shard_filter_definitely_empty(index, snapshot, filter)
+    }
+
     #[cfg(test)]
     async fn load(&self, store: &dyn BlobStore, key: CheckpointKey) -> Result<Arc<Records>> {
         self.inner

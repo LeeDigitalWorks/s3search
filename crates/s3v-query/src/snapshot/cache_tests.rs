@@ -2404,10 +2404,20 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
     );
     let canonical_budget = budget - (budget / 8) - (budget / 4);
     assert_eq!(cache.compact_candidates.budget, canonical_budget / 4);
-    assert_eq!(cache.compact_rerank_pages.budget, canonical_budget * 3 / 4);
+    assert_eq!(cache.compact_rerank_pages.budget, canonical_budget * 5 / 16);
+    assert_eq!(
+        cache.hierarchical_l1_partitions.budget,
+        canonical_budget / 8
+    );
+    assert_eq!(cache.delta_overlays.budget, canonical_budget / 8);
     assert!(
-        cache.compact_candidates.budget + cache.compact_rerank_pages.budget <= budget,
-        "compact budgets must stay within configured_budget"
+        cache.compact_candidates.budget
+            + cache.compact_rerank_pages.budget
+            + cache.hierarchical_l1_partitions.budget
+            + cache.centroid_directories.budget
+            + cache.delta_overlays.budget
+            <= canonical_budget,
+        "all primary ANN sub-cache budgets including delta_overlays must fit within canonical_budget"
     );
 
     // Equal cap (8192 == 8192) disables per-tenant tracking, unlocking lockless shared_get.
@@ -2436,6 +2446,133 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
     cache.set_per_tenant_budget(0);
     assert_eq!(cache.checkpoints.per_tenant_budget, Some(0));
     assert_eq!(cache.compact_rerank_pages.per_tenant_budget, Some(0));
+}
+
+#[test]
+fn snapshot_cache_enforces_aggregate_budget_across_modes_and_subcaches() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let budget = 256 * 1024usize;
+    for reuse_replay in [false, true] {
+        for cache_pages in [false, true] {
+            let mut cache = SnapshotCache::new_with_replay_cache(
+                budget,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+                reuse_replay,
+            );
+            cache.share_checkpoint_loads(cache_pages);
+            assert!(
+                cache.checkpoints.budget
+                    + cache.packed_manifests.budget
+                    + cache.packed_pages.budget
+                    + cache.packed_point_records.budget
+                    <= budget,
+                "canonical packed/checkpoint budgets exceeded total budget (reuse_replay={reuse_replay}, cache_pages={cache_pages})"
+            );
+
+            for i in 0..48usize {
+                let id = IndexId {
+                    tenant: format!("t-{}", i % 3),
+                    index: format!("s-{i}"),
+                };
+                let manifest = ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{i}/manifest"),
+                        sha256: format!("{i:064x}"),
+                        bytes: 128,
+                    },
+                };
+                let ckpt = CheckpointKey::new(id.clone(), schema.clone(), manifest);
+                let page_key = CheckpointPageKey {
+                    checkpoint: ckpt.clone(),
+                    object: ObjectRef {
+                        key: format!("checkpoints/{i}/page"),
+                        sha256: format!("{i:064x}"),
+                        bytes: 256,
+                    },
+                };
+                cache
+                    .checkpoints
+                    .remember(ckpt.clone(), Records::new(), 4096);
+                cache
+                    .packed_pages
+                    .remember(page_key.clone(), Records::new(), 4096);
+                cache.compact_rerank_pages.remember(
+                    page_key.clone(),
+                    crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                    4096,
+                );
+                cache.hierarchical_l1_partitions.remember(
+                    HierarchicalPartitionKey {
+                        checkpoint: ckpt.clone(),
+                        l0: 0,
+                    },
+                    HierarchicalL1Partition::new(0, Vec::new(), None, false),
+                    4096,
+                );
+                cache.delta_overlays.remember(
+                    ckpt.clone(),
+                    crate::snapshot::replay_cache::ReplayOverlay {
+                        changed: Default::default(),
+                        records: Default::default(),
+                    },
+                    4096,
+                );
+                cache.centroid_directories.remember(
+                    ckpt.clone(),
+                    Arc::new(TestSummaryView {
+                        packed: true,
+                        has_delta: Some(false),
+                        pages: Vec::new(),
+                        obj: page_key.object.clone(),
+                    }),
+                    2048,
+                );
+                cache.columnar_rerank_indexes().put(
+                    format!("idx-sha-{i}"),
+                    Arc::new(crate::snapshot::cache::CachedColumnarRerankIndex {
+                        header: s3v_format::ColumnarRerankHeader {
+                            index: id,
+                            schema: schema.clone(),
+                            cursor: 1,
+                            precision: s3v_format::VectorStoragePrecision::F32,
+                            row_count: 4,
+                            total_bytes: 64,
+                            key_offsets_offset: 0,
+                            key_offsets_len: 8,
+                            sorted_keys_offset: 8,
+                            sorted_keys_len: 8,
+                            sequences_offset: 16,
+                            sequences_len: 32,
+                            vectors_offset: 48,
+                            vectors_len: 32,
+                            metadata_offsets_offset: 80,
+                            metadata_offsets_len: 8,
+                            metadata_blob_offset: 88,
+                            metadata_blob_len: 0,
+                        },
+                        keys: vec![format!("key-{i}"); 8],
+                        sequences: vec![1, 2, 3, 4],
+                    }),
+                );
+                assert!(
+                    cache.resident_bytes() <= budget,
+                    "aggregate resident bytes {} exceeded budget {budget} at step {i} (reuse_replay={reuse_replay}, cache_pages={cache_pages})",
+                    cache.resident_bytes()
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -3336,6 +3473,430 @@ fn snapshot_cache_borrowed_probe_helpers_hit_cached_entries() {
     );
     let hit_page = cache.cached_centroid_page(&ckpt, &page_ref).unwrap();
     assert!(Arc::ptr_eq(&inserted_page, &hit_page));
+}
+
+#[test]
+fn hierarchical_partition_charge_accounts_lazy_center_tables() {
+    use crate::snapshot::cache::hierarchical_partition_charge;
+    use s3v_index::centroid_blocks::{Cluster, ClusterFieldHint, ClusterFilterHints};
+
+    let empty = HierarchicalL1Partition::new(0, Vec::new(), None, false);
+    assert!(hierarchical_partition_charge(&empty) >= 1024);
+
+    let meta_sample = s3v_format::ColumnarRerankPageMeta {
+        row_count: 1,
+        first_cluster_row: 0,
+        precision: s3v_format::VectorStoragePrecision::F16,
+        sequences_offset: 0,
+        vectors_offset: 8,
+        metadata_offsets_offset: 16,
+        metadata_blob_offset: 24,
+        metadata_blob_len: 0,
+        total_plaintext_bytes: 64,
+    };
+
+    for dim in [513usize, 768usize, 1025usize] {
+        let mut fields = BTreeMap::new();
+        for f in 0..8usize {
+            fields.insert(
+                format!("meta_field_long_name_{f}"),
+                ClusterFieldHint {
+                    present_count: 64,
+                    numeric_count: 64,
+                    min_number: Some(serde_json::Number::from(0)),
+                    max_number: Some(serde_json::Number::from(100)),
+                },
+            );
+        }
+        let obj = ObjectRef {
+            key: "checkpoints/tenant/idx/l1-postings/very/long/object/path/0001".into(),
+            sha256: "a".repeat(64),
+            bytes: 1024,
+        };
+        let rerank_obj = ObjectRef {
+            key: "checkpoints/tenant/idx/l1-rerank/very/long/object/path/0001".into(),
+            sha256: "b".repeat(64),
+            bytes: 2048,
+        };
+        let clusters: Vec<Cluster> = (0..8)
+            .map(|_| Cluster {
+                center: vec![0.1_f64; dim],
+                pages: vec![obj.clone()],
+                encoding: Some(s3v_index::Encoding::ExRaBitQ4),
+                rerank_pages: vec![rerank_obj.clone()],
+                filter_terms: Some(vec![42u64; 128]),
+                filter_hints: Some(ClusterFilterHints {
+                    row_count: 64,
+                    fields: fields.clone(),
+                    fields_truncated: false,
+                }),
+                colocated_rerank: false,
+                columnar_rerank_meta: vec![meta_sample.clone(); 4],
+                posting_row_offsets: vec![0u32; 64],
+            })
+            .collect();
+        let populated =
+            HierarchicalL1Partition::new(0, clusters, Some(s3v_index::Encoding::ExRaBitQ4), false);
+
+        // Force initialization of every lazy center table representation.
+        let _flat = populated.flat_centers().expect("flat centers");
+        let shared = populated.shared_centers();
+        let rotated = populated
+            .rotated_centers_f32(dim)
+            .expect("rotated f32 centers");
+        assert_eq!(shared.len(), 8);
+        assert_eq!(shared[0].len(), dim);
+        assert_eq!(rotated.len(), 8);
+
+        let rot_dim = dim.next_power_of_two();
+        let per_cluster_actual = dim * size_of::<f64>()
+            + dim * size_of::<f32>()
+            + dim * size_of::<f64>()
+            + rot_dim * size_of::<f32>()
+            + 128 * size_of::<u64>()
+            + 8 * (24 + size_of::<ClusterFieldHint>())
+            + 4 * size_of::<s3v_format::ColumnarRerankPageMeta>()
+            + 64 * size_of::<u32>()
+            + 2 * (size_of::<ObjectRef>() + obj.key.len() + obj.sha256.len());
+        let expected_min = 8 * per_cluster_actual;
+        let charge = hierarchical_partition_charge(&populated);
+        assert!(
+            charge >= expected_min,
+            "dim={dim} charge {charge} must cover initialized lazy tables and metadata >= {expected_min}"
+        );
+    }
+}
+
+struct TestSummaryView {
+    packed: bool,
+    has_delta: Option<bool>,
+    pages: Vec<(bool, Option<[u64; 4]>)>,
+    obj: ObjectRef,
+}
+
+#[async_trait::async_trait]
+impl ProtectedCheckpointView for TestSummaryView {
+    fn packed(&self) -> bool {
+        self.packed
+    }
+    fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+    fn page_may_match(&self, ordinal: usize, _filter: &s3v_filter::Filter) -> bool {
+        self.pages[ordinal].0
+    }
+    fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
+        CanonicalPageIdentity {
+            object: &self.obj,
+            watermark: 1,
+            first: "",
+            last: "",
+            bytes: 0,
+            summary: self.pages[ordinal].1,
+        }
+    }
+    fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+        None
+    }
+    fn has_delta_overlay(&self) -> bool {
+        self.has_delta.unwrap_or(true)
+    }
+    fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+        None
+    }
+    async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+        unreachable!()
+    }
+    async fn read_centroid_page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+    ) -> Result<CentroidPageData> {
+        unreachable!()
+    }
+    async fn read_centroid_page_with_budget(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+        _: &SharedDecodedCentroidPageBudget,
+    ) -> Result<CentroidPageData> {
+        unreachable!()
+    }
+    async fn read_rerank_page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+    ) -> Result<Vec<VersionedDocument>> {
+        unreachable!()
+    }
+    async fn read_page_with_workspace(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: usize,
+        _: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        unreachable!()
+    }
+    async fn read_rerank_page_with_workspace(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+        _: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        unreachable!()
+    }
+    async fn read_candidate_batch(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+        _: s3v_index::Encoding,
+    ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+        unreachable!()
+    }
+}
+
+struct DefaultDeltaView(TestSummaryView);
+
+#[async_trait::async_trait]
+impl ProtectedCheckpointView for DefaultDeltaView {
+    fn packed(&self) -> bool {
+        self.0.packed()
+    }
+    fn page_count(&self) -> usize {
+        self.0.page_count()
+    }
+    fn page_may_match(&self, ordinal: usize, filter: &s3v_filter::Filter) -> bool {
+        self.0.page_may_match(ordinal, filter)
+    }
+    fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
+        self.0.page_identity(ordinal)
+    }
+    fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+        None
+    }
+    fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+        None
+    }
+    async fn read_page(&self, s: SnapshotReadRef<'_>, o: usize) -> Result<Records> {
+        self.0.read_page(s, o).await
+    }
+    async fn read_centroid_page(
+        &self,
+        s: SnapshotReadRef<'_>,
+        r: &ObjectRef,
+    ) -> Result<CentroidPageData> {
+        self.0.read_centroid_page(s, r).await
+    }
+    async fn read_centroid_page_with_budget(
+        &self,
+        s: SnapshotReadRef<'_>,
+        r: &ObjectRef,
+        b: &SharedDecodedCentroidPageBudget,
+    ) -> Result<CentroidPageData> {
+        self.0.read_centroid_page_with_budget(s, r, b).await
+    }
+    async fn read_rerank_page(
+        &self,
+        s: SnapshotReadRef<'_>,
+        r: &ObjectRef,
+    ) -> Result<Vec<VersionedDocument>> {
+        self.0.read_rerank_page(s, r).await
+    }
+    async fn read_page_with_workspace(
+        &self,
+        s: SnapshotReadRef<'_>,
+        o: usize,
+        w: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        self.0.read_page_with_workspace(s, o, w).await
+    }
+    async fn read_rerank_page_with_workspace(
+        &self,
+        s: SnapshotReadRef<'_>,
+        r: &ObjectRef,
+        w: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        self.0.read_rerank_page_with_workspace(s, r, w).await
+    }
+    async fn read_candidate_batch(
+        &self,
+        s: SnapshotReadRef<'_>,
+        r: &ObjectRef,
+        e: s3v_index::Encoding,
+    ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+        self.0.read_candidate_batch(s, r, e).await
+    }
+}
+
+#[test]
+fn cached_shard_filter_definitely_empty_enforces_zero_false_negatives() {
+    use s3v_filter::Filter;
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let obj = ObjectRef {
+        key: "p0".into(),
+        sha256: "0".repeat(64),
+        bytes: 64,
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let id = IndexId {
+        tenant: "t".into(),
+        index: "idx".into(),
+    };
+    let filter = Filter::Eq {
+        field: "shard".into(),
+        value: serde_json::json!(0),
+    };
+    let snap_for_gen = |gen_num: u64| {
+        let m = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: gen_num,
+            indexed_through: 100,
+            object: ObjectRef {
+                key: format!("checkpoints/{gen_num}/manifest"),
+                sha256: "a".repeat(64),
+                bytes: 128,
+            },
+        };
+        let s = Snapshot {
+            wal_floor: 100,
+            schema: schema.clone(),
+            cursor: 100,
+            wal: Vec::new(),
+            manifest: Some(m.clone()),
+            slot_cut: None,
+        };
+        let k = CheckpointKey::new(id.clone(), schema.clone(), m);
+        (s, k)
+    };
+    let (clean_snap, ckpt_key) = snap_for_gen(1);
+
+    // Uncached directory -> false
+    let cache = SnapshotCache::new(
+        4 * 1024 * 1024,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+    );
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &clean_snap, &filter));
+
+    // Cached packed directory with clean WAL, no deltas, all summaries present and missing -> true
+    cache.centroid_directories.remember(
+        ckpt_key,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: vec![(false, Some([0; 4])), (false, Some([0; 4]))],
+            obj: obj.clone(),
+        }),
+        1024,
+    );
+    assert!(cache.cached_shard_filter_definitely_empty(&id, &clean_snap, &filter));
+
+    // Pre-watermark WAL entry (seq <= 100, cursor == 100) still skips safely -> true
+    let mut pre_watermark_wal_snap = clean_snap.clone();
+    pre_watermark_wal_snap
+        .wal
+        .push(wal_key(&id, &schema, 100).reference);
+    assert!(cache.cached_shard_filter_definitely_empty(&id, &pre_watermark_wal_snap, &filter));
+
+    // Cursor ahead of indexed_through -> false
+    let mut cursor_ahead_snap = clean_snap.clone();
+    cursor_ahead_snap.cursor = 101;
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &cursor_ahead_snap, &filter));
+
+    // Post-watermark WAL entry (seq 101 > 100) -> false
+    let mut wal_snap = clean_snap.clone();
+    wal_snap.wal.push(wal_key(&id, &schema, 101).reference);
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &wal_snap, &filter));
+
+    // Delta overlay present -> false
+    let (delta_snap, delta_key) = snap_for_gen(2);
+    cache.centroid_directories.remember(
+        delta_key,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(true),
+            pages: vec![(false, Some([0; 4]))],
+            obj: obj.clone(),
+        }),
+        1024,
+    );
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &delta_snap, &filter));
+
+    // Missing page summary -> false
+    let (nosum_snap, nosum_key) = snap_for_gen(3);
+    cache.centroid_directories.remember(
+        nosum_key,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: vec![(false, Some([0; 4])), (false, None)],
+            obj: obj.clone(),
+        }),
+        1024,
+    );
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &nosum_snap, &filter));
+
+    // Non-packed view -> false
+    let (unpacked_snap, unpacked_key) = snap_for_gen(4);
+    cache.centroid_directories.remember(
+        unpacked_key,
+        Arc::new(TestSummaryView {
+            packed: false,
+            has_delta: Some(false),
+            pages: vec![(false, Some([0; 4]))],
+            obj: obj.clone(),
+        }),
+        1024,
+    );
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &unpacked_snap, &filter));
+
+    // Any matching page summary -> false
+    let (match_snap, match_key) = snap_for_gen(5);
+    cache.centroid_directories.remember(
+        match_key,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: vec![(false, Some([0; 4])), (true, Some([1; 4]))],
+            obj: obj.clone(),
+        }),
+        1024,
+    );
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &match_snap, &filter));
+
+    // Zero packed pages -> vacuously empty -> true
+    let (empty_pages_snap, empty_pages_key) = snap_for_gen(6);
+    cache.centroid_directories.remember(
+        empty_pages_key,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: obj.clone(),
+        }),
+        1024,
+    );
+    assert!(cache.cached_shard_filter_definitely_empty(&id, &empty_pages_snap, &filter));
+
+    // Default trait `has_delta_overlay()` fails closed (`true`) -> false
+    let (default_delta_snap, default_delta_key) = snap_for_gen(7);
+    cache.centroid_directories.remember(
+        default_delta_key,
+        Arc::new(DefaultDeltaView(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: vec![(false, Some([0; 4]))],
+            obj,
+        })),
+        1024,
+    );
+    assert!(!cache.cached_shard_filter_definitely_empty(&id, &default_delta_snap, &filter));
 }
 
 #[test]

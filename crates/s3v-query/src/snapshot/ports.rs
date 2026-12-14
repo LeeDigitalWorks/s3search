@@ -442,6 +442,11 @@ pub trait ProtectedCandidateBatch: Send + Sync {
     fn colocated_rerank_slice(&self) -> Option<Bytes> {
         None
     }
+
+    /// Estimated total resident heap + payload bytes owned by this batch (including any lazy decode state).
+    fn resident_bytes_estimate(&self) -> usize {
+        0
+    }
 }
 
 /// One selected candidate row for selective rerank page materialization.
@@ -499,6 +504,9 @@ pub trait ProtectedCheckpointView: Send + Sync {
     }
     fn hierarchical_l0_count(&self) -> usize {
         0
+    }
+    fn has_delta_overlay(&self) -> bool {
+        true
     }
     async fn load_hierarchical_l1_partition(
         &self,

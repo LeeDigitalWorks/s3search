@@ -399,6 +399,13 @@ macro_rules! impl_protected_view {
                     .map_err(QueryError::backend)
             }
 
+            fn has_delta_overlay(&self) -> bool {
+                self.0
+                    .delta_segments
+                    .as_deref()
+                    .is_some_and(|deltas| !deltas.is_empty())
+            }
+
             async fn load_delta_overlay(
                 &self,
                 store: SnapshotReadRef<'_>,
@@ -884,6 +891,49 @@ impl ProtectedCandidateBatch for RootCandidateBatch {
 
     fn colocated_rerank_slice(&self) -> Option<Bytes> {
         self.colocated_rerank.clone()
+    }
+
+    fn resident_bytes_estimate(&self) -> usize {
+        let base = std::mem::size_of::<Self>()
+            .saturating_add(self.payload.len())
+            .saturating_add(self.colocated_rerank.as_ref().map_or(0, Bytes::len));
+        let decoded_bytes = if let Some(cached) = self.decoded.get() {
+            cached.iter().fold(
+                cached.capacity().saturating_mul(std::mem::size_of::<(
+                    usize,
+                    s3v_index::compact_candidates::OwnedPage,
+                )>()),
+                |acc, (_, page)| acc.saturating_add(page.resident_bytes()),
+            )
+        } else if self.dimension == 0 {
+            0
+        } else if self.bundled {
+            match candidate_frames(&self.payload) {
+                Ok(frames) => frames.iter().fold(
+                    frames.len().saturating_mul(std::mem::size_of::<(
+                        usize,
+                        s3v_index::compact_candidates::OwnedPage,
+                    )>()),
+                    |acc, (_, range)| {
+                        acc.saturating_add(s3v_index::compact_candidates::estimate_decoded_bytes(
+                            &self.payload[range.clone()],
+                            self.encoding,
+                            self.dimension,
+                        ))
+                    },
+                ),
+                Err(_) => self.payload.len().saturating_mul(4),
+            }
+        } else {
+            std::mem::size_of::<(usize, s3v_index::compact_candidates::OwnedPage)>().saturating_add(
+                s3v_index::compact_candidates::estimate_decoded_bytes(
+                    &self.payload,
+                    self.encoding,
+                    self.dimension,
+                ),
+            )
+        };
+        base.saturating_add(decoded_bytes)
     }
 
     fn frame_for_member(&self, member: usize) -> QueryResult<Option<CandidateFrame<'_>>> {
@@ -1919,5 +1969,115 @@ mod tests {
         };
         assert!(unbundled.frame_for_member(7).unwrap().is_some());
         assert_eq!(unbundled.frames(7).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn root_candidate_batch_resident_estimate_bounds_decoded_and_compressible_payloads() {
+        let dim = 64usize;
+        let repeated_vec = vec![0.125_f32; dim];
+        let docs: Vec<VersionedDocument> = (0..64u64)
+            .map(|i| VersionedDocument {
+                sequence: i + 1,
+                document: Document {
+                    key: format!("compressible-{i:04}"),
+                    vector: repeated_vec.clone(),
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let center = vec![0.125_f64; dim];
+        for encoding in [
+            s3v_index::Encoding::Int8,
+            s3v_index::Encoding::RaBitQ,
+            s3v_index::Encoding::ExRaBitQ4,
+        ] {
+            let payload = crate::checkpoint::compact_candidates::encode_with_metric(
+                encoding,
+                Metric::Cosine,
+                &center,
+                dim,
+                docs.iter()
+                    .enumerate()
+                    .map(|(ordinal, doc)| (ordinal as u32, doc)),
+            )
+            .unwrap();
+            let batch = RootCandidateBatch {
+                payload: payload.clone(),
+                encoding,
+                dimension: dim,
+                bundled: false,
+                colocated_rerank: Some(Bytes::from(vec![0u8; 256])),
+                decoded: std::sync::OnceLock::new(),
+            };
+            let pre_estimate = batch.resident_bytes_estimate();
+            assert_eq!(batch.frames(0).unwrap().len(), 1);
+            let actual = batch.resident_bytes_estimate();
+            assert!(
+                pre_estimate >= actual,
+                "pre-decode estimate {pre_estimate} must cover post-decode resident {actual} for {encoding:?} (payload={})",
+                payload.len()
+            );
+        }
+
+        // Bundled multi-frame batch estimate before and after decode.
+        let p0 = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::ExRaBitQ4,
+            Metric::Cosine,
+            &center,
+            dim,
+            docs[..32]
+                .iter()
+                .enumerate()
+                .map(|(ordinal, doc)| (ordinal as u32, doc)),
+        )
+        .unwrap();
+        let p1 = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::ExRaBitQ4,
+            Metric::Cosine,
+            &center,
+            dim,
+            docs[32..]
+                .iter()
+                .enumerate()
+                .map(|(ordinal, doc)| (ordinal as u32, doc)),
+        )
+        .unwrap();
+        let mut clusters = vec![
+            s3v_index::centroid_blocks::PlannedCluster {
+                center: center.clone(),
+                pages: vec![p0],
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            },
+            s3v_index::centroid_blocks::PlannedCluster {
+                center,
+                pages: vec![p1],
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+            },
+        ];
+        let bundles = crate::checkpoint::candidate_bundles::pack(
+            &mut clusters,
+            crate::checkpoint::BundleProfile::Standard,
+        );
+        let (bundled_payload, _) = bundles.into_iter().next().unwrap().into_parts();
+        let bundled = RootCandidateBatch {
+            payload: bundled_payload,
+            encoding: s3v_index::Encoding::ExRaBitQ4,
+            dimension: dim,
+            bundled: true,
+            colocated_rerank: None,
+            decoded: std::sync::OnceLock::new(),
+        };
+        let pre_bundled = bundled.resident_bytes_estimate();
+        assert_eq!(bundled.frames(0).unwrap().len(), 2);
+        let actual_bundled = bundled.resident_bytes_estimate();
+        assert!(
+            pre_bundled >= actual_bundled,
+            "bundled pre-decode estimate {pre_bundled} must cover actual {actual_bundled}"
+        );
     }
 }

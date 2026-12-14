@@ -29,7 +29,7 @@ where
     HIERARCHICAL_L0_PROBES.scope(l0_probes, future).await
 }
 
-/// Scope an explicit unfiltered `compact_rerank` limit for hierarchical snapshot searches.
+/// Scope an explicit `compact_rerank` limit for unfiltered or filtered hierarchical snapshot searches.
 pub async fn with_compact_rerank_override<F>(rerank: usize, future: F) -> F::Output
 where
     F: std::future::Future,
@@ -228,14 +228,8 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             s3v_index::Encoding::ExRaBitQ2 => 32,
             s3v_index::Encoding::ExRaBitQ4 => 16,
         };
-        let base_rerank = if request.filter.is_none() {
-            COMPACT_RERANK_OVERRIDE
-                .try_with(|v| *v)
-                .ok()
-                .or(compact_rerank)
-        } else {
-            compact_rerank
-        };
+        let override_rerank = COMPACT_RERANK_OVERRIDE.try_with(|v| *v).ok();
+        let base_rerank = override_rerank.or(compact_rerank);
         let rerank_limit = if let Some(filter) = request.filter {
             let probe_clusters = top_probe_clusters(
                 &initial_clusters,
@@ -250,6 +244,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 request.top_k,
                 default_rerank,
                 base_rerank,
+                override_rerank.is_some(),
                 max_candidates,
             ))
         } else {
@@ -444,7 +439,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     Ok((best_hits, best_records))
 }
 
-fn all_packed_pages_summarized_zero_match(
+pub(super) fn all_packed_pages_summarized_zero_match(
     directory: &dyn ProtectedCheckpointView,
     filter: &s3v_filter::Filter,
 ) -> bool {
@@ -486,6 +481,7 @@ fn top_probe_clusters<'a>(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn selectivity_aware_rerank_limit(
     clusters: &[&Cluster],
     filter: &s3v_filter::Filter,
@@ -493,11 +489,13 @@ fn selectivity_aware_rerank_limit(
     top_k: usize,
     default_rerank: usize,
     explicit_rerank: Option<usize>,
+    sharded_override: bool,
     max_candidates: usize,
 ) -> usize {
+    let floor_mult = if sharded_override { 2 } else { 4 };
     let base_floor = explicit_rerank
         .unwrap_or(default_rerank)
-        .max(top_k.saturating_mul(4))
+        .max(top_k.saturating_mul(floor_mult))
         .min(max_candidates)
         .max(top_k);
     let mut total_rows = 0_u64;
@@ -1093,7 +1091,7 @@ mod tests {
         };
 
         let cases = [
-            // (name, clusters_spec, probes, top_k, default_rerank, explicit_rerank, max_candidates, expected)
+            // (name, clusters_spec, probes, top_k, default_rerank, explicit_rerank, sharded_override, max_candidates, expected)
             (
                 "100pct_selectivity_uses_base_floor",
                 vec![(1000, Some(1000))],
@@ -1101,6 +1099,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 4096,
                 128,
             ),
@@ -1111,6 +1110,7 @@ mod tests {
                 10,
                 16,
                 None,
+                false,
                 4096,
                 40,
             ),
@@ -1121,6 +1121,7 @@ mod tests {
                 10,
                 16,
                 None,
+                false,
                 4096,
                 80,
             ),
@@ -1131,6 +1132,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 4096,
                 400,
             ),
@@ -1141,6 +1143,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 4096,
                 1280,
             ),
@@ -1151,6 +1154,7 @@ mod tests {
                 20,
                 128,
                 None,
+                false,
                 4096,
                 2048,
             ),
@@ -1161,6 +1165,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 4096,
                 1280,
             ),
@@ -1171,6 +1176,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 4096,
                 128,
             ),
@@ -1181,6 +1187,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 4096,
                 1280,
             ),
@@ -1191,6 +1198,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 500,
                 500,
             ),
@@ -1201,6 +1209,7 @@ mod tests {
                 10,
                 128,
                 None,
+                false,
                 20,
                 20,
             ),
@@ -1211,6 +1220,7 @@ mod tests {
                 10,
                 128,
                 Some(600),
+                false,
                 4096,
                 600,
             ),
@@ -1221,6 +1231,7 @@ mod tests {
                 10,
                 128,
                 Some(600),
+                false,
                 4096,
                 1280,
             ),
@@ -1231,8 +1242,64 @@ mod tests {
                 10,
                 128,
                 Some(3000),
+                false,
                 4096,
                 3000,
+            ),
+            (
+                "single_shard_explicit_16_preserves_4x_top_k_floor",
+                vec![(1000, Some(1000))],
+                1,
+                10,
+                128,
+                Some(16),
+                false,
+                4096,
+                40,
+            ),
+            (
+                "sharded_override_32_broad_filter_stays_at_32",
+                vec![(1000, Some(1000))],
+                1,
+                10,
+                128,
+                Some(32),
+                true,
+                4096,
+                32,
+            ),
+            (
+                "sharded_override_16_honors_2x_top_k_floor",
+                vec![(1000, Some(1000))],
+                1,
+                10,
+                128,
+                Some(16),
+                true,
+                4096,
+                20,
+            ),
+            (
+                "selective_1pct_filter_with_sharded_override_32_scales_up",
+                vec![(1000, Some(10))],
+                1,
+                10,
+                128,
+                Some(32),
+                true,
+                4096,
+                1280,
+            ),
+            (
+                "skewed_missing_hints_with_sharded_override_falls_back_to_20",
+                vec![(1000, Some(10)), (1000, None)],
+                2,
+                10,
+                128,
+                Some(16),
+                true,
+                4096,
+                20,
             ),
         ];
 
@@ -1243,6 +1310,7 @@ mod tests {
             top_k,
             default_rerank,
             explicit_rerank,
+            sharded_override,
             max_candidates,
             expected,
         ) in cases
@@ -1260,6 +1328,7 @@ mod tests {
                 top_k,
                 default_rerank,
                 explicit_rerank,
+                sharded_override,
                 max_candidates,
             );
             assert_eq!(actual, expected, "case {name}");
@@ -1272,7 +1341,7 @@ mod tests {
         let picked = top_probe_clusters(&all, None, &[0.0, 0.0], 1);
         assert_eq!(picked.len(), 1);
         assert_eq!(
-            selectivity_aware_rerank_limit(&picked, &filter, 1, 10, 128, None, 4096),
+            selectivity_aware_rerank_limit(&picked, &filter, 1, 10, 128, None, false, 4096),
             1280
         );
     }

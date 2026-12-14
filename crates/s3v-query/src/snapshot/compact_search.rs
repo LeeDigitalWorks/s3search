@@ -2469,8 +2469,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                                 cache.metrics.observe_compact_page_read("candidate");
                                 let wrapped = CachedCandidateBatch(batch);
                                 if cache_candidates {
-                                    let charge = usize::try_from(reference.bytes)
-                                        .unwrap_or(usize::MAX)
+                                    let encoded_bytes =
+                                        usize::try_from(reference.bytes).unwrap_or(usize::MAX);
+                                    let charge = wrapped
+                                        .0
+                                        .resident_bytes_estimate()
+                                        .max(encoded_bytes)
                                         .max(1024);
                                     Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
                                 } else {
@@ -2602,8 +2606,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                             cache.metrics.observe_compact_page_read("candidate");
                             let wrapped = CachedCandidateBatch(batch);
                             if cache_candidates {
-                                let charge = usize::try_from(reference.bytes)
-                                    .unwrap_or(usize::MAX)
+                                let encoded_bytes =
+                                    usize::try_from(reference.bytes).unwrap_or(usize::MAX);
+                                let charge = wrapped
+                                    .0
+                                    .resident_bytes_estimate()
+                                    .max(encoded_bytes)
                                     .max(1024);
                                 Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
                             } else {
@@ -2814,10 +2822,18 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         return Ok((hits, Arc::new(matched), candidates_truncated));
     }
 
+    let skip_matched = super::prepared_query::skip_matched_records();
+    let include_metadata = request.filter.is_some() || !skip_matched;
+    let include_text = !skip_matched;
     let selected_count = candidate_vec.len();
     // Reserve a conservative bounded payload for every selected canonical record
     // before its full-precision page read, independently of the replay overlay.
-    let _selected_records = workspace.select_records(selected_count, key.schema.dimension)?;
+    let _selected_records = workspace.select_records_with_payload(
+        selected_count,
+        key.schema.dimension,
+        include_metadata,
+        include_text,
+    )?;
     #[cfg(test)]
     workspace.before_rerank_read_for_test().await;
     let _candidate_reservation = candidate_reservation;
@@ -2844,8 +2860,6 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     }
     candidates.sort_unstable_by_key(|c| (c.cluster, c.ordinal));
 
-    let include_metadata =
-        request.filter.is_some() || !super::prepared_query::skip_matched_records();
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
     let mut prevalidated_records: Vec<(Arc<VersionedDocument>, Option<f64>)> = if use_rerank_cache {
         Vec::with_capacity(selected_count)
@@ -3096,13 +3110,23 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     cache.metrics.observe_compact_page_read("rerank");
                     let mut entries: Vec<DecodedRerankEntry> = Vec::with_capacity(candidates.len());
                     for candidate in candidates {
-                        let record = page
+                        let mut record = page
                             .select_record(candidate.key.as_str(), candidate.sequence)
                             .ok_or_else(|| {
                                 Error::Corrupt(
                                     "compact candidate disagrees with canonical record".into(),
                                 )
                             })?;
+                        if !include_text || !include_metadata {
+                            s3v_format::validate_document(&key.schema, &record.document)
+                                .map_err(|_| Error::Corrupt("invalid query record".into()))?;
+                            if !include_text {
+                                record.document.text = None;
+                            }
+                            if !include_metadata {
+                                record.document.metadata.clear();
+                            }
+                        }
                         entries.push((Arc::new(record), None, false));
                     }
                     Ok(entries)
@@ -5300,6 +5324,14 @@ mod colocated_rerank_tests {
         assert_eq!(view2.remote_store_gets.load(Ordering::SeqCst), 0);
     }
 
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pipelined_posting_fetch_overlaps_scoring_releases_cpu_on_wait_and_propagates_late_error()
      {
@@ -5612,7 +5644,9 @@ mod colocated_rerank_tests {
         // First Scored event fires for pre-warmed hit cand-k0 BEFORE slow_notify releases cand-k5;
         // once both cand-k0 and cand-k1..k4 have returned their CPU permits (worker_returned == 2),
         // release slow_notify so cand-k5 verifies CPU permit == 1 while waiting on network I/O.
+        let cpu_ev1 = Arc::clone(&cpu);
         let ev1 = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Handle::current();
             let mut scored_batches = 0usize;
             let mut worker_returned = 0usize;
             while let Ok(ev) = control.events.recv_timeout(Duration::from_secs(2)) {
@@ -5624,7 +5658,22 @@ mod colocated_rerank_tests {
                         worker_returned += 1;
                         let _ = control.release.send(());
                         if worker_returned == 2 {
-                            slow_notify.notify_one();
+                            let _notify_guard = NotifyOnDrop(Arc::clone(&slow_notify));
+                            rt.block_on(async {
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    slow_started.notified(),
+                                )
+                                .await
+                                .expect("cand-k5 fetch must start before release");
+                                let _p = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    cpu_ev1.acquire(),
+                                )
+                                .await
+                                .expect("CPU permit must drop after WorkerReturned")
+                                .unwrap();
+                            });
                         }
                         continue;
                     }

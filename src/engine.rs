@@ -257,6 +257,7 @@ pub struct Engine {
     materialized_read_cpu_wait: Duration,
     retirement_delete_batch: usize,
     retirement_delete_concurrency: usize,
+    global_approx_cutoff_enabled: bool,
 }
 impl Engine {
     pub fn new(metadata: Arc<dyn Metadata>, blobs: Arc<dyn BlobStore>) -> Self {
@@ -388,6 +389,7 @@ impl Engine {
             materialized_read_cpu_wait: Duration::ZERO,
             retirement_delete_batch: 16,
             retirement_delete_concurrency: 1,
+            global_approx_cutoff_enabled: true,
         })
     }
     /// Use the process CPU owner supplied by composition rather than a
@@ -610,6 +612,16 @@ impl Engine {
 
     pub(crate) fn max_operations(&self) -> usize {
         self.max_operations
+    }
+
+    #[doc(hidden)]
+    pub fn with_global_approx_cutoff_enabled(mut self, enabled: bool) -> Self {
+        self.global_approx_cutoff_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn global_approx_cutoff_enabled(&self) -> bool {
+        self.global_approx_cutoff_enabled
     }
 
     pub(crate) fn with_shared_ann_query_workspace_budget(mut self, bytes: usize) -> Result<Self> {

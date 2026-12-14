@@ -92,22 +92,40 @@ pub(super) fn candidate_charge(limit: usize) -> Result<usize> {
         .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))
 }
 
-pub(super) fn selected_record_charge(count: usize, dimension: usize) -> Result<usize> {
+pub(super) fn selected_record_charge_with_payload(
+    count: usize,
+    dimension: usize,
+    include_metadata: bool,
+    include_text: bool,
+) -> Result<usize> {
     // The protected reader has already validated its canonical records. This
     // conservative bound includes inline document state, one document key, vector
-    // elements, optional text and the complete encoded metadata bound (which
-    // includes metadata names and scalar string payloads, not map allocation).
+    // elements, plus optional text and/or encoded metadata bounds when retained.
     let vector = vector_charge(1, dimension)?;
+    let text_bytes = if include_text {
+        s3v_format::MAX_TEXT_BYTES
+    } else {
+        0
+    };
+    let metadata_bytes = if include_metadata {
+        s3v_filter::MAX_METADATA_BYTES
+    } else {
+        0
+    };
     let per_record = checked_sum([
         size_of::<VersionedDocument>(),
         s3v_filter::MAX_ID_BYTES,
         vector,
-        s3v_format::MAX_TEXT_BYTES,
-        s3v_filter::MAX_METADATA_BYTES,
+        text_bytes,
+        metadata_bytes,
     ])?;
     count
         .checked_mul(per_record)
         .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))
+}
+
+pub(super) fn selected_record_charge(count: usize, dimension: usize) -> Result<usize> {
+    selected_record_charge_with_payload(count, dimension, true, true)
 }
 
 pub(super) fn max_selected_candidates_for_budget(
@@ -277,12 +295,28 @@ impl SharedCompactWorkspaceBudget {
         })
     }
 
+    #[allow(dead_code)]
     pub(super) fn select_records(
         &self,
         count: usize,
         dimension: usize,
     ) -> Result<CompactWorkspaceReservation> {
-        self.try_reserve(selected_record_charge(count, dimension)?)
+        self.select_records_with_payload(count, dimension, true, true)
+    }
+
+    pub(super) fn select_records_with_payload(
+        &self,
+        count: usize,
+        dimension: usize,
+        include_metadata: bool,
+        include_text: bool,
+    ) -> Result<CompactWorkspaceReservation> {
+        self.try_reserve(selected_record_charge_with_payload(
+            count,
+            dimension,
+            include_metadata,
+            include_text,
+        )?)
     }
 
     /// The independent limit, or the whole shared limit when one is attached.

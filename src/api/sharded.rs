@@ -263,10 +263,25 @@ async fn resolve_progressive_remaining_shards(
     ))
 }
 
+fn route_shards_for_tree(
+    tree: &crate::checkpoint::LoadedGlobalReadTree,
+    metric: crate::model::Metric,
+    vector: &[f32],
+    max_probes: usize,
+    filtered: bool,
+) -> Vec<usize> {
+    if filtered {
+        tree.route_shards_with_ratio(metric, vector, max_probes, f64::INFINITY)
+    } else {
+        tree.route_shards(metric, vector, max_probes)
+    }
+}
+
 async fn resolve_global_tree_routes_with_tree(
     api: &Api,
     record: &IndexRecord,
     vector: &[f32],
+    filtered: bool,
 ) -> Result<(
     Option<Vec<usize>>,
     Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
@@ -289,7 +304,13 @@ async fn resolve_global_tree_routes_with_tree(
     }
     let routed = shard_target_indices(
         shards.len(),
-        Some(&tree.route_shards(record.schema.metric, vector, max_probes)),
+        Some(&route_shards_for_tree(
+            &tree,
+            record.schema.metric,
+            vector,
+            max_probes,
+            filtered,
+        )),
     );
     if routed.is_empty() || routed.len() >= shards.len() {
         return Ok((None, None));
@@ -301,8 +322,9 @@ pub(super) async fn resolve_global_tree_routes(
     api: &Api,
     record: &IndexRecord,
     vector: &[f32],
+    filtered: bool,
 ) -> Result<Option<Vec<usize>>> {
-    let (routed, _) = resolve_global_tree_routes_with_tree(api, record, vector).await?;
+    let (routed, _) = resolve_global_tree_routes_with_tree(api, record, vector, filtered).await?;
     Ok(routed)
 }
 
@@ -364,11 +386,12 @@ async fn probe_vector_shards(
             global_rerank_limits(engine.compact_rerank(), top_k);
         let wave_width = op_fanout.max(1);
         let target_len = targets.len();
-        let shared_cutoff = (target_len > wave_width).then(|| {
-            Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                global_rerank_budget,
-            ))
-        });
+        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > wave_width)
+            .then(|| {
+                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
+                    global_rerank_budget,
+                ))
+            });
         let mut iter = targets.into_iter();
         let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
@@ -415,11 +438,8 @@ async fn probe_vector_shards(
         }
         combined
     } else {
-        let per_shard_rerank = if filter.is_none() {
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k)
-        } else {
-            None
-        };
+        let per_shard_rerank =
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k);
         futures::stream::iter(targets.into_iter().map(|shard_id| {
             async move {
                 let mut local_stage = VectorReadStage::default();
@@ -484,7 +504,7 @@ pub(super) async fn query_vectors_sharded(
     }
 
     let (routed_indices, routed_tree) = if allowed_shards.is_none() {
-        resolve_global_tree_routes_with_tree(api, record, vector).await?
+        resolve_global_tree_routes_with_tree(api, record, vector, filter.is_some()).await?
     } else {
         (None, None)
     };
@@ -747,17 +767,31 @@ async fn probe_vector_snapshots(
     Vec<Arc<BTreeMap<String, VersionedDocument>>>,
     u64,
 )> {
+    let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
+        targets
+            .into_iter()
+            .filter(|(shard_id, cut)| {
+                !engine.shard_filter_definitely_empty_on_snapshot(shard_id, cut, active_filter)
+            })
+            .collect()
+    } else {
+        targets
+    };
     let target_len = targets.len();
+    if target_len == 0 {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
     let fanout = shard_cpu_fanout(engine);
     let results = if should_use_global_rerank(filter.is_none(), target_len) {
         let (global_rerank_budget, per_shard_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);
         let wave_width = shard_engine_op_fanout(engine).max(1);
-        let shared_cutoff = (target_len > wave_width).then(|| {
-            Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                global_rerank_budget,
-            ))
-        });
+        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > wave_width)
+            .then(|| {
+                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
+                    global_rerank_budget,
+                ))
+            });
         let mut iter = targets.into_iter();
         let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
@@ -799,11 +833,8 @@ async fn probe_vector_snapshots(
         }
         combined
     } else {
-        let per_shard_rerank = if filter.is_none() {
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
-        } else {
-            None
-        };
+        let per_shard_rerank =
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k);
         futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
             async move {
                 let mut stage = VectorReadStage::default();
@@ -959,17 +990,32 @@ pub(super) async fn execute_native_vector_query_sharded(
                     };
                     let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
-                    if request.filter.is_some()
+                    if let Some(active_filter) = request.filter.as_ref()
                         && merged_hits.len() < request.top_k
                         && let Some(routed) = routed_indices.as_deref()
                     {
-                        let remaining = resolve_progressive_remaining_shards(
+                        let mut remaining = resolve_progressive_remaining_shards(
                             api,
                             record,
                             prepared_vector,
                             routed,
                         )
                         .await?;
+                        if let ReadConsistency::Eventual { max_staleness_ms } = consistency {
+                            remaining.retain(|&idx| {
+                                match engine.shard_filter_definitely_empty_cached_eventual(
+                                    &shards[idx],
+                                    max_staleness_ms,
+                                    active_filter,
+                                ) {
+                                    Some(skipped_age) => {
+                                        snapshot_age_ms = snapshot_age_ms.max(skipped_age);
+                                        false
+                                    }
+                                    None => true,
+                                }
+                            });
+                        }
                         let mut offset = 0usize;
                         for wave_size in
                             progressive_expansion_wave_sizes(remaining.len(), routed.len())
@@ -1074,7 +1120,8 @@ pub(super) async fn execute_native_query_sharded(
                 vector,
             ));
             let (routed_indices, routed_tree) =
-                resolve_global_tree_routes_with_tree(api, record, vector).await?;
+                resolve_global_tree_routes_with_tree(api, record, vector, request.filter.is_some())
+                    .await?;
             let initial_indices = shard_target_indices(shard_len, routed_indices.as_deref());
             let targets: Vec<(IndexId, Snapshot)> = initial_indices
                 .into_iter()
@@ -1099,11 +1146,11 @@ pub(super) async fn execute_native_query_sharded(
                                 .await?;
                             let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
 
-                            if request.filter.is_some()
+                            if let Some(active_filter) = request.filter.as_ref()
                                 && merged_hits.len() < request.top_k
                                 && let Some(routed) = routed_indices.as_deref()
                             {
-                                let remaining = match routed_tree.as_deref() {
+                                let mut remaining = match routed_tree.as_deref() {
                                     Some(tree) => remaining_shards_with_tree(
                                         Some(tree),
                                         shards,
@@ -1121,6 +1168,13 @@ pub(super) async fn execute_native_query_sharded(
                                         .await?
                                     }
                                 };
+                                remaining.retain(|&idx| {
+                                    !engine.shard_filter_definitely_empty_on_snapshot(
+                                        &shards[idx],
+                                        &snapshots[idx],
+                                        active_filter,
+                                    )
+                                });
                                 let mut offset = 0usize;
                                 for wave_size in
                                     progressive_expansion_wave_sizes(remaining.len(), routed.len())
@@ -1303,7 +1357,9 @@ pub(super) async fn execute_native_query_sharded(
                     record.schema.dimension,
                     vector,
                 ));
-                let routed_indices = resolve_global_tree_routes(api, record, vector).await?;
+                let routed_indices =
+                    resolve_global_tree_routes(api, record, vector, request.filter.is_some())
+                        .await?;
                 let (merged_lexical, merged_vector, shard_maps) =
                     s3v_query::snapshot::with_skip_matched_records(
                         !need_docs,
@@ -2468,5 +2524,280 @@ mod tests {
         .unwrap();
         let tail_keys: Vec<&str> = tail_resp.hits.iter().map(|h| h.key.as_str()).collect();
         assert_eq!(tail_keys, fresh_keys);
+    }
+
+    #[tokio::test]
+    async fn shard_filter_definitely_empty_cached_eventual_respects_staleness_and_merges_age() {
+        use crate::{
+            api::ApiConfig,
+            catalog::MemoryCatalog,
+            metadata::memory::MemoryMetadata,
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 4_096,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 16,
+            seed: 42,
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(16 * 1024 * 1024)
+                .with_shared_checkpoint_loads(true)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(64)
+                .with_exrabitq4_compact_candidates(Some(64), true),
+        );
+        let api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "shard-empty-eventual-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let principal = Principal::local("tenant-shard-empty-eventual".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let shards = [
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "se-s0".into(),
+            },
+            IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: "se-s1".into(),
+            },
+        ];
+        for (shard_idx, shard_id) in shards.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+            for i in 0..s3v_index::MIN_RECORDS {
+                let tag = if shard_idx == 0 && i < 8 {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                let vector = if shard_idx == 0 && i < 8 {
+                    vec![1.0, (i as f32) * 0.001, 0.0, 0.0]
+                } else {
+                    vec![0.0, 1.0, (i % 7) as f32 * 0.01, (i % 5) as f32 * 0.01]
+                };
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("s{shard_idx}-doc-{i:04}"),
+                        vector,
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!(tag))]),
+                        text: None,
+                    },
+                });
+            }
+            for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                engine
+                    .apply(
+                        &principal,
+                        shard_id,
+                        &writer,
+                        &format!("seed-{shard_idx}-{chunk_idx}"),
+                        chunk.to_vec(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+        let record = IndexRecord {
+            bucket: "bucket".into(),
+            name: "se-idx".into(),
+            id: shards[0].clone(),
+            shard_ids: shards.to_vec(),
+            shard_buckets: Vec::new(),
+            shard_routing: Default::default(),
+            schema,
+            created_at_ms: 1,
+            non_filterable_metadata_keys: Vec::new(),
+            tags: BTreeMap::new(),
+        };
+
+        let alpha_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("alpha"),
+        };
+        let consistency = ReadConsistency::Eventual {
+            max_staleness_ms: 10_000,
+        };
+        let (initial_snaps, _initial_age) =
+            select_sharded_query_snapshots_for(&engine, &principal, &record, consistency, None)
+                .await
+                .unwrap();
+        assert_eq!(initial_snaps.len(), 2);
+
+        // Warm centroid/directory cache on both shards via an initial search.
+        let mut stage = VectorReadStage::default();
+        let _ = engine
+            .query_vector_documents_on_snapshot(
+                &shards[0],
+                initial_snaps[&0].clone(),
+                &[1.0, 0.0, 0.0, 0.0],
+                10,
+                None,
+                &mut stage,
+            )
+            .await
+            .unwrap();
+        let _ = engine
+            .query_vector_documents_on_snapshot(
+                &shards[1],
+                initial_snaps[&1].clone(),
+                &[1.0, 0.0, 0.0, 0.0],
+                10,
+                None,
+                &mut stage,
+            )
+            .await
+            .unwrap();
+        assert!(engine.shard_filter_definitely_empty_on_snapshot(
+            &shards[1],
+            &initial_snaps[&1],
+            &alpha_filter,
+        ));
+
+        // Let wall-clock age of cached eventual snapshot exceed 5ms: expired (5ms) refuses to
+        // skip, while fresh (10_000ms) returns Some(skipped_age) and merges into snapshot_age_ms.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            engine.shard_filter_definitely_empty_cached_eventual(&shards[1], 5, &alpha_filter),
+            None,
+            "expired cached eventual snapshot must never short-circuit shard"
+        );
+        let skipped_age = engine
+            .shard_filter_definitely_empty_cached_eventual(&shards[1], 10_000, &alpha_filter)
+            .expect("fresh cached eventual snapshot must prove shard 1 skips tag=alpha");
+        assert!(
+            skipped_age >= 15,
+            "expected skipped age >= 15ms, got {skipped_age}"
+        );
+
+        let initial_only_s0 = BTreeMap::from([(0usize, initial_snaps[&0].clone())]);
+        let req = NativeQueryRequest {
+            namespace: crate::api::native::NamespaceRef {
+                namespace: "bucket".into(),
+                index: "se-idx".into(),
+            },
+            mode: NativeQueryMode::Vector,
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            text_query: None,
+            top_k: 20,
+            filter: Some(alpha_filter),
+            fusion: crate::text::FusionStrategy::default(),
+            include_metadata: false,
+            include_vector: false,
+            include_text: false,
+        };
+        let (resp, _meter, probed) = execute_native_vector_query_sharded(
+            &api,
+            &principal,
+            &record,
+            Some(vec![0]),
+            initial_only_s0,
+            consistency,
+            0,
+            req,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.hits.len(), 8);
+        assert_eq!(
+            probed,
+            vec![0],
+            "shard 1 must be skipped cleanly during progressive expansion"
+        );
+        assert!(
+            resp.snapshot_age_ms >= skipped_age,
+            "response snapshot_age_ms ({}) must incorporate skipped shard age >= {skipped_age}ms",
+            resp.snapshot_age_ms
+        );
+    }
+
+    #[test]
+    fn filtered_global_tree_routing_disables_adaptive_distance_pruning() {
+        use crate::{
+            checkpoint::{
+                GlobalReadTreeManifest, LoadedGlobalReadTree,
+                global_read_tree::GLOBAL_READ_TREE_FORMAT_VERSION,
+            },
+            model::Metric,
+        };
+
+        let mut centers = Vec::with_capacity(8);
+        let mut routing = Vec::with_capacity(8);
+        // 2 L0 centers close to [1, 0, 0, 0] and 6 farther away so adaptive distance-ratio pruning
+        // stops at min_probes (=2) while filtered queries probe up to the full max_probes (=6).
+        for shard in 0..8usize {
+            let center = match shard {
+                0 => vec![1.0, 0.0, 0.0, 0.0],
+                1 => vec![0.99, 0.14, 0.0, 0.0],
+                _ => vec![0.2, 0.9 + shard as f64 * 0.05, 0.0, 0.0],
+            };
+            centers.push(center);
+            routing.push(vec![shard]);
+        }
+        let tree = LoadedGlobalReadTree {
+            manifest: GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: "t".into(),
+                logical_index: "i".into(),
+                shard_count: 8,
+                shard_ids: (0..8)
+                    .map(|i| IndexId {
+                        tenant: "t".into(),
+                        index: format!("s{i}"),
+                    })
+                    .collect(),
+                l0_count: 8,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: routing,
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            },
+            l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers,
+        };
+        let query = [1.0_f32, 0.0, 0.0, 0.0];
+        let unfiltered = route_shards_for_tree(&tree, Metric::Euclidean, &query, 6, false);
+        assert_eq!(unfiltered, vec![0, 1]);
+        let filtered = route_shards_for_tree(&tree, Metric::Euclidean, &query, 6, true);
+        assert_eq!(filtered.len(), 6);
+        assert_eq!(&filtered[..2], &[0, 1]);
     }
 }

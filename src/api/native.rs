@@ -1596,8 +1596,13 @@ impl NativeApi {
                 .vector
                 .as_deref()
                 .expect("validated vector query input");
-            let routed_indices =
-                super::sharded::resolve_global_tree_routes(&self.api, record, vector).await?;
+            let routed_indices = super::sharded::resolve_global_tree_routes(
+                &self.api,
+                record,
+                vector,
+                request.filter.is_some(),
+            )
+            .await?;
             let select_fut = super::sharded::select_sharded_query_snapshots_for(
                 &self.engine,
                 principal,

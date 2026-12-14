@@ -1290,6 +1290,40 @@ impl Engine {
         }
         Ok(())
     }
+
+    pub fn shard_filter_definitely_empty_on_snapshot(
+        &self,
+        id: &IndexId,
+        cut: &Snapshot,
+        filter: &crate::query::Filter,
+    ) -> bool {
+        self.checkpoint_cache
+            .as_ref()
+            .is_some_and(|cache| cache.cached_shard_filter_definitely_empty(id, cut, filter))
+    }
+
+    pub fn shard_filter_definitely_empty_cached_eventual(
+        &self,
+        id: &IndexId,
+        max_staleness_ms: u64,
+        filter: &crate::query::Filter,
+    ) -> Option<u64> {
+        if !self.ram_cache_enabled {
+            return None;
+        }
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let hit = {
+            let cache = self.eventual_snapshot_cache.read();
+            cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                let elapsed = fetched_at.elapsed();
+                (elapsed <= max_age).then(|| (elapsed.as_millis() as u64, Arc::clone(&snapshot.0)))
+            })
+        };
+        hit.and_then(|(age_ms, snapshot)| {
+            self.shard_filter_definitely_empty_on_snapshot(id, snapshot.as_ref(), filter)
+                .then_some(age_ms)
+        })
+    }
 }
 
 struct PrewarmTarget<'a> {

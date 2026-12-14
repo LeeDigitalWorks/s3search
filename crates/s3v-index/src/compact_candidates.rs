@@ -1384,6 +1384,151 @@ pub struct OwnedPage {
     max_sequence: u64,
 }
 
+impl OwnedPage {
+    /// Total struct and heap buffer bytes retained by this decoded page.
+    pub fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.scales
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f64>()),
+            )
+            .saturating_add(self.scales_f32.as_ref().map_or(0, |s| {
+                s.capacity().saturating_mul(std::mem::size_of::<f32>())
+            }))
+            .saturating_add(
+                self.pages
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.sequences
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(self.keys_buf.capacity())
+            .saturating_add(
+                self.key_offsets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(self.codes_buf.capacity())
+            .saturating_add(
+                self.codes_u64
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(
+                self.row_popcnt
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.row_weighted_popcnt
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.int8_row_norm_sq
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.row_norm_sq
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f64>()),
+            )
+            .saturating_add(
+                self.row_neg_two_scale
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f64>()),
+            )
+    }
+}
+
+/// Conservatively estimates the heap bytes an `OwnedPage` will allocate if decoded from `payload`.
+pub fn estimate_decoded_bytes(payload: &[u8], encoding: Encoding, dimension: usize) -> usize {
+    let Ok(header) = parse_header(payload, encoding, dimension) else {
+        return std::mem::size_of::<OwnedPage>().saturating_add(payload.len().saturating_mul(4));
+    };
+    let count = header.count;
+    let code_stride = match encoding {
+        Encoding::Int8 => dimension,
+        Encoding::OneBit => dimension.div_ceil(8),
+        Encoding::RaBitQ => dimension.next_power_of_two().div_ceil(8),
+        Encoding::ExRaBitQ2 => exrabitq::ExRaBitQBits::TwoBit
+            .payload_bytes(dimension)
+            .unwrap_or(0),
+        Encoding::ExRaBitQ4 => exrabitq::ExRaBitQBits::FourBit
+            .payload_bytes(dimension)
+            .unwrap_or(0),
+    };
+    let planes_per_row = match encoding {
+        Encoding::RaBitQ => 1,
+        Encoding::ExRaBitQ2 => 2,
+        Encoding::ExRaBitQ4 => 4,
+        Encoding::Int8 | Encoding::OneBit => 0,
+    };
+    let word_stride = if planes_per_row > 0 {
+        dimension.next_power_of_two().div_ceil(64) * planes_per_row
+    } else {
+        0
+    };
+    let scale_bytes = header
+        .scales
+        .len()
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(
+            header
+                .scales_f32
+                .as_ref()
+                .map_or(0, |s| s.len().saturating_mul(std::mem::size_of::<f32>())),
+        );
+    let per_row_meta =
+        std::mem::size_of::<u32>() + std::mem::size_of::<u64>() + std::mem::size_of::<u32>();
+    let key_offset_bytes = count
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<u32>());
+    let wire_keys_upper = header
+        .rest
+        .len()
+        .saturating_sub(count.saturating_mul(header.code_bytes));
+    // `keys_buf` starts empty and grows dynamically; reserve 2x upper bound + slack.
+    let keys_buf_cap = wire_keys_upper.saturating_mul(2).max(64);
+    let codes_bytes = if planes_per_row > 0 {
+        count
+            .saturating_mul(word_stride)
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(
+                count
+                    .saturating_mul(planes_per_row)
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                if matches!(encoding, Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4) {
+                    count.saturating_mul(std::mem::size_of::<u32>())
+                } else {
+                    0
+                },
+            )
+            .saturating_add(count.saturating_mul(std::mem::size_of::<f64>() * 2))
+    } else if encoding == Encoding::OneBit {
+        count
+            .saturating_mul(code_stride)
+            .saturating_add(count.saturating_mul(std::mem::size_of::<f64>() * 2))
+    } else {
+        count
+            .saturating_mul(code_stride)
+            .saturating_add(count.saturating_mul(std::mem::size_of::<f32>()))
+    };
+    std::mem::size_of::<OwnedPage>()
+        .saturating_add(scale_bytes)
+        .saturating_add(count.saturating_mul(per_row_meta))
+        .saturating_add(key_offset_bytes)
+        .saturating_add(keys_buf_cap)
+        .saturating_add(codes_bytes)
+}
+
 fn pack_bitplane_into_words(
     plane: &[u8],
     codes_u64: &mut Vec<u64>,
