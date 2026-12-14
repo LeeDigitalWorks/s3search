@@ -1,6 +1,6 @@
 //! Offline streaming bounded-RAM bulk shard loader CLI (`s3search-api bulk-load`).
 use super::{
-    CONDITIONAL_OPERATION_PERMITS, RuntimeRole, builder_cli, configured_cpu_with_resolver,
+    CONDITIONAL_OPERATION_PERMITS, Engine, RuntimeRole, builder_cli, configured_cpu_with_resolver,
     configured_store_without_disk_with_placement, native_metadata_with_resolver,
 };
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     metadata::Metadata,
     model::Metric,
 };
-use s3v_format::{MAX_DIMENSION, sharding::MAX_LOGICAL_SHARDS};
+use s3v_format::{MAX_DIMENSION, VectorStoragePrecision, sharding::MAX_LOGICAL_SHARDS};
 use s3v_objstore::ConditionalOperationBudget;
 use std::{ffi::OsString, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
@@ -51,6 +51,7 @@ Options:
   --spill-dir <path>                 Encrypted local SSD spill directory (default: S3SEARCH_CHECKPOINT_SPILL_DIR or temp)
   --writer-owner <owner>             Writer owner identity (default: S3SEARCH_API_WRITER_OWNER, S3SEARCH_WRITER_OWNER, config, or s3search-bulk-loader)
   --local-rerank / --no-local-rerank Embed local 1 MiB rerank pages per L1 cluster (default: true for RaBitQ/Int8)
+  --columnar-rerank <none|f32|f16>   Write metadata-free columnar rerank pages (requires local rerank and non-f32 encoding)
   --build-global-tree                Build and publish GlobalReadTree after seeding shards
   --global-tree-l0-clusters <N>      GlobalReadTree L0 clusters (default: 64)
   --global-tree-multi-assign <N>     GlobalReadTree shard multi-assign factor (default: 2)
@@ -86,6 +87,7 @@ pub(super) struct BulkLoadArgs {
     pub(super) spill_dir: Option<PathBuf>,
     pub(super) writer_owner: Option<String>,
     pub(super) local_rerank: Option<bool>,
+    pub(super) columnar_rerank: Option<Option<VectorStoragePrecision>>,
     pub(super) build_global_tree: bool,
     pub(super) global_tree_l0_clusters: usize,
     pub(super) global_tree_multi_assign: usize,
@@ -206,6 +208,7 @@ pub(super) fn parse_bulk_load_args(
     let mut spill_dir: Option<PathBuf> = None;
     let mut writer_owner: Option<String> = None;
     let mut local_rerank: Option<bool> = None;
+    let mut columnar_rerank: Option<Option<VectorStoragePrecision>> = None;
     let mut build_global_tree = false;
     let mut global_tree_l0_clusters = DEFAULT_GLOBAL_TREE_L0_CLUSTERS;
     let mut global_tree_multi_assign = DEFAULT_GLOBAL_TREE_MULTI_ASSIGN;
@@ -320,6 +323,9 @@ pub(super) fn parse_bulk_load_args(
                 s3v_format::layout::validate_resource_id(val)?;
                 writer_owner = Some(val.to_owned());
             }
+            "--columnar-rerank" => {
+                columnar_rerank = Some(Engine::parse_columnar_rerank(val)?);
+            }
             "--global-tree-l0-clusters" => {
                 global_tree_l0_clusters = val
                     .parse::<usize>()
@@ -387,6 +393,13 @@ pub(super) fn parse_bulk_load_args(
             "--global-tree-multi-assign must be 1..={MAX_GLOBAL_READ_TREE_L0_CLUSTERS}"
         )));
     }
+    if matches!(columnar_rerank, Some(Some(_)))
+        && (local_rerank == Some(false) || encoding == Some(BulkEncoding::F32))
+    {
+        return Err(Error::Invalid(
+            "--columnar-rerank requires local rerank and a compact encoding (not f32)".into(),
+        ));
+    }
 
     Ok(Some(BulkLoadAction::Run(Box::new(BulkLoadArgs {
         config_paths,
@@ -410,6 +423,7 @@ pub(super) fn parse_bulk_load_args(
         spill_dir,
         writer_owner,
         local_rerank,
+        columnar_rerank,
         build_global_tree,
         global_tree_l0_clusters,
         global_tree_multi_assign,
@@ -474,6 +488,30 @@ fn resolve_bulk_writer_owner<E: EnvLookup>(
         return Ok(owner);
     }
     Ok(DEFAULT_BULK_WRITER_OWNER.to_owned())
+}
+
+pub(super) fn resolve_bulk_columnar_rerank<E: EnvLookup>(
+    explicit: Option<Option<VectorStoragePrecision>>,
+    resolver: &ConfigResolver<'_, E>,
+    local_rerank: bool,
+    encoding: BulkEncoding,
+) -> Result<Option<VectorStoragePrecision>> {
+    let precision = match explicit {
+        Some(precision) => precision,
+        None => match resolver.optional(
+            "S3SEARCH_COLUMNAR_RERANK",
+            resolver.config().indexing.columnar_rerank.as_deref(),
+        )? {
+            None => None,
+            Some(raw) => Engine::parse_columnar_rerank(&raw)?,
+        },
+    };
+    if precision.is_some() && (!local_rerank || encoding == BulkEncoding::F32) {
+        return Err(Error::Invalid(
+            "--columnar-rerank requires local rerank and a compact encoding (not f32)".into(),
+        ));
+    }
+    Ok(precision)
 }
 
 pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> {
@@ -610,6 +648,8 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
     let local_rerank = cmd
         .local_rerank
         .unwrap_or(!matches!(encoding, BulkEncoding::F32));
+    let columnar_rerank =
+        resolve_bulk_columnar_rerank(cmd.columnar_rerank, &resolver, local_rerank, encoding)?;
 
     let spill_dir = match &cmd.spill_dir {
         Some(dir) => Some(dir.clone()),
@@ -631,6 +671,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
         encoding,
         placement: cmd.placement,
         local_rerank,
+        columnar_rerank,
         seed: cmd.seed,
         batch_size: cmd.batch_size,
         reservoir_cap: cmd.reservoir_cap,

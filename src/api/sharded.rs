@@ -17,10 +17,7 @@ use crate::{
     query::{Filter, SearchHit},
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 fn lookup_shard_doc<'a>(
     maps: &'a [Arc<BTreeMap<String, VersionedDocument>>],
@@ -57,13 +54,14 @@ fn shard_target_indices(shard_count: usize, allowed_shards: Option<&[usize]>) ->
     match allowed_shards {
         None => (0..shard_count).collect(),
         Some(allowed) => {
-            let mut seen = BTreeSet::new();
-            for &idx in allowed {
-                if idx < shard_count {
-                    seen.insert(idx);
-                }
-            }
-            seen.into_iter().collect()
+            let mut out: Vec<usize> = allowed
+                .iter()
+                .copied()
+                .filter(|&idx| idx < shard_count)
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
         }
     }
 }
@@ -193,10 +191,29 @@ pub(super) async fn get_vectors_sharded(
 }
 
 fn remaining_shard_indices(shard_count: usize, probed: &[usize]) -> Vec<usize> {
-    let probed_set: BTreeSet<usize> = probed.iter().copied().collect();
-    (0..shard_count)
-        .filter(|idx| !probed_set.contains(idx))
-        .collect()
+    let mut inline = [0u64; 8];
+    let mut heap = if shard_count > inline.len() * 64 {
+        vec![0u64; shard_count.div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let words: &mut [u64] = if heap.is_empty() {
+        &mut inline
+    } else {
+        &mut heap
+    };
+    for &idx in probed {
+        if idx < shard_count {
+            words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    let mut out = Vec::with_capacity(shard_count.saturating_sub(probed.len().min(shard_count)));
+    for idx in 0..shard_count {
+        if (words[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+            out.push(idx);
+        }
+    }
+    out
 }
 
 pub(super) async fn resolve_global_tree_routes(
@@ -1121,9 +1138,6 @@ pub(super) async fn execute_native_query_sharded(
                     vector,
                 ));
                 let routed_indices = resolve_global_tree_routes(api, record, vector).await?;
-                let routed_set: Option<BTreeSet<usize>> = routed_indices
-                    .as_ref()
-                    .map(|indices| indices.iter().copied().collect());
                 let (merged_lexical, merged_vector, shard_maps) =
                     s3v_query::snapshot::with_skip_matched_records(
                         !need_docs,
@@ -1136,8 +1150,9 @@ pub(super) async fn execute_native_query_sharded(
                                     let cut_vec = cut_lex.clone();
                                     let shard_id_vec = shard_id.clone();
                                     let filter = request.filter.as_ref();
-                                    let run_vec =
-                                        routed_set.as_ref().is_none_or(|set| set.contains(&idx));
+                                    let run_vec = routed_indices
+                                        .as_deref()
+                                        .is_none_or(|indices| indices.binary_search(&idx).is_ok());
                                     async move {
                                         let lex_fut = engine.lexical_snapshot_observed(
                                             &shard_id,
@@ -1361,11 +1376,38 @@ mod tests {
     #[test]
     fn shard_target_indices_filters_dedups_and_bounds() {
         assert_eq!(shard_target_indices(4, None), vec![0, 1, 2, 3]);
+        assert!(shard_target_indices(0, None).is_empty());
+        assert!(shard_target_indices(4, Some(&[])).is_empty());
         assert_eq!(
             shard_target_indices(4, Some(&[3, 1, 3, 9, 0])),
             vec![0, 1, 3]
         );
         assert!(shard_target_indices(4, Some(&[8, 9])).is_empty());
+        assert_eq!(
+            shard_target_indices(6, Some(&[5, 2, 4, 2, 0, 5, 6, 100])),
+            vec![0, 2, 4, 5]
+        );
+    }
+
+    #[test]
+    fn remaining_shard_indices_handles_inline_and_heap_bitsets() {
+        assert_eq!(remaining_shard_indices(4, &[]), vec![0, 1, 2, 3]);
+        assert_eq!(remaining_shard_indices(4, &[3, 1, 3, 9]), vec![0, 2]);
+        assert!(remaining_shard_indices(4, &[0, 1, 2, 3]).is_empty());
+
+        let rem_512 = remaining_shard_indices(512, &[0, 63, 64, 511, 999]);
+        assert_eq!(rem_512.len(), 508);
+        assert!(!rem_512.contains(&0));
+        assert!(!rem_512.contains(&63));
+        assert!(!rem_512.contains(&64));
+        assert!(!rem_512.contains(&511));
+        assert!(rem_512.contains(&510));
+
+        let rem_600 = remaining_shard_indices(600, &[0, 511, 512, 599, 700]);
+        assert_eq!(rem_600.len(), 596);
+        assert!(!rem_600.contains(&512));
+        assert!(!rem_600.contains(&599));
+        assert!(rem_600.contains(&513));
     }
 
     #[test]

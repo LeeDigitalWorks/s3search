@@ -334,6 +334,8 @@ pub struct ServerSection {
     pub writer_owner: Option<String>,
     pub read_only: Option<bool>,
     pub policy_enforce: bool,
+    #[serde(default)]
+    pub worker_threads: Option<usize>,
 }
 
 impl ServerSection {
@@ -351,6 +353,9 @@ impl ServerSection {
         validate_optional_non_empty("server.region", self.region.as_deref())?;
         if let Some(owner) = &self.writer_owner {
             crate::query::validate_request_id(owner)?;
+        }
+        if let Some(worker_threads) = self.worker_threads {
+            validate_usize_range("server.worker_threads", worker_threads, 1..=256)?;
         }
         if self.policy_enforce {
             return Err(Error::Invalid(
@@ -936,6 +941,8 @@ pub struct IndexingSection {
     pub scaled_posting_reuse: bool,
     pub compact_candidates: String,
     pub compact_rerank: Option<usize>,
+    #[serde(default)]
+    pub columnar_rerank: Option<String>,
     pub centroid_probes: usize,
     pub scaled_centroid_probe_cap: usize,
     pub ann_replay_cache: Option<bool>,
@@ -957,6 +964,7 @@ impl Default for IndexingSection {
             scaled_posting_reuse: false,
             compact_candidates: "none".into(),
             compact_rerank: None,
+            columnar_rerank: None,
             centroid_probes: DEFAULT_CENTROID_PROBES,
             scaled_centroid_probe_cap: s3v_index::MAX_CLUSTERS,
             ann_replay_cache: None,
@@ -1015,6 +1023,13 @@ impl IndexingSection {
         }
         if let Some(rerank) = self.compact_rerank {
             validate_usize_range("indexing.compact_rerank", rerank, 1..=4096)?;
+        }
+        if let Some(raw) = self.columnar_rerank.as_deref()
+            && !matches!(raw, "none" | "f32" | "f16")
+        {
+            return Err(Error::Invalid(
+                "indexing.columnar_rerank must be none, f32 or f16".into(),
+            ));
         }
         let build_centroids = self
             .build_centroid_blocks
@@ -1776,6 +1791,25 @@ mod tree_manifest_tests {
             r#"{"cache":{"per_tenant_mib":65537}}"#,
             r#"{"cache":{"disk_concurrency":0}}"#,
             r#"{"cache":{"disk_concurrency":129}}"#,
+        ] {
+            let err = ServerConfig::from_json_str(invalid).unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{invalid}");
+        }
+
+        assert_eq!(defaults.server.worker_threads, None);
+        assert_eq!(defaults.indexing.columnar_rerank, None);
+        for valid in [
+            r#"{"server":{"worker_threads":1},"indexing":{"columnar_rerank":"none"}}"#,
+            r#"{"server":{"worker_threads":8},"indexing":{"columnar_rerank":"f32"}}"#,
+            r#"{"server":{"worker_threads":256},"indexing":{"columnar_rerank":"f16"}}"#,
+        ] {
+            ServerConfig::from_json_str(valid).unwrap();
+        }
+        for invalid in [
+            r#"{"server":{"worker_threads":0}}"#,
+            r#"{"server":{"worker_threads":257}}"#,
+            r#"{"indexing":{"columnar_rerank":"f64"}}"#,
+            r#"{"indexing":{"columnar_rerank":""}}"#,
         ] {
             let err = ServerConfig::from_json_str(invalid).unwrap_err();
             assert!(matches!(err, Error::Invalid(_)), "{invalid}");

@@ -1057,23 +1057,33 @@ impl CompactScoringScratch {
     }
 }
 
-struct CompactWaveScratch {
+pub(super) struct CompactWaveScratch {
     scoring: CompactScoringScratch,
     cluster_scratch: s3v_index::compact_candidates::ClusterScoringScratch<4>,
     wave_nonempty: Vec<usize>,
     targets: Vec<SelectedClusterTarget>,
     scored_batches: Vec<ScoredBatchItem>,
+    cluster_scratch_untouched: bool,
 }
 
 impl CompactWaveScratch {
-    fn new(encoding: s3v_index::Encoding, enable_tables: bool, dimension: usize) -> Self {
-        let cluster_scratch = if matches!(
+    #[inline]
+    fn uses_tables(encoding: s3v_index::Encoding, enable_tables: bool) -> bool {
+        matches!(
             encoding,
             s3v_index::Encoding::RaBitQ
                 | s3v_index::Encoding::ExRaBitQ2
                 | s3v_index::Encoding::ExRaBitQ4
         ) && enable_tables
-        {
+    }
+
+    pub(super) fn new(
+        encoding: s3v_index::Encoding,
+        enable_tables: bool,
+        dimension: usize,
+    ) -> Self {
+        let uses_tables = Self::uses_tables(encoding, enable_tables);
+        let cluster_scratch = if uses_tables {
             s3v_index::compact_candidates::ClusterScoringScratch::new()
         } else {
             s3v_index::compact_candidates::ClusterScoringScratch::with_capacity(encoding, dimension)
@@ -1084,6 +1094,159 @@ impl CompactWaveScratch {
             wave_nonempty: Vec::new(),
             targets: Vec::new(),
             scored_batches: Vec::new(),
+            cluster_scratch_untouched: uses_tables,
+        }
+    }
+
+    pub(super) fn prepare_for_search(
+        &mut self,
+        encoding: s3v_index::Encoding,
+        enable_tables: bool,
+        dimension: usize,
+    ) {
+        if enable_tables && self.scoring.tables.is_none() {
+            self.scoring.tables = Some(
+                s3v_index::compact_candidates::PreparedRaBitQTables::<4>::boxed_empty_bitplane(),
+            );
+        }
+        self.scoring.f32_buf.clear();
+        let padded_dim = dimension.checked_next_power_of_two().unwrap_or(0);
+        if enable_tables && padded_dim >= 256 && self.scoring.f32_buf.capacity() < padded_dim {
+            self.scoring.f32_buf.reserve(padded_dim);
+        }
+        self.wave_nonempty.clear();
+        self.targets.clear();
+        self.scored_batches.clear();
+        if !Self::uses_tables(encoding, enable_tables) && self.cluster_scratch_untouched {
+            self.cluster_scratch =
+                s3v_index::compact_candidates::ClusterScoringScratch::with_capacity(
+                    encoding, dimension,
+                );
+            self.cluster_scratch_untouched = false;
+        }
+    }
+
+    pub(super) fn clear_for_pool(&mut self, max_f32_cap: usize, max_targets_cap: usize) -> bool {
+        self.wave_nonempty.clear();
+        self.targets.clear();
+        self.scored_batches.clear();
+        self.scoring.f32_buf.clear();
+        self.scoring.f32_buf.capacity() <= max_f32_cap
+            && self.targets.capacity() <= max_targets_cap
+            && self.scored_batches.capacity() <= max_targets_cap
+            && self.wave_nonempty.capacity() <= max_targets_cap
+    }
+
+    #[cfg(test)]
+    pub(super) fn f32_buf_capacity(&self) -> usize {
+        self.scoring.f32_buf.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_tables(&self) -> bool {
+        self.scoring.tables.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn targets_capacity(&self) -> usize {
+        self.targets.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn scored_batches_capacity(&self) -> usize {
+        self.scored_batches.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wave_nonempty_capacity(&self) -> usize {
+        self.wave_nonempty.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_f32_buf_for_test(&mut self, additional: usize) {
+        self.scoring.f32_buf.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_targets_for_test(&mut self, additional: usize) {
+        self.targets.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_scored_batches_for_test(&mut self, additional: usize) {
+        self.scored_batches.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_wave_nonempty_for_test(&mut self, additional: usize) {
+        self.wave_nonempty.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_dummy_target_for_test(
+        &mut self,
+        center: Arc<[f64]>,
+        c_rot: Option<Arc<[f32]>>,
+    ) {
+        self.targets.push(SelectedClusterTarget {
+            index: 0,
+            member: 0,
+            center: ClusterCenter::Shared(center),
+            c_rot,
+            q_rel_norm_sq: 0.0,
+            local: false,
+            page_count: 1,
+            page_row_offset: None,
+        });
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_owned_page_for_test(
+        &mut self,
+        encoding: s3v_index::Encoding,
+        dimension: usize,
+        center: Option<&[f64]>,
+        metric: s3v_proto::Metric,
+        query: &[f32],
+        q_rot: Option<&[f64]>,
+        q_rot_f32: Option<&[f32]>,
+        c_rot: Option<&[f32]>,
+        page: &s3v_index::compact_candidates::OwnedPage,
+    ) -> Result<Vec<(u32, u64, String, f64)>> {
+        let tables = self
+            .scoring
+            .fill_tables(encoding, dimension, q_rot_f32, c_rot)?;
+        if tables.is_none() {
+            self.cluster_scratch_untouched = false;
+        }
+        let mut scorer = self.cluster_scratch.prepare(
+            encoding, dimension, center, metric, query, None, q_rot, None, None, tables,
+        )?;
+        let mut cutoff = f64::INFINITY;
+        let mut out = Vec::new();
+        scorer.score_page(
+            page,
+            &mut cutoff,
+            false,
+            |_| false,
+            |ordinal, sequence, key, distance, _| {
+                out.push((ordinal, sequence, key.to_string(), distance));
+            },
+        )?;
+        Ok(out)
+    }
+}
+
+struct PooledCompactWaveScratch<'a> {
+    cache: &'a SnapshotCache,
+    scratch: Option<CompactWaveScratch>,
+}
+
+impl Drop for PooledCompactWaveScratch<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            self.cache.checkin_compact_wave_scratch(scratch);
         }
     }
 }
@@ -1362,16 +1525,19 @@ pub(super) async fn search_compact_pages_timed(
     let mut batch_items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> = Vec::new();
     let mut misses: Vec<(ObjectRef, usize)> = Vec::new();
     let mut nonempty: Vec<bool> = Vec::new();
-    let mut scoring_scratch = CompactWaveScratch::new(
-        encoding,
-        matches!(
+    let mut scoring_scratch_guard = PooledCompactWaveScratch {
+        cache,
+        scratch: Some(cache.checkout_compact_wave_scratch(
             encoding,
-            s3v_index::Encoding::RaBitQ
-                | s3v_index::Encoding::ExRaBitQ2
-                | s3v_index::Encoding::ExRaBitQ4
-        ) && q_rot_f32.is_some(),
-        vector.len(),
-    );
+            matches!(
+                encoding,
+                s3v_index::Encoding::RaBitQ
+                    | s3v_index::Encoding::ExRaBitQ2
+                    | s3v_index::Encoding::ExRaBitQ4
+            ) && q_rot_f32.is_some(),
+            vector.len(),
+        )),
+    };
     while next < ranked.len()
         && (remaining > 0 || candidates.values.len() + overlay_eligible < request.top_k)
     {
@@ -1516,6 +1682,10 @@ pub(super) async fn search_compact_pages_timed(
             )
             .await?;
             let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
+            let scoring_scratch = scoring_scratch_guard
+                .scratch
+                .as_mut()
+                .expect("compact scratch present before worker dispatch");
             scoring_scratch.targets.clear();
             scoring_scratch.targets.reserve(cluster_batch_pairs.len());
             scoring_scratch.scored_batches.clear();
@@ -1607,7 +1777,10 @@ pub(super) async fn search_compact_pages_timed(
             #[cfg(test)]
             let workspace = workspace.clone();
             let mut candidates_in = candidates;
-            let mut worker_scratch = scoring_scratch;
+            let mut worker_scratch = scoring_scratch_guard
+                .scratch
+                .take()
+                .expect("compact scratch present before spawn_blocking");
             let (reply, receive) = tokio::sync::oneshot::channel();
             let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1618,6 +1791,7 @@ pub(super) async fn search_compact_pages_timed(
                         wave_nonempty,
                         targets,
                         scored_batches,
+                        cluster_scratch_untouched,
                     } = &mut worker_scratch;
                     wave_nonempty.clear();
                     wave_nonempty.reserve(wave_len);
@@ -1658,6 +1832,9 @@ pub(super) async fn search_compact_pages_timed(
                                 q_rot_f32.as_deref(),
                                 target.c_rot.as_deref(),
                             )?;
+                            if tables.is_none() {
+                                *cluster_scratch_untouched = false;
+                            }
                             let mut scorer = cluster_scratch.prepare(
                                 encoding,
                                 vector.len(),
@@ -1690,6 +1867,9 @@ pub(super) async fn search_compact_pages_timed(
                                 q_rot_f32.as_deref(),
                                 target.c_rot.as_deref(),
                             )?;
+                            if tables.is_none() {
+                                *cluster_scratch_untouched = false;
+                            }
                             let mut scorer = cluster_scratch.prepare(
                                 encoding,
                                 vector.len(),
@@ -1757,10 +1937,10 @@ pub(super) async fn search_compact_pages_timed(
             let _ = worker.await;
             let (updated, updated_scratch) = worker_result??;
             candidates = updated;
-            scoring_scratch = updated_scratch;
-            for &index in &scoring_scratch.wave_nonempty {
+            for &index in &updated_scratch.wave_nonempty {
                 nonempty[index - next] = true;
             }
+            scoring_scratch_guard.scratch = Some(updated_scratch);
         }
         remaining = remaining.saturating_sub(nonempty.iter().filter(|&&eligible| eligible).count());
         next = end;

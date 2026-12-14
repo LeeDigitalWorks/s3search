@@ -8,8 +8,8 @@ use super::{
     ProtectedCheckpointFactory, ProtectedCheckpointView, ProtectedView, ReadCache, Records,
     ResetEvictingFlag, Result, SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget,
     SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef,
-    VersionedDocument, WalKey, WalLoads, ann_wal_blocks, centroid_page_budget, replay_cache,
-    same_cut_replay,
+    VersionedDocument, WalKey, WalLoads, ann_wal_blocks, centroid_page_budget, compact_search,
+    replay_cache, same_cut_replay,
 };
 use std::{
     num::NonZeroUsize,
@@ -29,6 +29,9 @@ const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
 const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_RERANK_TWO_HIT_ENTRIES: usize = 16_384;
 const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 4_096;
+const MAX_COMPACT_WAVE_SCRATCH_POOL: usize = 64;
+const MAX_POOLED_SCRATCH_F32_CAP: usize = 8192;
+const MAX_POOLED_SCRATCH_TARGETS_CAP: usize = 1024;
 
 /// Parsed columnar rerank directory header, sorted keys, and sequences cached per page SHA-256.
 #[derive(Clone, Debug)]
@@ -297,6 +300,7 @@ impl SnapshotCache {
                 NonZeroUsize::new(MAX_RERANK_TWO_HIT_ENTRIES)
                     .expect("non-zero two-hit filter capacity"),
             )),
+            compact_wave_scratch: parking_lot::Mutex::new(Vec::new()),
             columnar_rerank_indexes: ColumnarRerankIndexCache::new(),
             hierarchical_l1_partitions: ReadCache::with_capacity(
                 canonical_budget / 4,
@@ -740,6 +744,35 @@ impl SnapshotCache {
         } else {
             guard.put(key.clone(), ());
             false
+        }
+    }
+
+    pub(super) fn checkout_compact_wave_scratch(
+        &self,
+        encoding: s3v_index::Encoding,
+        enable_tables: bool,
+        dimension: usize,
+    ) -> compact_search::CompactWaveScratch {
+        let popped = self.compact_wave_scratch.lock().pop();
+        match popped {
+            Some(mut scratch) => {
+                scratch.prepare_for_search(encoding, enable_tables, dimension);
+                scratch
+            }
+            None => compact_search::CompactWaveScratch::new(encoding, enable_tables, dimension),
+        }
+    }
+
+    pub(super) fn checkin_compact_wave_scratch(
+        &self,
+        mut scratch: compact_search::CompactWaveScratch,
+    ) {
+        if !scratch.clear_for_pool(MAX_POOLED_SCRATCH_F32_CAP, MAX_POOLED_SCRATCH_TARGETS_CAP) {
+            return;
+        }
+        let mut pool = self.compact_wave_scratch.lock();
+        if pool.len() < MAX_COMPACT_WAVE_SCRATCH_POOL {
+            pool.push(scratch);
         }
     }
 

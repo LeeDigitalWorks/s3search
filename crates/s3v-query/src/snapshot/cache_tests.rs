@@ -3927,3 +3927,236 @@ fn object_ref_fast_hash_preserves_owned_and_borrowed_key_contracts() {
     );
     assert!(filtered_key != filtered_key_diff_tail);
 }
+
+#[test]
+fn compact_scratch_pool_reuses_f32_buf_and_targets_capacity_and_drops_refs() {
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+
+    let mut first = cache.checkout_compact_wave_scratch(s3v_index::Encoding::Int8, false, 64);
+    assert!(!first.has_tables());
+    assert_eq!(first.f32_buf_capacity(), 0);
+    first.reserve_targets_for_test(128);
+    let targets_cap = first.targets_capacity();
+    assert!(targets_cap >= 128);
+
+    let center: Arc<[f64]> = Arc::from(vec![0.5_f64; 64]);
+    let c_rot: Arc<[f32]> = Arc::from(vec![0.25_f32; 64]);
+    first.push_dummy_target_for_test(Arc::clone(&center), Some(Arc::clone(&c_rot)));
+    assert_eq!(Arc::strong_count(&center), 2);
+    assert_eq!(Arc::strong_count(&c_rot), 2);
+
+    cache.checkin_compact_wave_scratch(first);
+    assert_eq!(Arc::strong_count(&center), 1);
+    assert_eq!(Arc::strong_count(&c_rot), 1);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 1);
+
+    let reused = cache.checkout_compact_wave_scratch(s3v_index::Encoding::RaBitQ, true, 256);
+    assert!(reused.has_tables());
+    assert!(reused.f32_buf_capacity() >= 256);
+    assert_eq!(reused.targets_capacity(), targets_cap);
+    let f32_cap = reused.f32_buf_capacity();
+    cache.checkin_compact_wave_scratch(reused);
+
+    let reused_smaller = cache.checkout_compact_wave_scratch(s3v_index::Encoding::Int8, false, 128);
+    assert!(reused_smaller.has_tables());
+    assert_eq!(reused_smaller.f32_buf_capacity(), f32_cap);
+    assert_eq!(reused_smaller.targets_capacity(), targets_cap);
+}
+
+#[test]
+fn compact_scratch_pool_bounds_size_to_64() {
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+
+    for _ in 0..80 {
+        let scratch = compact_search::CompactWaveScratch::new(s3v_index::Encoding::Int8, false, 64);
+        cache.checkin_compact_wave_scratch(scratch);
+    }
+
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 64);
+}
+
+#[test]
+fn compact_scratch_pool_drops_oversized_buffers_instead_of_pinning() {
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+
+    let mut oversized_f32 =
+        compact_search::CompactWaveScratch::new(s3v_index::Encoding::RaBitQ, true, 256);
+    oversized_f32.reserve_f32_buf_for_test(9000);
+    assert!(oversized_f32.f32_buf_capacity() > 8192);
+    cache.checkin_compact_wave_scratch(oversized_f32);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 0);
+
+    let mut oversized_targets =
+        compact_search::CompactWaveScratch::new(s3v_index::Encoding::Int8, false, 64);
+    oversized_targets.reserve_targets_for_test(1025);
+    assert!(oversized_targets.targets_capacity() > 1024);
+    cache.checkin_compact_wave_scratch(oversized_targets);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 0);
+
+    let mut oversized_batches =
+        compact_search::CompactWaveScratch::new(s3v_index::Encoding::Int8, false, 64);
+    oversized_batches.reserve_scored_batches_for_test(1025);
+    assert!(oversized_batches.scored_batches_capacity() > 1024);
+    cache.checkin_compact_wave_scratch(oversized_batches);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 0);
+
+    let mut oversized_nonempty =
+        compact_search::CompactWaveScratch::new(s3v_index::Encoding::Int8, false, 64);
+    oversized_nonempty.reserve_wave_nonempty_for_test(1025);
+    assert!(oversized_nonempty.wave_nonempty_capacity() > 1024);
+    cache.checkin_compact_wave_scratch(oversized_nonempty);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 0);
+
+    let mut fit = compact_search::CompactWaveScratch::new(s3v_index::Encoding::Int8, false, 64);
+    fit.reserve_targets_for_test(64);
+    assert!(fit.targets_capacity() <= 1024);
+    cache.checkin_compact_wave_scratch(fit);
+    assert_eq!(cache.compact_wave_scratch.lock().len(), 1);
+}
+
+#[test]
+fn compact_scratch_pool_encoding_transitions_leave_no_stale_state() {
+    use s3v_index::Encoding;
+    use s3v_index::compact_candidates::{decode_owned, encode_with_metric};
+
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+
+    let cases = [
+        (Encoding::Int8, false, 128usize),
+        (Encoding::RaBitQ, true, 256usize),
+        (Encoding::ExRaBitQ4, true, 256usize),
+        (Encoding::Int8, false, 128usize),
+    ];
+
+    for (step, (encoding, use_tables, dim)) in cases.into_iter().enumerate() {
+        let center: Vec<f64> = (0..dim)
+            .map(|i| ((i + step * 3) % 13) as f64 * 0.05 - 0.3)
+            .collect();
+        let docs: Vec<VersionedDocument> = (0..8usize)
+            .map(|r| VersionedDocument {
+                sequence: (r + 1) as u64,
+                document: Document {
+                    key: format!("doc-{step}-{r:02}"),
+                    vector: (0..dim)
+                        .map(|i| {
+                            center[i] as f32 + (((r * 11 + i * 5 + step) % 17) as f32 - 8.0) * 0.02
+                        })
+                        .collect(),
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let payload = encode_with_metric(
+            encoding,
+            Metric::Euclidean,
+            &center,
+            dim,
+            docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+        )
+        .unwrap();
+        let page = decode_owned(&payload, encoding, dim).unwrap();
+
+        let query: Vec<f32> = (0..dim)
+            .map(|i| center[i] as f32 + (((i * 7 + step) % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let coords = s3v_index::coordinates(Metric::Euclidean, &query);
+        let q_rot = use_tables.then(|| s3v_index::rabitq::rotate(dim, &coords).unwrap());
+        let q_rot_f32: Option<Vec<f32>> = q_rot
+            .as_deref()
+            .map(|vals| vals.iter().map(|&v| v as f32).collect());
+        let c_rot: Option<Vec<f32>> = use_tables.then(|| {
+            s3v_index::rabitq::rotate(dim, &center)
+                .unwrap()
+                .into_iter()
+                .map(|v| v as f32)
+                .collect()
+        });
+
+        let mut fresh = compact_search::CompactWaveScratch::new(encoding, use_tables, dim);
+        let expected = fresh
+            .score_owned_page_for_test(
+                encoding,
+                dim,
+                Some(&center),
+                Metric::Euclidean,
+                &query,
+                q_rot.as_deref(),
+                q_rot_f32.as_deref(),
+                c_rot.as_deref(),
+                &page,
+            )
+            .unwrap();
+
+        let mut scratch = cache.checkout_compact_wave_scratch(encoding, use_tables, dim);
+        let got = scratch
+            .score_owned_page_for_test(
+                encoding,
+                dim,
+                Some(&center),
+                Metric::Euclidean,
+                &query,
+                q_rot.as_deref(),
+                q_rot_f32.as_deref(),
+                c_rot.as_deref(),
+                &page,
+            )
+            .unwrap();
+        assert_eq!(got, expected, "step {step} ({encoding:?}, dim={dim})");
+        cache.checkin_compact_wave_scratch(scratch);
+        assert_eq!(cache.compact_wave_scratch.lock().len(), 1);
+    }
+
+    // Also verify starting from a table-enabled RaBitQ scratch and transitioning to Int8
+    // initializes cluster_scratch cleanly without stale state.
+    let cache2 = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let rabitq_scratch = cache2.checkout_compact_wave_scratch(Encoding::RaBitQ, true, 256);
+    cache2.checkin_compact_wave_scratch(rabitq_scratch);
+
+    let dim = 128usize;
+    let center: Vec<f64> = (0..dim).map(|i| (i % 9) as f64 * 0.05).collect();
+    let docs: Vec<VersionedDocument> = (0..4usize)
+        .map(|r| VersionedDocument {
+            sequence: (r + 1) as u64,
+            document: Document {
+                key: format!("int8-{r:02}"),
+                vector: (0..dim)
+                    .map(|i| center[i] as f32 + ((r + i) % 7) as f32 * 0.02)
+                    .collect(),
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        })
+        .collect();
+    let payload = encode_with_metric(
+        Encoding::Int8,
+        Metric::Euclidean,
+        &center,
+        dim,
+        docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+    )
+    .unwrap();
+    let page = decode_owned(&payload, Encoding::Int8, dim).unwrap();
+    let query: Vec<f32> = (0..dim).map(|i| center[i] as f32 + 0.01).collect();
+    let mut expected = Vec::new();
+    page.score_with_metric(&center, Metric::Euclidean, &query, |p, s, k, d| {
+        expected.push((p, s, k.to_string(), d));
+    })
+    .unwrap();
+
+    let mut int8_scratch = cache2.checkout_compact_wave_scratch(Encoding::Int8, false, dim);
+    let got = int8_scratch
+        .score_owned_page_for_test(
+            Encoding::Int8,
+            dim,
+            Some(&center),
+            Metric::Euclidean,
+            &query,
+            None,
+            None,
+            None,
+            &page,
+        )
+        .unwrap();
+    assert_eq!(got, expected);
+}

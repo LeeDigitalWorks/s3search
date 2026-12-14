@@ -46,6 +46,147 @@ pub(super) fn resolve_global_tree_shard_probes<E: EnvLookup>(
     )
 }
 
+pub(super) fn resolve_worker_threads_with_resolver<E: EnvLookup>(
+    resolver: &ConfigResolver<'_, E>,
+) -> Result<Option<usize>> {
+    resolver.optional_usize_in(
+        "S3SEARCH_WORKER_THREADS",
+        1..=256,
+        resolver.config().server.worker_threads,
+    )
+}
+
+fn collect_worker_threads_config_paths<E: EnvLookup>(
+    args: &[std::ffi::OsString],
+    env: &E,
+) -> Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--help" || arg == "-h" {
+            return Ok(Vec::new());
+        }
+        if arg == "--config" {
+            let Some(path) = iter.next() else {
+                return Err(Error::Invalid("--config requires a file path".into()));
+            };
+            if path.is_empty() || path.to_str().is_some_and(|s| s.starts_with('-')) {
+                return Err(Error::Invalid("--config requires a valid file path".into()));
+            }
+            if paths.len() >= crate::config::server::MAX_CONFIG_LAYERS {
+                return Err(Error::Invalid(format!(
+                    "--config supports at most {} layers",
+                    crate::config::server::MAX_CONFIG_LAYERS
+                )));
+            }
+            paths.push(std::path::PathBuf::from(path));
+            continue;
+        }
+        if let Some(raw) = arg.to_str().and_then(|text| text.strip_prefix("--config=")) {
+            if raw.is_empty() {
+                return Err(Error::Invalid("--config requires a valid file path".into()));
+            }
+            if paths.len() >= crate::config::server::MAX_CONFIG_LAYERS {
+                return Err(Error::Invalid(format!(
+                    "--config supports at most {} layers",
+                    crate::config::server::MAX_CONFIG_LAYERS
+                )));
+            }
+            paths.push(std::path::PathBuf::from(raw));
+        }
+    }
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    match env.get_text("S3SEARCH_CONFIG_FILE")? {
+        None => Ok(Vec::new()),
+        Some(value) => {
+            if value.trim().is_empty() {
+                return Err(Error::Invalid(
+                    "S3SEARCH_CONFIG_FILE must not be empty".into(),
+                ));
+            }
+            for segment in value.split(',') {
+                let trimmed = segment.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::Invalid(
+                        "S3SEARCH_CONFIG_FILE must not contain empty config paths".into(),
+                    ));
+                }
+                paths.push(std::path::PathBuf::from(trimmed));
+            }
+            if paths.len() > crate::config::server::MAX_CONFIG_LAYERS {
+                return Err(Error::Invalid(format!(
+                    "S3SEARCH_CONFIG_FILE supports at most {} layers",
+                    crate::config::server::MAX_CONFIG_LAYERS
+                )));
+            }
+            Ok(paths)
+        }
+    }
+}
+
+pub(super) fn resolve_worker_threads_from<E: EnvLookup>(
+    args: &[std::ffi::OsString],
+    env: &E,
+) -> Result<Option<usize>> {
+    if let Some(raw) = env.get_text("S3SEARCH_WORKER_THREADS")? {
+        return parse_usize_in("S3SEARCH_WORKER_THREADS", &raw, 1..=256).map(Some);
+    }
+    let paths = collect_worker_threads_config_paths(args, env)?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let config = ServerConfig::load_from_paths(&paths)?;
+    resolve_worker_threads_with_resolver(&ConfigResolver::new(Some(&config), env))
+}
+
+/// Resolves optional Tokio worker threads (`1..=256`) from `S3SEARCH_WORKER_THREADS` or config.
+pub fn resolve_worker_threads() -> Result<Option<usize>> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    resolve_worker_threads_from(&args, &ProcessEnv)
+}
+
+pub(super) fn resolve_compact_encoding<E: EnvLookup>(
+    resolver: &ConfigResolver<'_, E>,
+) -> Result<Option<CompactEncoding>> {
+    match resolver
+        .optional("S3SEARCH_COMPACT_CANDIDATES", None)?
+        .as_deref()
+    {
+        None => Engine::parse_compact_encoding(
+            resolver.config().indexing.compact_candidates.as_str(),
+        ),
+        Some("none") => Err(Error::Invalid(
+            "S3SEARCH_COMPACT_CANDIDATES must be int8, one-bit, one_bit, rabitq, exrabitq2 or exrabitq4"
+                .into(),
+        )),
+        Some(raw) => Engine::parse_compact_encoding(raw),
+    }
+}
+
+pub(super) fn resolve_columnar_rerank<E: EnvLookup>(
+    resolver: &ConfigResolver<'_, E>,
+    hierarchical_ivf: bool,
+    local_rerank: bool,
+    compact_encoding: Option<CompactEncoding>,
+) -> Result<Option<s3v_format::VectorStoragePrecision>> {
+    let precision = match resolver.optional(
+        "S3SEARCH_COLUMNAR_RERANK",
+        resolver.config().indexing.columnar_rerank.as_deref(),
+    )? {
+        None => None,
+        Some(raw) => Engine::parse_columnar_rerank(&raw)?,
+    };
+    if precision.is_some() && (!hierarchical_ivf || !local_rerank || compact_encoding.is_none()) {
+        return Err(Error::Invalid(
+            "S3SEARCH_COLUMNAR_RERANK requires hierarchical_ivf, local_rerank, and compact_candidates"
+                .into(),
+        ));
+    }
+    Ok(precision)
+}
+
 pub(super) fn parse_bucket_pool_list(raw: &str) -> Result<Vec<String>> {
     let mut buckets = Vec::new();
     let mut seen = BTreeSet::new();
@@ -853,6 +994,14 @@ pub(super) fn validate_runtime_env<E: EnvLookup>(config: &ServerConfig, env: &E)
         0..=256,
         config.cache.startup_prewarm_indexes,
     )?;
+    resolve_worker_threads_with_resolver(&resolver)?;
+    let compact_encoding = resolve_compact_encoding(&resolver)?;
+    let hierarchical_ivf = resolver.flag(
+        "S3SEARCH_HIERARCHICAL_IVF",
+        config.indexing.hierarchical_ivf,
+    )?;
+    let local_rerank = resolver.flag("S3SEARCH_CENTROID_LOCAL_RERANK", false)?;
+    resolve_columnar_rerank(&resolver, hierarchical_ivf, local_rerank, compact_encoding)?;
     Ok(())
 }
 
@@ -1051,19 +1200,7 @@ fn configured_engine_resolved<E: EnvLookup>(
             .optional("S3SEARCH_FILTERED_QUERY_ROUTE", None)?
             .as_deref(),
     )?;
-    let compact_encoding = match resolver
-        .optional("S3SEARCH_COMPACT_CANDIDATES", None)?
-        .as_deref()
-    {
-        None => Engine::parse_compact_encoding(idx.compact_candidates.as_str())?,
-        Some("none") => {
-            return Err(Error::Invalid(
-                "S3SEARCH_COMPACT_CANDIDATES must be int8, one-bit, one_bit, rabitq, exrabitq2 or exrabitq4"
-                    .into(),
-            ));
-        }
-        Some(raw) => Engine::parse_compact_encoding(raw)?,
-    };
+    let compact_encoding = resolve_compact_encoding(resolver)?;
     let vector_only = resolver.flag(
         "S3SEARCH_VECTOR_ONLY_CHECKPOINTS",
         idx.vector_only_checkpoints,
@@ -1142,6 +1279,8 @@ fn configured_engine_resolved<E: EnvLookup>(
         ));
     }
     let local_rerank = resolver.flag("S3SEARCH_CENTROID_LOCAL_RERANK", false)?;
+    let columnar_rerank =
+        resolve_columnar_rerank(resolver, hierarchical_ivf, local_rerank, compact_encoding)?;
     let packed = resolver.flag("S3SEARCH_PACK_CANDIDATE_POSTINGS", false)?;
     let selective = resolver.flag("S3SEARCH_SELECTIVE_CANDIDATE_BUNDLES", false)?;
     if local_rerank && compact_encoding.is_none()
@@ -1170,7 +1309,8 @@ fn configured_engine_resolved<E: EnvLookup>(
         .with_max_l1_delta_segments(max_l1_delta_segments)?
         .with_centroid_blocks(build_centroids)
         .with_reusable_checkpoint_pages(false)
-        .with_compact_candidates(compact_encoding, rerank, local_rerank, bundle_profile);
+        .with_compact_candidates(compact_encoding, rerank, local_rerank, bundle_profile)
+        .with_columnar_rerank(columnar_rerank);
     let scaled_posting_reuse =
         resolver.flag("S3SEARCH_SCALED_POSTING_REUSE", idx.scaled_posting_reuse)?;
     if scaled_posting_reuse && (!scaled_flat || compact_encoding.is_some()) {

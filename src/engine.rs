@@ -244,6 +244,7 @@ pub struct Engine {
     checkpoint_spill_dir: Option<std::path::PathBuf>,
     compact_encoding: Option<checkpoint::CompactEncoding>,
     centroid_local_rerank: bool,
+    columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
     candidate_bundle_profile: Option<checkpoint::BundleProfile>,
     compact_rerank: Option<usize>,
     reuse_checkpoint_pages: bool,
@@ -374,6 +375,7 @@ impl Engine {
             checkpoint_spill_dir: None,
             compact_encoding: None,
             centroid_local_rerank: false,
+            columnar_rerank: None,
             candidate_bundle_profile: None,
             compact_rerank: None,
             reuse_checkpoint_pages: false,
@@ -509,6 +511,30 @@ impl Engine {
             local_rerank,
             None,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn columnar_rerank(&self) -> Option<s3v_format::VectorStoragePrecision> {
+        self.columnar_rerank
+    }
+
+    pub fn with_columnar_rerank(
+        mut self,
+        precision: Option<s3v_format::VectorStoragePrecision>,
+    ) -> Self {
+        self.columnar_rerank = precision;
+        self
+    }
+
+    pub fn parse_columnar_rerank(raw: &str) -> Result<Option<s3v_format::VectorStoragePrecision>> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(None),
+            "f32" => Ok(Some(s3v_format::VectorStoragePrecision::F32)),
+            "f16" => Ok(Some(s3v_format::VectorStoragePrecision::F16)),
+            _ => Err(Error::Invalid(
+                "columnar_rerank must be none, f32 or f16".into(),
+            )),
+        }
     }
 
     pub(crate) fn parse_compact_encoding(raw: &str) -> Result<Option<checkpoint::CompactEncoding>> {
@@ -999,3 +1025,42 @@ mod checkpoint_worker_tests;
 
 #[cfg(test)]
 mod isolation_and_prewarm_tests;
+
+#[cfg(test)]
+mod columnar_rerank_tests {
+    use super::*;
+    use crate::metadata::memory::MemoryMetadata;
+    use crate::storage::ObjectStoreBlob;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn parse_and_centroid_build_propagate_columnar_rerank() {
+        for (raw, expected) in [
+            ("none", None),
+            ("f32", Some(s3v_format::VectorStoragePrecision::F32)),
+            ("F16", Some(s3v_format::VectorStoragePrecision::F16)),
+        ] {
+            assert_eq!(Engine::parse_columnar_rerank(raw).unwrap(), expected);
+        }
+        for invalid in ["", "f64", "bf16"] {
+            assert!(matches!(
+                Engine::parse_columnar_rerank(invalid),
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        let engine = Engine::new(
+            Arc::new(MemoryMetadata::default()),
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+        )
+        .with_hierarchical_ivf(Default::default())
+        .unwrap()
+        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+
+        let build = engine.centroid_build();
+        assert_eq!(
+            build.hierarchical_ivf.unwrap().columnar_rerank,
+            Some(s3v_format::VectorStoragePrecision::F16)
+        );
+    }
+}

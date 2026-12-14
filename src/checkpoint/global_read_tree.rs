@@ -74,6 +74,51 @@ pub struct LoadedGlobalReadTree {
 
 pub const DEFAULT_ROUTE_DISTANCE_RATIO: f64 = 1.6;
 
+const _: () = assert!(MAX_LOGICAL_SHARDS <= 512);
+
+enum ShardSeenSet {
+    Inline([u64; 8]),
+    Heap(Vec<u64>),
+}
+
+impl ShardSeenSet {
+    fn new(shard_count: usize) -> Self {
+        if shard_count <= MAX_LOGICAL_SHARDS {
+            Self::Inline([0u64; 8])
+        } else {
+            Self::Heap(vec![0u64; shard_count.div_ceil(64)])
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, shard_idx: usize) -> bool {
+        let word = shard_idx >> 6;
+        let bit = 1u64 << (shard_idx & 63);
+        let words = match self {
+            Self::Inline(buf) => &mut buf[..],
+            Self::Heap(vec) => &mut vec[..],
+        };
+        let slot = &mut words[word];
+        let fresh = (*slot & bit) == 0;
+        *slot |= bit;
+        fresh
+    }
+}
+
+enum RankedL0Groups {
+    F32(Vec<(usize, f32)>),
+    F64(Vec<(usize, f64)>),
+}
+
+impl RankedL0Groups {
+    fn best_dist(&self) -> Option<f64> {
+        match self {
+            Self::F32(rows) => rows.first().map(|&(_, dist)| f64::from(dist)),
+            Self::F64(rows) => rows.first().map(|&(_, dist)| dist),
+        }
+    }
+}
+
 impl LoadedGlobalReadTree {
     /// Score global coarse `L0` centroids against `query` in RAM and collect the
     /// union of `coarse_shard_routing[g]` in ascending centroid distance order
@@ -100,7 +145,7 @@ impl LoadedGlobalReadTree {
         let cap = max_shards.min(shard_count);
         let top_l0_bound = (cap * 4).max(16).min(self.l0_centers.len());
         let ranked = self.rank_l0_groups(metric, query, top_l0_bound);
-        let Some(&(_, best_dist)) = ranked.first() else {
+        let Some(best_dist) = ranked.best_dist() else {
             return Vec::new();
         };
         let min_probes = if cap >= 4 { 2 } else { 1 };
@@ -114,42 +159,61 @@ impl LoadedGlobalReadTree {
         } else {
             None
         };
-        if let Some(out) = self.collect_routed_shards(&ranked, shard_count, cap, min_probes, cutoff)
+        if let Some(out) = self.collect_ranked_shards(&ranked, shard_count, cap, min_probes, cutoff)
         {
             return out;
         }
         // Only if partial top_l0_bound had high shard overlap and did not hit cap or cutoff,
         // rank all remaining L0 centroids cleanly.
         let full = self.rank_l0_groups(metric, query, self.l0_centers.len());
-        self.collect_routed_shards(&full, shard_count, cap, min_probes, cutoff)
+        self.collect_ranked_shards(&full, shard_count, cap, min_probes, cutoff)
             .unwrap_or_default()
     }
 
-    fn rank_l0_groups(&self, metric: Metric, query: &[f32], top_k: usize) -> Vec<(usize, f64)> {
-        self.l0_centers_f32
-            .as_ref()
-            .and_then(|flat| flat.rank_with_distances(metric, query, top_k.min(flat.count())))
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|(idx, dist)| (idx, f64::from(dist)))
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                s3v_index::rank_centers_with_distances(metric, &self.l0_centers, query, top_k)
-            })
+    fn rank_l0_groups(&self, metric: Metric, query: &[f32], top_k: usize) -> RankedL0Groups {
+        if let Some(flat) = self.l0_centers_f32.as_ref()
+            && let Some(rows) = flat.rank_with_distances(metric, query, top_k.min(flat.count()))
+        {
+            return RankedL0Groups::F32(rows);
+        }
+        RankedL0Groups::F64(s3v_index::rank_centers_with_distances(
+            metric,
+            &self.l0_centers,
+            query,
+            top_k,
+        ))
     }
 
-    fn collect_routed_shards(
+    fn collect_ranked_shards(
         &self,
-        ranked: &[(usize, f64)],
+        ranked: &RankedL0Groups,
+        shard_count: usize,
+        cap: usize,
+        min_probes: usize,
+        cutoff: Option<f64>,
+    ) -> Option<Vec<usize>> {
+        match ranked {
+            RankedL0Groups::F32(rows) => {
+                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff)
+            }
+            RankedL0Groups::F64(rows) => {
+                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff)
+            }
+        }
+    }
+
+    fn collect_routed_shards<D: Copy + Into<f64>>(
+        &self,
+        ranked: &[(usize, D)],
         shard_count: usize,
         cap: usize,
         min_probes: usize,
         cutoff: Option<f64>,
     ) -> Option<Vec<usize>> {
         let mut out = Vec::with_capacity(cap);
-        let mut seen = vec![false; shard_count];
+        let mut seen = ShardSeenSet::new(shard_count);
         for &(group, dist) in ranked {
+            let dist = dist.into();
             if out.len() >= min_probes
                 && let Some(limit) = cutoff
                 && dist > limit
@@ -160,8 +224,7 @@ impl LoadedGlobalReadTree {
                 continue;
             };
             for &shard_idx in shards {
-                if shard_idx < shard_count && !seen[shard_idx] {
-                    seen[shard_idx] = true;
+                if shard_idx < shard_count && seen.insert(shard_idx) {
                     out.push(shard_idx);
                     if out.len() == cap {
                         return Some(out);
@@ -3331,5 +3394,145 @@ mod tests {
         )
         .await;
         assert!(matches!(conflict, Err(Error::GenerationConflict)));
+    }
+
+    #[test]
+    fn route_shards_exact_parity_across_shard_counts_and_edge_cases() {
+        let make_tree = |shard_count: usize,
+                         centers: Vec<Vec<f64>>,
+                         routing: Vec<Vec<usize>>|
+         -> (LoadedGlobalReadTree, LoadedGlobalReadTree) {
+            let l0_count = centers.len();
+            let manifest = GlobalReadTreeManifest {
+                format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                tenant: "t".into(),
+                logical_index: "i".into(),
+                shard_count,
+                shard_ids: (0..shard_count)
+                    .map(|i| IndexId {
+                        tenant: "t".into(),
+                        index: format!("s{i:03}"),
+                    })
+                    .collect(),
+                l0_count,
+                l0_centers: Vec::new(),
+                coarse_shard_routing: routing,
+                shard_manifest_digests: Vec::new(),
+                shard_rep_counts: Vec::new(),
+                shard_rep_objects: Vec::new(),
+                created_at_ms: 1,
+            };
+            let tree_f32 = LoadedGlobalReadTree {
+                manifest: manifest.clone(),
+                l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+                l0_centers: centers.clone(),
+            };
+            assert!(tree_f32.l0_centers_f32.is_some());
+            let tree_f64 = LoadedGlobalReadTree {
+                manifest,
+                l0_centers_f32: None,
+                l0_centers: centers,
+            };
+            (tree_f32, tree_f64)
+        };
+
+        for shard_count in [8usize, 64, 256, 512] {
+            let l0_count = shard_count.max(24);
+            let mut centers = Vec::with_capacity(l0_count);
+            let mut routing = Vec::with_capacity(l0_count);
+            for g in 0..l0_count {
+                // Groups 2 and 3 share the exact same center to exercise ordinal tie-breaking.
+                let coord = if g == 3 { 2 } else { g } as f64 * 0.5;
+                centers.push(vec![coord, 0.0, 0.0, 0.0]);
+                let shards = match g {
+                    0 => vec![shard_count - 1, 1, 0],
+                    1 => vec![1, 2, shard_count - 1],
+                    2 => vec![3, 0],
+                    3 => vec![4, 3],
+                    _ => vec![g % shard_count, (g + 1) % shard_count],
+                };
+                routing.push(shards);
+            }
+            let (tree_f32, tree_f64) = make_tree(shard_count, centers, routing);
+
+            // 1. Dedup order, high shard bits, and ordinal tie-breaking.
+            let q_zero = [0.0_f32, 0.0, 0.0, 0.0];
+            let got_f32 =
+                tree_f32.route_shards_with_ratio(Metric::Euclidean, &q_zero, 5, f64::INFINITY);
+            let got_f64 =
+                tree_f64.route_shards_with_ratio(Metric::Euclidean, &q_zero, 5, f64::INFINITY);
+            assert_eq!(got_f32, vec![shard_count - 1, 1, 0, 2, 3]);
+            assert_eq!(got_f32, got_f64, "shard_count={shard_count}");
+
+            // 2. Distance-ratio cutoff at zero best_dist and non-zero best_dist.
+            let cutoff_zero_f32 =
+                tree_f32.route_shards_with_ratio(Metric::Euclidean, &q_zero, shard_count, 1.6);
+            let cutoff_zero_f64 =
+                tree_f64.route_shards_with_ratio(Metric::Euclidean, &q_zero, shard_count, 1.6);
+            assert_eq!(cutoff_zero_f32, vec![shard_count - 1, 1, 0]);
+            assert_eq!(cutoff_zero_f32, cutoff_zero_f64);
+
+            let q_mid = [0.375_f32, 0.0, 0.0, 0.0];
+            let cutoff_mid_f32 =
+                tree_f32.route_shards_with_ratio(Metric::Euclidean, &q_mid, shard_count, 1.6);
+            let cutoff_mid_f64 =
+                tree_f64.route_shards_with_ratio(Metric::Euclidean, &q_mid, shard_count, 1.6);
+            assert_eq!(cutoff_mid_f32, vec![1, 2, shard_count - 1]);
+            assert_eq!(cutoff_mid_f32, cutoff_mid_f64);
+
+            // 3. Full shard coverage from high-end query exercises every bit word up to shard_count - 1.
+            let q_high = [((l0_count - 1) as f32) * 0.5, 0.0, 0.0, 0.0];
+            let full_f32 = tree_f32.route_shards_with_ratio(
+                Metric::Euclidean,
+                &q_high,
+                shard_count,
+                f64::INFINITY,
+            );
+            let full_f64 = tree_f64.route_shards_with_ratio(
+                Metric::Euclidean,
+                &q_high,
+                shard_count,
+                f64::INFINITY,
+            );
+            assert_eq!(full_f32, full_f64, "shard_count={shard_count}");
+            assert_eq!(full_f32.len(), shard_count);
+            let unique: BTreeSet<usize> = full_f32.iter().copied().collect();
+            assert_eq!(unique.len(), shard_count);
+
+            // 4. Full-rank fallback when top_l0_bound (=16 for cap=4) has complete shard overlap.
+            let fb_count = shard_count.max(32);
+            let mut fb_centers = Vec::with_capacity(fb_count);
+            let mut fb_routing = Vec::with_capacity(fb_count);
+            for g in 0..fb_count {
+                fb_centers.push(vec![(g as f64) * 0.5, 0.0, 0.0, 0.0]);
+                if g < 20 {
+                    fb_routing.push(vec![shard_count - 1, 0]);
+                } else {
+                    fb_routing.push(vec![(g - 19) % shard_count]);
+                }
+            }
+            let (fb_f32, fb_f64) = make_tree(shard_count, fb_centers, fb_routing);
+            let fallback_f32 =
+                fb_f32.route_shards_with_ratio(Metric::Euclidean, &q_zero, 4, f64::INFINITY);
+            let fallback_f64 =
+                fb_f64.route_shards_with_ratio(Metric::Euclidean, &q_zero, 4, f64::INFINITY);
+            assert_eq!(fallback_f32, vec![shard_count - 1, 0, 1, 2]);
+            assert_eq!(fallback_f32, fallback_f64, "shard_count={shard_count}");
+        }
+
+        // Verify inline (<= 512) vs heap (> 512) ShardSeenSet boundaries directly.
+        let mut inline_seen = ShardSeenSet::new(512);
+        assert!(matches!(inline_seen, ShardSeenSet::Inline(_)));
+        for idx in [0, 63, 64, 255, 256, 511] {
+            assert!(inline_seen.insert(idx));
+            assert!(!inline_seen.insert(idx));
+        }
+
+        let mut heap_seen = ShardSeenSet::new(600);
+        assert!(matches!(heap_seen, ShardSeenSet::Heap(_)));
+        for idx in [0, 511, 512, 599] {
+            assert!(heap_seen.insert(idx));
+            assert!(!heap_seen.insert(idx));
+        }
     }
 }

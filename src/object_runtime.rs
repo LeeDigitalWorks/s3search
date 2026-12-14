@@ -80,7 +80,9 @@ pub use orphan_scanner::{OrphanScanReport, OrphanScanner};
 use roster::MaintenanceRoster;
 #[allow(unused_imports)]
 use wiring::*;
-pub use wiring::{configure_int8_compact_candidates, configure_one_bit_compact_candidates};
+pub use wiring::{
+    configure_int8_compact_candidates, configure_one_bit_compact_candidates, resolve_worker_threads,
+};
 pub(crate) use wiring::{configured_store_without_disk, require_slot_protocol};
 use writer_handoff::WriterHandoff;
 pub use writer_lease::WriterLeaseSupervisor;

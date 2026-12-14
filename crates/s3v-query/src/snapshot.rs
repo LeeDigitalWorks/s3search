@@ -2,7 +2,6 @@
 //! A Snapshot is input data, not retention authority. The caller must keep every
 //! dependency protected across this entire operation and enforce an I/O deadline.
 use crate::QueryError as Error;
-use ports::*;
 use s3v_proto::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -155,6 +154,7 @@ pub struct SnapshotCache {
     compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
     compact_rerank_loads: CoalescedLoads<CheckpointPageKey, CachedRerankPage>,
     compact_rerank_two_hit: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, ()>>,
+    compact_wave_scratch: parking_lot::Mutex<Vec<compact_search::CompactWaveScratch>>,
     pub(crate) columnar_rerank_indexes: ColumnarRerankIndexCache,
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:

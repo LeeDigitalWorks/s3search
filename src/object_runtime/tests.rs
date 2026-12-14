@@ -2919,3 +2919,578 @@ fn validate_config_summary_with_env_table_enforces_runtime_env_parity() {
         );
     }
 }
+
+#[test]
+fn columnar_rerank_wiring_table_enforces_prereqs_and_config_fallback() {
+    use s3v_format::VectorStoragePrecision;
+    use std::collections::BTreeMap;
+
+    struct Case<'a> {
+        name: &'a str,
+        cfg_columnar: Option<&'a str>,
+        cfg_hier: bool,
+        cfg_compact: &'a str,
+        env_vars: &'a [(&'a str, &'a str)],
+        expected: std::result::Result<Option<VectorStoragePrecision>, ()>,
+    }
+
+    let cases = [
+        Case {
+            name: "default unset produces None without prereqs",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[],
+            expected: Ok(None),
+        },
+        Case {
+            name: "explicit none produces None without prereqs",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[("S3SEARCH_COLUMNAR_RERANK", "none")],
+            expected: Ok(None),
+        },
+        Case {
+            name: "f32 succeeds with hierarchical_ivf, local_rerank, and rabitq",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "rabitq"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f32"),
+            ],
+            expected: Ok(Some(VectorStoragePrecision::F32)),
+        },
+        Case {
+            name: "f16 succeeds with hierarchical_ivf, local_rerank, and int8",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "int8"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f16"),
+            ],
+            expected: Ok(Some(VectorStoragePrecision::F16)),
+        },
+        Case {
+            name: "falls back to indexing.columnar_rerank config",
+            cfg_columnar: Some("f16"),
+            cfg_hier: true,
+            cfg_compact: "rabitq",
+            env_vars: &[("S3SEARCH_CENTROID_LOCAL_RERANK", "1")],
+            expected: Ok(Some(VectorStoragePrecision::F16)),
+        },
+        Case {
+            name: "env none overrides indexing.columnar_rerank config",
+            cfg_columnar: Some("f16"),
+            cfg_hier: true,
+            cfg_compact: "rabitq",
+            env_vars: &[
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COLUMNAR_RERANK", "none"),
+            ],
+            expected: Ok(None),
+        },
+        Case {
+            name: "invalid value fails closed",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "rabitq"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f64"),
+            ],
+            expected: Err(()),
+        },
+        Case {
+            name: "missing hierarchical_ivf fails closed",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "rabitq"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f16"),
+            ],
+            expected: Err(()),
+        },
+        Case {
+            name: "missing local_rerank fails closed",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "rabitq"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f16"),
+            ],
+            expected: Err(()),
+        },
+        Case {
+            name: "missing compact_encoding fails closed",
+            cfg_columnar: None,
+            cfg_hier: false,
+            cfg_compact: "none",
+            env_vars: &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f16"),
+            ],
+            expected: Err(()),
+        },
+    ];
+
+    for case in &cases {
+        let mut cfg = crate::config::server::ServerConfig::default();
+        cfg.indexing.columnar_rerank = case.cfg_columnar.map(str::to_owned);
+        cfg.indexing.hierarchical_ivf = case.cfg_hier;
+        cfg.indexing.compact_candidates = case.cfg_compact.to_owned();
+        let env: BTreeMap<String, String> = case
+            .env_vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let backend: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(ObjectMetadata::new(backend.clone(), "wiring_columnar_rerank", None).unwrap());
+        let store = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        let metrics = Arc::new(Metrics::default());
+        let cpu = Arc::new(Semaphore::new(4));
+        let outcome = super::configured_engine_with_resolver(
+            &ConfigResolver::new(Some(&cfg), &env),
+            metadata,
+            store,
+            metrics,
+            true,
+            cpu,
+            4,
+        );
+        match (&case.expected, outcome) {
+            (Ok(expected_precision), Ok(engine)) => {
+                assert_eq!(
+                    engine.columnar_rerank(),
+                    *expected_precision,
+                    "{}",
+                    case.name
+                );
+            }
+            (Err(()), Err(Error::Invalid(_))) => {}
+            (expected, actual) => panic!(
+                "case '{}' mismatch: expected {:?}, got {:?}",
+                case.name,
+                expected,
+                actual.as_ref().map(|e| e.columnar_rerank())
+            ),
+        }
+    }
+}
+
+#[test]
+fn validate_config_summary_with_env_table_checks_columnar_rerank_and_worker_threads() {
+    use std::collections::BTreeMap;
+
+    let config_file = tempfile::NamedTempFile::new().expect("config temp file");
+    std::fs::write(config_file.path(), include_str!("../../config/local.json"))
+        .expect("write local config");
+    let paths = [config_file.path().to_path_buf()];
+
+    let valid_cases: [(&str, &[(&str, &str)]); 5] = [
+        (
+            "columnar_rerank none",
+            &[("S3SEARCH_COLUMNAR_RERANK", "none")],
+        ),
+        (
+            "columnar_rerank f16 with all prereqs",
+            &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "rabitq"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f16"),
+            ],
+        ),
+        ("worker_threads min 1", &[("S3SEARCH_WORKER_THREADS", "1")]),
+        ("worker_threads 8", &[("S3SEARCH_WORKER_THREADS", "8")]),
+        (
+            "worker_threads max 256",
+            &[("S3SEARCH_WORKER_THREADS", "256")],
+        ),
+    ];
+
+    for (name, vars) in valid_cases {
+        let env: BTreeMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        super::lifecycle::validate_config_summary_with_env(&paths, &env)
+            .unwrap_or_else(|err| panic!("case '{name}' should validate: {err:?}"));
+    }
+
+    let invalid_cases: [(&str, &[(&str, &str)]); 7] = [
+        (
+            "columnar_rerank invalid value",
+            &[("S3SEARCH_COLUMNAR_RERANK", "f64")],
+        ),
+        (
+            "columnar_rerank f16 missing prereqs",
+            &[("S3SEARCH_COLUMNAR_RERANK", "f16")],
+        ),
+        (
+            "columnar_rerank f32 missing local_rerank",
+            &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_COMPACT_CANDIDATES", "rabitq"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f32"),
+            ],
+        ),
+        (
+            "columnar_rerank f16 missing compact_candidates",
+            &[
+                ("S3SEARCH_HIERARCHICAL_IVF", "1"),
+                ("S3SEARCH_CENTROID_LOCAL_RERANK", "1"),
+                ("S3SEARCH_COLUMNAR_RERANK", "f16"),
+            ],
+        ),
+        ("worker_threads 0", &[("S3SEARCH_WORKER_THREADS", "0")]),
+        ("worker_threads 257", &[("S3SEARCH_WORKER_THREADS", "257")]),
+        (
+            "worker_threads non-numeric",
+            &[("S3SEARCH_WORKER_THREADS", "eight")],
+        ),
+    ];
+
+    for (name, vars) in invalid_cases {
+        let env: BTreeMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let err = super::lifecycle::validate_config_summary_with_env(&paths, &env)
+            .expect_err(&format!("case '{name}' must fail closed"));
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "case '{name}' returned unexpected error: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn bulk_load_columnar_rerank_parsing_and_validation_table() {
+    use super::bulk_load_cli::{
+        BulkLoadAction, parse_bulk_load_args, resolve_bulk_columnar_rerank,
+    };
+    use super::lifecycle::RuntimeRole;
+    use crate::checkpoint::BulkEncoding;
+    use s3v_format::VectorStoragePrecision;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    type ParseColumnarCase<'a> = (
+        &'a str,
+        &'a [&'a str],
+        std::result::Result<Option<Option<VectorStoragePrecision>>, ()>,
+    );
+
+    let parse_cases: [ParseColumnarCase<'_>; 7] = [
+        (
+            "flag omitted",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+            ],
+            Ok(None),
+        ),
+        (
+            "columnar-rerank f16",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+                "--columnar-rerank",
+                "f16",
+            ],
+            Ok(Some(Some(VectorStoragePrecision::F16))),
+        ),
+        (
+            "columnar-rerank f32",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+                "--columnar-rerank=f32",
+            ],
+            Ok(Some(Some(VectorStoragePrecision::F32))),
+        ),
+        (
+            "columnar-rerank none with f32 encoding allowed",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+                "--encoding",
+                "f32",
+                "--columnar-rerank",
+                "none",
+            ],
+            Ok(Some(None)),
+        ),
+        (
+            "invalid columnar-rerank value rejected",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+                "--columnar-rerank",
+                "bf16",
+            ],
+            Err(()),
+        ),
+        (
+            "no-local-rerank with columnar-rerank f16 rejected",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+                "--no-local-rerank",
+                "--columnar-rerank",
+                "f16",
+            ],
+            Err(()),
+        ),
+        (
+            "f32 encoding with columnar-rerank f16 rejected",
+            &[
+                "bulk-load",
+                "--index",
+                "docs",
+                "--input",
+                "synthetic",
+                "--count",
+                "10",
+                "--encoding",
+                "f32",
+                "--columnar-rerank",
+                "f16",
+            ],
+            Err(()),
+        ),
+    ];
+
+    for (name, raw_args, expected) in parse_cases {
+        let os_args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
+        let outcome = parse_bulk_load_args(&os_args, RuntimeRole::Api);
+        match (expected, outcome) {
+            (Ok(exp), Ok(Some(BulkLoadAction::Run(parsed)))) => {
+                assert_eq!(parsed.columnar_rerank, exp, "{name}");
+            }
+            (Err(()), Err(Error::Invalid(_))) => {}
+            (exp, actual) => panic!("case '{name}' mismatch: expected {exp:?}, got {actual:?}"),
+        }
+    }
+
+    struct ResolveCase<'a> {
+        name: &'a str,
+        cli: Option<Option<VectorStoragePrecision>>,
+        env_val: Option<&'a str>,
+        cfg_val: Option<&'a str>,
+        local_rerank: bool,
+        encoding: BulkEncoding,
+        expected: std::result::Result<Option<VectorStoragePrecision>, ()>,
+    }
+
+    let resolve_cases = [
+        ResolveCase {
+            name: "cli overrides env and config",
+            cli: Some(Some(VectorStoragePrecision::F16)),
+            env_val: Some("f32"),
+            cfg_val: Some("none"),
+            local_rerank: true,
+            encoding: BulkEncoding::RaBitQ,
+            expected: Ok(Some(VectorStoragePrecision::F16)),
+        },
+        ResolveCase {
+            name: "cli none overrides env and config",
+            cli: Some(None),
+            env_val: Some("f16"),
+            cfg_val: Some("f32"),
+            local_rerank: false,
+            encoding: BulkEncoding::F32,
+            expected: Ok(None),
+        },
+        ResolveCase {
+            name: "env fallback beats config",
+            cli: None,
+            env_val: Some("f16"),
+            cfg_val: Some("f32"),
+            local_rerank: true,
+            encoding: BulkEncoding::Int8,
+            expected: Ok(Some(VectorStoragePrecision::F16)),
+        },
+        ResolveCase {
+            name: "config fallback used when cli and env unset",
+            cli: None,
+            env_val: None,
+            cfg_val: Some("f32"),
+            local_rerank: true,
+            encoding: BulkEncoding::RaBitQ,
+            expected: Ok(Some(VectorStoragePrecision::F32)),
+        },
+        ResolveCase {
+            name: "env f16 fails closed when local_rerank is false",
+            cli: None,
+            env_val: Some("f16"),
+            cfg_val: None,
+            local_rerank: false,
+            encoding: BulkEncoding::RaBitQ,
+            expected: Err(()),
+        },
+        ResolveCase {
+            name: "config f16 fails closed when encoding is f32",
+            cli: None,
+            env_val: None,
+            cfg_val: Some("f16"),
+            local_rerank: true,
+            encoding: BulkEncoding::F32,
+            expected: Err(()),
+        },
+    ];
+
+    for case in &resolve_cases {
+        let mut env = BTreeMap::new();
+        if let Some(val) = case.env_val {
+            env.insert("S3SEARCH_COLUMNAR_RERANK".to_owned(), val.to_owned());
+        }
+        let mut cfg = crate::config::server::ServerConfig::default();
+        cfg.indexing.columnar_rerank = case.cfg_val.map(str::to_owned);
+        let resolver = ConfigResolver::new(Some(&cfg), &env);
+        let outcome =
+            resolve_bulk_columnar_rerank(case.cli, &resolver, case.local_rerank, case.encoding);
+        match (&case.expected, outcome) {
+            (Ok(exp), Ok(actual)) => assert_eq!(actual, *exp, "{}", case.name),
+            (Err(()), Err(Error::Invalid(_))) => {}
+            (exp, actual) => panic!(
+                "case '{}' mismatch: expected {exp:?}, got {actual:?}",
+                case.name
+            ),
+        }
+    }
+}
+
+#[test]
+fn worker_threads_resolution_table_validates_bounds_and_config_fallback() {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    let config_file = tempfile::NamedTempFile::new().expect("config temp file");
+    std::fs::write(config_file.path(), r#"{"server":{"worker_threads":12}}"#)
+        .expect("write config");
+    let config_path_str = config_file.path().to_str().unwrap().to_owned();
+
+    type WorkerThreadsCase<'a> = (
+        &'a str,
+        Vec<OsString>,
+        &'a [(&'a str, &'a str)],
+        std::result::Result<Option<usize>, ()>,
+    );
+
+    let cases: [WorkerThreadsCase<'_>; 10] = [
+        ("unset returns None", vec![], &[], Ok(None)),
+        (
+            "0 rejected",
+            vec![],
+            &[("S3SEARCH_WORKER_THREADS", "0")],
+            Err(()),
+        ),
+        (
+            "1 accepted",
+            vec![],
+            &[("S3SEARCH_WORKER_THREADS", "1")],
+            Ok(Some(1)),
+        ),
+        (
+            "8 accepted",
+            vec![],
+            &[("S3SEARCH_WORKER_THREADS", "8")],
+            Ok(Some(8)),
+        ),
+        (
+            "256 accepted",
+            vec![],
+            &[("S3SEARCH_WORKER_THREADS", "256")],
+            Ok(Some(256)),
+        ),
+        (
+            "257 rejected",
+            vec![],
+            &[("S3SEARCH_WORKER_THREADS", "257")],
+            Err(()),
+        ),
+        (
+            "invalid string rejected",
+            vec![],
+            &[("S3SEARCH_WORKER_THREADS", "not-a-number")],
+            Err(()),
+        ),
+        (
+            "--config fallback returns server.worker_threads",
+            vec![OsString::from("--config"), OsString::from(&config_path_str)],
+            &[],
+            Ok(Some(12)),
+        ),
+        (
+            "S3SEARCH_CONFIG_FILE fallback returns server.worker_threads",
+            vec![],
+            &[("S3SEARCH_CONFIG_FILE", config_path_str.as_str())],
+            Ok(Some(12)),
+        ),
+        (
+            "env overrides config worker_threads",
+            vec![OsString::from("--config"), OsString::from(&config_path_str)],
+            &[("S3SEARCH_WORKER_THREADS", "4")],
+            Ok(Some(4)),
+        ),
+    ];
+
+    for (name, args, vars, expected) in cases {
+        let env: BTreeMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let outcome = super::wiring::resolve_worker_threads_from(&args, &env);
+        match (expected, outcome) {
+            (Ok(exp), Ok(actual)) => assert_eq!(actual, exp, "{name}"),
+            (Err(()), Err(Error::Invalid(_))) => {}
+            (exp, actual) => panic!("case '{name}' mismatch: expected {exp:?}, got {actual:?}"),
+        }
+    }
+}
