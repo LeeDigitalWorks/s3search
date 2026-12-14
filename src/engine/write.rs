@@ -19,10 +19,14 @@ struct RootBackend<'a> {
 }
 
 impl RootBackend<'_> {
-    fn verify_write_fence(&self, tenant: &str, writer_epoch: u64) -> s3v_ingest::BackendResult<()> {
+    fn verify_write_fence(
+        &self,
+        tenant: &str,
+        writer: &WriterToken,
+    ) -> s3v_ingest::BackendResult<()> {
         if let Some(fence) = self.cell_placement {
             fence
-                .verify_write_owner(tenant, Some(writer_epoch))
+                .verify_write_token(tenant, Some(writer))
                 .map_err(backend_error)?;
         }
         Ok(())
@@ -110,7 +114,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
         {
             return Ok(None);
         }
-        self.verify_write_fence(&id.tenant, writer.epoch)?;
+        self.verify_write_fence(&id.tenant, writer)?;
         self.metadata
             .commit_slot(id, writer, batch, digest, &root_changes(changes))
             .await
@@ -130,7 +134,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
         {
             return Ok(None);
         }
-        self.verify_write_fence(&id.tenant, writer.epoch)?;
+        self.verify_write_fence(&id.tenant, writer)?;
         self.metadata
             .commit_slot_fresh(id, writer, batch, digest, &root_changes(changes))
             .await
@@ -153,7 +157,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
                 "grouped manifest slot commits require object metadata".into(),
             )));
         }
-        self.verify_write_fence(&id.tenant, writer.epoch)?;
+        self.verify_write_fence(&id.tenant, writer)?;
         self.metadata
             .commit_grouped_manifest_slot(
                 id,
@@ -183,7 +187,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
                 "grouped manifest slot commits require object metadata".into(),
             )));
         }
-        self.verify_write_fence(&id.tenant, writer.epoch)?;
+        self.verify_write_fence(&id.tenant, writer)?;
         self.metadata
             .commit_grouped_manifest_slot_fresh_members(
                 id,
@@ -212,7 +216,7 @@ impl s3v_ingest::DurableBackend for RootBackend<'_> {
         request: CommitRequest<'_>,
         proof: &s3v_commit::AccountedCommitProof<'_>,
     ) -> s3v_ingest::BackendResult<CommitToken> {
-        self.verify_write_fence(&request.id.tenant, request.writer.epoch)?;
+        self.verify_write_fence(&request.id.tenant, request.writer)?;
         self.metadata
             .commit_accounted(request, &root_changes(proof.changes))
             .await
@@ -356,71 +360,64 @@ impl Engine {
         owner: &str,
         predecessor: Option<&WriterToken>,
     ) -> Result<PublicationWriter<'a>> {
-        const MAX_CELL_FENCE_CLAIM_STEPS: usize = 16;
-
         principal.authorize(id)?;
         self.verify_cell_write_owner(&id.tenant, None)?;
         query::validate_request_id(owner)?;
+        let required_fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let observation = self.metrics.start(crate::metrics::Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
             tokio::time::timeout(Duration::from_secs(30), async {
-                let required_epoch = self
-                    .cell_placement
-                    .as_ref()
-                    .and_then(|fence| fence.required_writer_epoch(&id.tenant));
-                if let (Some(prior), Some(min_epoch)) = (predecessor, required_epoch) {
-                    let assigned_epoch = prior.epoch.checked_add(1).ok_or(Error::Fenced)?;
-                    if assigned_epoch < min_epoch {
+                let effective_owner: std::borrow::Cow<'_, str> =
+                    if let Some(fence_epoch) = required_fence_epoch {
+                        std::borrow::Cow::Owned(crate::cell_placement::fenced_writer_owner(
+                            owner,
+                            fence_epoch,
+                        )?)
+                    } else {
+                        std::borrow::Cow::Borrowed(owner)
+                    };
+                if let (Some(prior), Some(fence_epoch)) = (predecessor, required_fence_epoch) {
+                    let prior_fence =
+                        crate::cell_placement::parse_cell_fence_epoch(&prior.owner).unwrap_or(0);
+                    if prior_fence > fence_epoch {
                         return Err(Error::Fenced);
                     }
                 }
-                let (mut writer, mut schema) = if self.reuse_writer_schema
+                let (writer, schema) = if self.reuse_writer_schema
                     && let Some((writer, schema)) = self
                         .metadata
-                        .publication_writer_schema(id, owner, predecessor)
+                        .publication_writer_schema(id, &effective_owner, predecessor)
                         .await?
                 {
                     (writer, Some(schema))
                 } else {
                     let writer = match predecessor {
-                        Some(prior) => self.metadata.assigned_api_writer(id, prior, owner).await?,
-                        None => match self.metadata.ensure_api_writer(id, owner).await {
-                            Ok(writer) => writer,
-                            Err(Error::Fenced)
-                                if required_epoch.is_some_and(|min_epoch| min_epoch > 1) =>
-                            {
-                                let min_epoch = required_epoch.expect("checked above");
+                        Some(prior) => {
+                            self.metadata
+                                .assigned_api_writer(id, prior, &effective_owner)
+                                .await?
+                        }
+                        None => match required_fence_epoch {
+                            Some(fence_epoch) => {
                                 self.metadata
-                                    .claim_writer_if_epoch_below(id, owner, min_epoch)
+                                    .claim_writer_for_fence_epoch(id, &effective_owner, fence_epoch)
                                     .await?
                             }
-                            Err(err) => return Err(err),
+                            None => {
+                                self.metadata
+                                    .ensure_api_writer(id, &effective_owner)
+                                    .await?
+                            }
                         },
                     };
                     (writer, None)
                 };
-                if let Some(min_epoch) = required_epoch
-                    && writer.epoch < min_epoch
+                if let Some(fence_epoch) = required_fence_epoch
+                    && crate::cell_placement::parse_cell_fence_epoch(&writer.owner).unwrap_or(0)
+                        < fence_epoch
                 {
-                    if predecessor.is_some() {
-                        // Assigned writer routes must land on exact `predecessor.epoch + 1`;
-                        // never ratchet via `claim_writer` past the assigned epoch.
-                        return Err(Error::Fenced);
-                    }
-                    schema = None;
-                    for _ in 0..MAX_CELL_FENCE_CLAIM_STEPS {
-                        writer = self
-                            .metadata
-                            .claim_writer_if_epoch_below(id, owner, min_epoch)
-                            .await?;
-                        if writer.epoch >= min_epoch {
-                            break;
-                        }
-                    }
-                    if writer.epoch < min_epoch {
-                        return Err(Error::Fenced);
-                    }
+                    return Err(Error::Fenced);
                 }
                 Ok(PublicationWriter {
                     engine: self,
@@ -535,7 +532,7 @@ impl Engine {
         if writer.epoch == 0 {
             return Err(Error::Invalid("writer epoch must be positive".into()));
         }
-        self.verify_cell_write_owner(&id.tenant, Some(writer.epoch))?;
+        self.verify_cell_write_token(&id.tenant, Some(writer))?;
         let _permit = self.admit()?;
         let backend = RootBackend {
             schema,
@@ -1213,14 +1210,17 @@ mod tests {
             .resolve_publication_writer(&principal, &id, "writer-dst", None)
             .await
             .unwrap();
-        assert!(dst_writer.writer.epoch >= 3);
+        assert_eq!(
+            crate::cell_placement::parse_cell_fence_epoch(&dst_writer.writer.owner),
+            Some(3)
+        );
         dst_writer
             .apply(&principal, "req-dst-1", doc("k2", [0.0, 1.0]))
             .await
             .unwrap();
 
         // Partitioned cell-src still has stale local fence (cell-src, epoch 1), yet its
-        // held WriterToken(epoch=1) is fenced at the durable S3 metadata boundary!
+        // held WriterToken is fenced at the local and durable metadata boundaries!
         let err_durable = engine_src
             .apply(
                 &principal,
@@ -1301,7 +1301,10 @@ mod tests {
             .resolve_publication_writer(&principal, &id, "writer-a", None)
             .await
             .unwrap();
-        assert_eq!(writer_a.writer.epoch, 3);
+        assert_eq!(
+            crate::cell_placement::parse_cell_fence_epoch(&writer_a.writer.owner),
+            Some(3)
+        );
         writer_a
             .apply(&principal, "req-a-1", doc("k1", [1.0, 0.0]))
             .await
@@ -1322,30 +1325,203 @@ mod tests {
             .resolve_publication_writer(&principal, &id, "writer-b", None)
             .await
             .unwrap();
-        assert_eq!(writer_b.writer.epoch, 4);
+        assert_eq!(
+            crate::cell_placement::parse_cell_fence_epoch(&writer_b.writer.owner),
+            Some(4)
+        );
         writer_b
             .apply(&principal, "req-b-1", doc("k2", [0.0, 1.0]))
             .await
             .unwrap();
 
-        // Partitioned pod in cell-a (still holding stale min_epoch = 3 > 1) tries to acquire a new
+        // Partitioned pod in cell-a (still holding stale fence_epoch = 3) tries to acquire a new
         // writer via resolve_publication_writer. It must fail closed (Error::Fenced) and must NOT
-        // reclaim ownership away from writer-b at epoch 4!
+        // reclaim ownership away from writer-b at fence_epoch 4!
         let err_reclaim = engine_a
             .resolve_publication_writer(&principal, &id, "writer-a-rejoin", None)
             .await
             .err()
-            .expect("partitioned source at stale epoch 3 must not reclaim from epoch 4");
+            .expect(
+                "partitioned source at stale fence_epoch 3 must not reclaim from fence_epoch 4",
+            );
         assert!(matches!(err_reclaim, Error::Fenced), "got {err_reclaim:?}");
 
-        // cell-b retains ownership and continues writing at epoch 4.
+        // cell-b retains ownership and continues writing at fence_epoch 4.
         let writer_b_again = engine_b
             .resolve_publication_writer(&principal, &id, "writer-b", None)
             .await
             .unwrap();
-        assert_eq!(writer_b_again.writer.epoch, 4);
+        assert_eq!(
+            crate::cell_placement::parse_cell_fence_epoch(&writer_b_again.writer.owner),
+            Some(4)
+        );
         writer_b_again
             .apply(&principal, "req-b-2", doc("k3", [1.0, 1.0]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cutover_from_initial_fence_epoch_1_to_2_and_same_owner_partitioned_restart_fencing() {
+        use crate::{
+            Error,
+            engine::{Engine, Principal},
+        };
+        // Use independent ObjectMetadata instances over shared object storage so in-memory
+        // attempt maps never mask cross-pod/restart fencing, and share identical base owner "api".
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let shared_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(store.clone()));
+        let mk_engine = |cell_id: &str, json: &[u8]| {
+            let meta = Arc::new(ObjectMetadata::new(store.clone(), "sameowner", None).unwrap());
+            let fence =
+                Arc::new(crate::CellPlacementFence::from_json(cell_id.into(), json).unwrap());
+            (
+                Engine::new(meta, shared_blobs.clone()).with_cell_placement_fence(fence.clone()),
+                fence,
+            )
+        };
+
+        let v1_cell_a = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 1,
+                "writer_fence_epoch": 1
+            }
+        }"#;
+        let v2_cell_b = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-b",
+                "placement_version": 2,
+                "writer_fence_epoch": 2
+            }
+        }"#;
+        let v3_cell_a = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-b",
+                "placement_version": 3,
+                "writer_fence_epoch": 3
+            }
+        }"#;
+        let v4_cell_b = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-c",
+                "placement_version": 4,
+                "writer_fence_epoch": 4
+            }
+        }"#;
+
+        let (engine_a1, _fence_a1) = mk_engine("cell-a", v1_cell_a);
+        let principal = Principal::local("acme".into()).unwrap();
+        let id = IndexId {
+            tenant: "acme".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        let doc = |key: &str, v: [f32; 2]| {
+            vec![crate::model::Mutation::Upsert {
+                document: crate::model::Document {
+                    key: key.into(),
+                    vector: v.into(),
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }]
+        };
+
+        engine_a1
+            .create_index(&principal, &id, &schema)
+            .await
+            .unwrap();
+        let w_a1 = engine_a1
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        assert_eq!(w_a1.writer.owner, "cf1__api");
+        assert_eq!(w_a1.writer.epoch, 2);
+        w_a1.apply(&principal, "req-1", doc("k1", [1.0, 0.0]))
+            .await
+            .unwrap();
+
+        // Control-plane cutover 1 -> 2 lands cleanly on cell-b even though durable slot epoch is 2.
+        let (engine_b2, _fence_b2) = mk_engine("cell-b", v2_cell_b);
+        let w_b2 = engine_b2
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        assert_eq!(w_b2.writer.owner, "cf2__api");
+        assert_eq!(w_b2.writer.epoch, 3);
+        w_b2.apply(&principal, "req-2", doc("k2", [0.0, 1.0]))
+            .await
+            .unwrap();
+
+        // Fresh/restarted pod in partitioned cell-a (same base owner "api", stale fence_epoch 1)
+        // must fail closed on resolve_publication_writer, ensure_api_writer, and claim_writer.
+        let (engine_a_restarted, _) = mk_engine("cell-a", v1_cell_a);
+        for err in [
+            engine_a_restarted
+                .resolve_publication_writer(&principal, &id, "api", None)
+                .await
+                .err()
+                .unwrap(),
+            engine_a_restarted
+                .ensure_api_writer(&principal, &id, "api")
+                .await
+                .err()
+                .unwrap(),
+            engine_a_restarted
+                .claim_writer(&principal, &id, "api")
+                .await
+                .err()
+                .unwrap(),
+        ] {
+            assert!(matches!(err, Error::Fenced), "got {err:?}");
+        }
+
+        // Advance to fence_epoch 3 -> 4 and verify restarted cell-b (stale epoch 3, same "api")
+        // also fails closed once cell-c establishes fence_epoch 4.
+        let (engine_b3, _) = mk_engine("cell-b", v3_cell_a);
+        let w_b3 = engine_b3
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        assert_eq!(w_b3.writer.owner, "cf3__api");
+        w_b3.apply(&principal, "req-3", doc("k3", [1.0, 1.0]))
+            .await
+            .unwrap();
+
+        let (engine_c4, _) = mk_engine("cell-c", v4_cell_b);
+        let w_c4 = engine_c4
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        assert_eq!(w_c4.writer.owner, "cf4__api");
+        w_c4.apply(&principal, "req-4", doc("k4", [0.5, 0.5]))
+            .await
+            .unwrap();
+
+        let (engine_b3_restarted, _) = mk_engine("cell-b", v3_cell_a);
+        assert!(matches!(
+            engine_b3_restarted
+                .resolve_publication_writer(&principal, &id, "api", None)
+                .await,
+            Err(Error::Fenced)
+        ));
+
+        // Destination continues writing cleanly with zero fencing errors.
+        let w_c4_again = engine_c4
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        w_c4_again
+            .apply(&principal, "req-5", doc("k5", [0.25, 0.75]))
             .await
             .unwrap();
     }
@@ -1402,34 +1578,32 @@ mod tests {
             .await
             .unwrap();
         let predecessor = first_writer.writer.clone();
+        assert_eq!(predecessor.owner, "cf2__writer-1");
         assert_eq!(predecessor.epoch, 2);
         first_writer
             .apply(&principal, "req-1", doc("k1", [1.0, 0.0]))
             .await
             .unwrap();
 
-        // Raise required epoch to 4 (> predecessor.epoch + 1 = 3): assigned route must fail closed
-        // without ratcheting past predecessor.epoch + 1.
-        let v3_json = br#"{
+        // Stale lower fence epoch (1 < predecessor's 2) fails closed without modifying durable state.
+        let v_stale = br#"{
             "acme": {
                 "org_id": "acme",
                 "cell_id": "cell-a",
-                "placement_version": 3,
-                "writer_fence_epoch": 4
+                "placement_version": 1,
+                "writer_fence_epoch": 1
             }
         }"#;
-        fence_a.reload_from_json(v3_json).unwrap();
-        let err_too_high = engine
+        fence_a.reload_from_json(v_stale).unwrap();
+        let err_stale = engine
             .resolve_publication_writer(&principal, &id, "writer-2", Some(&predecessor))
             .await
             .err()
-            .expect("assigned route cannot satisfy epoch 4 from predecessor epoch 2");
-        assert!(
-            matches!(err_too_high, Error::Fenced),
-            "got {err_too_high:?}"
-        );
+            .expect("stale placement fence must reject higher predecessor fence epoch");
+        assert!(matches!(err_stale, Error::Fenced), "got {err_stale:?}");
 
-        // Exact predecessor.epoch + 1 (= 3) succeeds and keeps subsequent assigned writes working.
+        // Higher fence epoch (3 >= 2) transfers via assigned route at exact predecessor.epoch + 1
+        // (= 3) without ratcheting, and keeps subsequent assigned writes working.
         let v2_json = br#"{
             "acme": {
                 "org_id": "acme",
@@ -1443,6 +1617,7 @@ mod tests {
             .resolve_publication_writer(&principal, &id, "writer-2", Some(&predecessor))
             .await
             .unwrap();
+        assert_eq!(assigned_1.writer.owner, "cf3__writer-2");
         assert_eq!(assigned_1.writer.epoch, 3);
         assigned_1
             .apply(&principal, "req-2", doc("k2", [0.0, 1.0]))
@@ -1453,6 +1628,7 @@ mod tests {
             .resolve_publication_writer(&principal, &id, "writer-2", Some(&predecessor))
             .await
             .unwrap();
+        assert_eq!(assigned_2.writer.owner, "cf3__writer-2");
         assert_eq!(assigned_2.writer.epoch, 3);
         assigned_2
             .apply(&principal, "req-3", doc("k3", [1.0, 1.0]))

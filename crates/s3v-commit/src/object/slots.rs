@@ -128,6 +128,7 @@ pub(super) struct SlotRuntime {
     publications: IndexLocks,
     active_attempts: Mutex<BTreeMap<IndexId, WriterAttempt>>,
     api_claims: Mutex<BTreeMap<IndexId, ApiClaim>>,
+    fenced_claims: Mutex<BTreeMap<IndexId, FencedApiClaim>>,
     discoveries: Mutex<BTreeMap<IndexId, DiscoveryCursor>>,
     published_bases: std::sync::RwLock<HashMap<IndexId, Arc<CachedPublishedBase>>>,
     collapsed_writers: Mutex<HashMap<IndexId, Box<CollapsedWriterState>>>,
@@ -201,6 +202,7 @@ impl SlotRuntime {
             publications: Mutex::new(BTreeMap::new()),
             active_attempts: Mutex::new(BTreeMap::new()),
             api_claims: Mutex::new(BTreeMap::new()),
+            fenced_claims: Mutex::new(BTreeMap::new()),
             discoveries: Mutex::new(BTreeMap::new()),
             published_bases: std::sync::RwLock::new(HashMap::new()),
             collapsed_writers: Mutex::new(HashMap::new()),
@@ -307,6 +309,7 @@ impl SlotRuntime {
         if idle {
             self.active_attempts.lock().await.remove(id);
             self.api_claims.lock().await.remove(id);
+            self.fenced_claims.lock().await.remove(id);
             self.discoveries.lock().await.remove(id);
             self.published_bases
                 .write()
@@ -322,6 +325,7 @@ impl SlotRuntime {
         // this private execution or interrupted-discovery cache.
         self.active_attempts.lock().await.remove(id);
         self.api_claims.lock().await.remove(id);
+        self.fenced_claims.lock().await.remove(id);
         self.discoveries.lock().await.remove(id);
         self.published_bases
             .write()

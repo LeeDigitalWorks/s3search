@@ -6905,3 +6905,63 @@ async fn snapshot_and_retirement_reject_legacy_head_on_first_open_and_skip_when_
     assert_eq!(reader_store.head_gets.load(Ordering::SeqCst), 1);
     assert_eq!(reader_store.control_gets.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_claim() {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let runtime = SlotRuntime::new(store, "fencerecovery", None, false).unwrap();
+    let id = IndexId {
+        tenant: "t".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    runtime.create_index(&id, &schema).await.unwrap();
+
+    // Establish initial fence_epoch 1 under cf1__api.
+    let w1 = runtime
+        .claim_writer_for_fence_epoch(&id, "cf1__api", 1)
+        .await
+        .unwrap();
+    assert_eq!(w1.owner, "cf1__api");
+    assert_eq!(w1.epoch, 2);
+
+    // Partial admission for fence_epoch 2 (cf2__api): admit_writer succeeds durably, simulating
+    // a timeout/failure before finish_claim activates the local attempt.
+    let before = runtime.load(&id).await.unwrap();
+    let claim = ApiClaim::new(before.selected.control.allocation.clone());
+    runtime.fenced_claims.lock().await.insert(
+        id.clone(),
+        super::FencedApiClaim {
+            owner: "cf2__api".into(),
+            fence_epoch: 2,
+            claim: claim.clone(),
+        },
+    );
+    let admitted = runtime
+        .admit_writer(before, "cf2__api", &claim)
+        .await
+        .unwrap();
+    assert!(runtime.active_attempts.lock().await.get(&id) != Some(&admitted.writer));
+
+    // Retry claim_writer_for_fence_epoch on the same runtime: must resume the in-flight admission
+    // without self-fencing or advancing another slot epoch.
+    let recovered = runtime
+        .claim_writer_for_fence_epoch(&id, "cf2__api", 2)
+        .await
+        .unwrap();
+    assert_eq!(recovered.owner, "cf2__api");
+    assert_eq!(recovered.epoch, admitted.writer.epoch);
+    assert_eq!(recovered.epoch, 3);
+    assert!(runtime.fenced_claims.lock().await.get(&id).is_none());
+
+    // Subsequent call hits reusable_writer fast path cleanly at the same epoch.
+    let reused = runtime
+        .claim_writer_for_fence_epoch(&id, "cf2__api", 2)
+        .await
+        .unwrap();
+    assert_eq!(reused, recovered);
+}

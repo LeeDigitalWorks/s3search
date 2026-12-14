@@ -576,14 +576,14 @@ impl Metadata for ObjectMetadata {
         self.inner.claim_writer(id, owner).await.map_err(Into::into)
     }
 
-    async fn claim_writer_if_epoch_below(
+    async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
         owner: &str,
-        min_epoch: u64,
+        fence_epoch: u64,
     ) -> Result<WriterToken> {
         self.inner
-            .claim_writer_if_epoch_below(id, owner, min_epoch)
+            .claim_writer_for_fence_epoch(id, owner, fence_epoch)
             .await
             .map_err(Into::into)
     }

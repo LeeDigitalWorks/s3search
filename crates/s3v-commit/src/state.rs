@@ -148,6 +148,40 @@ pub fn identifier(value: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Extract a canonical placement fence epoch (`cf<E>__<base_owner>`) from a writer owner name.
+pub fn parse_cell_fence_epoch(owner: &str) -> Option<u64> {
+    let rest = owner.strip_prefix("cf")?;
+    let (digits, base_owner) = rest.split_once("__")?;
+    if digits.is_empty()
+        || base_owner.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&epoch| epoch > 0)
+}
+
+/// Scope a writer owner name with its authoritative placement fence epoch (`cf<E>__<base_owner>`).
+pub fn format_cell_fence_owner(owner: &str, fence_epoch: u64) -> Result<String> {
+    identifier(owner)?;
+    if fence_epoch == 0 {
+        return Err(CommitError::Invalid(
+            "cell placement fence epoch must be positive".into(),
+        ));
+    }
+    if let Some(existing) = parse_cell_fence_epoch(owner) {
+        return if existing == fence_epoch {
+            Ok(owner.to_owned())
+        } else {
+            Err(CommitError::Fenced)
+        };
+    }
+    let scoped = format!("cf{fence_epoch}__{owner}");
+    identifier(&scoped)?;
+    Ok(scoped)
+}
 pub fn index(id: &IndexId) -> Result<()> {
     identifier(&id.tenant)?;
     identifier(&id.index)
@@ -1696,18 +1730,36 @@ impl IndexState {
         Ok(token)
     }
 
-    pub fn claim_writer_if_epoch_below(
+    pub fn claim_writer_for_fence_epoch(
         &mut self,
         id: &IndexId,
         owner: &str,
-        min_epoch: u64,
+        fence_epoch: u64,
     ) -> Result<WriterToken> {
         index(id)?;
         identifier(owner)?;
+        if fence_epoch == 0 || parse_cell_fence_epoch(owner) != Some(fence_epoch) {
+            return Err(CommitError::Invalid(
+                "fenced writer owner must encode positive fence_epoch".into(),
+            ));
+        }
         self.ensure_open()?;
-        let current_epoch = self.writer.as_ref().map_or(0, |w| w.epoch);
-        if current_epoch >= min_epoch {
+        let durable_fence_epoch = self
+            .writer
+            .as_ref()
+            .and_then(|w| parse_cell_fence_epoch(&w.owner))
+            .unwrap_or(0);
+        if durable_fence_epoch > fence_epoch {
             return Err(CommitError::Fenced);
+        }
+        if durable_fence_epoch == fence_epoch
+            && let Some(current) = &self.writer
+        {
+            return if current.owner == owner {
+                Ok(current.clone())
+            } else {
+                Err(CommitError::Fenced)
+            };
         }
         let token = self.claim(owner)?;
         self.bump()?;

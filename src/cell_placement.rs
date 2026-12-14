@@ -1,7 +1,13 @@
 //! Cell placement ownership and monotonic writer-epoch fencing for data-plane binaries.
 use crate::{Error, Result};
 use parking_lot::RwLock;
+pub use s3v_commit::parse_cell_fence_epoch;
 use std::collections::{BTreeMap, HashMap};
+
+/// Format a canonical placement-fenced writer owner (`cf<E>__<base_owner>`).
+pub fn fenced_writer_owner(owner: &str, fence_epoch: u64) -> Result<String> {
+    s3v_commit::format_cell_fence_owner(owner, fence_epoch).map_err(Into::into)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct CellPlacementEntry {
@@ -90,6 +96,27 @@ impl CellPlacementFence {
             && epoch < entry.writer_fence_epoch
         {
             return Err(Error::Fenced);
+        }
+        Ok(())
+    }
+
+    pub fn verify_write_token(
+        &self,
+        tenant: &str,
+        writer: Option<&crate::model::WriterToken>,
+    ) -> Result<()> {
+        let guard = self.placements.read();
+        let Some(entry) = guard.get(tenant) else {
+            return Ok(());
+        };
+        if entry.cell_id != self.local_cell_id {
+            return Err(Error::Fenced);
+        }
+        if let Some(token) = writer {
+            let durable_fence = parse_cell_fence_epoch(&token.owner).unwrap_or(0);
+            if durable_fence < entry.writer_fence_epoch {
+                return Err(Error::Fenced);
+            }
         }
         Ok(())
     }

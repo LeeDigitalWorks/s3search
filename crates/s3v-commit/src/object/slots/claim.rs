@@ -724,19 +724,29 @@ impl SlotRuntime {
         .map_err(|_| CommitError::UnknownOutcome)?
     }
 
-    /// Claim ownership only if the current durable writer epoch is strictly below `min_epoch`.
-    ///
-    /// Used when activating a higher cell placement epoch so stale partitioned writers with a
-    /// smaller target epoch fail closed instead of stealing ownership back from a newer cell.
-    pub(in super::super) async fn claim_writer_if_epoch_below(
+    /// Claim ownership for an authoritative placement `fence_epoch`, failing closed if durable
+    /// metadata already records a strictly newer placement generation, and preserving attempt
+    /// identity across partial admission so interrupted claims resume safely.
+    pub(in super::super) async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
         owner: &str,
-        min_epoch: u64,
+        fence_epoch: u64,
     ) -> Result<WriterToken> {
         crate::index(id)?;
         crate::identifier(owner)?;
+        if fence_epoch == 0 || crate::parse_cell_fence_epoch(owner) != Some(fence_epoch) {
+            return Err(CommitError::Invalid(
+                "fenced writer owner must encode positive fence_epoch".into(),
+            ));
+        }
+        if let Some((writer, _)) = self.reusable_writer(id, owner).await? {
+            return Ok(writer);
+        }
         let guard = self.tenure(id).await;
+        if let Some((writer, _)) = self.reusable_writer(id, owner).await? {
+            return Ok(writer);
+        }
         tokio::time::timeout(Duration::from_secs(30), async {
             if self.collapsed_direct_wal {
                 self.flush_collapsed_tail_guarded(id, &guard).await?;
@@ -747,16 +757,70 @@ impl SlotRuntime {
             }
             before.state.ensure_open()?;
             let allocation = &before.selected.control.allocation;
-            let durable_epoch = match allocation {
-                SlotAllocation::Allocated { writer } => writer.epoch,
-                SlotAllocation::Vacant {} => before.state.writer.as_ref().map_or(0, |w| w.epoch),
+
+            // Recover an in-flight admission from this runtime that succeeded durably before
+            // `finish_claim` could publish the active attempt locally.
+            let saved = self.fenced_claims.lock().await.get(id).cloned();
+            if let Some(saved) = &saved
+                && saved.owner == owner
+                && saved.fence_epoch == fence_epoch
+                && let SlotAllocation::Allocated { writer } = allocation
+                && writer.attempt_id == saved.claim.attempt_id
+                && writer.owner == owner
+            {
+                let claimed = Self::resume_admission(&before, writer);
+                let token = self.finish_claim(id, &claimed).await?;
+                self.fenced_claims.lock().await.remove(id);
+                return Ok(token);
+            }
+
+            let durable_fence_epoch = match allocation {
+                SlotAllocation::Vacant {} => 0,
+                SlotAllocation::Allocated { writer }
+                    if before.state.writer.is_none()
+                        && before.state.claims == 0
+                        && writer.epoch >= 1
+                        && writer.owner == "index_initializer" =>
+                {
+                    0
+                }
+                SlotAllocation::Allocated { writer } => {
+                    crate::parse_cell_fence_epoch(&writer.owner).unwrap_or(0)
+                }
             };
-            if durable_epoch >= min_epoch {
+            if durable_fence_epoch > fence_epoch {
+                self.fenced_claims.lock().await.remove(id);
                 return Err(CommitError::Fenced);
             }
-            let claim = ApiClaim::new(allocation.clone());
+            if durable_fence_epoch == fence_epoch
+                && (self.active_attempts.lock().await.contains_key(id)
+                    || matches!(allocation, SlotAllocation::Allocated { writer } if writer.owner != owner))
+            {
+                self.fenced_claims.lock().await.remove(id);
+                return Err(CommitError::Fenced);
+            }
+
+            let claim = {
+                let mut claims = self.fenced_claims.lock().await;
+                let reuse = claims
+                    .get(id)
+                    .is_some_and(|entry| entry.owner == owner && entry.fence_epoch == fence_epoch);
+                if !reuse {
+                    claims.insert(
+                        id.clone(),
+                        FencedApiClaim {
+                            owner: owner.to_owned(),
+                            fence_epoch,
+                            claim: ApiClaim::new(allocation.clone()),
+                        },
+                    );
+                }
+                claims.get(id).expect("inserted above").claim.clone()
+            };
             let admitted = self.admit_writer(before, owner, &claim).await?;
-            self.finish_claim(id, &admitted).await
+            let token = self.finish_claim(id, &admitted).await?;
+            self.fenced_claims.lock().await.remove(id);
+            Ok(token)
         })
         .await
         .map_err(|_| CommitError::UnknownOutcome)?

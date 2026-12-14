@@ -1165,11 +1165,11 @@ impl Metadata for MemoryMetadata {
         states.insert((id).clone(), candidate);
         Ok(writer)
     }
-    async fn claim_writer_if_epoch_below(
+    async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
         owner: &str,
-        min_epoch: u64,
+        fence_epoch: u64,
     ) -> Result<WriterToken> {
         s3v_commit::index(id)?;
         s3v_commit::identifier(owner)?;
@@ -1189,7 +1189,7 @@ impl Metadata for MemoryMetadata {
                 "existing tenant requires complete offline quota migration".into(),
             ));
         }
-        let writer = state.claim_writer_if_epoch_below(id, owner, min_epoch)?;
+        let writer = state.claim_writer_for_fence_epoch(id, owner, fence_epoch)?;
         self.publish_candidate(id, &mut candidate, HistoryClass::Main)
             .await?;
         states.insert((id).clone(), candidate);

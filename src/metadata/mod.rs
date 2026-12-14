@@ -387,11 +387,11 @@ pub trait Metadata: Send + Sync {
         unsupported()
     }
     async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken>;
-    async fn claim_writer_if_epoch_below(
+    async fn claim_writer_for_fence_epoch(
         &self,
         _id: &IndexId,
         _owner: &str,
-        _min_epoch: u64,
+        _fence_epoch: u64,
     ) -> Result<WriterToken> {
         unsupported()
     }

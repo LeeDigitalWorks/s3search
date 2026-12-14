@@ -414,6 +414,23 @@ impl Engine {
         }
         Ok(())
     }
+
+    pub(crate) fn verify_cell_write_token(
+        &self,
+        tenant: &str,
+        writer: Option<&WriterToken>,
+    ) -> Result<()> {
+        if let Some(fence) = &self.cell_placement {
+            fence.verify_write_token(tenant, writer)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn required_cell_fence_epoch(&self, tenant: &str) -> Option<u64> {
+        self.cell_placement
+            .as_ref()
+            .and_then(|fence| fence.required_writer_epoch(tenant))
+    }
     /// Use the process CPU owner supplied by composition rather than a
     /// component-local pool. `EngineLimits::cpu_tasks` must describe that owner.
     pub fn with_shared_cpu(mut self, cpu: Arc<Semaphore>) -> Self {
@@ -834,11 +851,18 @@ impl Engine {
         principal.authorize(id)?;
         self.verify_cell_write_owner(&id.tenant, None)?;
         query::validate_request_id(owner)?;
+        let fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let _permit = self.admit()?;
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            self.metadata.claim_writer(id, owner),
-        )
+        tokio::time::timeout(Duration::from_secs(30), async {
+            if let Some(fence_epoch) = fence_epoch {
+                let scoped = crate::cell_placement::fenced_writer_owner(owner, fence_epoch)?;
+                self.metadata
+                    .claim_writer_for_fence_epoch(id, &scoped, fence_epoch)
+                    .await
+            } else {
+                self.metadata.claim_writer(id, owner).await
+            }
+        })
         .await
         .map_err(|_| Error::UnknownOutcome)?
     }
@@ -888,12 +912,25 @@ impl Engine {
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
         self.verify_cell_write_owner(&id.tenant, None)?;
+        let fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let observation = self.metrics.start(Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
-            self.metadata
-                .assigned_api_writer(id, predecessor, owner)
-                .await
+            if let Some(fence_epoch) = fence_epoch {
+                let prior_fence =
+                    crate::cell_placement::parse_cell_fence_epoch(&predecessor.owner).unwrap_or(0);
+                if prior_fence > fence_epoch {
+                    return Err(Error::Fenced);
+                }
+                let scoped = crate::cell_placement::fenced_writer_owner(owner, fence_epoch)?;
+                self.metadata
+                    .assigned_api_writer(id, predecessor, &scoped)
+                    .await
+            } else {
+                self.metadata
+                    .assigned_api_writer(id, predecessor, owner)
+                    .await
+            }
         }
         .await;
         observation.finish(&result);
@@ -910,13 +947,20 @@ impl Engine {
         principal.authorize(id)?;
         self.verify_cell_write_owner(&id.tenant, None)?;
         query::validate_request_id(owner)?;
+        let fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let observation = self.metrics.start(Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                self.metadata.ensure_api_writer(id, owner),
-            )
+            tokio::time::timeout(Duration::from_secs(30), async {
+                if let Some(fence_epoch) = fence_epoch {
+                    let scoped = crate::cell_placement::fenced_writer_owner(owner, fence_epoch)?;
+                    self.metadata
+                        .claim_writer_for_fence_epoch(id, &scoped, fence_epoch)
+                        .await
+                } else {
+                    self.metadata.ensure_api_writer(id, owner).await
+                }
+            })
             .await
             .map_err(|_| Error::UnknownOutcome)?
         }

@@ -1317,6 +1317,10 @@ pub(super) async fn run_with_role_and_protocol_args(
             Duration::from_millis(lease_ttl_ms as u64),
             lease_indexes,
         )?;
+        let supervisor = match cell_fence.clone() {
+            Some(fence) => supervisor.with_cell_placement_fence(fence),
+            None => supervisor,
+        };
         let supervisor = match lease_routes.clone() {
             Some(routes) => supervisor.with_routes(routes),
             None => supervisor,
