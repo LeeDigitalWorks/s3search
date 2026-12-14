@@ -671,7 +671,7 @@ pub(super) async fn run_with_role_and_protocol_args(
         "S3SEARCH_API_WRITER_OWNER",
         cfg.server.writer_owner.as_deref(),
     )?;
-    crate::query::validate_request_id(&writer_owner)?;
+    crate::cell_placement::validate_base_writer_owner(&writer_owner)?;
     let index_write_wait_ms = resolver.usize_in(
         "S3SEARCH_INDEX_WRITE_WAIT_MS",
         DEFAULT_INDEX_WRITE_WAIT_MS..=MAX_INDEX_WRITE_WAIT_MS,

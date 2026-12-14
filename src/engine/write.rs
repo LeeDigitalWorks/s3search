@@ -361,9 +361,8 @@ impl Engine {
         predecessor: Option<&WriterToken>,
     ) -> Result<PublicationWriter<'a>> {
         principal.authorize(id)?;
-        self.verify_cell_write_owner(&id.tenant, None)?;
+        let required_fence_epoch = self.resolve_cell_write_fence(&id.tenant)?;
         query::validate_request_id(owner)?;
-        let required_fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let observation = self.metrics.start(crate::metrics::Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
@@ -1634,5 +1633,93 @@ mod tests {
             .apply(&principal, "req-3", doc("k3", [1.0, 1.0]))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_placement_reload_never_falls_through_to_unrestricted_claim() {
+        use crate::{
+            Error,
+            engine::{Engine, Principal},
+        };
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let meta_a = Arc::new(ObjectMetadata::new(store.clone(), "reloadatomic", None).unwrap());
+        let meta_b = Arc::new(ObjectMetadata::new(store.clone(), "reloadatomic", None).unwrap());
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(store));
+
+        let v1_cell_a = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 1,
+                "writer_fence_epoch": 1
+            }
+        }"#;
+        let v2_cell_b = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-b",
+                "placement_version": 2,
+                "writer_fence_epoch": 2
+            }
+        }"#;
+        let fence_a =
+            Arc::new(crate::CellPlacementFence::from_json("cell-a".into(), v1_cell_a).unwrap());
+        let fence_b =
+            Arc::new(crate::CellPlacementFence::from_json("cell-b".into(), v2_cell_b).unwrap());
+        let engine_a =
+            Engine::new(meta_a, blobs.clone()).with_cell_placement_fence(fence_a.clone());
+        let engine_b = Engine::new(meta_b.clone(), blobs).with_cell_placement_fence(fence_b);
+
+        let principal = Principal::local("acme".into()).unwrap();
+        let id = IndexId {
+            tenant: "acme".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        engine_a
+            .create_index(&principal, &id, &schema)
+            .await
+            .unwrap();
+
+        let b_writer = engine_b
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        assert_eq!(b_writer.writer.owner, "cf2__api");
+        let b_epoch = b_writer.writer.epoch;
+
+        // Reload engine_a to remotely-owned v2_cell_b: atomic resolve_write_fence must fail
+        // closed across all writer acquisition entrypoints without displacing cell-b's cf2__api.
+        fence_a.reload_from_json(v2_cell_b).unwrap();
+        for err in [
+            engine_a
+                .resolve_publication_writer(&principal, &id, "api", None)
+                .await
+                .err()
+                .unwrap(),
+            engine_a
+                .claim_writer(&principal, &id, "api")
+                .await
+                .err()
+                .unwrap(),
+            engine_a
+                .ensure_api_writer(&principal, &id, "api")
+                .await
+                .err()
+                .unwrap(),
+        ] {
+            assert!(matches!(err, Error::Fenced), "got {err:?}");
+        }
+
+        let b_reused = engine_b
+            .resolve_publication_writer(&principal, &id, "api", None)
+            .await
+            .unwrap();
+        assert_eq!(b_reused.writer.owner, "cf2__api");
+        assert_eq!(b_reused.writer.epoch, b_epoch);
     }
 }

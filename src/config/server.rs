@@ -352,7 +352,7 @@ impl ServerSection {
         }
         validate_optional_non_empty("server.region", self.region.as_deref())?;
         if let Some(owner) = &self.writer_owner {
-            crate::query::validate_request_id(owner)?;
+            crate::cell_placement::validate_base_writer_owner(owner)?;
         }
         if let Some(worker_threads) = self.worker_threads {
             validate_usize_range("server.worker_threads", worker_threads, 1..=256)?;

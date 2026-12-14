@@ -1,8 +1,13 @@
 //! Cell placement ownership and monotonic writer-epoch fencing for data-plane binaries.
 use crate::{Error, Result};
 use parking_lot::RwLock;
-pub use s3v_commit::parse_cell_fence_epoch;
+pub use s3v_commit::{MAX_BASE_WRITER_OWNER_LEN, parse_cell_fence_epoch};
 use std::collections::{BTreeMap, HashMap};
+
+/// Validate an un-scoped configured base writer owner against length and prefix invariants.
+pub fn validate_base_writer_owner(owner: &str) -> Result<()> {
+    s3v_commit::validate_base_writer_owner(owner).map_err(Into::into)
+}
 
 /// Format a canonical placement-fenced writer owner (`cf<E>__<base_owner>`).
 pub fn fenced_writer_owner(owner: &str, fence_epoch: u64) -> Result<String> {
@@ -84,16 +89,26 @@ impl CellPlacementFence {
         Ok(())
     }
 
-    pub fn verify_write_owner(&self, tenant: &str, writer_epoch: Option<u64>) -> Result<()> {
+    /// Atomically verify cell ownership and resolve the authoritative `writer_fence_epoch`
+    /// under a single read lock, returning `Ok(None)` only when the tenant is unplaced and
+    /// `Err(Error::Fenced)` whenever it belongs to another cell.
+    pub fn resolve_write_fence(&self, tenant: &str) -> Result<Option<u64>> {
         let guard = self.placements.read();
         let Some(entry) = guard.get(tenant) else {
-            return Ok(());
+            return Ok(None);
         };
         if entry.cell_id != self.local_cell_id {
             return Err(Error::Fenced);
         }
+        Ok(Some(entry.writer_fence_epoch))
+    }
+
+    pub fn verify_write_owner(&self, tenant: &str, writer_epoch: Option<u64>) -> Result<()> {
+        let Some(required_epoch) = self.resolve_write_fence(tenant)? else {
+            return Ok(());
+        };
         if let Some(epoch) = writer_epoch
-            && epoch < entry.writer_fence_epoch
+            && epoch < required_epoch
         {
             return Err(Error::Fenced);
         }
@@ -105,26 +120,16 @@ impl CellPlacementFence {
         tenant: &str,
         writer: Option<&crate::model::WriterToken>,
     ) -> Result<()> {
-        let guard = self.placements.read();
-        let Some(entry) = guard.get(tenant) else {
+        let Some(required_epoch) = self.resolve_write_fence(tenant)? else {
             return Ok(());
         };
-        if entry.cell_id != self.local_cell_id {
-            return Err(Error::Fenced);
-        }
         if let Some(token) = writer {
             let durable_fence = parse_cell_fence_epoch(&token.owner).unwrap_or(0);
-            if durable_fence < entry.writer_fence_epoch {
+            if durable_fence < required_epoch {
                 return Err(Error::Fenced);
             }
         }
         Ok(())
-    }
-
-    pub fn required_writer_epoch(&self, tenant: &str) -> Option<u64> {
-        let guard = self.placements.read();
-        let entry = guard.get(tenant)?;
-        (entry.cell_id == self.local_cell_id).then_some(entry.writer_fence_epoch)
     }
 }
 
@@ -148,8 +153,8 @@ mod tests {
         }"#;
         let fence = CellPlacementFence::from_json("cell-a".into(), raw).unwrap();
         assert_eq!(fence.local_cell_id(), "cell-a");
-        assert_eq!(fence.required_writer_epoch("acme"), Some(3));
-        assert_eq!(fence.required_writer_epoch("unplaced"), None);
+        assert_eq!(fence.resolve_write_fence("acme").unwrap(), Some(3));
+        assert_eq!(fence.resolve_write_fence("unplaced").unwrap(), None);
 
         assert!(fence.verify_write_owner("unplaced", Some(1)).is_ok());
         assert!(fence.verify_write_owner("acme", None).is_ok());
@@ -167,7 +172,7 @@ mod tests {
         );
         assert!(fence.verify_write_owner("acme", Some(3)).is_ok());
 
-        // Cutover reload transfers ownership away from cell-a.
+        // Cutover reload transfers ownership away from cell-a and fails closed atomically.
         let moved = br#"{
             "acme": {
                 "org_id": "acme",
@@ -177,11 +182,52 @@ mod tests {
             }
         }"#;
         fence.reload_from_json(moved).unwrap();
-        assert_eq!(fence.required_writer_epoch("acme"), None);
+        assert!(matches!(
+            fence.resolve_write_fence("acme"),
+            Err(Error::Fenced)
+        ));
         assert!(matches!(
             fence.verify_write_owner("acme", None),
             Err(Error::Fenced)
         ));
+    }
+
+    #[test]
+    fn base_writer_owner_enforces_reserved_prefix_and_u64_max_headroom() {
+        let max_owner = "a".repeat(MAX_BASE_WRITER_OWNER_LEN);
+        validate_base_writer_owner(&max_owner).unwrap();
+        for epoch in [1_u64, 9, 10, u64::MAX] {
+            let scoped = fenced_writer_owner(&max_owner, epoch).unwrap();
+            assert!(
+                scoped.len() <= 128,
+                "len {} for epoch {epoch}",
+                scoped.len()
+            );
+            assert_eq!(parse_cell_fence_epoch(&scoped), Some(epoch));
+        }
+
+        let too_long = "a".repeat(MAX_BASE_WRITER_OWNER_LEN + 1);
+        assert!(matches!(
+            validate_base_writer_owner(&too_long),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            fenced_writer_owner(&too_long, 1),
+            Err(Error::Invalid(_))
+        ));
+
+        for reserved in ["cf1__api", "cf42__writer"] {
+            assert!(matches!(
+                validate_base_writer_owner(reserved),
+                Err(Error::Invalid(_))
+            ));
+        }
+        // Valid base owners outside the `cf<non-zero-digits>__` prefix remain accepted.
+        for allowed in ["cf0__api", "cf__api", "cf1_api", "cfabc__api"] {
+            validate_base_writer_owner(allowed).unwrap();
+            let scoped = fenced_writer_owner(allowed, 7).unwrap();
+            assert_eq!(parse_cell_fence_epoch(&scoped), Some(7));
+        }
     }
 
     #[test]

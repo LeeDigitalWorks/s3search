@@ -137,13 +137,6 @@ impl ApiClaim {
     }
 }
 
-#[derive(Clone)]
-pub(in super::super) struct FencedApiClaim {
-    pub(super) owner: String,
-    pub(super) fence_epoch: u64,
-    pub(super) claim: ApiClaim,
-}
-
 // This optional experiment tracks only calls currently acquiring their append mutex.
 #[derive(Default)]
 pub(in super::super) struct WaitingAppends(std::sync::Mutex<BTreeMap<IndexId, usize>>);

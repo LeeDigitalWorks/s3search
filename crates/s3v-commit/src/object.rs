@@ -529,6 +529,19 @@ impl ObjectMetadata {
             .await
     }
 
+    pub async fn claim_writer_for_lease_fence(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        fence_epoch: u64,
+        lease_owner: &str,
+        lease_epoch: u64,
+    ) -> Result<WriterToken> {
+        self.slots
+            .claim_writer_for_lease_fence(id, owner, fence_epoch, lease_owner, lease_epoch)
+            .await
+    }
+
     /// Prepare a transfer on its successor process. Construction performs no I/O.
     /// After loss of that process, the ownership authority must reconcile the
     /// allocation and authorize a fresh fenced claim on the replacement.

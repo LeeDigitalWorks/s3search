@@ -61,7 +61,7 @@ impl WriterLeaseSupervisor {
         ttl: Duration,
         indexes: Vec<IndexId>,
     ) -> Result<Self> {
-        query::validate_request_id(&owner)?;
+        crate::cell_placement::validate_base_writer_owner(&owner)?;
         if endpoint.is_empty()
             || endpoint.len() > 256
             || !endpoint.bytes().all(|b| (33..=126).contains(&b))
@@ -123,13 +123,20 @@ impl WriterLeaseSupervisor {
     async fn claim_slot_for_lease(
         &self,
         id: &IndexId,
+        lease: &WriterLease,
         required_fence_epoch: Option<u64>,
     ) -> Result<()> {
         match required_fence_epoch {
             Some(fence_epoch) => {
                 let scoped = crate::cell_placement::fenced_writer_owner(&self.owner, fence_epoch)?;
                 self.metadata
-                    .claim_writer_for_fence_epoch(id, &scoped, fence_epoch)
+                    .claim_writer_for_lease_fence(
+                        id,
+                        &scoped,
+                        fence_epoch,
+                        &lease.owner,
+                        lease.epoch,
+                    )
                     .await?;
             }
             None => {
@@ -232,29 +239,30 @@ impl WriterLeaseSupervisor {
         let mut owned_ready = BTreeMap::new();
         let mut unready = BTreeSet::new();
         for id in &self.indexes {
-            if let Some(fence) = &self.cell_placement
-                && let Err(err) = fence.verify_write_owner(&id.tenant, None)
-            {
-                let held_lease = self
-                    .leases
-                    .lock()
-                    .expect("writer lease map")
-                    .remove(id)
-                    .map(|h| h.lease);
-                if let Some(lease) = held_lease {
-                    let _ = self
-                        .metadata
-                        .release_writer_lease(id, &lease.owner, lease.epoch)
-                        .await;
+            let required_fence_epoch = if let Some(fence) = &self.cell_placement {
+                match fence.resolve_write_fence(&id.tenant) {
+                    Ok(epoch) => epoch,
+                    Err(err) => {
+                        let held_lease = self
+                            .leases
+                            .lock()
+                            .expect("writer lease map")
+                            .remove(id)
+                            .map(|h| h.lease);
+                        if let Some(lease) = held_lease {
+                            let _ = self
+                                .metadata
+                                .release_writer_lease(id, &lease.owner, lease.epoch)
+                                .await;
+                        }
+                        unready.insert(id.clone());
+                        outcomes.insert(id.clone(), Err(err));
+                        continue;
+                    }
                 }
-                unready.insert(id.clone());
-                outcomes.insert(id.clone(), Err(err));
-                continue;
-            }
-            let required_fence_epoch = self
-                .cell_placement
-                .as_ref()
-                .and_then(|fence| fence.required_writer_epoch(&id.tenant));
+            } else {
+                None
+            };
             let held = self
                 .leases
                 .lock()
@@ -280,7 +288,8 @@ impl WriterLeaseSupervisor {
                             {
                                 Ok(())
                             } else {
-                                self.claim_slot_for_lease(id, required_fence_epoch).await
+                                self.claim_slot_for_lease(id, &lease, required_fence_epoch)
+                                    .await
                             };
                             match claim_res {
                                 Ok(()) => {
@@ -351,7 +360,10 @@ impl WriterLeaseSupervisor {
                     };
                     match result {
                         Ok(lease) => {
-                            match self.claim_slot_for_lease(id, required_fence_epoch).await {
+                            match self
+                                .claim_slot_for_lease(id, &lease, required_fence_epoch)
+                                .await
+                            {
                                 Ok(()) => {
                                     self.leases.lock().expect("writer lease map").insert(
                                         id.clone(),
@@ -1304,5 +1316,91 @@ mod tests {
             "{reloaded_res:?}"
         );
         assert!(sup_a.active_leases().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_cell_lease_failover_across_different_owners_succeeds_and_rejects_stale_lease_holder()
+     {
+        let store = Arc::new(TestStore::new());
+        let clock = Arc::new(LeaseClock::new(200_000));
+        let meta_a = Arc::new(
+            ObjectMetadata::new(store.clone(), "samecelllease", None)
+                .unwrap()
+                .with_clock(clock.clone()),
+        );
+        let meta_b = Arc::new(
+            ObjectMetadata::new(store, "samecelllease", None)
+                .unwrap()
+                .with_clock(clock.clone()),
+        );
+        let id = IndexId {
+            tenant: "acme".into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Euclidean,
+        };
+        meta_a.create_index(&id, &schema).await.unwrap();
+
+        let v1_json = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 1,
+                "writer_fence_epoch": 1
+            }
+        }"#;
+        let fence_a =
+            Arc::new(crate::CellPlacementFence::from_json("cell-a".into(), v1_json).unwrap());
+        let fence_b =
+            Arc::new(crate::CellPlacementFence::from_json("cell-a".into(), v1_json).unwrap());
+        let ttl = Duration::from_millis(5_000);
+
+        let sup_a = WriterLeaseSupervisor::new(
+            meta_a.clone(),
+            "writer-a".into(),
+            "http://127.0.0.1:9101".into(),
+            ttl,
+            vec![id.clone()],
+        )
+        .unwrap()
+        .with_cell_placement_fence(fence_a);
+        let lease_a = sup_a.step().await.remove(&id).unwrap().unwrap();
+        assert_eq!(lease_a.owner, "writer-a");
+
+        // Primary fails and lease expires while placement stays on cell-a generation 1.
+        clock.advance(ttl);
+        let sup_b = WriterLeaseSupervisor::new(
+            meta_b.clone(),
+            "writer-b".into(),
+            "http://127.0.0.1:9102".into(),
+            ttl,
+            vec![id.clone()],
+        )
+        .unwrap()
+        .with_cell_placement_fence(fence_b);
+        let lease_b = sup_b.step().await.remove(&id).unwrap().unwrap();
+        assert_eq!(lease_b.owner, "writer-b");
+
+        // Stale lease holder writer-a (expired lease epoch 1) cannot reclaim the slot.
+        let stale_claim = meta_a
+            .claim_writer_for_lease_fence(&id, "cf1__writer-a", 1, "writer-a", lease_a.epoch)
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_claim, Error::Fenced), "{stale_claim:?}");
+
+        // Ordinary (non-lease) API acquisition for a different owner in the same generation still
+        // fails closed rather than displacing writer-b.
+        let rogue_api = meta_a
+            .claim_writer_for_fence_epoch(&id, "cf1__writer-c", 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(rogue_api, Error::Fenced), "{rogue_api:?}");
+
+        // Active lease holder writer-b keeps its slot and lease cleanly.
+        assert_eq!(sup_b.active_leases()[&id].owner, "writer-b");
+        assert!(sup_b.step().await[&id].is_ok());
     }
 }

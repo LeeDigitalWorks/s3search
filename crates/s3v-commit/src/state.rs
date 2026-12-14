@@ -135,6 +135,9 @@ pub struct IndexState {
     pub lifecycle: LifecycleState,
 }
 pub const MAX_CLAIMS: usize = 1024;
+/// Maximum byte length of an un-scoped base writer owner (`128 - "cf<u64::MAX>__".len()`).
+pub const MAX_BASE_WRITER_OWNER_LEN: usize = 104;
+
 pub fn identifier(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 128
@@ -163,21 +166,39 @@ pub fn parse_cell_fence_epoch(owner: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|&epoch| epoch > 0)
 }
 
+/// Validate a configured base writer owner so `cf<u64::MAX>__<owner>` fits within 128 bytes
+/// and cannot collide with the reserved canonical placement fence prefix.
+pub fn validate_base_writer_owner(owner: &str) -> Result<()> {
+    identifier(owner)?;
+    if owner.len() > MAX_BASE_WRITER_OWNER_LEN {
+        return Err(CommitError::Invalid(format!(
+            "writer owner must be at most {MAX_BASE_WRITER_OWNER_LEN} bytes"
+        )));
+    }
+    if parse_cell_fence_epoch(owner).is_some() {
+        return Err(CommitError::Invalid(
+            "writer owner must not use reserved 'cf<epoch>__' placement fence prefix".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Scope a writer owner name with its authoritative placement fence epoch (`cf<E>__<base_owner>`).
 pub fn format_cell_fence_owner(owner: &str, fence_epoch: u64) -> Result<String> {
-    identifier(owner)?;
     if fence_epoch == 0 {
         return Err(CommitError::Invalid(
             "cell placement fence epoch must be positive".into(),
         ));
     }
     if let Some(existing) = parse_cell_fence_epoch(owner) {
+        identifier(owner)?;
         return if existing == fence_epoch {
             Ok(owner.to_owned())
         } else {
             Err(CommitError::Fenced)
         };
     }
+    validate_base_writer_owner(owner)?;
     let scoped = format!("cf{fence_epoch}__{owner}");
     identifier(&scoped)?;
     Ok(scoped)

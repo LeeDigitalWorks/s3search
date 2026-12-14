@@ -6909,7 +6909,9 @@ async fn snapshot_and_retirement_reject_legacy_head_on_first_open_and_skip_when_
 #[tokio::test]
 async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_claim() {
     let store = Arc::new(object_store::memory::InMemory::new());
-    let runtime = SlotRuntime::new(store, "fencerecovery", None, false).unwrap();
+    let runtime = SlotRuntime::new(store.clone(), "fencerecovery", None, false).unwrap();
+    let other_runtime = SlotRuntime::new(store.clone(), "fencerecovery", None, false).unwrap();
+    let third_runtime = SlotRuntime::new(store, "fencerecovery", None, false).unwrap();
     let id = IndexId {
         tenant: "t".into(),
         index: "idx".into(),
@@ -6933,19 +6935,31 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     // a timeout/failure before finish_claim activates the local attempt.
     let before = runtime.load(&id).await.unwrap();
     let claim = ApiClaim::new(before.selected.control.allocation.clone());
-    runtime.fenced_claims.lock().await.insert(
-        id.clone(),
-        super::FencedApiClaim {
-            owner: "cf2__api".into(),
-            fence_epoch: 2,
-            claim: claim.clone(),
-        },
-    );
+    runtime
+        .fenced_claims
+        .lock()
+        .await
+        .insert((id.clone(), "cf2__api".into(), 2), claim.clone());
     let admitted = runtime
         .admit_writer(before, "cf2__api", &claim)
         .await
         .unwrap();
     assert!(runtime.active_attempts.lock().await.get(&id) != Some(&admitted.writer));
+
+    // Intervening stale gen-1 request fails Fenced and must NOT evict gen-2's recovery entry.
+    assert!(matches!(
+        runtime
+            .claim_writer_for_fence_epoch(&id, "cf1__api", 1)
+            .await,
+        Err(CommitError::Fenced)
+    ));
+    assert!(
+        runtime
+            .fenced_claims
+            .lock()
+            .await
+            .contains_key(&(id.clone(), "cf2__api".into(), 2))
+    );
 
     // Retry claim_writer_for_fence_epoch on the same runtime: must resume the in-flight admission
     // without self-fencing or advancing another slot epoch.
@@ -6956,7 +6970,7 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     assert_eq!(recovered.owner, "cf2__api");
     assert_eq!(recovered.epoch, admitted.writer.epoch);
     assert_eq!(recovered.epoch, 3);
-    assert!(runtime.fenced_claims.lock().await.get(&id).is_none());
+    assert!(runtime.fenced_claims.lock().await.is_empty());
 
     // Subsequent call hits reusable_writer fast path cleanly at the same epoch.
     let reused = runtime
@@ -6964,4 +6978,48 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
         .await
         .unwrap();
     assert_eq!(reused, recovered);
+
+    // Predecessor advance within older generation: other_runtime advances cf2__api to epoch 4,
+    // and runtime's stale cached predecessor for gen-3 refreshes cleanly rather than wedging.
+    let peer_w2 = other_runtime
+        .claim_writer_for_fence_epoch(&id, "cf2__api", 2)
+        .await
+        .unwrap();
+    assert_eq!(peer_w2.epoch, 4);
+
+    runtime.fenced_claims.lock().await.insert(
+        (id.clone(), "cf3__api".into(), 3),
+        ApiClaim {
+            predecessor: SlotAllocation::Vacant {},
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+        },
+    );
+    let w3 = runtime
+        .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
+        .await
+        .unwrap();
+    assert_eq!(w3.owner, "cf3__api");
+    assert_eq!(w3.epoch, 5);
+
+    // Competing same-generation claim with stale cached predecessor fails closed with Fenced and
+    // clears its stale entry rather than wedging against a changed same-generation predecessor.
+    let peer_w3 = other_runtime
+        .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
+        .await
+        .unwrap();
+    assert_eq!(peer_w3.epoch, 6);
+    third_runtime.fenced_claims.lock().await.insert(
+        (id.clone(), "cf3__api".into(), 3),
+        ApiClaim {
+            predecessor: SlotAllocation::Vacant {},
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+        },
+    );
+    assert!(matches!(
+        third_runtime
+            .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
+            .await,
+        Err(CommitError::Fenced)
+    ));
+    assert!(third_runtime.fenced_claims.lock().await.is_empty());
 }

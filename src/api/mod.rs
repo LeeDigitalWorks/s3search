@@ -28,7 +28,6 @@ use crate::{
     catalog::{Catalog, CatalogError, IndexRecord},
     engine::{Engine, Principal},
     model::{IndexId, MAX_BATCH_BYTES, Mutation, Snapshot, WriterToken},
-    query,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -847,7 +846,7 @@ impl Api {
                 "API requires a valid region and twelve-digit account ID".into(),
             ));
         }
-        query::validate_request_id(&config.writer_owner)?;
+        crate::cell_placement::validate_base_writer_owner(&config.writer_owner)?;
         let mut page_token_key = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *page_token_key)
             .map_err(|_| Error::Dependency("cryptographic entropy unavailable".into()))?;

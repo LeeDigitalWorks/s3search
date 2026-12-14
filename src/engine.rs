@@ -404,17 +404,6 @@ impl Engine {
         self
     }
 
-    pub(crate) fn verify_cell_write_owner(
-        &self,
-        tenant: &str,
-        writer_epoch: Option<u64>,
-    ) -> Result<()> {
-        if let Some(fence) = &self.cell_placement {
-            fence.verify_write_owner(tenant, writer_epoch)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn verify_cell_write_token(
         &self,
         tenant: &str,
@@ -426,10 +415,11 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn required_cell_fence_epoch(&self, tenant: &str) -> Option<u64> {
-        self.cell_placement
-            .as_ref()
-            .and_then(|fence| fence.required_writer_epoch(tenant))
+    pub(crate) fn resolve_cell_write_fence(&self, tenant: &str) -> Result<Option<u64>> {
+        match &self.cell_placement {
+            Some(fence) => fence.resolve_write_fence(tenant),
+            None => Ok(None),
+        }
     }
     /// Use the process CPU owner supplied by composition rather than a
     /// component-local pool. `EngineLimits::cpu_tasks` must describe that owner.
@@ -849,9 +839,8 @@ impl Engine {
         owner: &str,
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
-        self.verify_cell_write_owner(&id.tenant, None)?;
+        let fence_epoch = self.resolve_cell_write_fence(&id.tenant)?;
         query::validate_request_id(owner)?;
-        let fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let _permit = self.admit()?;
         tokio::time::timeout(Duration::from_secs(30), async {
             if let Some(fence_epoch) = fence_epoch {
@@ -911,8 +900,7 @@ impl Engine {
         owner: &str,
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
-        self.verify_cell_write_owner(&id.tenant, None)?;
-        let fence_epoch = self.required_cell_fence_epoch(&id.tenant);
+        let fence_epoch = self.resolve_cell_write_fence(&id.tenant)?;
         let observation = self.metrics.start(Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
@@ -945,9 +933,8 @@ impl Engine {
         owner: &str,
     ) -> Result<WriterToken> {
         principal.authorize(id)?;
-        self.verify_cell_write_owner(&id.tenant, None)?;
+        let fence_epoch = self.resolve_cell_write_fence(&id.tenant)?;
         query::validate_request_id(owner)?;
-        let fence_epoch = self.required_cell_fence_epoch(&id.tenant);
         let observation = self.metrics.start(Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
