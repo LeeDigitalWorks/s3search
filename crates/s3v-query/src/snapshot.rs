@@ -99,7 +99,10 @@ pub(in crate::snapshot) use read_cache::{
 };
 #[cfg(test)]
 pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
-pub use route_plan::{FilteredQueryPlan, QueryRouteEstimate, plan_filtered_query};
+pub use route_plan::{
+    FilteredQueryPlan, QueryRouteChoiceReason, QueryRouteDecision, QueryRouteEstimate,
+    plan_filtered_query,
+};
 pub use route_work::{QueryRouteActual, QueryRouteWork};
 pub use wal_batch_budget::{
     DEFAULT_WAL_BATCH_BUDGET_BYTES, MAX_WAL_BATCH_BUDGET_BYTES, SharedWalBatchBudget,

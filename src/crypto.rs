@@ -51,6 +51,10 @@ const SMALL_PAYLOAD_INLINE_BYTES: usize = 16 * 1024;
 const HEADER_PREFIX_FAST_BYTES: u64 = 4096;
 const HEADER_PLUS_CHUNK0_PREFETCH_BYTES: u64 = 72 * 1024;
 const MAX_COALESCED_CIPHER_SPAN_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_PHYSICAL_READ_RTT_MS: u32 = 20;
+pub const DEFAULT_PHYSICAL_READ_BANDWIDTH_MIB_PER_S: u32 = 250;
+pub const DEFAULT_PHYSICAL_READ_DECRYPT_MIB_PER_S: u32 = 1000;
+pub const DEFAULT_MAX_FULL_OBJECT_READ_BYTES: u64 = MAX_COALESCED_CIPHER_SPAN_BYTES;
 const FIXED_HEADER: usize = 64;
 const DIRECTORY_BYTES: usize = 16;
 const MAX_CHUNKS: usize = MAX_BATCH_BYTES / CHUNK_BYTES;
@@ -1359,6 +1363,112 @@ impl DekCache {
 
 const MAX_PLAINTEXT_RANGES: usize = 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalReadStrategy {
+    Ranges,
+    MergedSpans,
+    FullObject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalReadPolicy {
+    Adaptive,
+    Force(PhysicalReadStrategy),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalReadCostModel {
+    pub policy: PhysicalReadPolicy,
+    pub rtt_ms: u32,
+    pub bandwidth_mib_per_s: u32,
+    pub decrypt_mib_per_s: u32,
+    pub max_coalesced_span_bytes: u64,
+    pub max_full_object_read_bytes: u64,
+}
+
+impl Default for PhysicalReadCostModel {
+    fn default() -> Self {
+        Self {
+            policy: PhysicalReadPolicy::Adaptive,
+            rtt_ms: DEFAULT_PHYSICAL_READ_RTT_MS,
+            bandwidth_mib_per_s: DEFAULT_PHYSICAL_READ_BANDWIDTH_MIB_PER_S,
+            decrypt_mib_per_s: DEFAULT_PHYSICAL_READ_DECRYPT_MIB_PER_S,
+            max_coalesced_span_bytes: MAX_COALESCED_CIPHER_SPAN_BYTES,
+            max_full_object_read_bytes: DEFAULT_MAX_FULL_OBJECT_READ_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalReadInputs {
+    pub missing_chunk_count: usize,
+    pub missing_chunk_bytes: u64,
+    pub coalesced_span_count: usize,
+    pub coalesced_span_bytes: u64,
+    pub remaining_tail_bytes: u64,
+    pub total_object_bytes: u64,
+    pub expected_waves: usize,
+    pub rtt_ms: u32,
+    pub bandwidth_mib_per_s: u32,
+    pub decrypt_mib_per_s: u32,
+    pub max_coalesced_span_bytes: u64,
+    pub max_full_object_read_bytes: u64,
+}
+
+/// Select a physical read strategy (`Ranges`, `MergedSpans`, or `FullObject`) from
+/// chunk layout, remaining tail size, memory budgets, and network/CPU cost parameters.
+pub fn plan_physical_read(inputs: PhysicalReadInputs) -> PhysicalReadStrategy {
+    if inputs.missing_chunk_count == 0
+        || inputs.missing_chunk_bytes == 0
+        || inputs.remaining_tail_bytes == 0
+    {
+        return PhysicalReadStrategy::Ranges;
+    }
+
+    let single_chunk_budget = (CHUNK_BYTES + TAG_BYTES) as u64;
+    if inputs.max_coalesced_span_bytes <= single_chunk_budget {
+        return PhysicalReadStrategy::Ranges;
+    }
+
+    let waste_bytes = inputs
+        .remaining_tail_bytes
+        .saturating_sub(inputs.missing_chunk_bytes);
+    let within_memory_caps = inputs.remaining_tail_bytes <= inputs.max_full_object_read_bytes
+        && inputs.total_object_bytes <= inputs.max_full_object_read_bytes
+        && inputs.remaining_tail_bytes <= inputs.max_coalesced_span_bytes;
+    let multi_span_or_batched = inputs.coalesced_span_count > 1 || inputs.expected_waves > 1;
+    let dense_tail = waste_bytes <= inputs.remaining_tail_bytes / 4;
+
+    if within_memory_caps
+        && multi_span_or_batched
+        && dense_tail
+        && inputs.bandwidth_mib_per_s > 0
+        && inputs.decrypt_mib_per_s > 0
+    {
+        let rtt_us = u128::from(inputs.rtt_ms) * 1_000;
+        let extra_waves = u128::from(inputs.expected_waves.saturating_sub(1) as u64);
+        let extra_spans = u128::from(inputs.coalesced_span_count.saturating_sub(1) as u64);
+        let additional_rtt_cost_us = extra_waves * rtt_us + extra_spans * (rtt_us / 4);
+
+        let mib = 1_048_576_u128;
+        let waste = u128::from(waste_bytes);
+        let transfer_us =
+            (waste * 1_000_000).div_ceil(u128::from(inputs.bandwidth_mib_per_s) * mib);
+        let decrypt_us = (waste * 1_000_000).div_ceil(u128::from(inputs.decrypt_mib_per_s) * mib);
+        let extra_tail_cost_us = transfer_us + decrypt_us;
+
+        if extra_tail_cost_us < additional_rtt_cost_us {
+            return PhysicalReadStrategy::FullObject;
+        }
+    }
+
+    if inputs.coalesced_span_count >= inputs.missing_chunk_count {
+        PhysicalReadStrategy::Ranges
+    } else {
+        PhysicalReadStrategy::MergedSpans
+    }
+}
+
 pub struct EnvelopeCodec {
     #[cfg(test)]
     pub(crate) encryption_cpu_contention: Option<EncryptionCpuContention>,
@@ -1369,6 +1479,7 @@ pub struct EnvelopeCodec {
     checkpoint_encryption_cpu_wait: Option<Duration>,
     dek_cache: Arc<DekCache>,
     verified_header_cache: Arc<VerifiedEnvelopeHeaderCache>,
+    physical_read_cost_model: PhysicalReadCostModel,
 }
 
 impl EnvelopeCodec {
@@ -1388,9 +1499,24 @@ impl EnvelopeCodec {
             verified_header_cache: Arc::new(VerifiedEnvelopeHeaderCache::new(
                 DEFAULT_VERIFIED_HEADER_CACHE_ENTRIES,
             )),
+            physical_read_cost_model: PhysicalReadCostModel::default(),
             #[cfg(test)]
             encryption_cpu_contention: None,
         }
+    }
+
+    pub fn with_physical_read_policy(mut self, policy: PhysicalReadPolicy) -> Self {
+        self.physical_read_cost_model.policy = policy;
+        self
+    }
+
+    pub fn with_physical_read_cost_model(mut self, model: PhysicalReadCostModel) -> Self {
+        self.physical_read_cost_model = model;
+        self
+    }
+
+    pub fn physical_read_cost_model(&self) -> PhysicalReadCostModel {
+        self.physical_read_cost_model
     }
 
     /// Explicitly opt into the bounded, zeroizing unwrapped-DEK cache (`capacity == 0`
@@ -1804,8 +1930,34 @@ impl EnvelopeCodec {
         path: &::object_store::path::Path,
         ranges: &[Range<u64>],
     ) -> Result<Vec<Bytes>> {
-        self.open_plaintext_ranges_inner(context, store, path, ranges, None)
-            .await
+        self.open_plaintext_ranges_with_policy(
+            context,
+            store,
+            path,
+            ranges,
+            self.physical_read_cost_model.policy,
+        )
+        .await
+    }
+
+    pub async fn open_plaintext_ranges_with_policy(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        ranges: &[Range<u64>],
+        policy: PhysicalReadPolicy,
+    ) -> Result<Vec<Bytes>> {
+        self.open_plaintext_ranges_inner_with_options(
+            context,
+            store,
+            path,
+            ranges,
+            None,
+            self.physical_read_cost_model.max_coalesced_span_bytes,
+            policy,
+        )
+        .await
     }
 
     /// Authenticate and decrypt multiple plaintext byte ranges from a manifest-bound
@@ -1825,6 +1977,26 @@ impl EnvelopeCodec {
         target: &VerifiedRangeTarget,
         ranges: &[Range<usize>],
     ) -> Result<Vec<Bytes>> {
+        self.open_plaintext_ranges_verified_with_policy(
+            context,
+            store,
+            path,
+            target,
+            ranges,
+            self.physical_read_cost_model.policy,
+        )
+        .await
+    }
+
+    pub async fn open_plaintext_ranges_verified_with_policy(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &VerifiedRangeTarget,
+        ranges: &[Range<usize>],
+        policy: PhysicalReadPolicy,
+    ) -> Result<Vec<Bytes>> {
         let key_context = KeyContext {
             index: context.index.clone(),
             object_key: context.object_key.clone(),
@@ -1841,8 +2013,16 @@ impl EnvelopeCodec {
                 u64::try_from(range.end).map_err(|_| corrupt("plaintext range offset overflow"))?;
             u64_ranges.push(start..end);
         }
-        self.open_plaintext_ranges_inner(&key_context, store, path, &u64_ranges, Some(target))
-            .await
+        self.open_plaintext_ranges_inner_with_options(
+            &key_context,
+            store,
+            path,
+            &u64_ranges,
+            Some(target),
+            self.physical_read_cost_model.max_coalesced_span_bytes,
+            policy,
+        )
+        .await
     }
 
     async fn resolve_envelope_header_for_ranges(
@@ -1930,25 +2110,7 @@ impl EnvelopeCodec {
         })
     }
 
-    async fn open_plaintext_ranges_inner(
-        &self,
-        context: &KeyContext,
-        store: &dyn ::object_store::ObjectStore,
-        path: &::object_store::path::Path,
-        ranges: &[Range<u64>],
-        verified_target: Option<&VerifiedRangeTarget>,
-    ) -> Result<Vec<Bytes>> {
-        self.open_plaintext_ranges_inner_with_max_span(
-            context,
-            store,
-            path,
-            ranges,
-            verified_target,
-            MAX_COALESCED_CIPHER_SPAN_BYTES,
-        )
-        .await
-    }
-
+    #[cfg(test)]
     async fn open_plaintext_ranges_inner_with_max_span(
         &self,
         context: &KeyContext,
@@ -1957,6 +2119,29 @@ impl EnvelopeCodec {
         ranges: &[Range<u64>],
         verified_target: Option<&VerifiedRangeTarget>,
         max_coalesced_span_bytes: u64,
+    ) -> Result<Vec<Bytes>> {
+        self.open_plaintext_ranges_inner_with_options(
+            context,
+            store,
+            path,
+            ranges,
+            verified_target,
+            max_coalesced_span_bytes,
+            self.physical_read_cost_model.policy,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_plaintext_ranges_inner_with_options(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        ranges: &[Range<u64>],
+        verified_target: Option<&VerifiedRangeTarget>,
+        max_coalesced_span_bytes: u64,
+        policy: PhysicalReadPolicy,
     ) -> Result<Vec<Bytes>> {
         validate_plaintext_ranges(context, ranges)?;
         if let Some(target) = verified_target
@@ -1982,6 +2167,7 @@ impl EnvelopeCodec {
                 )
                 .await?;
             let ensure_chunk_zero = verified_target.is_some() && !resolved.from_cache;
+            let total_object_bytes = expected_encoded_object_bytes(&resolved.info)?;
             let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)?;
 
             let prefetched_len = resolved.prefetched_prefix.len() as u64;
@@ -2005,30 +2191,18 @@ impl EnvelopeCodec {
                 }
             }
             if !missing_chunks.is_empty() {
-                let coalesced =
-                    coalesce_missing_chunk_ranges(&missing_chunks, max_coalesced_span_bytes)?;
-                let span_ranges: Vec<Range<u64>> =
-                    coalesced.iter().map(|(span, _)| span.clone()).collect();
-                let fetched = store
-                    .get_ranges(path, &span_ranges)
-                    .await
-                    .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
-                if fetched.len() != coalesced.len() {
-                    return Err(corrupt("object store range count mismatch"));
-                }
-                for ((span, local_chunks), span_bytes) in coalesced.into_iter().zip(fetched) {
-                    let expected_len = usize::try_from(span.end - span.start)
-                        .map_err(|_| corrupt("coalesced span length overflow"))?;
-                    if span_bytes.len() != expected_len {
-                        return Err(corrupt("object store range length mismatch"));
-                    }
-                    for (chunk_idx, local_range) in local_chunks {
-                        if local_range.end > span_bytes.len() {
-                            return Err(corrupt("coalesced chunk range out of bounds"));
-                        }
-                        fetched_map.insert(chunk_idx, span_bytes.slice(local_range));
-                    }
-                }
+                let mut cost_model = self.physical_read_cost_model;
+                cost_model.policy = policy;
+                cost_model.max_coalesced_span_bytes = max_coalesced_span_bytes;
+                fetch_missing_chunks_with_strategy(
+                    store,
+                    path,
+                    missing_chunks,
+                    total_object_bytes,
+                    cost_model,
+                    &mut fetched_map,
+                )
+                .await?;
             }
             let total_cipher_bytes: usize = fetched_map.values().map(Bytes::len).sum();
 
@@ -2104,6 +2278,158 @@ struct ResolvedEnvelopeHeader {
     prefetched_prefix: Bytes,
     from_cache: bool,
     pending_cache: Option<(VerifiedHeaderCacheKey, u64, [u8; 32])>,
+}
+
+async fn fetch_missing_chunks_with_strategy(
+    store: &dyn ::object_store::ObjectStore,
+    path: &::object_store::path::Path,
+    missing_chunks: Vec<(usize, Range<u64>)>,
+    total_object_bytes: u64,
+    cost_model: PhysicalReadCostModel,
+    fetched_map: &mut BTreeMap<usize, Bytes>,
+) -> Result<()> {
+    if missing_chunks.is_empty() {
+        return Ok(());
+    }
+    let first_missing_start = missing_chunks
+        .first()
+        .ok_or_else(|| corrupt("missing chunk list unexpectedly empty"))?
+        .1
+        .start;
+    let last_missing_end = missing_chunks
+        .last()
+        .ok_or_else(|| corrupt("missing chunk list unexpectedly empty"))?
+        .1
+        .end;
+    if last_missing_end > total_object_bytes || first_missing_start >= total_object_bytes {
+        return Err(corrupt("ciphertext chunk exceeds encoded object length"));
+    }
+
+    let (strategy, precomputed_coalesced) = match cost_model.policy {
+        PhysicalReadPolicy::Force(strategy) => (strategy, None),
+        PhysicalReadPolicy::Adaptive => {
+            let coalesced = coalesce_missing_chunk_ranges(
+                &missing_chunks,
+                cost_model.max_coalesced_span_bytes,
+            )?;
+            let missing_chunk_bytes: u64 =
+                missing_chunks.iter().map(|(_, r)| r.end - r.start).sum();
+            let coalesced_span_bytes: u64 = coalesced
+                .iter()
+                .map(|(span, _)| span.end - span.start)
+                .sum();
+            let remaining_tail_bytes = total_object_bytes
+                .checked_sub(first_missing_start)
+                .ok_or_else(|| corrupt("ciphertext tail offset overflow"))?;
+            let inputs = PhysicalReadInputs {
+                missing_chunk_count: missing_chunks.len(),
+                missing_chunk_bytes,
+                coalesced_span_count: coalesced.len(),
+                coalesced_span_bytes,
+                remaining_tail_bytes,
+                total_object_bytes,
+                expected_waves: 1,
+                rtt_ms: cost_model.rtt_ms,
+                bandwidth_mib_per_s: cost_model.bandwidth_mib_per_s,
+                decrypt_mib_per_s: cost_model.decrypt_mib_per_s,
+                max_coalesced_span_bytes: cost_model.max_coalesced_span_bytes,
+                max_full_object_read_bytes: cost_model.max_full_object_read_bytes,
+            };
+            (plan_physical_read(inputs), Some(coalesced))
+        }
+    };
+
+    match strategy {
+        PhysicalReadStrategy::Ranges => {
+            let single_ranges: Vec<Range<u64>> = missing_chunks
+                .iter()
+                .map(|(_, range)| range.clone())
+                .collect();
+            let fetched = store
+                .get_ranges(path, &single_ranges)
+                .await
+                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
+            if fetched.len() != missing_chunks.len() {
+                return Err(corrupt("object store range count mismatch"));
+            }
+            for ((chunk_idx, expected_range), chunk_bytes) in
+                missing_chunks.into_iter().zip(fetched)
+            {
+                let expected_len = usize::try_from(expected_range.end - expected_range.start)
+                    .map_err(|_| corrupt("chunk range length overflow"))?;
+                if chunk_bytes.len() != expected_len {
+                    return Err(corrupt("object store range length mismatch"));
+                }
+                fetched_map.insert(chunk_idx, chunk_bytes);
+            }
+        }
+        PhysicalReadStrategy::MergedSpans => {
+            let coalesced = match precomputed_coalesced {
+                Some(coalesced) => coalesced,
+                None => coalesce_missing_chunk_ranges(
+                    &missing_chunks,
+                    cost_model.max_coalesced_span_bytes,
+                )?,
+            };
+            let span_ranges: Vec<Range<u64>> =
+                coalesced.iter().map(|(span, _)| span.clone()).collect();
+            let fetched = store
+                .get_ranges(path, &span_ranges)
+                .await
+                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
+            if fetched.len() != coalesced.len() {
+                return Err(corrupt("object store range count mismatch"));
+            }
+            for ((span, local_chunks), span_bytes) in coalesced.into_iter().zip(fetched) {
+                let expected_len = usize::try_from(span.end - span.start)
+                    .map_err(|_| corrupt("coalesced span length overflow"))?;
+                if span_bytes.len() != expected_len {
+                    return Err(corrupt("object store range length mismatch"));
+                }
+                for (chunk_idx, local_range) in local_chunks {
+                    if local_range.end > span_bytes.len() {
+                        return Err(corrupt("coalesced chunk range out of bounds"));
+                    }
+                    fetched_map.insert(chunk_idx, span_bytes.slice(local_range));
+                }
+            }
+        }
+        PhysicalReadStrategy::FullObject => {
+            let tail_span = first_missing_start..total_object_bytes;
+            let expected_tail_len = usize::try_from(tail_span.end - tail_span.start)
+                .map_err(|_| corrupt("full object tail span length overflow"))?;
+            if expected_tail_len == 0 {
+                return Err(corrupt("empty full object tail span"));
+            }
+            let mut fetched = store
+                .get_ranges(path, std::slice::from_ref(&tail_span))
+                .await
+                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
+            if fetched.len() != 1 {
+                return Err(corrupt("object store range count mismatch"));
+            }
+            let tail_bytes = fetched
+                .pop()
+                .ok_or_else(|| corrupt("object store range count mismatch"))?;
+            if tail_bytes.len() != expected_tail_len {
+                return Err(corrupt("object store range length mismatch"));
+            }
+            for (chunk_idx, byte_range) in missing_chunks {
+                if byte_range.start < first_missing_start || byte_range.end > total_object_bytes {
+                    return Err(corrupt("full object chunk range out of bounds"));
+                }
+                let local_start = usize::try_from(byte_range.start - first_missing_start)
+                    .map_err(|_| corrupt("full object chunk offset overflow"))?;
+                let local_end = usize::try_from(byte_range.end - first_missing_start)
+                    .map_err(|_| corrupt("full object chunk offset overflow"))?;
+                if local_start >= local_end || local_end > tail_bytes.len() {
+                    return Err(corrupt("full object chunk range out of bounds"));
+                }
+                fetched_map.insert(chunk_idx, tail_bytes.slice(local_start..local_end));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_plaintext_ranges(context: &KeyContext, ranges: &[Range<u64>]) -> Result<()> {
@@ -4788,5 +5114,616 @@ mod tests {
         assert_eq!(single_got, split_got);
         assert_eq!(store.get_ranges_calls(), 1);
         assert_eq!(store.get_ranges_segments(), 1);
+    }
+
+    #[test]
+    fn plan_physical_read_selects_expected_strategy_across_scenarios() {
+        let chunk_bytes = (CHUNK_BYTES + TAG_BYTES) as u64;
+        let base = PhysicalReadInputs {
+            missing_chunk_count: 10,
+            missing_chunk_bytes: 10 * chunk_bytes,
+            coalesced_span_count: 2,
+            coalesced_span_bytes: 10 * chunk_bytes,
+            remaining_tail_bytes: 11 * chunk_bytes,
+            total_object_bytes: 12 * chunk_bytes,
+            expected_waves: 1,
+            rtt_ms: DEFAULT_PHYSICAL_READ_RTT_MS,
+            bandwidth_mib_per_s: DEFAULT_PHYSICAL_READ_BANDWIDTH_MIB_PER_S,
+            decrypt_mib_per_s: DEFAULT_PHYSICAL_READ_DECRYPT_MIB_PER_S,
+            max_coalesced_span_bytes: MAX_COALESCED_CIPHER_SPAN_BYTES,
+            max_full_object_read_bytes: DEFAULT_MAX_FULL_OBJECT_READ_BYTES,
+        };
+
+        let cases = [
+            (
+                "empty_missing_chunks_uses_ranges",
+                PhysicalReadInputs {
+                    missing_chunk_count: 0,
+                    missing_chunk_bytes: 0,
+                    coalesced_span_count: 0,
+                    coalesced_span_bytes: 0,
+                    remaining_tail_bytes: 0,
+                    ..base
+                },
+                PhysicalReadStrategy::Ranges,
+            ),
+            (
+                "tight_span_memory_forces_ranges",
+                PhysicalReadInputs {
+                    max_coalesced_span_bytes: chunk_bytes,
+                    ..base
+                },
+                PhysicalReadStrategy::Ranges,
+            ),
+            (
+                "sparse_narrow_ranges_stay_ranges",
+                PhysicalReadInputs {
+                    missing_chunk_count: 2,
+                    missing_chunk_bytes: 2 * chunk_bytes,
+                    coalesced_span_count: 2,
+                    coalesced_span_bytes: 2 * chunk_bytes,
+                    remaining_tail_bytes: 8 * chunk_bytes,
+                    ..base
+                },
+                PhysicalReadStrategy::Ranges,
+            ),
+            (
+                "medium_gap_runs_use_merged_spans",
+                PhysicalReadInputs {
+                    missing_chunk_count: 4,
+                    missing_chunk_bytes: 4 * chunk_bytes,
+                    coalesced_span_count: 2,
+                    coalesced_span_bytes: 4 * chunk_bytes,
+                    remaining_tail_bytes: 8 * chunk_bytes,
+                    ..base
+                },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+            (
+                "single_contiguous_span_avoids_blind_full_object",
+                PhysicalReadInputs {
+                    missing_chunk_count: 4,
+                    missing_chunk_bytes: 4 * chunk_bytes,
+                    coalesced_span_count: 1,
+                    coalesced_span_bytes: 4 * chunk_bytes,
+                    remaining_tail_bytes: 5 * chunk_bytes,
+                    expected_waves: 1,
+                    ..base
+                },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+            (
+                "dense_multi_span_promotes_to_full_object",
+                base,
+                PhysicalReadStrategy::FullObject,
+            ),
+            (
+                "batched_rounds_with_dense_tail_promotes_to_full_object",
+                PhysicalReadInputs {
+                    coalesced_span_count: 1,
+                    expected_waves: 2,
+                    remaining_tail_bytes: 10 * chunk_bytes,
+                    ..base
+                },
+                PhysicalReadStrategy::FullObject,
+            ),
+            (
+                "object_over_full_read_cap_falls_back_to_merged_spans",
+                PhysicalReadInputs {
+                    max_full_object_read_bytes: 11 * chunk_bytes,
+                    ..base
+                },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+            (
+                "tail_over_span_budget_falls_back_to_merged_spans",
+                PhysicalReadInputs {
+                    max_coalesced_span_bytes: 10 * chunk_bytes,
+                    ..base
+                },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+            (
+                "zero_rtt_avoids_full_object_promotion",
+                PhysicalReadInputs { rtt_ms: 0, ..base },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+            (
+                "slow_bandwidth_avoids_full_object_promotion",
+                PhysicalReadInputs {
+                    bandwidth_mib_per_s: 5,
+                    ..base
+                },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+            (
+                "zero_decrypt_rate_avoids_full_object_promotion",
+                PhysicalReadInputs {
+                    decrypt_mib_per_s: 0,
+                    ..base
+                },
+                PhysicalReadStrategy::MergedSpans,
+            ),
+        ];
+
+        for (name, inputs, expected) in cases {
+            assert_eq!(
+                plan_physical_read(inputs),
+                expected,
+                "unexpected strategy for case '{name}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_compares_all_physical_read_strategies_on_same_object() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([61; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys).with_dek_cache(8, Duration::from_secs(60));
+        let scoped = scoped_context("tenant", "index", "44444444-4444-4444-8444-444444444444");
+        let ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        // 12 incompressible 64 KiB chunks (~768 KiB) so every chunk boundary is deterministic.
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 11 + 2048, 8080);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(info.chunks.len(), 12);
+        let total_object_bytes = expected_encoded_object_bytes(&info).unwrap();
+        let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+        let target = VerifiedRangeTarget {
+            expected_bytes: total_object_bytes,
+            expected_header_sha256: Some(header_sha256),
+        };
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+
+        let chunk_slice = |idx: usize| -> Range<u64> {
+            let start = (idx * CHUNK_BYTES + 32) as u64;
+            start..(start + 256)
+        };
+        let chunk_cipher_sum = |indices: &[usize]| -> u64 {
+            indices
+                .iter()
+                .map(|&idx| u64::from(info.chunks[idx].ciphertext_bytes))
+                .sum()
+        };
+
+        // 1. Sparse workload (chunks 1 and 8): Adaptive selects Ranges.
+        let sparse_ranges = [chunk_slice(1), chunk_slice(8)];
+        let sparse_chunk1_start = chunk_cipher_range(&info, 1).unwrap().start;
+        let sparse_full_tail = total_object_bytes - sparse_chunk1_start;
+        let sparse_exact_chunks = chunk_cipher_sum(&[1, 8]);
+        for (policy, expected_segments, expected_chunk_bytes) in [
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
+                2,
+                sparse_exact_chunks,
+            ),
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::MergedSpans),
+                2,
+                sparse_exact_chunks,
+            ),
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::FullObject),
+                1,
+                sparse_full_tail,
+            ),
+            (PhysicalReadPolicy::Adaptive, 2, sparse_exact_chunks),
+        ] {
+            store.reset_counters();
+            let got = codec
+                .open_plaintext_ranges_with_policy(&ctx, &store, &path, &sparse_ranges, policy)
+                .await
+                .unwrap();
+            assert_eq!(got.len(), sparse_ranges.len());
+            for (slice, r) in got.iter().zip(&sparse_ranges) {
+                assert_eq!(slice.as_ref(), &payload[r.start as usize..r.end as usize]);
+            }
+            assert_eq!(store.get_opts_calls(), 1);
+            assert_eq!(store.get_ranges_calls(), 1);
+            assert_eq!(store.get_ranges_segments(), expected_segments);
+            assert_eq!(
+                store.bytes_read(),
+                HEADER_PREFIX_FAST_BYTES + expected_chunk_bytes
+            );
+        }
+
+        // 2. Medium-gap workload (chunks 1..=2 and chunks 6..=7): Adaptive selects MergedSpans.
+        let medium_ranges = [
+            chunk_slice(1),
+            chunk_slice(2),
+            chunk_slice(6),
+            chunk_slice(7),
+        ];
+        let medium_exact_chunks = chunk_cipher_sum(&[1, 2, 6, 7]);
+        for (policy, expected_segments, expected_chunk_bytes) in [
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
+                4,
+                medium_exact_chunks,
+            ),
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::MergedSpans),
+                2,
+                medium_exact_chunks,
+            ),
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::FullObject),
+                1,
+                sparse_full_tail,
+            ),
+            (PhysicalReadPolicy::Adaptive, 2, medium_exact_chunks),
+        ] {
+            store.reset_counters();
+            let got = codec
+                .open_plaintext_ranges_with_policy(&ctx, &store, &path, &medium_ranges, policy)
+                .await
+                .unwrap();
+            assert_eq!(got.len(), medium_ranges.len());
+            for (slice, r) in got.iter().zip(&medium_ranges) {
+                assert_eq!(slice.as_ref(), &payload[r.start as usize..r.end as usize]);
+            }
+            assert_eq!(store.get_ranges_calls(), 1);
+            assert_eq!(store.get_ranges_segments(), expected_segments);
+            assert_eq!(
+                store.bytes_read(),
+                HEADER_PREFIX_FAST_BYTES + expected_chunk_bytes
+            );
+        }
+
+        // 3. Dense multi-span workload (chunks 1..=5 and 7..=11, leaving only chunk 6 as gap):
+        //    Adaptive promotes to FullObject.
+        let dense_ranges: Vec<Range<u64>> = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+            .into_iter()
+            .map(chunk_slice)
+            .collect();
+        let dense_exact_chunks = chunk_cipher_sum(&[1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
+        for (policy, expected_segments, expected_chunk_bytes) in [
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
+                10,
+                dense_exact_chunks,
+            ),
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::MergedSpans),
+                2,
+                dense_exact_chunks,
+            ),
+            (
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::FullObject),
+                1,
+                sparse_full_tail,
+            ),
+            (PhysicalReadPolicy::Adaptive, 1, sparse_full_tail),
+        ] {
+            store.reset_counters();
+            let got = codec
+                .open_plaintext_ranges_with_policy(&ctx, &store, &path, &dense_ranges, policy)
+                .await
+                .unwrap();
+            assert_eq!(got.len(), dense_ranges.len());
+            for (slice, r) in got.iter().zip(&dense_ranges) {
+                assert_eq!(slice.as_ref(), &payload[r.start as usize..r.end as usize]);
+            }
+            assert_eq!(store.get_ranges_calls(), 1);
+            assert_eq!(store.get_ranges_segments(), expected_segments);
+            assert_eq!(
+                store.bytes_read(),
+                HEADER_PREFIX_FAST_BYTES + expected_chunk_bytes
+            );
+        }
+
+        // 4. Verified range reads preserve prefetched chunk 0 on cold cache and skip header GETs on warm cache.
+        let verified_dense: Vec<Range<usize>> = std::iter::once(0..128)
+            .chain(
+                [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+                    .into_iter()
+                    .map(|idx| (idx * CHUNK_BYTES + 16)..(idx * CHUNK_BYTES + 144)),
+            )
+            .collect();
+        for (cold_cache, policy, expected_get_opts, expected_segments, expected_bytes) in [
+            (
+                true,
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::FullObject),
+                1,
+                1,
+                HEADER_PLUS_CHUNK0_PREFETCH_BYTES + sparse_full_tail,
+            ),
+            (
+                false,
+                PhysicalReadPolicy::Adaptive,
+                0,
+                1,
+                u64::from(info.chunks[0].ciphertext_bytes)
+                    + chunk_cipher_range(&info, 11).unwrap().end
+                    - chunk_cipher_range(&info, 0).unwrap().start
+                    - u64::from(info.chunks[0].ciphertext_bytes),
+            ),
+            (
+                false,
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
+                0,
+                11,
+                u64::from(info.chunks[0].ciphertext_bytes) + dense_exact_chunks,
+            ),
+        ] {
+            if cold_cache {
+                codec.evict_tenant("tenant");
+            }
+            store.reset_counters();
+            let got = codec
+                .open_plaintext_ranges_verified_with_policy(
+                    &scoped,
+                    &store,
+                    &path,
+                    &target,
+                    &verified_dense,
+                    policy,
+                )
+                .await
+                .unwrap();
+            assert_eq!(got.len(), verified_dense.len());
+            for (slice, r) in got.iter().zip(&verified_dense) {
+                assert_eq!(slice.as_ref(), &payload[r.clone()]);
+            }
+            assert_eq!(store.get_opts_calls(), expected_get_opts);
+            assert_eq!(store.get_ranges_calls(), 1);
+            assert_eq!(store.get_ranges_segments(), expected_segments);
+            assert_eq!(store.bytes_read(), expected_bytes);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum AdversarialRangeMode {
+        TruncatedRange,
+        WrongRangeCount,
+    }
+
+    #[derive(Debug)]
+    struct AdversarialRangeStore {
+        inner: ::object_store::memory::InMemory,
+        mode: std::sync::atomic::AtomicU8,
+    }
+
+    impl AdversarialRangeStore {
+        fn new(mode: AdversarialRangeMode) -> Self {
+            let raw = match mode {
+                AdversarialRangeMode::TruncatedRange => 1,
+                AdversarialRangeMode::WrongRangeCount => 2,
+            };
+            Self {
+                inner: ::object_store::memory::InMemory::new(),
+                mode: std::sync::atomic::AtomicU8::new(raw),
+            }
+        }
+    }
+
+    impl std::fmt::Display for AdversarialRangeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("AdversarialRangeStore")
+        }
+    }
+
+    #[async_trait]
+    impl ::object_store::ObjectStore for AdversarialRangeStore {
+        async fn put_opts(
+            &self,
+            location: &::object_store::path::Path,
+            payload: ::object_store::PutPayload,
+            opts: ::object_store::PutOptions,
+        ) -> ::object_store::Result<::object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &::object_store::path::Path,
+            opts: ::object_store::PutMultipartOptions,
+        ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &::object_store::path::Path,
+            options: ::object_store::GetOptions,
+        ) -> ::object_store::Result<::object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &::object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> ::object_store::Result<Vec<Bytes>> {
+            let mut slices = self.inner.get_ranges(location, ranges).await?;
+            match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                1 => {
+                    if let Some(first) = slices.first_mut()
+                        && !first.is_empty()
+                    {
+                        *first = first.slice(..first.len() - 1);
+                    }
+                }
+                2 => {
+                    slices.pop();
+                }
+                _ => {}
+            }
+            Ok(slices)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> ::object_store::Result<::object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &::object_store::path::Path,
+            to: &::object_store::path::Path,
+            opts: ::object_store::CopyOptions,
+        ) -> ::object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_all_strategies_fail_closed_on_corruption_and_truncation() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([67; 32])).unwrap(),
+        );
+        let scoped = scoped_context("tenant", "index", "55555555-5555-4555-8555-555555555555");
+        let ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 5 + 512, 9090);
+        let codec = EnvelopeCodec::new(keys);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let total_bytes = expected_encoded_object_bytes(&info).unwrap();
+        let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+        let mut wrong_sha = header_sha256;
+        wrong_sha[0] ^= 0xff;
+
+        let ranges = [
+            (CHUNK_BYTES + 16)..(CHUNK_BYTES + 144),
+            (CHUNK_BYTES * 2 + 16)..(CHUNK_BYTES * 2 + 144),
+            (CHUNK_BYTES * 4 + 16)..(CHUNK_BYTES * 4 + 144),
+        ];
+        let u64_ranges: Vec<Range<u64>> = ranges
+            .iter()
+            .map(|r| (r.start as u64)..(r.end as u64))
+            .collect();
+
+        // 1. Corrupt byte inside requested chunk 4 fails authentication under all 3 strategies.
+        let mut tampered = encoded.to_vec();
+        let chunk4_mid = info.header_bytes as usize + info.chunks[4].offset as usize + 64;
+        tampered[chunk4_mid] ^= 0x40;
+        let corrupt_store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        corrupt_store
+            .put(&path, Bytes::from(tampered).into())
+            .await
+            .unwrap();
+
+        // 2. Wrong header SHA-256 fails closed before chunk fetches under all 3 strategies.
+        let valid_store = CountingObjectStore::new();
+        valid_store
+            .put(&path, encoded.clone().into())
+            .await
+            .unwrap();
+        let bad_sha_target = VerifiedRangeTarget {
+            expected_bytes: total_bytes,
+            expected_header_sha256: Some(wrong_sha),
+        };
+
+        // 3. Adversarial object store truncation / wrong range count fail closed under all 3 strategies.
+        let truncated_store = AdversarialRangeStore::new(AdversarialRangeMode::TruncatedRange);
+        truncated_store
+            .put(&path, encoded.clone().into())
+            .await
+            .unwrap();
+        let wrong_count_store = AdversarialRangeStore::new(AdversarialRangeMode::WrongRangeCount);
+        wrong_count_store.put(&path, encoded.into()).await.unwrap();
+
+        for strategy in [
+            PhysicalReadStrategy::Ranges,
+            PhysicalReadStrategy::MergedSpans,
+            PhysicalReadStrategy::FullObject,
+        ] {
+            let policy = PhysicalReadPolicy::Force(strategy);
+
+            let corrupt_err = codec
+                .open_plaintext_ranges_with_policy(&ctx, &corrupt_store, &path, &u64_ranges, policy)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(corrupt_err, Error::Corrupt(ref msg) if msg == "encrypted chunk authentication"),
+                "strategy {strategy:?} failed with unexpected error: {corrupt_err:?}"
+            );
+
+            valid_store.reset_counters();
+            let sha_err = codec
+                .open_plaintext_ranges_verified_with_policy(
+                    &scoped,
+                    &valid_store,
+                    &path,
+                    &bad_sha_target,
+                    &ranges,
+                    policy,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(sha_err, Error::Corrupt(ref msg) if msg == "encrypted envelope header sha256 mismatch"),
+                "strategy {strategy:?} sha mismatch unexpected: {sha_err:?}"
+            );
+            assert_eq!(valid_store.get_ranges_calls(), 0);
+
+            let trunc_err = codec
+                .open_plaintext_ranges_with_policy(
+                    &ctx,
+                    &truncated_store,
+                    &path,
+                    &u64_ranges,
+                    policy,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(trunc_err, Error::Corrupt(ref msg) if msg == "object store range length mismatch"),
+                "strategy {strategy:?} truncated span unexpected: {trunc_err:?}"
+            );
+
+            let count_err = codec
+                .open_plaintext_ranges_with_policy(
+                    &ctx,
+                    &wrong_count_store,
+                    &path,
+                    &u64_ranges,
+                    policy,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(count_err, Error::Corrupt(ref msg) if msg == "object store range count mismatch"),
+                "strategy {strategy:?} range count unexpected: {count_err:?}"
+            );
+        }
     }
 }

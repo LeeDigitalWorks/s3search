@@ -1056,4 +1056,128 @@ mod strong_read_coalescing_tests {
         }
         assert_eq!(logged, vec![1, 2, 3, 4, 5, 256, 512]);
     }
+
+    #[tokio::test]
+    async fn planner_observes_decision_reason_and_zero_page_packed_end_to_end() {
+        use crate::{
+            metadata::memory::MemoryMetadata,
+            metrics::{FilteredQueryReport, Metrics},
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+        use s3v_query::snapshot::{QueryRouteChoiceReason, QueryRouteDecision};
+        use std::sync::Mutex;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metrics = Arc::new(Metrics::default());
+        let reports = Arc::new(Mutex::new(Vec::<FilteredQueryReport>::new()));
+        let captured = reports.clone();
+        metrics.set_filtered_query_observer(Some(Arc::new(move |report| {
+            captured.lock().unwrap().push(report);
+        })));
+
+        let id = IndexId {
+            tenant: "secret-tenant-e2e".into(),
+            index: "secret-idx-e2e".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let engine = Engine::with_metrics(metadata, blobs, metrics.clone())
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache(1024 * 1024)
+            .with_centroid_probes(4)
+            .with_filtered_query_route(FilteredQueryRoute::Planner);
+        engine
+            .create_index(
+                &principal,
+                &id,
+                &IndexSchema {
+                    version: FORMAT_VERSION,
+                    dimension: 2,
+                    metric: Metric::Euclidean,
+                },
+            )
+            .await
+            .unwrap();
+        let writer = engine.claim_writer(&principal, &id, "w").await.unwrap();
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "seed-1",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "k1".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::from([("env".into(), "prod".into())]),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let filter = Filter::Eq {
+            field: "env".into(),
+            value: "secret-val-e2e".into(),
+        };
+
+        // Before checkpoint: manifest missing -> FallbackSafe + MissingStatsFallback.
+        let (res, _) = engine
+            .query_vector_documents(
+                &principal,
+                &id,
+                &[1.0, 0.0],
+                1,
+                Some(&filter),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+        assert!(res.hits.is_empty());
+
+        // After checkpoint: zero-page packed match -> PackedExact + PackedZeroPages.
+        engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+        let (res, _) = engine
+            .query_vector_documents(
+                &principal,
+                &id,
+                &[1.0, 0.0],
+                1,
+                Some(&filter),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+        assert!(res.hits.is_empty());
+
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].decision, Some(QueryRouteDecision::FallbackSafe));
+        assert_eq!(
+            reports[0].reason,
+            Some(QueryRouteChoiceReason::MissingStatsFallback)
+        );
+        assert_eq!(reports[1].decision, Some(QueryRouteDecision::PackedExact));
+        assert_eq!(
+            reports[1].reason,
+            Some(QueryRouteChoiceReason::PackedZeroPages)
+        );
+        assert_eq!(reports[1].packed_estimate.unwrap().pages, 0);
+
+        let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(text.contains(
+            r#"s3search_filtered_query_planner_decisions_total{decision="fallback_safe",reason="missing_stats_fallback"} 1"#
+        ));
+        assert!(text.contains(
+            r#"s3search_filtered_query_planner_decisions_total{decision="packed_exact",reason="packed_zero_pages"} 1"#
+        ));
+        assert!(!text.contains("secret-tenant-e2e"));
+        assert!(!text.contains("secret-idx-e2e"));
+        assert!(!text.contains("secret-val-e2e"));
+    }
 }

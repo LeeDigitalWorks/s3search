@@ -1,11 +1,66 @@
 use super::{
-    CheckpointKey, ProtectedCheckpointView, ProtectedView, SnapshotCache, SnapshotReadRef,
+    CheckpointKey, CheckpointPageKey, ProtectedCheckpointView, ProtectedView, SnapshotCache,
+    SnapshotReadRef,
 };
 use crate::{CentroidQuery, Result};
 use s3v_filter::Filter;
 use s3v_index::{centroid_blocks::Cluster, coordinates, squared_distance};
 use s3v_proto::{IndexId, MAX_BATCH_BYTES, Snapshot};
 use serde::Serialize;
+
+const PACKED_SMALL_ELIGIBLE_ROWS_THRESHOLD: u64 = 256;
+const PACKED_SMALL_SCORE_WORK_LIMIT: u64 = 1_048_576;
+const PACKED_RESIDENT_SCORE_WORK_LIMIT: u64 = 4_194_304;
+const HIERARCHICAL_RESIDENT_PACKED_PAGE_LIMIT: usize = 4;
+const HIERARCHICAL_RESIDENT_PACKED_ROWS_LIMIT: u64 = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryRouteDecision {
+    PackedExact,
+    FilteredAnn,
+    UnfilteredAnn,
+    FallbackSafe,
+}
+
+impl QueryRouteDecision {
+    pub const LABELS: [&'static str; 4] = [
+        "packed_exact",
+        "filtered_ann",
+        "unfiltered_ann",
+        "fallback_safe",
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        Self::LABELS[self as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryRouteChoiceReason {
+    Unfiltered,
+    PackedZeroPages,
+    PackedResidentExact,
+    PackedCheaperThanAnn,
+    AnnResidentOrCheaper,
+    MissingStatsFallback,
+}
+
+impl QueryRouteChoiceReason {
+    pub const LABELS: [&'static str; 6] = [
+        "unfiltered",
+        "packed_zero_pages",
+        "packed_resident_exact",
+        "packed_cheaper_than_ann",
+        "ann_resident_or_cheaper",
+        "missing_stats_fallback",
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        Self::LABELS[self as usize]
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct QueryRouteEstimate {
@@ -17,6 +72,12 @@ pub struct QueryRouteEstimate {
     /// Cold reads for the estimated data pages and WAL, after opening the directory.
     pub object_gets: usize,
     pub object_bytes: u64,
+    /// How many of `pages` are currently resident in the snapshot cache.
+    pub resident_pages: usize,
+    /// Estimated un-cached object GETs (`pages - resident_pages + wal_gets`).
+    pub cold_gets: usize,
+    /// Estimated scoring work (`eligible_rows_upper_bound * dimension`).
+    pub estimated_score_work: u64,
 }
 
 #[derive(Serialize)]
@@ -24,6 +85,8 @@ pub struct FilteredQueryPlan<'query> {
     pub packed: Option<QueryRouteEstimate>,
     /// Initial ANN probe window. Empty-group replacement and underfill can add work.
     pub ann: Option<QueryRouteEstimate>,
+    pub decision: QueryRouteDecision,
+    pub reason: QueryRouteChoiceReason,
     #[serde(skip)]
     view: Option<(CheckpointKey, ProtectedView)>,
     #[serde(skip)]
@@ -33,14 +96,24 @@ pub struct FilteredQueryPlan<'query> {
 }
 
 impl FilteredQueryPlan<'_> {
-    /// Prefer packed when its cost dominates the initial ANN window or a
-    /// proven lower bound on every possible initial window.
+    pub fn decision(&self) -> QueryRouteDecision {
+        self.decision
+    }
+
+    pub fn reason(&self) -> QueryRouteChoiceReason {
+        self.reason
+    }
+
+    /// Prefer packed when the planner selected `PackedExact`, proved packed
+    /// cheaper without ranking, or on fallback when `cheaper_packed` holds.
     pub fn prefer_packed(&self) -> bool {
-        self.chosen_without_ranking
-            || self
-                .packed
-                .zip(self.ann)
-                .is_some_and(|(packed, ann)| cheaper_packed(packed, ann.pages, ann.bytes))
+        matches!(self.decision, QueryRouteDecision::PackedExact)
+            || self.chosen_without_ranking
+            || (matches!(self.decision, QueryRouteDecision::FallbackSafe)
+                && self
+                    .packed
+                    .zip(self.ann)
+                    .is_some_and(|(packed, ann)| cheaper_packed(packed, ann.pages, ann.bytes)))
     }
 
     pub(super) fn view(&self, key: &CheckpointKey) -> Option<&ProtectedView> {
@@ -135,6 +208,190 @@ pub(super) fn clamp_probes(directory: &dyn ProtectedCheckpointView, probes: usiz
     })
 }
 
+fn count_resident_all_packed_pages(
+    cache: &SnapshotCache,
+    key: &CheckpointKey,
+    directory: &dyn ProtectedCheckpointView,
+) -> usize {
+    if cache.packed_pages.len() == 0 {
+        return 0;
+    }
+    (0..directory.page_count())
+        .filter(|&ordinal| {
+            let page = directory.page_identity(ordinal);
+            cache.packed_pages.peek(&CheckpointPageKey {
+                checkpoint: key.clone(),
+                object: page.object.clone(),
+            })
+        })
+        .count()
+}
+
+fn count_resident_ann_pages<'a>(
+    cache: &SnapshotCache,
+    key: &CheckpointKey,
+    compact: bool,
+    clusters: impl IntoIterator<Item = &'a Cluster>,
+) -> usize {
+    let target = if compact {
+        &cache.compact_candidates
+    } else {
+        // Non-compact postings are cached in `centroid_pages`.
+        return if cache.centroid_pages.len() == 0 {
+            0
+        } else {
+            clusters
+                .into_iter()
+                .flat_map(|cluster| &cluster.pages)
+                .filter(|object| {
+                    cache.centroid_pages.peek(&CheckpointPageKey {
+                        checkpoint: key.clone(),
+                        object: (*object).clone(),
+                    })
+                })
+                .count()
+        };
+    };
+    if target.len() == 0 {
+        return 0;
+    }
+    clusters
+        .into_iter()
+        .flat_map(|cluster| &cluster.pages)
+        .filter(|object| {
+            target.peek(&CheckpointPageKey {
+                checkpoint: key.clone(),
+                object: (*object).clone(),
+            })
+        })
+        .count()
+}
+
+fn decide_packed_vs_ann(
+    packed: QueryRouteEstimate,
+    ann: QueryRouteEstimate,
+) -> (QueryRouteDecision, QueryRouteChoiceReason) {
+    if packed.pages == 0 {
+        return (
+            QueryRouteDecision::PackedExact,
+            QueryRouteChoiceReason::PackedZeroPages,
+        );
+    }
+    let packed_pages_resident = packed.resident_pages == packed.pages;
+    if packed.cold_gets == 0 {
+        if (ann.cold_gets > 0 && packed.estimated_score_work <= PACKED_RESIDENT_SCORE_WORK_LIMIT)
+            || cheaper_packed(packed, ann.pages, ann.bytes)
+            || (packed.eligible_rows_upper_bound <= PACKED_SMALL_ELIGIBLE_ROWS_THRESHOLD
+                && packed.estimated_score_work <= PACKED_SMALL_SCORE_WORK_LIMIT
+                && packed.pages <= ann.pages)
+        {
+            return (
+                QueryRouteDecision::PackedExact,
+                QueryRouteChoiceReason::PackedResidentExact,
+            );
+        }
+        return (
+            QueryRouteDecision::FilteredAnn,
+            QueryRouteChoiceReason::AnnResidentOrCheaper,
+        );
+    }
+    if packed.cold_gets <= ann.cold_gets {
+        if packed_pages_resident
+            && packed.cold_gets < ann.cold_gets
+            && packed.estimated_score_work <= PACKED_RESIDENT_SCORE_WORK_LIMIT
+        {
+            return (
+                QueryRouteDecision::PackedExact,
+                QueryRouteChoiceReason::PackedResidentExact,
+            );
+        }
+        if cheaper_packed(packed, ann.pages, ann.bytes)
+            || (packed.cold_gets < ann.cold_gets
+                && packed.pages <= ann.pages
+                && packed.estimated_score_work <= PACKED_RESIDENT_SCORE_WORK_LIMIT)
+            || (packed.eligible_rows_upper_bound <= PACKED_SMALL_ELIGIBLE_ROWS_THRESHOLD
+                && packed.estimated_score_work <= PACKED_SMALL_SCORE_WORK_LIMIT)
+        {
+            return (
+                QueryRouteDecision::PackedExact,
+                QueryRouteChoiceReason::PackedCheaperThanAnn,
+            );
+        }
+    }
+    (
+        QueryRouteDecision::FilteredAnn,
+        QueryRouteChoiceReason::AnnResidentOrCheaper,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_hierarchical_ann_estimate(
+    directory: &dyn ProtectedCheckpointView,
+    cache: &SnapshotCache,
+    key: &CheckpointKey,
+    metric: s3v_proto::Metric,
+    request: CentroidQuery<'_>,
+    filter: &Filter,
+    l0_centers: &[Vec<f64>],
+    estimate_ann: impl Fn(
+        &dyn ProtectedCheckpointView,
+        usize,
+        u64,
+        Option<u64>,
+        usize,
+    ) -> QueryRouteEstimate,
+) -> Option<QueryRouteEstimate> {
+    if l0_centers.is_empty() || request.probes == 0 {
+        return None;
+    }
+    let initial_l0 = super::hierarchical_search::active_l0_probes(None).min(l0_centers.len());
+    let l0_order = directory
+        .hierarchical_l0_centers_f32()
+        .and_then(|flat| flat.rank(metric, request.vector, l0_centers.len()))
+        .unwrap_or_else(|| {
+            s3v_index::rank_centers(metric, l0_centers, request.vector, l0_centers.len())
+        });
+    let initial_l0 = initial_l0.min(l0_order.len());
+    if initial_l0 == 0 {
+        return None;
+    }
+    let mut partitions = Vec::with_capacity(initial_l0);
+    for &l0 in &l0_order[..initial_l0] {
+        partitions.push(cache.cached_hierarchical_l1_partition(key, l0)?);
+    }
+    let is_compact = directory.compact_encoding().is_some()
+        || partitions
+            .iter()
+            .any(|partition| partition.compact_encoding.is_some());
+    let mut eligible: Vec<&Cluster> = partitions
+        .iter()
+        .flat_map(|partition| &partition.clusters)
+        .filter(|cluster| cluster.may_match(filter))
+        .collect();
+    rank_postings(metric, request.vector, &mut eligible, |cluster| {
+        &cluster.center
+    });
+    let probe_limit = request
+        .probes
+        .min(s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES);
+    let selected = &eligible[..eligible.len().min(probe_limit)];
+    let hinted_rows = clusters_eligible_rows_upper_bound(selected.iter().copied(), filter);
+    let (pages, bytes) = selected
+        .iter()
+        .flat_map(|cluster| &cluster.pages)
+        .fold((0_usize, 0_u64), |(pages, bytes), page| {
+            (pages + 1, bytes.saturating_add(page.bytes))
+        });
+    let resident_pages = count_resident_ann_pages(cache, key, is_compact, selected.iter().copied());
+    Some(estimate_ann(
+        directory,
+        pages,
+        bytes,
+        hinted_rows,
+        resident_pages,
+    ))
+}
+
 /// Inspect only the already bounded, authenticated metadata associated with
 /// the caller's pinned cut. Keep the open directory for the selected reader.
 pub async fn plan_filtered_query<'query>(
@@ -145,14 +402,27 @@ pub async fn plan_filtered_query<'query>(
     request: CentroidQuery<'query>,
 ) -> Result<FilteredQueryPlan<'query>> {
     crate::validate_snapshot_membership(snapshot)?;
+    let Some(filter) = request.filter else {
+        return Ok(FilteredQueryPlan {
+            packed: None,
+            ann: None,
+            decision: QueryRouteDecision::UnfilteredAnn,
+            reason: QueryRouteChoiceReason::Unfiltered,
+            view: None,
+            chosen_without_ranking: false,
+            ranking: None,
+        });
+    };
     let mut plan = FilteredQueryPlan {
         packed: None,
         ann: None,
+        decision: QueryRouteDecision::FallbackSafe,
+        reason: QueryRouteChoiceReason::MissingStatsFallback,
         view: None,
         chosen_without_ranking: false,
         ranking: None,
     };
-    let (Some(manifest), Some(filter)) = (&snapshot.manifest, request.filter) else {
+    let Some(manifest) = &snapshot.manifest else {
         return Ok(plan);
     };
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
@@ -183,64 +453,91 @@ pub async fn plan_filtered_query<'query>(
         wal_bytes = wal_bytes.saturating_add(wal.object.bytes);
     }
     let wal_rows = snapshot.cursor.saturating_sub(manifest.indexed_through);
+    let dim = snapshot.schema.dimension as u64;
     // A frame must contain all its float32 values, even if its header is
     // ignored. The resulting row count deliberately overestimates eligibility.
-    let minimum_row_bytes = (snapshot.schema.dimension as u64)
-        .saturating_mul(size_of::<f32>() as u64)
-        .max(1);
-    let estimate = |pages: usize, bytes: u64, row_bytes: u64| QueryRouteEstimate {
-        eligible_rows_upper_bound: (row_bytes / minimum_row_bytes)
+    let minimum_row_bytes = dim.saturating_mul(size_of::<f32>() as u64).max(1);
+    let estimate = |pages: usize, bytes: u64, row_bytes: u64, resident_pages: usize| {
+        let resident_pages = resident_pages.min(pages);
+        let eligible_rows_upper_bound = (row_bytes / minimum_row_bytes)
             .saturating_add(wal_rows)
-            .min(snapshot.cursor),
-        pages,
-        bytes,
-        object_gets: pages + wal_gets,
-        object_bytes: bytes.saturating_add(wal_bytes),
+            .min(snapshot.cursor);
+        QueryRouteEstimate {
+            eligible_rows_upper_bound,
+            pages,
+            bytes,
+            object_gets: pages + wal_gets,
+            object_bytes: bytes.saturating_add(wal_bytes),
+            resident_pages,
+            cold_gets: pages
+                .saturating_sub(resident_pages)
+                .saturating_add(wal_gets),
+            estimated_score_work: eligible_rows_upper_bound.saturating_mul(dim),
+        }
     };
     let estimate_ann = |directory: &dyn ProtectedCheckpointView,
                         pages: usize,
                         bytes: u64,
-                        hinted_rows: Option<u64>| {
+                        hinted_rows: Option<u64>,
+                        resident_pages: usize| {
         // Stored posting bytes may be compressed. Bound plaintext using the
         // decoder's per-page limit and the reader's aggregate byte limit.
         let plaintext = (pages as u64)
             .saturating_mul(MAX_BATCH_BYTES as u64)
             .min(directory.full_precision_posting_byte_limit());
-        let mut route = estimate(pages, bytes, plaintext);
+        let mut route = estimate(pages, bytes, plaintext, resident_pages);
         if let Some(rows) = hinted_rows {
             route.eligible_rows_upper_bound = route
                 .eligible_rows_upper_bound
                 .min(rows.saturating_add(wal_rows))
                 .min(snapshot.cursor);
+            route.estimated_score_work = route.eligible_rows_upper_bound.saturating_mul(dim);
         }
         route
     };
     if directory.packed() {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
+        let check_packed_cache = cache.packed_pages.len() > 0;
         let packed = if compiled.is_always_true() {
-            directory.packed_totals().or_else(|| {
-                (0..directory.page_count()).try_fold(
-                    (0, 0_u64, 0_u64),
-                    |(pages, bytes, plaintext), ordinal| {
-                        let page = directory.page_identity(ordinal);
-                        page.summary?;
-                        Some((
-                            pages + 1,
-                            bytes.saturating_add(page.object.bytes),
-                            plaintext.saturating_add(page.bytes),
-                        ))
-                    },
-                )
-            })
+            directory
+                .packed_totals()
+                .map(|(pages, bytes, plaintext)| {
+                    (
+                        pages,
+                        bytes,
+                        plaintext,
+                        count_resident_all_packed_pages(cache, &key, directory.as_ref()),
+                    )
+                })
+                .or_else(|| {
+                    (0..directory.page_count()).try_fold(
+                        (0_usize, 0_u64, 0_u64, 0_usize),
+                        |(pages, bytes, plaintext, resident), ordinal| {
+                            let page = directory.page_identity(ordinal);
+                            page.summary?;
+                            let hit = check_packed_cache
+                                && cache.packed_pages.peek(&CheckpointPageKey {
+                                    checkpoint: key.clone(),
+                                    object: page.object.clone(),
+                                });
+                            Some((
+                                pages + 1,
+                                bytes.saturating_add(page.object.bytes),
+                                plaintext.saturating_add(page.bytes),
+                                resident + usize::from(hit),
+                            ))
+                        },
+                    )
+                })
         } else if directory
             .aggregate_page_filter()
             .is_some_and(|agg| !compiled.may_match(agg))
         {
-            Some((0, 0_u64, 0_u64))
+            Some((0, 0_u64, 0_u64, 0_usize))
         } else {
             (0..directory.page_count()).try_fold(
-                (0, 0_u64, 0_u64),
-                |(pages, bytes, plaintext), ordinal| {
+                (0_usize, 0_u64, 0_u64, 0_usize),
+                |(pages, bytes, plaintext, resident), ordinal| {
                     let page = directory.page_identity(ordinal);
                     let may_match = if let Some(bits) = directory.page_filter_bits(ordinal) {
                         compiled.may_match(bits)
@@ -249,18 +546,32 @@ pub async fn plan_filtered_query<'query>(
                         directory.page_may_match(ordinal, filter)
                     };
                     if may_match {
+                        let hit = check_packed_cache
+                            && cache.packed_pages.peek(&CheckpointPageKey {
+                                checkpoint: key.clone(),
+                                object: page.object.clone(),
+                            });
                         Some((
                             pages + 1,
                             bytes.saturating_add(page.object.bytes),
                             plaintext.saturating_add(page.bytes),
+                            resident + usize::from(hit),
                         ))
                     } else {
-                        Some((pages, bytes, plaintext))
+                        Some((pages, bytes, plaintext, resident))
                     }
                 },
             )
         };
-        plan.packed = packed.map(|(pages, bytes, plaintext)| estimate(pages, bytes, plaintext));
+        plan.packed = packed
+            .map(|(pages, bytes, plaintext, resident)| estimate(pages, bytes, plaintext, resident));
+    }
+    if plan.packed.is_some_and(|packed| packed.pages == 0) {
+        plan.decision = QueryRouteDecision::PackedExact;
+        plan.reason = QueryRouteChoiceReason::PackedZeroPages;
+        plan.chosen_without_ranking = true;
+        plan.view = Some((key, directory));
+        return Ok(plan);
     }
     if request.probes > 0
         && directory.scaled_flat()
@@ -269,19 +580,38 @@ pub async fn plan_filtered_query<'query>(
     {
         let probes = clamp_probes(directory.as_ref(), request.probes);
         let (groups, pages, bytes) = initial_postings_lower_bound(clusters, filter, probes);
-        if cheaper_packed(packed, pages, bytes) {
+        if groups <= probes {
             // When the window contains every eligible group, the bound is its
             // exact footprint even though no distance ranking was needed.
-            let hinted_rows = (groups <= probes)
-                .then(|| {
-                    clusters_eligible_rows_upper_bound(
-                        clusters.iter().filter(|cluster| cluster.may_match(filter)),
-                        filter,
-                    )
-                })
-                .flatten();
-            plan.ann = (groups <= probes)
-                .then(|| estimate_ann(directory.as_ref(), pages, bytes, hinted_rows));
+            let hinted_rows = clusters_eligible_rows_upper_bound(
+                clusters.iter().filter(|cluster| cluster.may_match(filter)),
+                filter,
+            );
+            let resident = count_resident_ann_pages(
+                cache,
+                &key,
+                directory.compact_encoding().is_some(),
+                clusters.iter().filter(|cluster| cluster.may_match(filter)),
+            );
+            let ann = estimate_ann(directory.as_ref(), pages, bytes, hinted_rows, resident);
+            let (decision, reason) = decide_packed_vs_ann(packed, ann);
+            if decision == QueryRouteDecision::PackedExact {
+                plan.ann = Some(ann);
+                plan.decision = decision;
+                plan.reason = reason;
+                plan.chosen_without_ranking = true;
+                plan.view = Some((key, directory));
+                return Ok(plan);
+            }
+        } else if cheaper_packed(packed, pages, bytes)
+            && (packed.cold_gets <= wal_gets || cache.centroid_pages.budget == 0)
+        {
+            plan.decision = QueryRouteDecision::PackedExact;
+            plan.reason = if packed.cold_gets == 0 {
+                QueryRouteChoiceReason::PackedResidentExact
+            } else {
+                QueryRouteChoiceReason::PackedCheaperThanAnn
+            };
             plan.chosen_without_ranking = true;
             plan.view = Some((key, directory));
             return Ok(plan);
@@ -292,9 +622,17 @@ pub async fn plan_filtered_query<'query>(
     {
         let l0_centers = directory.hierarchical_l0_centers();
         let l0_count = l0_centers.map_or_else(|| directory.hierarchical_l0_count(), |c| c.len());
-        if (l0_centers.is_some() || l0_count > 0)
-            && (packed.pages == 0 || (packed.pages <= 2 && l0_count > packed.pages))
-        {
+        let small_vs_l0 = packed.pages <= 2 && l0_count > packed.pages;
+        let resident_small_packed = packed.cold_gets == 0
+            && packed.pages <= HIERARCHICAL_RESIDENT_PACKED_PAGE_LIMIT
+            && packed.eligible_rows_upper_bound <= HIERARCHICAL_RESIDENT_PACKED_ROWS_LIMIT;
+        if (l0_centers.is_some() || l0_count > 0) && (small_vs_l0 || resident_small_packed) {
+            plan.decision = QueryRouteDecision::PackedExact;
+            plan.reason = if packed.cold_gets == 0 {
+                QueryRouteChoiceReason::PackedResidentExact
+            } else {
+                QueryRouteChoiceReason::PackedCheaperThanAnn
+            };
             plan.chosen_without_ranking = true;
             plan.view = Some((key, directory));
             return Ok(plan);
@@ -331,11 +669,44 @@ pub async fn plan_filtered_query<'query>(
             .fold((0, 0_u64), |(pages, bytes), page| {
                 (pages + 1, bytes.saturating_add(page.bytes))
             });
-        plan.ann = Some(estimate_ann(directory.as_ref(), pages, bytes, hinted_rows));
+        let resident = count_resident_ann_pages(
+            cache,
+            &key,
+            false,
+            ranked.iter().take(probe_limit).map(|&(_, cluster)| cluster),
+        );
+        plan.ann = Some(estimate_ann(
+            directory.as_ref(),
+            pages,
+            bytes,
+            hinted_rows,
+            resident,
+        ));
         plan.ranking = Some((
             request,
             ranked.into_iter().map(|(ordinal, _)| ordinal).collect(),
         ));
+    } else if request.probes > 0
+        && let Some(l0_centers) = directory.hierarchical_l0_centers()
+    {
+        plan.ann = cached_hierarchical_ann_estimate(
+            directory.as_ref(),
+            cache,
+            &key,
+            snapshot.schema.metric,
+            request,
+            filter,
+            l0_centers,
+            estimate_ann,
+        );
+    }
+    if let (Some(packed), Some(ann)) = (plan.packed, plan.ann) {
+        let (decision, reason) = decide_packed_vs_ann(packed, ann);
+        plan.decision = decision;
+        plan.reason = reason;
+    } else {
+        plan.decision = QueryRouteDecision::FallbackSafe;
+        plan.reason = QueryRouteChoiceReason::MissingStatsFallback;
     }
     plan.view = Some((key, directory.clone()));
     Ok(plan)
@@ -343,8 +714,10 @@ pub async fn plan_filtered_query<'query>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::SnapshotRead;
     use super::*;
     use s3v_proto::ObjectRef;
+    use std::sync::Arc;
 
     #[test]
     fn posting_distance_ties_keep_directory_order() {
@@ -442,6 +815,9 @@ mod tests {
             bytes,
             object_gets: pages + 1,
             object_bytes: bytes + 100,
+            resident_pages: 0,
+            cold_gets: pages + 1,
+            estimated_score_work: 20,
         };
         let ann = Some(estimate(4, 1200));
         for (packed, ann, prefer_packed) in [
@@ -458,6 +834,8 @@ mod tests {
                 FilteredQueryPlan {
                     packed,
                     ann,
+                    decision: QueryRouteDecision::FallbackSafe,
+                    reason: QueryRouteChoiceReason::MissingStatsFallback,
                     view: None,
                     chosen_without_ranking: false,
                     ranking: None,
@@ -875,5 +1253,678 @@ mod tests {
                 "case {name}"
             );
         }
+    }
+
+    struct PlannerNoopRead;
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for PlannerNoopRead {
+        async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+            Err(crate::QueryError::Dependency(format!(
+                "unexpected read for {}",
+                reference.key
+            )))
+        }
+    }
+
+    struct PlannerMockCandidateBatch;
+
+    impl super::super::ProtectedCandidateBatch for PlannerMockCandidateBatch {
+        fn frames(&self, _: usize) -> Result<Vec<(usize, super::super::CandidateFrame<'_>)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct PlannerMockView {
+        packed: bool,
+        packed_pages: Vec<(ObjectRef, u64)>,
+        matching_pages: usize,
+        clusters: Option<Vec<Cluster>>,
+        l0_centers: Option<Vec<Vec<f64>>>,
+        compact_encoding: Option<s3v_index::Encoding>,
+        scaled_flat: bool,
+        coord_loads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for PlannerMockView {
+        fn packed(&self) -> bool {
+            self.packed
+        }
+
+        fn page_count(&self) -> usize {
+            self.packed_pages.len()
+        }
+
+        fn page_may_match(&self, ordinal: usize, _: &Filter) -> bool {
+            ordinal < self.matching_pages
+        }
+
+        fn page_identity(&self, ordinal: usize) -> super::super::CanonicalPageIdentity<'_> {
+            let (object, plaintext_bytes) = &self.packed_pages[ordinal];
+            super::super::CanonicalPageIdentity {
+                object,
+                watermark: 100,
+                first: "a",
+                last: "z",
+                bytes: *plaintext_bytes,
+                summary: Some([1, 2, 3, 4]),
+            }
+        }
+
+        fn clusters(&self) -> Option<&[Cluster]> {
+            self.clusters.as_deref()
+        }
+
+        fn scaled_flat(&self) -> bool {
+            self.scaled_flat
+        }
+
+        fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+            self.l0_centers.as_deref()
+        }
+
+        fn hierarchical_l0_count(&self) -> usize {
+            self.l0_centers.as_ref().map_or(0, Vec::len)
+        }
+
+        async fn with_centroid_coordinates(
+            &self,
+            _: SnapshotReadRef<'_>,
+        ) -> Result<Option<ProtectedView>> {
+            self.coord_loads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            self.compact_encoding
+        }
+
+        async fn read_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+        ) -> Result<super::super::Records> {
+            unreachable!()
+        }
+
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<super::super::CentroidPageData> {
+            unreachable!()
+        }
+
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &super::super::SharedDecodedCentroidPageBudget,
+        ) -> Result<super::super::CentroidPageData> {
+            unreachable!()
+        }
+
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<s3v_proto::VersionedDocument>> {
+            unreachable!()
+        }
+
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &super::super::SharedCompactWorkspaceBudget,
+        ) -> Result<super::super::CompactPageRecords> {
+            unreachable!()
+        }
+
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &super::super::SharedCompactWorkspaceBudget,
+        ) -> Result<super::super::CompactPageRecords> {
+            unreachable!()
+        }
+
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn super::super::ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    struct PlannerMockFactory {
+        view: ProtectedView,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::ProtectedCheckpointFactory for PlannerMockFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+        ) -> Result<(
+            std::collections::BTreeMap<String, s3v_proto::VersionedDocument>,
+            Option<super::super::TextArchiveData>,
+        )> {
+            unreachable!()
+        }
+
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+        ) -> Result<(
+            std::collections::BTreeMap<String, s3v_proto::VersionedDocument>,
+            u64,
+        )> {
+            unreachable!()
+        }
+
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+            _: &std::collections::BTreeSet<&str>,
+        ) -> Result<std::collections::BTreeMap<String, s3v_proto::VersionedDocument>> {
+            unreachable!()
+        }
+
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+            _: &str,
+            _: usize,
+            _: &std::collections::BTreeSet<&str>,
+        ) -> Result<std::collections::BTreeMap<String, s3v_proto::VersionedDocument>> {
+            unreachable!()
+        }
+
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &s3v_proto::IndexSchema,
+            _: &s3v_proto::ManifestRef,
+        ) -> Result<ProtectedView> {
+            Ok(Arc::clone(&self.view))
+        }
+    }
+
+    fn make_test_obj(key: &str, bytes: u64) -> ObjectRef {
+        ObjectRef {
+            key: key.to_string(),
+            sha256: "c".repeat(64),
+            bytes,
+        }
+    }
+
+    fn make_hinted_cluster(pages: Vec<ObjectRef>, rows: u64) -> Cluster {
+        use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
+        Cluster {
+            center: vec![0.0, 0.0],
+            encoding: None,
+            rerank_pages: Vec::new(),
+            pages,
+            filter_terms: None,
+            filter_hints: Some(ClusterFilterHints {
+                row_count: rows,
+                fields: std::collections::BTreeMap::from([(
+                    "score".into(),
+                    ClusterFieldHint {
+                        present_count: rows,
+                        numeric_count: rows,
+                        min_number: Some(serde_json::Number::from(100)),
+                        max_number: Some(serde_json::Number::from(200)),
+                    },
+                )]),
+                fields_truncated: false,
+            }),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decide_packed_vs_ann_covers_residency_cold_gets_and_score_work_crossover() {
+        let make = |pages, bytes, resident_pages, wal_gets, rows, dim: u64| QueryRouteEstimate {
+            eligible_rows_upper_bound: rows,
+            pages,
+            bytes,
+            object_gets: pages + wal_gets,
+            object_bytes: bytes,
+            resident_pages,
+            cold_gets: pages.saturating_sub(resident_pages) + wal_gets,
+            estimated_score_work: rows.saturating_mul(dim),
+        };
+
+        assert_eq!(
+            decide_packed_vs_ann(make(0, 0, 0, 0, 0, 64), make(2, 2000, 2, 0, 100, 64)),
+            (
+                QueryRouteDecision::PackedExact,
+                QueryRouteChoiceReason::PackedZeroPages,
+            )
+        );
+        // Packed fully resident beats cold ANN even when packed has more bytes/pages.
+        assert_eq!(
+            decide_packed_vs_ann(make(4, 8000, 4, 0, 500, 64), make(2, 2000, 0, 0, 500, 64)),
+            (
+                QueryRouteDecision::PackedExact,
+                QueryRouteChoiceReason::PackedResidentExact,
+            )
+        );
+        // ANN fully resident beats cold packed even when packed has fewer pages/bytes.
+        assert_eq!(
+            decide_packed_vs_ann(make(2, 2000, 0, 0, 500, 64), make(4, 8000, 4, 0, 500, 64)),
+            (
+                QueryRouteDecision::FilteredAnn,
+                QueryRouteChoiceReason::AnnResidentOrCheaper,
+            )
+        );
+        // Equal cold GETs with small eligible rows and bounded score work favors packed exact.
+        assert_eq!(
+            decide_packed_vs_ann(make(2, 4000, 0, 1, 200, 128), make(2, 3000, 0, 1, 400, 128)),
+            (
+                QueryRouteDecision::PackedExact,
+                QueryRouteChoiceReason::PackedCheaperThanAnn,
+            )
+        );
+        // High-dimensional scoring work above threshold keeps ANN when packed is not cheaper.
+        assert_eq!(
+            decide_packed_vs_ann(
+                make(2, 4000, 0, 1, 256, 8192),
+                make(2, 3000, 0, 1, 400, 8192),
+            ),
+            (
+                QueryRouteDecision::FilteredAnn,
+                QueryRouteChoiceReason::AnnResidentOrCheaper,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_tracks_cache_residency_across_packed_centroid_and_compact_candidates() {
+        use super::super::{
+            CachedCandidateBatch, CentroidPageData, HierarchicalL1Partition,
+            HierarchicalPartitionKey, Records, UnitObserver,
+        };
+        use s3v_proto::{CommitToken, IndexSchema, ManifestRef, Metric, WalRef};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let id = IndexId {
+            tenant: "t-cache".into(),
+            index: "idx-cache".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 16,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 500,
+            object: make_test_obj("manifest-cache", 64),
+        };
+        let key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+        let filter = Filter::Gt {
+            field: "score".into(),
+            value: serde_json::Number::from(150),
+        };
+        let query_vec = [0.0_f32; 16];
+
+        // 1) Non-compact checkpoint: 3 packed pages (4096 plaintext bytes each => 64 rows/page => 192 rows total),
+        //    2 ANN clusters with 2 pages each (4 ANN pages).
+        let packed_objs = vec![
+            (make_test_obj("pk-0", 2048), 4096_u64),
+            (make_test_obj("pk-1", 2048), 4096_u64),
+            (make_test_obj("pk-2", 2048), 4096_u64),
+        ];
+        let ann_objs = vec![
+            make_test_obj("ann-0", 1024),
+            make_test_obj("ann-1", 1024),
+            make_test_obj("ann-2", 1024),
+            make_test_obj("ann-3", 1024),
+        ];
+        let view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: packed_objs.clone(),
+            matching_pages: 3,
+            clusters: Some(vec![
+                make_hinted_cluster(ann_objs[0..2].to_vec(), 400),
+                make_hinted_cluster(ann_objs[2..4].to_vec(), 400),
+            ]),
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: false,
+            coord_loads: Arc::new(AtomicUsize::new(0)),
+        });
+        let snapshot = Snapshot {
+            wal_floor: 500,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 500,
+            slot_cut: None,
+        };
+        let request = CentroidQuery {
+            vector: &query_vec,
+            top_k: 5,
+            probes: 2,
+            filter: Some(&filter),
+        };
+
+        // Warm all 4 ANN centroid pages -> ANN has cold_gets=0 while packed has cold_gets=3.
+        let cache_ann_warm = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::clone(&view),
+            }),
+            Arc::new(UnitObserver),
+        );
+        for obj in &ann_objs {
+            cache_ann_warm.centroid_pages.remember(
+                CheckpointPageKey {
+                    checkpoint: key.clone(),
+                    object: obj.clone(),
+                },
+                CentroidPageData::from_records(Vec::new(), 64),
+                64,
+            );
+        }
+        let ann_warm_plan =
+            plan_filtered_query(&PlannerNoopRead, &id, &snapshot, &cache_ann_warm, request)
+                .await
+                .unwrap();
+        assert_eq!(ann_warm_plan.decision(), QueryRouteDecision::FilteredAnn);
+        assert_eq!(
+            ann_warm_plan.reason(),
+            QueryRouteChoiceReason::AnnResidentOrCheaper
+        );
+        assert!(!ann_warm_plan.prefer_packed());
+        let ann_est = ann_warm_plan.ann.unwrap();
+        assert_eq!(ann_est.resident_pages, 4);
+        assert_eq!(ann_est.cold_gets, 0);
+        assert_eq!(ann_est.estimated_score_work, 500 * 16);
+
+        // Warm all 3 packed pages instead (with cold ANN) -> PackedResidentExact.
+        let cache_packed_warm = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory { view }),
+            Arc::new(UnitObserver),
+        );
+        for (obj, _) in &packed_objs {
+            cache_packed_warm.packed_pages.remember(
+                CheckpointPageKey {
+                    checkpoint: key.clone(),
+                    object: obj.clone(),
+                },
+                Records::new(),
+                64,
+            );
+        }
+        let packed_warm_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &snapshot,
+            &cache_packed_warm,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(packed_warm_plan.decision(), QueryRouteDecision::PackedExact);
+        assert_eq!(
+            packed_warm_plan.reason(),
+            QueryRouteChoiceReason::PackedResidentExact
+        );
+        assert!(packed_warm_plan.prefer_packed());
+        let packed_est = packed_warm_plan.packed.unwrap();
+        assert_eq!(packed_est.resident_pages, 3);
+        assert_eq!(packed_est.cold_gets, 0);
+        assert_eq!(packed_est.estimated_score_work, 192 * 16);
+
+        // 2) Hierarchical compact checkpoint with cached L1 partition + compact_candidates hits.
+        let compact_objs = vec![make_test_obj("cc-0", 1024), make_test_obj("cc-1", 1024)];
+        let hier_packed: Vec<_> = (0..6)
+            .map(|i| (make_test_obj(&format!("hpk-{i}"), 2048), 4096_u64))
+            .collect();
+        let hier_view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: hier_packed,
+            matching_pages: 6,
+            clusters: None,
+            l0_centers: Some(vec![vec![0.0; 16], vec![10.0; 16]]),
+            compact_encoding: Some(s3v_index::Encoding::RaBitQ),
+            scaled_flat: false,
+            coord_loads: Arc::new(AtomicUsize::new(0)),
+        });
+        let cache_hier = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory { view: hier_view }),
+            Arc::new(UnitObserver),
+        );
+        for l0 in 0..2 {
+            cache_hier.hierarchical_l1_partitions.remember(
+                HierarchicalPartitionKey {
+                    checkpoint: key.clone(),
+                    l0,
+                },
+                HierarchicalL1Partition::new(
+                    l0,
+                    vec![make_hinted_cluster(vec![compact_objs[l0].clone()], 200)],
+                    Some(s3v_index::Encoding::RaBitQ),
+                    true,
+                ),
+                64,
+            );
+        }
+        cache_hier.compact_candidates.remember(
+            CheckpointPageKey {
+                checkpoint: key.clone(),
+                object: compact_objs[0].clone(),
+            },
+            CachedCandidateBatch(Arc::new(PlannerMockCandidateBatch)),
+            64,
+        );
+        let wal_snapshot = Snapshot {
+            wal: vec![WalRef {
+                object: make_test_obj("wal-1", 512),
+                token: CommitToken {
+                    first_sequence: 501,
+                    last_sequence: 505,
+                },
+                request_id: "r1".into(),
+                digest: "d".repeat(64),
+                slot: None,
+            }],
+            cursor: 505,
+            ..snapshot
+        };
+        let hier_plan =
+            plan_filtered_query(&PlannerNoopRead, &id, &wal_snapshot, &cache_hier, request)
+                .await
+                .unwrap();
+        assert_eq!(hier_plan.decision(), QueryRouteDecision::FilteredAnn);
+        assert_eq!(
+            hier_plan.reason(),
+            QueryRouteChoiceReason::AnnResidentOrCheaper
+        );
+        let hier_ann = hier_plan.ann.unwrap();
+        assert_eq!(hier_ann.pages, 2);
+        assert_eq!(hier_ann.resident_pages, 1);
+        assert_eq!(hier_ann.cold_gets, 2); // 1 un-cached compact candidate page + 1 WAL batch
+        assert_eq!(hier_ann.estimated_score_work, 405 * 16);
+    }
+
+    #[tokio::test]
+    async fn missing_stats_falls_back_safely_and_zero_packed_short_circuits() {
+        use super::super::UnitObserver;
+        use s3v_proto::{CommitToken, IndexSchema, ManifestRef, Metric, WalRef};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let id = IndexId {
+            tenant: "t-fallback".into(),
+            index: "idx-fallback".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Euclidean,
+        };
+        let filter = Filter::Eq {
+            field: "k".into(),
+            value: serde_json::Value::Bool(true),
+        };
+        let query_vec = [0.0_f32; 8];
+        let coord_loads = Arc::new(AtomicUsize::new(0));
+
+        // 1) Missing manifest -> FallbackSafe + MissingStatsFallback.
+        let empty_view: ProtectedView = Arc::new(PlannerMockView {
+            packed: false,
+            packed_pages: Vec::new(),
+            matching_pages: 0,
+            clusters: None,
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: false,
+            coord_loads: Arc::clone(&coord_loads),
+        });
+        let cache = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory { view: empty_view }),
+            Arc::new(UnitObserver),
+        );
+        let no_manifest = Snapshot {
+            wal_floor: 0,
+            schema: schema.clone(),
+            manifest: None,
+            wal: Vec::new(),
+            cursor: 0,
+            slot_cut: None,
+        };
+        let missing_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &no_manifest,
+            &cache,
+            CentroidQuery {
+                vector: &query_vec,
+                top_k: 5,
+                probes: 4,
+                filter: Some(&filter),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_plan.decision(), QueryRouteDecision::FallbackSafe);
+        assert_eq!(
+            missing_plan.reason(),
+            QueryRouteChoiceReason::MissingStatsFallback
+        );
+        assert!(!missing_plan.prefer_packed());
+
+        // 2) Unfiltered -> UnfilteredAnn + Unfiltered.
+        let unfiltered_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &no_manifest,
+            &cache,
+            CentroidQuery {
+                vector: &query_vec,
+                top_k: 5,
+                probes: 4,
+                filter: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unfiltered_plan.decision(),
+            QueryRouteDecision::UnfilteredAnn
+        );
+        assert_eq!(unfiltered_plan.reason(), QueryRouteChoiceReason::Unfiltered);
+        assert!(!unfiltered_plan.prefer_packed());
+
+        // 3) Zero-match packed short-circuits without centroid hydration even with scaled_flat.
+        let zero_view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: vec![(make_test_obj("pk-0", 2048), 4096)],
+            matching_pages: 0,
+            clusters: None,
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: true,
+            coord_loads: Arc::clone(&coord_loads),
+        });
+        let zero_cache = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory { view: zero_view }),
+            Arc::new(UnitObserver),
+        );
+        let zero_snapshot = Snapshot {
+            wal_floor: 10,
+            schema,
+            manifest: Some(ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 10,
+                object: make_test_obj("manifest-zero", 64),
+            }),
+            wal: vec![WalRef {
+                object: make_test_obj("wal-tail", 128),
+                token: CommitToken {
+                    first_sequence: 11,
+                    last_sequence: 12,
+                },
+                request_id: "r-zero".into(),
+                digest: "e".repeat(64),
+                slot: None,
+            }],
+            cursor: 12,
+            slot_cut: None,
+        };
+        let zero_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &zero_snapshot,
+            &zero_cache,
+            CentroidQuery {
+                vector: &query_vec,
+                top_k: 5,
+                probes: 4,
+                filter: Some(&filter),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(zero_plan.decision(), QueryRouteDecision::PackedExact);
+        assert_eq!(zero_plan.reason(), QueryRouteChoiceReason::PackedZeroPages);
+        assert!(zero_plan.prefer_packed());
+        assert_eq!(coord_loads.load(Ordering::SeqCst), 0);
+        let zero_packed = zero_plan.packed.unwrap();
+        assert_eq!(zero_packed.pages, 0);
+        assert_eq!(zero_packed.cold_gets, 1); // 1 WAL batch
+        assert_eq!(zero_packed.estimated_score_work, 2 * 8);
     }
 }

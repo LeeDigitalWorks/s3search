@@ -37,7 +37,7 @@ where
     COMPACT_RERANK_OVERRIDE.scope(rerank, future).await
 }
 
-fn active_l0_probes(explicit: Option<usize>) -> usize {
+pub(super) fn active_l0_probes(explicit: Option<usize>) -> usize {
     explicit
         .or_else(|| HIERARCHICAL_L0_PROBES.try_with(|v| *v).ok())
         .unwrap_or(DEFAULT_HIERARCHICAL_L0_PROBES)

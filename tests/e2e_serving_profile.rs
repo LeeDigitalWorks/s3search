@@ -50,18 +50,22 @@ use s3search::{
         BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement,
         build_and_publish_global_read_tree, bulk_load_shards,
     },
-    crypto::EnvelopeCodec,
-    engine::{Engine, EngineLimits, Principal, ReadConsistency},
+    crypto::{
+        CHUNK_BYTES, EnvelopeCodec, KeyContext, PhysicalReadPolicy, PhysicalReadStrategy,
+        VerifiedRangeTarget, inspect_envelope,
+    },
+    engine::{Engine, EngineLimits, FilteredQueryRoute, Principal, ReadConsistency},
     metadata::object::ObjectMetadata,
-    metrics::Metrics,
+    metrics::{FilteredQueryReport, Metrics},
     model::{IndexSchema, Metric},
     storage::{ImmutableIoBudget, ObjectStoreBlob},
 };
-use s3v_format::{ShardRouting, VectorStoragePrecision};
+use s3v_format::{ShardRouting, VectorStoragePrecision, layout::encryption_context};
 use s3v_index::HierarchicalTrainingOptions;
 use s3v_objstore::ConditionalOperationBudget;
 use s3v_query::snapshot::SnapshotCache;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore, SpacesTelemetry};
 use std::{
     collections::BTreeMap,
@@ -70,7 +74,7 @@ use std::{
     net::SocketAddr,
     ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -1737,6 +1741,47 @@ impl BenchCluster {
         batch_boundary: usize,
         global_approx_cutoff_enabled: bool,
     ) -> Self {
+        Self::start_inner(
+            corpus,
+            spaces_cfg,
+            opts,
+            batch_boundary,
+            global_approx_cutoff_enabled,
+            None,
+            Arc::new(Metrics::default()),
+        )
+        .await
+    }
+
+    async fn start_with_filtered_route_and_metrics(
+        corpus: &BenchCorpus,
+        spaces_cfg: CalibratedSpacesConfig,
+        opts: &ServingOptions,
+        batch_boundary: usize,
+        filtered_query_route: FilteredQueryRoute,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self::start_inner(
+            corpus,
+            spaces_cfg,
+            opts,
+            batch_boundary,
+            true,
+            Some(filtered_query_route),
+            metrics,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        corpus: &BenchCorpus,
+        spaces_cfg: CalibratedSpacesConfig,
+        opts: &ServingOptions,
+        batch_boundary: usize,
+        global_approx_cutoff_enabled: bool,
+        filtered_query_route: Option<FilteredQueryRoute>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let (striped, telemetry) =
             CalibratedSpacesStore::build_striped_from_master(&corpus.master_store, spaces_cfg)
                 .await;
@@ -1787,31 +1832,34 @@ impl BenchCluster {
                 .with_encryption(codec)
                 .with_conditional_blobs(),
         );
-        let engine = Arc::new(
-            Engine::with_limits(
-                metadata,
-                blobs,
-                EngineLimits {
-                    operations: 1_024,
-                    cpu_tasks: opts.cpu_tasks,
-                    background_operations: 8,
-                },
-            )
-            .unwrap()
-            .with_vector_only_checkpoints(true)
-            .with_checkpoint_cache_policy(opts.cache_bytes, opts.cache_packed_pages)
-            .with_shared_checkpoint_loads(opts.cache_packed_pages)
-            .with_centroid_probes(opts.centroid_probes)
-            .with_hierarchical_l0_probes(opts.l0_probes)
-            .unwrap()
-            .with_compact_rerank(opts.compact_rerank)
-            .with_centroid_scoring_cpu_wait(Duration::from_secs(5))
-            .unwrap()
-            .with_protected_posting_cpu_wait(Duration::from_secs(5))
-            .unwrap()
-            .with_protected_ann_reads(opts.protected_ann_reads)
-            .with_global_approx_cutoff_enabled(global_approx_cutoff_enabled),
-        );
+        let mut engine = Engine::with_limits_and_metrics(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 1_024,
+                cpu_tasks: opts.cpu_tasks,
+                background_operations: 8,
+            },
+            metrics,
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache_policy(opts.cache_bytes, opts.cache_packed_pages)
+        .with_shared_checkpoint_loads(opts.cache_packed_pages)
+        .with_centroid_probes(opts.centroid_probes)
+        .with_hierarchical_l0_probes(opts.l0_probes)
+        .unwrap()
+        .with_compact_rerank(opts.compact_rerank)
+        .with_centroid_scoring_cpu_wait(Duration::from_secs(5))
+        .unwrap()
+        .with_protected_posting_cpu_wait(Duration::from_secs(5))
+        .unwrap()
+        .with_protected_ann_reads(opts.protected_ann_reads)
+        .with_global_approx_cutoff_enabled(global_approx_cutoff_enabled);
+        if let Some(route) = filtered_query_route {
+            engine = engine.with_filtered_query_route(route);
+        }
+        let engine = Arc::new(engine);
         let api = Arc::new(
             Api::new(
                 Arc::clone(&engine),
@@ -3392,5 +3440,456 @@ async fn e2e_filtered_768d_profile() {
         routed_0.latency.p50_ms,
         routed_0.latency.p95_ms,
         routed_0.gets_per_query(),
+    );
+}
+
+#[derive(Default)]
+struct PlannerReportSummary {
+    decisions: BTreeMap<String, usize>,
+    reasons: BTreeMap<String, usize>,
+    packed_est_pages_sum: usize,
+    packed_est_cold_gets_sum: usize,
+    packed_est_resident_sum: usize,
+    packed_est_count: usize,
+    ann_est_pages_sum: usize,
+    ann_est_cold_gets_sum: usize,
+    ann_est_count: usize,
+    actual_pages_sum: u64,
+    actual_gets_sum: u64,
+    report_count: usize,
+}
+
+fn summarize_planner_reports(reports: &[FilteredQueryReport]) -> PlannerReportSummary {
+    let mut sum = PlannerReportSummary {
+        report_count: reports.len(),
+        ..Default::default()
+    };
+    for r in reports {
+        if let Some(d) = r.decision {
+            *sum.decisions.entry(d.as_str().to_owned()).or_insert(0) += 1;
+        }
+        if let Some(reason) = r.reason {
+            *sum.reasons.entry(reason.as_str().to_owned()).or_insert(0) += 1;
+        }
+        if let Some(packed) = r.packed_estimate {
+            sum.packed_est_pages_sum += packed.pages;
+            sum.packed_est_cold_gets_sum += packed.cold_gets;
+            sum.packed_est_resident_sum += packed.resident_pages;
+            sum.packed_est_count += 1;
+        }
+        if let Some(ann) = r.ann_estimate {
+            sum.ann_est_pages_sum += ann.pages;
+            sum.ann_est_cold_gets_sum += ann.cold_gets;
+            sum.ann_est_count += 1;
+        }
+        sum.actual_pages_sum += r.actual.pages;
+        sum.actual_gets_sum += r.actual.object_gets;
+    }
+    sum
+}
+
+/// Isolated Step 2 replay benchmarks:
+/// - Part A: Adaptive Query Planner (`Ann` vs `Exact` vs `Planner` cold/warm) on identical
+///   selective workloads with exact `FilteredQueryReport` telemetry.
+/// - Part B: Adaptive Physical Reads (`Force(Ranges)`, `Force(MergedSpans)`, `Force(FullObject)`,
+///   `Adaptive`) on `S3SE` ranges over `CalibratedSpacesStore`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Step 2 isolated replay benchmarks for adaptive query planner and adaptive physical range reads"]
+async fn e2e_planner_and_physical_read_replay() {
+    let t_total = Instant::now();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    // Part A: Adaptive Query Planner isolated replay.
+    let cfg = BenchSeedConfig {
+        shard_count: 16,
+        dimension: 128,
+        total_vectors: 8_000,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 16_384,
+        samples_per_centroid: 16,
+        global_tree_groups: 16,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0533,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 12).await;
+
+    let planner_cold_opts = ServingOptions {
+        cache_bytes: 256 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: cfg.shard_count,
+        centroid_probes: 8,
+        l0_probes: 4,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let planner_warm_opts = ServingOptions {
+        cache_packed_pages: true,
+        ..planner_cold_opts.clone()
+    };
+
+    println!(
+        "\n=== Part A: Adaptive Query Planner Replay ({} shards, {}d ExRaBitQ4+F16, {} vectors) ===",
+        cfg.shard_count, cfg.dimension, cfg.total_vectors
+    );
+    println!(
+        "{:<14} | {:<18} | {:>9} | {:>8} | {:>8} | {:>7} | {:>11} | {:>11} | {:>12} | Decisions / Reasons",
+        "Selectivity",
+        "RouteMode",
+        "recall@10",
+        "p50",
+        "GETs/q",
+        "Reports",
+        "Est(P/A pg)",
+        "Est(P/A gd)",
+        "Act(pg/get)"
+    );
+    println!("{}", "-".repeat(142));
+
+    let modes = [
+        (
+            "fixed_ann",
+            FilteredQueryRoute::Ann,
+            &planner_cold_opts,
+            false,
+        ),
+        (
+            "packed_exact",
+            FilteredQueryRoute::Exact,
+            &planner_cold_opts,
+            false,
+        ),
+        (
+            "planner_cold",
+            FilteredQueryRoute::Planner,
+            &planner_cold_opts,
+            false,
+        ),
+        (
+            "planner_warm",
+            FilteredQueryRoute::Planner,
+            &planner_warm_opts,
+            true,
+        ),
+    ];
+
+    let mut mode_clusters = Vec::with_capacity(modes.len());
+    for &(label, route, opts, warm_twice) in &modes {
+        let reports = Arc::new(Mutex::new(Vec::<FilteredQueryReport>::new()));
+        let captured = Arc::clone(&reports);
+        let metrics = Arc::new(Metrics::default());
+        metrics.set_filtered_query_observer(Some(Arc::new(move |report| {
+            captured.lock().unwrap().push(report);
+        })));
+        let cluster = BenchCluster::start_with_filtered_route_and_metrics(
+            &corpus,
+            CalibratedSpacesConfig::spaces_realistic(16, None, None),
+            opts,
+            cfg.shard_count,
+            route,
+            metrics,
+        )
+        .await;
+        cluster
+            .warm_directory_and_tree(&corpus.filtered_sets[0].queries[..1], eventual)
+            .await;
+        if warm_twice {
+            for fset in corpus
+                .filtered_sets
+                .iter()
+                .filter(|f| matches!(f.label, "10%" | "1% scattered" | "1% clustered" | "0.1%"))
+            {
+                let _ = run_http1_bench_queries(
+                    &cluster,
+                    &fset.queries[..2.min(fset.queries.len())],
+                    Some(&fset.filter),
+                    eventual,
+                    1,
+                    2.min(fset.queries.len()),
+                    true,
+                )
+                .await;
+            }
+            cluster.telemetry.reset();
+            cluster.batch_telemetry.reset();
+        }
+        reports.lock().unwrap().clear();
+        mode_clusters.push((label, route, cluster, reports));
+    }
+
+    let wanted = ["10%", "1% scattered", "1% clustered", "0.1%", "0%"];
+    for fset in corpus
+        .filtered_sets
+        .iter()
+        .filter(|f| wanted.contains(&f.label))
+    {
+        let n = fset.queries.len();
+        for (mode_label, route, cluster, reports) in &mode_clusters {
+            reports.lock().unwrap().clear();
+            let (res, _) = run_http1_bench_queries(
+                cluster,
+                &fset.queries,
+                Some(&fset.filter),
+                eventual,
+                1,
+                n,
+                true,
+            )
+            .await;
+            let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+            assert_eq!(res.ok_count, n, "{} {mode_label} ok_count", fset.label);
+            assert_eq!(errs, 0, "{} {mode_label} errors", fset.label);
+
+            let taken: Vec<FilteredQueryReport> = {
+                let mut g = reports.lock().unwrap();
+                std::mem::take(&mut *g)
+            };
+            assert!(
+                !taken.is_empty(),
+                "{} {mode_label} should emit FilteredQueryReport entries",
+                fset.label
+            );
+            if *route == FilteredQueryRoute::Planner {
+                for rep in &taken {
+                    assert!(
+                        rep.decision.is_some() && rep.reason.is_some(),
+                        "{} {mode_label} planner report missing decision/reason: {rep:?}",
+                        fset.label
+                    );
+                }
+            }
+            if *route == FilteredQueryRoute::Exact {
+                assert!(
+                    (res.mean_recall_at_10 - 1.0).abs() < 1e-6 || fset.label == "0%",
+                    "{} {mode_label} expected 1.000 exact recall, got {:.3}",
+                    fset.label,
+                    res.mean_recall_at_10
+                );
+            } else if *route == FilteredQueryRoute::Planner && fset.label != "0%" {
+                assert!(
+                    res.mean_recall_at_10 >= 0.96,
+                    "{} {mode_label} planner recall@10 {:.3} < 0.96",
+                    fset.label,
+                    res.mean_recall_at_10
+                );
+            } else if fset.label != "0%" {
+                assert!(
+                    res.mean_recall_at_10 >= 0.75,
+                    "{} {mode_label} recall@10 {:.3} < 0.75",
+                    fset.label,
+                    res.mean_recall_at_10
+                );
+            }
+
+            let summary = summarize_planner_reports(&taken);
+            let p_pg = summary
+                .packed_est_pages_sum
+                .checked_div(summary.packed_est_count)
+                .unwrap_or(0);
+            let a_pg = summary
+                .ann_est_pages_sum
+                .checked_div(summary.ann_est_count)
+                .unwrap_or(0);
+            let p_cold = summary
+                .packed_est_cold_gets_sum
+                .checked_div(summary.packed_est_count)
+                .unwrap_or(0);
+            let a_cold = summary
+                .ann_est_cold_gets_sum
+                .checked_div(summary.ann_est_count)
+                .unwrap_or(0);
+            let act_pg = summary.actual_pages_sum as f64 / n.max(1) as f64;
+            let act_get = summary.actual_gets_sum as f64 / n.max(1) as f64;
+            println!(
+                "{:<14} | {:<18} | {:>9.3} | {:>6.2}ms | {:>8.1} | {:>7} | {:>4}/{:<6} | {:>4}/{:<6} | {:>5.1}/{:<6.1} | {:?} {:?}",
+                fset.label,
+                mode_label,
+                res.mean_recall_at_10,
+                res.latency.p50_ms,
+                res.gets_per_query(),
+                summary.report_count,
+                p_pg,
+                a_pg,
+                p_cold,
+                a_cold,
+                act_pg,
+                act_get,
+                summary.decisions,
+                summary.reasons,
+            );
+        }
+    }
+
+    for (_, _, cluster, _) in mode_clusters {
+        cluster.shutdown().await;
+    }
+
+    // Part B: Adaptive Physical Reads isolated replay over CalibratedSpacesStore (18ms GET RTT).
+    println!(
+        "\n=== Part B: Adaptive Physical Range Reads Replay (S3SE AES-256-GCM over CalibratedSpacesStore) ==="
+    );
+    println!(
+        "{:<12} | {:<20} | {:>6} | {:>10} | {:>10} | {:>10} | {:>8}",
+        "Workload", "Policy", "GETs", "get_ranges", "segments", "bytes_read", "latency"
+    );
+    println!("{}", "-".repeat(94));
+
+    let crypto_codec = make_test_codec(true);
+    let object_key =
+        format!("v1/tenants/{TENANT}/indexes/replay-idx/wal/44444444-4444-4444-8444-444444444444");
+    let scoped = encryption_context(&object_key).unwrap();
+    let key_ctx = KeyContext {
+        index: scoped.index.clone(),
+        object_key: scoped.object_key.clone(),
+    };
+    let payload_len = CHUNK_BYTES * 11 + 2048;
+    let mut payload = vec![0u8; payload_len];
+    let mut rng = XorShift64(0x5333_5345_2026);
+    for chunk in payload.chunks_mut(8) {
+        let v = rng.next_u64().to_le_bytes();
+        let take = chunk.len();
+        chunk.copy_from_slice(&v[..take]);
+    }
+    let encoded = crypto_codec.encrypt(&key_ctx, &payload).await.unwrap();
+    let info = inspect_envelope(&encoded).unwrap();
+    assert_eq!(info.chunks.len(), 12);
+    let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+    let target = VerifiedRangeTarget {
+        expected_bytes: encoded.len() as u64,
+        expected_header_sha256: Some(header_sha256),
+    };
+
+    let spaces_store =
+        CalibratedSpacesStore::new(CalibratedSpacesConfig::spaces_realistic(1, None, None));
+    let obj_path = Path::from(object_key.as_str());
+    spaces_store
+        .put(&obj_path, PutPayload::from_bytes(encoded))
+        .await
+        .unwrap();
+    let store_telemetry = spaces_store.telemetry();
+
+    let chunk_slice = |idx: usize| -> Range<usize> {
+        let start = idx * CHUNK_BYTES + 32;
+        start..(start + 256)
+    };
+    let sparse_ranges = vec![chunk_slice(1), chunk_slice(8)];
+    let medium_ranges = vec![
+        chunk_slice(1),
+        chunk_slice(2),
+        chunk_slice(6),
+        chunk_slice(7),
+    ];
+    let dense_ranges: Vec<Range<usize>> = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+        .into_iter()
+        .map(chunk_slice)
+        .collect();
+
+    // Warm verified envelope header cache once before comparing data range read strategies.
+    let _ = crypto_codec
+        .open_plaintext_ranges_verified_with_policy(
+            &scoped,
+            &spaces_store,
+            &obj_path,
+            &target,
+            &sparse_ranges[..1],
+            PhysicalReadPolicy::Adaptive,
+        )
+        .await
+        .unwrap();
+
+    for (workload_label, ranges, expected_segments) in [
+        ("sparse", sparse_ranges.as_slice(), 2u64),
+        ("medium_gap", medium_ranges.as_slice(), 2u64),
+        ("dense_tail", dense_ranges.as_slice(), 1u64),
+    ] {
+        let mut adaptive_metrics = None;
+        let mut ranges_bytes = None;
+        for (policy_label, policy) in [
+            (
+                "Force(Ranges)",
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
+            ),
+            (
+                "Force(MergedSpans)",
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::MergedSpans),
+            ),
+            (
+                "Force(FullObject)",
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::FullObject),
+            ),
+            ("Adaptive", PhysicalReadPolicy::Adaptive),
+        ] {
+            store_telemetry.reset();
+            let t0 = Instant::now();
+            let got = crypto_codec
+                .open_plaintext_ranges_verified_with_policy(
+                    &scoped,
+                    &spaces_store,
+                    &obj_path,
+                    &target,
+                    ranges,
+                    policy,
+                )
+                .await
+                .unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(got.len(), ranges.len());
+            for (slice, r) in got.iter().zip(ranges) {
+                assert_eq!(slice.as_ref(), &payload[r.clone()]);
+            }
+            let snap = store_telemetry.snapshot();
+            println!(
+                "{:<12} | {:<20} | {:>6} | {:>10} | {:>10} | {:>10} | {:>6.2}ms",
+                workload_label,
+                policy_label,
+                snap.get_calls,
+                snap.get_ranges_calls,
+                snap.get_ranges_segments,
+                snap.bytes_read,
+                elapsed_ms,
+            );
+            assert_eq!(
+                snap.get_calls, 0,
+                "{workload_label}/{policy_label} warm header cache should skip header GETs"
+            );
+            assert_eq!(
+                snap.get_ranges_calls, 1,
+                "{workload_label}/{policy_label} single batched get_ranges call"
+            );
+            if matches!(
+                policy,
+                PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges)
+            ) {
+                ranges_bytes = Some(snap.bytes_read);
+            }
+            if matches!(policy, PhysicalReadPolicy::Adaptive) {
+                adaptive_metrics = Some((snap.get_ranges_segments, snap.bytes_read));
+            }
+        }
+        let (ad_seg, ad_bytes) = adaptive_metrics.expect("adaptive measurement");
+        assert_eq!(
+            ad_seg, expected_segments,
+            "{workload_label} Adaptive segments mismatch"
+        );
+        if workload_label == "sparse" {
+            assert_eq!(
+                ad_bytes,
+                ranges_bytes.unwrap(),
+                "sparse Adaptive should avoid tail overread"
+            );
+        }
+    }
+
+    println!(
+        "\ne2e_planner_and_physical_read_replay completed in {:.2}s",
+        t_total.elapsed().as_secs_f64()
     );
 }
