@@ -131,6 +131,11 @@ impl CellPlacementFence {
         }
         Ok(())
     }
+
+    #[deprecated(note = "use resolve_write_fence for atomic cell ownership and fence resolution")]
+    pub fn required_writer_epoch(&self, tenant: &str) -> Option<u64> {
+        self.resolve_write_fence(tenant).ok().flatten()
+    }
 }
 
 #[cfg(test)]

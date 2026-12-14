@@ -128,15 +128,8 @@ impl WriterLeaseSupervisor {
     ) -> Result<()> {
         match required_fence_epoch {
             Some(fence_epoch) => {
-                let scoped = crate::cell_placement::fenced_writer_owner(&self.owner, fence_epoch)?;
                 self.metadata
-                    .claim_writer_for_lease_fence(
-                        id,
-                        &scoped,
-                        fence_epoch,
-                        &lease.owner,
-                        lease.epoch,
-                    )
+                    .claim_writer_for_lease_fence(id, fence_epoch, &lease.owner, lease.epoch)
                     .await?;
             }
             None => {
@@ -1386,7 +1379,7 @@ mod tests {
 
         // Stale lease holder writer-a (expired lease epoch 1) cannot reclaim the slot.
         let stale_claim = meta_a
-            .claim_writer_for_lease_fence(&id, "cf1__writer-a", 1, "writer-a", lease_a.epoch)
+            .claim_writer_for_lease_fence(&id, 1, "writer-a", lease_a.epoch)
             .await
             .unwrap_err();
         assert!(matches!(stale_claim, Error::Fenced), "{stale_claim:?}");

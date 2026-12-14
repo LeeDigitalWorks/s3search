@@ -7002,7 +7002,8 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     assert_eq!(w3.epoch, 5);
 
     // Competing same-generation claim with stale cached predecessor fails closed with Fenced and
-    // clears its stale entry rather than wedging against a changed same-generation predecessor.
+    // preserves the rejected predecessor binding across repeated retries so the winner cannot be
+    // displaced.
     let peer_w3 = other_runtime
         .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
         .await
@@ -7015,11 +7016,258 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
             attempt_id: uuid::Uuid::new_v4().to_string(),
         },
     );
+    for retry in 0..3 {
+        assert!(
+            matches!(
+                third_runtime
+                    .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
+                    .await,
+                Err(CommitError::Fenced)
+            ),
+            "retry {retry} must remain fenced"
+        );
+        assert!(
+            third_runtime.fenced_claims.lock().await.contains_key(&(
+                id.clone(),
+                "cf3__api".into(),
+                3
+            )),
+            "retry {retry} must retain rejected predecessor binding"
+        );
+    }
+    let durable_after = other_runtime.load(&id).await.unwrap();
     assert!(matches!(
-        third_runtime
-            .claim_writer_for_fence_epoch(&id, "cf3__api", 3)
-            .await,
+        &durable_after.selected.control.allocation,
+        SlotAllocation::Allocated { writer }
+            if writer.owner == "cf3__api" && writer.epoch == peer_w3.epoch
+    ));
+
+    // Bounding: inserting > MAX_FENCED_CLAIMS_PER_INDEX entries evicts the lowest fence_epoch.
+    {
+        let mut claims = third_runtime.fenced_claims.lock().await;
+        claims.clear();
+        for epoch in 1..=(super::MAX_FENCED_CLAIMS_PER_INDEX as u64) {
+            claims.insert(
+                (id.clone(), format!("cf{epoch}__api"), epoch),
+                ApiClaim::new(SlotAllocation::Vacant {}),
+            );
+        }
+        SlotRuntime::bound_fenced_claims_for_index(&mut claims, &id);
+        claims.insert(
+            (
+                id.clone(),
+                format!("cf{}__api", super::MAX_FENCED_CLAIMS_PER_INDEX + 1),
+                (super::MAX_FENCED_CLAIMS_PER_INDEX + 1) as u64,
+            ),
+            ApiClaim::new(SlotAllocation::Vacant {}),
+        );
+        assert_eq!(claims.len(), super::MAX_FENCED_CLAIMS_PER_INDEX);
+        assert!(!claims.contains_key(&(id.clone(), "cf1__api".into(), 1)));
+        assert!(claims.contains_key(&(
+            id,
+            format!("cf{}__api", super::MAX_FENCED_CLAIMS_PER_INDEX + 1),
+            (super::MAX_FENCED_CLAIMS_PER_INDEX + 1) as u64,
+        )));
+    }
+}
+
+#[tokio::test]
+async fn stale_lease_paused_after_validation_cannot_displace_standby_slot_claim() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct PauseClock(std::sync::atomic::AtomicU64);
+    impl crate::Clock for PauseClock {
+        fn now_ms(&self) -> Result<u64> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[derive(Debug)]
+    struct LeasePauseStore {
+        inner: Arc<object_store::memory::InMemory>,
+        pause_on_lease_get: AtomicUsize,
+        lease_gets: AtomicUsize,
+        paused: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl std::fmt::Display for LeasePauseStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "LeasePauseStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LeasePauseStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let res = self.inner.get_opts(location, options).await?;
+            if location.as_ref().contains("writer-lease") {
+                let target = self.pause_on_lease_get.load(Ordering::SeqCst);
+                if target > 0 {
+                    let count = self.lease_gets.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == target {
+                        self.paused.notify_one();
+                        self.resume.notified().await;
+                    }
+                }
+            }
+            Ok(res)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let shared_inner = Arc::new(object_store::memory::InMemory::new());
+    let paused_store = Arc::new(LeasePauseStore {
+        inner: shared_inner.clone(),
+        pause_on_lease_get: AtomicUsize::new(0),
+        lease_gets: AtomicUsize::new(0),
+        paused: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let clock = Arc::new(PauseClock(std::sync::atomic::AtomicU64::new(100_000)));
+    let mut rt_a = SlotRuntime::new(paused_store.clone(), "leaseinterleave", None, false).unwrap();
+    rt_a.clock = clock.clone();
+    let rt_a = Arc::new(rt_a);
+
+    let mut rt_b = SlotRuntime::new(shared_inner, "leaseinterleave", None, false).unwrap();
+    rt_b.clock = clock.clone();
+    let rt_b = Arc::new(rt_b);
+
+    let id = IndexId {
+        tenant: "t".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    rt_a.create_index(&id, &schema).await.unwrap();
+    let ttl_ms = 5_000;
+
+    // Part 1: Delayed async lease read expires while in flight; post-read now_ms check rejects it.
+    let lease_a1 = rt_a
+        .claims
+        .acquire_writer_lease(&id, "writer-a", "http://127.0.0.1:9001", 100_000, ttl_ms)
+        .await
+        .unwrap();
+    paused_store.lease_gets.store(0, Ordering::SeqCst);
+    paused_store.pause_on_lease_get.store(1, Ordering::SeqCst);
+    let task_delayed = tokio::spawn({
+        let rt_a = rt_a.clone();
+        let id = id.clone();
+        async move {
+            rt_a.claim_writer_for_lease_fence(&id, 1, "writer-a", lease_a1.epoch)
+                .await
+        }
+    });
+    paused_store.paused.notified().await;
+    clock.0.store(100_000 + ttl_ms, Ordering::SeqCst);
+    paused_store.resume.notify_one();
+    assert!(matches!(
+        task_delayed.await.unwrap(),
         Err(CommitError::Fenced)
     ));
-    assert!(third_runtime.fenced_claims.lock().await.is_empty());
+
+    // Part 2: Runtime A passes initial verify_active_lease BEFORE admit_writer_checked, then pauses
+    // right after reading the lease inside admit_writer_checked while B takes over lease + slot.
+    let now2 = 200_000;
+    clock.0.store(now2, Ordering::SeqCst);
+    let lease_a2 = rt_a
+        .claims
+        .takeover_expired_writer_lease(&id, "writer-a", "http://127.0.0.1:9001", now2, ttl_ms)
+        .await
+        .unwrap();
+    paused_store.lease_gets.store(0, Ordering::SeqCst);
+    paused_store.pause_on_lease_get.store(2, Ordering::SeqCst);
+    let task_a = tokio::spawn({
+        let rt_a = rt_a.clone();
+        let id = id.clone();
+        async move {
+            rt_a.claim_writer_for_lease_fence(&id, 1, "writer-a", lease_a2.epoch)
+                .await
+        }
+    });
+    // Task A passed initial check #1 cleanly and is now paused on check #2 inside admit_writer_checked.
+    paused_store.paused.notified().await;
+
+    // Lease expires; Runtime B takes over the lease and claims durable slot owner cf1__writer-b.
+    let now_b = now2 + ttl_ms;
+    clock.0.store(now_b, Ordering::SeqCst);
+    let lease_b = rt_b
+        .claims
+        .takeover_expired_writer_lease(&id, "writer-b", "http://127.0.0.1:9002", now_b, ttl_ms)
+        .await
+        .unwrap();
+    let tok_b = rt_b
+        .claim_writer_for_lease_fence(&id, 1, "writer-b", lease_b.epoch)
+        .await
+        .unwrap();
+    assert_eq!(tok_b.owner, "cf1__writer-b");
+
+    // Resume Runtime A: it must fail Fenced without displacing Runtime B's cf1__writer-b slot.
+    paused_store.pause_on_lease_get.store(0, Ordering::SeqCst);
+    paused_store.resume.notify_one();
+    assert!(matches!(task_a.await.unwrap(), Err(CommitError::Fenced)));
+
+    let final_loaded = rt_b.load(&id).await.unwrap();
+    assert!(matches!(
+        &final_loaded.selected.control.allocation,
+        SlotAllocation::Allocated { writer }
+            if writer.owner == "cf1__writer-b" && writer.epoch == tok_b.epoch
+    ));
 }

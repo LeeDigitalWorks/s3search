@@ -475,19 +475,20 @@ fn resolve_bulk_writer_owner<E: EnvLookup>(
     explicit: Option<&str>,
     resolver: &ConfigResolver<'_, E>,
 ) -> Result<String> {
-    if let Some(owner) = explicit {
-        return Ok(owner.to_owned());
-    }
-    if let Some(owner) = resolver.optional("S3SEARCH_API_WRITER_OWNER", None)? {
-        return Ok(owner);
-    }
-    if let Some(owner) = resolver.optional(
+    let owner = if let Some(owner) = explicit {
+        owner.to_owned()
+    } else if let Some(owner) = resolver.optional("S3SEARCH_API_WRITER_OWNER", None)? {
+        owner
+    } else if let Some(owner) = resolver.optional(
         "S3SEARCH_WRITER_OWNER",
         resolver.config().server.writer_owner.as_deref(),
     )? {
-        return Ok(owner);
-    }
-    Ok(DEFAULT_BULK_WRITER_OWNER.to_owned())
+        owner
+    } else {
+        DEFAULT_BULK_WRITER_OWNER.to_owned()
+    };
+    crate::cell_placement::validate_base_writer_owner(&owner)?;
+    Ok(owner)
 }
 
 pub(super) fn resolve_bulk_columnar_rerank<E: EnvLookup>(
@@ -968,6 +969,29 @@ mod tests {
             let resolver = ConfigResolver::new(Some(&cfg), &env);
             let actual = resolve_bulk_writer_owner(case.explicit, &resolver).expect(case.name);
             assert_eq!(actual, case.expected, "{}", case.name);
+        }
+
+        let max_valid = "l".repeat(crate::cell_placement::MAX_BASE_WRITER_OWNER_LEN);
+        let empty_env = std::collections::BTreeMap::new();
+        let default_resolver = ConfigResolver::new(None, &empty_env);
+        assert_eq!(
+            resolve_bulk_writer_owner(Some(&max_valid), &default_resolver).unwrap(),
+            max_valid
+        );
+
+        let too_long = "l".repeat(crate::cell_placement::MAX_BASE_WRITER_OWNER_LEN + 1);
+        for bad in [too_long.as_str(), "cf99__loader"] {
+            assert!(matches!(
+                resolve_bulk_writer_owner(Some(bad), &default_resolver),
+                Err(Error::Invalid(_))
+            ));
+            let mut env = std::collections::BTreeMap::new();
+            env.insert("S3SEARCH_API_WRITER_OWNER".to_owned(), bad.to_owned());
+            let env_resolver = ConfigResolver::new(None, &env);
+            assert!(matches!(
+                resolve_bulk_writer_owner(None, &env_resolver),
+                Err(Error::Invalid(_))
+            ));
         }
     }
 }

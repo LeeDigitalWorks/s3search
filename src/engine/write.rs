@@ -1667,7 +1667,7 @@ mod tests {
         let fence_b =
             Arc::new(crate::CellPlacementFence::from_json("cell-b".into(), v2_cell_b).unwrap());
         let engine_a =
-            Engine::new(meta_a, blobs.clone()).with_cell_placement_fence(fence_a.clone());
+            Arc::new(Engine::new(meta_a, blobs.clone()).with_cell_placement_fence(fence_a.clone()));
         let engine_b = Engine::new(meta_b.clone(), blobs).with_cell_placement_fence(fence_b);
 
         let principal = Principal::local("acme".into()).unwrap();
@@ -1692,9 +1692,45 @@ mod tests {
         assert_eq!(b_writer.writer.owner, "cf2__api");
         let b_epoch = b_writer.writer.epoch;
 
-        // Reload engine_a to remotely-owned v2_cell_b: atomic resolve_write_fence must fail
-        // closed across all writer acquisition entrypoints without displacing cell-b's cf2__api.
-        fence_a.reload_from_json(v2_cell_b).unwrap();
+        // Interleave concurrent placement reloads across engine_a acquisitions: no race window
+        // between ownership check and generation lookup may fall through to unrestricted claim.
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let reload_task = tokio::spawn({
+            let fence_a = fence_a.clone();
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                fence_a.reload_from_json(v2_cell_b).unwrap();
+            }
+        });
+        let acquire_1 = tokio::spawn({
+            let engine_a = engine_a.clone();
+            let principal = principal.clone();
+            let id = id.clone();
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                let _ = engine_a
+                    .resolve_publication_writer(&principal, &id, "api", None)
+                    .await;
+            }
+        });
+        let acquire_2 = tokio::spawn({
+            let engine_a = engine_a.clone();
+            let principal = principal.clone();
+            let id = id.clone();
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                let _ = engine_a.claim_writer(&principal, &id, "api").await;
+            }
+        });
+        reload_task.await.unwrap();
+        acquire_1.await.unwrap();
+        acquire_2.await.unwrap();
+
+        // After reload settles, every acquisition entrypoint fails closed and cell-b's cf2__api
+        // allocation remains intact at its exact original slot epoch.
         for err in [
             engine_a
                 .resolve_publication_writer(&principal, &id, "api", None)

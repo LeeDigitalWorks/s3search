@@ -727,7 +727,7 @@ impl SlotRuntime {
     /// Claim ownership for an authoritative placement `fence_epoch`, failing closed if durable
     /// metadata already records a strictly newer placement generation, and preserving attempt
     /// identity per `(index, owner, fence_epoch)` across partial admission so interrupted claims
-    /// resume safely even under intervening stale requests or predecessor advances.
+    /// resume safely even under intervening stale requests or lower-generation advances.
     pub(in super::super) async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
@@ -739,27 +739,68 @@ impl SlotRuntime {
     }
 
     /// Claim ownership within the active placement `fence_epoch` on behalf of the holder of an
-    /// active non-expired [`WriterLease`], allowing safe same-generation standby failover while
-    /// rejecting stale/expired leases and older placement generations.
+    /// active non-expired [`WriterLease`], deriving the scoped writer identity from `lease_owner`
+    /// and binding takeover authorization to both the observed predecessor and durable lease tenure.
     pub(in super::super) async fn claim_writer_for_lease_fence(
         &self,
         id: &IndexId,
-        owner: &str,
         fence_epoch: u64,
         lease_owner: &str,
         lease_epoch: u64,
     ) -> Result<WriterToken> {
-        crate::identifier(lease_owner)?;
+        crate::validate_base_writer_owner(lease_owner)?;
         if lease_epoch == 0 {
             return Err(CommitError::Fenced);
         }
+        let scoped_owner = crate::format_cell_fence_owner(lease_owner, fence_epoch)?;
         self.claim_writer_for_fence_epoch_inner(
             id,
-            owner,
+            &scoped_owner,
             fence_epoch,
             Some((lease_owner, lease_epoch)),
         )
         .await
+    }
+
+    async fn verify_active_lease(
+        &self,
+        id: &IndexId,
+        lease_owner: &str,
+        lease_epoch: u64,
+    ) -> Result<()> {
+        let Some(active) = self.claims.read_writer_lease(id).await? else {
+            return Err(CommitError::Fenced);
+        };
+        // Sample wall-clock time AFTER the async read so a delayed read can never admit
+        // an already-expired lease.
+        let now_ms = self.clock.now_ms()?;
+        if active.owner != lease_owner
+            || active.epoch != lease_epoch
+            || active.expires_at_ms <= now_ms
+        {
+            return Err(CommitError::Fenced);
+        }
+        Ok(())
+    }
+
+    pub(super) fn bound_fenced_claims_for_index(
+        claims: &mut BTreeMap<(IndexId, String, u64), ApiClaim>,
+        id: &IndexId,
+    ) {
+        let count = claims.keys().filter(|(idx, _, _)| idx == id).count();
+        if count < MAX_FENCED_CLAIMS_PER_INDEX {
+            return;
+        }
+        let to_remove = (count + 1) - MAX_FENCED_CLAIMS_PER_INDEX;
+        let mut keys_for_idx: Vec<(u64, String)> = claims
+            .keys()
+            .filter(|(idx, _, _)| idx == id)
+            .map(|(_, owner, epoch)| (*epoch, owner.clone()))
+            .collect();
+        keys_for_idx.sort();
+        for (epoch, owner) in keys_for_idx.into_iter().take(to_remove) {
+            claims.remove(&(id.clone(), owner, epoch));
+        }
     }
 
     async fn claim_writer_for_fence_epoch_inner(
@@ -782,30 +823,25 @@ impl SlotRuntime {
             return Ok(writer);
         }
         let guard = self.tenure(id).await;
-        if let Some((lease_owner, lease_epoch)) = lease_auth {
-            let now_ms = self.clock.now_ms()?;
-            let Some(active) = self.claims.read_writer_lease(id).await? else {
-                return Err(CommitError::Fenced);
-            };
-            if active.owner != lease_owner
-                || active.epoch != lease_epoch
-                || active.expires_at_ms <= now_ms
-            {
-                return Err(CommitError::Fenced);
-            }
-        }
-        if let Some((writer, _)) = self.reusable_writer(id, owner).await? {
-            return Ok(writer);
-        }
         tokio::time::timeout(Duration::from_secs(30), async {
             if self.collapsed_direct_wal {
                 self.flush_collapsed_tail_guarded(id, &guard).await?;
             }
+            // Load durable slot control FIRST so `claim.predecessor` is fixed before checking
+            // lease tenure, preventing a paused stale-lease check from binding to a successor.
             let before = self.load(id).await?;
             if before.state.resource_retirement.is_some() {
                 self.clear_closed_runtime(id, &guard).await;
             }
             before.state.ensure_open()?;
+            if let Some((lease_owner, lease_epoch)) = lease_auth {
+                self.verify_active_lease(id, lease_owner, lease_epoch)
+                    .await?;
+            }
+            if let Some((writer, _)) = self.reusable_writer(id, owner).await? {
+                return Ok(writer);
+            }
+
             let allocation = &before.selected.control.allocation;
             let claim_key = (id.clone(), owner.to_owned(), fence_epoch);
 
@@ -873,17 +909,20 @@ impl SlotRuntime {
                         claims.insert(claim_key.clone(), refreshed.clone());
                         refreshed
                     } else {
-                        // Competing same-generation claim changed the durable predecessor.
-                        claims.remove(&claim_key);
+                        // Competing same-generation claim changed the durable predecessor: preserve
+                        // the rejected predecessor binding so repeated retries continue failing closed.
                         return Err(CommitError::Fenced);
                     }
                 } else {
+                    Self::bound_fenced_claims_for_index(&mut claims, id);
                     let fresh = ApiClaim::new(allocation.clone());
                     claims.insert(claim_key.clone(), fresh.clone());
                     fresh
                 }
             };
-            let admitted = self.admit_writer(before, owner, &claim).await?;
+            let admitted = self
+                .admit_writer_checked(before, owner, &claim, lease_auth)
+                .await?;
             let token = self.finish_claim(id, &admitted).await?;
             self.fenced_claims
                 .lock()
@@ -1168,15 +1207,29 @@ impl SlotRuntime {
 
     pub(super) async fn admit_writer(
         &self,
+        before: Loaded,
+        owner: &str,
+        claim: &ApiClaim,
+    ) -> Result<SlotAdmission> {
+        self.admit_writer_checked(before, owner, claim, None).await
+    }
+
+    async fn admit_writer_checked(
+        &self,
         mut before: Loaded,
         owner: &str,
         claim: &ApiClaim,
+        lease_auth: Option<(&str, u64)>,
     ) -> Result<SlotAdmission> {
         let id = before.id.clone();
         for _ in 0..CONTEND_ATTEMPTS {
             before.state.ensure_open()?;
             if before.selected.control.allocation != claim.predecessor {
                 return Err(CommitError::Fenced);
+            }
+            if let Some((lease_owner, lease_epoch)) = lease_auth {
+                self.verify_active_lease(&id, lease_owner, lease_epoch)
+                    .await?;
             }
             if self.collapsed_direct_wal {
                 before = self
@@ -1187,6 +1240,10 @@ impl SlotRuntime {
             before = self
                 .prepare_tail_for_claim(before, &claim.predecessor)
                 .await?;
+            if let Some((lease_owner, lease_epoch)) = lease_auth {
+                self.verify_active_lease(&id, lease_owner, lease_epoch)
+                    .await?;
+            }
             match self
                 .claims
                 .admit(

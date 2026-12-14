@@ -532,13 +532,12 @@ impl ObjectMetadata {
     pub async fn claim_writer_for_lease_fence(
         &self,
         id: &IndexId,
-        owner: &str,
         fence_epoch: u64,
         lease_owner: &str,
         lease_epoch: u64,
     ) -> Result<WriterToken> {
         self.slots
-            .claim_writer_for_lease_fence(id, owner, fence_epoch, lease_owner, lease_epoch)
+            .claim_writer_for_lease_fence(id, fence_epoch, lease_owner, lease_epoch)
             .await
     }
 

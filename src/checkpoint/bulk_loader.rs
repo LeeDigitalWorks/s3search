@@ -252,7 +252,7 @@ impl BulkLoadConfig {
                 "bulk loader page_budget_bytes must be >= 1 MiB".into(),
             ));
         }
-        s3v_format::layout::validate_resource_id(&self.writer_owner)?;
+        crate::cell_placement::validate_base_writer_owner(&self.writer_owner)?;
         self.hierarchical_options.validate()?;
         if let Some(enc) = self.encoding.compact_encoding()
             && !enc.supported(schema)
@@ -2525,5 +2525,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bulk_load_config_validates_base_writer_owner_length_and_reserved_prefix() {
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 4,
+            metric: crate::model::Metric::Euclidean,
+        };
+        let mut cfg = BulkLoadConfig {
+            writer_owner: "b".repeat(crate::cell_placement::MAX_BASE_WRITER_OWNER_LEN),
+            ..Default::default()
+        };
+        cfg.validate(&schema).unwrap();
+
+        cfg.writer_owner = "b".repeat(crate::cell_placement::MAX_BASE_WRITER_OWNER_LEN + 1);
+        assert!(matches!(cfg.validate(&schema), Err(Error::Invalid(_))));
+
+        cfg.writer_owner = "cf99__loader".into();
+        assert!(matches!(cfg.validate(&schema), Err(Error::Invalid(_))));
     }
 }
