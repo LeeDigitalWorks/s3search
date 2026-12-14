@@ -36,6 +36,24 @@ pub(super) const MIN_ENTRY_CHARGE: u64 = 4096;
 // Waiting on this optional lookup cannot consume the object-read deadline.
 // An owned blocking operation can finish after its caller falls back.
 const CACHE_READ_WAIT: Duration = Duration::from_millis(100);
+// Hint sequential kernel readahead only when the object spans multiple 4 KiB
+// pages beyond Linux's default 128 KiB readahead window, skipping the extra
+// syscall on small hits.
+const FADVISE_SEQUENTIAL_MIN_BYTES: u64 = 128 * 1024;
+
+fn should_advise_sequential(len: u64) -> bool {
+    len >= FADVISE_SEQUENTIAL_MIN_BYTES
+}
+
+#[cfg(target_os = "linux")]
+fn advise_sequential_read(file: &File, len: u64) {
+    if let Some(nonzero_len) = std::num::NonZeroU64::new(len) {
+        let _ = rustix::fs::fadvise(file, 0, Some(nonzero_len), rustix::fs::Advice::Sequential);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_sequential_read(_file: &File, _len: u64) {}
 
 // Called only for a nonzero minimum; zero bypasses the filesystem probe.
 fn available_space_admits(available: u64, charge: u64, minimum: u64) -> bool {
@@ -510,6 +528,9 @@ impl CiphertextCache {
             let file_len = file.metadata().map_err(|_| ())?.len();
             if file_len != len as u64 {
                 return Ok(CacheReadOutcome::Corrupt);
+            }
+            if should_advise_sequential(file_len) {
+                advise_sequential_read(&file, file_len);
             }
             let mut bytes = vec![0u8; len];
             #[cfg(unix)]

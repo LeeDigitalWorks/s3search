@@ -2657,6 +2657,7 @@ dependencies = [
  "object_store",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "s3v-format",
  "s3v-proto",

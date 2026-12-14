@@ -876,3 +876,125 @@ async fn pread_concurrent_parallel_reads_succeed_with_identical_bytes() {
         assert_eq!(outcome, CacheReadOutcome::Hit(expected.clone()));
     }
 }
+
+#[test]
+fn sequential_fadvise_threshold_checks_boundaries() {
+    let cases = [
+        ("zero_bytes", 0, false),
+        ("one_byte", 1, false),
+        (
+            "just_below_threshold",
+            FADVISE_SEQUENTIAL_MIN_BYTES - 1,
+            false,
+        ),
+        ("at_threshold", FADVISE_SEQUENTIAL_MIN_BYTES, true),
+        (
+            "just_above_threshold",
+            FADVISE_SEQUENTIAL_MIN_BYTES + 1,
+            true,
+        ),
+        ("u64_max", u64::MAX, true),
+    ];
+    for (case_name, len, expected) in cases {
+        assert_eq!(should_advise_sequential(len), expected, "{case_name}");
+    }
+}
+
+#[tokio::test]
+async fn pread_large_object_above_fadvise_threshold_returns_exact_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = CheckpointDiskCacheLimits {
+        capacity_bytes: 1024 * 1024,
+        minimum_available_bytes: 0,
+    };
+    let cache = CiphertextCache::new(root.path(), limits, None).unwrap();
+    let (reference, expected) =
+        sized_ciphertext_fixture(FADVISE_SEQUENTIAL_MIN_BYTES as usize + 17, 0x91);
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+    assert_eq!(cache.get(&reference).await, CacheReadOutcome::Hit(expected));
+}
+
+#[test]
+fn parse_manifest_zero_copy_checksum_accepts_valid_and_rejects_corrupt() {
+    let entries = vec![
+        ManifestEntry {
+            queue: policy::ManifestQueue::S3Main,
+            hits: 2,
+            digest: "a".repeat(64),
+            charge: MIN_ENTRY_CHARGE,
+            generation: 7,
+        },
+        ManifestEntry {
+            queue: policy::ManifestQueue::S3Small,
+            hits: 0,
+            digest: "b".repeat(64),
+            charge: MIN_ENTRY_CHARGE * 2,
+            generation: 8,
+        },
+    ];
+    let encoded_valid = persistence::encode_manifest(42, &entries);
+    let (seq, parsed) = persistence::parse_manifest(&encoded_valid).expect("valid manifest");
+    assert_eq!(seq, 42);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].digest, entries[0].digest);
+    assert_eq!(parsed[0].queue, policy::ManifestQueue::S3Main);
+    assert_eq!(parsed[1].digest, entries[1].digest);
+    assert_eq!(parsed[1].queue, policy::ManifestQueue::S3Small);
+
+    let encoded_empty = persistence::encode_manifest(0, &[]);
+    let (empty_seq, empty_parsed) =
+        persistence::parse_manifest(&encoded_empty).expect("valid empty manifest");
+    assert_eq!(empty_seq, 0);
+    assert!(empty_parsed.is_empty());
+
+    let mut flipped_body = encoded_valid.clone();
+    flipped_body[0] ^= 0x01;
+    let mut flipped_checksum = encoded_valid.clone();
+    let last_hex = flipped_checksum.len() - 2;
+    flipped_checksum[last_hex] = if flipped_checksum[last_hex] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    let mut missing_trailing_nl = encoded_valid.clone();
+    missing_trailing_nl.pop();
+
+    let invalid_cases: [(&str, &[u8]); 5] = [
+        ("empty_slice", b""),
+        ("non_utf8", b"\xff\xfe\xfd\n"),
+        ("flipped_body", &flipped_body),
+        ("flipped_checksum", &flipped_checksum),
+        ("missing_trailing_newline", &missing_trailing_nl),
+    ];
+    for (case_name, raw) in invalid_cases {
+        assert!(
+            persistence::parse_manifest(raw).is_none(),
+            "expected None for {case_name}"
+        );
+    }
+}
+
+#[test]
+fn s3_fifo_remember_duplicate_non_lru_digest_does_not_evict_unrelated_ghost_entry() {
+    let mut fifo = policy::S3Fifo::new(10 * 4096);
+    assert_eq!(fifo.main_target(), 16_384 + 20_480);
+
+    let digest_a = "a".repeat(64);
+    let digest_b = "b".repeat(64);
+
+    fifo.remember(digest_a.clone(), 16_384);
+    fifo.remember(digest_b.clone(), 20_480);
+    assert_eq!(fifo.ghost_bytes(), 36_864);
+    assert_eq!(fifo.ghost_len(), 2);
+
+    // Re-remembering non-LRU digest B at a full ghost budget must remove B's
+    // prior charge before capacity trimming so A is not evicted.
+    fifo.remember(digest_b.clone(), 20_480);
+    assert_eq!(fifo.ghost_charge(&digest_a), Some(16_384));
+    assert_eq!(fifo.ghost_charge(&digest_b), Some(20_480));
+    assert_eq!(fifo.ghost_len(), 2);
+    assert_eq!(fifo.ghost_bytes(), 36_864);
+}

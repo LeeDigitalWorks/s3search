@@ -79,7 +79,7 @@ fn cleanup_stale_manifest_temps(root: &Path) {
     }
 }
 
-fn encode_manifest(snapshot_seq: u64, snapshot: &[ManifestEntry]) -> Vec<u8> {
+pub(super) fn encode_manifest(snapshot_seq: u64, snapshot: &[ManifestEntry]) -> Vec<u8> {
     let mut payload = String::with_capacity(64 + snapshot.len() * 96 + 80);
     payload.push_str(MANIFEST_HEADER_PREFIX);
     payload.push_str(&snapshot_seq.to_string());
@@ -103,7 +103,7 @@ fn encode_manifest(snapshot_seq: u64, snapshot: &[ManifestEntry]) -> Vec<u8> {
     payload.into_bytes()
 }
 
-fn parse_manifest(bytes: &[u8]) -> Option<(u64, Vec<ManifestEntry>)> {
+pub(super) fn parse_manifest(bytes: &[u8]) -> Option<(u64, Vec<ManifestEntry>)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let without_trailing_newline = text.strip_suffix('\n')?;
     let (body_and_nl, checksum_line) = without_trailing_newline.rsplit_once('\n')?;
@@ -111,13 +111,11 @@ fn parse_manifest(bytes: &[u8]) -> Option<(u64, Vec<ManifestEntry>)> {
     if !is_valid_hex_digest(expected_checksum) {
         return None;
     }
-    let mut payload_bytes = Vec::with_capacity(body_and_nl.len() + 1);
-    payload_bytes.extend_from_slice(body_and_nl.as_bytes());
-    payload_bytes.push(b'\n');
-    if checksum(&payload_bytes) != expected_checksum {
+    let body_with_nl_len = body_and_nl.len() + 1;
+    if checksum(&bytes[..body_with_nl_len]) != expected_checksum {
         return None;
     }
-    let full_body = std::str::from_utf8(&payload_bytes).ok()?;
+    let full_body = &text[..body_with_nl_len];
     let (header_line, entries_body) = full_body.split_once('\n')?;
     let snapshot_seq = header_line
         .strip_prefix(MANIFEST_HEADER_PREFIX)?
