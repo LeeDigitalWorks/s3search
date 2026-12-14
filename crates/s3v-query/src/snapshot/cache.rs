@@ -28,6 +28,73 @@ const WAL_CACHE_MAX_ENTRIES: usize = 1024;
 const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
 const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_RERANK_TWO_HIT_ENTRIES: usize = 16_384;
+const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 4_096;
+
+/// Parsed columnar rerank directory header, sorted keys, and sequences cached per page SHA-256.
+#[derive(Clone, Debug)]
+pub struct CachedColumnarRerankIndex {
+    pub header: s3v_format::ColumnarRerankHeader,
+    pub keys: Vec<String>,
+    pub sequences: Vec<u64>,
+}
+
+/// Bounded instance-owned LRU cache of parsed columnar rerank page directories keyed by SHA-256.
+pub struct ColumnarRerankIndexCache {
+    entries: parking_lot::Mutex<lru::LruCache<String, Arc<CachedColumnarRerankIndex>>>,
+}
+
+impl ColumnarRerankIndexCache {
+    pub fn new() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(lru::LruCache::new(
+                NonZeroUsize::new(MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES)
+                    .expect("non-zero columnar rerank index cache capacity"),
+            )),
+        }
+    }
+
+    pub fn get(&self, sha256: &str) -> Option<Arc<CachedColumnarRerankIndex>> {
+        self.entries.lock().get(sha256).cloned()
+    }
+
+    pub fn put(&self, sha256: String, entry: Arc<CachedColumnarRerankIndex>) {
+        self.entries.lock().put(sha256, entry);
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().clear();
+    }
+
+    pub fn evict_tenant(&self, tenant: &str) -> usize {
+        self.evict_matching(|entry| entry.header.index.tenant == tenant)
+    }
+
+    pub fn evict_index(&self, id: &IndexId) -> usize {
+        self.evict_matching(|entry| &entry.header.index == id)
+    }
+
+    fn evict_matching(&self, mut pred: impl FnMut(&CachedColumnarRerankIndex) -> bool) -> usize {
+        let mut guard = self.entries.lock();
+        let keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| pred(entry))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = 0;
+        for k in keys {
+            if guard.pop(&k).is_some() {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+}
+
+impl Default for ColumnarRerankIndexCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 fn scaled_cache_entries(
     sub_budget: usize,
@@ -230,6 +297,7 @@ impl SnapshotCache {
                 NonZeroUsize::new(MAX_RERANK_TWO_HIT_ENTRIES)
                     .expect("non-zero two-hit filter capacity"),
             )),
+            columnar_rerank_indexes: ColumnarRerankIndexCache::new(),
             hierarchical_l1_partitions: ReadCache::with_capacity(
                 canonical_budget / 4,
                 scaled_cache_entries(
@@ -658,6 +726,10 @@ impl SnapshotCache {
         }
     }
 
+    pub fn columnar_rerank_indexes(&self) -> &ColumnarRerankIndexCache {
+        &self.columnar_rerank_indexes
+    }
+
     /// Two-hit admission for selective-range-capable rerank pages:
     /// 1st cold miss returns `false` (caller uses selective range read);
     /// 2nd hit pops and returns `true` (caller promotes full page to RAM cache).
@@ -694,6 +766,7 @@ impl SnapshotCache {
         evicted += self.centroid_pages.evict_tenant(tenant);
         evicted += self.compact_candidates.evict_tenant(tenant);
         evicted += self.compact_rerank_pages.evict_tenant(tenant);
+        evicted += self.columnar_rerank_indexes.evict_tenant(tenant);
         evicted += self.hierarchical_l1_partitions.evict_tenant(tenant);
         evicted += self.delta_overlays.evict_tenant(tenant);
         evicted += self.filtered_pages.evict_tenant(tenant);
@@ -733,6 +806,7 @@ impl SnapshotCache {
         evicted += self.centroid_pages.evict_index(id);
         evicted += self.compact_candidates.evict_index(id);
         evicted += self.compact_rerank_pages.evict_index(id);
+        evicted += self.columnar_rerank_indexes.evict_index(id);
         evicted += self.hierarchical_l1_partitions.evict_index(id);
         evicted += self.delta_overlays.evict_index(id);
         evicted += self.filtered_pages.evict_index(id);
@@ -1944,5 +2018,137 @@ mod slice2_cache_tests {
             .unwrap();
         assert_eq!(view.page_reads.load(Ordering::SeqCst), 1);
         assert_eq!(view.key_reads.load(Ordering::SeqCst), 3);
+    }
+
+    fn dummy_columnar_header(tenant: &str, index: &str) -> s3v_format::ColumnarRerankHeader {
+        s3v_format::ColumnarRerankHeader {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            },
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            cursor: 1,
+            precision: s3v_format::VectorStoragePrecision::F32,
+            row_count: 1,
+            total_bytes: 64,
+            key_offsets_offset: 16,
+            key_offsets_len: 8,
+            sorted_keys_offset: 24,
+            sorted_keys_len: 4,
+            sequences_offset: 28,
+            sequences_len: 8,
+            vectors_offset: 36,
+            vectors_len: 8,
+            metadata_offsets_offset: 44,
+            metadata_offsets_len: 8,
+            metadata_blob_offset: 52,
+            metadata_blob_len: 12,
+        }
+    }
+
+    #[test]
+    fn columnar_rerank_index_cache_evicts_by_tenant_index_and_bounds_capacity() {
+        let index_cache = ColumnarRerankIndexCache::default();
+        assert!(index_cache.get("missing").is_none());
+
+        let entry_a1 = Arc::new(CachedColumnarRerankIndex {
+            header: dummy_columnar_header("tenant-a", "idx-1"),
+            keys: vec!["k1".into()],
+            sequences: vec![1],
+        });
+        let entry_a2 = Arc::new(CachedColumnarRerankIndex {
+            header: dummy_columnar_header("tenant-a", "idx-2"),
+            keys: vec!["k2".into()],
+            sequences: vec![2],
+        });
+        let entry_b1 = Arc::new(CachedColumnarRerankIndex {
+            header: dummy_columnar_header("tenant-b", "idx-1"),
+            keys: vec!["k3".into()],
+            sequences: vec![3],
+        });
+
+        index_cache.put("sha-a1".into(), Arc::clone(&entry_a1));
+        index_cache.put("sha-a2".into(), Arc::clone(&entry_a2));
+        index_cache.put("sha-b1".into(), Arc::clone(&entry_b1));
+        assert_eq!(index_cache.get("sha-a1").unwrap().keys, vec!["k1"]);
+
+        assert_eq!(
+            index_cache.evict_index(&IndexId {
+                tenant: "tenant-a".into(),
+                index: "idx-1".into(),
+            }),
+            1
+        );
+        assert!(index_cache.get("sha-a1").is_none());
+        assert!(index_cache.get("sha-a2").is_some());
+        assert!(index_cache.get("sha-b1").is_some());
+
+        assert_eq!(index_cache.evict_tenant("tenant-a"), 1);
+        assert!(index_cache.get("sha-a2").is_none());
+        assert!(index_cache.get("sha-b1").is_some());
+
+        index_cache.clear();
+        assert!(index_cache.get("sha-b1").is_none());
+
+        // LRU capacity bound (4096 entries) evicts oldest entry on overflow.
+        for i in 0..=MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES {
+            index_cache.put(
+                format!("sha-{i}"),
+                Arc::new(CachedColumnarRerankIndex {
+                    header: dummy_columnar_header("tenant-lru", "idx-lru"),
+                    keys: vec![format!("k-{i}")],
+                    sequences: vec![i as u64],
+                }),
+            );
+        }
+        assert!(index_cache.get("sha-0").is_none());
+        assert!(
+            index_cache
+                .get(&format!("sha-{MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES}"))
+                .is_some()
+        );
+
+        // SnapshotCache integration: evict_index & evict_tenant clean up columnar_rerank_indexes.
+        let snapshot_cache =
+            SnapshotCache::new(1024 * 1024, Arc::new(EmptyFactory), Arc::new(UnitObserver));
+        snapshot_cache
+            .columnar_rerank_indexes()
+            .put("s-a1".into(), entry_a1);
+        snapshot_cache
+            .columnar_rerank_indexes()
+            .put("s-a2".into(), entry_a2);
+        snapshot_cache
+            .columnar_rerank_indexes()
+            .put("s-b1".into(), entry_b1);
+        assert_eq!(
+            snapshot_cache.evict_index(&IndexId {
+                tenant: "tenant-a".into(),
+                index: "idx-1".into(),
+            }),
+            1
+        );
+        assert!(
+            snapshot_cache
+                .columnar_rerank_indexes()
+                .get("s-a1")
+                .is_none()
+        );
+        assert_eq!(snapshot_cache.evict_tenant("tenant-a"), 1);
+        assert!(
+            snapshot_cache
+                .columnar_rerank_indexes()
+                .get("s-a2")
+                .is_none()
+        );
+        assert!(
+            snapshot_cache
+                .columnar_rerank_indexes()
+                .get("s-b1")
+                .is_some()
+        );
     }
 }

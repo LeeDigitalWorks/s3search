@@ -148,6 +148,12 @@ pub struct Cluster {
     pub filter_terms: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_hints: Option<ClusterFilterHints>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub colocated_rerank: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columnar_rerank_meta: Vec<s3v_format::ColumnarRerankPageMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posting_row_offsets: Vec<u32>,
 }
 
 pub struct PlannedCluster {
@@ -493,6 +499,9 @@ mod tests {
             pages: vec![],
             filter_terms: Some(vec![term("n", &json!(9_007_199_254_740_992_u64))]),
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
         let numeric = Filter::NumericEq {
             field: "n".into(),
@@ -574,6 +583,9 @@ mod tests {
             pages: Vec::new(),
             filter_terms: terms,
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
         let unknown = unknown(None);
         for filter in &filters {
@@ -644,6 +656,9 @@ mod tests {
             pages: vec![],
             filter_terms: Some(vec![term("tier", &json!("gold")), term("n", &json!(10))]),
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
         assert!(cluster.may_match(&Filter::In {
             field: "tier".into(),
@@ -737,6 +752,9 @@ mod tests {
             rerank_pages: Vec::new(),
             filter_terms: None,
             filter_hints: Some(hints.clone()),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
 
         // Backward-compatible serde roundtrip & legacy JSON omit.
@@ -900,14 +918,63 @@ mod tests {
             rerank_pages: Vec::new(),
             filter_terms: planned[0].filter_terms.clone(),
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
         let stripped_json = serde_json::to_string(&stripped).unwrap();
         assert!(!stripped_json.contains("filter_hints"));
+        assert!(!stripped_json.contains("colocated_rerank"));
+        assert!(!stripped_json.contains("columnar_rerank_meta"));
+        assert!(!stripped_json.contains("posting_row_offsets"));
         assert!(
             serde_json::from_str::<Cluster>(&stripped_json)
                 .unwrap()
                 .filter_hints
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cluster_manifest_extensions_roundtrip_and_preserve_legacy_compatibility() {
+        let legacy: Cluster = serde_json::from_value(json!({
+            "center": [0.25, -0.75],
+            "pages": [],
+        }))
+        .unwrap();
+        assert!(!legacy.colocated_rerank);
+        assert!(legacy.columnar_rerank_meta.is_empty());
+        assert!(legacy.posting_row_offsets.is_empty());
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("colocated_rerank"));
+        assert!(!legacy_json.contains("columnar_rerank_meta"));
+        assert!(!legacy_json.contains("posting_row_offsets"));
+
+        let extended = Cluster {
+            center: vec![0.25, -0.75],
+            pages: Vec::new(),
+            encoding: None,
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: true,
+            columnar_rerank_meta: vec![s3v_format::ColumnarRerankPageMeta {
+                row_count: 4,
+                first_cluster_row: 0,
+                precision: s3v_format::VectorStoragePrecision::F16,
+                sequences_offset: 120,
+                vectors_offset: 152,
+                metadata_offsets_offset: 168,
+                metadata_blob_offset: 188,
+                metadata_blob_len: 64,
+                total_plaintext_bytes: 252,
+            }],
+            posting_row_offsets: vec![0, 4],
+        };
+        let encoded = serde_json::to_string(&extended).unwrap();
+        let decoded: Cluster = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.colocated_rerank);
+        assert_eq!(decoded.columnar_rerank_meta, extended.columnar_rerank_meta);
+        assert_eq!(decoded.posting_row_offsets, extended.posting_row_offsets);
     }
 }

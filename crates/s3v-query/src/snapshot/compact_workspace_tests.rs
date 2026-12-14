@@ -410,6 +410,9 @@ impl Fixture {
                 rerank_pages: Vec::new(),
                 filter_terms: None,
                 filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             },
             key: CheckpointKey::new(
                 index,
@@ -1043,6 +1046,9 @@ async fn multi_page_candidate_wave_acquires_single_cpu_permit_without_starvation
             rerank_pages: Vec::new(),
             filter_terms: None,
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         });
     }
 

@@ -317,6 +317,9 @@ impl Fixture {
                 rerank_pages: Vec::new(),
                 filter_terms: None,
                 filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         let mut cache =

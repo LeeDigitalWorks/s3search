@@ -340,7 +340,7 @@ impl<'a> CandidateFrame<'a> {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         match self.inner {
             CandidateFrameInner::Plaintext { payload, encoding } => score_plaintext_frame(
@@ -363,7 +363,7 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                Ok(scorer.score_page(page, cutoff, has_changed, is_changed, visit)?)
+                Ok(scorer.score_page_with_rows(page, cutoff, has_changed, is_changed, visit)?)
             }
         }
     }
@@ -386,7 +386,7 @@ fn score_plaintext_frame<F, V>(
 ) -> Result<bool>
 where
     F: FnMut(&str) -> bool,
-    V: FnMut(u32, u64, &str, f64, &mut f64),
+    V: FnMut(u32, u32, u64, &str, f64, &mut f64),
 {
     let center = center.ok_or_else(|| corrupt("missing compact candidate center"))?;
     let page = s3v_index::compact_candidates::decode(payload, encoding, vector.len())?;
@@ -396,17 +396,17 @@ where
         return Err(corrupt("invalid compact candidate address"));
     }
     let mut eligible = false;
-    page.score_with_metric(
+    page.score_with_metric_rows(
         center,
         metric,
         vector,
-        |ordinal, sequence, key, distance| {
+        |row_in_page, ordinal, sequence, key, distance| {
             if distance <= *cutoff {
                 if has_changed && is_changed(key) {
                     return;
                 }
                 eligible = true;
-                visit(ordinal, sequence, key, distance, cutoff);
+                visit(row_in_page, ordinal, sequence, key, distance, cutoff);
             } else if !eligible && has_changed && !is_changed(key) {
                 eligible = true;
             }
@@ -431,6 +431,28 @@ pub trait ProtectedCandidateBatch: Send + Sync {
     fn supports_prepared_rabitq(&self) -> bool {
         false
     }
+
+    fn colocated_rerank_slice(&self) -> Option<Bytes> {
+        None
+    }
+}
+
+/// One selected candidate row for selective rerank page materialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedRerankCandidate<'a> {
+    pub key: &'a str,
+    pub sequence: u64,
+    pub cluster_row: Option<u32>,
+}
+
+/// Parameters for selective rerank page reads.
+#[derive(Clone, Copy)]
+pub struct SelectedRerankRequest<'a> {
+    pub selected: &'a [SelectedRerankCandidate<'a>],
+    pub include_metadata: bool,
+    pub colocated_rerank: Option<&'a Bytes>,
+    pub columnar_meta: Option<&'a s3v_format::ColumnarRerankPageMeta>,
+    pub index_cache: &'a super::ColumnarRerankIndexCache,
 }
 
 #[async_trait]
@@ -562,7 +584,7 @@ pub trait ProtectedCheckpointView: Send + Sync {
         &self,
         store: SnapshotReadRef<'_>,
         reference: &ObjectRef,
-        _selected_keys: &BTreeSet<&str>,
+        _request: SelectedRerankRequest<'_>,
         workspace: &SharedCompactWorkspaceBudget,
     ) -> Result<CompactPageRecords> {
         self.read_rerank_page_with_workspace(store, reference, workspace)
@@ -715,6 +737,9 @@ mod tests {
             rerank_pages: Vec::new(),
             filter_terms: None,
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         }
     }
 

@@ -656,18 +656,20 @@ macro_rules! impl_protected_view {
                 &self,
                 store: SnapshotReadRef<'_>,
                 reference: &ObjectRef,
-                selected_keys: &BTreeSet<&str>,
+                request: s3v_query::snapshot::SelectedRerankRequest<'_>,
                 workspace: &SharedCompactWorkspaceBudget,
             ) -> QueryResult<CompactPageRecords> {
                 require_centroid_reference(&self.0, reference, true)?;
                 let store = QueryStore::new(store);
+                let prefer_columnar = self.rerank_page_prefers_selective(reference);
                 read_rerank_page_selected_with_workspace(
                     &store,
                     &self.0.index,
                     &self.0.schema,
                     self.0.centroid_page_watermark(reference),
                     reference,
-                    selected_keys,
+                    prefer_columnar,
+                    request,
                     workspace,
                 )
                 .await
@@ -679,7 +681,8 @@ macro_rules! impl_protected_view {
                     .hierarchical_ivf
                     .as_ref()
                     .is_some_and(|dir| dir.columnar_rerank.is_some() && dir.local_rerank)
-                    && reference.key.contains("/l1-rerank/")
+                    && (reference.key.contains("/l1-rerank/")
+                        || reference.key.contains("/l1-postings/"))
             }
 
             async fn read_candidate_batch(
@@ -698,11 +701,25 @@ macro_rules! impl_protected_view {
                 let payload = crate::storage::BlobStore::get(&store_adapter, reference)
                     .await
                     .map_err(QueryError::backend)?;
+                let (payload, colocated_rerank) =
+                    if !bundled && payload.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
+                        let (postings_range, rerank_range) =
+                            s3v_format::decode_colocated_cluster_block(&payload)
+                                .map_err(crate::Error::from)
+                                .map_err(QueryError::backend)?;
+                        (
+                            payload.slice(postings_range),
+                            Some(payload.slice(rerank_range)),
+                        )
+                    } else {
+                        (payload, None)
+                    };
                 Ok(Arc::new(RootCandidateBatch {
                     payload,
                     encoding,
                     dimension: checkpoint.schema.dimension,
                     bundled,
+                    colocated_rerank,
                     decoded: std::sync::OnceLock::new(),
                 }))
             }
@@ -737,14 +754,20 @@ fn require_centroid_reference(
         }
         let prefix = super::hierarchical_ivf::checkpoint_prefix_from_dir(dir)
             .map_err(QueryError::backend)?;
-        let expected_family = if rerank { "l1-rerank" } else { "l1-postings" };
         let valid = reference
             .key
             .strip_prefix(prefix)
             .and_then(|rest| rest.strip_prefix('/'))
             .map(|rel| rel.split('/').collect::<Vec<_>>())
             .is_some_and(|parts| match parts.as_slice() {
-                [family, l0, l1, page] if *family == expected_family => {
+                [family, l0, l1, page]
+                    if if rerank {
+                        *family == "l1-rerank"
+                            || (dir.columnar_rerank.is_some() && *family == "l1-postings")
+                    } else {
+                        *family == "l1-postings"
+                    } =>
+                {
                     parse_canonical_ordinal(l0, dir.l0_count).is_some()
                         && parse_canonical_ordinal(
                             l1,
@@ -805,6 +828,7 @@ struct RootCandidateBatch {
     encoding: s3v_index::Encoding,
     dimension: usize,
     bundled: bool,
+    colocated_rerank: Option<Bytes>,
     decoded: std::sync::OnceLock<Vec<(usize, s3v_index::compact_candidates::OwnedPage)>>,
 }
 
@@ -855,6 +879,10 @@ impl ProtectedCandidateBatch for RootCandidateBatch {
                 | s3v_index::Encoding::ExRaBitQ2
                 | s3v_index::Encoding::ExRaBitQ4
         ) && self.dimension > 0
+    }
+
+    fn colocated_rerank_slice(&self) -> Option<Bytes> {
+        self.colocated_rerank.clone()
     }
 
     fn frame_for_member(&self, member: usize) -> QueryResult<Option<CandidateFrame<'_>>> {
@@ -1478,6 +1506,9 @@ mod tests {
             pages,
             filter_terms: None,
             filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
         let mut view = RootCheckpointView::new(base);
         view.0.centroids = Some(vec![cluster(vec![reference.clone()])]);
@@ -1615,6 +1646,7 @@ mod tests {
             encoding: s3v_index::Encoding::Int8,
             dimension: 0,
             bundled: false,
+            colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
         };
         let frames = unbundled.frames(41).unwrap();
@@ -1627,6 +1659,7 @@ mod tests {
             encoding: s3v_index::Encoding::Int8,
             dimension: 0,
             bundled: true,
+            colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
         };
         let Err(error) = bundled.frames(0) else {
@@ -1867,6 +1900,7 @@ mod tests {
             encoding: s3v_index::Encoding::Int8,
             dimension: 2,
             bundled: true,
+            colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
         };
         assert!(bundled.frame_for_member(0).unwrap().is_some());
@@ -1879,6 +1913,7 @@ mod tests {
             encoding: s3v_index::Encoding::Int8,
             dimension: 2,
             bundled: false,
+            colocated_rerank: None,
             decoded: std::sync::OnceLock::new(),
         };
         assert!(unbundled.frame_for_member(7).unwrap().is_some());

@@ -311,7 +311,15 @@ pub(super) fn validate_l1_partition(
                 &format!("{prefix}/l1-postings/{expected_l0}/{l1}/{page}"),
             )?;
         }
-        if expect_rerank {
+        if cluster.colocated_rerank {
+            if !expect_rerank
+                || dir.columnar_rerank.is_none()
+                || cluster.pages.len() != 1
+                || cluster.rerank_pages != cluster.pages
+            {
+                return Err(corrupt("hierarchical L1 colocated rerank metadata invalid"));
+            }
+        } else if expect_rerank {
             if cluster.rerank_pages.is_empty()
                 || cluster.rerank_pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER
             {
@@ -325,6 +333,42 @@ pub(super) fn validate_l1_partition(
             }
         } else if !cluster.rerank_pages.is_empty() {
             return Err(corrupt("unexpected hierarchical L1 rerank pages"));
+        }
+
+        if !cluster.columnar_rerank_meta.is_empty() {
+            if !expect_rerank
+                || dir.columnar_rerank.is_none()
+                || cluster.columnar_rerank_meta.len() != cluster.rerank_pages.len()
+            {
+                return Err(corrupt("hierarchical L1 columnar rerank meta invalid"));
+            }
+            let mut expected_first_row = 0u32;
+            for meta in &cluster.columnar_rerank_meta {
+                meta.validate(
+                    schema.dimension,
+                    centroid_blocks::SCALED_RERANK_BLOCK_BYTES as u64,
+                )
+                .map_err(|_| corrupt("hierarchical L1 columnar rerank meta invalid"))?;
+                if meta.first_cluster_row != expected_first_row {
+                    return Err(corrupt(
+                        "hierarchical L1 columnar rerank meta row offset mismatch",
+                    ));
+                }
+                expected_first_row = expected_first_row
+                    .checked_add(meta.row_count)
+                    .ok_or_else(|| corrupt("hierarchical L1 columnar rerank row count overflow"))?;
+            }
+        }
+
+        if !cluster.posting_row_offsets.is_empty()
+            && (cluster.posting_row_offsets.len() != cluster.pages.len()
+                || cluster.posting_row_offsets[0] != 0
+                || cluster
+                    .posting_row_offsets
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1]))
+        {
+            return Err(corrupt("hierarchical L1 posting row offsets invalid"));
         }
     }
     Ok(())
@@ -436,24 +480,28 @@ fn sample_budget(options: HierarchicalTrainingOptions, dimension: usize) -> usiz
     desired.min(work_cap).max(1)
 }
 
-struct PreparedL1Cluster {
-    filter_terms: Option<Vec<u64>>,
-    filter_hints: s3v_index::centroid_blocks::ClusterFilterHints,
-    posting_pages: Vec<Bytes>,
-    rerank_pages: Vec<Bytes>,
+pub(super) struct PreparedL1Cluster {
+    pub(super) filter_terms: Option<Vec<u64>>,
+    pub(super) filter_hints: s3v_index::centroid_blocks::ClusterFilterHints,
+    pub(super) posting_pages: Vec<Bytes>,
+    pub(super) rerank_pages: Vec<Bytes>,
+    pub(super) colocated_rerank: bool,
+    pub(super) columnar_rerank_meta: Vec<s3v_format::ColumnarRerankPageMeta>,
+    pub(super) posting_row_offsets: Vec<u32>,
 }
 
-struct L1EncodeContext<'a> {
-    id: &'a IndexId,
-    schema: &'a IndexSchema,
-    cursor: u64,
-    encoding: Option<CompactEncoding>,
-    local_rerank: bool,
-    columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
-    canonical_ranges: Option<&'a [RecordPageRange]>,
+pub(super) struct L1EncodeContext<'a> {
+    pub(super) id: &'a IndexId,
+    pub(super) schema: &'a IndexSchema,
+    pub(super) cursor: u64,
+    pub(super) encoding: Option<CompactEncoding>,
+    pub(super) local_rerank: bool,
+    pub(super) columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
+    pub(super) colocated_max_bytes: Option<usize>,
+    pub(super) canonical_ranges: Option<&'a [RecordPageRange]>,
 }
 
-fn encode_l1_cluster_pages(
+pub(super) fn encode_l1_cluster_pages(
     ctx: &L1EncodeContext<'_>,
     center: &[f64],
     mut bucket: Vec<VersionedDocument>,
@@ -465,6 +513,7 @@ fn encode_l1_cluster_pages(
         encoding,
         local_rerank,
         columnar_rerank,
+        colocated_max_bytes,
         canonical_ranges,
     } = *ctx;
     bucket.sort_by(|a, b| a.document.key.cmp(&b.document.key));
@@ -484,27 +533,37 @@ fn encode_l1_cluster_pages(
                     "{enc:?} compact encoding unsupported for hierarchical IVF schema"
                 )));
             }
-            let rerank_blocks = if local_rerank {
+            let (rerank_blocks, columnar_rerank_meta) = if local_rerank {
                 if let Some(precision) = columnar_rerank {
-                    s3v_format::encode_columnar_rerank_pages_with_limit(
+                    let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
                         id,
                         schema,
                         cursor,
                         precision,
                         bucket.iter(),
                         centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
-                    )?
+                    )?;
+                    let mut blocks = Vec::with_capacity(encoded.len());
+                    let mut metas = Vec::with_capacity(encoded.len());
+                    for (bytes, range, meta) in encoded {
+                        blocks.push((bytes, range));
+                        metas.push(meta);
+                    }
+                    (blocks, metas)
                 } else {
-                    packed_vectors::encode_pages_with_limit(
-                        id,
-                        schema,
-                        cursor,
-                        bucket.iter(),
-                        centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
-                    )?
+                    (
+                        packed_vectors::encode_pages_with_limit(
+                            id,
+                            schema,
+                            cursor,
+                            bucket.iter(),
+                            centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
+                        )?,
+                        Vec::new(),
+                    )
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             if rerank_blocks.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
                 return Err(Error::Capacity(
@@ -512,8 +571,20 @@ fn encode_l1_cluster_pages(
                 ));
             }
             let rows_per_page = enc.max_page_rows(schema.dimension).max(1);
+            let capture_offsets = local_rerank && columnar_rerank.is_some();
             let mut posting_pages = Vec::new();
+            let mut posting_row_offsets = Vec::new();
+            let mut cumulative_rows = 0u32;
             for chunk in bucket.chunks(rows_per_page) {
+                if capture_offsets {
+                    posting_row_offsets.push(cumulative_rows);
+                    let chunk_len = u32::try_from(chunk.len()).map_err(|_| {
+                        Error::Capacity("hierarchical L1 cluster row count exceeds u32".into())
+                    })?;
+                    cumulative_rows = cumulative_rows.checked_add(chunk_len).ok_or_else(|| {
+                        Error::Capacity("hierarchical L1 cluster row offset overflow".into())
+                    })?;
+                }
                 let rows = chunk
                     .iter()
                     .map(|record| {
@@ -552,11 +623,38 @@ fn encode_l1_cluster_pages(
                     "hierarchical L1 cluster posting page count exceeds 1024".into(),
                 ));
             }
+            let mut rerank_pages: Vec<Bytes> =
+                rerank_blocks.into_iter().map(|(bytes, _)| bytes).collect();
+            let mut colocated_rerank = false;
+            if local_rerank
+                && columnar_rerank.is_some()
+                && posting_pages.len() == 1
+                && rerank_pages.len() == 1
+                && let Some(max_bytes) = colocated_max_bytes
+            {
+                let max_bytes = max_bytes.min(MAX_BATCH_BYTES);
+                let combined_len = 13usize
+                    .checked_add(posting_pages[0].len())
+                    .and_then(|n| n.checked_add(rerank_pages[0].len()));
+                if combined_len.is_some_and(|len| len <= max_bytes) {
+                    let colocated_block = s3v_format::encode_colocated_cluster_block(
+                        &posting_pages[0],
+                        &rerank_pages[0],
+                        max_bytes,
+                    )?;
+                    posting_pages = vec![colocated_block];
+                    rerank_pages.clear();
+                    colocated_rerank = true;
+                }
+            }
             Ok(PreparedL1Cluster {
                 filter_terms,
                 filter_hints,
                 posting_pages,
-                rerank_pages: rerank_blocks.into_iter().map(|(bytes, _)| bytes).collect(),
+                rerank_pages,
+                colocated_rerank,
+                columnar_rerank_meta,
+                posting_row_offsets,
             })
         }
         Some(other) => Err(Error::Invalid(format!(
@@ -580,6 +678,9 @@ fn encode_l1_cluster_pages(
                 filter_hints,
                 posting_pages: pages.into_iter().map(|(bytes, _)| bytes).collect(),
                 rerank_pages: Vec::new(),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
         }
     }
@@ -786,6 +887,7 @@ pub(super) async fn build_hierarchical_ivf(
                 encoding: compact_encoding,
                 local_rerank: effective_local_rerank,
                 columnar_rerank: effective_columnar_rerank,
+                colocated_max_bytes: train_options.colocated_max_bytes,
                 canonical_ranges: canonical_owned.as_deref(),
             };
             active_buckets
@@ -802,12 +904,15 @@ pub(super) async fn build_hierarchical_ivf(
             Rerank(usize, usize),
         }
 
-        let mut cluster_metas: Vec<(
-            usize,
-            usize,
-            Option<Vec<u64>>,
-            s3v_index::centroid_blocks::ClusterFilterHints,
-        )> = Vec::with_capacity(prepared.len());
+        struct ClusterBuildMeta {
+            colocated_rerank: bool,
+            filter_terms: Option<Vec<u64>>,
+            filter_hints: s3v_index::centroid_blocks::ClusterFilterHints,
+            columnar_rerank_meta: Vec<s3v_format::ColumnarRerankPageMeta>,
+            posting_row_offsets: Vec<u32>,
+        }
+
+        let mut cluster_metas: Vec<ClusterBuildMeta> = Vec::with_capacity(prepared.len());
         let mut posting_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(prepared.len());
         let mut rerank_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(prepared.len());
         let mut upload_tasks = Vec::new();
@@ -838,12 +943,13 @@ pub(super) async fn build_hierarchical_ivf(
             }
             posting_slots.push(vec![None; page_count]);
             rerank_slots.push(vec![None; rerank_count]);
-            cluster_metas.push((
-                page_count,
-                rerank_count,
-                item.filter_terms,
-                item.filter_hints,
-            ));
+            cluster_metas.push(ClusterBuildMeta {
+                colocated_rerank: item.colocated_rerank,
+                filter_terms: item.filter_terms,
+                filter_hints: item.filter_hints,
+                columnar_rerank_meta: item.columnar_rerank_meta,
+                posting_row_offsets: item.posting_row_offsets,
+            });
         }
 
         let mut in_flight = FuturesUnordered::new();
@@ -875,22 +981,31 @@ pub(super) async fn build_hierarchical_ivf(
             .into_iter()
             .zip(posting_slots)
             .zip(rerank_slots)
-            .map(|(((_, _, filter_terms, filter_hints), p_slots), r_slots)| {
+            .map(|((meta, p_slots), r_slots)| {
                 let pages = p_slots
                     .into_iter()
                     .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
                     .collect::<Result<Vec<_>>>()?;
-                let rerank_pages = r_slots
-                    .into_iter()
-                    .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
-                    .collect::<Result<Vec<_>>>()?;
+                let rerank_pages = if meta.colocated_rerank {
+                    pages.clone()
+                } else {
+                    r_slots
+                        .into_iter()
+                        .map(|s| {
+                            s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into()))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
                 Ok(centroid_blocks::Cluster {
                     center: Vec::new(),
                     pages,
                     encoding: compact_encoding,
                     rerank_pages,
-                    filter_terms,
-                    filter_hints: Some(filter_hints),
+                    filter_terms: meta.filter_terms,
+                    filter_hints: Some(meta.filter_hints),
+                    colocated_rerank: meta.colocated_rerank,
+                    columnar_rerank_meta: meta.columnar_rerank_meta,
+                    posting_row_offsets: meta.posting_row_offsets,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

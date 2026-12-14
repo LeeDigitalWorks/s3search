@@ -2,15 +2,15 @@ use super::{
     CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, CheckpointPageKeyRef,
     Error, FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming,
     PhaseTimer, PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView, Records,
-    Result, SharedCentroidPageScratchBudget, SharedCompactWorkspaceBudget, SharedWalBatchBudget,
-    Snapshot, SnapshotCache, SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit,
-    centroid_page_budget, compact_workspace, json_value_charge, read_cpu_permit, replay_cache,
-    route_plan,
+    Result, SelectedRerankCandidate, SelectedRerankRequest, SharedCentroidPageScratchBudget,
+    SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotRead,
+    SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit, centroid_page_budget,
+    compact_workspace, json_value_charge, read_cpu_permit, replay_cache, route_plan,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
 use std::{
-    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -749,7 +749,8 @@ pub(super) async fn search_centroid_pages_overlay(
     Ok((hits, Arc::new(records)))
 }
 
-pub(super) const CLUSTER_NONE: u32 = u32::MAX;
+pub(super) const CLUSTER_NONE: u16 = u16::MAX;
+const CLUSTER_ROW_NONE: u32 = u32::MAX;
 
 /// Small-string optimized document key for compact ANN candidates.
 /// Stores keys up to 46 UTF-8 bytes inline (covering 36-byte UUIDs and 40-byte
@@ -851,8 +852,9 @@ impl Ord for CandidateKey {
 pub(super) struct CompactCandidate {
     pub(super) distance: f64,
     pub(super) key: CandidateKey,
-    ordinal: u32,
-    cluster: u32,
+    cluster_row: u32,
+    ordinal: u16,
+    cluster: u16,
     sequence: u64,
 }
 
@@ -863,18 +865,31 @@ impl CompactCandidate {
     }
 
     #[inline]
-    pub(super) fn from_cluster(cluster: Option<usize>) -> u32 {
+    pub(super) fn from_cluster(cluster: Option<usize>) -> u16 {
         match cluster {
             None => CLUSTER_NONE,
             Some(index) => {
                 let compact =
-                    u32::try_from(index).expect("compact candidate cluster index must fit in u32");
+                    u16::try_from(index).expect("compact candidate cluster index must fit in u16");
                 assert!(
                     compact != CLUSTER_NONE,
                     "compact candidate cluster index collides with CLUSTER_NONE"
                 );
                 compact
             }
+        }
+    }
+
+    #[inline]
+    pub(super) fn cluster_row(&self) -> Option<u32> {
+        (self.cluster_row != CLUSTER_ROW_NONE).then_some(self.cluster_row)
+    }
+
+    #[inline]
+    fn from_cluster_row(row: Option<u32>) -> u32 {
+        match row {
+            Some(value) if value != CLUSTER_ROW_NONE => value,
+            _ => CLUSTER_ROW_NONE,
         }
     }
 }
@@ -994,6 +1009,7 @@ struct SelectedClusterTarget {
     q_rel_norm_sq: f64,
     local: bool,
     page_count: usize,
+    page_row_offset: Option<u32>,
 }
 
 struct ScoredBatchItem {
@@ -1107,6 +1123,48 @@ struct CompactScoreContext<'a> {
     limit: usize,
 }
 
+struct ColocatedRerankStore<'a> {
+    inner: SnapshotReadRef<'a>,
+    expected: &'a ObjectRef,
+    payload: &'a bytes::Bytes,
+}
+
+#[async_trait::async_trait]
+impl SnapshotRead for ColocatedRerankStore<'_> {
+    async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+        if reference == self.expected {
+            Ok(self.payload.clone())
+        } else {
+            self.inner.get(reference).await
+        }
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        if reference == self.expected {
+            let map_layout = |err: s3v_format::layout::LayoutError| match err {
+                s3v_format::layout::LayoutError::Invalid(m) => Error::Invalid(m),
+                s3v_format::layout::LayoutError::Corrupt(m) => Error::Corrupt(m),
+                s3v_format::layout::LayoutError::Capacity(m) => Error::Capacity(m),
+                s3v_format::layout::LayoutError::Unauthorized => {
+                    Error::Invalid("unauthorized layout access".into())
+                }
+            };
+            s3v_format::layout::validate_plaintext_ranges(ranges).map_err(map_layout)?;
+            s3v_format::layout::slice_plaintext_ranges(self.payload, ranges).map_err(map_layout)
+        } else {
+            self.inner.get_plaintext_ranges(reference, ranges).await
+        }
+    }
+
+    fn route_work(&self) -> Option<&super::QueryRouteWork> {
+        self.inner.route_work()
+    }
+}
+
 #[inline]
 fn score_compact_frame(
     ctx: &CompactScoreContext<'_>,
@@ -1116,6 +1174,11 @@ fn score_compact_frame(
     cutoff: &mut f64,
     candidates_in: &mut compact_workspace::CompactCandidates,
 ) -> Result<bool> {
+    if target.page_count > usize::from(u16::MAX) + 1 {
+        return Err(Error::Corrupt(
+            "compact candidate page count exceeds ordinal range".into(),
+        ));
+    }
     let target_cluster = CompactCandidate::from_cluster(target.local.then_some(target.index));
     frame.score_threshold_with_cluster_scorer(
         scorer,
@@ -1127,12 +1190,19 @@ fn score_compact_frame(
         cutoff,
         ctx.has_changed,
         |key| ctx.changed.contains(key),
-        |ordinal, sequence, key, distance, cutoff_ref| {
+        |row_in_page, ordinal, sequence, key, distance, cutoff_ref| {
+            let cluster_row = CompactCandidate::from_cluster_row(
+                target
+                    .page_row_offset
+                    .and_then(|base| base.checked_add(row_in_page)),
+            );
+            let compact_ordinal = ordinal as u16;
             if candidates_in.values.len() < ctx.limit {
                 candidates_in.values.push(CompactCandidate {
                     distance,
                     key: CandidateKey::from_str(key),
-                    ordinal,
+                    cluster_row,
+                    ordinal: compact_ordinal,
                     cluster: target_cluster,
                     sequence,
                 });
@@ -1154,7 +1224,8 @@ fn score_compact_frame(
             let mut worst = candidates_in.values.peek_mut().expect("non-empty heap");
             worst.distance = distance;
             worst.key.assign(key);
-            worst.ordinal = ordinal;
+            worst.cluster_row = cluster_row;
+            worst.ordinal = compact_ordinal;
             worst.cluster = target_cluster;
             worst.sequence = sequence;
             drop(worst);
@@ -1280,11 +1351,12 @@ pub(super) async fn search_compact_pages_timed(
         })
         .max(request.top_k);
     let mut candidates = workspace.candidates(limit)?;
+    let mut colocated_reranks: BTreeMap<(usize, usize), bytes::Bytes> = BTreeMap::new();
     let mut bundle_wait = cache.posting_cpu_wait_budget;
     let mut remaining = request.probes.min(ranked.len());
     let mut next = 0;
     let mut refs: Vec<&ObjectRef> = Vec::new();
-    let mut cluster_batch_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut cluster_batch_pairs: Vec<(usize, usize, usize)> = Vec::new();
     let mut batch_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
     let mut batch_items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> = Vec::new();
@@ -1314,7 +1386,7 @@ pub(super) async fn search_compact_pages_timed(
         cluster_batch_pairs.clear();
         if wave_len <= 32 {
             for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
-                for reference in &cluster.pages {
+                for (page_idx, reference) in cluster.pages.iter().enumerate() {
                     let batch_idx = if let Some(pos) =
                         refs.iter().position(|&existing| existing == reference)
                     {
@@ -1324,25 +1396,26 @@ pub(super) async fn search_compact_pages_timed(
                         refs.push(reference);
                         pos
                     };
-                    cluster_batch_pairs.push((batch_idx, index));
+                    cluster_batch_pairs.push((batch_idx, index, page_idx));
                 }
             }
         } else {
             positions.clear();
             positions.reserve(wave_len);
             for (index, (_, cluster, _)) in ranked.iter().enumerate().take(end).skip(next) {
-                for reference in &cluster.pages {
+                for (page_idx, reference) in cluster.pages.iter().enumerate() {
                     let batch_idx = *positions.entry(reference).or_insert_with(|| {
                         let pos = refs.len();
                         refs.push(reference);
                         pos
                     });
-                    cluster_batch_pairs.push((batch_idx, index));
+                    cluster_batch_pairs.push((batch_idx, index, page_idx));
                 }
             }
         }
-        cluster_batch_pairs
-            .sort_unstable_by_key(|&(batch_idx, ranked_idx)| (batch_idx, ranked_idx));
+        cluster_batch_pairs.sort_unstable_by_key(|&(batch_idx, ranked_idx, page_idx)| {
+            (batch_idx, ranked_idx, page_idx)
+        });
         batch_ranges.clear();
         batch_ranges.resize(refs.len(), 0..0);
         let mut pair_cursor = 0;
@@ -1449,8 +1522,9 @@ pub(super) async fn search_compact_pages_timed(
             scoring_scratch.scored_batches.reserve(batch_items.len());
             for (batch_idx, batch) in batch_items.drain(..) {
                 let can_omit_center = q_rot_f32.is_some() && batch.supports_prepared_rabitq();
+                let colocated_slice = batch.colocated_rerank_slice();
                 let start = scoring_scratch.targets.len();
-                for &(_, index) in &cluster_batch_pairs[batch_ranges[batch_idx].clone()] {
+                for &(_, index, page_idx) in &cluster_batch_pairs[batch_ranges[batch_idx].clone()] {
                     let (orig_idx, cluster, ranked_dist_sq) = ranked[index];
                     let dist_sq = if use_precomputed_dists
                         && (!ranked_dist_sq.is_finite() || ranked_dist_sq <= 1e-4)
@@ -1465,6 +1539,29 @@ pub(super) async fn search_compact_pages_timed(
                     } else {
                         checkpoint.page_count()
                     };
+                    let page_row_offset = if local {
+                        cluster
+                            .posting_row_offsets
+                            .get(page_idx)
+                            .copied()
+                            .or_else(|| (cluster.pages.len() == 1).then_some(0))
+                    } else {
+                        None
+                    };
+                    if let Some(ref slice) = colocated_slice
+                        && local
+                    {
+                        let rerank_ordinal = if cluster.rerank_pages.len() == 1 {
+                            0
+                        } else {
+                            page_idx
+                        };
+                        if rerank_ordinal < cluster.rerank_pages.len() {
+                            colocated_reranks
+                                .entry((index, rerank_ordinal))
+                                .or_insert_with(|| slice.clone());
+                        }
+                    }
                     let c_rot = cluster_rotations
                         .get(orig_idx)
                         .and_then(|rot| *rot)
@@ -1488,6 +1585,7 @@ pub(super) async fn search_compact_pages_timed(
                         q_rel_norm_sq: dist_sq,
                         local,
                         page_count,
+                        page_row_offset,
                     });
                 }
                 let end = scoring_scratch.targets.len();
@@ -1763,6 +1861,8 @@ pub(super) async fn search_compact_pages_timed(
     }
     candidates.sort_unstable_by_key(|c| (c.cluster, c.ordinal));
 
+    let include_metadata =
+        request.filter.is_some() || !super::prepared_query::skip_matched_records();
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
     let mut prevalidated_records: Vec<(Arc<VersionedDocument>, Option<f64>)> = if use_rerank_cache {
         Vec::with_capacity(selected_count)
@@ -1816,9 +1916,12 @@ pub(super) async fn search_compact_pages_timed(
             if cache_misses.capacity() == 0 {
                 cache_misses.reserve(candidates.len() - group_start);
             }
-            let promote_full = if local
-                .is_some_and(|reference| checkpoint.rerank_page_prefers_selective(reference))
-            {
+            let has_colocated = cluster.is_some_and(|c| {
+                colocated_reranks.contains_key(&(c, ordinal)) || ranked[c].1.colocated_rerank
+            });
+            let promote_full = if local.is_some_and(|reference| {
+                has_colocated || checkpoint.rerank_page_prefers_selective(reference)
+            }) {
                 let owned_rerank_key = CheckpointPageKey {
                     checkpoint: key.clone(),
                     object: rerank_object.clone(),
@@ -1852,6 +1955,7 @@ pub(super) async fn search_compact_pages_timed(
         type DecodedRerankEntry = (Arc<VersionedDocument>, Option<f64>, bool);
         let candidates_slice = candidates.as_slice();
         let ranked_slice = ranked.as_slice();
+        let colocated_reranks_ref = &colocated_reranks;
         let mut pages = futures::stream::iter(cache_misses)
             .map(|miss| async move {
                 let candidates = &candidates_slice[miss.start..miss.end];
@@ -1859,6 +1963,9 @@ pub(super) async fn search_compact_pages_timed(
                 let local: Option<&ObjectRef> = miss
                     .cluster
                     .map(|cluster| &ranked_slice[cluster].1.rerank_pages[ordinal]);
+                let colocated_rerank = miss
+                    .cluster
+                    .and_then(|cluster| colocated_reranks_ref.get(&(cluster, ordinal)));
                 let cache_object = miss
                     .use_cache
                     .then(|| local.unwrap_or_else(|| checkpoint.page_identity(ordinal).object));
@@ -1874,7 +1981,16 @@ pub(super) async fn search_compact_pages_timed(
                                 return Ok(cached);
                             }
                             let page = if let Some(reference) = local {
-                                let list = {
+                                let list = if let Some(colocated) = colocated_rerank {
+                                    let colocated_store = ColocatedRerankStore {
+                                        inner: blobs,
+                                        expected: reference,
+                                        payload: colocated,
+                                    };
+                                    checkpoint
+                                        .read_rerank_page(&colocated_store, reference)
+                                        .await?
+                                } else {
                                     let _read = cache
                                         .centroid_reads
                                         .acquire()
@@ -1929,28 +2045,58 @@ pub(super) async fn search_compact_pages_timed(
                     }
                     Ok(entries)
                 } else {
-                    let selected_keys: BTreeSet<&str> =
-                        candidates.iter().map(|c| c.key.as_str()).collect();
-                    let mut page = {
+                    let mut page = if let Some(reference) = local {
+                        let selected: Vec<SelectedRerankCandidate<'_>> = candidates
+                            .iter()
+                            .map(|c| SelectedRerankCandidate {
+                                key: c.key.as_str(),
+                                sequence: c.sequence,
+                                cluster_row: c.cluster_row(),
+                            })
+                            .collect();
+                        let columnar_meta = miss
+                            .cluster
+                            .and_then(|c| ranked_slice[c].1.columnar_rerank_meta.get(ordinal));
+                        let rerank_request = SelectedRerankRequest {
+                            selected: &selected,
+                            include_metadata,
+                            colocated_rerank,
+                            columnar_meta,
+                            index_cache: cache.columnar_rerank_indexes(),
+                        };
+                        if colocated_rerank.is_some() {
+                            checkpoint
+                                .read_selected_rerank_page_with_workspace(
+                                    blobs,
+                                    reference,
+                                    rerank_request,
+                                    workspace,
+                                )
+                                .await?
+                        } else {
+                            let _read = cache
+                                .centroid_reads
+                                .acquire()
+                                .await
+                                .expect("cache owns semaphore");
+                            checkpoint
+                                .read_selected_rerank_page_with_workspace(
+                                    blobs,
+                                    reference,
+                                    rerank_request,
+                                    workspace,
+                                )
+                                .await?
+                        }
+                    } else {
                         let _read = cache
                             .centroid_reads
                             .acquire()
                             .await
                             .expect("cache owns semaphore");
-                        if let Some(reference) = local {
-                            checkpoint
-                                .read_selected_rerank_page_with_workspace(
-                                    blobs,
-                                    reference,
-                                    &selected_keys,
-                                    workspace,
-                                )
-                                .await?
-                        } else {
-                            checkpoint
-                                .read_page_with_workspace(blobs, ordinal, workspace)
-                                .await?
-                        }
+                        checkpoint
+                            .read_page_with_workspace(blobs, ordinal, workspace)
+                            .await?
                     };
                     cache.metrics.observe_compact_page_read("rerank");
                     let mut entries: Vec<DecodedRerankEntry> = Vec::with_capacity(candidates.len());
@@ -2703,6 +2849,9 @@ mod global_rerank_tests {
                 rerank_pages: Vec::new(),
                 filter_terms: None,
                 filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         let make_ranked = || {
@@ -2767,12 +2916,13 @@ mod compact_candidate_tests {
         distance: f64,
         key: &str,
         cluster: Option<usize>,
-        ordinal: u32,
+        ordinal: u16,
         sequence: u64,
     ) -> CompactCandidate {
         CompactCandidate {
             distance,
             key: CandidateKey::from_str(key),
+            cluster_row: CLUSTER_ROW_NONE,
             ordinal,
             cluster: CompactCandidate::from_cluster(cluster),
             sequence,
@@ -2930,5 +3080,592 @@ mod compact_candidate_tests {
         let neg_zero = candidate(-0.0, "m", None, 0, 1);
         assert!(!candidate_beats_worst(&neg_zero, 0.0, "a"));
         assert!(candidate_beats_worst(&neg_zero, -0.0, "a"));
+    }
+}
+
+#[cfg(test)]
+mod colocated_rerank_tests {
+    use super::*;
+    use crate::snapshot::{
+        CandidateFrame, CanonicalPageIdentity, CompactPageRecords, CompactWorkspaceReservation,
+        ProtectedCheckpointFactory, SharedCompactWorkspaceBudget, SharedDecodedCentroidPageBudget,
+        SnapshotObserver, SnapshotRead, UnitObserver,
+    };
+    use s3v_index::{Encoding, centroid_blocks::Cluster, compact_candidates};
+    use s3v_proto::{Document, IndexSchema, ManifestRef, Metric};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordedSelectedRequest {
+        selected: Vec<(String, u64, Option<u32>)>,
+        include_metadata: bool,
+        colocated_rerank: Option<bytes::Bytes>,
+        columnar_meta: Option<s3v_format::ColumnarRerankPageMeta>,
+    }
+
+    struct ColocatedBatch {
+        payload: bytes::Bytes,
+        colocated_slice: std::sync::Mutex<Option<bytes::Bytes>>,
+        retain_colocated: bool,
+    }
+
+    impl ProtectedCandidateBatch for ColocatedBatch {
+        fn frames(&self, single_member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Ok(vec![(
+                single_member,
+                CandidateFrame::from_plaintext(&self.payload, Encoding::Int8),
+            )])
+        }
+
+        fn frame_for_member(&self, _member: usize) -> Result<Option<CandidateFrame<'_>>> {
+            Ok(Some(CandidateFrame::from_plaintext(
+                &self.payload,
+                Encoding::Int8,
+            )))
+        }
+
+        fn colocated_rerank_slice(&self) -> Option<bytes::Bytes> {
+            let mut guard = self.colocated_slice.lock().unwrap();
+            if self.retain_colocated {
+                guard.clone()
+            } else {
+                guard.take()
+            }
+        }
+    }
+
+    struct DecodedColocatedBatch {
+        page: compact_candidates::OwnedPage,
+        colocated_slice: std::sync::Mutex<Option<bytes::Bytes>>,
+    }
+
+    impl ProtectedCandidateBatch for DecodedColocatedBatch {
+        fn frames(&self, single_member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Ok(vec![(
+                single_member,
+                CandidateFrame::from_decoded(&self.page),
+            )])
+        }
+
+        fn frame_for_member(&self, _member: usize) -> Result<Option<CandidateFrame<'_>>> {
+            Ok(Some(CandidateFrame::from_decoded(&self.page)))
+        }
+
+        fn colocated_rerank_slice(&self) -> Option<bytes::Bytes> {
+            self.colocated_slice.lock().unwrap().take()
+        }
+    }
+
+    struct ColocatedView {
+        clusters_list: Vec<Cluster>,
+        batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        rerank_docs: Vec<VersionedDocument>,
+        selected_requests: Mutex<Vec<RecordedSelectedRequest>>,
+        full_rerank_reads: AtomicUsize,
+        full_rerank_via_colocated: AtomicUsize,
+        remote_store_gets: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for ColocatedView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            Some(&self.clusters_list)
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::Int8)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            store: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            self.full_rerank_reads.fetch_add(1, Ordering::SeqCst);
+            if let Ok(bytes) = store.get(reference).await
+                && bytes.as_ref() == b"colocated-rerank-payload"
+            {
+                self.full_rerank_via_colocated
+                    .fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.remote_store_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(self.rerank_docs.clone())
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_selected_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _reference: &ObjectRef,
+            request: SelectedRerankRequest<'_>,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            let selected = request
+                .selected
+                .iter()
+                .map(|c| (c.key.to_owned(), c.sequence, c.cluster_row))
+                .collect();
+            self.selected_requests
+                .lock()
+                .unwrap()
+                .push(RecordedSelectedRequest {
+                    selected,
+                    include_metadata: request.include_metadata,
+                    colocated_rerank: request.colocated_rerank.cloned(),
+                    columnar_meta: request.columnar_meta.cloned(),
+                });
+            let mut records = Records::new();
+            for item in request.selected {
+                if let Some(doc) = self
+                    .rerank_docs
+                    .iter()
+                    .find(|d| d.document.key == item.key && d.sequence == item.sequence)
+                {
+                    records.insert(doc.document.key.clone(), doc.clone());
+                }
+            }
+            let reservation: CompactWorkspaceReservation = workspace
+                .retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: records.len(),
+                        header_bytes: 64,
+                    },
+                    2,
+                    compact_workspace::CompactPageKind::LocalRerank,
+                )
+                .unwrap();
+            Ok(CompactPageRecords::new(records, reservation))
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            _: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            Ok(Arc::clone(&self.batches[&reference.key]))
+        }
+    }
+
+    struct DummyStore;
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for DummyStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            Err(Error::Dependency("remote store not expected".into()))
+        }
+    }
+
+    struct DummyFactory;
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for DummyFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<crate::snapshot::TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<crate::snapshot::ProtectedView> {
+            unreachable!()
+        }
+    }
+
+    fn doc(key: &str, vec: Vec<f32>, sequence: u64) -> VersionedDocument {
+        VersionedDocument {
+            sequence,
+            document: Document {
+                key: key.to_owned(),
+                vector: vec,
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }
+    }
+
+    fn obj(key: &str) -> ObjectRef {
+        ObjectRef {
+            key: key.to_owned(),
+            sha256: "a".repeat(64),
+            bytes: 256,
+        }
+    }
+
+    #[tokio::test]
+    async fn colocated_rerank_slice_routes_first_hit_without_extra_get_and_computes_cluster_row() {
+        let docs = vec![
+            doc("k0", vec![0.1, 0.0], 1),
+            doc("k1", vec![0.2, 0.0], 2),
+            doc("k2", vec![0.3, 0.0], 3),
+            doc("k3", vec![0.4, 0.0], 4),
+        ];
+        let payload0 = compact_candidates::encode_with_metric(
+            Encoding::Int8,
+            Metric::Euclidean,
+            &[0.0, 0.0],
+            2,
+            [(0u32, &docs[0]), (0u32, &docs[1])],
+        )
+        .unwrap();
+        let payload1 = compact_candidates::encode_with_metric(
+            Encoding::Int8,
+            Metric::Euclidean,
+            &[0.0, 0.0],
+            2,
+            [(0u32, &docs[2]), (0u32, &docs[3])],
+        )
+        .unwrap();
+        let meta0 = s3v_format::ColumnarRerankPageMeta {
+            row_count: 4,
+            first_cluster_row: 0,
+            precision: s3v_format::VectorStoragePrecision::F16,
+            sequences_offset: 120,
+            vectors_offset: 152,
+            metadata_offsets_offset: 168,
+            metadata_blob_offset: 188,
+            metadata_blob_len: 0,
+            total_plaintext_bytes: 188,
+        };
+        let colocated_bytes = bytes::Bytes::from_static(b"colocated-rerank-payload");
+        let cluster = Cluster {
+            center: vec![0.0, 0.0],
+            pages: vec![obj("cand-0"), obj("cand-1")],
+            encoding: Some(Encoding::Int8),
+            rerank_pages: vec![obj("rerank-0")],
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: true,
+            columnar_rerank_meta: vec![meta0.clone()],
+            posting_row_offsets: vec![0, 2],
+        };
+        let view = ColocatedView {
+            clusters_list: vec![cluster.clone()],
+            batches: HashMap::from([
+                (
+                    "cand-0".into(),
+                    Arc::new(DecodedColocatedBatch {
+                        page: compact_candidates::decode_owned(&payload0, Encoding::Int8, 2)
+                            .unwrap(),
+                        colocated_slice: std::sync::Mutex::new(Some(colocated_bytes.clone())),
+                    }) as Arc<dyn ProtectedCandidateBatch>,
+                ),
+                (
+                    "cand-1".into(),
+                    Arc::new(ColocatedBatch {
+                        payload: payload1,
+                        colocated_slice: std::sync::Mutex::new(Some(colocated_bytes.clone())),
+                        retain_colocated: false,
+                    }) as Arc<dyn ProtectedCandidateBatch>,
+                ),
+            ]),
+            rerank_docs: docs,
+            selected_requests: Mutex::new(Vec::new()),
+            full_rerank_reads: AtomicUsize::new(0),
+            full_rerank_via_colocated: AtomicUsize::new(0),
+            remote_store_gets: AtomicUsize::new(0),
+        };
+
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "i".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let key = CheckpointKey::new(
+            id,
+            schema,
+            ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 10,
+                object: obj("manifest"),
+            },
+        );
+        let observer: Arc<dyn SnapshotObserver> = Arc::new(UnitObserver);
+        let mut cache = SnapshotCache::new(4 * 1024 * 1024, Arc::new(DummyFactory), observer);
+        cache.share_checkpoint_loads(true);
+        let workspace =
+            SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let clusters = [&cluster];
+        let changed = BTreeSet::new();
+        let request = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 4,
+            probes: 1,
+            filter: None,
+        };
+
+        // 1st hit (with skip_matched_records=true): uses selective path with colocated_rerank,
+        // include_metadata=false, columnar_meta=Some(meta0), and exact cluster_row 0..4 across
+        // both decoded and plaintext posting frames. Zero full rerank reads!
+        let (hits1, _) = super::super::prepared_query::with_skip_matched_records(true, async {
+            search_compact_pages(
+                &DummyStore,
+                &cache,
+                cpu.clone(),
+                &workspace,
+                &key,
+                &view,
+                Encoding::Int8,
+                &clusters,
+                request,
+                Some(4),
+                Records::new(),
+                &changed,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits1.len(), 4);
+        assert_eq!(view.full_rerank_reads.load(Ordering::SeqCst), 0);
+        {
+            let recorded = view.selected_requests.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(!recorded[0].include_metadata);
+            assert_eq!(recorded[0].colocated_rerank, Some(colocated_bytes.clone()));
+            assert_eq!(recorded[0].columnar_meta, Some(meta0.clone()));
+            let mut rows: Vec<(String, u64, Option<u32>)> = recorded[0].selected.clone();
+            rows.sort_by_key(|(_, seq, _)| *seq);
+            assert_eq!(
+                rows,
+                vec![
+                    ("k0".into(), 1, Some(0)),
+                    ("k1".into(), 2, Some(1)),
+                    ("k2".into(), 3, Some(2)),
+                    ("k3".into(), 4, Some(3)),
+                ]
+            );
+        }
+
+        // 2nd hit promotes full rerank page (since warm candidate cache dropped colocated_slice,
+        // fallback read_rerank_page fetches it once and caches in compact_rerank_pages).
+        let (hits2, _) = search_compact_pages(
+            &DummyStore,
+            &cache,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view,
+            Encoding::Int8,
+            &clusters,
+            request,
+            Some(4),
+            Records::new(),
+            &changed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits2, hits1);
+        assert_eq!(view.full_rerank_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(view.remote_store_gets.load(Ordering::SeqCst), 1);
+
+        // 3rd hit serves directly from compact_rerank_pages with zero new reads.
+        let (hits3, _) = search_compact_pages(
+            &DummyStore,
+            &cache,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view,
+            Encoding::Int8,
+            &clusters,
+            request,
+            Some(4),
+            Records::new(),
+            &changed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits3, hits1);
+        assert_eq!(view.full_rerank_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(view.selected_requests.lock().unwrap().len(), 1);
+
+        // Uncached cold path with skip_matched_records=false sets include_metadata=true and
+        // single-page cluster defaults posting_row_offsets to 0. Also verify 2nd-hit promotion
+        // from colocated_rerank uses ColocatedRerankStore with zero remote store GETs.
+        let docs2 = vec![doc("p0", vec![0.1, 0.0], 1), doc("p1", vec![0.2, 0.0], 2)];
+        let p_payload = compact_candidates::encode_with_metric(
+            Encoding::Int8,
+            Metric::Euclidean,
+            &[0.0, 0.0],
+            2,
+            [(0u32, &docs2[0]), (0u32, &docs2[1])],
+        )
+        .unwrap();
+        let cluster2 = Cluster {
+            center: vec![0.0, 0.0],
+            pages: vec![obj("cand-single")],
+            encoding: Some(Encoding::Int8),
+            rerank_pages: vec![obj("rerank-single")],
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: true,
+            columnar_rerank_meta: vec![meta0],
+            posting_row_offsets: Vec::new(),
+        };
+        let view2 = ColocatedView {
+            clusters_list: vec![cluster2.clone()],
+            batches: HashMap::from([(
+                "cand-single".into(),
+                Arc::new(ColocatedBatch {
+                    payload: p_payload,
+                    colocated_slice: std::sync::Mutex::new(Some(colocated_bytes)),
+                    retain_colocated: true,
+                }) as Arc<dyn ProtectedCandidateBatch>,
+            )]),
+            rerank_docs: docs2,
+            selected_requests: Mutex::new(Vec::new()),
+            full_rerank_reads: AtomicUsize::new(0),
+            full_rerank_via_colocated: AtomicUsize::new(0),
+            remote_store_gets: AtomicUsize::new(0),
+        };
+        let zero_cache = SnapshotCache::new(0, Arc::new(DummyFactory), Arc::new(UnitObserver));
+        let clusters2 = [&cluster2];
+        let (hits_cold, _) = search_compact_pages(
+            &DummyStore,
+            &zero_cache,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view2,
+            Encoding::Int8,
+            &clusters2,
+            request,
+            Some(2),
+            Records::new(),
+            &changed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits_cold.len(), 2);
+        {
+            let recorded2 = view2.selected_requests.lock().unwrap();
+            assert_eq!(recorded2.len(), 1);
+            assert!(recorded2[0].include_metadata);
+            let mut rows2 = recorded2[0].selected.clone();
+            rows2.sort_by_key(|(_, seq, _)| *seq);
+            assert_eq!(
+                rows2,
+                vec![("p0".into(), 1, Some(0)), ("p1".into(), 2, Some(1))]
+            );
+        }
+
+        let mut cache_promote = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache_promote.share_checkpoint_loads(true);
+        // 1st hit -> selective read (0 full_rerank_reads); 2nd hit -> promotes via colocated slice
+        // (0 remote_store_gets!).
+        for _ in 0..2 {
+            search_compact_pages(
+                &DummyStore,
+                &cache_promote,
+                cpu.clone(),
+                &workspace,
+                &key,
+                &view2,
+                Encoding::Int8,
+                &clusters2,
+                request,
+                Some(2),
+                Records::new(),
+                &changed,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(view2.selected_requests.lock().unwrap().len(), 2);
+        assert_eq!(view2.full_rerank_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(view2.full_rerank_via_colocated.load(Ordering::SeqCst), 1);
+        assert_eq!(view2.remote_store_gets.load(Ordering::SeqCst), 0);
     }
 }

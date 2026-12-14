@@ -2298,6 +2298,7 @@ async fn hierarchical_ivf_int8_local_rerank_spill_queries_with_cold_l1_dir_bound
         samples_per_centroid: 64,
         max_distance_coordinates: 100_000_000_000,
         seed: 2026,
+        ..Default::default()
     };
     let seed_engine = Arc::new(s3search::object_runtime::configure_int8_compact_candidates(
         Engine::new(metadata.clone(), store.clone())
@@ -2584,6 +2585,7 @@ async fn hierarchical_ivf_full_precision_spill_queries_recall_filters_and_wal_ov
         samples_per_centroid: 64,
         max_distance_coordinates: 100_000_000_000,
         seed: 7,
+        ..Default::default()
     };
     let seed_engine = Arc::new(
         Engine::new(metadata.clone(), store.clone())
@@ -2830,6 +2832,7 @@ async fn hierarchical_ivf_rabitq_local_rerank_high_recall_and_compact_size() {
         samples_per_centroid: 64,
         max_distance_coordinates: 100_000_000_000,
         seed: 2027,
+        ..Default::default()
     };
     let seed_engine = Arc::new(
         Engine::new(metadata.clone(), store.clone())
@@ -3073,6 +3076,7 @@ async fn hierarchical_ivf_l1_delta_append_preserves_l0_centers_layers_deletes_an
         samples_per_centroid: 64,
         max_distance_coordinates: 100_000_000_000,
         seed: 19,
+        ..Default::default()
     };
     let seed_engine = Arc::new(
         Engine::new(metadata.clone(), store.clone())

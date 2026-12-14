@@ -484,6 +484,9 @@ impl ScaledPostings {
                     .filter_terms
                     .map(|terms| terms.into_iter().collect()),
                 filter_hints: Some(posting.filter_hints),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             });
         }
         let uploaded_postings: Vec<(usize, ObjectRef)> = futures::stream::iter(posting_uploads)
@@ -820,6 +823,9 @@ fn build_compact_uploads(
                 .as_ref()
                 .map(|terms| terms.iter().copied().collect()),
             filter_hints: Some(posting.filter_hints.clone()),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         });
     }
 
@@ -900,6 +906,9 @@ mod tests {
             filter_hints: None,
             encoding: None,
             rerank_pages: Vec::new(),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         };
         let schema = IndexSchema {
             version: 1,
@@ -1115,6 +1124,9 @@ mod tests {
                 filter_hints: None,
                 encoding: None,
                 rerank_pages: Vec::new(),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         dir_f32
@@ -1159,6 +1171,9 @@ mod tests {
                 filter_hints: None,
                 encoding: None,
                 rerank_pages: Vec::new(),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         let schema = IndexSchema {
@@ -1199,6 +1214,9 @@ mod tests {
             filter_hints: None,
             encoding: None,
             rerank_pages: Vec::new(),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         }];
         let _ = Metric::Euclidean;
         assert!(matches!(
@@ -1242,6 +1260,9 @@ mod tests {
                 filter_hints: None,
                 encoding: Some(CompactEncoding::Int8),
                 rerank_pages: Vec::new(),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         directory
@@ -1265,6 +1286,9 @@ mod tests {
                 filter_hints: None,
                 encoding: Some(CompactEncoding::Int8),
                 rerank_pages: vec![reference(format!("{prefix}/centroid-rerank/{cluster}/0"))],
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         assert!(matches!(
@@ -1281,6 +1305,9 @@ mod tests {
                 filter_hints: None,
                 encoding: Some(CompactEncoding::Int8),
                 rerank_pages: vec![reference(format!("{prefix}/scaled-rerank/{cluster}/0"))],
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             })
             .collect();
         directory

@@ -48,7 +48,7 @@ mod wal_replay;
 pub use ann_query_workspace_budget::{
     MAX_ANN_QUERY_WORKSPACE_BYTES, SharedAnnQueryWorkspaceBudget,
 };
-pub use cache::SnapshotPrewarmer;
+pub use cache::{CachedColumnarRerankIndex, ColumnarRerankIndexCache, SnapshotPrewarmer};
 pub(in crate::snapshot) use cache::{
     centroid_page_scratch_charge, json_value_charge, record_charge,
 };
@@ -155,6 +155,7 @@ pub struct SnapshotCache {
     compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
     compact_rerank_loads: CoalescedLoads<CheckpointPageKey, CachedRerankPage>,
     compact_rerank_two_hit: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, ()>>,
+    pub(crate) columnar_rerank_indexes: ColumnarRerankIndexCache,
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:
         CoalescedLoads<HierarchicalPartitionKey, HierarchicalL1Partition>,

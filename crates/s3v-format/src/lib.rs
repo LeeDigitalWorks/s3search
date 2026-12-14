@@ -17,10 +17,12 @@ pub mod sharding;
 pub mod slot;
 
 pub use checkpoint::columnar_rerank::{
-    COLUMNAR_RERANK_MAGIC, ColumnarRerankHeader, ColumnarRowMetadata, VectorStoragePrecision,
+    COLOCATED_BLOCK_MAGIC, COLUMNAR_RERANK_MAGIC, ColumnarRerankHeader, ColumnarRerankPageMeta,
+    ColumnarRowMetadata, VectorStoragePrecision, decode_colocated_cluster_block,
     decode_columnar_keys_and_sequences, decode_columnar_metadata_slice,
-    decode_columnar_rerank_page, decode_columnar_vector_slice, encode_columnar_rerank_page,
-    encode_columnar_rerank_page_with_limit, encode_columnar_rerank_pages_with_limit, f16_to_f32,
+    decode_columnar_rerank_page, decode_columnar_vector_slice, encode_colocated_cluster_block,
+    encode_columnar_rerank_page, encode_columnar_rerank_page_with_limit,
+    encode_columnar_rerank_pages_with_limit, encode_columnar_rerank_pages_with_meta, f16_to_f32,
     f32_to_f16,
 };
 pub use sharding::{

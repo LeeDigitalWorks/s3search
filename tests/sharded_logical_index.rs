@@ -473,6 +473,7 @@ async fn sharded_k8_query_vectors_exact_and_rabitq_hierarchical_ivf_recall_and_f
         samples_per_centroid: 16,
         max_distance_coordinates: 100_000_000_000,
         seed: 2029,
+        ..Default::default()
     };
     let engine = Arc::new(
         Engine::new(metadata.clone(), store)

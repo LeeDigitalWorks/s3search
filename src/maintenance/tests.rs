@@ -4353,6 +4353,7 @@ async fn active_indexing_budget_tracks_hierarchical_ivf_deadline_and_preserves_s
         samples_per_centroid: 16,
         max_distance_coordinates: 1_000_000,
         seed: 7,
+        ..Default::default()
     };
     let hier_engine = Engine::new(metadata.clone(), slow_store.clone())
         .with_hierarchical_ivf(hier_options)

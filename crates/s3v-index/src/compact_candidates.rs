@@ -1071,11 +1071,36 @@ impl<'a, const RABITQ_BITS: usize> PreparedClusterScorer<'a, RABITQ_BITS> {
         cutoff: &mut f64,
         has_changed: bool,
         is_changed: F,
-        visit: V,
+        mut visit: V,
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u64, &str, f64, &mut f64),
+    {
+        self.score_page_with_rows(
+            page,
+            cutoff,
+            has_changed,
+            is_changed,
+            |_, ordinal, sequence, key, distance, cutoff| {
+                visit(ordinal, sequence, key, distance, cutoff);
+            },
+        )
+    }
+
+    /// Scores one decoded [`OwnedPage`] using this cluster's pre-validated query/center state,
+    /// passing the 0-based `row_in_page` index to `visit` before `(ordinal, sequence, key, distance, cutoff)`.
+    pub fn score_page_with_rows<F, V>(
+        &mut self,
+        page: &OwnedPage,
+        cutoff: &mut f64,
+        has_changed: bool,
+        is_changed: F,
+        visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         if page.encoding != self.encoding || page.dimension != self.dimension {
             return Err(Error::Invalid(
@@ -1550,6 +1575,20 @@ impl Page<'_> {
         query: &[f32],
         mut visit: impl FnMut(u32, u64, &str, f64),
     ) -> Result<()> {
+        self.score_with_metric_rows(center, metric, query, |_, page, sequence, key, distance| {
+            visit(page, sequence, key, distance);
+        })
+    }
+
+    /// Scores all rows on this borrowed page against `(center, metric, query)`, passing
+    /// `(row_in_page, page_ordinal, sequence, key, distance)` to `visit`.
+    pub fn score_with_metric_rows(
+        &self,
+        center: &[f64],
+        metric: Metric,
+        query: &[f32],
+        mut visit: impl FnMut(u32, u32, u64, &str, f64),
+    ) -> Result<()> {
         if !self.encoding.supported(&IndexSchema {
             version: 1,
             dimension: self.dimension,
@@ -1600,7 +1639,7 @@ impl Page<'_> {
                     });
                 match fast_inputs {
                     Some((scaled_query, query_rel_norm_sq)) => {
-                        for row in &self.rows {
+                        for (row_idx, row) in self.rows.iter().enumerate() {
                             let sum_norm_sq = row.row_norm_sq + query_rel_norm_sq;
                             let dot = dot_int8_f32(row.code, &scaled_query);
                             let approx = sum_norm_sq - 2.0_f32 * dot;
@@ -1612,13 +1651,13 @@ impl Page<'_> {
                             } else {
                                 score_int8_f64_row(row.code, &self.scales, &relative)
                             };
-                            visit(row.page, row.sequence, row.key, distance);
+                            visit(row_idx as u32, row.page, row.sequence, row.key, distance);
                         }
                     }
                     None => {
-                        for row in &self.rows {
+                        for (row_idx, row) in self.rows.iter().enumerate() {
                             let distance = score_int8_f64_row(row.code, &self.scales, &relative);
-                            visit(row.page, row.sequence, row.key, distance);
+                            visit(row_idx as u32, row.page, row.sequence, row.key, distance);
                         }
                     }
                 }
@@ -1627,7 +1666,7 @@ impl Page<'_> {
                 rotate_blocks(&mut relative);
                 let query_norm: f64 = relative.iter().map(|v| v * v).sum();
                 let nibble_tables = build_one_bit_nibble_tables(&relative);
-                for row in &self.rows {
+                for (row_idx, row) in self.rows.iter().enumerate() {
                     let mut code = row.code;
                     let norm_squared = code.get_f64_le();
                     let correction = code.get_f64_le();
@@ -1655,14 +1694,20 @@ impl Page<'_> {
                     }
                     // Cancellation of finite terms can produce a tiny negative
                     // approximation for a source equal to the query.
-                    visit(row.page, row.sequence, row.key, distance.max(0.0));
+                    visit(
+                        row_idx as u32,
+                        row.page,
+                        row.sequence,
+                        row.key,
+                        distance.max(0.0),
+                    );
                 }
             }
             Encoding::RaBitQ => {
                 let q_rot = rabitq::rotate(self.dimension, &relative)?;
                 let q_norm_sq: f64 = relative.iter().map(|v| v * v).sum();
                 let nibble_tables = rabitq::NibbleTables::from_rotated(&q_rot)?;
-                for row in &self.rows {
+                for (row_idx, row) in self.rows.iter().enumerate() {
                     let mut code = row.code;
                     let norm = code.get_f32_le();
                     let inner_corr = code.get_f32_le();
@@ -1671,7 +1716,7 @@ impl Page<'_> {
                     if !distance.is_finite() {
                         return Err(corrupt("invalid compact candidate score"));
                     }
-                    visit(row.page, row.sequence, row.key, distance);
+                    visit(row_idx as u32, row.page, row.sequence, row.key, distance);
                 }
             }
             Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
@@ -1685,11 +1730,11 @@ impl Page<'_> {
                     )?);
                 }
                 let distances = exrabitq::score_exrabitq_parts_batch(&prepared, &parts)?;
-                for (row, distance) in self.rows.iter().zip(distances) {
+                for (row_idx, (row, distance)) in self.rows.iter().zip(distances).enumerate() {
                     if !distance.is_finite() {
                         return Err(corrupt("invalid compact candidate score"));
                     }
-                    visit(row.page, row.sequence, row.key, distance);
+                    visit(row_idx as u32, row.page, row.sequence, row.key, distance);
                 }
             }
         }
@@ -1821,11 +1866,52 @@ impl OwnedPage {
         cutoff: &mut f64,
         has_changed: bool,
         is_changed: F,
-        visit: V,
+        mut visit: V,
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u64, &str, f64, &mut f64),
+    {
+        self.score_with_threshold_prepared_with_rows::<RABITQ_BITS, F, _>(
+            center,
+            metric,
+            query,
+            prevalidated_query_norm,
+            q_rot,
+            c_rot,
+            precomputed_q_rel_norm_sq,
+            precomputed_tables,
+            cutoff,
+            has_changed,
+            is_changed,
+            |_, ordinal, sequence, key, distance, cutoff| {
+                visit(ordinal, sequence, key, distance, cutoff);
+            },
+        )
+    }
+
+    /// Variant of [`Self::score_with_threshold_prepared_with_tables`] passing the 0-based
+    /// `row_in_page` index to `visit` before `(ordinal, sequence, key, distance, cutoff)`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_with_threshold_prepared_with_rows<const RABITQ_BITS: usize, F, V>(
+        &self,
+        center: Option<&[f64]>,
+        metric: Metric,
+        query: &[f32],
+        prevalidated_query_norm: Option<Option<f64>>,
+        q_rot: Option<&[f64]>,
+        c_rot: Option<&[f64]>,
+        precomputed_q_rel_norm_sq: Option<f64>,
+        precomputed_tables: Option<&PreparedRaBitQTables<RABITQ_BITS>>,
+        cutoff: &mut f64,
+        has_changed: bool,
+        is_changed: F,
+        visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let mut scorer = PreparedClusterScorer::<RABITQ_BITS>::new(
             self.encoding,
@@ -1839,7 +1925,7 @@ impl OwnedPage {
             precomputed_q_rel_norm_sq,
             precomputed_tables,
         )?;
-        scorer.score_page(self, cutoff, has_changed, is_changed, visit)
+        scorer.score_page_with_rows(self, cutoff, has_changed, is_changed, visit)
     }
 
     #[inline(always)]
@@ -1855,7 +1941,7 @@ impl OwnedPage {
         visit: &mut V,
     ) where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         if distance <= *cutoff {
             let key = self.row_key(idx);
@@ -1863,7 +1949,14 @@ impl OwnedPage {
                 return;
             }
             *eligible = true;
-            visit(self.pages[idx], self.sequences[idx], key, distance, cutoff);
+            visit(
+                idx as u32,
+                self.pages[idx],
+                self.sequences[idx],
+                key,
+                distance,
+                cutoff,
+            );
         } else if !*eligible && has_changed {
             let key = self.row_key(idx);
             if !is_changed(key) {
@@ -1886,7 +1979,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         let mut eligible = !has_changed && count > 0;
@@ -1965,7 +2058,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         let mut eligible = !has_changed && count > 0;
@@ -2016,7 +2109,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         if count == 0 {
@@ -2090,7 +2183,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let words = tables.words();
         if words > stride {
@@ -2279,7 +2372,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let mut eligible = !has_changed;
         let batch_stride = 4 * stride;
@@ -2361,7 +2454,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let mut eligible = !has_changed;
         let mut rem_codes = &self.codes_u64[..expected_words];
@@ -2408,7 +2501,7 @@ impl OwnedPage {
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
-        V: FnMut(u32, u64, &str, f64, &mut f64),
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         if count == 0 {
@@ -5127,6 +5220,152 @@ mod tests {
                             "ExRaBitQ BitPlane drift exceeded tol for dim={dim} {encoding:?}: raw={rd} owned={od}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_in_page_matches_exact_zero_based_order_across_all_encodings_and_paths() {
+        let encodings = [
+            Encoding::Int8,
+            Encoding::OneBit,
+            Encoding::RaBitQ,
+            Encoding::ExRaBitQ2,
+            Encoding::ExRaBitQ4,
+        ];
+        // Use 11 rows (2 full 4-row batches + 3 scalar tail rows) across both <256 and >=256 dims
+        // to exercise NibbleF32, BitPlane, FallbackF64, Int8, and OneBit scan loops.
+        let num_rows = 11_usize;
+        for &dim in &[16_usize, 256] {
+            let center: Vec<f64> = (0..dim).map(|d| ((d % 5) as f64) * 0.25).collect();
+            let query: Vec<f32> = (0..dim).map(|d| ((d % 7) as f32) * 0.125 + 0.5).collect();
+            let docs: Vec<VersionedDocument> = (0..num_rows)
+                .map(|i| {
+                    let mut doc = record(
+                        &format!("row-{i:02}"),
+                        (0..dim)
+                            .map(|d| (((i * 13 + d * 7) % 19) as f32) * 0.1 - 0.5)
+                            .collect(),
+                    );
+                    doc.sequence = (i as u64) + 100;
+                    doc
+                })
+                .collect();
+            let indexed_rows: Vec<(u32, &VersionedDocument)> = docs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| ((i * 2 + 1) as u32, d))
+                .collect();
+
+            for &encoding in &encodings {
+                let payload = encode_with_metric(
+                    encoding,
+                    Metric::Euclidean,
+                    &center,
+                    dim,
+                    indexed_rows.iter().copied(),
+                )
+                .unwrap();
+
+                let borrowed = decode(&payload, encoding, dim).unwrap();
+                let mut borrowed_rows = Vec::new();
+                borrowed
+                    .score_with_metric_rows(
+                        &center,
+                        Metric::Euclidean,
+                        &query,
+                        |row_in_page, page_ord, seq, key, dist| {
+                            assert!(dist.is_finite());
+                            borrowed_rows.push((row_in_page, page_ord, seq, key.to_string()));
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(borrowed_rows.len(), num_rows, "{encoding:?} dim={dim}");
+                for (expected_idx, (row_in_page, page_ord, seq, key)) in
+                    borrowed_rows.iter().enumerate()
+                {
+                    assert_eq!(
+                        *row_in_page as usize, expected_idx,
+                        "{encoding:?} dim={dim}"
+                    );
+                    assert_eq!(*page_ord, (expected_idx * 2 + 1) as u32);
+                    assert_eq!(*seq, (expected_idx as u64) + 100);
+                    assert_eq!(key, &format!("row-{expected_idx:02}"));
+                }
+
+                let owned = decode_owned(&payload, encoding, dim).unwrap();
+                let mut scratch = ClusterScoringScratch::<4>::with_capacity(encoding, dim);
+                let mut scorer = scratch
+                    .prepare(
+                        encoding,
+                        dim,
+                        Some(&center),
+                        Metric::Euclidean,
+                        &query,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let mut owned_rows = Vec::new();
+                let mut cutoff = f64::INFINITY;
+                assert!(
+                    scorer
+                        .score_page_with_rows(
+                            &owned,
+                            &mut cutoff,
+                            false,
+                            |_| false,
+                            |row_in_page, page_ord, seq, key, dist, _| {
+                                assert!(dist.is_finite());
+                                owned_rows.push((row_in_page, page_ord, seq, key.to_string()));
+                            },
+                        )
+                        .unwrap()
+                );
+                assert_eq!(owned_rows, borrowed_rows, "{encoding:?} dim={dim}");
+
+                // Verify FallbackF64 path directly on RaBitQ/ExRaBitQ when precomputed fallback tables are supplied.
+                if matches!(
+                    encoding,
+                    Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4
+                ) {
+                    let relative: Vec<f64> = query
+                        .iter()
+                        .zip(&center)
+                        .map(|(&q, &c)| f64::from(q) - c)
+                        .collect();
+                    let q_rot = rabitq::rotate(dim, &relative).unwrap();
+                    let fallback = PreparedRaBitQTables::<4>::FallbackF64(
+                        rabitq::NibbleTables::from_rotated(&q_rot).unwrap(),
+                    );
+                    let mut fb_rows = Vec::new();
+                    let mut fb_cutoff = f64::INFINITY;
+                    assert!(
+                        owned
+                            .score_with_threshold_prepared_with_rows::<4, _, _>(
+                                Some(&center),
+                                Metric::Euclidean,
+                                &query,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(&fallback),
+                                &mut fb_cutoff,
+                                false,
+                                |_| false,
+                                |row_in_page, page_ord, seq, key, dist, _| {
+                                    assert!(dist.is_finite());
+                                    fb_rows.push((row_in_page, page_ord, seq, key.to_string()));
+                                },
+                            )
+                            .unwrap()
+                    );
+                    assert_eq!(fb_rows, borrowed_rows, "FallbackF64 {encoding:?} dim={dim}");
                 }
             }
         }

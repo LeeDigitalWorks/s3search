@@ -591,12 +591,13 @@ async fn e2e_serving_cpu_profile() {
 /// - `4` vs `8` vs `16` striped buckets under per-bucket Spaces caps (`503 SlowDown`)
 /// - Real measured HTTP A/B comparison across:
 ///   (a) `RaBitQ` (1-bit) + `S3VP\x01` (`rerank=96`)
-///   (b) `ExRaBitQ2` + `S3VR\x01` (`F32`) + `S3SE` `get_plaintext_ranges` (`rerank=24`, `32`)
-///   (c) `ExRaBitQ4` + `S3VR\x01` (`F32`, `F16`) + `S3SE` `get_plaintext_ranges` (`rerank=16`)
+///   (b1) `ExRaBitQ2` + `S3VR\x01` (`F32`) separate + `S3SE` `get_plaintext_ranges` (`rerank=24`)
+///   (c1) `ExRaBitQ4` + `S3VR\x01` (`F16`) separate + `S3SE` `get_plaintext_ranges` (`rerank=16`)
+///   (c2) `ExRaBitQ4` + `S3CB\x01` (`F16`) colocated (`rerank=16`)
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "Calibrated DigitalOcean Spaces RTT & bucket scaling simulation; run in --release"]
 async fn e2e_serving_spaces_scale_simulation() {
-    let seed_opts = SeedOptions::release_benchmark();
+    let seed_opts = SeedOptions::release_benchmark().with_colocated_max_bytes(None);
     let t_seed = Instant::now();
     let corpus = seed_encrypted_16_shard_corpus(&seed_opts).await;
     println!(
@@ -716,26 +717,37 @@ async fn e2e_serving_spaces_scale_simulation() {
         cluster.shutdown().await;
     }
 
-    // Part C: Real Measured HTTP A/B Comparison across RaBitQ+S3VP\x01 vs ExRaBitQ2/4 + S3VR\x01 + S3SE get_plaintext_ranges.
+    // Part C: Real Measured HTTP A/B Comparison across RaBitQ+S3VP\x01 vs ExRaBitQ2/4 + S3VR\x01 / S3CB\x01.
     println!(
         "\n--- Part C: Measured E2E A/B Comparison (16 encrypted 768d shards, 4ms HEAD / 18ms GET) ---"
     );
     let corpus_ex2_f32 = seed_encrypted_16_shard_corpus(
         &seed_opts
             .clone()
-            .with_compact_format(BulkEncoding::ExRaBitQ2, Some(VectorStoragePrecision::F32)),
+            .with_compact_format(BulkEncoding::ExRaBitQ2, Some(VectorStoragePrecision::F32))
+            .with_colocated_max_bytes(None),
     )
     .await;
-    let corpus_ex4_f32 = seed_encrypted_16_shard_corpus(
+    let corpus_ex4_f16_sep = seed_encrypted_16_shard_corpus(
         &seed_opts
             .clone()
-            .with_compact_format(BulkEncoding::ExRaBitQ4, Some(VectorStoragePrecision::F32)),
+            .with_compact_format(BulkEncoding::ExRaBitQ4, Some(VectorStoragePrecision::F16))
+            .with_colocated_max_bytes(None),
     )
     .await;
-    let corpus_ex4_f16 = seed_encrypted_16_shard_corpus(
+    let corpus_ex4_f16_hybrid = seed_encrypted_16_shard_corpus(
         &seed_opts
             .clone()
-            .with_compact_format(BulkEncoding::ExRaBitQ4, Some(VectorStoragePrecision::F16)),
+            .with_compact_format(BulkEncoding::ExRaBitQ4, Some(VectorStoragePrecision::F16))
+            .with_colocated_max_bytes(Some(s3v_format::layout::MAX_BATCH_BYTES)),
+    )
+    .await;
+    let corpus_ex4_f16_full = seed_encrypted_16_shard_corpus(
+        &seed_opts
+            .clone()
+            .with_compact_format(BulkEncoding::ExRaBitQ4, Some(VectorStoragePrecision::F16))
+            .with_clusters(4, 3)
+            .with_colocated_max_bytes(Some(s3v_format::layout::MAX_BATCH_BYTES)),
     )
     .await;
 
@@ -751,7 +763,7 @@ async fn e2e_serving_spaces_scale_simulation() {
         )
         .await,
         measure_ab_variant(
-            "(b1) ExRaBitQ2 + S3VR(F32) (rerank=24)",
+            "(b1) ExRaBitQ2 + S3VR(F32) sep (r=24)",
             &corpus_ex2_f32,
             &ServingOptions {
                 compact_rerank: Some(24),
@@ -761,18 +773,8 @@ async fn e2e_serving_spaces_scale_simulation() {
         )
         .await,
         measure_ab_variant(
-            "(b2) ExRaBitQ2 + S3VR(F32) (rerank=32)",
-            &corpus_ex2_f32,
-            &ServingOptions {
-                compact_rerank: Some(32),
-                ..serve_opts.clone()
-            },
-            eventual,
-        )
-        .await,
-        measure_ab_variant(
-            "(c1) ExRaBitQ4 + S3VR(F32) (rerank=16)",
-            &corpus_ex4_f32,
+            "(c1) ExRaBitQ4 + S3VR(F16) sep (r=16)",
+            &corpus_ex4_f16_sep,
             &ServingOptions {
                 compact_rerank: Some(16),
                 ..serve_opts.clone()
@@ -781,10 +783,21 @@ async fn e2e_serving_spaces_scale_simulation() {
         )
         .await,
         measure_ab_variant(
-            "(c2) ExRaBitQ4 + S3VR(F16) (rerank=16)",
-            &corpus_ex4_f16,
+            "(c2) ExRaBitQ4 + S3CB(F16) hyb (r=16)",
+            &corpus_ex4_f16_hybrid,
             &ServingOptions {
                 compact_rerank: Some(16),
+                ..serve_opts.clone()
+            },
+            eventual,
+        )
+        .await,
+        measure_ab_variant(
+            "(c3) ExRaBitQ4 + S3CB(F16) full (r=16)",
+            &corpus_ex4_f16_full,
+            &ServingOptions {
+                compact_rerank: Some(16),
+                centroid_probes: 6,
                 ..serve_opts.clone()
             },
             eventual,
@@ -849,11 +862,40 @@ async fn e2e_serving_spaces_scale_simulation() {
             row.label,
             row.cold.mean_recall_at_10
         );
-        if idx > 0 {
+        if matches!(idx, 1 | 2) {
             assert!(
                 row.cold.telemetry.get_ranges_calls > 0,
                 "{}: expected real S3SE get_plaintext_ranges calls on cold columnar S3VR\\x01 read",
                 row.label
+            );
+        } else if idx == 3 {
+            assert!(
+                row.cold.telemetry.rerank_get_calls
+                    < ab_rows[2].cold.telemetry.rerank_get_calls / 2,
+                "{}: expected hybrid S3CB\\x01 to cut rerank GETs >50% vs separate (hyb={} sep={})",
+                row.label,
+                row.cold.telemetry.rerank_get_calls,
+                ab_rows[2].cold.telemetry.rerank_get_calls
+            );
+            assert!(
+                row.cold.telemetry.total_get_ops() < ab_rows[2].cold.telemetry.total_get_ops(),
+                "{}: expected hybrid S3CB\\x01 total GETs ({}) < separate ({})",
+                row.label,
+                row.cold.telemetry.total_get_ops(),
+                ab_rows[2].cold.telemetry.total_get_ops()
+            );
+            assert!(
+                row.cold.telemetry.bytes_read < ab_rows[0].cold.telemetry.bytes_read,
+                "{}: expected hybrid S3CB\\x01 bytes_read ({}) < baseline ({})",
+                row.label,
+                row.cold.telemetry.bytes_read,
+                ab_rows[0].cold.telemetry.bytes_read
+            );
+        } else if idx == 4 {
+            assert_eq!(
+                row.cold.telemetry.rerank_get_calls, 0,
+                "{}: expected full-colocated S3CB\\x01 cold pass to issue 0 rerank GET calls, got {}",
+                row.label, row.cold.telemetry.rerank_get_calls
             );
         }
     }

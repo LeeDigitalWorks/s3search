@@ -256,6 +256,9 @@ impl ReusablePostings {
                 rerank_pages: Vec::new(),
                 filter_terms: posting.terms,
                 filter_hints: posting.hints,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
             });
         }
         self.directory.reused = Some(ReusedPostingScopes {

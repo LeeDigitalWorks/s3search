@@ -179,6 +179,7 @@ pub struct SeedOptions {
     pub shard_concurrency: usize,
     pub encoding: BulkEncoding,
     pub columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
+    pub colocated_max_bytes: Option<usize>,
 }
 
 impl SeedOptions {
@@ -196,6 +197,7 @@ impl SeedOptions {
             shard_concurrency: 8,
             encoding: BulkEncoding::RaBitQ,
             columnar_rerank: None,
+            colocated_max_bytes: Some(s3v_format::layout::MAX_BATCH_BYTES),
         }
     }
 
@@ -214,21 +216,23 @@ impl SeedOptions {
             shard_concurrency: 8,
             encoding: BulkEncoding::ExRaBitQ4,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F32),
+            colocated_max_bytes: None,
         }
     }
 
-    /// Release-mode 16-shard `768d` H-IVF corpus sized so `l1-rerank` pages hold ~384 vectors each
-    /// (`~1.15 MiB` `F32` / `~600 KiB` `F16` columnar pages), exercising real multi-chunk `S3SE` `get_ranges`.
+    /// Release-mode 16-shard `768d` H-IVF corpus sized so each of the `4` clusters/shard
+    /// holds `~256` vectors (`~800 KiB` `F32` / `~408 KiB` `F16` > `256 KiB` selective threshold,
+    /// and `~544 KiB` colocated `S3CB` <= `1 MiB` `MAX_BATCH_BYTES` with ~2x skew headroom).
     pub fn release_benchmark() -> Self {
         let total_vectors = std::env::var("S3SEARCH_E2E_VECTOR_COUNT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(12_288);
+            .unwrap_or(16_384);
         Self {
             total_vectors: total_vectors.max(SHARD_COUNT * 16),
             num_queries: 32,
             l0_clusters: 2,
-            l1_per_l0: 1,
+            l1_per_l0: 2,
             target_posting_bytes: 32_768,
             samples_per_centroid: 32,
             global_tree_groups: 16,
@@ -236,6 +240,7 @@ impl SeedOptions {
             shard_concurrency: 8,
             encoding: BulkEncoding::RaBitQ,
             columnar_rerank: None,
+            colocated_max_bytes: Some(s3v_format::layout::MAX_BATCH_BYTES),
         }
     }
 
@@ -247,6 +252,19 @@ impl SeedOptions {
     ) -> Self {
         self.encoding = encoding;
         self.columnar_rerank = columnar_rerank;
+        self
+    }
+
+    /// Override the maximum plaintext size for colocated cluster blocks (`S3CB\x01`).
+    pub fn with_colocated_max_bytes(mut self, v: Option<usize>) -> Self {
+        self.colocated_max_bytes = v;
+        self
+    }
+
+    /// Override hierarchical IVF cluster grid dimensions per shard.
+    pub fn with_clusters(mut self, l0_clusters: usize, l1_per_l0: usize) -> Self {
+        self.l0_clusters = l0_clusters;
+        self.l1_per_l0 = l1_per_l0;
         self
     }
 }
@@ -354,6 +372,7 @@ pub async fn seed_encrypted_16_shard_corpus(opts: &SeedOptions) -> SeededCorpus 
         l1_per_l0: opts.l1_per_l0,
         samples_per_centroid: opts.samples_per_centroid,
         seed: BULK_SEED,
+        colocated_max_bytes: opts.colocated_max_bytes,
         ..HierarchicalTrainingOptions::default()
     };
     let bulk_cfg = BulkLoadConfig {

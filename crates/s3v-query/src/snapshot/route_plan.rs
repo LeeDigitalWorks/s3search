@@ -341,6 +341,9 @@ mod tests {
                         .collect(),
                     filter_terms: None,
                     filter_hints: None,
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
                 })
                 .collect();
             for probes in 0..=clusters.len() + 1 {
@@ -450,6 +453,9 @@ mod tests {
                     rerank_pages: Vec::new(),
                     filter_terms: None,
                     filter_hints: Some(hints),
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
                 }
             };
 

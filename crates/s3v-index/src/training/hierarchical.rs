@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 const MAX_SAMPLES_PER_CENTROID: usize = 256;
 const TRAIN_DEADLINE: Duration = Duration::from_secs(180);
 
+fn default_colocated_max_bytes() -> Option<usize> {
+    Some(MAX_BATCH_BYTES)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HierarchicalTrainingOptions {
@@ -20,6 +24,8 @@ pub struct HierarchicalTrainingOptions {
     pub samples_per_centroid: usize,
     pub max_distance_coordinates: u64,
     pub seed: u64,
+    #[serde(default = "default_colocated_max_bytes")]
+    pub colocated_max_bytes: Option<usize>,
 }
 
 impl Default for HierarchicalTrainingOptions {
@@ -31,6 +37,7 @@ impl Default for HierarchicalTrainingOptions {
             samples_per_centroid: 64,
             max_distance_coordinates: 100_000_000_000,
             seed: 2026,
+            colocated_max_bytes: default_colocated_max_bytes(),
         }
     }
 }
@@ -64,6 +71,9 @@ impl HierarchicalTrainingOptions {
             || !(1..=MAX_HIERARCHICAL_L1_PER_L0).contains(&self.l1_per_l0)
             || !(1..=MAX_SAMPLES_PER_CENTROID).contains(&self.samples_per_centroid)
             || self.max_distance_coordinates == 0
+            || self
+                .colocated_max_bytes
+                .is_some_and(|max| max == 0 || max > MAX_BATCH_BYTES)
         {
             return Err(Error::Invalid(
                 "invalid hierarchical centroid training options".into(),
@@ -437,6 +447,7 @@ mod tests {
             samples_per_centroid: 32,
             max_distance_coordinates: 1_000_000_000,
             seed: 42,
+            colocated_max_bytes: Some(MAX_BATCH_BYTES),
         };
         let trained = HierarchicalCentroids::train(&schema, &dataset, options).unwrap();
         assert!(!trained.l0_centers().is_empty());
@@ -546,9 +557,48 @@ mod tests {
                 max_distance_coordinates: 0,
                 ..Default::default()
             },
+            HierarchicalTrainingOptions {
+                colocated_max_bytes: Some(0),
+                ..Default::default()
+            },
+            HierarchicalTrainingOptions {
+                colocated_max_bytes: Some(MAX_BATCH_BYTES + 1),
+                ..Default::default()
+            },
         ] {
             assert!(bad.validate().is_err());
         }
+        HierarchicalTrainingOptions {
+            colocated_max_bytes: None,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+        HierarchicalTrainingOptions {
+            colocated_max_bytes: Some(MAX_BATCH_BYTES),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+
+        let legacy_json = r#"{
+            "target_posting_bytes": 524288,
+            "l0_clusters": 256,
+            "l1_per_l0": 128,
+            "samples_per_centroid": 64,
+            "max_distance_coordinates": 100000000000,
+            "seed": 2026
+        }"#;
+        let parsed: HierarchicalTrainingOptions = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed, HierarchicalTrainingOptions::default());
+
+        let disabled = HierarchicalTrainingOptions {
+            colocated_max_bytes: None,
+            ..Default::default()
+        };
+        let roundtrip: HierarchicalTrainingOptions =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert_eq!(roundtrip.colocated_max_bytes, None);
     }
 
     #[test]

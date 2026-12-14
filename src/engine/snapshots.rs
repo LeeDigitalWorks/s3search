@@ -424,7 +424,6 @@ impl Engine {
         self.eviction_epochs.bump_tenant(tenant);
         self.prewarm_tracker.invalidate_tenant(tenant);
         self.blobs.evict_tenant_cipher_cache(tenant);
-        crate::checkpoint::evict_columnar_rerank_index_cache_for_tenant(tenant);
         {
             let mut flights = self.eventual_snapshot_flights.lock();
             flights.retain(|id, _| id.tenant != tenant);

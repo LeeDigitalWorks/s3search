@@ -24,7 +24,11 @@ use std::{
 /// 5-byte magic prefix identifying a columnar rerank page (`S3VR\x01`).
 pub const COLUMNAR_RERANK_MAGIC: &[u8; 5] = b"S3VR\x01";
 
+/// 5-byte magic prefix identifying a colocated cluster block (`S3CB\x01`).
+pub const COLOCATED_BLOCK_MAGIC: &[u8; 5] = b"S3CB\x01";
+
 const MAGIC_AND_LEN_BYTES: usize = COLUMNAR_RERANK_MAGIC.len() + size_of::<u32>();
+const COLOCATED_HEADER_BYTES: usize = COLOCATED_BLOCK_MAGIC.len() + 2 * size_of::<u32>();
 const MAX_HEADER_DIR_BYTES: usize = 64 * 1024;
 
 /// Vector coordinate precision stored in the `vectors` column of a columnar rerank page.
@@ -206,6 +210,21 @@ impl ColumnarRerankHeader {
         self.validate_layout(self.key_offsets_offset)
     }
 
+    /// Projects the compact manifest metadata for this page starting at `first_cluster_row`.
+    pub fn page_meta(&self, first_cluster_row: u32) -> ColumnarRerankPageMeta {
+        ColumnarRerankPageMeta {
+            row_count: self.row_count,
+            first_cluster_row,
+            precision: self.precision,
+            sequences_offset: self.sequences_offset,
+            vectors_offset: self.vectors_offset,
+            metadata_offsets_offset: self.metadata_offsets_offset,
+            metadata_blob_offset: self.metadata_blob_offset,
+            metadata_blob_len: self.metadata_blob_len,
+            total_plaintext_bytes: self.total_bytes,
+        }
+    }
+
     fn validate_layout(&self, expected_start: u64) -> Result<()> {
         crate::validate_schema(&self.schema)
             .map_err(|_| corrupt("columnar rerank page invalid schema"))?;
@@ -329,27 +348,14 @@ impl ColumnarRerankHeader {
 
     /// Returns the exact byte range of vector row `row_idx` inside the page.
     pub fn vector_row_range(&self, row_idx: usize) -> Result<Range<u64>> {
-        if row_idx >= self.row_count as usize {
-            return Err(FormatError::Invalid(format!(
-                "columnar rerank vector row_idx {row_idx} out of bounds for {} rows",
-                self.row_count
-            )));
-        }
-        let stride = self.vector_row_bytes();
-        let rel = (row_idx as u64)
-            .checked_mul(stride)
-            .ok_or_else(|| corrupt("columnar rerank vector row offset overflow"))?;
-        let start = self
-            .vectors_offset
-            .checked_add(rel)
-            .ok_or_else(|| corrupt("columnar rerank vector row start overflow"))?;
-        let end = start
-            .checked_add(stride)
-            .ok_or_else(|| corrupt("columnar rerank vector row end overflow"))?;
-        if end > self.vectors_offset + self.vectors_len {
-            return Err(corrupt("columnar rerank vector row out of section bounds"));
-        }
-        Ok(start..end)
+        vector_row_range_parts(
+            self.row_count,
+            self.vectors_offset,
+            self.vectors_len,
+            self.schema.dimension,
+            self.precision,
+            row_idx,
+        )
     }
 
     /// Returns the exact byte ranges for each candidate index in `indices`, preserving order.
@@ -369,23 +375,12 @@ impl ColumnarRerankHeader {
 
     /// Returns the 8-byte `[start_u32, end_u32]` range inside `metadata_offsets` for `row_idx`.
     pub fn metadata_offset_entry_range(&self, row_idx: usize) -> Result<Range<u64>> {
-        if row_idx >= self.row_count as usize {
-            return Err(FormatError::Invalid(format!(
-                "columnar rerank metadata row_idx {row_idx} out of bounds for {} rows",
-                self.row_count
-            )));
-        }
-        let rel = (row_idx as u64)
-            .checked_mul(size_of::<u32>() as u64)
-            .ok_or_else(|| corrupt("columnar rerank metadata entry offset overflow"))?;
-        let start = self
-            .metadata_offsets_offset
-            .checked_add(rel)
-            .ok_or_else(|| corrupt("columnar rerank metadata entry start overflow"))?;
-        let end = start
-            .checked_add(8)
-            .ok_or_else(|| corrupt("columnar rerank metadata entry end overflow"))?;
-        Ok(start..end)
+        metadata_offset_entry_range_parts(
+            self.row_count,
+            self.metadata_offsets_offset,
+            self.metadata_blob_offset,
+            row_idx,
+        )
     }
 
     /// Resolves the exact byte range of `row_idx`'s metadata JSON slice within the page
@@ -395,58 +390,24 @@ impl ColumnarRerankHeader {
         row_idx: usize,
         metadata_offsets: &[u8],
     ) -> Result<Range<u64>> {
-        if metadata_offsets.len() as u64 != self.metadata_offsets_len {
-            return Err(corrupt(
-                "columnar rerank metadata_offsets slice length mismatch",
-            ));
-        }
-        if row_idx >= self.row_count as usize {
-            return Err(FormatError::Invalid(format!(
-                "columnar rerank metadata row_idx {row_idx} out of bounds for {} rows",
-                self.row_count
-            )));
-        }
-        let pos = row_idx
-            .checked_mul(size_of::<u32>())
-            .ok_or_else(|| corrupt("columnar rerank metadata offset index overflow"))?;
-        let entry = metadata_offsets
-            .get(pos..pos + 8)
-            .ok_or_else(|| corrupt("truncated columnar rerank metadata_offsets"))?;
-        self.metadata_row_range_from_entry(entry)
+        metadata_row_range_parts(
+            self.row_count,
+            self.metadata_offsets_len,
+            self.metadata_blob_offset,
+            self.metadata_blob_len,
+            row_idx,
+            metadata_offsets,
+        )
     }
 
     /// Resolves the exact byte range of a row's metadata JSON slice within the page
     /// given its 8-byte `[start_u32, end_u32]` entry fetched via `metadata_offset_entry_range`.
     pub fn metadata_row_range_from_entry(&self, entry_bytes: &[u8]) -> Result<Range<u64>> {
-        if entry_bytes.len() != 8 {
-            return Err(corrupt(
-                "invalid columnar rerank metadata offset entry length",
-            ));
-        }
-        let rel_start = u64::from(u32::from_le_bytes([
-            entry_bytes[0],
-            entry_bytes[1],
-            entry_bytes[2],
-            entry_bytes[3],
-        ]));
-        let rel_end = u64::from(u32::from_le_bytes([
-            entry_bytes[4],
-            entry_bytes[5],
-            entry_bytes[6],
-            entry_bytes[7],
-        ]));
-        if rel_start > rel_end || rel_end > self.metadata_blob_len {
-            return Err(corrupt("columnar rerank metadata row offset out of bounds"));
-        }
-        let start = self
-            .metadata_blob_offset
-            .checked_add(rel_start)
-            .ok_or_else(|| corrupt("columnar rerank metadata row start overflow"))?;
-        let end = self
-            .metadata_blob_offset
-            .checked_add(rel_end)
-            .ok_or_else(|| corrupt("columnar rerank metadata row end overflow"))?;
-        Ok(start..end)
+        metadata_row_range_from_entry_parts(
+            self.metadata_blob_offset,
+            self.metadata_blob_len,
+            entry_bytes,
+        )
     }
 
     /// Returns the byte range of the entire `metadata_blob` section.
@@ -454,6 +415,320 @@ impl ColumnarRerankHeader {
     pub fn metadata_blob_range(&self) -> Range<u64> {
         self.metadata_blob_offset..(self.metadata_blob_offset + self.metadata_blob_len)
     }
+}
+
+/// Compact per-page offset directory stored in cluster manifests so selective byte-range
+/// readers can fetch candidate sequences, vectors, and metadata without reading or parsing
+/// the `S3VR\x01` page header or `sorted_keys` directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnarRerankPageMeta {
+    pub row_count: u32,
+    pub first_cluster_row: u32,
+    pub precision: VectorStoragePrecision,
+    pub sequences_offset: u64,
+    pub vectors_offset: u64,
+    pub metadata_offsets_offset: u64,
+    pub metadata_blob_offset: u64,
+    pub metadata_blob_len: u64,
+    pub total_plaintext_bytes: u64,
+}
+
+impl ColumnarRerankPageMeta {
+    /// Validates structural offsets, overflow bounds, and total plaintext byte limit.
+    pub fn validate(&self, dimension: usize, max_block_bytes: u64) -> Result<()> {
+        if !(1..=MAX_DIMENSION).contains(&dimension) {
+            return Err(corrupt("columnar rerank meta invalid dimension"));
+        }
+        let rows = u64::from(self.row_count);
+        if rows == 0 {
+            return Err(corrupt("empty columnar rerank page meta"));
+        }
+        let offsets_entries = rows
+            .checked_add(1)
+            .ok_or_else(|| corrupt("columnar rerank meta row count overflow"))?;
+        let expected_offsets_len = offsets_entries
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank meta offsets length overflow"))?;
+        let min_sequences_offset = (MAGIC_AND_LEN_BYTES as u64)
+            .checked_add(expected_offsets_len)
+            .ok_or_else(|| corrupt("columnar rerank meta header offset overflow"))?;
+        if self.sequences_offset < min_sequences_offset {
+            return Err(corrupt(
+                "columnar rerank meta sequences_offset out of bounds",
+            ));
+        }
+
+        let expected_sequences_len = rows
+            .checked_mul(size_of::<u64>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank meta sequences length overflow"))?;
+        let expected_vectors_offset = self
+            .sequences_offset
+            .checked_add(expected_sequences_len)
+            .ok_or_else(|| corrupt("columnar rerank meta vectors_offset overflow"))?;
+        if self.vectors_offset != expected_vectors_offset {
+            return Err(corrupt("columnar rerank meta vectors layout mismatch"));
+        }
+
+        let row_vec_bytes = (dimension as u64)
+            .checked_mul(self.precision.bytes_per_element() as u64)
+            .ok_or_else(|| corrupt("columnar rerank meta vector stride overflow"))?;
+        let expected_vectors_len = rows
+            .checked_mul(row_vec_bytes)
+            .ok_or_else(|| corrupt("columnar rerank meta vectors length overflow"))?;
+        let expected_meta_offsets_offset = self
+            .vectors_offset
+            .checked_add(expected_vectors_len)
+            .ok_or_else(|| corrupt("columnar rerank meta metadata_offsets offset overflow"))?;
+        if self.metadata_offsets_offset != expected_meta_offsets_offset {
+            return Err(corrupt(
+                "columnar rerank meta metadata_offsets layout mismatch",
+            ));
+        }
+
+        let expected_meta_blob_offset = self
+            .metadata_offsets_offset
+            .checked_add(expected_offsets_len)
+            .ok_or_else(|| corrupt("columnar rerank meta metadata_blob offset overflow"))?;
+        if self.metadata_blob_offset != expected_meta_blob_offset {
+            return Err(corrupt(
+                "columnar rerank meta metadata_blob layout mismatch",
+            ));
+        }
+        if self.metadata_blob_len > u64::from(u32::MAX) {
+            return Err(corrupt(
+                "columnar rerank meta blob exceeds u32 offset range",
+            ));
+        }
+        let expected_total = self
+            .metadata_blob_offset
+            .checked_add(self.metadata_blob_len)
+            .ok_or_else(|| corrupt("columnar rerank meta total_plaintext_bytes overflow"))?;
+        if self.total_plaintext_bytes != expected_total
+            || self.total_plaintext_bytes > max_block_bytes
+        {
+            return Err(corrupt(
+                "columnar rerank meta total_plaintext_bytes mismatch or out of bounds",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the exact 8-byte range of `sequences[row_idx]` inside the page.
+    pub fn sequence_row_range(&self, row_idx: usize) -> Result<Range<u64>> {
+        if row_idx >= self.row_count as usize {
+            return Err(FormatError::Invalid(format!(
+                "columnar rerank sequence row_idx {row_idx} out of bounds for {} rows",
+                self.row_count
+            )));
+        }
+        let rel = (row_idx as u64)
+            .checked_mul(size_of::<u64>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank sequence row offset overflow"))?;
+        let start = self
+            .sequences_offset
+            .checked_add(rel)
+            .ok_or_else(|| corrupt("columnar rerank sequence row start overflow"))?;
+        let end = start
+            .checked_add(size_of::<u64>() as u64)
+            .ok_or_else(|| corrupt("columnar rerank sequence row end overflow"))?;
+        if end > self.vectors_offset {
+            return Err(corrupt(
+                "columnar rerank sequence row out of section bounds",
+            ));
+        }
+        Ok(start..end)
+    }
+
+    /// Returns the exact byte range of vector row `row_idx` inside the page.
+    pub fn vector_row_range(&self, row_idx: usize, dimension: usize) -> Result<Range<u64>> {
+        if !(1..=MAX_DIMENSION).contains(&dimension) {
+            return Err(corrupt("invalid columnar vector dimension"));
+        }
+        let vectors_len = self
+            .metadata_offsets_offset
+            .checked_sub(self.vectors_offset)
+            .ok_or_else(|| corrupt("columnar rerank meta vectors section invalid"))?;
+        vector_row_range_parts(
+            self.row_count,
+            self.vectors_offset,
+            vectors_len,
+            dimension,
+            self.precision,
+            row_idx,
+        )
+    }
+
+    /// Returns the byte range of the `metadata_offsets` table (`(row_count + 1) * 4` bytes).
+    #[inline]
+    pub fn metadata_offsets_range(&self) -> Range<u64> {
+        let len =
+            (u64::from(self.row_count).saturating_add(1)).saturating_mul(size_of::<u32>() as u64);
+        self.metadata_offsets_offset..self.metadata_offsets_offset.saturating_add(len)
+    }
+
+    /// Returns the 8-byte `[start_u32, end_u32]` range inside `metadata_offsets` for `row_idx`.
+    pub fn metadata_offset_entry_range(&self, row_idx: usize) -> Result<Range<u64>> {
+        metadata_offset_entry_range_parts(
+            self.row_count,
+            self.metadata_offsets_offset,
+            self.metadata_blob_offset,
+            row_idx,
+        )
+    }
+
+    /// Resolves the exact byte range of `row_idx`'s metadata JSON slice within the page
+    /// given the full `metadata_offsets` section bytes.
+    pub fn metadata_row_range(&self, row_idx: usize, meta_offsets: &[u8]) -> Result<Range<u64>> {
+        let expected_len = u64::from(self.row_count)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(size_of::<u32>() as u64))
+            .ok_or_else(|| corrupt("columnar rerank metadata_offsets length overflow"))?;
+        metadata_row_range_parts(
+            self.row_count,
+            expected_len,
+            self.metadata_blob_offset,
+            self.metadata_blob_len,
+            row_idx,
+            meta_offsets,
+        )
+    }
+
+    /// Resolves the exact byte range of a row's metadata JSON slice within the page
+    /// given its 8-byte `[start_u32, end_u32]` entry fetched via `metadata_offset_entry_range`.
+    pub fn metadata_row_range_from_entry(&self, entry_slice: &[u8]) -> Result<Range<u64>> {
+        metadata_row_range_from_entry_parts(
+            self.metadata_blob_offset,
+            self.metadata_blob_len,
+            entry_slice,
+        )
+    }
+}
+
+fn vector_row_range_parts(
+    row_count: u32,
+    vectors_offset: u64,
+    vectors_len: u64,
+    dimension: usize,
+    precision: VectorStoragePrecision,
+    row_idx: usize,
+) -> Result<Range<u64>> {
+    if row_idx >= row_count as usize {
+        return Err(FormatError::Invalid(format!(
+            "columnar rerank vector row_idx {row_idx} out of bounds for {row_count} rows",
+        )));
+    }
+    let stride = (dimension as u64)
+        .checked_mul(precision.bytes_per_element() as u64)
+        .ok_or_else(|| corrupt("columnar rerank vector stride overflow"))?;
+    let rel = (row_idx as u64)
+        .checked_mul(stride)
+        .ok_or_else(|| corrupt("columnar rerank vector row offset overflow"))?;
+    let start = vectors_offset
+        .checked_add(rel)
+        .ok_or_else(|| corrupt("columnar rerank vector row start overflow"))?;
+    let end = start
+        .checked_add(stride)
+        .ok_or_else(|| corrupt("columnar rerank vector row end overflow"))?;
+    let section_end = vectors_offset
+        .checked_add(vectors_len)
+        .ok_or_else(|| corrupt("columnar rerank vectors section end overflow"))?;
+    if end > section_end {
+        return Err(corrupt("columnar rerank vector row out of section bounds"));
+    }
+    Ok(start..end)
+}
+
+fn metadata_offset_entry_range_parts(
+    row_count: u32,
+    metadata_offsets_offset: u64,
+    metadata_blob_offset: u64,
+    row_idx: usize,
+) -> Result<Range<u64>> {
+    if row_idx >= row_count as usize {
+        return Err(FormatError::Invalid(format!(
+            "columnar rerank metadata row_idx {row_idx} out of bounds for {row_count} rows",
+        )));
+    }
+    let rel = (row_idx as u64)
+        .checked_mul(size_of::<u32>() as u64)
+        .ok_or_else(|| corrupt("columnar rerank metadata entry offset overflow"))?;
+    let start = metadata_offsets_offset
+        .checked_add(rel)
+        .ok_or_else(|| corrupt("columnar rerank metadata entry start overflow"))?;
+    let end = start
+        .checked_add(8)
+        .ok_or_else(|| corrupt("columnar rerank metadata entry end overflow"))?;
+    if end > metadata_blob_offset {
+        return Err(corrupt(
+            "columnar rerank metadata entry out of section bounds",
+        ));
+    }
+    Ok(start..end)
+}
+
+fn metadata_row_range_parts(
+    row_count: u32,
+    metadata_offsets_len: u64,
+    metadata_blob_offset: u64,
+    metadata_blob_len: u64,
+    row_idx: usize,
+    metadata_offsets: &[u8],
+) -> Result<Range<u64>> {
+    if metadata_offsets.len() as u64 != metadata_offsets_len {
+        return Err(corrupt(
+            "columnar rerank metadata_offsets slice length mismatch",
+        ));
+    }
+    if row_idx >= row_count as usize {
+        return Err(FormatError::Invalid(format!(
+            "columnar rerank metadata row_idx {row_idx} out of bounds for {row_count} rows",
+        )));
+    }
+    let pos = row_idx
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(|| corrupt("columnar rerank metadata offset index overflow"))?;
+    let end_pos = pos
+        .checked_add(8)
+        .ok_or_else(|| corrupt("columnar rerank metadata offset end index overflow"))?;
+    let entry = metadata_offsets
+        .get(pos..end_pos)
+        .ok_or_else(|| corrupt("truncated columnar rerank metadata_offsets"))?;
+    metadata_row_range_from_entry_parts(metadata_blob_offset, metadata_blob_len, entry)
+}
+
+fn metadata_row_range_from_entry_parts(
+    metadata_blob_offset: u64,
+    metadata_blob_len: u64,
+    entry_bytes: &[u8],
+) -> Result<Range<u64>> {
+    if entry_bytes.len() != 8 {
+        return Err(corrupt(
+            "invalid columnar rerank metadata offset entry length",
+        ));
+    }
+    let rel_start = u64::from(u32::from_le_bytes([
+        entry_bytes[0],
+        entry_bytes[1],
+        entry_bytes[2],
+        entry_bytes[3],
+    ]));
+    let rel_end = u64::from(u32::from_le_bytes([
+        entry_bytes[4],
+        entry_bytes[5],
+        entry_bytes[6],
+        entry_bytes[7],
+    ]));
+    if rel_start > rel_end || rel_end > metadata_blob_len {
+        return Err(corrupt("columnar rerank metadata row offset out of bounds"));
+    }
+    let start = metadata_blob_offset
+        .checked_add(rel_start)
+        .ok_or_else(|| corrupt("columnar rerank metadata row start overflow"))?;
+    let end = metadata_blob_offset
+        .checked_add(rel_end)
+        .ok_or_else(|| corrupt("columnar rerank metadata row end overflow"))?;
+    Ok(start..end)
 }
 
 /// Encodes sorted, validated checkpoint records into a columnar rerank page (`S3VR\x01`)
@@ -468,6 +743,16 @@ pub fn encode_columnar_rerank_page(
     encode_columnar_rerank_page_with_limit(id, schema, cursor, precision, records, MAX_BATCH_BYTES)
 }
 
+fn f16_overflows_any(records: &[VersionedDocument]) -> bool {
+    records.iter().any(|record| {
+        record
+            .document
+            .vector
+            .iter()
+            .any(|&v| (f32_to_f16(v) & 0x7c00) == 0x7c00)
+    })
+}
+
 /// Encodes sorted, validated checkpoint records into one or more columnar rerank pages (`S3VR\x01`),
 /// each bounded by `max_page_bytes` (`1..=MAX_BATCH_BYTES`), returning `(page_bytes, RecordPageRange)`.
 pub fn encode_columnar_rerank_pages_with_limit<'a>(
@@ -478,6 +763,29 @@ pub fn encode_columnar_rerank_pages_with_limit<'a>(
     records: impl IntoIterator<Item = &'a VersionedDocument>,
     max_page_bytes: usize,
 ) -> Result<Vec<(Bytes, RecordPageRange)>> {
+    Ok(encode_columnar_rerank_pages_with_meta(
+        id,
+        schema,
+        cursor,
+        precision,
+        records,
+        max_page_bytes,
+    )?
+    .into_iter()
+    .map(|(page, range, _meta)| (page, range))
+    .collect())
+}
+
+/// Encodes sorted, validated checkpoint records into one or more columnar rerank pages (`S3VR\x01`),
+/// each bounded by `max_page_bytes` (`1..=MAX_BATCH_BYTES`), returning `(page_bytes, RecordPageRange, ColumnarRerankPageMeta)`.
+pub fn encode_columnar_rerank_pages_with_meta<'a>(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    precision: VectorStoragePrecision,
+    records: impl IntoIterator<Item = &'a VersionedDocument>,
+    max_page_bytes: usize,
+) -> Result<Vec<(Bytes, RecordPageRange, ColumnarRerankPageMeta)>> {
     crate::validate_schema(schema)?;
     if !(1..=MAX_BATCH_BYTES).contains(&max_page_bytes) {
         return Err(FormatError::Invalid(
@@ -488,10 +796,7 @@ pub fn encode_columnar_rerank_pages_with_limit<'a>(
     if all.is_empty() {
         return Ok(Vec::new());
     }
-    let per_row_fixed = size_of::<u32>()
-        + size_of::<u64>()
-        + schema.dimension * precision.bytes_per_element()
-        + size_of::<u32>();
+    let per_row_non_vec = size_of::<u32>() + size_of::<u64>() + size_of::<u32>();
     // Conservative header JSON + initial offset sentinel reservation.
     let base_overhead = MAGIC_AND_LEN_BYTES + 1024 + 2 * size_of::<u32>();
     let mut out = Vec::new();
@@ -499,22 +804,31 @@ pub fn encode_columnar_rerank_pages_with_limit<'a>(
     while start < all.len() {
         let mut end = start;
         let mut est_bytes = base_overhead;
+        let mut page_precision = precision;
         while end < all.len() {
+            if page_precision == VectorStoragePrecision::F16 && f16_overflows_any(&all[end..=end]) {
+                page_precision = VectorStoragePrecision::F32;
+                let promoted_extra = (end - start) * schema.dimension * 2;
+                est_bytes = est_bytes.saturating_add(promoted_extra);
+            }
             let doc = &all[end].document;
             let row_meta = ColumnarRowMetadata {
                 text: doc.text.clone(),
                 metadata: doc.metadata.clone(),
             };
             let meta_len = serde_json::to_vec(&row_meta)?.len();
-            let row_est = per_row_fixed + doc.key.len() + meta_len;
+            let row_est = per_row_non_vec
+                + schema.dimension * page_precision.bytes_per_element()
+                + doc.key.len()
+                + meta_len;
             if end > start && est_bytes + row_est > max_page_bytes {
                 break;
             }
             est_bytes += row_est;
             end += 1;
         }
-        let encoded = loop {
-            match encode_columnar_rerank_page_with_limit(
+        let (encoded, header) = loop {
+            match encode_columnar_rerank_page_with_header_limit(
                 id,
                 schema,
                 cursor,
@@ -522,17 +836,21 @@ pub fn encode_columnar_rerank_pages_with_limit<'a>(
                 &all[start..end],
                 max_page_bytes,
             ) {
-                Ok(bytes) => break bytes,
+                Ok(pair) => break pair,
                 Err(FormatError::Capacity(_)) if end - start > 1 => {
                     end -= 1;
                 }
                 Err(err) => return Err(err),
             }
         };
+        let first_cluster_row = u32::try_from(start).map_err(|_| {
+            FormatError::Capacity("columnar rerank cluster row offset exceeds u32".into())
+        })?;
+        let meta = header.page_meta(first_cluster_row);
         let first = all[start].document.key.clone();
         let last = all[end - 1].document.key.clone();
         let range = RecordPageRange::new(first, last, encoded.len() as u64);
-        out.push((encoded, range));
+        out.push((encoded, range, meta));
         start = end;
     }
     Ok(out)
@@ -548,6 +866,25 @@ pub fn encode_columnar_rerank_page_with_limit(
     records: &[VersionedDocument],
     max_page_bytes: usize,
 ) -> Result<Bytes> {
+    let (page, _) = encode_columnar_rerank_page_with_header_limit(
+        id,
+        schema,
+        cursor,
+        precision,
+        records,
+        max_page_bytes,
+    )?;
+    Ok(page)
+}
+
+fn encode_columnar_rerank_page_with_header_limit(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    precision: VectorStoragePrecision,
+    records: &[VersionedDocument],
+    max_page_bytes: usize,
+) -> Result<(Bytes, ColumnarRerankHeader)> {
     crate::validate_schema(schema)?;
     if !(1..=MAX_BATCH_BYTES).contains(&max_page_bytes) {
         return Err(FormatError::Invalid(
@@ -561,13 +898,21 @@ pub fn encode_columnar_rerank_page_with_limit(
     }
     let row_count = u32::try_from(records.len())
         .map_err(|_| FormatError::Capacity("columnar rerank row count exceeds u32".into()))?;
+    // Auto-promote F16 pages containing out-of-range coordinates (|v| > 65504.0) to F32
+    // so non-finite +/-Inf or NaN values are never emitted into an F16 vector column.
+    let effective_precision =
+        if precision == VectorStoragePrecision::F16 && f16_overflows_any(records) {
+            VectorStoragePrecision::F32
+        } else {
+            precision
+        };
 
     let mut key_offsets = Vec::with_capacity((records.len() + 1) * size_of::<u32>());
     let mut sorted_keys = Vec::new();
     let mut sequences = Vec::with_capacity(records.len() * size_of::<u64>());
     let vec_stride = schema
         .dimension
-        .checked_mul(precision.bytes_per_element())
+        .checked_mul(effective_precision.bytes_per_element())
         .ok_or_else(|| FormatError::Capacity("columnar rerank vector stride overflow".into()))?;
     let total_vec_bytes = records
         .len()
@@ -606,7 +951,7 @@ pub fn encode_columnar_rerank_page_with_limit(
         key_offsets.extend_from_slice(&key_end.to_le_bytes());
         sequences.extend_from_slice(&record.sequence.to_le_bytes());
 
-        match precision {
+        match effective_precision {
             VectorStoragePrecision::F32 => {
                 for &v in &doc.vector {
                     vectors.extend_from_slice(&v.to_le_bytes());
@@ -646,7 +991,7 @@ pub fn encode_columnar_rerank_page_with_limit(
 
     // Solve fixed-point length for JSON header_dir (offsets depend on header_dir.len()).
     let mut header_dir_len_guess = 0_usize;
-    let header_dir_bytes = loop {
+    let (header_dir_bytes, header) = loop {
         let start = (MAGIC_AND_LEN_BYTES + header_dir_len_guess) as u64;
         let key_offsets_offset = start;
         let key_offsets_len = key_offsets.len() as u64;
@@ -666,7 +1011,7 @@ pub fn encode_columnar_rerank_page_with_limit(
             index: id.clone(),
             schema: schema.clone(),
             cursor,
-            precision,
+            precision: effective_precision,
             row_count,
             total_bytes,
             key_offsets_offset,
@@ -684,7 +1029,7 @@ pub fn encode_columnar_rerank_page_with_limit(
         };
         let serialized = serde_json::to_vec(&header)?;
         if serialized.len() == header_dir_len_guess {
-            break serialized;
+            break (serialized, header);
         }
         header_dir_len_guess = serialized.len();
     };
@@ -719,7 +1064,83 @@ pub fn encode_columnar_rerank_page_with_limit(
     page.extend_from_slice(&metadata_offsets);
     page.extend_from_slice(&metadata_blob);
     debug_assert_eq!(page.len(), total_len);
-    Ok(Bytes::from(page))
+    Ok((Bytes::from(page), header))
+}
+
+/// Encodes a colocated cluster block (`S3CB\x01`) packing compact postings and columnar rerank bytes.
+pub fn encode_colocated_cluster_block(
+    postings: &[u8],
+    rerank: &[u8],
+    max_bytes: usize,
+) -> Result<Bytes> {
+    if postings.is_empty() || rerank.is_empty() {
+        return Err(FormatError::Invalid(
+            "colocated cluster block sections must be non-empty".into(),
+        ));
+    }
+    let postings_len = u32::try_from(postings.len())
+        .map_err(|_| FormatError::Capacity("colocated cluster block postings exceed u32".into()))?;
+    let rerank_len = u32::try_from(rerank.len())
+        .map_err(|_| FormatError::Capacity("colocated cluster block rerank exceeds u32".into()))?;
+    let total_len = COLOCATED_HEADER_BYTES
+        .checked_add(postings.len())
+        .and_then(|n| n.checked_add(rerank.len()))
+        .ok_or_else(|| {
+            FormatError::Capacity("colocated cluster block total length overflow".into())
+        })?;
+    if total_len > max_bytes {
+        return Err(FormatError::Capacity(
+            "colocated cluster block exceeds byte limit".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(COLOCATED_BLOCK_MAGIC);
+    out.extend_from_slice(&postings_len.to_le_bytes());
+    out.extend_from_slice(&rerank_len.to_le_bytes());
+    out.extend_from_slice(postings);
+    out.extend_from_slice(rerank);
+    debug_assert_eq!(out.len(), total_len);
+    Ok(Bytes::from(out))
+}
+
+/// Decodes and validates a colocated cluster block (`S3CB\x01`), returning the byte ranges
+/// `(postings_range, rerank_range)` within `payload`.
+pub fn decode_colocated_cluster_block(payload: &[u8]) -> Result<(Range<usize>, Range<usize>)> {
+    if payload.len() < COLOCATED_HEADER_BYTES {
+        return Err(corrupt("truncated colocated cluster block header"));
+    }
+    if &payload[..COLOCATED_BLOCK_MAGIC.len()] != COLOCATED_BLOCK_MAGIC {
+        return Err(corrupt("invalid colocated cluster block magic"));
+    }
+    let postings_len = usize::try_from(u32::from_le_bytes([
+        payload[5], payload[6], payload[7], payload[8],
+    ]))
+    .map_err(|_| corrupt("colocated cluster block postings length overflow"))?;
+    let rerank_len = usize::try_from(u32::from_le_bytes([
+        payload[9],
+        payload[10],
+        payload[11],
+        payload[12],
+    ]))
+    .map_err(|_| corrupt("colocated cluster block rerank length overflow"))?;
+    if postings_len == 0 || rerank_len == 0 {
+        return Err(corrupt(
+            "colocated cluster block section length must be non-zero",
+        ));
+    }
+    let postings_end = COLOCATED_HEADER_BYTES
+        .checked_add(postings_len)
+        .ok_or_else(|| corrupt("colocated cluster block postings offset overflow"))?;
+    let total_len = postings_end
+        .checked_add(rerank_len)
+        .ok_or_else(|| corrupt("colocated cluster block total length overflow"))?;
+    if payload.len() != total_len {
+        return Err(corrupt("colocated cluster block length mismatch"));
+    }
+    Ok((
+        COLOCATED_HEADER_BYTES..postings_end,
+        postings_end..total_len,
+    ))
 }
 
 /// Decodes a single vector row slice fetched via `ColumnarRerankHeader::vector_row_range`.
@@ -1278,7 +1699,7 @@ mod tests {
             Err(FormatError::Corrupt(_))
         ));
 
-        // Unsorted keys or F16 overflow rejected on encode.
+        // Unsorted keys rejected on encode; F16 overflow auto-promotes to F32.
         let mut unsorted = records.clone();
         unsorted.swap(0, 1);
         assert!(matches!(
@@ -1293,16 +1714,19 @@ mod tests {
         ));
         let mut f16_overflow = records.clone();
         f16_overflow[0].document.vector[0] = 100_000.0_f32;
-        assert!(matches!(
-            encode_columnar_rerank_page(
-                &id,
-                &schema,
-                cursor,
-                VectorStoragePrecision::F16,
-                &f16_overflow
-            ),
-            Err(FormatError::Invalid(_))
-        ));
+        let promoted = encode_columnar_rerank_page(
+            &id,
+            &schema,
+            cursor,
+            VectorStoragePrecision::F16,
+            &f16_overflow,
+        )
+        .unwrap();
+        let promoted_header = ColumnarRerankHeader::parse_prefix(&promoted).unwrap();
+        assert_eq!(promoted_header.precision, VectorStoragePrecision::F32);
+        let decoded_promoted =
+            decode_columnar_rerank_page(&promoted, &id, &schema, cursor).unwrap();
+        assert_eq!(decoded_promoted[0].document.vector[0], 100_000.0_f32);
     }
 
     #[test]
@@ -1358,5 +1782,466 @@ mod tests {
             decode_columnar_keys_and_sequences(&forged, &bogus_slice),
             Err(FormatError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn columnar_rerank_pages_with_meta_and_range_helpers_roundtrip_and_validate() {
+        let (id, schema, cursor) = test_scope(16);
+        let records = sample_records(20, 16);
+        let pages = encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            cursor,
+            VectorStoragePrecision::F16,
+            &records,
+            2048,
+        )
+        .unwrap();
+        assert!(pages.len() >= 2, "expected multi-page split");
+
+        let mut expected_first_row = 0_u32;
+        for (page_bytes, range, meta) in &pages {
+            let header =
+                ColumnarRerankHeader::parse_prefix_for_scope(page_bytes, &id, &schema, cursor)
+                    .unwrap();
+            assert_eq!(*meta, header.page_meta(expected_first_row));
+            assert_eq!(range.plaintext_bytes(), page_bytes.len() as u64);
+            meta.validate(schema.dimension, MAX_BATCH_BYTES as u64)
+                .unwrap();
+
+            // Serde round-trip and deny_unknown_fields check.
+            let encoded_meta = serde_json::to_string(meta).unwrap();
+            let decoded_meta: ColumnarRerankPageMeta = serde_json::from_str(&encoded_meta).unwrap();
+            assert_eq!(decoded_meta, *meta);
+            let mut obj: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&encoded_meta).unwrap();
+            obj.insert("unexpected".into(), json!(1));
+            assert!(
+                serde_json::from_value::<ColumnarRerankPageMeta>(serde_json::Value::Object(obj))
+                    .is_err()
+            );
+
+            let meta_offsets_range = meta.metadata_offsets_range();
+            assert_eq!(meta_offsets_range, header.metadata_offsets_range());
+            let meta_offsets =
+                &page_bytes[meta_offsets_range.start as usize..meta_offsets_range.end as usize];
+            let ks_range = header.keys_and_sequences_range();
+            let keys_and_seqs = decode_columnar_keys_and_sequences(
+                &header,
+                &page_bytes[ks_range.start as usize..ks_range.end as usize],
+            )
+            .unwrap();
+
+            for (row_idx, (_key, expected_seq)) in keys_and_seqs.iter().enumerate() {
+                let seq_range = meta.sequence_row_range(row_idx).unwrap();
+                let seq_bytes = &page_bytes[seq_range.start as usize..seq_range.end as usize];
+                let seq = u64::from_le_bytes(seq_bytes.try_into().unwrap());
+                assert_eq!(seq, *expected_seq);
+
+                let vec_range = meta.vector_row_range(row_idx, schema.dimension).unwrap();
+                assert_eq!(vec_range, header.vector_row_range(row_idx).unwrap());
+
+                let entry_range = meta.metadata_offset_entry_range(row_idx).unwrap();
+                assert_eq!(
+                    entry_range,
+                    header.metadata_offset_entry_range(row_idx).unwrap()
+                );
+                let row_range = meta.metadata_row_range(row_idx, meta_offsets).unwrap();
+                let row_range_from_entry = meta
+                    .metadata_row_range_from_entry(
+                        &page_bytes[entry_range.start as usize..entry_range.end as usize],
+                    )
+                    .unwrap();
+                assert_eq!(row_range, row_range_from_entry);
+                assert_eq!(
+                    row_range,
+                    header.metadata_row_range(row_idx, meta_offsets).unwrap()
+                );
+            }
+            expected_first_row += meta.row_count;
+        }
+        assert_eq!(expected_first_row as usize, records.len());
+
+        // Table-driven malformed ColumnarRerankPageMeta validation cases.
+        let valid_meta = pages[0].2.clone();
+        let mut zero_rows = valid_meta.clone();
+        zero_rows.row_count = 0;
+        let mut bad_seq_off = valid_meta.clone();
+        bad_seq_off.sequences_offset = 4;
+        let mut bad_vec_off = valid_meta.clone();
+        bad_vec_off.vectors_offset += 4;
+        let mut bad_meta_off = valid_meta.clone();
+        bad_meta_off.metadata_offsets_offset += 4;
+        let mut bad_blob_off = valid_meta.clone();
+        bad_blob_off.metadata_blob_offset += 4;
+        let mut huge_blob_len = valid_meta.clone();
+        huge_blob_len.metadata_blob_len = u64::from(u32::MAX) + 1;
+        huge_blob_len.total_plaintext_bytes =
+            huge_blob_len.metadata_blob_offset + huge_blob_len.metadata_blob_len;
+        let mut mismatch_total = valid_meta.clone();
+        mismatch_total.total_plaintext_bytes += 1;
+
+        let bad_cases: &[(&str, ColumnarRerankPageMeta, usize, u64)] = &[
+            ("zero_dim", valid_meta.clone(), 0, MAX_BATCH_BYTES as u64),
+            (
+                "oversized_dim",
+                valid_meta.clone(),
+                MAX_DIMENSION + 1,
+                MAX_BATCH_BYTES as u64,
+            ),
+            ("zero_rows", zero_rows, 16, MAX_BATCH_BYTES as u64),
+            ("bad_seq_off", bad_seq_off, 16, MAX_BATCH_BYTES as u64),
+            ("bad_vec_off", bad_vec_off, 16, MAX_BATCH_BYTES as u64),
+            ("bad_meta_off", bad_meta_off, 16, MAX_BATCH_BYTES as u64),
+            ("bad_blob_off", bad_blob_off, 16, MAX_BATCH_BYTES as u64),
+            ("huge_blob_len", huge_blob_len, 16, u64::MAX),
+            ("mismatch_total", mismatch_total, 16, MAX_BATCH_BYTES as u64),
+            (
+                "exceeds_max_block_bytes",
+                valid_meta.clone(),
+                16,
+                valid_meta.total_plaintext_bytes - 1,
+            ),
+        ];
+        for (name, candidate, dim, max_bytes) in bad_cases {
+            assert!(
+                matches!(
+                    candidate.validate(*dim, *max_bytes),
+                    Err(FormatError::Corrupt(_))
+                ),
+                "expected Corrupt for meta case={name}"
+            );
+        }
+    }
+
+    #[test]
+    fn colocated_cluster_block_codec_roundtrip_and_malformed_table() {
+        let postings = b"compact-postings-payload";
+        let rerank = b"S3VR\x01rerank-page-payload";
+        let exact_len = COLOCATED_HEADER_BYTES + postings.len() + rerank.len();
+        let block = encode_colocated_cluster_block(postings, rerank, exact_len).unwrap();
+        let (p_range, r_range) = decode_colocated_cluster_block(&block).unwrap();
+        assert_eq!(&block[p_range], postings);
+        assert_eq!(&block[r_range], rerank);
+
+        // Encode boundary checks.
+        assert!(matches!(
+            encode_colocated_cluster_block(&[], rerank, 1024),
+            Err(FormatError::Invalid(_))
+        ));
+        assert!(matches!(
+            encode_colocated_cluster_block(postings, &[], 1024),
+            Err(FormatError::Invalid(_))
+        ));
+        assert!(matches!(
+            encode_colocated_cluster_block(postings, rerank, exact_len - 1),
+            Err(FormatError::Capacity(_))
+        ));
+
+        let mut bad_magic = block.to_vec();
+        bad_magic[4] = 0x02;
+
+        let mut zero_postings = block.to_vec();
+        zero_postings[5..9].copy_from_slice(&0_u32.to_le_bytes());
+
+        let mut zero_rerank = block.to_vec();
+        zero_rerank[9..13].copy_from_slice(&0_u32.to_le_bytes());
+
+        let mut overflow_lens = block.to_vec();
+        overflow_lens[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow_lens[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut trailing_bytes = block.to_vec();
+        trailing_bytes.push(0xaa);
+
+        let malformed: &[(&str, &[u8])] = &[
+            ("empty", &[]),
+            ("truncated_4", &block[..4]),
+            ("truncated_5", &block[..5]),
+            ("truncated_12", &block[..12]),
+            ("bad_magic", &bad_magic),
+            ("zero_postings_len", &zero_postings),
+            ("zero_rerank_len", &zero_rerank),
+            ("length_overflow", &overflow_lens),
+            ("truncated_body", &block[..block.len() - 1]),
+            ("trailing_bytes", &trailing_bytes),
+        ];
+        for (name, payload) in malformed {
+            assert!(
+                matches!(
+                    decode_colocated_cluster_block(payload),
+                    Err(FormatError::Corrupt(_))
+                ),
+                "expected Corrupt for S3CB case={name}"
+            );
+        }
+    }
+
+    fn next_splitmix(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn uniform_f64(state: &mut u64) -> f64 {
+        let bits = next_splitmix(state) >> 11;
+        (bits as f64 + 0.5) / ((1_u64 << 53) as f64)
+    }
+
+    fn standard_normal_f32(state: &mut u64) -> f32 {
+        let u1 = uniform_f64(state).max(1e-12);
+        let u2 = uniform_f64(state);
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * std::f64::consts::PI * u2;
+        (r * theta.cos()) as f32
+    }
+
+    fn normalize_vec(v: &mut [f32]) {
+        let norm = v
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt();
+        if norm > 0.0 {
+            for x in v {
+                *x = (f64::from(*x) / norm) as f32;
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EvalMetric {
+        Cosine,
+        Euclidean,
+        DotProduct,
+    }
+
+    fn eval_metric_distance(metric: EvalMetric, a: &[f32], b: &[f32]) -> f64 {
+        match metric {
+            EvalMetric::Euclidean => a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .sum(),
+            EvalMetric::DotProduct => -a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                .sum::<f64>(),
+            EvalMetric::Cosine => {
+                let mut dot = 0.0_f64;
+                let mut na = 0.0_f64;
+                let mut nb = 0.0_f64;
+                for (&x, &y) in a.iter().zip(b) {
+                    let fx = f64::from(x);
+                    let fy = f64::from(y);
+                    dot += fx * fy;
+                    na += fx * fx;
+                    nb += fy * fy;
+                }
+                1.0 - dot / (na.sqrt() * nb.sqrt())
+            }
+        }
+    }
+
+    fn top_k_indices(
+        metric: EvalMetric,
+        query: &[f32],
+        corpus: &[Vec<f32>],
+        k: usize,
+    ) -> Vec<usize> {
+        let mut scored: Vec<(f64, usize)> = corpus
+            .iter()
+            .enumerate()
+            .map(|(idx, vec)| (eval_metric_distance(metric, query, vec), idx))
+            .collect();
+        scored.sort_by(|(da, ia), (db, ib)| da.total_cmp(db).then_with(|| ia.cmp(ib)));
+        scored.into_iter().take(k).map(|(_, idx)| idx).collect()
+    }
+
+    fn recall_at_k(truth: &[usize], approx: &[usize]) -> f64 {
+        let hits = approx.iter().filter(|idx| truth.contains(idx)).count();
+        hits as f64 / truth.len() as f64
+    }
+
+    #[test]
+    fn f16_vs_f32_multi_distribution_recall_parity_and_out_of_range_auto_promotion() {
+        let distributions = ["uniform_unit_sphere", "gaussian_mixture"];
+        let dimensions = [128_usize, 768, 1536, 4096];
+        let eval_metrics = [
+            EvalMetric::Cosine,
+            EvalMetric::Euclidean,
+            EvalMetric::DotProduct,
+        ];
+        let num_docs = 48_usize;
+        let num_queries = 12_usize;
+        let k = 10_usize;
+        let mut rng = 0x517c_c1b7_2722_0a95_u64;
+
+        for &dist_name in &distributions {
+            for &dim in &dimensions {
+                let mut docs = Vec::with_capacity(num_docs);
+                if dist_name == "uniform_unit_sphere" {
+                    for _ in 0..num_docs {
+                        let mut v: Vec<f32> =
+                            (0..dim).map(|_| standard_normal_f32(&mut rng)).collect();
+                        normalize_vec(&mut v);
+                        docs.push(v);
+                    }
+                } else {
+                    let num_centers = 6_usize;
+                    let centers: Vec<Vec<f32>> = (0..num_centers)
+                        .map(|_| {
+                            (0..dim)
+                                .map(|_| standard_normal_f32(&mut rng) * 0.5)
+                                .collect()
+                        })
+                        .collect();
+                    for i in 0..num_docs {
+                        let center = &centers[i % num_centers];
+                        let v: Vec<f32> = center
+                            .iter()
+                            .map(|&c| c + standard_normal_f32(&mut rng) * 0.15)
+                            .collect();
+                        docs.push(v);
+                    }
+                }
+
+                let queries: Vec<Vec<f32>> = (0..num_queries)
+                    .map(|q| {
+                        let anchor = &docs[(q * 3) % num_docs];
+                        let mut qv: Vec<f32> = anchor
+                            .iter()
+                            .map(|&x| x * 0.85 + standard_normal_f32(&mut rng) * 0.15)
+                            .collect();
+                        if dist_name == "uniform_unit_sphere" {
+                            normalize_vec(&mut qv);
+                        }
+                        qv
+                    })
+                    .collect();
+
+                let records: Vec<VersionedDocument> = docs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, vec)| VersionedDocument {
+                        sequence: (i as u64) + 1,
+                        document: Document {
+                            key: format!("doc-{i:04}"),
+                            vector: vec.clone(),
+                            text: None,
+                            metadata: BTreeMap::new(),
+                        },
+                    })
+                    .collect();
+
+                for &eval_metric in &eval_metrics {
+                    let schema_metric = match eval_metric {
+                        EvalMetric::Cosine => Metric::Cosine,
+                        EvalMetric::Euclidean | EvalMetric::DotProduct => Metric::Euclidean,
+                    };
+                    let id = IndexId {
+                        tenant: "tenant-parity".into(),
+                        index: "idx-parity".into(),
+                    };
+                    let schema = IndexSchema {
+                        version: FORMAT_VERSION,
+                        dimension: dim,
+                        metric: schema_metric,
+                    };
+                    let cursor = num_docs as u64;
+
+                    let pages_f32 = encode_columnar_rerank_pages_with_meta(
+                        &id,
+                        &schema,
+                        cursor,
+                        VectorStoragePrecision::F32,
+                        &records,
+                        MAX_BATCH_BYTES,
+                    )
+                    .unwrap();
+                    let pages_f16 = encode_columnar_rerank_pages_with_meta(
+                        &id,
+                        &schema,
+                        cursor,
+                        VectorStoragePrecision::F16,
+                        &records,
+                        MAX_BATCH_BYTES,
+                    )
+                    .unwrap();
+
+                    let mut decoded_f32 = Vec::with_capacity(num_docs);
+                    for (bytes, _, meta) in &pages_f32 {
+                        assert_eq!(meta.precision, VectorStoragePrecision::F32);
+                        for rec in decode_columnar_rerank_page(bytes, &id, &schema, cursor).unwrap()
+                        {
+                            decoded_f32.push(rec.document.vector);
+                        }
+                    }
+                    let mut decoded_f16 = Vec::with_capacity(num_docs);
+                    for (bytes, _, meta) in &pages_f16 {
+                        assert_eq!(meta.precision, VectorStoragePrecision::F16);
+                        for rec in decode_columnar_rerank_page(bytes, &id, &schema, cursor).unwrap()
+                        {
+                            decoded_f16.push(rec.document.vector);
+                        }
+                    }
+
+                    let mut sum_recall_f32 = 0.0_f64;
+                    let mut sum_recall_f16 = 0.0_f64;
+                    for q in &queries {
+                        let truth = top_k_indices(eval_metric, q, &docs, k);
+                        let top_f32 = top_k_indices(eval_metric, q, &decoded_f32, k);
+                        let top_f16 = top_k_indices(eval_metric, q, &decoded_f16, k);
+                        sum_recall_f32 += recall_at_k(&truth, &top_f32);
+                        sum_recall_f16 += recall_at_k(&truth, &top_f16);
+                    }
+                    let recall_f32 = sum_recall_f32 / num_queries as f64;
+                    let recall_f16 = sum_recall_f16 / num_queries as f64;
+                    assert!(
+                        (recall_f16 - recall_f32).abs() <= 0.01,
+                        "dist={dist_name} dim={dim} metric={eval_metric:?} recall_f32={recall_f32} recall_f16={recall_f16}"
+                    );
+                }
+            }
+        }
+
+        // Out-of-range |v| = 70000.0 auto-promotes affected page to F32 while keeping normal pages F16.
+        let (id, schema, cursor) = test_scope(8);
+        let mut mixed_records = sample_records(12, 8);
+        mixed_records[0].document.vector[0] = 70_000.0_f32;
+        mixed_records[1].document.vector[1] = -70_000.0_f32;
+        let single = encode_columnar_rerank_page_with_limit(
+            &id,
+            &schema,
+            cursor,
+            VectorStoragePrecision::F16,
+            &mixed_records[..2],
+            MAX_BATCH_BYTES,
+        )
+        .unwrap();
+        let single_header = ColumnarRerankHeader::parse_prefix(&single).unwrap();
+        assert_eq!(single_header.precision, VectorStoragePrecision::F32);
+        let decoded_single = decode_columnar_rerank_page(&single, &id, &schema, cursor).unwrap();
+        assert_eq!(decoded_single[0].document.vector[0], 70_000.0_f32);
+        assert_eq!(decoded_single[1].document.vector[1], -70_000.0_f32);
+
+        let multi = encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            cursor,
+            VectorStoragePrecision::F16,
+            &mixed_records,
+            1800,
+        )
+        .unwrap();
+        assert!(multi.len() >= 2);
+        assert_eq!(multi[0].2.precision, VectorStoragePrecision::F32);
+        assert_eq!(multi[1].2.precision, VectorStoragePrecision::F16);
     }
 }

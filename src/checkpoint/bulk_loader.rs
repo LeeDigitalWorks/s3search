@@ -11,8 +11,7 @@
 
 use super::{
     BuildPageBudget, Checkpoint, CompactEncoding, MAX_BATCH_BYTES, centroid_blocks,
-    checked_reference, compact_candidates, corrupt, encode_manifest_within_limit, hierarchical_ivf,
-    new_prefix, packed_vectors,
+    checked_reference, corrupt, encode_manifest_within_limit, hierarchical_ivf, new_prefix,
     spill_builder::{
         PartitionSpillWriter, SPILL_FLUSH_TARGET_BYTES, SpillDirGuard, decode_spill_frame,
         encode_spill_entry, new_ephemeral_cipher, read_next_encrypted_frame, write_encrypted_frame,
@@ -38,8 +37,8 @@ use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 use s3v_format::{
     checkpoint::{PageFilter, RecordPageRange, encode_packed_record_frame, packed_page_prefix},
     layout::{
-        MAX_HIERARCHICAL_L0_CLUSTERS, MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER,
-        MAX_HIERARCHICAL_L1_PER_L0, MAX_HIERARCHICAL_TOTAL_PAGES, MAX_TREE_PACKED_RECORD_PAGES,
+        MAX_HIERARCHICAL_L0_CLUSTERS, MAX_HIERARCHICAL_L1_PER_L0, MAX_HIERARCHICAL_TOTAL_PAGES,
+        MAX_TREE_PACKED_RECORD_PAGES,
     },
     sharding::{MAX_LOGICAL_SHARDS, ShardRouting, shard_for_key, shard_for_key_bytes},
 };
@@ -937,155 +936,6 @@ async fn upload_center_objects(
     .buffered(L1_UPLOAD_WIDTH)
     .try_collect()
     .await
-}
-
-struct PreparedL1Cluster {
-    filter_terms: Option<Vec<u64>>,
-    filter_hints: s3v_index::centroid_blocks::ClusterFilterHints,
-    posting_pages: Vec<Bytes>,
-    rerank_pages: Vec<Bytes>,
-}
-
-struct L1EncodeContext<'a> {
-    id: &'a IndexId,
-    schema: &'a IndexSchema,
-    cursor: u64,
-    encoding: Option<CompactEncoding>,
-    local_rerank: bool,
-    columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
-    canonical_ranges: Option<&'a [RecordPageRange]>,
-}
-
-fn encode_l1_cluster(
-    ctx: &L1EncodeContext<'_>,
-    center: &[f64],
-    mut bucket: Vec<VersionedDocument>,
-) -> Result<PreparedL1Cluster> {
-    let L1EncodeContext {
-        id,
-        schema,
-        cursor,
-        encoding,
-        local_rerank,
-        columnar_rerank,
-        canonical_ranges,
-    } = *ctx;
-    bucket.sort_by(|a, b| a.document.key.cmp(&b.document.key));
-    let refs: Vec<&VersionedDocument> = bucket.iter().collect();
-    let filter_terms = centroid_blocks::summarize(refs.clone());
-    let filter_hints = centroid_blocks::summarize_hints(refs);
-
-    match encoding {
-        Some(
-            enc @ (CompactEncoding::Int8
-            | CompactEncoding::RaBitQ
-            | CompactEncoding::ExRaBitQ2
-            | CompactEncoding::ExRaBitQ4),
-        ) => {
-            if !enc.supported(schema) {
-                return Err(Error::Invalid(format!(
-                    "{enc:?} compact encoding unsupported for bulk hierarchical IVF schema"
-                )));
-            }
-            let rerank_blocks = if local_rerank {
-                if let Some(precision) = columnar_rerank {
-                    s3v_format::encode_columnar_rerank_pages_with_limit(
-                        id,
-                        schema,
-                        cursor,
-                        precision,
-                        bucket.iter(),
-                        MAX_BATCH_BYTES,
-                    )?
-                } else {
-                    packed_vectors::encode_pages_with_limit(
-                        id,
-                        schema,
-                        cursor,
-                        bucket.iter(),
-                        MAX_BATCH_BYTES,
-                    )?
-                }
-            } else {
-                Vec::new()
-            };
-            if rerank_blocks.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
-                return Err(Error::Capacity(
-                    "hierarchical L1 cluster rerank page count exceeds 1024".into(),
-                ));
-            }
-            let rows_per_page = enc.max_page_rows(schema.dimension).max(1);
-            let mut posting_pages = Vec::new();
-            for chunk in bucket.chunks(rows_per_page) {
-                let rows = chunk
-                    .iter()
-                    .map(|record| {
-                        let key = record.document.key.as_str();
-                        if local_rerank {
-                            let ordinal =
-                                rerank_blocks.partition_point(|(_, range)| range.last() < key);
-                            rerank_blocks
-                                .get(ordinal)
-                                .filter(|(_, range)| range.first() <= key)
-                                .map(|_| (ordinal as u32, record))
-                                .ok_or_else(|| corrupt("missing hierarchical L1 rerank block"))
-                        } else {
-                            let ranges = canonical_ranges.ok_or_else(|| {
-                                corrupt("missing canonical ranges for canonical-rerank L1 IVF")
-                            })?;
-                            let ordinal = ranges.partition_point(|range| range.last() < key);
-                            ranges
-                                .get(ordinal)
-                                .filter(|range| range.first() <= key)
-                                .map(|_| (ordinal as u32, record))
-                                .ok_or_else(|| corrupt("missing canonical range for L1 IVF row"))
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                posting_pages.push(compact_candidates::encode_with_metric(
-                    enc,
-                    schema.metric,
-                    center,
-                    schema.dimension,
-                    rows,
-                )?);
-            }
-            if posting_pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
-                return Err(Error::Capacity(
-                    "hierarchical L1 cluster posting page count exceeds 1024".into(),
-                ));
-            }
-            Ok(PreparedL1Cluster {
-                filter_terms,
-                filter_hints,
-                posting_pages,
-                rerank_pages: rerank_blocks.into_iter().map(|(bytes, _)| bytes).collect(),
-            })
-        }
-        Some(other) => Err(Error::Invalid(format!(
-            "bulk hierarchical IVF compact encoding {other:?} unsupported"
-        ))),
-        None => {
-            let pages = packed_vectors::encode_pages_with_limit(
-                id,
-                schema,
-                cursor,
-                bucket.iter(),
-                MAX_BATCH_BYTES,
-            )?;
-            if pages.len() > MAX_HIERARCHICAL_L1_PAGES_PER_CLUSTER {
-                return Err(Error::Capacity(
-                    "hierarchical L1 cluster f32 posting count exceeds 1024".into(),
-                ));
-            }
-            Ok(PreparedL1Cluster {
-                filter_terms,
-                filter_hints,
-                posting_pages: pages.into_iter().map(|(bytes, _)| bytes).collect(),
-                rerank_pages: Vec::new(),
-            })
-        }
-    }
 }
 
 const SYNTHETIC_CLUSTERS_PER_SHARD: usize = 4;
@@ -2073,18 +1923,20 @@ async fn seed_single_shard(
                 .acquire_owned()
                 .await
                 .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+            let colocated_max_bytes = train_options.colocated_max_bytes;
             let prepared = tokio::task::spawn_blocking(move || {
                 let _permit = enc_permit;
-                let ctx = L1EncodeContext {
+                let ctx = hierarchical_ivf::L1EncodeContext {
                     id: &enc_id,
                     schema: &enc_schema,
                     cursor,
                     encoding: compact_encoding,
                     local_rerank: effective_local_rerank,
                     columnar_rerank: effective_columnar_rerank,
+                    colocated_max_bytes,
                     canonical_ranges: enc_ranges.as_deref(),
                 };
-                encode_l1_cluster(&ctx, &enc_center, bucket)
+                hierarchical_ivf::encode_l1_cluster_pages(&ctx, &enc_center, bucket)
             })
             .await
             .map_err(|_| Error::Dependency("bulk hierarchical L1 encoding failed".into()))??;
@@ -2160,10 +2012,14 @@ async fn seed_single_shard(
                 .into_iter()
                 .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
                 .collect::<Result<Vec<_>>>()?;
-            let rerank_pages = rerank_slots
-                .into_iter()
-                .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
-                .collect::<Result<Vec<_>>>()?;
+            let rerank_pages = if prepared.colocated_rerank {
+                pages.clone()
+            } else {
+                rerank_slots
+                    .into_iter()
+                    .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
+                    .collect::<Result<Vec<_>>>()?
+            };
             clusters.push(centroid_blocks::Cluster {
                 center: Vec::new(),
                 pages,
@@ -2171,6 +2027,9 @@ async fn seed_single_shard(
                 rerank_pages,
                 filter_terms: prepared.filter_terms,
                 filter_hints: Some(prepared.filter_hints),
+                colocated_rerank: prepared.colocated_rerank,
+                columnar_rerank_meta: prepared.columnar_rerank_meta,
+                posting_row_offsets: prepared.posting_row_offsets,
             });
         }
 

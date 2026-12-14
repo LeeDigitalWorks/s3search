@@ -779,6 +779,9 @@ fn manifest_with_ranges_strips_optional_hints_when_manifest_exceeds_1_mib() {
             encoding: None,
             filter_terms: None,
             filter_hints: Some(large_hints.clone()),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         })
         .collect();
     let manifest_child = plan
@@ -825,6 +828,9 @@ fn manifest_with_ranges_strips_optional_hints_when_manifest_exceeds_1_mib() {
                     .collect(),
             ),
             filter_hints: Some(large_hints.clone()),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
         })
         .collect();
     unstrippable.centroids = Some(oversized_clusters);
@@ -2029,12 +2035,23 @@ async fn format_16_l1_delta_append_preserves_l2_overlay_reads_and_compacts_at_th
         .await
         .unwrap();
     assert_eq!(ws_rerank.record_count(), rerank_docs.len());
-    let first_rerank_key = BTreeSet::from([rerank_docs[0].document.key.as_str()]);
+    let index_cache = s3v_query::snapshot::ColumnarRerankIndexCache::new();
+    let selected_candidates = [s3v_query::snapshot::SelectedRerankCandidate {
+        key: rerank_docs[0].document.key.as_str(),
+        sequence: rerank_docs[0].sequence,
+        cluster_row: Some(0),
+    }];
     let selected_rerank = view
         .read_selected_rerank_page_with_workspace(
             &query_store,
             rerank_ref,
-            &first_rerank_key,
+            s3v_query::snapshot::SelectedRerankRequest {
+                selected: &selected_candidates,
+                include_metadata: true,
+                colocated_rerank: None,
+                columnar_meta: l1_part.clusters[0].columnar_rerank_meta.first(),
+                index_cache: &index_cache,
+            },
             &workspace,
         )
         .await
@@ -2419,4 +2436,183 @@ async fn hierarchical_ivf_dynamic_sizing_scales_down_tiny_corpora_and_preserves_
     assert!(dir_multi.training.l0_clusters > 1);
     assert!(dir_multi.training.l1_per_l0 > 1);
     assert!(dir_multi.l0_count > 1);
+}
+
+#[tokio::test]
+async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validation() {
+    use crate::metrics::Metrics;
+    use s3v_query::snapshot::{
+        ColumnarRerankIndexCache, ProtectedCheckpointFactory, SelectedRerankCandidate,
+        SelectedRerankRequest,
+    };
+    use std::sync::Arc;
+
+    let store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "hier-colocated-s3cb".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 32,
+        metric: crate::model::Metric::Cosine,
+    };
+    let mut records = BTreeMap::new();
+    for i in 1..=64u64 {
+        let key = format!("cb-{i:04}");
+        let mut vector = vec![0.0_f32; schema.dimension];
+        vector[(i as usize) % schema.dimension] = 1.0;
+        vector[((i as usize) * 3 + 1) % schema.dimension] = 0.25;
+        records.insert(
+            key.clone(),
+            VersionedDocument {
+                sequence: i,
+                document: crate::model::Document {
+                    key,
+                    vector,
+                    metadata: BTreeMap::from([("bucket".into(), serde_json::json!(i % 4))]),
+                    text: Some(format!("text-{i}")),
+                },
+            },
+        );
+    }
+
+    let budget = BuildPageBudget::new(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let options = s3v_index::HierarchicalTrainingOptions {
+        l0_clusters: 1,
+        l1_per_l0: 1,
+        samples_per_centroid: 16,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let centroids = CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget,
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options,
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+    let manifest_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: 64,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(centroids),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("colocated hierarchical manifest");
+
+    let refs = checkpoint_references(&store, &id, &schema, 64, &manifest_ref)
+        .await
+        .unwrap();
+    assert!(refs.iter().any(|r| r.key.contains("/l1-postings/")));
+    assert!(
+        !refs.iter().any(|r| r.key.contains("/l1-rerank/")),
+        "colocated clusters must not emit duplicate l1-rerank objects"
+    );
+
+    let query_store = crate::storage::query::RootQueryStore::new(&store);
+    let view = protected_view::RootCheckpointFactory
+        .open_view(
+            &query_store,
+            &id,
+            &schema,
+            &crate::model::ManifestRef {
+                format_version: TREE_MANIFEST_VERSION,
+                generation: 1,
+                indexed_through: 64,
+                object: manifest_ref,
+            },
+        )
+        .await
+        .unwrap();
+    let part = view
+        .load_hierarchical_l1_partition(&query_store, 0)
+        .await
+        .unwrap();
+    assert_eq!(part.clusters.len(), 1);
+    let cluster = &part.clusters[0];
+    assert!(cluster.colocated_rerank);
+    assert_eq!(cluster.pages.len(), 1);
+    assert_eq!(cluster.rerank_pages, cluster.pages);
+    assert_eq!(cluster.columnar_rerank_meta.len(), 1);
+    assert_eq!(cluster.posting_row_offsets, vec![0]);
+    assert!(view.rerank_page_prefers_selective(&cluster.rerank_pages[0]));
+
+    // Cold 1-GET read via ProtectedCandidateBatch unwraps S3CB\x01 cleanly.
+    let batch = view
+        .read_candidate_batch(&query_store, &cluster.pages[0], CompactEncoding::ExRaBitQ4)
+        .await
+        .unwrap();
+    let colocated_slice = batch
+        .colocated_rerank_slice()
+        .expect("colocated candidate batch must expose rerank slice");
+    assert!(!batch.frames(0).unwrap().is_empty());
+
+    let workspace = crate::query::snapshot::compact_workspace_budget(
+        16 * 1024 * 1024,
+        Arc::new(Metrics::default()),
+    )
+    .unwrap();
+    let index_cache = ColumnarRerankIndexCache::new();
+    let selected = [SelectedRerankCandidate {
+        key: "cb-0001",
+        sequence: 1,
+        cluster_row: Some(0),
+    }];
+    let mut cold_rerank = view
+        .read_selected_rerank_page_with_workspace(
+            &query_store,
+            &cluster.rerank_pages[0],
+            SelectedRerankRequest {
+                selected: &selected,
+                include_metadata: false,
+                colocated_rerank: Some(&colocated_slice),
+                columnar_meta: cluster.columnar_rerank_meta.first(),
+                index_cache: &index_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+    assert!(cold_rerank.select_record("cb-0001", 1).is_some());
+
+    // Warm-evicted fallback (colocated_rerank = None) also succeeds on l1-postings reference.
+    let mut warm_evicted = view
+        .read_selected_rerank_page_with_workspace(
+            &query_store,
+            &cluster.rerank_pages[0],
+            SelectedRerankRequest {
+                selected: &selected,
+                include_metadata: true,
+                colocated_rerank: None,
+                columnar_meta: cluster.columnar_rerank_meta.first(),
+                index_cache: &index_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+    let got_evicted = warm_evicted.select_record("cb-0001", 1).unwrap();
+    assert_eq!(got_evicted.document.text.as_deref(), Some("text-1"));
 }

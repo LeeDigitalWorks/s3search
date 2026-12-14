@@ -1106,6 +1106,9 @@ async fn compact_candidates_and_rerank_pages_cache_hits_eviction_and_zero_budget
         }],
         filter_terms: None,
         filter_hints: None,
+        colocated_rerank: false,
+        columnar_rerank_meta: Vec::new(),
+        posting_row_offsets: Vec::new(),
     };
     let key = CheckpointKey::new(
         id.clone(),
@@ -1489,6 +1492,9 @@ async fn compact_misses_coalesce_without_holding_read_semaphore_and_enforce_boun
         }],
         filter_terms: None,
         filter_hints: None,
+        colocated_rerank: false,
+        columnar_rerank_meta: Vec::new(),
+        posting_row_offsets: Vec::new(),
     };
     let key = CheckpointKey::new(
         id,

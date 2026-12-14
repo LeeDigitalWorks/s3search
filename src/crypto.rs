@@ -50,6 +50,7 @@ pub const MAX_ENCRYPTED_BYTES: usize = MAX_BATCH_BYTES + 8192;
 const SMALL_PAYLOAD_INLINE_BYTES: usize = 16 * 1024;
 const HEADER_PREFIX_FAST_BYTES: u64 = 4096;
 const HEADER_PLUS_CHUNK0_PREFETCH_BYTES: u64 = 72 * 1024;
+const MAX_COALESCED_CIPHER_SPAN_BYTES: u64 = 2 * 1024 * 1024;
 const FIXED_HEADER: usize = 64;
 const DIRECTORY_BYTES: usize = 16;
 const MAX_CHUNKS: usize = MAX_BATCH_BYTES / CHUNK_BYTES;
@@ -1937,6 +1938,26 @@ impl EnvelopeCodec {
         ranges: &[Range<u64>],
         verified_target: Option<&VerifiedRangeTarget>,
     ) -> Result<Vec<Bytes>> {
+        self.open_plaintext_ranges_inner_with_max_span(
+            context,
+            store,
+            path,
+            ranges,
+            verified_target,
+            MAX_COALESCED_CIPHER_SPAN_BYTES,
+        )
+        .await
+    }
+
+    async fn open_plaintext_ranges_inner_with_max_span(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        ranges: &[Range<u64>],
+        verified_target: Option<&VerifiedRangeTarget>,
+        max_coalesced_span_bytes: u64,
+    ) -> Result<Vec<Bytes>> {
         validate_plaintext_ranges(context, ranges)?;
         if let Some(target) = verified_target
             && (target.expected_bytes < FIXED_HEADER as u64
@@ -1965,8 +1986,8 @@ impl EnvelopeCodec {
 
             let prefetched_len = resolved.prefetched_prefix.len() as u64;
             let mut fetched_map: BTreeMap<usize, Bytes> = BTreeMap::new();
-            let mut missing_indices = Vec::new();
-            let mut missing_ranges = Vec::new();
+            let mut missing_chunks = Vec::new();
+            let mut prev_missing_end: Option<u64> = None;
             for (chunk_idx, byte_range) in planned.unique_chunks {
                 if byte_range.end <= prefetched_len {
                     let slice = resolved
@@ -1974,20 +1995,39 @@ impl EnvelopeCodec {
                         .slice(byte_range.start as usize..byte_range.end as usize);
                     fetched_map.insert(chunk_idx, slice);
                 } else {
-                    missing_indices.push(chunk_idx);
-                    missing_ranges.push(byte_range);
+                    if let Some(prev_end) = prev_missing_end
+                        && byte_range.start < prev_end
+                    {
+                        return Err(corrupt("missing chunk byte ranges out of order"));
+                    }
+                    prev_missing_end = Some(byte_range.end);
+                    missing_chunks.push((chunk_idx, byte_range));
                 }
             }
-            if !missing_ranges.is_empty() {
+            if !missing_chunks.is_empty() {
+                let coalesced =
+                    coalesce_missing_chunk_ranges(&missing_chunks, max_coalesced_span_bytes)?;
+                let span_ranges: Vec<Range<u64>> =
+                    coalesced.iter().map(|(span, _)| span.clone()).collect();
                 let fetched = store
-                    .get_ranges(path, &missing_ranges)
+                    .get_ranges(path, &span_ranges)
                     .await
                     .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
-                if fetched.len() != missing_indices.len() {
+                if fetched.len() != coalesced.len() {
                     return Err(corrupt("object store range count mismatch"));
                 }
-                for (idx, chunk_bytes) in missing_indices.into_iter().zip(fetched) {
-                    fetched_map.insert(idx, chunk_bytes);
+                for ((span, local_chunks), span_bytes) in coalesced.into_iter().zip(fetched) {
+                    let expected_len = usize::try_from(span.end - span.start)
+                        .map_err(|_| corrupt("coalesced span length overflow"))?;
+                    if span_bytes.len() != expected_len {
+                        return Err(corrupt("object store range length mismatch"));
+                    }
+                    for (chunk_idx, local_range) in local_chunks {
+                        if local_range.end > span_bytes.len() {
+                            return Err(corrupt("coalesced chunk range out of bounds"));
+                        }
+                        fetched_map.insert(chunk_idx, span_bytes.slice(local_range));
+                    }
                 }
             }
             let total_cipher_bytes: usize = fetched_map.values().map(Bytes::len).sum();
@@ -2116,6 +2156,79 @@ fn chunk_cipher_range(info: &EnvelopeInfo, chunk_idx: usize) -> Result<Range<u64
 struct PlannedRangeChunks {
     per_range_chunks: Vec<Vec<usize>>,
     unique_chunks: BTreeMap<usize, Range<u64>>,
+}
+
+type CoalescedChunkSpan = (Range<u64>, Vec<(usize, Range<usize>)>);
+
+/// Coalesces strictly contiguous ciphertext chunk ranges (`next.start == prev.end`)
+/// into bounded spans up to `max_span_bytes`, returning each span range paired
+/// with `(chunk_idx, local_range)` slices for zero-copy per-chunk extraction.
+fn coalesce_missing_chunk_ranges(
+    missing: &[(usize, Range<u64>)],
+    max_span_bytes: u64,
+) -> Result<Vec<CoalescedChunkSpan>> {
+    if max_span_bytes == 0 {
+        return Err(corrupt("invalid coalesced span limit"));
+    }
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ordered = missing.to_vec();
+    ordered.sort_by_key(|(chunk_idx, range)| (range.start, range.end, *chunk_idx));
+
+    let mut iter = ordered.into_iter();
+    let (first_idx, first_range) = iter
+        .next()
+        .ok_or_else(|| corrupt("missing chunk list unexpectedly empty"))?;
+    let first_len = first_range
+        .end
+        .checked_sub(first_range.start)
+        .ok_or_else(|| corrupt("invalid missing chunk byte range"))?;
+    if first_len == 0 {
+        return Err(corrupt("empty missing chunk byte range"));
+    }
+    let first_local_end =
+        usize::try_from(first_len).map_err(|_| corrupt("coalesced chunk length overflow"))?;
+
+    let mut coalesced: Vec<CoalescedChunkSpan> = Vec::new();
+    let mut current_span = first_range;
+    let mut current_chunks = vec![(first_idx, 0..first_local_end)];
+
+    for (chunk_idx, range) in iter {
+        let chunk_len = range
+            .end
+            .checked_sub(range.start)
+            .ok_or_else(|| corrupt("invalid missing chunk byte range"))?;
+        if chunk_len == 0 {
+            return Err(corrupt("empty missing chunk byte range"));
+        }
+        if range.start < current_span.end {
+            return Err(corrupt("overlapping missing chunk byte ranges"));
+        }
+        let combined_len = range
+            .end
+            .checked_sub(current_span.start)
+            .ok_or_else(|| corrupt("coalesced chunk span overflow"))?;
+        if range.start == current_span.end && combined_len <= max_span_bytes {
+            let local_start = usize::try_from(range.start - current_span.start)
+                .map_err(|_| corrupt("coalesced chunk offset overflow"))?;
+            let local_end = usize::try_from(combined_len)
+                .map_err(|_| corrupt("coalesced chunk offset overflow"))?;
+            current_span.end = range.end;
+            current_chunks.push((chunk_idx, local_start..local_end));
+        } else {
+            let finished_chunks = std::mem::take(&mut current_chunks);
+            coalesced.push((current_span, finished_chunks));
+            let local_end = usize::try_from(chunk_len)
+                .map_err(|_| corrupt("coalesced chunk length overflow"))?;
+            current_span = range;
+            current_chunks.push((chunk_idx, 0..local_end));
+        }
+    }
+
+    coalesced.push((current_span, current_chunks));
+    Ok(coalesced)
 }
 
 fn plan_plaintext_range_chunks(
@@ -3080,6 +3193,7 @@ mod tests {
         bytes_read: std::sync::atomic::AtomicU64,
         get_opts_calls: std::sync::atomic::AtomicUsize,
         get_ranges_calls: std::sync::atomic::AtomicUsize,
+        get_ranges_segments: std::sync::atomic::AtomicUsize,
     }
 
     impl CountingObjectStore {
@@ -3089,6 +3203,7 @@ mod tests {
                 bytes_read: std::sync::atomic::AtomicU64::new(0),
                 get_opts_calls: std::sync::atomic::AtomicUsize::new(0),
                 get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_ranges_segments: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -3098,6 +3213,8 @@ mod tests {
             self.get_opts_calls
                 .store(0, std::sync::atomic::Ordering::SeqCst);
             self.get_ranges_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.get_ranges_segments
                 .store(0, std::sync::atomic::Ordering::SeqCst);
         }
 
@@ -3112,6 +3229,11 @@ mod tests {
 
         fn get_ranges_calls(&self) -> usize {
             self.get_ranges_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn get_ranges_segments(&self) -> usize {
+            self.get_ranges_segments
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
@@ -3164,6 +3286,8 @@ mod tests {
         ) -> ::object_store::Result<Vec<Bytes>> {
             self.get_ranges_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.get_ranges_segments
+                .fetch_add(ranges.len(), std::sync::atomic::Ordering::SeqCst);
             let slices = self.inner.get_ranges(location, ranges).await?;
             let total: u64 = slices.iter().map(|b| b.len() as u64).sum();
             self.bytes_read
@@ -4405,5 +4529,264 @@ mod tests {
             );
         }
         assert_eq!(small_cache.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_coalesces_contiguous_chunks_into_single_segment() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([51; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+
+        // 5 incompressible 64 KiB chunks so chunks 1..=4 are adjacent and outside the 4 KiB header prefix.
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 4 + 1024, 6161);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(info.chunks.len(), 5);
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from("coalesce-contiguous");
+        store.put(&path, encoded.into()).await.unwrap();
+        store.reset_counters();
+
+        // Multiple ranges spanning 4 adjacent chunks (chunks 1, 2, 3, 4).
+        let ranges = [
+            (CHUNK_BYTES as u64 + 17)..(CHUNK_BYTES as u64 + 513),
+            (CHUNK_BYTES as u64 * 2 + 100)..(CHUNK_BYTES as u64 * 3 + 250),
+            (CHUNK_BYTES as u64 * 4 + 32)..(CHUNK_BYTES as u64 * 4 + 768),
+        ];
+        let got = codec
+            .open_plaintext_ranges(&ctx, &store, &path, &ranges)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), ranges.len());
+        for (slice, range) in got.iter().zip(&ranges) {
+            assert_eq!(
+                slice.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+
+        assert_eq!(store.get_opts_calls(), 1);
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(store.get_ranges_segments(), 1);
+        let expected_chunk_bytes: u64 = info.chunks[1..=4]
+            .iter()
+            .map(|c| u64::from(c.ciphertext_bytes))
+            .sum();
+        assert_eq!(
+            store.bytes_read(),
+            HEADER_PREFIX_FAST_BYTES + expected_chunk_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_keeps_non_contiguous_chunks_separate_without_gap_bytes() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([53; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+
+        // 6 incompressible chunks: target chunk 1 and chunk 4, leaving chunks 2 and 3 as gaps.
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 5 + 512, 6262);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(info.chunks.len(), 6);
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from("coalesce-non-contiguous");
+        store.put(&path, encoded.into()).await.unwrap();
+        store.reset_counters();
+
+        let ranges = [
+            (CHUNK_BYTES as u64 + 64)..(CHUNK_BYTES as u64 + 320),
+            (CHUNK_BYTES as u64 * 4 + 16)..(CHUNK_BYTES as u64 * 4 + 256),
+        ];
+        let got = codec
+            .open_plaintext_ranges(&ctx, &store, &path, &ranges)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        for (slice, range) in got.iter().zip(&ranges) {
+            assert_eq!(
+                slice.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+
+        assert_eq!(store.get_opts_calls(), 1);
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(store.get_ranges_segments(), 2);
+        assert_eq!(
+            store.bytes_read(),
+            HEADER_PREFIX_FAST_BYTES
+                + u64::from(info.chunks[1].ciphertext_bytes + info.chunks[4].ciphertext_bytes)
+        );
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_tampered_byte_in_coalesced_span_fails_closed() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([55; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 4 + 512, 6363);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(info.chunks.len(), 5);
+
+        // Flip 1 ciphertext byte inside chunk 3 (within a coalesced span covering chunks 1..=4).
+        let mut tampered = encoded.to_vec();
+        let chunk3_mid = info.header_bytes as usize + info.chunks[3].offset as usize + 128;
+        tampered[chunk3_mid] ^= 0x80;
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from("coalesce-tampered");
+        store
+            .put(&path, Bytes::from(tampered).into())
+            .await
+            .unwrap();
+        store.reset_counters();
+
+        let ranges = [
+            (CHUNK_BYTES as u64 + 8)..(CHUNK_BYTES as u64 + 128),
+            (CHUNK_BYTES as u64 * 2 + 8)..(CHUNK_BYTES as u64 * 2 + 128),
+            (CHUNK_BYTES as u64 * 3 + 8)..(CHUNK_BYTES as u64 * 3 + 128),
+            (CHUNK_BYTES as u64 * 4 + 8)..(CHUNK_BYTES as u64 * 4 + 128),
+        ];
+        let err = codec
+            .open_plaintext_ranges(&ctx, &store, &path, &ranges)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg == "encrypted chunk authentication"),
+            "expected AES-GCM authentication error, got: {err:?}"
+        );
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(store.get_ranges_segments(), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesce_missing_chunk_ranges_splits_over_two_mib_and_bounded_spans_decrypt_identically()
+     {
+        use ::object_store::ObjectStoreExt as _;
+
+        // 40 contiguous 64 KiB + 16 B tag chunks (~2.5 MiB) exceeds MAX_COALESCED_CIPHER_SPAN_BYTES (2 MiB).
+        let chunk_cipher_bytes = (CHUNK_BYTES + TAG_BYTES) as u64;
+        let header_offset = 256_u64;
+        let missing: Vec<(usize, Range<u64>)> = (0..40_usize)
+            .map(|idx| {
+                let start = header_offset + (idx as u64) * chunk_cipher_bytes;
+                (idx, start..(start + chunk_cipher_bytes))
+            })
+            .collect();
+        let coalesced =
+            coalesce_missing_chunk_ranges(&missing, MAX_COALESCED_CIPHER_SPAN_BYTES).unwrap();
+        assert_eq!(coalesced.len(), 2);
+        let span0_len = coalesced[0].0.end - coalesced[0].0.start;
+        let span1_len = coalesced[1].0.end - coalesced[1].0.start;
+        assert!(span0_len <= MAX_COALESCED_CIPHER_SPAN_BYTES);
+        assert!(span1_len <= MAX_COALESCED_CIPHER_SPAN_BYTES);
+        assert_eq!(coalesced[0].0.end, coalesced[1].0.start);
+        assert_eq!(coalesced[0].1.len(), 31);
+        assert_eq!(coalesced[1].1.len(), 9);
+        assert_eq!(
+            span0_len + span1_len,
+            40 * chunk_cipher_bytes,
+            "zero gap or dropped bytes across split"
+        );
+
+        // Unsorted input orders cleanly and coalesces identically; overlapping/empty inputs fail closed.
+        let mut reversed = missing.clone();
+        reversed.reverse();
+        assert_eq!(
+            coalesce_missing_chunk_ranges(&reversed, MAX_COALESCED_CIPHER_SPAN_BYTES).unwrap(),
+            coalesced
+        );
+        assert!(
+            coalesce_missing_chunk_ranges(&[], MAX_COALESCED_CIPHER_SPAN_BYTES)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            coalesce_missing_chunk_ranges(
+                &[(0, 100..200), (1, 150..250)],
+                MAX_COALESCED_CIPHER_SPAN_BYTES
+            ),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            coalesce_missing_chunk_ranges(&[(0, 100..100)], MAX_COALESCED_CIPHER_SPAN_BYTES),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            coalesce_missing_chunk_ranges(&[(0, 100..200)], 0),
+            Err(Error::Corrupt(_))
+        ));
+
+        // End-to-end decrypt across a multi-span split on a full 1 MiB (16-chunk) object.
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([57; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys);
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(MAX_BATCH_BYTES, 6464);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(info.chunks.len(), MAX_CHUNKS);
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from("coalesce-split-decrypt");
+        store.put(&path, encoded.into()).await.unwrap();
+        store.reset_counters();
+
+        // Read across all 16 chunks with a 256 KiB span cap (~3 chunks per span -> 6 segments).
+        let full_range = 0..(CHUNK_BYTES as u64 * 16);
+        let ranges = std::slice::from_ref(&full_range);
+        let span_cap = 256 * 1024;
+        let expected_segments = coalesce_missing_chunk_ranges(
+            &(0..info.chunks.len())
+                .map(|idx| (idx, chunk_cipher_range(&info, idx).unwrap()))
+                .collect::<Vec<_>>(),
+            span_cap,
+        )
+        .unwrap()
+        .len();
+        assert!(expected_segments > 1);
+
+        let split_got = codec
+            .open_plaintext_ranges_inner_with_max_span(&ctx, &store, &path, ranges, None, span_cap)
+            .await
+            .unwrap();
+        assert_eq!(split_got.len(), 1);
+        assert_eq!(split_got[0].as_ref(), payload.as_slice());
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(store.get_ranges_segments(), expected_segments);
+        let total_cipher: u64 = info
+            .chunks
+            .iter()
+            .map(|c| u64::from(c.ciphertext_bytes))
+            .sum();
+        assert_eq!(store.bytes_read(), HEADER_PREFIX_FAST_BYTES + total_cipher);
+
+        // Compare against unsplit default MAX_COALESCED_CIPHER_SPAN_BYTES (1 segment).
+        store.reset_counters();
+        let single_got = codec
+            .open_plaintext_ranges(&ctx, &store, &path, ranges)
+            .await
+            .unwrap();
+        assert_eq!(single_got, split_got);
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(store.get_ranges_segments(), 1);
     }
 }
