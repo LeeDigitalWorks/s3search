@@ -57,25 +57,11 @@ pub(super) const CONNECTION_MAX_AGE_MAX: Duration =
 const CONNECTION_DRAIN_DEADLINE: Duration = Duration::from_secs(35);
 const ACCEPT_RETRY_MS: [u64; 5] = [25, 50, 100, 200, 400];
 
-fn random_u64() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_ok() {
-        return u64::from_le_bytes(bytes);
-    }
-    let mut x = FALLBACK_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 pub(super) fn jittered_connection_max_age() -> Duration {
     let min_ms = CONNECTION_MAX_AGE_MIN.as_millis() as u64;
     let max_ms = CONNECTION_MAX_AGE_MAX.as_millis() as u64;
     let span_ms = max_ms - min_ms + 1;
-    let offset_ms = ((u128::from(random_u64()) * u128::from(span_ms)) >> 64) as u64;
+    let offset_ms = ((u128::from(s3v_proto::next_jitter_u64()) * u128::from(span_ms)) >> 64) as u64;
     Duration::from_millis(min_ms + offset_ms)
 }
 

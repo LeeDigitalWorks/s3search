@@ -57,10 +57,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, HashSet},
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::AtomicU64},
 };
 
 #[derive(Clone)]
@@ -2128,15 +2125,6 @@ const CAPACITY_429_LOG_BURST: u64 = 5;
 const CAPACITY_429_LOG_SAMPLE_EVERY: u64 = 256;
 static CAPACITY_429_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 
-fn sample_capacity_429_log(counter: &AtomicU64) -> Option<u64> {
-    let seen = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if seen <= CAPACITY_429_LOG_BURST || seen.is_multiple_of(CAPACITY_429_LOG_SAMPLE_EVERY) {
-        Some(seen)
-    } else {
-        None
-    }
-}
-
 fn native_error_response(
     error: Error,
     request_id: String,
@@ -2214,7 +2202,13 @@ fn native_error_response(
         ),
     };
     if status >= 500
-        || (status == 429 && sample_capacity_429_log(&CAPACITY_429_LOG_COUNT).is_some())
+        || (status == 429
+            && crate::diag::sample_burst_log(
+                &CAPACITY_429_LOG_COUNT,
+                CAPACITY_429_LOG_BURST,
+                CAPACITY_429_LOG_SAMPLE_EVERY,
+            )
+            .is_some())
     {
         crate::observability::emit_operational_log(
             if status >= 500 { "error" } else { "warn" },
@@ -3362,7 +3356,11 @@ mod tests {
         let counter = AtomicU64::new(0);
         let mut logged = Vec::new();
         for _ in 0..=512 {
-            if let Some(count) = sample_capacity_429_log(&counter) {
+            if let Some(count) = crate::diag::sample_burst_log(
+                &counter,
+                CAPACITY_429_LOG_BURST,
+                CAPACITY_429_LOG_SAMPLE_EVERY,
+            ) {
                 logged.push(count);
             }
         }

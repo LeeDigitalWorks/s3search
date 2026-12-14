@@ -21,24 +21,9 @@ const ACTIVATE_SHARD_CONCURRENCY: usize = 32;
 // Bounds aggregate active, initializing, retiring, and deleted resources
 // per tenant (accommodating multiple 512-shard indexes), alongside a strict
 // conditional payload ceiling of `MAX_BATCH_BYTES - 16` in `ObjectCatalog::change`.
-fn random_u64() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_ok() {
-        return u64::from_le_bytes(bytes);
-    }
-    let mut x = FALLBACK_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 fn cas_retry_backoff(attempt: usize) -> Duration {
-    let cap_us = (1u64 << attempt.min(5)) * 1_000;
-    let delay_us = ((u128::from(random_u64()) * u128::from(cap_us)) >> 64) as u64;
-    Duration::from_micros(delay_us)
+    let cap_ms = 1u64 << attempt.min(5);
+    s3v_proto::full_jitter_duration(Duration::from_millis(cap_ms))
 }
 
 const MAX_TENANT_RESOURCES: usize = 4096;

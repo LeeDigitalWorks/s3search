@@ -7,10 +7,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::Duration,
 };
 use tokio::{
@@ -133,25 +130,14 @@ const QUEUE_TRACE_LOG_SAMPLE_EVERY: u64 = 256;
 static QUEUED_WRITE_FAILURE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 static PUBLICATION_TRACE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 
-fn sample_queue_trace_log(counter: &AtomicU64) -> Option<u64> {
-    let seen = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if seen <= QUEUE_TRACE_LOG_BURST || seen.is_multiple_of(QUEUE_TRACE_LOG_SAMPLE_EVERY) {
-        Some(seen)
-    } else {
-        None
-    }
-}
-
 fn should_emit_queue_trace(status: u16, counter: &AtomicU64) -> bool {
-    status >= 500 || sample_queue_trace_log(counter).is_some()
-}
-
-fn emit_queue_trace_stderr(line: String) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || eprintln!("{line}"));
-    } else {
-        eprintln!("{line}");
-    }
+    status >= 500
+        || crate::diag::sample_burst_log(
+            counter,
+            QUEUE_TRACE_LOG_BURST,
+            QUEUE_TRACE_LOG_SAMPLE_EVERY,
+        )
+        .is_some()
 }
 
 impl GroupQueue {
@@ -210,9 +196,8 @@ impl GroupQueue {
         }
         let bytes = match write.put_bytes {
             Some(bytes) => bytes,
-            None => serde_json::to_vec(&write.mutations)
-                .map_err(|_| Error::Invalid("cannot encode write mutations".into()))?
-                .len(),
+            None => s3v_format::json_encoded_len(&write.mutations)
+                .map_err(|_| Error::Invalid("cannot encode write mutations".into()))?,
         };
         let trace = (fifo_put_trace::enabled() || crate::read_trace::enabled())
             .then(|| (write.id.clone(), Instant::now()));
@@ -251,7 +236,7 @@ impl GroupQueue {
                 "elapsed_us": started.elapsed().as_micros(),
             })
             .to_string();
-            emit_queue_trace_stderr(line);
+            crate::diag::emit_stderr_async(line);
         }
         result
     }
@@ -675,7 +660,7 @@ fn publication_trace<'a>(
         "status": status,
     })
     .to_string();
-    emit_queue_trace_stderr(line);
+    crate::diag::emit_stderr_async(line);
 }
 
 #[cfg(test)]
@@ -1272,6 +1257,6 @@ mod tests {
         assert_eq!(emitted, vec![1, 2, 3, 4, 5, 256, 512]);
         assert!(should_emit_queue_trace(503, &counter));
         assert!(should_emit_queue_trace(500, &counter));
-        assert_eq!(counter.load(Ordering::Relaxed), 512);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 512);
     }
 }

@@ -833,6 +833,183 @@ fn orphan_scan_clock_ms(id: &IndexId) -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixKind {
+    Wal,
+    Checkpoints,
+    Requests,
+    RequestMembers,
+}
+
+/// Accumulates all blob keys, checkpoint UUID prefixes, request digests, and manifests
+/// referenced by the authoritative snapshot, lifecycle view, and slot closure.
+struct OrphanProtectionSet {
+    cp_prefix: String,
+    keys: std::collections::HashSet<String>,
+    cp_prefixes: std::collections::HashSet<String>,
+    request_digests: std::collections::HashSet<String>,
+    manifests: std::collections::BTreeMap<(String, u64), crate::model::ManifestRef>,
+}
+
+impl OrphanProtectionSet {
+    fn new(cp_prefix: impl Into<String>) -> Self {
+        Self {
+            cp_prefix: cp_prefix.into(),
+            keys: std::collections::HashSet::new(),
+            cp_prefixes: std::collections::HashSet::new(),
+            request_digests: std::collections::HashSet::new(),
+            manifests: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn extract_cp_prefix(cp_prefix: &str, key: &str) -> Option<String> {
+        let rest = key.strip_prefix(cp_prefix)?;
+        let uuid = rest.split('/').next()?;
+        Some(format!("{cp_prefix}{uuid}/"))
+    }
+
+    fn insert_key(&mut self, key: String) {
+        self.keys.insert(key);
+    }
+
+    fn protect_key_and_cp_prefix(&mut self, key: &str) {
+        self.keys.insert(key.to_owned());
+        if let Some(prefix) = Self::extract_cp_prefix(&self.cp_prefix, key) {
+            self.cp_prefixes.insert(prefix);
+        }
+    }
+
+    fn protect_manifest(&mut self, manifest: &crate::model::ManifestRef) {
+        self.protect_key_and_cp_prefix(&manifest.object.key);
+        self.manifests
+            .entry((manifest.object.key.clone(), manifest.indexed_through))
+            .or_insert_with(|| manifest.clone());
+    }
+
+    fn insert_request_digests(&mut self, request_id: &str) {
+        self.request_digests
+            .insert(s3v_format::layout::checksum(request_id.as_bytes()));
+        if let Some(members) = s3v_format::queued_group::decode(request_id) {
+            for (member, _) in members {
+                self.request_digests
+                    .insert(s3v_format::layout::checksum(member.as_bytes()));
+            }
+        } else if let Some(rest) = request_id.strip_prefix("g1_") {
+            let parts: Vec<_> = rest.split('_').collect();
+            if parts.len() == 4 {
+                self.request_digests
+                    .insert(s3v_format::layout::checksum(parts[0].as_bytes()));
+                self.request_digests
+                    .insert(s3v_format::layout::checksum(parts[2].as_bytes()));
+            }
+        }
+    }
+
+    fn protect_snapshot(&mut self, snap: &crate::model::Snapshot) {
+        if let Some(m) = &snap.manifest {
+            self.protect_manifest(m);
+        }
+        for wal in &snap.wal {
+            self.keys.insert(wal.object.key.clone());
+            self.insert_request_digests(&wal.request_id);
+        }
+    }
+
+    fn protect_cut_member(&mut self, member: &s3v_proto::CutMember) {
+        match member {
+            s3v_proto::CutMember::Fence { object, .. } => {
+                self.keys.insert(object.key.clone());
+            }
+            s3v_proto::CutMember::Data { plan, object, .. } => {
+                self.keys.insert(object.key.clone());
+                self.insert_request_digests(&plan.request_id);
+            }
+        }
+    }
+
+    fn protect_sealed_cut(&mut self, cut: &s3v_proto::SealedCut) {
+        if let s3v_proto::CutBody::Compacted { checkpoint, .. }
+        | s3v_proto::CutBody::BulkSeeded { checkpoint, .. } = &cut.body
+        {
+            self.protect_manifest(checkpoint);
+        }
+        for member in s3v_format::control::cut_members(cut) {
+            self.protect_cut_member(member);
+        }
+    }
+
+    fn protect_lifecycle(&mut self, lifecycle: &crate::model::LifecycleView) -> bool {
+        self.protect_snapshot(&lifecycle.current);
+        for pin in &lifecycle.pins {
+            self.protect_snapshot(&pin.snapshot);
+        }
+        let mut has_active_job = false;
+        for job in &lifecycle.jobs {
+            if matches!(
+                job.record.phase,
+                s3v_proto::JobPhase::Queued | s3v_proto::JobPhase::Running
+            ) {
+                has_active_job = true;
+            }
+            if let Some(m) = &job.record.base.manifest {
+                self.protect_manifest(m);
+            }
+            if let Some(m) = &job.record.completed {
+                self.protect_manifest(m);
+            }
+            if let Some(snap) = &job.snapshot {
+                self.protect_snapshot(snap);
+            }
+        }
+        for m in &lifecycle.retained_manifests {
+            self.protect_manifest(m);
+        }
+        for ticket in &lifecycle.pending_tickets {
+            for obj in &ticket.objects {
+                self.protect_key_and_cp_prefix(&obj.key);
+            }
+        }
+        has_active_job
+    }
+
+    fn protect_closure(&mut self, closure: &s3v_proto::SlotClosureObservation) {
+        self.protect_sealed_cut(&closure.cut);
+        for ev in &closure.requests {
+            self.protect_cut_member(&ev.member);
+            if let Some(record) = &ev.record {
+                self.insert_request_digests(&record.request_id);
+            }
+            if let Some(cut) = &ev.cut {
+                self.protect_sealed_cut(cut);
+            }
+        }
+    }
+
+    fn take_manifests(
+        &mut self,
+    ) -> std::collections::BTreeMap<(String, u64), crate::model::ManifestRef> {
+        std::mem::take(&mut self.manifests)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    fn has_protected_cp_prefix(&self, key: &str) -> bool {
+        self.cp_prefixes
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+    }
+
+    fn contains_request_digest(&self, digest: &str) -> bool {
+        self.request_digests.contains(digest)
+    }
+
+    fn is_request_id_protected(&self, request_id: &str) -> bool {
+        self.contains_request_digest(&s3v_format::layout::checksum(request_id.as_bytes()))
+    }
+}
+
 /// Bounded scan-and-reclaim pass for abandoned pre-CAS / orphaned objects under an index.
 pub(crate) struct OrphanScanner {
     blobs: std::sync::Arc<crate::storage::ObjectStoreBlob>,
@@ -921,17 +1098,8 @@ impl OrphanScanner {
         stopped: Option<&watch::Receiver<bool>>,
     ) -> crate::Result<OrphanScanReport> {
         use object_store::path::Path;
-        use s3v_format::layout::{checksum, request_coordination_context};
-        use s3v_proto::{CutMember, JobPhase, RequestDecision};
-        use std::collections::{BTreeMap, HashSet};
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum PrefixKind {
-            Wal,
-            Checkpoints,
-            Requests,
-            RequestMembers,
-        }
+        use s3v_format::layout::request_coordination_context;
+        use s3v_proto::RequestDecision;
 
         let wal_prefix = format!("v1/tenants/{}/indexes/{}/wal/", id.tenant, id.index);
         let cp_prefix = format!("v1/tenants/{}/indexes/{}/checkpoints/", id.tenant, id.index);
@@ -1026,212 +1194,10 @@ impl OrphanScanner {
             return Err(Error::GenerationConflict);
         }
 
-        let mut protected_keys = HashSet::new();
-        let mut protected_cp_prefixes = HashSet::new();
-        let mut protected_request_digests = HashSet::new();
-        let mut protected_manifests: BTreeMap<(String, u64), crate::model::ManifestRef> =
-            BTreeMap::new();
-
-        fn extract_cp_prefix(cp_prefix: &str, key: &str) -> Option<String> {
-            let rest = key.strip_prefix(cp_prefix)?;
-            let uuid = rest.split('/').next()?;
-            Some(format!("{cp_prefix}{uuid}/"))
-        }
-        fn protect_manifest(
-            manifest: &crate::model::ManifestRef,
-            cp_prefix: &str,
-            protected_keys: &mut HashSet<String>,
-            protected_cp_prefixes: &mut HashSet<String>,
-            protected_manifests: &mut BTreeMap<(String, u64), crate::model::ManifestRef>,
-        ) {
-            protected_keys.insert(manifest.object.key.clone());
-            if let Some(prefix) = extract_cp_prefix(cp_prefix, &manifest.object.key) {
-                protected_cp_prefixes.insert(prefix);
-            }
-            protected_manifests
-                .entry((manifest.object.key.clone(), manifest.indexed_through))
-                .or_insert_with(|| manifest.clone());
-        }
-        fn insert_request_digests(digests: &mut HashSet<String>, request_id: &str) {
-            digests.insert(checksum(request_id.as_bytes()));
-            if let Some(members) = s3v_format::queued_group::decode(request_id) {
-                for (member, _) in members {
-                    digests.insert(checksum(member.as_bytes()));
-                }
-            } else if let Some(rest) = request_id.strip_prefix("g1_") {
-                let parts: Vec<_> = rest.split('_').collect();
-                if parts.len() == 4 {
-                    digests.insert(checksum(parts[0].as_bytes()));
-                    digests.insert(checksum(parts[2].as_bytes()));
-                }
-            }
-        }
-        fn protect_snapshot(
-            snap: &crate::model::Snapshot,
-            cp_prefix: &str,
-            protected_keys: &mut HashSet<String>,
-            protected_cp_prefixes: &mut HashSet<String>,
-            protected_request_digests: &mut HashSet<String>,
-            protected_manifests: &mut BTreeMap<(String, u64), crate::model::ManifestRef>,
-        ) {
-            if let Some(m) = &snap.manifest {
-                protect_manifest(
-                    m,
-                    cp_prefix,
-                    protected_keys,
-                    protected_cp_prefixes,
-                    protected_manifests,
-                );
-            }
-            for wal in &snap.wal {
-                protected_keys.insert(wal.object.key.clone());
-                insert_request_digests(protected_request_digests, &wal.request_id);
-            }
-        }
-
-        protect_snapshot(
-            &snapshot,
-            &cp_prefix,
-            &mut protected_keys,
-            &mut protected_cp_prefixes,
-            &mut protected_request_digests,
-            &mut protected_manifests,
-        );
-        protect_snapshot(
-            &lifecycle.current,
-            &cp_prefix,
-            &mut protected_keys,
-            &mut protected_cp_prefixes,
-            &mut protected_request_digests,
-            &mut protected_manifests,
-        );
-        for pin in &lifecycle.pins {
-            protect_snapshot(
-                &pin.snapshot,
-                &cp_prefix,
-                &mut protected_keys,
-                &mut protected_cp_prefixes,
-                &mut protected_request_digests,
-                &mut protected_manifests,
-            );
-        }
-        let mut has_active_job = false;
-        for job in &lifecycle.jobs {
-            if matches!(job.record.phase, JobPhase::Queued | JobPhase::Running) {
-                has_active_job = true;
-            }
-            if let Some(m) = &job.record.base.manifest {
-                protect_manifest(
-                    m,
-                    &cp_prefix,
-                    &mut protected_keys,
-                    &mut protected_cp_prefixes,
-                    &mut protected_manifests,
-                );
-            }
-            if let Some(m) = &job.record.completed {
-                protect_manifest(
-                    m,
-                    &cp_prefix,
-                    &mut protected_keys,
-                    &mut protected_cp_prefixes,
-                    &mut protected_manifests,
-                );
-            }
-            if let Some(snap) = &job.snapshot {
-                protect_snapshot(
-                    snap,
-                    &cp_prefix,
-                    &mut protected_keys,
-                    &mut protected_cp_prefixes,
-                    &mut protected_request_digests,
-                    &mut protected_manifests,
-                );
-            }
-        }
-        for m in &lifecycle.retained_manifests {
-            protect_manifest(
-                m,
-                &cp_prefix,
-                &mut protected_keys,
-                &mut protected_cp_prefixes,
-                &mut protected_manifests,
-            );
-        }
-        for ticket in &lifecycle.pending_tickets {
-            for obj in &ticket.objects {
-                protected_keys.insert(obj.key.clone());
-                if let Some(prefix) = extract_cp_prefix(&cp_prefix, &obj.key) {
-                    protected_cp_prefixes.insert(prefix);
-                }
-            }
-        }
-        fn protect_cut_member(
-            member: &CutMember,
-            protected_keys: &mut HashSet<String>,
-            protected_request_digests: &mut HashSet<String>,
-        ) {
-            match member {
-                CutMember::Fence { object, .. } => {
-                    protected_keys.insert(object.key.clone());
-                }
-                CutMember::Data { plan, object, .. } => {
-                    protected_keys.insert(object.key.clone());
-                    insert_request_digests(protected_request_digests, &plan.request_id);
-                }
-            }
-        }
-        fn protect_sealed_cut(
-            cut: &s3v_proto::SealedCut,
-            cp_prefix: &str,
-            protected_keys: &mut HashSet<String>,
-            protected_cp_prefixes: &mut HashSet<String>,
-            protected_request_digests: &mut HashSet<String>,
-            protected_manifests: &mut BTreeMap<(String, u64), crate::model::ManifestRef>,
-        ) {
-            if let s3v_proto::CutBody::Compacted { checkpoint, .. }
-            | s3v_proto::CutBody::BulkSeeded { checkpoint, .. } = &cut.body
-            {
-                protect_manifest(
-                    checkpoint,
-                    cp_prefix,
-                    protected_keys,
-                    protected_cp_prefixes,
-                    protected_manifests,
-                );
-            }
-            for member in s3v_format::control::cut_members(cut) {
-                protect_cut_member(member, protected_keys, protected_request_digests);
-            }
-        }
-        protect_sealed_cut(
-            &closure.cut,
-            &cp_prefix,
-            &mut protected_keys,
-            &mut protected_cp_prefixes,
-            &mut protected_request_digests,
-            &mut protected_manifests,
-        );
-        for ev in &closure.requests {
-            protect_cut_member(
-                &ev.member,
-                &mut protected_keys,
-                &mut protected_request_digests,
-            );
-            if let Some(record) = &ev.record {
-                insert_request_digests(&mut protected_request_digests, &record.request_id);
-            }
-            if let Some(cut) = &ev.cut {
-                protect_sealed_cut(
-                    cut,
-                    &cp_prefix,
-                    &mut protected_keys,
-                    &mut protected_cp_prefixes,
-                    &mut protected_request_digests,
-                    &mut protected_manifests,
-                );
-            }
-        }
+        let mut protected = OrphanProtectionSet::new(cp_prefix);
+        protected.protect_snapshot(&snapshot);
+        let has_active_job = protected.protect_lifecycle(&lifecycle);
+        protected.protect_closure(&closure);
 
         if aged
             .iter()
@@ -1240,7 +1206,7 @@ impl OrphanScanner {
             // Delta/reused checkpoints reference child pages (packed-records, centers,
             // postings, lexical packs) under earlier checkpoint UUID prefixes. Fail
             // closed if any protected manifest cannot be read/authenticated.
-            for manifest in protected_manifests.values() {
+            for manifest in protected.take_manifests().into_values() {
                 if Self::is_stopped(stopped) {
                     return Ok(report);
                 }
@@ -1253,7 +1219,7 @@ impl OrphanScanner {
                 )
                 .await?;
                 for obj in references {
-                    protected_keys.insert(obj.key);
+                    protected.insert_key(obj.key);
                 }
             }
         }
@@ -1262,7 +1228,7 @@ impl OrphanScanner {
             if Self::is_stopped(stopped) || report.deleted >= self.max_deletes_per_scan {
                 break;
             }
-            if protected_keys.contains(&key) {
+            if protected.contains_key(&key) {
                 report.skipped_protected += 1;
                 continue;
             }
@@ -1277,11 +1243,7 @@ impl OrphanScanner {
                     None
                 }
                 PrefixKind::Checkpoints => {
-                    if has_active_job
-                        || protected_cp_prefixes
-                            .iter()
-                            .any(|prefix| key.starts_with(prefix))
-                    {
+                    if has_active_job || protected.has_protected_cp_prefix(&key) {
                         report.skipped_protected += 1;
                         continue;
                     }
@@ -1289,7 +1251,7 @@ impl OrphanScanner {
                 }
                 PrefixKind::Requests => {
                     let digest = key.strip_prefix(&req_prefix).unwrap_or("");
-                    if protected_request_digests.contains(digest) {
+                    if protected.contains_request_digest(digest) {
                         report.skipped_protected += 1;
                         continue;
                     }
@@ -1318,7 +1280,7 @@ impl OrphanScanner {
                 }
                 PrefixKind::RequestMembers => {
                     let digest = key.strip_prefix(&member_prefix).unwrap_or("");
-                    if protected_request_digests.contains(digest) {
+                    if protected.contains_request_digest(digest) {
                         report.skipped_protected += 1;
                         continue;
                     }
@@ -1337,7 +1299,7 @@ impl OrphanScanner {
                         report.skipped_protected += 1;
                         continue;
                     };
-                    if protected_request_digests.contains(&checksum(group_id.as_bytes())) {
+                    if protected.is_request_id_protected(group_id) {
                         report.skipped_protected += 1;
                         continue;
                     }
@@ -1391,3 +1353,376 @@ impl OrphanScanner {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::model::{
+        CommitToken, IndexSchema, JobBase, JobPhase, JobRecord, JobView, LifecycleView,
+        ManifestRef, Metric, ObjectRef, PinKind, PinToken, RetirementKind, RetirementTicket,
+        Snapshot, SnapshotPin, WalRef,
+    };
+    use s3v_format::layout::checksum;
+    use s3v_proto::{
+        CutBase, CutBody, CutMember, DataDisposition, RequestDecision, RequestRecord, SealedCut,
+        SlotAllocation, SlotClosureObservation, SlotControl, SlotCutIdentity, SlotFence,
+        SlotFrontier, SlotHeader, SlotKind, SlotPlan, SlotRequestEvidence, WriterAttempt,
+    };
+
+    fn test_index() -> IndexId {
+        IndexId {
+            tenant: "bucket".into(),
+            index: "idx".into(),
+        }
+    }
+
+    fn test_obj(key: &str) -> ObjectRef {
+        ObjectRef {
+            key: key.into(),
+            sha256: "0".repeat(64),
+            bytes: 64,
+        }
+    }
+
+    fn test_manifest(key: &str, indexed_through: u64) -> ManifestRef {
+        ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through,
+            object: test_obj(key),
+        }
+    }
+
+    fn test_schema() -> IndexSchema {
+        IndexSchema {
+            version: 1,
+            dimension: 4,
+            metric: Metric::Cosine,
+        }
+    }
+
+    fn test_snapshot(manifest_key: Option<&str>, wal_key: &str, req_id: &str) -> Snapshot {
+        Snapshot {
+            wal_floor: 1,
+            schema: test_schema(),
+            cursor: 1,
+            wal: vec![WalRef {
+                object: test_obj(wal_key),
+                token: CommitToken {
+                    first_sequence: 1,
+                    last_sequence: 1,
+                },
+                request_id: req_id.into(),
+                digest: "d".repeat(64),
+                slot: Some(1),
+            }],
+            manifest: manifest_key.map(|k| test_manifest(k, 1)),
+            slot_cut: None,
+        }
+    }
+
+    fn test_frontier(cut_id: &str) -> SlotFrontier {
+        SlotFrontier {
+            cut_id: cut_id.into(),
+            last_sealed_slot: 1,
+            next_sequence: 2,
+            nearest_fence_epoch: 1,
+            nearest_attempt_id: None,
+            compaction_generation: 0,
+        }
+    }
+
+    fn test_plan(slot: u64, request_id: &str) -> SlotPlan {
+        SlotPlan {
+            header: SlotHeader {
+                slot_format_version: 1,
+                index: test_index(),
+                slot,
+                kind: SlotKind::Data,
+                epoch: 1,
+                owner: "writer".into(),
+                attempt_id: "att-1".into(),
+            },
+            schema_version: 1,
+            request_id: request_id.into(),
+            batch_digest: "b".repeat(64),
+            token: CommitToken {
+                first_sequence: slot,
+                last_sequence: slot,
+            },
+        }
+    }
+
+    #[test]
+    fn extract_cp_prefix_matches_uuid_directory_only() {
+        let cp_prefix = "v1/tenants/bucket/indexes/idx/checkpoints/";
+        assert_eq!(
+            OrphanProtectionSet::extract_cp_prefix(
+                cp_prefix,
+                "v1/tenants/bucket/indexes/idx/checkpoints/abc-123/manifest.json",
+            )
+            .as_deref(),
+            Some("v1/tenants/bucket/indexes/idx/checkpoints/abc-123/")
+        );
+        assert_eq!(
+            OrphanProtectionSet::extract_cp_prefix(
+                cp_prefix,
+                "v1/tenants/bucket/indexes/idx/wal/0001",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_request_digests_covers_single_g1_and_queued_groups() {
+        let cp_prefix = "v1/tenants/bucket/indexes/idx/checkpoints/";
+        let mut set = OrphanProtectionSet::new(cp_prefix);
+
+        let m1 = uuid::Uuid::from_u128(1).to_string();
+        let m2 = uuid::Uuid::from_u128(2).to_string();
+        let queued = s3v_format::queued_group::encode([(&*m1, 1), (&*m2, 2)]).unwrap();
+        set.insert_request_digests(&queued);
+        assert!(set.is_request_id_protected(&queued));
+        assert!(set.is_request_id_protected(&m1));
+        assert!(set.is_request_id_protected(&m2));
+
+        set.insert_request_digests("g1_reqA_1_reqB_2");
+        assert!(set.is_request_id_protected("g1_reqA_1_reqB_2"));
+        assert!(set.is_request_id_protected("reqA"));
+        assert!(set.is_request_id_protected("reqB"));
+
+        set.insert_request_digests("g1_malformed_only_three");
+        assert!(set.is_request_id_protected("g1_malformed_only_three"));
+        assert!(!set.is_request_id_protected("malformed"));
+        assert!(!set.contains_request_digest(&checksum(b"unprotected")));
+    }
+
+    #[test]
+    fn protect_lifecycle_and_closure_collect_all_referenced_artifacts() {
+        let cp_prefix = "v1/tenants/bucket/indexes/idx/checkpoints/";
+        let mut set = OrphanProtectionSet::new(cp_prefix);
+
+        let current = test_snapshot(
+            Some("v1/tenants/bucket/indexes/idx/checkpoints/cp-cur/manifest.json"),
+            "v1/tenants/bucket/indexes/idx/wal/0001",
+            "req-cur",
+        );
+        let pinned = test_snapshot(
+            Some("v1/tenants/bucket/indexes/idx/checkpoints/cp-pin/manifest.json"),
+            "v1/tenants/bucket/indexes/idx/wal/0002",
+            "req-pin",
+        );
+        let job_snap = test_snapshot(
+            Some("v1/tenants/bucket/indexes/idx/checkpoints/cp-job-snap/manifest.json"),
+            "v1/tenants/bucket/indexes/idx/wal/0003",
+            "req-job-snap",
+        );
+
+        let lifecycle = LifecycleView {
+            revision: 7,
+            pending_tickets: vec![RetirementTicket {
+                next_object: 0,
+                kind: RetirementKind::Manifests,
+                ticket_id: "t-1".into(),
+                index: test_index(),
+                revision: 6,
+                wal_floor: 1,
+                generations: vec![1],
+                objects: vec![test_obj(
+                    "v1/tenants/bucket/indexes/idx/checkpoints/cp-ticket/packed-records/0",
+                )],
+                completed: false,
+            }],
+            current,
+            retained_manifests: vec![test_manifest(
+                "v1/tenants/bucket/indexes/idx/checkpoints/cp-ret/manifest.json",
+                5,
+            )],
+            jobs: vec![JobView {
+                record: JobRecord {
+                    job_id: "job-1".into(),
+                    phase: JobPhase::Running,
+                    base: JobBase {
+                        schema: test_schema(),
+                        cursor: 1,
+                        manifest: Some(test_manifest(
+                            "v1/tenants/bucket/indexes/idx/checkpoints/cp-base/manifest.json",
+                            2,
+                        )),
+                        expected_generation: 1,
+                        slot_cut: None,
+                    },
+                    claim: None,
+                    completed: Some(test_manifest(
+                        "v1/tenants/bucket/indexes/idx/checkpoints/cp-done/manifest.json",
+                        4,
+                    )),
+                    failure: None,
+                },
+                snapshot: Some(job_snap),
+            }],
+            pins: vec![SnapshotPin {
+                token: PinToken {
+                    index: test_index(),
+                    pin_id: "pin-1".into(),
+                    slot: 0,
+                    epoch: 1,
+                    kind: PinKind::Reader,
+                    expires_at_ms: 1000,
+                },
+                snapshot: pinned,
+            }],
+        };
+
+        assert!(set.protect_lifecycle(&lifecycle));
+
+        let publisher = WriterAttempt {
+            epoch: 1,
+            owner: "writer".into(),
+            attempt_id: "att-1".into(),
+        };
+        let cut_base = CutBase {
+            identity: SlotCutIdentity {
+                cut_id: "cut-0".into(),
+                terminal_slot: 0,
+                compaction_generation: 0,
+                object: test_obj("v1/tenants/bucket/indexes/idx/cuts/0"),
+            },
+            frontier: test_frontier("cut-0"),
+        };
+        let compacted_cut = SealedCut {
+            cut_version: 1,
+            index: test_index(),
+            schema_version: 1,
+            cut_id: "cut-1".into(),
+            compaction_generation: 1,
+            body: CutBody::Compacted {
+                publisher: publisher.clone(),
+                base: Box::new(cut_base.clone()),
+                checkpoint: test_manifest(
+                    "v1/tenants/bucket/indexes/idx/checkpoints/cp-cut/manifest.json",
+                    6,
+                ),
+                wal_floor: 2,
+                frontier: test_frontier("cut-1"),
+                members: vec![
+                    CutMember::Fence {
+                        object: test_obj("v1/tenants/bucket/indexes/idx/wal/0004"),
+                        fence: SlotFence {
+                            header: SlotHeader {
+                                slot_format_version: 1,
+                                index: test_index(),
+                                slot: 4,
+                                kind: SlotKind::Fence,
+                                epoch: 1,
+                                owner: "writer".into(),
+                                attempt_id: "att-1".into(),
+                            },
+                            predecessor_frontier: test_frontier("cut-0"),
+                        },
+                    },
+                    CutMember::Data {
+                        object: test_obj("v1/tenants/bucket/indexes/idx/wal/0005"),
+                        plan: test_plan(5, "req-cut-member"),
+                        disposition: DataDisposition::Included,
+                    },
+                ],
+            },
+        };
+        let ev_cut = SealedCut {
+            cut_version: 1,
+            index: test_index(),
+            schema_version: 1,
+            cut_id: "cut-ev".into(),
+            compaction_generation: 1,
+            body: CutBody::BulkSeeded {
+                publisher,
+                base: Box::new(cut_base),
+                checkpoint: test_manifest(
+                    "v1/tenants/bucket/indexes/idx/checkpoints/cp-ev/manifest.json",
+                    7,
+                ),
+                wal_floor: 3,
+                frontier: test_frontier("cut-ev"),
+                members: vec![],
+            },
+        };
+        let closure = SlotClosureObservation {
+            observation_version: 1,
+            control: SlotControl {
+                control_version: 1,
+                index: test_index(),
+                schema_version: 1,
+                revision: 7,
+                allocation: SlotAllocation::Vacant {},
+                sealed_cut: SlotCutIdentity {
+                    cut_id: "cut-1".into(),
+                    terminal_slot: 5,
+                    compaction_generation: 1,
+                    object: test_obj("v1/tenants/bucket/indexes/idx/cuts/1"),
+                },
+                root: None,
+            },
+            cut: compacted_cut,
+            lifecycle: lifecycle.clone(),
+            resource_closed: false,
+            requests: vec![SlotRequestEvidence {
+                member: CutMember::Data {
+                    object: test_obj("v1/tenants/bucket/indexes/idx/wal/0006"),
+                    plan: test_plan(6, "req-ev-member"),
+                    disposition: DataDisposition::Excluded,
+                },
+                record: Some(RequestRecord {
+                    request_record_version: 1,
+                    index: test_index(),
+                    request_id: "req-ev-record".into(),
+                    batch_digest: "r".repeat(64),
+                    decision: RequestDecision::Planned {
+                        plan: test_plan(6, "req-ev-record"),
+                    },
+                }),
+                cut: Some(ev_cut),
+            }],
+        };
+
+        set.protect_closure(&closure);
+
+        for cp in [
+            "cp-cur",
+            "cp-pin",
+            "cp-job-snap",
+            "cp-ticket",
+            "cp-ret",
+            "cp-base",
+            "cp-done",
+            "cp-cut",
+            "cp-ev",
+        ] {
+            assert!(
+                set.has_protected_cp_prefix(&format!(
+                    "v1/tenants/bucket/indexes/idx/checkpoints/{cp}/packed-records/99"
+                )),
+                "missing cp prefix for {cp}"
+            );
+        }
+        assert!(!set.has_protected_cp_prefix(
+            "v1/tenants/bucket/indexes/idx/checkpoints/cp-orphan/packed-records/0"
+        ));
+        for wal in ["0001", "0002", "0003", "0004", "0005", "0006"] {
+            assert!(set.contains_key(&format!("v1/tenants/bucket/indexes/idx/wal/{wal}")));
+        }
+        for req in [
+            "req-cur",
+            "req-pin",
+            "req-job-snap",
+            "req-cut-member",
+            "req-ev-member",
+            "req-ev-record",
+        ] {
+            assert!(set.is_request_id_protected(req), "missing request {req}");
+        }
+        let manifests = set.take_manifests();
+        assert_eq!(manifests.len(), 8);
+        assert!(set.take_manifests().is_empty());
+    }
+}

@@ -14,15 +14,16 @@ pub struct S3Config {
     pub virtual_hosted_style: bool,
 }
 
+fn scrub_secret(secret: &mut String) {
+    let mut owned = std::mem::take(secret).into_bytes();
+    owned.fill(0);
+    std::hint::black_box(&owned);
+}
+
 impl Drop for S3Config {
     fn drop(&mut self) {
-        fn scrub(secret: &mut String) {
-            let mut owned = std::mem::take(secret).into_bytes();
-            owned.fill(0);
-            std::hint::black_box(&owned);
-        }
-        scrub(&mut self.access_key_id);
-        scrub(&mut self.secret_access_key);
+        scrub_secret(&mut self.access_key_id);
+        scrub_secret(&mut self.secret_access_key);
     }
 }
 

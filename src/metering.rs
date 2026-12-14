@@ -9,7 +9,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt::Write as _,
     fs::{self, OpenOptions},
     io::Write as _,
     net::{Ipv4Addr, Ipv6Addr},
@@ -33,25 +32,6 @@ const WEBHOOK_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBHOOK_MAX_ATTEMPTS: usize = 3;
 const WEBHOOK_RETRY_BASE_MS: u64 = 25;
 
-fn next_splitmix64() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut x = PRNG_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn full_jitter_backoff(cap: Duration) -> Duration {
-    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
-    if cap_ns == 0 {
-        return Duration::ZERO;
-    }
-    let delay_ns = ((u128::from(next_splitmix64()) * u128::from(cap_ns)) >> 64) as u64;
-    Duration::from_nanos(delay_ns)
-}
-
 fn webhook_retry_cap(attempt: usize) -> Duration {
     if attempt == 0 {
         return Duration::ZERO;
@@ -61,7 +41,7 @@ fn webhook_retry_cap(attempt: usize) -> Duration {
 }
 
 fn webhook_retry_backoff(attempt: usize) -> Duration {
-    full_jitter_backoff(webhook_retry_cap(attempt))
+    s3v_proto::full_jitter_duration(webhook_retry_cap(attempt))
 }
 
 /// Single billable/metered operation or storage snapshot event.
@@ -92,7 +72,7 @@ pub fn deterministic_event_id(request_id: &str, operation: &str, chunk_or_item: 
     hash.update((operation.len() as u64).to_le_bytes());
     hash.update(operation.as_bytes());
     hash.update((chunk_or_item as u64).to_le_bytes());
-    hex(&hash.finalize())
+    s3v_format::encode_hex_lower(&hash.finalize())
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
@@ -240,7 +220,7 @@ impl MeteringSink for HttpWebhookSink {
             serde_json::to_vec(&WebhookBatchPayload { events })
                 .map_err(|err| Error::Invalid(format!("failed to encode webhook batch: {err}")))?,
         );
-        let idempotency_key = hex(&Sha256::digest(&body));
+        let idempotency_key = s3v_format::encode_hex_lower(&Sha256::digest(&body));
 
         tokio::time::timeout(WEBHOOK_TOTAL_TIMEOUT, async {
             let mut last_err = None;
@@ -662,14 +642,6 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,7 +697,10 @@ mod tests {
 
     #[test]
     fn webhook_retry_backoff_uses_full_jitter_within_cap() {
-        assert_eq!(full_jitter_backoff(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            s3v_proto::full_jitter_duration(Duration::ZERO),
+            Duration::ZERO
+        );
         assert_eq!(webhook_retry_backoff(0), Duration::ZERO);
         for attempt in 1..WEBHOOK_MAX_ATTEMPTS {
             let cap = webhook_retry_cap(attempt);

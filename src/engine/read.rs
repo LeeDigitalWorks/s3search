@@ -14,10 +14,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
@@ -26,23 +23,6 @@ const QUERY_PHASE_LOG_BURST: u64 = 5;
 const QUERY_PHASE_LOG_SAMPLE_EVERY: u64 = 256;
 static QUERY_PHASE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 const QUERY_DEADLINE: Duration = Duration::from_secs(30);
-
-fn sample_query_phase_log(counter: &AtomicU64) -> Option<u64> {
-    let seen = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if seen <= QUERY_PHASE_LOG_BURST || seen.is_multiple_of(QUERY_PHASE_LOG_SAMPLE_EVERY) {
-        Some(seen)
-    } else {
-        None
-    }
-}
-
-fn emit_query_phase_stderr(line: String) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || eprintln!("{line}"));
-    } else {
-        eprintln!("{line}");
-    }
-}
 
 pub(super) fn vector_read_deadline() -> tokio::time::Instant {
     let local = tokio::time::Instant::now() + QUERY_DEADLINE;
@@ -580,7 +560,12 @@ impl Engine {
             }
             if let (true, Ok(_), Some(search_finished), Some(selected_at)) =
                 (profile, &result, search_finished, selected_at)
-                && sample_query_phase_log(&QUERY_PHASE_LOG_COUNT).is_some()
+                && crate::diag::sample_burst_log(
+                    &QUERY_PHASE_LOG_COUNT,
+                    QUERY_PHASE_LOG_BURST,
+                    QUERY_PHASE_LOG_SAMPLE_EVERY,
+                )
+                .is_some()
             {
                 let line = format!(
                     "query_phase_us {} {} {} {} {} {} {} {}",
@@ -593,7 +578,7 @@ impl Engine {
                     search_finished.elapsed().as_micros(),
                     started.elapsed().as_micros(),
                 );
-                emit_query_phase_stderr(line);
+                crate::diag::emit_stderr_async(line);
             }
             if selected_at.is_none()
                 && result.is_err()
@@ -1061,7 +1046,11 @@ mod strong_read_coalescing_tests {
         let counter = AtomicU64::new(0);
         let mut logged = Vec::new();
         for _ in 0..=512 {
-            if let Some(count) = sample_query_phase_log(&counter) {
+            if let Some(count) = crate::diag::sample_burst_log(
+                &counter,
+                QUERY_PHASE_LOG_BURST,
+                QUERY_PHASE_LOG_SAMPLE_EVERY,
+            ) {
                 logged.push(count);
             }
         }

@@ -284,24 +284,10 @@ pub struct BulkLoadReport {
     pub global_read_tree: Option<super::GlobalReadTreeHead>,
 }
 
-struct SplitMix64(u64);
+use s3v_proto::SplitMix64;
 
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn gen_range(&mut self, upper: usize) -> usize {
-        (self.next_u64() % (upper as u64)) as usize
-    }
-
-    fn next_signed_f32(&mut self) -> f32 {
-        (((self.next_u64() & 0xFFFF) as f32) / 32_768.0) - 1.0
-    }
+fn next_signed_f32(prng: &mut SplitMix64) -> f32 {
+    (((prng.next_u64() & 0xFFFF) as f32) / 32_768.0) - 1.0
 }
 
 pub(crate) fn compute_reservoir_cap(
@@ -357,7 +343,7 @@ impl ReservoirSampler {
             cap: cap.max(1),
             seen: 0,
             samples: Vec::with_capacity(cap.min(1024)),
-            prng: SplitMix64(seed ^ 0x517c_c1b7_2722_0a95),
+            prng: SplitMix64::from_seed(seed ^ 0x517c_c1b7_2722_0a95),
         }
     }
 
@@ -1129,13 +1115,14 @@ fn generate_synthetic_vector(
     dimension: usize,
     metric: Metric,
 ) -> Vec<f32> {
-    let mut prng = SplitMix64(seed ^ (doc_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut prng =
+        SplitMix64::from_seed(seed ^ (doc_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let cluster_count = 16usize.min(dimension.max(1));
     let cluster = doc_index % cluster_count;
     let secondary = (cluster + 1) % dimension.max(1);
     let mut vec = vec![0.0_f32; dimension];
     for (d, slot) in vec.iter_mut().enumerate() {
-        *slot = prng.next_signed_f32() * 0.05;
+        *slot = next_signed_f32(&mut prng) * 0.05;
         if d == cluster % dimension {
             *slot += 1.0;
         } else if d == secondary {
@@ -1153,21 +1140,23 @@ fn generate_shard_cluster_centers(
     metric: Metric,
 ) -> Vec<Vec<f32>> {
     let dim = dimension.max(1);
-    let mut anchor_prng = SplitMix64(
+    let mut anchor_prng = SplitMix64::from_seed(
         seed ^ (shard as u64)
             .wrapping_add(1)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15),
     );
-    let anchor: Vec<f32> = (0..dim).map(|_| anchor_prng.next_signed_f32()).collect();
+    let anchor: Vec<f32> = (0..dim)
+        .map(|_| next_signed_f32(&mut anchor_prng))
+        .collect();
     let mut centers = Vec::with_capacity(SYNTHETIC_CLUSTERS_PER_SHARD);
     for c in 0..SYNTHETIC_CLUSTERS_PER_SHARD {
-        let mut sub_prng = SplitMix64(
+        let mut sub_prng = SplitMix64::from_seed(
             seed ^ ((shard as u64).wrapping_mul(17).wrapping_add(c as u64 + 1))
                 .wrapping_mul(0xbf58_476d_1ce4_e5b9),
         );
         let mut center = Vec::with_capacity(dim);
         for &a in &anchor {
-            center.push(a * 0.85 + sub_prng.next_signed_f32() * 0.35);
+            center.push(a * 0.85 + next_signed_f32(&mut sub_prng) * 0.35);
         }
         normalize_synthetic_vector(metric, dim, &mut center);
         centers.push(center);
@@ -1183,12 +1172,12 @@ fn generate_clustered_synthetic_vector(
     dimension: usize,
     metric: Metric,
 ) -> Vec<f32> {
-    let mut prng = SplitMix64(
+    let mut prng = SplitMix64::from_seed(
         seed ^ ((shard as u64) << 32) ^ (local_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
     );
     let mut vec = Vec::with_capacity(dimension);
     for &c in center {
-        vec.push(c + prng.next_signed_f32() * 0.08);
+        vec.push(c + next_signed_f32(&mut prng) * 0.08);
     }
     normalize_synthetic_vector(metric, dimension, &mut vec);
     vec

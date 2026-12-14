@@ -32,10 +32,11 @@ impl Flight {
     }
 }
 
+fn object_bytes(r: &ObjectRef) -> usize {
+    r.key.len() + r.sha256.len()
+}
+
 fn key_charge(id: &IndexId, cut: &Snapshot) -> usize {
-    fn object_bytes(r: &ObjectRef) -> usize {
-        r.key.len() + r.sha256.len()
-    }
     1024 + id.tenant.len()
         + id.index.len()
         + cut

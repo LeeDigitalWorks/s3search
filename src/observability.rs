@@ -742,25 +742,6 @@ fn build_sink_http_client() -> Result<reqwest::Client> {
         .map_err(|err| Error::Dependency(format!("failed to build observability client: {err}")))
 }
 
-fn next_splitmix64() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut x = PRNG_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn full_jitter_backoff(cap: Duration) -> Duration {
-    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
-    if cap_ns == 0 {
-        return Duration::ZERO;
-    }
-    let delay_ns = ((u128::from(next_splitmix64()) * u128::from(cap_ns)) >> 64) as u64;
-    Duration::from_nanos(delay_ns)
-}
-
 fn sink_retry_cap(attempt: usize) -> Duration {
     if attempt == 0 {
         return Duration::ZERO;
@@ -770,7 +751,7 @@ fn sink_retry_cap(attempt: usize) -> Duration {
 }
 
 fn sink_retry_backoff(attempt: usize) -> Duration {
-    full_jitter_backoff(sink_retry_cap(attempt))
+    s3v_proto::full_jitter_duration(sink_retry_cap(attempt))
 }
 
 fn validate_sink_url(name: &str, raw: &str) -> Result<Url> {
@@ -1220,7 +1201,10 @@ mod tests {
 
     #[test]
     fn sink_retry_backoff_uses_full_jitter_within_cap() {
-        assert_eq!(full_jitter_backoff(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            s3v_proto::full_jitter_duration(Duration::ZERO),
+            Duration::ZERO
+        );
         assert_eq!(sink_retry_backoff(0), Duration::ZERO);
         for attempt in 1..SINK_MAX_ATTEMPTS {
             let cap = sink_retry_cap(attempt);

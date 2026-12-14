@@ -388,22 +388,6 @@ pub(super) async fn collect_all_references(
     Ok(out)
 }
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn gen_range(&mut self, upper: usize) -> usize {
-        (self.next_u64() % (upper as u64)) as usize
-    }
-}
-
 fn sample_budget(options: HierarchicalTrainingOptions, dimension: usize) -> usize {
     let k0 = options.l0_clusters.max(1) as u64;
     let dim = dimension.max(1) as u64;
@@ -599,7 +583,7 @@ pub(super) async fn build_hierarchical_ivf(
         config.options.sized_for_bytes(bytes)
     });
     let cap = sample_budget(initial_options, schema.dimension);
-    let mut prng = SplitMix64(config.options.seed ^ 0x517c_c1b7_2722_0a95);
+    let mut prng = s3v_proto::SplitMix64::from_seed(config.options.seed ^ 0x517c_c1b7_2722_0a95);
     let mut samples: Vec<Vec<f32>> = Vec::with_capacity(cap.min(1024));
     let mut seen = 0usize;
     for ordinal in 0..checkpoint.records_pages.len() {

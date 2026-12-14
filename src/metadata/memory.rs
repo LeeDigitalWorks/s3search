@@ -186,6 +186,18 @@ impl MemoryMetadata {
     }
 }
 // Enumerate bounded synthetic proof rows for quota tests.
+fn candidate_row<K: serde::Serialize, V: serde::Serialize>(
+    rows: &mut BTreeMap<Vec<u8>, usize>,
+    id: &IndexId,
+    kind: &str,
+    key: &K,
+    value: &V,
+) -> Result<()> {
+    let key = serde_json::to_vec(&(id, kind, key))?;
+    rows.insert(key, serde_json::to_vec(value)?.len());
+    Ok(())
+}
+
 fn charge_candidate(
     id: &IndexId,
     next: &mut State,
@@ -193,56 +205,45 @@ fn charge_candidate(
     guard: &mut crate::policy::memory::PolicyGuard<'_>,
     class: HistoryClass,
 ) -> Result<()> {
-    fn row<K: serde::Serialize, V: serde::Serialize>(
-        rows: &mut BTreeMap<Vec<u8>, usize>,
-        id: &IndexId,
-        kind: &str,
-        key: &K,
-        value: &V,
-    ) -> Result<()> {
-        let key = serde_json::to_vec(&(id, kind, key))?;
-        rows.insert(key, serde_json::to_vec(value)?.len());
-        Ok(())
-    }
     let mut rows = BTreeMap::new();
-    row(&mut rows, id, "state", &"", &next.core)?;
-    row(&mut rows, id, "revision", &"", &next.revision)?;
+    candidate_row(&mut rows, id, "state", &"", &next.core)?;
+    candidate_row(&mut rows, id, "revision", &"", &next.revision)?;
     for (key, value) in &next.requests {
-        row(&mut rows, id, "request", key, value)?;
+        candidate_row(&mut rows, id, "request", key, value)?;
     }
     for value in &next.wal {
-        row(&mut rows, id, "wal", &value.token.first_sequence, value)?;
+        candidate_row(&mut rows, id, "wal", &value.token.first_sequence, value)?;
     }
     for (key, value) in &next.manifests {
-        row(&mut rows, id, "manifest", key, value)?;
+        candidate_row(&mut rows, id, "manifest", key, value)?;
     }
     for (key, value) in &next.retired {
-        row(&mut rows, id, "retired", key, value)?;
+        candidate_row(&mut rows, id, "retired", key, value)?;
     }
     for (key, value) in &next.retired_objects {
-        row(&mut rows, id, "object_tombstone", key, value)?;
+        candidate_row(&mut rows, id, "object_tombstone", key, value)?;
     }
     for (key, value) in &next.tickets {
-        row(&mut rows, id, "ticket", key, value)?;
+        candidate_row(&mut rows, id, "ticket", key, value)?;
     }
     for (key, value) in &next.lifecycle.jobs {
-        row(&mut rows, id, "job", key, value)?;
+        candidate_row(&mut rows, id, "job", key, value)?;
     }
     for (key, value) in &next.lifecycle.archived {
-        row(&mut rows, id, "job_receipt", key, value)?;
+        candidate_row(&mut rows, id, "job_receipt", key, value)?;
     }
     for (key, value) in &next.recovery_holds {
-        row(&mut rows, id, "recovery_capture", key, value)?;
+        candidate_row(&mut rows, id, "recovery_capture", key, value)?;
     }
     for (key, value) in &next.lifecycle.pins {
-        row(&mut rows, id, "pin", key, value)?;
+        candidate_row(&mut rows, id, "pin", key, value)?;
     }
     if let Some(quota) = quota {
         if let Some(usage) = quota.tenants.get(&id.tenant) {
-            row(&mut rows, id, "quota_tenant", &"", usage)?;
+            candidate_row(&mut rows, id, "quota_tenant", &"", usage)?;
         }
         if let Some(account) = quota.indexes.get(id) {
-            row(
+            candidate_row(
                 &mut rows,
                 id,
                 "quota_index",
@@ -250,12 +251,12 @@ fn charge_candidate(
                 &(&account.usage, account.closed),
             )?;
             for (key, value) in &account.records {
-                row(&mut rows, id, "quota_record", key, value)?;
+                candidate_row(&mut rows, id, "quota_record", key, value)?;
             }
         }
         for (key, value) in &quota.uploads {
             if value.index == *id {
-                row(&mut rows, id, "quota_upload", key, value)?;
+                candidate_row(&mut rows, id, "quota_upload", key, value)?;
             }
         }
     } else {

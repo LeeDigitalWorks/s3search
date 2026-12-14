@@ -6,8 +6,10 @@
 //! later without duplicating these canonical Rust types.
 
 pub mod control;
+pub mod jitter;
 pub mod model;
 pub mod slot;
 pub use control::*;
+pub use jitter::*;
 pub use model::*;
 pub use slot::*;

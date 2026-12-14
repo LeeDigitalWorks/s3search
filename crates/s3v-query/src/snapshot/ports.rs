@@ -116,20 +116,24 @@ impl HierarchicalL1Partition {
                     .iter()
                     .map(|cluster| {
                         let rot = s3v_index::rabitq::rotate(dimension, &cluster.center).ok()?;
-                        let mut out = Vec::with_capacity(rot.len());
-                        for v in rot {
-                            let f = v as f32;
-                            if !f.is_finite() {
-                                return None;
-                            }
-                            out.push(f);
-                        }
-                        Some(Arc::from(out))
+                        narrow_f64_to_f32_arc(&rot)
                     })
                     .collect()
             })
             .as_deref()
     }
+}
+
+pub(crate) fn narrow_f64_to_f32_arc(values: &[f64]) -> Option<Arc<[f32]>> {
+    let mut out = Vec::with_capacity(values.len());
+    for &v in values {
+        let f = v as f32;
+        if !f.is_finite() {
+            return None;
+        }
+        out.push(f);
+    }
+    Some(Arc::from(out))
 }
 
 /// A private canonical or local-rerank page whose reservation encloses its
@@ -292,6 +296,7 @@ impl<'a> CandidateFrame<'a> {
         }
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_threshold_prepared_with_tables<F, V>(
         &self,
@@ -307,41 +312,27 @@ impl<'a> CandidateFrame<'a> {
         cursor: u64,
         cutoff: &mut f64,
         has_changed: bool,
-        mut is_changed: F,
-        mut visit: V,
+        is_changed: F,
+        visit: V,
     ) -> Result<bool>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u64, &str, f64, &mut f64),
     {
         match self.inner {
-            CandidateFrameInner::Plaintext { payload, encoding } => {
-                let center = center.ok_or_else(|| corrupt("missing compact candidate center"))?;
-                let page = s3v_index::compact_candidates::decode(payload, encoding, vector.len())?;
-                if page.rows().any(|(ordinal, sequence, _)| {
-                    ordinal as usize >= page_count || sequence == 0 || sequence > cursor
-                }) {
-                    return Err(corrupt("invalid compact candidate address"));
-                }
-                let mut eligible = false;
-                page.score_with_metric(
-                    center,
-                    metric,
-                    vector,
-                    |ordinal, sequence, key, distance| {
-                        if distance <= *cutoff {
-                            if has_changed && is_changed(key) {
-                                return;
-                            }
-                            eligible = true;
-                            visit(ordinal, sequence, key, distance, cutoff);
-                        } else if !eligible && has_changed && !is_changed(key) {
-                            eligible = true;
-                        }
-                    },
-                )?;
-                Ok(eligible)
-            }
+            CandidateFrameInner::Plaintext { payload, encoding } => score_plaintext_frame(
+                payload,
+                encoding,
+                center,
+                metric,
+                vector,
+                page_count,
+                cursor,
+                cutoff,
+                has_changed,
+                is_changed,
+                visit,
+            ),
             CandidateFrameInner::Decoded(page) => {
                 if page.dimension() != vector.len() {
                     return Err(corrupt("invalid compact candidate page format"));
@@ -366,6 +357,52 @@ impl<'a> CandidateFrame<'a> {
             }
         }
     }
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn score_plaintext_frame<F, V>(
+    payload: &[u8],
+    encoding: Encoding,
+    center: Option<&[f64]>,
+    metric: Metric,
+    vector: &[f32],
+    page_count: usize,
+    cursor: u64,
+    cutoff: &mut f64,
+    has_changed: bool,
+    mut is_changed: F,
+    mut visit: V,
+) -> Result<bool>
+where
+    F: FnMut(&str) -> bool,
+    V: FnMut(u32, u64, &str, f64, &mut f64),
+{
+    let center = center.ok_or_else(|| corrupt("missing compact candidate center"))?;
+    let page = s3v_index::compact_candidates::decode(payload, encoding, vector.len())?;
+    if page.rows().any(|(ordinal, sequence, _)| {
+        ordinal as usize >= page_count || sequence == 0 || sequence > cursor
+    }) {
+        return Err(corrupt("invalid compact candidate address"));
+    }
+    let mut eligible = false;
+    page.score_with_metric(
+        center,
+        metric,
+        vector,
+        |ordinal, sequence, key, distance| {
+            if distance <= *cutoff {
+                if has_changed && is_changed(key) {
+                    return;
+                }
+                eligible = true;
+                visit(ordinal, sequence, key, distance, cutoff);
+            } else if !eligible && has_changed && !is_changed(key) {
+                eligible = true;
+            }
+        },
+    )?;
+    Ok(eligible)
 }
 
 /// Framed and bounded candidate data split from one immutable object by a

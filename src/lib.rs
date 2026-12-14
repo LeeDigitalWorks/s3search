@@ -15,6 +15,7 @@ pub mod crypto;
 pub use crypto::{KeyManager, TenantChangeHook, TenantKeyProvider};
 #[doc(hidden)]
 pub mod demo_dataset;
+pub(crate) mod diag;
 pub mod engine;
 
 pub mod history;
