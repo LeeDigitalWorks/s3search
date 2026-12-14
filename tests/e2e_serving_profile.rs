@@ -21,19 +21,60 @@ mod fixture;
 #[path = "e2e_serving_profile/spaces_store.rs"]
 mod spaces_store;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use fixture::{
-    HttpProtocol, QueryEncoding, QueryLoadResult, SeedOptions, SeededCorpus, ServingCluster,
-    ServingOptions, build_http1_client, build_query_payload, recall_at_k, run_fixed_http_queries,
-    run_fixed_http_queries_with_encoding, run_timed_http_load, run_timed_http_load_with_encoding,
-    seed_encrypted_16_shard_corpus, send_sigv4_http1_query, warm_cluster_cache,
+    ACCESS_KEY, BEARER_TOKEN, COORD_NS, HttpProtocol, NAMESPACE, QueryCase, QueryEncoding,
+    QueryLoadResult, REGION, SECRET_KEY_SIGV4, SeedOptions, SeededCorpus, ServingCluster,
+    ServingOptions, TENANT, XorShift64, brute_force_top_k, build_http1_client, build_query_payload,
+    extract_hit_keys, make_api_config, make_test_codec, normalize_l2, recall_at_k,
+    run_fixed_http_queries, run_fixed_http_queries_with_encoding, run_timed_http_load,
+    run_timed_http_load_with_encoding, seed_encrypted_16_shard_corpus, send_sigv4_http1_query,
+    summarize_latencies_us, warm_cluster_cache,
 };
-use futures::TryStreamExt;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
-use s3search::{checkpoint::BulkEncoding, engine::ReadConsistency};
-use s3v_format::VectorStoragePrecision;
-use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore};
-use std::time::{Duration, Instant};
+use futures::{TryStreamExt, future::join_all, stream::BoxStream};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
+    path::Path,
+};
+use s3search::{
+    api::{
+        Api, NativeApi,
+        native::{DEFAULT_INDEX_NAME, NamespaceRef, NativeGetRequest},
+        native_http::NativeApiServer,
+    },
+    auth::{BearerCredential, LocalCredential, SigV4Verifier},
+    catalog::{IndexRecord, ObjectCatalog},
+    checkpoint::{
+        BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement,
+        build_and_publish_global_read_tree, bulk_load_shards,
+    },
+    crypto::EnvelopeCodec,
+    engine::{Engine, EngineLimits, Principal, ReadConsistency},
+    metadata::object::ObjectMetadata,
+    metrics::Metrics,
+    model::{IndexSchema, Metric},
+    storage::{ImmutableIoBudget, ObjectStoreBlob},
+};
+use s3v_format::{ShardRouting, VectorStoragePrecision};
+use s3v_index::HierarchicalTrainingOptions;
+use s3v_objstore::ConditionalOperationBudget;
+use serde_json::{Value, json};
+use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore, SpacesTelemetry};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::Write as _,
+    net::SocketAddr,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
 
 fn print_scenario_row(label: &str, res: &QueryLoadResult) {
     let (b_min, b_max) = res.telemetry.bucket_call_min_max();
@@ -1015,5 +1056,1354 @@ async fn e2e_serving_spaces_scale_simulation() {
     assert!(
         slowdowns_4 >= slowdowns_16,
         "expected 16-bucket striping to have <= slowdowns vs 4-bucket: 4bkt={slowdowns_4} 16bkt={slowdowns_16}"
+    );
+}
+
+#[derive(Clone, Debug, Default)]
+struct BatchTelemetrySnapshot {
+    shard_lt_boundary_rerank_gets: u64,
+    shard_ge_boundary_rerank_gets: u64,
+    rerank_range_segments: u64,
+}
+
+struct BatchTelemetry {
+    shard_lt_boundary_rerank_gets: AtomicU64,
+    shard_ge_boundary_rerank_gets: AtomicU64,
+    rerank_range_segments: AtomicU64,
+}
+
+impl BatchTelemetry {
+    fn new() -> Self {
+        Self {
+            shard_lt_boundary_rerank_gets: AtomicU64::new(0),
+            shard_ge_boundary_rerank_gets: AtomicU64::new(0),
+            rerank_range_segments: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.shard_lt_boundary_rerank_gets
+            .store(0, Ordering::SeqCst);
+        self.shard_ge_boundary_rerank_gets
+            .store(0, Ordering::SeqCst);
+        self.rerank_range_segments.store(0, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> BatchTelemetrySnapshot {
+        BatchTelemetrySnapshot {
+            shard_lt_boundary_rerank_gets: self
+                .shard_lt_boundary_rerank_gets
+                .load(Ordering::SeqCst),
+            shard_ge_boundary_rerank_gets: self
+                .shard_ge_boundary_rerank_gets
+                .load(Ordering::SeqCst),
+            rerank_range_segments: self.rerank_range_segments.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// Transparent `ObjectStore` wrapper attributing rerank object GETs and range segments by
+/// physical shard-ordinal groups (`shard < batch_boundary` vs `shard >= batch_boundary`).
+#[derive(Clone)]
+struct BatchCountingStore {
+    inner: Arc<dyn ObjectStore>,
+    shard_ordinals: Arc<BTreeMap<String, usize>>,
+    batch_boundary: usize,
+    telemetry: Arc<BatchTelemetry>,
+}
+
+impl fmt::Debug for BatchCountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BatchCountingStore")
+            .field("batch_boundary", &self.batch_boundary)
+            .finish()
+    }
+}
+
+impl fmt::Display for BatchCountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BatchCountingStore(boundary={})", self.batch_boundary)
+    }
+}
+
+impl BatchCountingStore {
+    fn record_read(&self, path: &Path, range_segments: u64) {
+        let Some(index_id) = spaces_store::index_id_for_path(path) else {
+            return;
+        };
+        let Some(&shard_ord) = self.shard_ordinals.get(index_id) else {
+            return;
+        };
+        let key = path.as_ref();
+        if key.contains("/l1-rerank/") || key.contains("/rerank/") {
+            self.telemetry
+                .rerank_range_segments
+                .fetch_add(range_segments, Ordering::Relaxed);
+            if shard_ord < self.batch_boundary {
+                self.telemetry
+                    .shard_lt_boundary_rerank_gets
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.telemetry
+                    .shard_ge_boundary_rerank_gets
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BatchCountingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if !options.head {
+            self.record_read(location, 1);
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.record_read(location, ranges.len() as u64);
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BenchSeedConfig {
+    shard_count: usize,
+    dimension: usize,
+    total_vectors: usize,
+    l0_clusters: usize,
+    l1_per_l0: usize,
+    target_posting_bytes: usize,
+    samples_per_centroid: usize,
+    global_tree_groups: usize,
+    global_tree_multi_assign: usize,
+    shard_concurrency: usize,
+    encoding: BulkEncoding,
+    columnar_rerank: Option<VectorStoragePrecision>,
+    colocated_max_bytes: Option<usize>,
+    seed: u64,
+}
+
+struct FilteredQuerySet {
+    label: &'static str,
+    filter: Value,
+    queries: Vec<QueryCase>,
+    matching_docs: usize,
+}
+
+struct BenchCorpus {
+    master_store: Arc<InMemory>,
+    codec: Arc<EnvelopeCodec>,
+    record: IndexRecord,
+    unfiltered_queries: Vec<QueryCase>,
+    filtered_sets: Vec<FilteredQuerySet>,
+}
+
+struct BenchDoc {
+    key: String,
+    vector: Vec<f32>,
+    bucket_10: usize,
+    bucket_100: usize,
+    bucket_1000: usize,
+}
+
+fn normalize_doc_key(key: &str) -> &str {
+    key.split_once("__").map_or(key, |(_, rest)| rest)
+}
+
+fn generate_clustered_bench_docs(
+    shard_count: usize,
+    dimension: usize,
+    total_vectors: usize,
+    seed: u64,
+) -> Vec<BenchDoc> {
+    let mut rng = XorShift64(seed ^ 0x9E37_79B9_7F4A_7C15);
+    let topic_count = 8usize.min(shard_count.max(1));
+    let mut topics = Vec::with_capacity(topic_count);
+    for _ in 0..topic_count {
+        let mut topic = Vec::with_capacity(dimension);
+        for _ in 0..dimension {
+            topic.push(rng.next_signed_f32());
+        }
+        normalize_l2(&mut topic);
+        topics.push(topic);
+    }
+
+    let mut centers = Vec::with_capacity(shard_count);
+    for s in 0..shard_count {
+        let topic = &topics[s % topic_count];
+        let mut center = Vec::with_capacity(dimension);
+        for &t in topic {
+            center.push(t + rng.next_signed_f32() * 0.35);
+        }
+        normalize_l2(&mut center);
+        centers.push(center);
+    }
+
+    let mut docs = Vec::with_capacity(total_vectors);
+    for i in 0..total_vectors {
+        let center = &centers[i % shard_count];
+        let mut vec = Vec::with_capacity(dimension);
+        for &c in center {
+            vec.push(c + rng.next_signed_f32() * 0.12);
+        }
+        normalize_l2(&mut vec);
+        let local = i / shard_count;
+        docs.push(BenchDoc {
+            key: format!("doc-{i:06}"),
+            vector: vec,
+            bucket_10: local % 10,
+            bucket_100: local % 100,
+            bucket_1000: i % 997,
+        });
+    }
+    docs
+}
+
+fn build_filtered_query_set(
+    label: &'static str,
+    filter: Value,
+    docs: &[BenchDoc],
+    predicate: impl Fn(&BenchDoc) -> bool,
+    num_queries: usize,
+    rng: &mut XorShift64,
+) -> FilteredQuerySet {
+    let matching: Vec<(String, Vec<f32>)> = docs
+        .iter()
+        .filter(|d| predicate(d))
+        .map(|d| (d.key.clone(), d.vector.clone()))
+        .collect();
+    let matching_docs = matching.len();
+    let mut queries = Vec::with_capacity(num_queries);
+    let anchor_pool: Vec<&Vec<f32>> = if matching.is_empty() {
+        docs.iter().map(|d| &d.vector).collect()
+    } else {
+        matching.iter().map(|(_, v)| v).collect()
+    };
+    let stride = (anchor_pool.len() / num_queries.max(1)).max(1);
+    for q in 0..num_queries {
+        let mut qvec = anchor_pool[(q * stride) % anchor_pool.len()].clone();
+        for slot in &mut qvec {
+            *slot += rng.next_signed_f32() * 0.015;
+        }
+        normalize_l2(&mut qvec);
+        let gt = if matching.is_empty() {
+            Vec::new()
+        } else {
+            brute_force_top_k(&matching, &qvec, 10)
+        };
+        queries.push(QueryCase {
+            vector: qvec,
+            ground_truth_top10: gt,
+        });
+    }
+    FilteredQuerySet {
+        label,
+        filter,
+        queries,
+        matching_docs,
+    }
+}
+
+async fn seed_bench_corpus(
+    cfg: &BenchSeedConfig,
+    include_metadata: bool,
+    num_queries: usize,
+) -> BenchCorpus {
+    let master_store = Arc::new(InMemory::new());
+    let codec = make_test_codec(false);
+    let backend: Arc<dyn ObjectStore> = master_store.clone();
+    let io_budget = ImmutableIoBudget::with_concurrency(256).unwrap();
+    let conditional_budget =
+        ConditionalOperationBudget::from_shared_operations(Arc::new(Semaphore::new(512)));
+
+    let metadata = Arc::new(
+        ObjectMetadata::new(backend.clone(), COORD_NS, Some(codec.clone()))
+            .unwrap()
+            .with_shared_conditional_budget(&conditional_budget)
+            .with_production_defaults()
+            .with_collapsed_direct_wal(true)
+            .with_shared_immutable_io_budget(&io_budget),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(
+            backend.clone(),
+            COORD_NS,
+            Some(codec.clone()),
+            metadata.clone(),
+        )
+        .unwrap(),
+    );
+    let blobs = Arc::new(
+        ObjectStoreBlob::with_limits(backend.clone(), 256, Duration::from_secs(30))
+            .unwrap()
+            .with_shared_io_budget(&io_budget)
+            .with_encryption(codec.clone())
+            .with_conditional_blobs(),
+    );
+    let setup_engine = Arc::new(
+        Engine::with_limits(
+            metadata.clone(),
+            blobs.clone(),
+            EngineLimits {
+                operations: 512,
+                cpu_tasks: 16,
+                background_operations: 8,
+            },
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache_policy(128 * 1024 * 1024, true)
+        .with_shared_checkpoint_loads(true),
+    );
+    let setup_api = Arc::new(
+        Api::new(setup_engine, catalog, make_api_config("e2e-profile-seeder"))
+            .unwrap()
+            .with_operation_limit(256),
+    );
+    let setup_native = NativeApi::new(setup_api);
+    let principal = Principal::local(TENANT.into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: NAMESPACE.into(),
+        index: DEFAULT_INDEX_NAME.into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: cfg.dimension,
+        metric: Metric::Cosine,
+    };
+
+    let record = setup_native
+        .create_namespace_with_options(
+            &principal,
+            &ns,
+            &schema,
+            Vec::new(),
+            Some(cfg.shard_count),
+            ShardRouting::HashTag,
+        )
+        .await
+        .unwrap();
+    assert_eq!(record.effective_shards().len(), cfg.shard_count);
+
+    let hier_opts = HierarchicalTrainingOptions {
+        target_posting_bytes: cfg.target_posting_bytes,
+        l0_clusters: cfg.l0_clusters,
+        l1_per_l0: cfg.l1_per_l0,
+        samples_per_centroid: cfg.samples_per_centroid,
+        seed: cfg.seed,
+        colocated_max_bytes: cfg.colocated_max_bytes,
+        ..HierarchicalTrainingOptions::default()
+    };
+    let bulk_cfg = BulkLoadConfig {
+        encoding: cfg.encoding,
+        placement: BulkPlacement::ClusterAffinity,
+        local_rerank: true,
+        columnar_rerank: cfg.columnar_rerank,
+        seed: cfg.seed,
+        writer_owner: "e2e-profile-seeder".into(),
+        hierarchical_options: hier_opts,
+        ..BulkLoadConfig::default()
+    };
+
+    let mut filtered_sets = Vec::new();
+    let mut unfiltered_queries = Vec::new();
+    let mut rng = XorShift64(cfg.seed ^ 0x2026_1214);
+
+    if include_metadata {
+        let docs = generate_clustered_bench_docs(
+            cfg.shard_count,
+            cfg.dimension,
+            cfg.total_vectors,
+            cfg.seed,
+        );
+        let jsonl_file = tempfile::NamedTempFile::new().unwrap();
+        {
+            let mut writer = std::io::BufWriter::new(jsonl_file.as_file());
+            for doc in &docs {
+                let row = json!({
+                    "key": doc.key,
+                    "vector": doc.vector,
+                    "metadata": {
+                        "bucket_10": doc.bucket_10,
+                        "bucket_100": doc.bucket_100,
+                        "bucket_1000": doc.bucket_1000,
+                    }
+                });
+                serde_json::to_writer(&mut writer, &row).unwrap();
+                writer.write_all(b"\n").unwrap();
+            }
+            writer.flush().unwrap();
+        }
+        let bulk_report = bulk_load_shards(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            cfg.shard_count as u16,
+            &BulkInputSource::Jsonl {
+                path: jsonl_file.path().to_path_buf(),
+                max_records: None,
+            },
+            &bulk_cfg,
+            Arc::new(Semaphore::new(cfg.shard_concurrency)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bulk_report.total_records_loaded, cfg.total_vectors as u64);
+
+        filtered_sets.push(build_filtered_query_set(
+            "10%",
+            json!({ "bucket_10": 0 }),
+            &docs,
+            |d| d.bucket_10 == 0,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_filtered_query_set(
+            "1%",
+            json!({ "bucket_100": 0 }),
+            &docs,
+            |d| d.bucket_100 == 0,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_filtered_query_set(
+            "0.1%",
+            json!({ "bucket_1000": 0 }),
+            &docs,
+            |d| d.bucket_1000 == 0,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_filtered_query_set(
+            "0%",
+            json!({ "bucket_1000": -1 }),
+            &docs,
+            |_| false,
+            num_queries,
+            &mut rng,
+        ));
+    } else {
+        let bulk_report = bulk_load_shards(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            cfg.shard_count as u16,
+            &BulkInputSource::Synthetic {
+                count: cfg.total_vectors,
+            },
+            &bulk_cfg,
+            Arc::new(Semaphore::new(cfg.shard_concurrency)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bulk_report.total_records_loaded, cfg.total_vectors as u64);
+
+        let base_per_shard = cfg.total_vectors / cfg.shard_count;
+        let extra = cfg.total_vectors % cfg.shard_count;
+        let mut all_keys = Vec::with_capacity(cfg.total_vectors);
+        for shard in 0..cfg.shard_count {
+            let local_count = base_per_shard + usize::from(shard < extra);
+            for local_i in 0..local_count {
+                all_keys.push(format!("s{shard}__bulk-{:016x}-{local_i:012}", cfg.seed));
+            }
+        }
+        let mut corpus_vecs: Vec<(String, Vec<f32>)> = Vec::with_capacity(cfg.total_vectors);
+        for chunk in all_keys.chunks(64) {
+            let docs = setup_native
+                .get(
+                    &principal,
+                    NativeGetRequest {
+                        namespace: ns.clone(),
+                        keys: chunk.to_vec(),
+                        include_vector: true,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            for doc in docs {
+                corpus_vecs.push((doc.key, doc.vector));
+            }
+        }
+        assert_eq!(corpus_vecs.len(), cfg.total_vectors);
+
+        let stride = (corpus_vecs.len() / num_queries.max(1)).max(1);
+        for q in 0..num_queries {
+            let mut qvec = corpus_vecs[(q * stride) % corpus_vecs.len()].1.clone();
+            for slot in &mut qvec {
+                *slot += rng.next_signed_f32() * 0.015;
+            }
+            normalize_l2(&mut qvec);
+            let gt = brute_force_top_k(&corpus_vecs, &qvec, 10);
+            unfiltered_queries.push(QueryCase {
+                vector: qvec,
+                ground_truth_top10: gt,
+            });
+        }
+    }
+
+    let tree_head = build_and_publish_global_read_tree(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        principal.tenant(),
+        &record.id.index,
+        &record.schema,
+        record.effective_shards(),
+        cfg.global_tree_groups,
+        cfg.global_tree_multi_assign,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tree_head.shard_count, cfg.shard_count);
+
+    BenchCorpus {
+        master_store,
+        codec,
+        record,
+        unfiltered_queries,
+        filtered_sets,
+    }
+}
+
+struct BenchCluster {
+    server: NativeApiServer,
+    addr: SocketAddr,
+    telemetry: Arc<SpacesTelemetry>,
+    batch_telemetry: Arc<BatchTelemetry>,
+}
+
+impl BenchCluster {
+    async fn start(
+        corpus: &BenchCorpus,
+        spaces_cfg: CalibratedSpacesConfig,
+        opts: &ServingOptions,
+        batch_boundary: usize,
+    ) -> Self {
+        Self::start_with_cutoff(corpus, spaces_cfg, opts, batch_boundary, true).await
+    }
+
+    async fn start_with_cutoff(
+        corpus: &BenchCorpus,
+        spaces_cfg: CalibratedSpacesConfig,
+        opts: &ServingOptions,
+        batch_boundary: usize,
+        global_approx_cutoff_enabled: bool,
+    ) -> Self {
+        let (striped, telemetry) =
+            CalibratedSpacesStore::build_striped_from_master(&corpus.master_store, spaces_cfg)
+                .await;
+        let shard_ordinals: BTreeMap<String, usize> = corpus
+            .record
+            .effective_shards()
+            .iter()
+            .enumerate()
+            .map(|(ord, id)| (id.index.clone(), ord))
+            .collect();
+        let batch_telemetry = Arc::new(BatchTelemetry::new());
+        let backend: Arc<dyn ObjectStore> = Arc::new(BatchCountingStore {
+            inner: striped,
+            shard_ordinals: Arc::new(shard_ordinals),
+            batch_boundary,
+            telemetry: Arc::clone(&batch_telemetry),
+        });
+        let codec = if opts.dek_cache {
+            make_test_codec(true)
+        } else {
+            Arc::clone(&corpus.codec)
+        };
+        let io_budget = ImmutableIoBudget::with_concurrency(256).unwrap();
+        let conditional_budget =
+            ConditionalOperationBudget::from_shared_operations(Arc::new(Semaphore::new(512)));
+
+        let metadata = Arc::new(
+            ObjectMetadata::new(backend.clone(), COORD_NS, Some(codec.clone()))
+                .unwrap()
+                .with_shared_conditional_budget(&conditional_budget)
+                .with_production_defaults()
+                .with_collapsed_direct_wal(true)
+                .with_shared_immutable_io_budget(&io_budget),
+        );
+        let catalog = Arc::new(
+            ObjectCatalog::new(
+                backend.clone(),
+                COORD_NS,
+                Some(codec.clone()),
+                metadata.clone(),
+            )
+            .unwrap(),
+        );
+        let blobs = Arc::new(
+            ObjectStoreBlob::with_limits(backend.clone(), 256, Duration::from_secs(30))
+                .unwrap()
+                .with_shared_io_budget(&io_budget)
+                .with_encryption(codec)
+                .with_conditional_blobs(),
+        );
+        let engine = Arc::new(
+            Engine::with_limits(
+                metadata,
+                blobs,
+                EngineLimits {
+                    operations: 1_024,
+                    cpu_tasks: opts.cpu_tasks,
+                    background_operations: 8,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache_policy(opts.cache_bytes, opts.cache_packed_pages)
+            .with_shared_checkpoint_loads(opts.cache_packed_pages)
+            .with_centroid_probes(opts.centroid_probes)
+            .with_hierarchical_l0_probes(opts.l0_probes)
+            .unwrap()
+            .with_compact_rerank(opts.compact_rerank)
+            .with_centroid_scoring_cpu_wait(Duration::from_secs(5))
+            .unwrap()
+            .with_protected_posting_cpu_wait(Duration::from_secs(5))
+            .unwrap()
+            .with_protected_ann_reads(opts.protected_ann_reads)
+            .with_global_approx_cutoff_enabled(global_approx_cutoff_enabled),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog,
+                make_api_config("e2e-profile-reader"),
+            )
+            .unwrap()
+            .with_operation_limit(1_024)
+            .with_global_tree_shard_probes(opts.global_tree_probes),
+        );
+        let verifier = Arc::new(
+            SigV4Verifier::new(
+                REGION.into(),
+                vec![LocalCredential {
+                    access_key: ACCESS_KEY.into(),
+                    secret_key: SECRET_KEY_SIGV4.into(),
+                    tenant: TENANT.into(),
+                }],
+            )
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "e2e-profiler".into(),
+                BEARER_TOKEN.into(),
+                TENANT.into(),
+            )])
+            .unwrap(),
+        );
+        let server = NativeApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            Arc::clone(&api),
+            verifier,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        Self {
+            server,
+            addr,
+            telemetry,
+            batch_telemetry,
+        }
+    }
+
+    async fn warm_directory_and_tree(&self, queries: &[QueryCase], consistency: ReadConsistency) {
+        let (res, _) =
+            run_http1_bench_queries(self, queries, None, consistency, 1, queries.len(), false)
+                .await;
+        assert_eq!(res.ok_count, queries.len(), "warmup ok_count");
+        assert_eq!(
+            res.status_429_count + res.status_503_count + res.other_err_count,
+            0,
+            "warmup errors"
+        );
+        self.telemetry.reset();
+        self.batch_telemetry.reset();
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await.unwrap();
+    }
+}
+
+fn build_filtered_query_payload(
+    vector: &[f32],
+    top_k: usize,
+    consistency: ReadConsistency,
+    filter: Option<&Value>,
+) -> Bytes {
+    let mut body = match consistency {
+        ReadConsistency::Strong => json!({
+            "mode": "vector",
+            "vector": vector,
+            "top_k": top_k,
+            "consistency": "strong",
+            "include_metadata": false,
+            "include_vector": false
+        }),
+        ReadConsistency::Eventual { max_staleness_ms } => json!({
+            "mode": "vector",
+            "vector": vector,
+            "top_k": top_k,
+            "consistency": "eventual",
+            "max_staleness_ms": max_staleness_ms,
+            "include_metadata": false,
+            "include_vector": false
+        }),
+    };
+    if let Some(f) = filter {
+        body.as_object_mut()
+            .unwrap()
+            .insert("filter".to_owned(), f.clone());
+    }
+    Bytes::from(serde_json::to_vec(&body).unwrap())
+}
+
+async fn run_http1_bench_queries(
+    cluster: &BenchCluster,
+    queries: &[QueryCase],
+    filter: Option<&Value>,
+    consistency: ReadConsistency,
+    concurrency: usize,
+    total_requests: usize,
+    strip_shard_prefix: bool,
+) -> (QueryLoadResult, BatchTelemetrySnapshot) {
+    let concurrency = concurrency.max(1);
+    let payloads: Arc<Vec<(Bytes, Vec<String>)>> = Arc::new(
+        queries
+            .iter()
+            .map(|q| {
+                (
+                    build_filtered_query_payload(&q.vector, 10, consistency, filter),
+                    q.ground_truth_top10.clone(),
+                )
+            })
+            .collect(),
+    );
+    let url = Arc::new(format!(
+        "http://{}/v1/namespaces/{NAMESPACE}/query",
+        cluster.addr
+    ));
+    let auth_header = Arc::new(format!("Bearer {BEARER_TOKEN}"));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let client = build_http1_client(concurrency);
+
+    cluster.telemetry.reset();
+    cluster.batch_telemetry.reset();
+    let start = Instant::now();
+
+    let mut handles = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let client = client.clone();
+        let payloads = Arc::clone(&payloads);
+        let url = Arc::clone(&url);
+        let auth_header = Arc::clone(&auth_header);
+        let counter = Arc::clone(&counter);
+        handles.push(tokio::spawn(async move {
+            let mut latencies_us = Vec::new();
+            let mut ok_count = 0usize;
+            let mut status_429_count = 0usize;
+            let mut status_503_count = 0usize;
+            let mut other_err_count = 0usize;
+            let mut recall_sum = 0.0_f64;
+            let mut recall_samples = 0usize;
+            loop {
+                let idx = counter.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_requests {
+                    break;
+                }
+                let (ref body, ref gt) = payloads[idx % payloads.len()];
+                let t0 = Instant::now();
+                let resp = client
+                    .post(url.as_str())
+                    .header("authorization", auth_header.as_str())
+                    .header("content-type", "application/json")
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let resp_bytes = resp.bytes().await.unwrap();
+                let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                match status {
+                    200 => {
+                        ok_count += 1;
+                        latencies_us.push(elapsed_us);
+                        let raw_hits = extract_hit_keys(&resp_bytes);
+                        if gt.is_empty() {
+                            assert!(
+                                raw_hits.is_empty(),
+                                "expected 0 hits for empty filter selectivity, got {raw_hits:?}"
+                            );
+                            recall_sum += 1.0;
+                        } else if strip_shard_prefix {
+                            let norm_hits: Vec<String> = raw_hits
+                                .iter()
+                                .map(|k| normalize_doc_key(k).to_owned())
+                                .collect();
+                            recall_sum += recall_at_k(&norm_hits, gt);
+                        } else {
+                            recall_sum += recall_at_k(&raw_hits, gt);
+                        }
+                        recall_samples += 1;
+                    }
+                    429 => status_429_count += 1,
+                    503 => status_503_count += 1,
+                    _ => other_err_count += 1,
+                }
+            }
+            (
+                latencies_us,
+                ok_count,
+                status_429_count,
+                status_503_count,
+                other_err_count,
+                recall_sum,
+                recall_samples,
+            )
+        }));
+    }
+
+    let outcomes = join_all(handles).await;
+    let elapsed = start.elapsed();
+    let telemetry = cluster.telemetry.snapshot();
+    let batch_snap = cluster.batch_telemetry.snapshot();
+
+    let mut latencies_us = Vec::new();
+    let mut ok_count = 0usize;
+    let mut status_429_count = 0usize;
+    let mut status_503_count = 0usize;
+    let mut other_err_count = 0usize;
+    let mut recall_sum = 0.0_f64;
+    let mut recall_samples = 0usize;
+    for res in outcomes {
+        let (lats, ok, r429, r503, other, r_sum, r_cnt) = res.unwrap();
+        latencies_us.extend(lats);
+        ok_count += ok;
+        status_429_count += r429;
+        status_503_count += r503;
+        other_err_count += other;
+        recall_sum += r_sum;
+        recall_samples += r_cnt;
+    }
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let result = QueryLoadResult {
+        protocol: HttpProtocol::Http1,
+        ok_count,
+        status_429_count,
+        status_503_count,
+        other_err_count,
+        elapsed,
+        qps: ok_count as f64 / secs,
+        latency: summarize_latencies_us(latencies_us),
+        mean_recall_at_10: if recall_samples > 0 {
+            recall_sum / recall_samples as f64
+        } else {
+            0.0
+        },
+        telemetry,
+    };
+    (result, batch_snap)
+}
+
+/// Sharded filtered selectivity recall/latency benchmark (`10%`, `1%`, `0.1%`, `0%`) and
+/// multi-batch (`> 64` shards) cross-batch `GlobalApproxCutoff` canonical/rerank GET benchmark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Sharded filtered recall and multi-batch GlobalApproxCutoff GET/latency benchmark"]
+async fn e2e_serving_filtered_and_multi_batch_profile() {
+    let t_total = Instant::now();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    // Part 1: 32-shard filtered selectivity benchmark (10%, 1%, 0.1% with >=10 matches, 0%).
+    let t_seed1 = Instant::now();
+    let part1_cfg = BenchSeedConfig {
+        shard_count: 32,
+        dimension: 128,
+        total_vectors: 12_000,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 8_192,
+        samples_per_centroid: 16,
+        global_tree_groups: 32,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0501,
+    };
+    let part1_corpus = seed_bench_corpus(&part1_cfg, true, 16).await;
+    println!(
+        "\n=== Part 1: Filtered Selectivity Benchmark ({} shards, {}d ExRaBitQ4+F16, {} vectors, cache_packed_pages=false except dirs, seeded in {:.2}s) ===",
+        part1_cfg.shard_count,
+        part1_cfg.dimension,
+        part1_cfg.total_vectors,
+        t_seed1.elapsed().as_secs_f64()
+    );
+
+    let routed_opts = ServingOptions {
+        cache_bytes: 256 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: 8,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let exhaustive_opts = ServingOptions {
+        global_tree_probes: part1_cfg.shard_count,
+        ..routed_opts.clone()
+    };
+
+    let routed_cluster = BenchCluster::start(
+        &part1_corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &routed_opts,
+        part1_cfg.shard_count,
+    )
+    .await;
+    routed_cluster
+        .warm_directory_and_tree(&part1_corpus.filtered_sets[0].queries[..1], eventual)
+        .await;
+    // Also run one zero-match query so all 32 shard directories warm via progressive expansion;
+    // note Bloom summaries may still probe posting pages on occasional false positives.
+    let (zero_warm, _) = run_http1_bench_queries(
+        &routed_cluster,
+        &part1_corpus.filtered_sets[3].queries[..1],
+        Some(&part1_corpus.filtered_sets[3].filter),
+        eventual,
+        1,
+        1,
+        true,
+    )
+    .await;
+    assert_eq!(zero_warm.ok_count, 1, "zero-match directory warmup ok");
+    assert_eq!(
+        zero_warm.status_429_count + zero_warm.status_503_count + zero_warm.other_err_count,
+        0,
+        "zero-match directory warmup errors"
+    );
+    routed_cluster.telemetry.reset();
+    routed_cluster.batch_telemetry.reset();
+
+    let exhaustive_cluster = BenchCluster::start(
+        &part1_corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &exhaustive_opts,
+        part1_cfg.shard_count,
+    )
+    .await;
+    exhaustive_cluster
+        .warm_directory_and_tree(&part1_corpus.filtered_sets[0].queries[..1], eventual)
+        .await;
+
+    println!(
+        "\n{:<10} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>5}",
+        "Selectiv.",
+        "Matches",
+        "Mode",
+        "recall@10",
+        "p50",
+        "p95",
+        "GETs/q",
+        "post/q",
+        "rerank/q",
+        "errs"
+    );
+    println!("{}", "-".repeat(124));
+
+    let mut part1_routed_results = Vec::new();
+    let mut part1_exhaustive_results = Vec::new();
+    for fset in &part1_corpus.filtered_sets {
+        let n = fset.queries.len();
+        if fset.label == "0.1%" {
+            assert!(
+                fset.matching_docs >= 10,
+                "expected 0.1% filter to have >= 10 matches for top-10 eval, got {}",
+                fset.matching_docs
+            );
+        }
+        let (routed_res, _) = run_http1_bench_queries(
+            &routed_cluster,
+            &fset.queries,
+            Some(&fset.filter),
+            eventual,
+            1,
+            n,
+            true,
+        )
+        .await;
+        let (exh_res, _) = run_http1_bench_queries(
+            &exhaustive_cluster,
+            &fset.queries,
+            Some(&fset.filter),
+            eventual,
+            1,
+            n,
+            true,
+        )
+        .await;
+
+        for (mode_label, res) in [
+            ("routed_progressive(p=8)", &routed_res),
+            ("exhaustive(p=32)", &exh_res),
+        ] {
+            let q = res.ok_count.max(1) as f64;
+            let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+            println!(
+                "{:<10} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+                fset.label,
+                fset.matching_docs,
+                mode_label,
+                res.mean_recall_at_10,
+                res.latency.p50_ms,
+                res.latency.p95_ms,
+                res.gets_per_query(),
+                res.telemetry.posting_get_calls as f64 / q,
+                res.telemetry.rerank_get_calls as f64 / q,
+                errs,
+            );
+            assert_eq!(res.ok_count, n, "{} {mode_label} ok_count", fset.label);
+            assert_eq!(errs, 0, "{} {mode_label} errors", fset.label);
+        }
+        part1_routed_results.push((fset.label, routed_res));
+        part1_exhaustive_results.push((fset.label, exh_res));
+    }
+    let concurrent_fset = &part1_corpus.filtered_sets[0];
+    let concurrent_reqs = 32usize;
+    let (concurrent_res, _) = run_http1_bench_queries(
+        &routed_cluster,
+        &concurrent_fset.queries,
+        Some(&concurrent_fset.filter),
+        eventual,
+        4,
+        concurrent_reqs,
+        true,
+    )
+    .await;
+    let conc_errs = concurrent_res.status_429_count
+        + concurrent_res.status_503_count
+        + concurrent_res.other_err_count;
+    let conc_q = concurrent_res.ok_count.max(1) as f64;
+    println!(
+        "{:<10} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+        concurrent_fset.label,
+        concurrent_fset.matching_docs,
+        "routed_progressive(c=4)",
+        concurrent_res.mean_recall_at_10,
+        concurrent_res.latency.p50_ms,
+        concurrent_res.latency.p95_ms,
+        concurrent_res.gets_per_query(),
+        concurrent_res.telemetry.posting_get_calls as f64 / conc_q,
+        concurrent_res.telemetry.rerank_get_calls as f64 / conc_q,
+        conc_errs,
+    );
+    assert_eq!(
+        concurrent_res.ok_count, concurrent_reqs,
+        "c=4 filtered ok_count"
+    );
+    assert_eq!(conc_errs, 0, "c=4 filtered errors");
+    assert!(
+        concurrent_res.mean_recall_at_10 >= 0.70,
+        "concurrent c=4 filtered recall@10 {:.3} fell below 0.70",
+        concurrent_res.mean_recall_at_10
+    );
+
+    routed_cluster.shutdown().await;
+    exhaustive_cluster.shutdown().await;
+
+    // Assert routed 10% and 1% save GETs vs exhaustive while maintaining high recall@10.
+    assert!(
+        part1_routed_results[0].1.gets_per_query() < part1_exhaustive_results[0].1.gets_per_query(),
+        "expected 10% routed GETs/q ({:.1}) < exhaustive ({:.1})",
+        part1_routed_results[0].1.gets_per_query(),
+        part1_exhaustive_results[0].1.gets_per_query()
+    );
+    assert!(
+        part1_routed_results[1].1.gets_per_query() < part1_exhaustive_results[1].1.gets_per_query(),
+        "expected 1% routed GETs/q ({:.1}) < exhaustive ({:.1})",
+        part1_routed_results[1].1.gets_per_query(),
+        part1_exhaustive_results[1].1.gets_per_query()
+    );
+    for (label, res) in part1_routed_results
+        .iter()
+        .chain(part1_exhaustive_results.iter())
+    {
+        assert!(
+            res.mean_recall_at_10 >= 0.70,
+            "filtered {label} recall@10 {:.3} fell below 0.70",
+            res.mean_recall_at_10
+        );
+    }
+
+    // Part 2: Multi-batch (> 64 shards) GlobalApproxCutoff GET and latency benchmark
+    // comparing identical unfiltered 96-shard workloads toggling only GlobalApproxCutoff.
+    let t_seed2 = Instant::now();
+    let part2_cfg = BenchSeedConfig {
+        shard_count: 96,
+        dimension: 64,
+        total_vectors: 9_600,
+        l0_clusters: 1,
+        l1_per_l0: 1,
+        target_posting_bytes: 4_096,
+        samples_per_centroid: 16,
+        global_tree_groups: 32,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0960,
+    };
+    let part2_corpus = seed_bench_corpus(&part2_cfg, false, 16).await;
+    println!(
+        "\n=== Part 2: Multi-Batch GlobalApproxCutoff Benchmark ({} shards, {}d ExRaBitQ4+F16, {} vectors, cache_packed_pages=false except dirs, seeded in {:.2}s) ===",
+        part2_cfg.shard_count,
+        part2_cfg.dimension,
+        part2_cfg.total_vectors,
+        t_seed2.elapsed().as_secs_f64()
+    );
+
+    let batch1_boundary = 64usize;
+    let p2_all_opts = ServingOptions {
+        cache_bytes: 256 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: part2_cfg.shard_count,
+        centroid_probes: 1,
+        l0_probes: 1,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let p2_single_batch_opts = ServingOptions {
+        global_tree_probes: batch1_boundary,
+        ..p2_all_opts.clone()
+    };
+
+    let n_p2 = part2_corpus.unfiltered_queries.len();
+    let cluster_cutoff_off = BenchCluster::start_with_cutoff(
+        &part2_corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &p2_all_opts,
+        batch1_boundary,
+        false,
+    )
+    .await;
+    cluster_cutoff_off
+        .warm_directory_and_tree(&part2_corpus.unfiltered_queries[..1], eventual)
+        .await;
+    let (no_cutoff_res, no_cutoff_batches) = run_http1_bench_queries(
+        &cluster_cutoff_off,
+        &part2_corpus.unfiltered_queries,
+        None,
+        eventual,
+        1,
+        n_p2,
+        false,
+    )
+    .await;
+    cluster_cutoff_off.shutdown().await;
+
+    let cluster_cutoff_on = BenchCluster::start_with_cutoff(
+        &part2_corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &p2_all_opts,
+        batch1_boundary,
+        true,
+    )
+    .await;
+    cluster_cutoff_on
+        .warm_directory_and_tree(&part2_corpus.unfiltered_queries[..1], eventual)
+        .await;
+    let (coord_all_res, coord_all_batches) = run_http1_bench_queries(
+        &cluster_cutoff_on,
+        &part2_corpus.unfiltered_queries,
+        None,
+        eventual,
+        1,
+        n_p2,
+        false,
+    )
+    .await;
+    cluster_cutoff_on.shutdown().await;
+
+    let cluster_b1 = BenchCluster::start_with_cutoff(
+        &part2_corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &p2_single_batch_opts,
+        batch1_boundary,
+        true,
+    )
+    .await;
+    cluster_b1
+        .warm_directory_and_tree(&part2_corpus.unfiltered_queries, eventual)
+        .await;
+    let (coord_b1_res, coord_b1_batches) = run_http1_bench_queries(
+        &cluster_b1,
+        &part2_corpus.unfiltered_queries,
+        None,
+        eventual,
+        1,
+        n_p2,
+        false,
+    )
+    .await;
+    cluster_b1.shutdown().await;
+
+    println!(
+        "\n{:<32} | {:>8} | {:>8} | {:>9} | {:>9} | {:>9} | {:>7} | {:>9} | {:>9} | {:>9} | {:>5}",
+        "Scenario (96 shards, top_k=10)",
+        "GETs/q",
+        "rerank/q",
+        "rrk_seg/q",
+        "sh_0_63/q",
+        "sh_64_95",
+        "post/q",
+        "p50",
+        "p95",
+        "recall@10",
+        "errs"
+    );
+    println!("{}", "-".repeat(144));
+    for (label, res, batches, show_physical_split) in [
+        (
+            "coord_96sh_no_shared_cutoff",
+            &no_cutoff_res,
+            &no_cutoff_batches,
+            true,
+        ),
+        (
+            "coord_64sh_routed_single_batch",
+            &coord_b1_res,
+            &coord_b1_batches,
+            false,
+        ),
+        (
+            "coord_96sh_GlobalApproxCutoff",
+            &coord_all_res,
+            &coord_all_batches,
+            true,
+        ),
+    ] {
+        let q = res.ok_count.max(1) as f64;
+        let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+        let (lt_str, ge_str) = if show_physical_split {
+            (
+                format!("{:.1}", batches.shard_lt_boundary_rerank_gets as f64 / q),
+                format!("{:.1}", batches.shard_ge_boundary_rerank_gets as f64 / q),
+            )
+        } else {
+            ("n/a".into(), "n/a".into())
+        };
+        println!(
+            "{:<32} | {:>8.1} | {:>8.1} | {:>9.1} | {:>9} | {:>9} | {:>7.1} | {:>7.2}ms | {:>7.2}ms | {:>9.3} | {:>5}",
+            label,
+            res.gets_per_query(),
+            res.telemetry.rerank_get_calls as f64 / q,
+            batches.rerank_range_segments as f64 / q,
+            lt_str,
+            ge_str,
+            res.telemetry.posting_get_calls as f64 / q,
+            res.latency.p50_ms,
+            res.latency.p95_ms,
+            res.mean_recall_at_10,
+            errs,
+        );
+        assert_eq!(res.ok_count, n_p2, "{label} ok_count");
+        assert_eq!(errs, 0, "{label} errors");
+    }
+
+    let cutoff_on_rerank_per_q = coord_all_res.telemetry.rerank_get_calls as f64 / n_p2 as f64;
+    let cutoff_off_rerank_per_q = no_cutoff_res.telemetry.rerank_get_calls as f64 / n_p2 as f64;
+    let cutoff_on_b2_per_q = coord_all_batches.shard_ge_boundary_rerank_gets as f64 / n_p2 as f64;
+    let cutoff_off_b2_per_q = no_cutoff_batches.shard_ge_boundary_rerank_gets as f64 / n_p2 as f64;
+
+    assert!(
+        cutoff_on_rerank_per_q < cutoff_off_rerank_per_q,
+        "expected GlobalApproxCutoff rerank GETs/q ({cutoff_on_rerank_per_q:.1}) < control without shared cutoff ({cutoff_off_rerank_per_q:.1})"
+    );
+    assert!(
+        cutoff_on_b2_per_q < cutoff_off_b2_per_q,
+        "expected GlobalApproxCutoff later-batch shard_64_95 rerank GETs/q ({cutoff_on_b2_per_q:.1}) < control ({cutoff_off_b2_per_q:.1})"
+    );
+    assert!(
+        coord_all_res.mean_recall_at_10 >= 0.85,
+        "multi-batch GlobalApproxCutoff recall@10 {:.3} fell below 0.85",
+        coord_all_res.mean_recall_at_10
+    );
+
+    println!(
+        "\ne2e_serving_filtered_and_multi_batch_profile completed in {:.2}s",
+        t_total.elapsed().as_secs_f64()
     );
 }
