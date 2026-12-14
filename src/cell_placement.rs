@@ -52,11 +52,25 @@ pub fn parse_cell_placements_json(bytes: &[u8]) -> Result<HashMap<String, CellPl
     Ok(out)
 }
 
+#[cfg(test)]
+pub(crate) type AfterOwnerCheckHook = std::sync::Arc<dyn Fn(&CellPlacementFence) + Send + Sync>;
+
 /// Thread-safe, hot-reloadable cell ownership and writer-epoch fence for this serving cell.
-#[derive(Debug)]
 pub struct CellPlacementFence {
     local_cell_id: String,
     placements: RwLock<HashMap<String, CellPlacementEntry>>,
+    #[cfg(test)]
+    after_owner_check_hook: RwLock<Option<AfterOwnerCheckHook>>,
+    #[cfg(test)]
+    read_lock_acquisitions: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for CellPlacementFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CellPlacementFence")
+            .field("local_cell_id", &self.local_cell_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CellPlacementFence {
@@ -71,6 +85,10 @@ impl CellPlacementFence {
         Ok(Self {
             local_cell_id,
             placements: RwLock::new(placements),
+            #[cfg(test)]
+            after_owner_check_hook: RwLock::new(None),
+            #[cfg(test)]
+            read_lock_acquisitions: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -94,13 +112,47 @@ impl CellPlacementFence {
     /// `Err(Error::Fenced)` whenever it belongs to another cell.
     pub fn resolve_write_fence(&self, tenant: &str) -> Result<Option<u64>> {
         let guard = self.placements.read();
+        #[cfg(test)]
+        self.read_lock_acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let Some(entry) = guard.get(tenant) else {
             return Ok(None);
         };
         if entry.cell_id != self.local_cell_id {
             return Err(Error::Fenced);
         }
+        #[cfg(test)]
+        if let Some(hook) = self.after_owner_check_hook.read().clone() {
+            hook(self);
+        }
         Ok(Some(entry.writer_fence_epoch))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_owner_check_hook(&self, hook: Option<AfterOwnerCheckHook>) {
+        *self.after_owner_check_hook.write() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_read_lock_acquisitions(&self) {
+        self.read_lock_acquisitions
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_lock_acquisitions(&self) -> usize {
+        self.read_lock_acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_reload_from_json(&self, bytes: &[u8]) -> Result<bool> {
+        let updated = parse_cell_placements_json(bytes)?;
+        let Some(mut guard) = self.placements.try_write() else {
+            return Ok(false);
+        };
+        *guard = updated;
+        Ok(true)
     }
 
     pub fn verify_write_owner(&self, tenant: &str, writer_epoch: Option<u64>) -> Result<()> {
@@ -251,5 +303,59 @@ mod tests {
                 assert!(parse_cell_placements_json(bad).is_err());
             }
         }
+    }
+
+    #[test]
+    fn resolve_write_fence_holds_single_lock_blocking_interleaved_reload() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let initial = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-a",
+                "placement_version": 1,
+                "writer_fence_epoch": 3
+            }
+        }"#;
+        let moved_to_cell_b = br#"{
+            "acme": {
+                "org_id": "acme",
+                "cell_id": "cell-b",
+                "placement_version": 2,
+                "writer_fence_epoch": 4
+            }
+        }"#;
+        let fence = CellPlacementFence::from_json("cell-a".into(), initial).unwrap();
+        let interleaved = Arc::new(AtomicBool::new(false));
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+
+        fence.set_after_owner_check_hook(Some(Arc::new({
+            let interleaved = interleaved.clone();
+            let hook_calls = hook_calls.clone();
+            move |f| {
+                hook_calls.fetch_add(1, Ordering::SeqCst);
+                if f.try_reload_from_json(b"{}").unwrap()
+                    || f.try_reload_from_json(moved_to_cell_b).unwrap()
+                {
+                    interleaved.store(true, Ordering::SeqCst);
+                }
+            }
+        })));
+
+        fence.reset_read_lock_acquisitions();
+        assert_eq!(fence.resolve_write_fence("acme").unwrap(), Some(3));
+        assert!(!interleaved.load(Ordering::SeqCst));
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fence.read_lock_acquisitions(), 1);
+
+        fence.set_after_owner_check_hook(None);
+        assert!(fence.try_reload_from_json(moved_to_cell_b).unwrap());
+        assert!(matches!(
+            fence.resolve_write_fence("acme"),
+            Err(Error::Fenced)
+        ));
     }
 }

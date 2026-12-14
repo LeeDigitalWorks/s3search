@@ -1692,9 +1692,67 @@ mod tests {
         assert_eq!(b_writer.writer.owner, "cf2__api");
         let b_epoch = b_writer.writer.epoch;
 
-        // Interleave concurrent placement reloads across engine_a acquisitions over many rounds:
-        // no race window between ownership check and generation lookup may fall through to
-        // unrestricted claim or succeed on cell-a.
+        // Part 1: Deterministic single-lock & single-acquisition proof across all 3 entrypoints.
+        // Attempting an unplaced reload `{}` directly between owner check and epoch lookup must
+        // be blocked because the read guard is held atomically across resolve_write_fence.
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let interleaved_reload = Arc::new(AtomicBool::new(false));
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            fence_a.set_after_owner_check_hook(Some(Arc::new({
+                let interleaved_reload = interleaved_reload.clone();
+                let hook_calls = hook_calls.clone();
+                move |f| {
+                    hook_calls.fetch_add(1, Ordering::SeqCst);
+                    if f.try_reload_from_json(b"{}").unwrap() {
+                        interleaved_reload.store(true, Ordering::SeqCst);
+                    }
+                }
+            })));
+
+            for step in 0..3 {
+                fence_a.reset_read_lock_acquisitions();
+                hook_calls.store(0, Ordering::SeqCst);
+                interleaved_reload.store(false, Ordering::SeqCst);
+                let res = match step {
+                    0 => engine_a
+                        .resolve_publication_writer(&principal, &id, "api", None)
+                        .await
+                        .map(|_| ()),
+                    1 => engine_a
+                        .claim_writer(&principal, &id, "api")
+                        .await
+                        .map(|_| ()),
+                    _ => engine_a
+                        .ensure_api_writer(&principal, &id, "api")
+                        .await
+                        .map(|_| ()),
+                };
+                assert!(
+                    matches!(res, Err(Error::Fenced)),
+                    "entrypoint {step} must fail closed with Error::Fenced, got {res:?}"
+                );
+                assert!(
+                    !interleaved_reload.load(Ordering::SeqCst),
+                    "entrypoint {step} must block interleaved reload while resolving write fence"
+                );
+                assert_eq!(
+                    hook_calls.load(Ordering::SeqCst),
+                    1,
+                    "entrypoint {step} must run after-owner hook once"
+                );
+                assert_eq!(
+                    fence_a.read_lock_acquisitions(),
+                    1,
+                    "entrypoint {step} must acquire placement read lock exactly once"
+                );
+            }
+            fence_a.set_after_owner_check_hook(None);
+        }
+
+        // Part 2: Multi-thread concurrent placement reloads with bounded synchronization waits.
+        let sync_timeout = std::time::Duration::from_secs(5);
         for round in 0..32 {
             fence_a.reload_from_json(v1_cell_a).unwrap();
             let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -1702,7 +1760,9 @@ mod tests {
                 let fence_a = fence_a.clone();
                 let barrier = barrier.clone();
                 async move {
-                    barrier.wait().await;
+                    tokio::time::timeout(sync_timeout, barrier.wait())
+                        .await
+                        .expect("reload_task barrier timed out");
                     fence_a.reload_from_json(v2_cell_b).unwrap();
                 }
             });
@@ -1712,7 +1772,9 @@ mod tests {
                 let id = id.clone();
                 let barrier = barrier.clone();
                 async move {
-                    barrier.wait().await;
+                    tokio::time::timeout(sync_timeout, barrier.wait())
+                        .await
+                        .expect("acquire_1 barrier timed out");
                     engine_a
                         .resolve_publication_writer(&principal, &id, "api", None)
                         .await
@@ -1725,7 +1787,9 @@ mod tests {
                 let id = id.clone();
                 let barrier = barrier.clone();
                 async move {
-                    barrier.wait().await;
+                    tokio::time::timeout(sync_timeout, barrier.wait())
+                        .await
+                        .expect("acquire_2 barrier timed out");
                     engine_a.claim_writer(&principal, &id, "api").await
                 }
             });
@@ -1735,15 +1799,31 @@ mod tests {
                 let id = id.clone();
                 let barrier = barrier.clone();
                 async move {
-                    barrier.wait().await;
+                    tokio::time::timeout(sync_timeout, barrier.wait())
+                        .await
+                        .expect("acquire_3 barrier timed out");
                     engine_a.ensure_api_writer(&principal, &id, "api").await
                 }
             });
-            reload_task.await.unwrap();
+            tokio::time::timeout(sync_timeout, reload_task)
+                .await
+                .expect("reload_task join timed out")
+                .unwrap();
             for res in [
-                acquire_1.await.unwrap(),
-                acquire_2.await.unwrap().map(|_| ()),
-                acquire_3.await.unwrap().map(|_| ()),
+                tokio::time::timeout(sync_timeout, acquire_1)
+                    .await
+                    .expect("acquire_1 join timed out")
+                    .unwrap(),
+                tokio::time::timeout(sync_timeout, acquire_2)
+                    .await
+                    .expect("acquire_2 join timed out")
+                    .unwrap()
+                    .map(|_| ()),
+                tokio::time::timeout(sync_timeout, acquire_3)
+                    .await
+                    .expect("acquire_3 join timed out")
+                    .unwrap()
+                    .map(|_| ()),
             ] {
                 assert!(
                     matches!(res, Err(Error::Fenced)),
