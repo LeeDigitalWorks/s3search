@@ -1133,9 +1133,809 @@ pub(super) struct FilteredPage {
 pub(super) struct CachedCandidateBatch(pub(super) Arc<dyn ProtectedCandidateBatch>);
 
 const RERANK_KEY_INDEX_MIN_DOCS: usize = 16;
+const MAX_DERIVED_FILTER_COLUMNS_PER_PAGE: usize = 16;
+const HIGH_CARDINALITY_MIN_ROWS: usize = 16;
+const MAX_DERIVED_DICT_STRINGS: usize = 1024;
 
 static EMPTY_METADATA: std::sync::LazyLock<BTreeMap<String, serde_json::Value>> =
     std::sync::LazyLock::new(BTreeMap::new);
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DerivedCellTag {
+    Missing = 0,
+    Null = 1,
+    BoolFalse = 2,
+    BoolTrue = 3,
+    String = 4,
+    Int64 = 5,
+    UInt64 = 6,
+    Float64 = 7,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DerivedNumber {
+    Int64(i64),
+    UInt64(u64),
+    Float64(f64),
+}
+
+impl DerivedNumber {
+    #[inline]
+    fn to_json_number(self) -> serde_json::Number {
+        match self {
+            Self::Int64(v) => serde_json::Number::from(v),
+            Self::UInt64(v) => serde_json::Number::from(v),
+            Self::Float64(v) => serde_json::Number::from_f64(v).expect("validated finite f64"),
+        }
+    }
+
+    #[inline]
+    fn cmp_derived(self, other: Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Int64(a), Self::Int64(b)) => a.cmp(&b),
+            (Self::UInt64(a), Self::UInt64(b)) => a.cmp(&b),
+            (Self::Int64(a), Self::UInt64(b)) => i128::from(a).cmp(&i128::from(b)),
+            (Self::UInt64(a), Self::Int64(b)) => i128::from(a).cmp(&i128::from(b)),
+            (Self::Float64(a), Self::Float64(b)) => a.partial_cmp(&b).expect("finite f64"),
+            _ => s3v_filter::compare_numbers(&self.to_json_number(), &other.to_json_number())
+                .expect("finite derived numbers"),
+        }
+    }
+
+    #[inline]
+    fn cmp_json_number(self, expected: &serde_json::Number) -> Option<std::cmp::Ordering> {
+        match self {
+            Self::Int64(a) if !expected.is_f64() => {
+                if let Some(b) = expected.as_i64() {
+                    Some(a.cmp(&b))
+                } else {
+                    expected.as_u64().map(|b| i128::from(a).cmp(&i128::from(b)))
+                }
+            }
+            Self::UInt64(a) if !expected.is_f64() => {
+                if let Some(b) = expected.as_u64() {
+                    Some(a.cmp(&b))
+                } else {
+                    expected.as_i64().map(|b| i128::from(a).cmp(&i128::from(b)))
+                }
+            }
+            Self::Float64(a) if expected.is_f64() => expected
+                .as_f64()
+                .filter(|b| b.is_finite())
+                .and_then(|b| a.partial_cmp(&b)),
+            _ => s3v_filter::compare_numbers(&self.to_json_number(), expected),
+        }
+    }
+
+    #[inline]
+    fn eq_exact_json_number(self, expected: &serde_json::Number) -> bool {
+        match self {
+            Self::Int64(a) => !expected.is_f64() && expected.as_i64() == Some(a),
+            Self::UInt64(a) => !expected.is_f64() && expected.as_u64() == Some(a),
+            Self::Float64(a) => expected.is_f64() && expected.as_f64() == Some(a),
+        }
+    }
+}
+
+enum ParsedTargetValue<'de> {
+    Null,
+    Bool(bool),
+    BorrowedStr(&'de str),
+    OwnedStr(String),
+    Int64(i64),
+    UInt64(u64),
+    Float64(f64),
+    Unsupported,
+}
+
+struct KeyMatchSeed<'a> {
+    target: &'a str,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeyMatchSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for KeyMatchSeed<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object field key")
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v == self.target)
+    }
+
+    #[inline]
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v == self.target)
+    }
+
+    #[inline]
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v == self.target)
+    }
+}
+
+struct TargetValueSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for TargetValueSeed {
+    type Value = ParsedTargetValue<'de>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for TargetValueSeed {
+    type Value = ParsedTargetValue<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON metadata value")
+    }
+
+    #[inline]
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(ParsedTargetValue::Null)
+    }
+
+    #[inline]
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(ParsedTargetValue::Bool(v))
+    }
+
+    #[inline]
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(ParsedTargetValue::Int64(v))
+    }
+
+    #[inline]
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if let Ok(i) = i64::try_from(v) {
+            Ok(ParsedTargetValue::Int64(i))
+        } else {
+            Ok(ParsedTargetValue::UInt64(v))
+        }
+    }
+
+    #[inline]
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if v.is_finite() {
+            Ok(ParsedTargetValue::Float64(v))
+        } else {
+            Err(serde::de::Error::custom("non-finite float metadata value"))
+        }
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(ParsedTargetValue::BorrowedStr(v))
+    }
+
+    #[inline]
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(ParsedTargetValue::OwnedStr(v.to_owned()))
+    }
+
+    #[inline]
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(ParsedTargetValue::OwnedStr(v))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ParsedTargetValue::Unsupported)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(ParsedTargetValue::Unsupported)
+    }
+}
+
+struct SingleFieldMapVisitor<'a> {
+    target: &'a str,
+}
+
+impl<'de> serde::de::Visitor<'de> for SingleFieldMapVisitor<'_> {
+    type Value = Option<ParsedTargetValue<'de>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON metadata object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut found = None;
+        while let Some(is_target) = map.next_key_seed(KeyMatchSeed {
+            target: self.target,
+        })? {
+            if is_target {
+                found = Some(map.next_value_seed(TargetValueSeed)?);
+            } else {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn parse_single_field_from_json<'de>(
+    span: &'de [u8],
+    field: &str,
+) -> crate::Result<Option<ParsedTargetValue<'de>>> {
+    if span.is_empty() {
+        return Ok(None);
+    }
+    let mut de = serde_json::Deserializer::from_slice(span);
+    let found =
+        serde::Deserializer::deserialize_map(&mut de, SingleFieldMapVisitor { target: field })
+            .map_err(|_| crate::QueryError::Corrupt("corrupt cached rerank metadata".into()))?;
+    de.end()
+        .map_err(|_| crate::QueryError::Corrupt("corrupt cached rerank metadata".into()))?;
+    Ok(found)
+}
+
+struct DerivedColumn {
+    tags: Box<[DerivedCellTag]>,
+    all_missing: bool,
+    has_null: bool,
+    has_bool_false: bool,
+    has_bool_true: bool,
+    has_string: bool,
+    has_missing: bool,
+    has_present: bool,
+    dict_values: Box<[Box<str>]>,
+    string_ids: Box<[u16]>,
+    num_bits: Box<[u64]>,
+    num_min: Option<DerivedNumber>,
+    num_max: Option<DerivedNumber>,
+    all_numeric: bool,
+    reserved_bytes: usize,
+}
+
+impl DerivedColumn {
+    #[inline]
+    fn number_at(&self, row: usize) -> Option<DerivedNumber> {
+        if self.all_missing || self.num_bits.is_empty() {
+            return None;
+        }
+        match self.tags[row] {
+            DerivedCellTag::Int64 => Some(DerivedNumber::Int64(self.num_bits[row] as i64)),
+            DerivedCellTag::UInt64 => Some(DerivedNumber::UInt64(self.num_bits[row])),
+            DerivedCellTag::Float64 => {
+                Some(DerivedNumber::Float64(f64::from_bits(self.num_bits[row])))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn all_only_null(&self) -> bool {
+        self.has_null
+            && !self.has_missing
+            && !self.has_bool_false
+            && !self.has_bool_true
+            && !self.has_string
+            && self.num_min.is_none()
+    }
+
+    #[inline]
+    fn all_only_bool(&self, expected: bool) -> bool {
+        let (want, other) = if expected {
+            (self.has_bool_true, self.has_bool_false)
+        } else {
+            (self.has_bool_false, self.has_bool_true)
+        };
+        want && !other
+            && !self.has_missing
+            && !self.has_null
+            && !self.has_string
+            && self.num_min.is_none()
+    }
+
+    #[inline]
+    fn all_only_string(&self) -> bool {
+        self.has_string
+            && !self.has_missing
+            && !self.has_null
+            && !self.has_bool_false
+            && !self.has_bool_true
+            && self.num_min.is_none()
+    }
+
+    #[inline]
+    fn page_summary_eval_eq(&self, value: &serde_json::Value) -> Option<bool> {
+        match value {
+            serde_json::Value::Null => {
+                if !self.has_null {
+                    Some(false)
+                } else if self.all_only_null() {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            serde_json::Value::Bool(b) => {
+                let has = if *b {
+                    self.has_bool_true
+                } else {
+                    self.has_bool_false
+                };
+                if !has {
+                    Some(false)
+                } else if self.all_only_bool(*b) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            serde_json::Value::String(s) => {
+                if !self.has_string {
+                    Some(false)
+                } else if self.dict_values.len() == 1 {
+                    if self.dict_values[0].as_ref() != s.as_str() {
+                        Some(false)
+                    } else if self.all_only_string() {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            serde_json::Value::Number(n) => {
+                let (Some(min), Some(max)) = (self.num_min, self.num_max) else {
+                    return Some(false);
+                };
+                if min.cmp_json_number(n) == Some(std::cmp::Ordering::Greater)
+                    || max.cmp_json_number(n) == Some(std::cmp::Ordering::Less)
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => Some(false),
+        }
+    }
+
+    #[inline]
+    fn page_summary_eval_numeric_eq(&self, value: &serde_json::Number) -> Option<bool> {
+        let (Some(min), Some(max)) = (self.num_min, self.num_max) else {
+            return Some(false);
+        };
+        if min.cmp_json_number(value) == Some(std::cmp::Ordering::Greater)
+            || max.cmp_json_number(value) == Some(std::cmp::Ordering::Less)
+        {
+            Some(false)
+        } else if self.all_numeric
+            && min.cmp_json_number(value) == Some(std::cmp::Ordering::Equal)
+            && max.cmp_json_number(value) == Some(std::cmp::Ordering::Equal)
+        {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn page_summary_eval(&self, filter: &s3v_filter::Filter) -> Option<bool> {
+        match filter {
+            s3v_filter::Filter::Eq { value, .. } => self.page_summary_eval_eq(value),
+            s3v_filter::Filter::Ne { value, .. } => self.page_summary_eval_eq(value).map(|m| !m),
+            s3v_filter::Filter::NumericEq { value, .. } => self.page_summary_eval_numeric_eq(value),
+            s3v_filter::Filter::NumericNe { value, .. } => {
+                self.page_summary_eval_numeric_eq(value).map(|m| !m)
+            }
+            s3v_filter::Filter::Gt { value, .. } => {
+                let (Some(min), Some(max)) = (self.num_min, self.num_max) else {
+                    return Some(false);
+                };
+                match max.cmp_json_number(value) {
+                    None | Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => {
+                        Some(false)
+                    }
+                    Some(std::cmp::Ordering::Greater) => {
+                        if self.all_numeric
+                            && min.cmp_json_number(value) == Some(std::cmp::Ordering::Greater)
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            s3v_filter::Filter::Gte { value, .. } => {
+                let (Some(min), Some(max)) = (self.num_min, self.num_max) else {
+                    return Some(false);
+                };
+                match max.cmp_json_number(value) {
+                    None | Some(std::cmp::Ordering::Less) => Some(false),
+                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => {
+                        if self.all_numeric
+                            && matches!(
+                                min.cmp_json_number(value),
+                                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                            )
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            s3v_filter::Filter::Lt { value, .. } => {
+                let (Some(min), Some(max)) = (self.num_min, self.num_max) else {
+                    return Some(false);
+                };
+                match min.cmp_json_number(value) {
+                    None | Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => {
+                        Some(false)
+                    }
+                    Some(std::cmp::Ordering::Less) => {
+                        if self.all_numeric
+                            && max.cmp_json_number(value) == Some(std::cmp::Ordering::Less)
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            s3v_filter::Filter::Lte { value, .. } => {
+                let (Some(min), Some(max)) = (self.num_min, self.num_max) else {
+                    return Some(false);
+                };
+                match min.cmp_json_number(value) {
+                    None | Some(std::cmp::Ordering::Greater) => Some(false),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => {
+                        if self.all_numeric
+                            && matches!(
+                                max.cmp_json_number(value),
+                                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                            )
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            s3v_filter::Filter::In { .. } => {
+                if !self.has_present {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            s3v_filter::Filter::Nin { .. } => {
+                if !self.has_present {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            s3v_filter::Filter::Exists { exists, .. } => {
+                if *exists {
+                    if !self.has_present {
+                        Some(false)
+                    } else if !self.has_missing {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                } else if !self.has_missing {
+                    Some(false)
+                } else if !self.has_present {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            s3v_filter::Filter::And { .. } | s3v_filter::Filter::Or { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn eval_eq_row(&self, row: usize, value: &serde_json::Value) -> bool {
+        if self.all_missing {
+            return false;
+        }
+        match self.tags[row] {
+            DerivedCellTag::Missing => false,
+            DerivedCellTag::Null => value.is_null(),
+            DerivedCellTag::BoolFalse => value.as_bool() == Some(false),
+            DerivedCellTag::BoolTrue => value.as_bool() == Some(true),
+            DerivedCellTag::String => value
+                .as_str()
+                .is_some_and(|s| self.dict_values[self.string_ids[row] as usize].as_ref() == s),
+            DerivedCellTag::Int64 => {
+                DerivedNumber::Int64(self.num_bits[row] as i64).eq_exact_value(value)
+            }
+            DerivedCellTag::UInt64 => {
+                DerivedNumber::UInt64(self.num_bits[row]).eq_exact_value(value)
+            }
+            DerivedCellTag::Float64 => {
+                DerivedNumber::Float64(f64::from_bits(self.num_bits[row])).eq_exact_value(value)
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_in_row(&self, row: usize, values: &[serde_json::Value]) -> bool {
+        if self.all_missing {
+            return false;
+        }
+        match self.tags[row] {
+            DerivedCellTag::Missing => false,
+            DerivedCellTag::Null => values.iter().any(serde_json::Value::is_null),
+            DerivedCellTag::BoolFalse => values.iter().any(|v| v.as_bool() == Some(false)),
+            DerivedCellTag::BoolTrue => values.iter().any(|v| v.as_bool() == Some(true)),
+            DerivedCellTag::String => {
+                let actual = self.dict_values[self.string_ids[row] as usize].as_ref();
+                values.iter().any(|v| v.as_str() == Some(actual))
+            }
+            DerivedCellTag::Int64 => {
+                let actual = DerivedNumber::Int64(self.num_bits[row] as i64);
+                values.iter().any(|v| {
+                    v.as_number().is_some_and(|n| {
+                        actual.cmp_json_number(n) == Some(std::cmp::Ordering::Equal)
+                    })
+                })
+            }
+            DerivedCellTag::UInt64 => {
+                let actual = DerivedNumber::UInt64(self.num_bits[row]);
+                values.iter().any(|v| {
+                    v.as_number().is_some_and(|n| {
+                        actual.cmp_json_number(n) == Some(std::cmp::Ordering::Equal)
+                    })
+                })
+            }
+            DerivedCellTag::Float64 => {
+                let actual = DerivedNumber::Float64(f64::from_bits(self.num_bits[row]));
+                values.iter().any(|v| {
+                    v.as_number().is_some_and(|n| {
+                        actual.cmp_json_number(n) == Some(std::cmp::Ordering::Equal)
+                    })
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_at(&self, row: usize, filter: &s3v_filter::Filter) -> bool {
+        if let Some(summary) = self.page_summary_eval(filter) {
+            return summary;
+        }
+        match filter {
+            s3v_filter::Filter::Eq { value, .. } => self.eval_eq_row(row, value),
+            s3v_filter::Filter::Ne { value, .. } => !self.eval_eq_row(row, value),
+            s3v_filter::Filter::NumericEq { value, .. } => self
+                .number_at(row)
+                .is_some_and(|num| num.cmp_json_number(value) == Some(std::cmp::Ordering::Equal)),
+            s3v_filter::Filter::NumericNe { value, .. } => !self
+                .number_at(row)
+                .is_some_and(|num| num.cmp_json_number(value) == Some(std::cmp::Ordering::Equal)),
+            s3v_filter::Filter::Gt { value, .. } => {
+                self.number_at(row)
+                    .and_then(|num| num.cmp_json_number(value))
+                    == Some(std::cmp::Ordering::Greater)
+            }
+            s3v_filter::Filter::Gte { value, .. } => matches!(
+                self.number_at(row)
+                    .and_then(|num| num.cmp_json_number(value)),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            ),
+            s3v_filter::Filter::Lt { value, .. } => {
+                self.number_at(row)
+                    .and_then(|num| num.cmp_json_number(value))
+                    == Some(std::cmp::Ordering::Less)
+            }
+            s3v_filter::Filter::Lte { value, .. } => matches!(
+                self.number_at(row)
+                    .and_then(|num| num.cmp_json_number(value)),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            ),
+            s3v_filter::Filter::In { values, .. } => self.eval_in_row(row, values),
+            s3v_filter::Filter::Nin { values, .. } => !self.eval_in_row(row, values),
+            s3v_filter::Filter::Exists { exists, .. } => {
+                let is_present = !self.all_missing && self.tags[row] != DerivedCellTag::Missing;
+                is_present == *exists
+            }
+            s3v_filter::Filter::And { .. } | s3v_filter::Filter::Or { .. } => {
+                unreachable!("compound filter handled at outer level")
+            }
+        }
+    }
+
+    fn resident_bytes(&self, field_name: &str) -> usize {
+        let dict_bytes: usize = self
+            .dict_values
+            .iter()
+            .map(|s| std::mem::size_of::<Box<str>>().saturating_add(s.len()))
+            .sum();
+        std::mem::size_of::<DerivedColumnEntry>()
+            .saturating_add(std::mem::size_of::<Box<str>>())
+            .saturating_add(field_name.len())
+            .saturating_add(
+                self.tags
+                    .len()
+                    .saturating_mul(std::mem::size_of::<DerivedCellTag>()),
+            )
+            .saturating_add(
+                self.string_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.num_bits
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(dict_bytes)
+    }
+}
+
+impl DerivedNumber {
+    #[inline]
+    fn eq_exact_value(self, value: &serde_json::Value) -> bool {
+        value
+            .as_number()
+            .is_some_and(|n| self.eq_exact_json_number(n))
+    }
+}
+
+enum DerivedColumnEntry {
+    Column(DerivedColumn),
+    FallbackJson,
+    PoolDenied { needed_bytes: usize },
+}
+
+struct DerivedFilterCache {
+    byte_pool: Option<Arc<SharedSnapshotBytePool>>,
+    bytes_counter: Option<Arc<AtomicUsize>>,
+    build_lock: ParkingMutex<()>,
+    slots: RwLock<Vec<(Box<str>, DerivedColumnEntry)>>,
+    total_reserved_bytes: AtomicUsize,
+}
+
+impl DerivedFilterCache {
+    fn new(
+        byte_pool: Option<Arc<SharedSnapshotBytePool>>,
+        bytes_counter: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        Self {
+            byte_pool,
+            bytes_counter,
+            build_lock: ParkingMutex::new(()),
+            slots: RwLock::new(Vec::new()),
+            total_reserved_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn release_all_reserved(&self) {
+        let freed = self.total_reserved_bytes.swap(0, SeqCst);
+        if freed > 0 {
+            if let Some(counter) = &self.bytes_counter {
+                counter.fetch_sub(freed, Release);
+            }
+            if let Some(pool) = &self.byte_pool {
+                pool.release(freed);
+            }
+        }
+    }
+}
+
+impl Drop for DerivedFilterCache {
+    fn drop(&mut self) {
+        self.release_all_reserved();
+    }
+}
+
+enum BuiltDerivedColumn {
+    Column(DerivedColumn),
+    FallbackJson,
+}
+
+fn filter_leaf_field(filter: &s3v_filter::Filter) -> Option<&str> {
+    match filter {
+        s3v_filter::Filter::Eq { field, .. }
+        | s3v_filter::Filter::NumericEq { field, .. }
+        | s3v_filter::Filter::Ne { field, .. }
+        | s3v_filter::Filter::NumericNe { field, .. }
+        | s3v_filter::Filter::Gt { field, .. }
+        | s3v_filter::Filter::Gte { field, .. }
+        | s3v_filter::Filter::Lt { field, .. }
+        | s3v_filter::Filter::Lte { field, .. }
+        | s3v_filter::Filter::In { field, .. }
+        | s3v_filter::Filter::Nin { field, .. }
+        | s3v_filter::Filter::Exists { field, .. } => Some(field.as_str()),
+        s3v_filter::Filter::And { .. } | s3v_filter::Filter::Or { .. } => None,
+    }
+}
+
+fn filter_leaf_requires_json_fallback(filter: &s3v_filter::Filter) -> bool {
+    match filter {
+        s3v_filter::Filter::Eq { value, .. } | s3v_filter::Filter::Ne { value, .. } => {
+            matches!(
+                value,
+                serde_json::Value::Array(_) | serde_json::Value::Object(_)
+            )
+        }
+        s3v_filter::Filter::In { values, .. } | s3v_filter::Filter::Nin { values, .. } => {
+            values.iter().any(|v| {
+                matches!(
+                    v,
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                )
+            })
+        }
+        _ => false,
+    }
+}
 
 #[inline]
 fn slab_range(ends: &[u32], row: usize) -> std::ops::Range<usize> {
@@ -1218,6 +2018,7 @@ pub(super) struct CachedRerankPage {
     inv_norms: Option<Box<[f64]>>,
     prevalidated: bool,
     pub(super) key_index: Option<RerankKeyIndex>,
+    derived_columns: std::sync::OnceLock<Box<DerivedFilterCache>>,
 }
 
 impl CachedRerankPage {
@@ -1245,6 +2046,7 @@ impl CachedRerankPage {
                 inv_norms,
                 prevalidated,
                 key_index: None,
+                derived_columns: std::sync::OnceLock::new(),
             };
         }
 
@@ -1353,6 +2155,7 @@ impl CachedRerankPage {
             inv_norms: compute_inv_norms.then(|| inv_norms.into_boxed_slice()),
             prevalidated,
             key_index,
+            derived_columns: std::sync::OnceLock::new(),
         }
     }
 
@@ -1377,7 +2180,6 @@ impl CachedRerankPage {
         Self::from_docs(records.into_values(), Some(metric), true)
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.len
@@ -1479,7 +2281,233 @@ impl CachedRerankPage {
         self.inv_norms.as_deref().map(|norms| norms[row])
     }
 
-    pub(super) fn matches_filter_at(
+    pub(super) fn attach_derived_pool(
+        &mut self,
+        pool: Arc<SharedSnapshotBytePool>,
+        bytes_counter: Option<Arc<AtomicUsize>>,
+    ) {
+        let _ = self
+            .derived_columns
+            .set(Box::new(DerivedFilterCache::new(Some(pool), bytes_counter)));
+    }
+
+    #[inline]
+    fn derived_cache(&self) -> &DerivedFilterCache {
+        self.derived_columns
+            .get_or_init(|| Box::new(DerivedFilterCache::new(None, None)))
+    }
+
+    pub(super) fn derived_reserved_bytes(&self) -> usize {
+        self.derived_columns
+            .get()
+            .map_or(0, |cache| cache.total_reserved_bytes.load(Acquire))
+    }
+
+    pub(super) fn is_derived_column_fallback(&self, field: &str) -> Option<bool> {
+        let cache = self.derived_columns.get()?;
+        let guard = cache.slots.read();
+        guard
+            .iter()
+            .find(|(name, _)| name.as_ref() == field)
+            .map(|(_, entry)| matches!(entry, DerivedColumnEntry::FallbackJson))
+    }
+
+    fn build_derived_column(&self, field: &str) -> crate::Result<BuiltDerivedColumn> {
+        let len = self.len;
+        let mut tags = vec![DerivedCellTag::Missing; len];
+        let mut dict_values: Vec<Box<str>> = Vec::new();
+        let mut dict_map: HashMap<String, u16, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut string_ids: Vec<u16> = Vec::new();
+        let mut num_bits: Vec<u64> = Vec::new();
+        let mut num_min: Option<DerivedNumber> = None;
+        let mut num_max: Option<DerivedNumber> = None;
+        let mut has_null = false;
+        let mut has_bool_false = false;
+        let mut has_bool_true = false;
+        let mut has_string = false;
+        let mut has_missing = false;
+        let mut has_present = false;
+        let mut numeric_count = 0usize;
+
+        for row in 0..len {
+            let span = self.metadata_bytes_at(row);
+            let parsed = parse_single_field_from_json(span, field)?;
+            match parsed {
+                None => {
+                    has_missing = true;
+                }
+                Some(ParsedTargetValue::Null) => {
+                    has_present = true;
+                    has_null = true;
+                    tags[row] = DerivedCellTag::Null;
+                }
+                Some(ParsedTargetValue::Bool(false)) => {
+                    has_present = true;
+                    has_bool_false = true;
+                    tags[row] = DerivedCellTag::BoolFalse;
+                }
+                Some(ParsedTargetValue::Bool(true)) => {
+                    has_present = true;
+                    has_bool_true = true;
+                    tags[row] = DerivedCellTag::BoolTrue;
+                }
+                Some(ParsedTargetValue::BorrowedStr(s)) => {
+                    has_present = true;
+                    has_string = true;
+                    let id = if let Some(&existing) = dict_map.get(s) {
+                        existing
+                    } else {
+                        let next_count = dict_values.len() + 1;
+                        if next_count > MAX_DERIVED_DICT_STRINGS
+                            || (len >= HIGH_CARDINALITY_MIN_ROWS && next_count > len / 2)
+                        {
+                            return Ok(BuiltDerivedColumn::FallbackJson);
+                        }
+                        let id = dict_values.len() as u16;
+                        dict_values.push(s.into());
+                        dict_map.insert(s.to_owned(), id);
+                        id
+                    };
+                    if string_ids.is_empty() {
+                        string_ids.resize(len, 0);
+                    }
+                    tags[row] = DerivedCellTag::String;
+                    string_ids[row] = id;
+                }
+                Some(ParsedTargetValue::OwnedStr(s)) => {
+                    has_present = true;
+                    has_string = true;
+                    let id = if let Some(&existing) = dict_map.get(s.as_str()) {
+                        existing
+                    } else {
+                        let next_count = dict_values.len() + 1;
+                        if next_count > MAX_DERIVED_DICT_STRINGS
+                            || (len >= HIGH_CARDINALITY_MIN_ROWS && next_count > len / 2)
+                        {
+                            return Ok(BuiltDerivedColumn::FallbackJson);
+                        }
+                        let id = dict_values.len() as u16;
+                        dict_values.push(s.as_str().into());
+                        dict_map.insert(s, id);
+                        id
+                    };
+                    if string_ids.is_empty() {
+                        string_ids.resize(len, 0);
+                    }
+                    tags[row] = DerivedCellTag::String;
+                    string_ids[row] = id;
+                }
+                Some(ParsedTargetValue::Int64(v)) => {
+                    has_present = true;
+                    numeric_count += 1;
+                    if num_bits.is_empty() {
+                        num_bits.resize(len, 0);
+                    }
+                    tags[row] = DerivedCellTag::Int64;
+                    num_bits[row] = v as u64;
+                    let num = DerivedNumber::Int64(v);
+                    num_min = Some(match num_min {
+                        None => num,
+                        Some(cur) if num.cmp_derived(cur) == std::cmp::Ordering::Less => num,
+                        Some(cur) => cur,
+                    });
+                    num_max = Some(match num_max {
+                        None => num,
+                        Some(cur) if num.cmp_derived(cur) == std::cmp::Ordering::Greater => num,
+                        Some(cur) => cur,
+                    });
+                }
+                Some(ParsedTargetValue::UInt64(v)) => {
+                    has_present = true;
+                    numeric_count += 1;
+                    if num_bits.is_empty() {
+                        num_bits.resize(len, 0);
+                    }
+                    tags[row] = DerivedCellTag::UInt64;
+                    num_bits[row] = v;
+                    let num = DerivedNumber::UInt64(v);
+                    num_min = Some(match num_min {
+                        None => num,
+                        Some(cur) if num.cmp_derived(cur) == std::cmp::Ordering::Less => num,
+                        Some(cur) => cur,
+                    });
+                    num_max = Some(match num_max {
+                        None => num,
+                        Some(cur) if num.cmp_derived(cur) == std::cmp::Ordering::Greater => num,
+                        Some(cur) => cur,
+                    });
+                }
+                Some(ParsedTargetValue::Float64(v)) => {
+                    has_present = true;
+                    numeric_count += 1;
+                    if num_bits.is_empty() {
+                        num_bits.resize(len, 0);
+                    }
+                    tags[row] = DerivedCellTag::Float64;
+                    num_bits[row] = v.to_bits();
+                    let num = DerivedNumber::Float64(v);
+                    num_min = Some(match num_min {
+                        None => num,
+                        Some(cur) if num.cmp_derived(cur) == std::cmp::Ordering::Less => num,
+                        Some(cur) => cur,
+                    });
+                    num_max = Some(match num_max {
+                        None => num,
+                        Some(cur) if num.cmp_derived(cur) == std::cmp::Ordering::Greater => num,
+                        Some(cur) => cur,
+                    });
+                }
+                Some(ParsedTargetValue::Unsupported) => {
+                    return Ok(BuiltDerivedColumn::FallbackJson);
+                }
+            }
+        }
+
+        if dict_values.len() > 1 {
+            let mut order: Vec<usize> = (0..dict_values.len()).collect();
+            order.sort_unstable_by(|&a, &b| dict_values[a].cmp(&dict_values[b]));
+            let mut remap = vec![0_u16; dict_values.len()];
+            let mut sorted_dict = Vec::with_capacity(dict_values.len());
+            for (new_id, &old_idx) in order.iter().enumerate() {
+                remap[old_idx] = new_id as u16;
+                sorted_dict.push(std::mem::take(&mut dict_values[old_idx]));
+            }
+            dict_values = sorted_dict;
+            for (row, id) in string_ids.iter_mut().enumerate() {
+                if tags[row] == DerivedCellTag::String {
+                    *id = remap[*id as usize];
+                }
+            }
+        }
+
+        let all_missing = !has_present;
+        let stored_tags = if all_missing {
+            Box::default()
+        } else {
+            tags.into_boxed_slice()
+        };
+
+        Ok(BuiltDerivedColumn::Column(DerivedColumn {
+            tags: stored_tags,
+            all_missing,
+            has_null,
+            has_bool_false,
+            has_bool_true,
+            has_string,
+            has_missing,
+            has_present,
+            dict_values: dict_values.into_boxed_slice(),
+            string_ids: string_ids.into_boxed_slice(),
+            num_bits: num_bits.into_boxed_slice(),
+            num_min,
+            num_max,
+            all_numeric: len > 0 && numeric_count == len,
+            reserved_bytes: 0,
+        }))
+    }
+
+    fn matches_filter_json_at(
         &self,
         row: usize,
         filter: &s3v_filter::Filter,
@@ -1491,6 +2519,190 @@ impl CachedRerankPage {
         let metadata: BTreeMap<String, serde_json::Value> = serde_json::from_slice(span)
             .map_err(|_| crate::QueryError::Corrupt("corrupt cached rerank metadata".into()))?;
         Ok(crate::matches(filter, &metadata))
+    }
+
+    fn eval_derived_leaf_at(
+        &self,
+        row: usize,
+        field: &str,
+        filter: &s3v_filter::Filter,
+    ) -> crate::Result<bool> {
+        if filter_leaf_requires_json_fallback(filter) {
+            return self.matches_filter_json_at(row, filter);
+        }
+        let cache = self.derived_cache();
+        let mut retry_needed_bytes = None;
+        {
+            let slots = cache.slots.read();
+            if let Some((_, entry)) = slots.iter().find(|(name, _)| name.as_ref() == field) {
+                match entry {
+                    DerivedColumnEntry::Column(col) => return Ok(col.eval_at(row, filter)),
+                    DerivedColumnEntry::FallbackJson => {
+                        drop(slots);
+                        return self.matches_filter_json_at(row, filter);
+                    }
+                    DerivedColumnEntry::PoolDenied { needed_bytes } => {
+                        let has_room = cache
+                            .byte_pool
+                            .as_ref()
+                            .is_none_or(|pool| pool.has_room(*needed_bytes));
+                        if !has_room {
+                            drop(slots);
+                            return self.matches_filter_json_at(row, filter);
+                        }
+                        retry_needed_bytes = Some(*needed_bytes);
+                    }
+                }
+            }
+            if retry_needed_bytes.is_none() && slots.len() >= MAX_DERIVED_FILTER_COLUMNS_PER_PAGE {
+                drop(slots);
+                return self.matches_filter_json_at(row, filter);
+            }
+        }
+
+        let _build_guard = cache.build_lock.lock();
+        {
+            let slots = cache.slots.read();
+            if let Some((_, entry)) = slots.iter().find(|(name, _)| name.as_ref() == field) {
+                match entry {
+                    DerivedColumnEntry::Column(col) => return Ok(col.eval_at(row, filter)),
+                    DerivedColumnEntry::FallbackJson => {
+                        drop(slots);
+                        drop(_build_guard);
+                        return self.matches_filter_json_at(row, filter);
+                    }
+                    DerivedColumnEntry::PoolDenied { needed_bytes } => {
+                        let has_room = cache
+                            .byte_pool
+                            .as_ref()
+                            .is_none_or(|pool| pool.has_room(*needed_bytes));
+                        if !has_room {
+                            drop(slots);
+                            drop(_build_guard);
+                            return self.matches_filter_json_at(row, filter);
+                        }
+                    }
+                }
+            } else if slots.len() >= MAX_DERIVED_FILTER_COLUMNS_PER_PAGE {
+                drop(slots);
+                drop(_build_guard);
+                return self.matches_filter_json_at(row, filter);
+            }
+        }
+
+        let built = self.build_derived_column(field)?;
+        let entry = match built {
+            BuiltDerivedColumn::FallbackJson => DerivedColumnEntry::FallbackJson,
+            BuiltDerivedColumn::Column(mut col) => {
+                let charge = col.resident_bytes(field);
+                if let Some(pool) = &cache.byte_pool {
+                    if !pool.try_reserve(charge) {
+                        let mut slots = cache.slots.write();
+                        if let Some((_, slot)) =
+                            slots.iter_mut().find(|(name, _)| name.as_ref() == field)
+                        {
+                            *slot = DerivedColumnEntry::PoolDenied {
+                                needed_bytes: charge,
+                            };
+                        } else if slots.len() < MAX_DERIVED_FILTER_COLUMNS_PER_PAGE {
+                            slots.push((
+                                field.into(),
+                                DerivedColumnEntry::PoolDenied {
+                                    needed_bytes: charge,
+                                },
+                            ));
+                        }
+                        drop(slots);
+                        drop(_build_guard);
+                        return self.matches_filter_json_at(row, filter);
+                    }
+                    col.reserved_bytes = charge;
+                    cache.total_reserved_bytes.fetch_add(charge, Release);
+                    if let Some(counter) = &cache.bytes_counter {
+                        counter.fetch_add(charge, Release);
+                    }
+                }
+                DerivedColumnEntry::Column(col)
+            }
+        };
+
+        let result = match &entry {
+            DerivedColumnEntry::Column(col) => Some(col.eval_at(row, filter)),
+            DerivedColumnEntry::FallbackJson | DerivedColumnEntry::PoolDenied { .. } => None,
+        };
+        {
+            let mut slots = cache.slots.write();
+            if let Some((_, existing)) = slots.iter_mut().find(|(name, _)| name.as_ref() == field) {
+                *existing = entry;
+            } else {
+                slots.push((field.into(), entry));
+            }
+        }
+        drop(_build_guard);
+        match result {
+            Some(matched) => Ok(matched),
+            None => self.matches_filter_json_at(row, filter),
+        }
+    }
+
+    fn matches_filter_derived_at(
+        &self,
+        row: usize,
+        filter: &s3v_filter::Filter,
+    ) -> crate::Result<bool> {
+        if self.metadata_ends.is_empty() {
+            return Ok(crate::matches(filter, &EMPTY_METADATA));
+        }
+        match filter {
+            s3v_filter::Filter::And { filters } => {
+                if filters.is_empty() {
+                    return self.matches_filter_json_at(row, filter);
+                }
+                for sub in filters {
+                    if !self.matches_filter_derived_at(row, sub)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            s3v_filter::Filter::Or { filters } => {
+                if filters.is_empty() {
+                    return self.matches_filter_json_at(row, filter);
+                }
+                for sub in filters {
+                    if self.matches_filter_derived_at(row, sub)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => {
+                let field = filter_leaf_field(filter).expect("non-compound filter has field");
+                self.eval_derived_leaf_at(row, field, filter)
+            }
+        }
+    }
+
+    pub(super) fn matches_filter_at_with_derived(
+        &self,
+        row: usize,
+        filter: &s3v_filter::Filter,
+        use_derived: bool,
+    ) -> crate::Result<bool> {
+        if use_derived {
+            self.matches_filter_derived_at(row, filter)
+        } else {
+            self.matches_filter_json_at(row, filter)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn matches_filter_at(
+        &self,
+        row: usize,
+        filter: &s3v_filter::Filter,
+    ) -> crate::Result<bool> {
+        self.matches_filter_json_at(row, filter)
     }
 
     pub(super) fn materialize_document_at(
@@ -1567,6 +2779,10 @@ impl CachedRerankPage {
 
     #[cfg(test)]
     pub(super) fn corrupt_metadata_json_for_test(&mut self, bytes: &[u8]) {
+        if let Some(cache) = self.derived_columns.get() {
+            cache.slots.write().clear();
+            cache.release_all_reserved();
+        }
         self.metadata_json = bytes.to_vec().into_boxed_slice();
         let end = u32::try_from(bytes.len()).expect("corrupt test bytes fit u32");
         self.metadata_ends = vec![end; self.len].into_boxed_slice();

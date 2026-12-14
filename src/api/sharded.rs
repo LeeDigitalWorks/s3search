@@ -229,7 +229,6 @@ fn progressive_expansion_wave_sizes(total_remaining: usize, initial_probed: usiz
 }
 
 const FILTERED_HIGH_SATURATION_THRESHOLD: f64 = 0.75;
-const FILTERED_SATURATED_OVERLAP_RATIO: f64 = 0.05;
 const FILTERED_SPARSE_SEPARATION_RATIO: f64 = 0.45;
 
 #[inline]
@@ -278,7 +277,7 @@ fn should_expand_filtered_wave(
     };
     let relative_gap = (next_dist - kth_dist) / scale;
     if saturation >= FILTERED_HIGH_SATURATION_THRESHOLD {
-        return kth_improved && relative_gap <= FILTERED_SATURATED_OVERLAP_RATIO;
+        return kth_improved && next_dist < kth_dist - eps;
     }
     let expansion_improved = prev_kth_dist.is_some() && kth_improved && round_raw_hits > 0;
     relative_gap <= FILTERED_SPARSE_SEPARATION_RATIO || expansion_improved
@@ -3561,8 +3560,20 @@ mod tests {
                 round_raw_hits: 72,
                 prev_kth_dist: None,
                 curr_kth_dist: Some(0.50),
-                next_shard_dist: Some(0.52),
+                next_shard_dist: Some(0.45),
                 expected: true,
+            },
+            ExpandCase {
+                name: "broad_100pct_near_centroid_stops",
+                merged_len: 10,
+                top_k: 10,
+                has_remaining: true,
+                round_probed: 8,
+                round_raw_hits: 80,
+                prev_kth_dist: None,
+                curr_kth_dist: Some(0.50),
+                next_shard_dist: Some(0.50),
+                expected: false,
             },
             ExpandCase {
                 name: "sparse_scattered_1pct_expands",

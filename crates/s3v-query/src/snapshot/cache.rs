@@ -1829,6 +1829,212 @@ impl SnapshotCache {
             })
             .await
     }
+
+    /// Configure the process-wide default for lazy in-RAM derived filter columns on
+    /// `CachedRerankPage` when no `with_derived_filter_columns` task-local is active.
+    pub fn set_default_derived_filter_columns(enabled: bool) {
+        compact_search::set_default_derived_filter_columns(enabled);
+    }
+
+    /// Return the current default setting for lazy in-RAM derived filter columns.
+    pub fn default_derived_filter_columns() -> bool {
+        compact_search::default_derived_filter_columns()
+    }
+
+    /// Scope whether compact rerank filtering uses lazy in-RAM derived columns on the current task.
+    pub async fn with_derived_filter_columns<F>(enabled: bool, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        compact_search::with_derived_filter_columns(enabled, future).await
+    }
+
+    /// Benchmark Path A (slab JSON `matches_filter_at`) vs Path B (lazy derived columns)
+    /// on identical `CachedRerankPage` sets and fixed row selections, returning JSON metrics.
+    pub fn benchmark_cached_rerank_filter_case(
+        page_docs: &[Vec<VersionedDocument>],
+        metric: s3v_proto::Metric,
+        filter: &s3v_filter::Filter,
+        fallback_probe_field: Option<&str>,
+        candidate_rows_per_page: Option<usize>,
+        warm_rounds: usize,
+        pool_budget: usize,
+    ) -> Result<serde_json::Value> {
+        let pool_a = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
+        let pool_b = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
+        let mut pages_a = Vec::with_capacity(page_docs.len());
+        let mut pages_b = Vec::with_capacity(page_docs.len());
+        let mut base_page_bytes = 0usize;
+        for docs in page_docs {
+            let mut pa = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+            let charge_a = pa.resident_bytes_estimate();
+            assert!(pool_a.try_reserve(charge_a), "pool_a reserve base page");
+            pa.attach_derived_pool(Arc::clone(&pool_a), None);
+            pages_a.push(pa);
+
+            let mut pb = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+            let charge_b = pb.resident_bytes_estimate();
+            assert!(pool_b.try_reserve(charge_b), "pool_b reserve base page");
+            pb.attach_derived_pool(Arc::clone(&pool_b), None);
+            base_page_bytes += charge_b;
+            pages_b.push(pb);
+        }
+
+        let row_lists: Vec<Vec<usize>> = pages_a
+            .iter()
+            .map(|p| {
+                let len = p.len();
+                match candidate_rows_per_page {
+                    Some(k) if k < len && k > 0 => (0..k).map(|i| (i * len) / k).collect(),
+                    _ => (0..len).collect(),
+                }
+            })
+            .collect();
+        let total_eval_rows: usize = row_lists.iter().map(Vec::len).sum();
+
+        let t_cold_a = std::time::Instant::now();
+        let mut matches_a = 0usize;
+        for (page, rows) in pages_a.iter().zip(&row_lists) {
+            for &row in rows {
+                if page.matches_filter_at_with_derived(row, filter, false)? {
+                    matches_a += 1;
+                }
+            }
+        }
+        let cold_a_us = t_cold_a.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let t_cold_b = std::time::Instant::now();
+        let mut matches_b = 0usize;
+        for (page, rows) in pages_b.iter().zip(&row_lists) {
+            for &row in rows {
+                if page.matches_filter_at_with_derived(row, filter, true)? {
+                    matches_b += 1;
+                }
+            }
+        }
+        let cold_b_us = t_cold_b.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(matches_a, matches_b, "Path A vs Path B match parity");
+
+        let retained_bytes: usize = pages_b
+            .iter()
+            .map(super::CachedRerankPage::derived_reserved_bytes)
+            .sum();
+        assert_eq!(
+            pool_b.used_bytes().saturating_sub(base_page_bytes),
+            retained_bytes,
+            "pool_b accounted derived bytes must equal page reserved sum"
+        );
+        let fallback_pages = fallback_probe_field.map_or(0usize, |field| {
+            pages_b
+                .iter()
+                .filter(|p| p.is_derived_column_fallback(field) == Some(true))
+                .count()
+        });
+
+        let rounds = warm_rounds.max(1);
+        let mut warm_a_ns = 0.0_f64;
+        let mut warm_b_ns = 0.0_f64;
+        let mut sink_a = 0usize;
+        let mut sink_b = 0usize;
+        for round in 0..rounds {
+            if round % 2 == 0 {
+                let ta = std::time::Instant::now();
+                for (page, rows) in pages_a.iter().zip(&row_lists) {
+                    for &row in rows {
+                        if page.matches_filter_at_with_derived(row, filter, false)? {
+                            sink_a += 1;
+                        }
+                    }
+                }
+                warm_a_ns += ta.elapsed().as_nanos() as f64;
+
+                let tb = std::time::Instant::now();
+                for (page, rows) in pages_b.iter().zip(&row_lists) {
+                    for &row in rows {
+                        if page.matches_filter_at_with_derived(row, filter, true)? {
+                            sink_b += 1;
+                        }
+                    }
+                }
+                warm_b_ns += tb.elapsed().as_nanos() as f64;
+            } else {
+                let tb = std::time::Instant::now();
+                for (page, rows) in pages_b.iter().zip(&row_lists) {
+                    for &row in rows {
+                        if page.matches_filter_at_with_derived(row, filter, true)? {
+                            sink_b += 1;
+                        }
+                    }
+                }
+                warm_b_ns += tb.elapsed().as_nanos() as f64;
+
+                let ta = std::time::Instant::now();
+                for (page, rows) in pages_a.iter().zip(&row_lists) {
+                    for &row in rows {
+                        if page.matches_filter_at_with_derived(row, filter, false)? {
+                            sink_a += 1;
+                        }
+                    }
+                }
+                warm_a_ns += ta.elapsed().as_nanos() as f64;
+            }
+        }
+        assert_eq!(sink_a, matches_a * rounds);
+        assert_eq!(sink_b, matches_b * rounds);
+
+        let num_pages = pages_b.len().max(1) as f64;
+        let warm_a_us_per_page = (warm_a_ns / 1_000.0) / (rounds as f64 * num_pages);
+        let warm_b_us_per_page = (warm_b_ns / 1_000.0) / (rounds as f64 * num_pages);
+        let warm_a_ns_per_row = warm_a_ns / (rounds as f64 * total_eval_rows.max(1) as f64);
+        let warm_b_ns_per_row = warm_b_ns / (rounds as f64 * total_eval_rows.max(1) as f64);
+        let cold_b_us_per_page = cold_b_us / num_pages;
+        let break_even_reads = if warm_b_us_per_page >= warm_a_us_per_page {
+            f64::INFINITY
+        } else if cold_b_us_per_page <= warm_a_us_per_page {
+            1.0
+        } else {
+            (cold_b_us_per_page - warm_b_us_per_page) / (warm_a_us_per_page - warm_b_us_per_page)
+        };
+
+        drop(pages_a);
+        drop(pages_b);
+        assert_eq!(
+            pool_b.used_bytes(),
+            base_page_bytes,
+            "dropping CachedRerankPages must release all derived column pool bytes"
+        );
+
+        Ok(serde_json::json!({
+            "pages": page_docs.len(),
+            "eval_rows": total_eval_rows,
+            "matches": matches_a,
+            "base_page_bytes": base_page_bytes,
+            "cold_path_a_us": cold_a_us,
+            "cold_build_us": cold_b_us,
+            "cold_build_us_per_page": cold_b_us_per_page,
+            "retained_bytes": retained_bytes,
+            "retained_pct_of_pages": if base_page_bytes > 0 {
+                (retained_bytes as f64 * 100.0) / base_page_bytes as f64
+            } else {
+                0.0
+            },
+            "fallback_pages": fallback_pages,
+            "warm_path_a_us_per_page": warm_a_us_per_page,
+            "warm_path_b_us_per_page": warm_b_us_per_page,
+            "warm_path_a_ns_per_row": warm_a_ns_per_row,
+            "warm_path_b_ns_per_row": warm_b_ns_per_row,
+            "speedup": if warm_b_us_per_page > 0.0 {
+                warm_a_us_per_page / warm_b_us_per_page
+            } else {
+                0.0
+            },
+            "break_even_reads_per_page": if break_even_reads.is_finite() {
+                serde_json::json!(break_even_reads)
+            } else {
+                serde_json::Value::Null
+            },
+        }))
+    }
 }
 
 fn delta_overlay_charge(overlay: &replay_cache::ReplayOverlay) -> usize {

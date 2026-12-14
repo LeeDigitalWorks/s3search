@@ -26,6 +26,37 @@ tokio::task_local! {
     static GLOBAL_RERANK_SLOT: (Arc<GlobalRerankCoordinator>, usize);
 }
 
+tokio::task_local! {
+    static DERIVED_FILTER_COLUMNS: bool;
+}
+
+static DERIVED_FILTER_COLUMNS_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Scope whether compact rerank filtering uses lazy in-RAM derived columns (`Path B`)
+/// or baseline slab JSON evaluation (`Path A`) on the current task.
+pub(super) async fn with_derived_filter_columns<F>(enabled: bool, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    DERIVED_FILTER_COLUMNS.scope(enabled, future).await
+}
+
+pub(super) fn set_default_derived_filter_columns(enabled: bool) {
+    DERIVED_FILTER_COLUMNS_DEFAULT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn default_derived_filter_columns() -> bool {
+    DERIVED_FILTER_COLUMNS_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn derived_filter_columns_enabled() -> bool {
+    DERIVED_FILTER_COLUMNS
+        .try_with(|v| *v)
+        .unwrap_or_else(|_| default_derived_filter_columns())
+}
+
 enum GlobalSlotState {
     Pending,
     Left,
@@ -2998,7 +3029,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                             if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
                                 return Ok(cached);
                             }
-                            let page = if let Some(reference) = local {
+                            let mut page = if let Some(reference) = local {
                                 let list = if let Some(colocated) = colocated_rerank {
                                     let colocated_store = ColocatedRerankStore {
                                         inner: blobs,
@@ -3042,6 +3073,9 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                                     key.schema.metric,
                                 )
                             };
+                            if cache.configured_budget > 0 {
+                                page.attach_derived_pool(Arc::clone(&cache.byte_pool), None);
+                            }
                             cache.metrics.observe_compact_page_read("rerank");
                             let charge = rerank_records_charge(&page);
                             Ok(cache
@@ -3211,9 +3245,10 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         }
     }
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+    let use_derived_columns = derived_filter_columns_enabled();
     let prevalidated_iter = cached_hits.iter().filter_map(|(page, row, inv_norm, _)| {
         if let Some(f) = request.filter {
-            match page.matches_filter_at(*row, f) {
+            match page.matches_filter_at_with_derived(*row, f, use_derived_columns) {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(err) => return Some(Err(err)),

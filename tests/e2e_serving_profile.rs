@@ -60,6 +60,7 @@ use s3search::{
 use s3v_format::{ShardRouting, VectorStoragePrecision};
 use s3v_index::HierarchicalTrainingOptions;
 use s3v_objstore::ConditionalOperationBudget;
+use s3v_query::snapshot::SnapshotCache;
 use serde_json::{Value, json};
 use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore, SpacesTelemetry};
 use std::{
@@ -1562,6 +1563,14 @@ async fn seed_bench_corpus(
         assert_eq!(bulk_report.total_records_loaded, cfg.total_vectors as u64);
 
         filtered_sets.push(build_filtered_query_set(
+            "100% broad",
+            json!({ "bucket_10": { "$gte": 0 } }),
+            &docs,
+            |_| true,
+            num_queries,
+            &mut rng,
+        ));
+        filtered_sets.push(build_filtered_query_set(
             "10%",
             json!({ "bucket_10": 0 }),
             &docs,
@@ -2225,7 +2234,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         part1_routed_results.push((fset.label, routed_res));
         part1_exhaustive_results.push((fset.label, exh_res));
     }
-    let concurrent_fset = &part1_corpus.filtered_sets[0];
+    let concurrent_fset = &part1_corpus.filtered_sets[1];
     let concurrent_reqs = 32usize;
     let (concurrent_res, _) = run_http1_bench_queries(
         &routed_cluster,
@@ -2275,6 +2284,8 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
             .position(|(l, _)| *l == label)
             .expect("filtered selectivity result")
     };
+    let routed_100 = &part1_routed_results[find_result(&part1_routed_results, "100% broad")].1;
+    let exh_100 = &part1_exhaustive_results[find_result(&part1_exhaustive_results, "100% broad")].1;
     let routed_10 = &part1_routed_results[find_result(&part1_routed_results, "10%")].1;
     let exh_10 = &part1_exhaustive_results[find_result(&part1_exhaustive_results, "10%")].1;
     let routed_1_scattered =
@@ -2283,6 +2294,12 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         &part1_routed_results[find_result(&part1_routed_results, "1% clustered")].1;
     let exh_1_clustered =
         &part1_exhaustive_results[find_result(&part1_exhaustive_results, "1% clustered")].1;
+    assert!(
+        routed_100.gets_per_query() * 2.5 < exh_100.gets_per_query(),
+        "expected 100% broad routed GETs/q ({:.1}) to avoid expansion waves vs exhaustive ({:.1})",
+        routed_100.gets_per_query(),
+        exh_100.gets_per_query()
+    );
     assert!(
         routed_10.gets_per_query() < exh_10.gets_per_query(),
         "expected 10% routed GETs/q ({:.1}) < exhaustive ({:.1})",
@@ -2516,5 +2533,864 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
     println!(
         "\ne2e_serving_filtered_and_multi_batch_profile completed in {:.2}s",
         t_total.elapsed().as_secs_f64()
+    );
+}
+
+struct DerivedColumnsResetGuard(bool);
+
+type AdaptivePredicate = Box<dyn Fn(usize, &str, usize, bool) -> bool>;
+
+impl Drop for DerivedColumnsResetGuard {
+    fn drop(&mut self) {
+        SnapshotCache::set_default_derived_filter_columns(self.0);
+    }
+}
+
+fn build_adaptive_bench_pages(
+    num_pages: usize,
+    docs_per_page: usize,
+    dim: usize,
+) -> Vec<Vec<s3v_proto::VersionedDocument>> {
+    let tiers = ["gold", "silver", "bronze", "free"];
+    let regions = ["us-east", "us-west", "eu-central", "ap-south"];
+    let mut rng = XorShift64(2026_0815);
+    let mut pages = Vec::with_capacity(num_pages);
+    for p in 0..num_pages {
+        let mut docs = Vec::with_capacity(docs_per_page);
+        for r in 0..docs_per_page {
+            let global_idx = p * docs_per_page + r;
+            let mut vec = Vec::with_capacity(dim);
+            for _ in 0..dim {
+                vec.push(rng.next_signed_f32());
+            }
+            normalize_l2(&mut vec);
+            let tier = match global_idx % 10 {
+                0 => tiers[0],
+                1 | 2 => tiers[1],
+                3..=5 => tiers[2],
+                _ => tiers[3],
+            };
+            let mut meta = BTreeMap::from([
+                ("tier".to_owned(), json!(tier)),
+                (
+                    "region".to_owned(),
+                    json!(regions[(global_idx / 3) % regions.len()]),
+                ),
+                ("score".to_owned(), json!((global_idx * 37) % 1000)),
+                ("uuid".to_owned(), json!(format!("u-{global_idx:08}"))),
+            ]);
+            if global_idx.is_multiple_of(5) {
+                meta.insert("opt_tag".to_owned(), Value::Null);
+            } else if global_idx % 5 == 1 {
+                meta.insert("opt_tag".to_owned(), json!("present"));
+            }
+            docs.push(s3v_proto::VersionedDocument {
+                sequence: global_idx as u64 + 1,
+                document: s3v_proto::Document {
+                    key: format!("doc-{p:03}-{r:04}"),
+                    vector: vec,
+                    metadata: meta,
+                    text: None,
+                },
+            });
+        }
+        pages.push(docs);
+    }
+    pages
+}
+
+async fn seed_adaptive_e2e_corpus(
+    shard_count: usize,
+    dimension: usize,
+    total_vectors: usize,
+    num_queries: usize,
+) -> (BenchCorpus, Vec<(String, Value, Vec<QueryCase>)>) {
+    let master_store = Arc::new(InMemory::new());
+    let codec = make_test_codec(false);
+    let backend: Arc<dyn ObjectStore> = master_store.clone();
+    let io_budget = ImmutableIoBudget::with_concurrency(256).unwrap();
+    let conditional_budget =
+        ConditionalOperationBudget::from_shared_operations(Arc::new(Semaphore::new(512)));
+
+    let metadata = Arc::new(
+        ObjectMetadata::new(backend.clone(), COORD_NS, Some(codec.clone()))
+            .unwrap()
+            .with_shared_conditional_budget(&conditional_budget)
+            .with_production_defaults()
+            .with_collapsed_direct_wal(true)
+            .with_shared_immutable_io_budget(&io_budget),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(
+            backend.clone(),
+            COORD_NS,
+            Some(codec.clone()),
+            metadata.clone(),
+        )
+        .unwrap(),
+    );
+    let blobs = Arc::new(
+        ObjectStoreBlob::with_limits(backend.clone(), 256, Duration::from_secs(30))
+            .unwrap()
+            .with_shared_io_budget(&io_budget)
+            .with_encryption(codec.clone())
+            .with_conditional_blobs(),
+    );
+    let setup_engine = Arc::new(
+        Engine::with_limits(
+            metadata.clone(),
+            blobs.clone(),
+            EngineLimits {
+                operations: 512,
+                cpu_tasks: 16,
+                background_operations: 8,
+            },
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache_policy(128 * 1024 * 1024, true)
+        .with_shared_checkpoint_loads(true),
+    );
+    let setup_api = Arc::new(
+        Api::new(setup_engine, catalog, make_api_config("e2e-profile-seeder"))
+            .unwrap()
+            .with_operation_limit(256),
+    );
+    let setup_native = NativeApi::new(setup_api);
+    let principal = Principal::local(TENANT.into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: NAMESPACE.into(),
+        index: DEFAULT_INDEX_NAME.into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension,
+        metric: Metric::Cosine,
+    };
+
+    let record = setup_native
+        .create_namespace_with_options(
+            &principal,
+            &ns,
+            &schema,
+            Vec::new(),
+            Some(shard_count),
+            ShardRouting::HashTag,
+        )
+        .await
+        .unwrap();
+
+    let mut rng = XorShift64(2026_0909);
+    let raw_docs = generate_clustered_bench_docs(shard_count, dimension, total_vectors, 2026_0909);
+    let tiers = ["gold", "silver", "bronze", "free"];
+    let jsonl_file = tempfile::NamedTempFile::new().unwrap();
+    let mut doc_meta_rows = Vec::with_capacity(raw_docs.len());
+    {
+        let mut writer = std::io::BufWriter::new(jsonl_file.as_file());
+        for (i, doc) in raw_docs.iter().enumerate() {
+            let tier = match i % 10 {
+                0 => tiers[0],
+                1 | 2 => tiers[1],
+                3..=5 => tiers[2],
+                _ => tiers[3],
+            };
+            let score = (i * 37) % 1000;
+            let opt_tag = if i.is_multiple_of(5) {
+                Some(Value::Null)
+            } else if i % 5 == 1 {
+                Some(json!("present"))
+            } else {
+                None
+            };
+            let uuid = format!("u-{i:08}");
+            let mut meta_obj = serde_json::Map::from_iter([
+                ("tier".to_owned(), json!(tier)),
+                ("score".to_owned(), json!(score)),
+                ("uuid".to_owned(), json!(uuid)),
+            ]);
+            let opt_missing = opt_tag.is_none();
+            if let Some(opt) = opt_tag {
+                meta_obj.insert("opt_tag".to_owned(), opt);
+            }
+            let row = json!({
+                "key": doc.key,
+                "vector": doc.vector,
+                "metadata": Value::Object(meta_obj),
+            });
+            serde_json::to_writer(&mut writer, &row).unwrap();
+            writer.write_all(b"\n").unwrap();
+            doc_meta_rows.push((i, tier, score, opt_missing));
+        }
+        writer.flush().unwrap();
+    }
+
+    let hier_opts = HierarchicalTrainingOptions {
+        target_posting_bytes: 8_192,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        samples_per_centroid: 16,
+        seed: 2026_0909,
+        colocated_max_bytes: None,
+        ..HierarchicalTrainingOptions::default()
+    };
+    let bulk_cfg = BulkLoadConfig {
+        encoding: BulkEncoding::ExRaBitQ4,
+        placement: BulkPlacement::ClusterAffinity,
+        local_rerank: true,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        seed: 2026_0909,
+        writer_owner: "e2e-profile-seeder".into(),
+        hierarchical_options: hier_opts,
+        ..BulkLoadConfig::default()
+    };
+    let bulk_report = bulk_load_shards(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        &record,
+        0,
+        shard_count as u16,
+        &BulkInputSource::Jsonl {
+            path: jsonl_file.path().to_path_buf(),
+            max_records: None,
+        },
+        &bulk_cfg,
+        Arc::new(Semaphore::new(16)),
+        Arc::new(Metrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_report.total_records_loaded, total_vectors as u64);
+
+    build_and_publish_global_read_tree(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        principal.tenant(),
+        &record.id.index,
+        &record.schema,
+        record.effective_shards(),
+        shard_count,
+        4,
+    )
+    .await
+    .unwrap();
+
+    let mut work_sets = Vec::new();
+    let specs: Vec<(&str, Value, AdaptivePredicate)> = vec![
+        (
+            "str_eq(tier=gold)",
+            json!({ "tier": "gold" }),
+            Box::new(|_, tier, _, _| tier == "gold"),
+        ),
+        (
+            "str_in(tier in gold,silver)",
+            json!({ "tier": { "$in": ["gold", "silver"] } }),
+            Box::new(|_, tier, _, _| tier == "gold" || tier == "silver"),
+        ),
+        (
+            "num_gte(score>=800)",
+            json!({ "score": { "$gte": 800 } }),
+            Box::new(|_, _, score, _| score >= 800),
+        ),
+        (
+            "compound_and(gold & >=800)",
+            json!({
+                "$and": [
+                    { "tier": "gold" },
+                    { "score": { "$gte": 800 } }
+                ]
+            }),
+            Box::new(|_, tier, score, _| tier == "gold" && score >= 800),
+        ),
+        (
+            "exists_false(opt_tag)",
+            json!({ "opt_tag": { "$exists": false } }),
+            Box::new(|_, _, _, is_missing| is_missing),
+        ),
+        (
+            "high_card_uuid",
+            json!({ "uuid": "u-00000100" }),
+            Box::new(|idx, _, _, _| idx == 100),
+        ),
+    ];
+    let mut all_unfiltered = Vec::with_capacity(num_queries);
+    for doc in raw_docs
+        .iter()
+        .step_by((total_vectors / num_queries).max(1))
+        .take(num_queries)
+    {
+        let mut qvec = doc.vector.clone();
+        for slot in &mut qvec {
+            *slot += rng.next_signed_f32() * 0.015;
+        }
+        normalize_l2(&mut qvec);
+        all_unfiltered.push(QueryCase {
+            vector: qvec,
+            ground_truth_top10: Vec::new(),
+        });
+    }
+
+    for (label, filter, pred) in specs {
+        let matching: Vec<(String, Vec<f32>)> = raw_docs
+            .iter()
+            .zip(&doc_meta_rows)
+            .filter(|(_, (idx, tier, score, is_null))| pred(*idx, tier, *score, *is_null))
+            .map(|(d, _)| (d.key.clone(), d.vector.clone()))
+            .collect();
+        let anchor_pool: Vec<&Vec<f32>> = if matching.is_empty() {
+            raw_docs.iter().map(|d| &d.vector).collect()
+        } else {
+            matching.iter().map(|(_, v)| v).collect()
+        };
+        let stride = (anchor_pool.len() / num_queries.max(1)).max(1);
+        let mut queries = Vec::with_capacity(num_queries);
+        for q in 0..num_queries {
+            let mut qvec = anchor_pool[(q * stride) % anchor_pool.len()].clone();
+            for slot in &mut qvec {
+                *slot += rng.next_signed_f32() * 0.015;
+            }
+            normalize_l2(&mut qvec);
+            let gt = brute_force_top_k(&matching, &qvec, 10);
+            queries.push(QueryCase {
+                vector: qvec,
+                ground_truth_top10: gt,
+            });
+        }
+        work_sets.push((label.to_owned(), filter, queries));
+    }
+
+    (
+        BenchCorpus {
+            master_store,
+            codec,
+            record,
+            unfiltered_queries: all_unfiltered,
+            filtered_sets: Vec::new(),
+        },
+        work_sets,
+    )
+}
+
+/// Paired Path A (slab JSON `matches_filter_at`) vs Path B (lazy derived columns) comparison
+/// on identical `CachedRerankPage` sets and E2E warm HTTP/1.1 query latency/QPS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Paired Path A vs Path B metadata encoding microbenchmark and E2E query comparison"]
+async fn e2e_adaptive_metadata_comparison() {
+    let t_total = Instant::now();
+    let _reset_guard = DerivedColumnsResetGuard(SnapshotCache::default_derived_filter_columns());
+
+    // Part 1: Controlled CachedRerankPage microbenchmark across filter types & row budgets.
+    let pages = build_adaptive_bench_pages(16, 256, 128);
+    let page_cases: Vec<(&str, s3v_filter::Filter, Option<&str>)> = vec![
+        (
+            "str_eq(tier=gold)",
+            s3v_filter::Filter::Eq {
+                field: "tier".into(),
+                value: json!("gold"),
+            },
+            Some("tier"),
+        ),
+        (
+            "str_in(tier in gold,silver)",
+            s3v_filter::Filter::In {
+                field: "tier".into(),
+                values: vec![json!("gold"), json!("silver")],
+            },
+            Some("tier"),
+        ),
+        (
+            "num_gte(score>=800)",
+            s3v_filter::Filter::Gte {
+                field: "score".into(),
+                value: serde_json::Number::from(800),
+            },
+            Some("score"),
+        ),
+        (
+            "num_lt(score<50)",
+            s3v_filter::Filter::Lt {
+                field: "score".into(),
+                value: serde_json::Number::from(50),
+            },
+            Some("score"),
+        ),
+        (
+            "compound_and(gold & >=800)",
+            s3v_filter::Filter::And {
+                filters: vec![
+                    s3v_filter::Filter::Eq {
+                        field: "tier".into(),
+                        value: json!("gold"),
+                    },
+                    s3v_filter::Filter::Gte {
+                        field: "score".into(),
+                        value: serde_json::Number::from(800),
+                    },
+                ],
+            },
+            Some("tier"),
+        ),
+        (
+            "missing_eq(never=x)",
+            s3v_filter::Filter::Eq {
+                field: "never".into(),
+                value: json!("x"),
+            },
+            Some("never"),
+        ),
+        (
+            "null_eq(opt_tag=null)",
+            s3v_filter::Filter::Eq {
+                field: "opt_tag".into(),
+                value: Value::Null,
+            },
+            Some("opt_tag"),
+        ),
+        (
+            "high_card_fallback(uuid)",
+            s3v_filter::Filter::Eq {
+                field: "uuid".into(),
+                value: json!("u-00000100"),
+            },
+            Some("uuid"),
+        ),
+    ];
+
+    println!(
+        "\n=== Part 1: CachedRerankPage Path A (Slab JSON) vs Path B (Lazy Derived Columns) (16 pages x 256 docs) ==="
+    );
+    println!(
+        "{:<26} | {:<11} | {:>5} | {:>8} | {:>8} | {:>12} | {:>8} | {:>8} | {:>7} | {:>7} | {:>6} | {:>9}",
+        "Filter",
+        "Rows/pg",
+        "Match",
+        "ColdA us",
+        "ColdB us",
+        "Retained",
+        "WarmA/pg",
+        "WarmB/pg",
+        "ns/rowA",
+        "ns/rowB",
+        "Spdup",
+        "BreakEven"
+    );
+    println!("{}", "-".repeat(137));
+
+    for (row_label, cand_opt) in [("full(256)", None), ("cand(16)", Some(16usize))] {
+        for (name, filter, probe_field) in &page_cases {
+            let report = SnapshotCache::benchmark_cached_rerank_filter_case(
+                &pages,
+                Metric::Cosine,
+                filter,
+                *probe_field,
+                cand_opt,
+                100,
+                64 * 1024 * 1024,
+            )
+            .unwrap();
+            let matches = report["matches"].as_u64().unwrap();
+            let cold_a = report["cold_path_a_us"].as_f64().unwrap();
+            let cold_b = report["cold_build_us"].as_f64().unwrap();
+            let retained_b = report["retained_bytes"].as_u64().unwrap();
+            let retained_pct = report["retained_pct_of_pages"].as_f64().unwrap();
+            let warm_a_pg = report["warm_path_a_us_per_page"].as_f64().unwrap();
+            let warm_b_pg = report["warm_path_b_us_per_page"].as_f64().unwrap();
+            let ns_a = report["warm_path_a_ns_per_row"].as_f64().unwrap();
+            let ns_b = report["warm_path_b_ns_per_row"].as_f64().unwrap();
+            let speedup = report["speedup"].as_f64().unwrap();
+            let be_str = match report["break_even_reads_per_page"].as_f64() {
+                Some(v) => format!("{v:>6.2} rd"),
+                None => " fallback".to_owned(),
+            };
+            let ret_str = if retained_b == 0 {
+                format!("0B(fb={})", report["fallback_pages"].as_u64().unwrap())
+            } else {
+                format!("{:.1}K({:.1}%)", retained_b as f64 / 1024.0, retained_pct)
+            };
+            println!(
+                "{:<26} | {:<11} | {:>5} | {:>8.1} | {:>8.1} | {:>12} | {:>6.2}us | {:>6.2}us | {:>7.1} | {:>7.1} | {:>5.1}x | {:>9}",
+                name,
+                row_label,
+                matches,
+                cold_a,
+                cold_b,
+                ret_str,
+                warm_a_pg,
+                warm_b_pg,
+                ns_a,
+                ns_b,
+                speedup,
+                be_str,
+            );
+        }
+    }
+
+    // Part 2: E2E 32-shard paired alternating rounds on warm resident CachedRerankPages.
+    let (corpus, work_sets) = seed_adaptive_e2e_corpus(32, 128, 12_000, 16).await;
+    let opts = ServingOptions {
+        cache_bytes: 256 * 1024 * 1024,
+        cache_packed_pages: true,
+        global_tree_probes: 8,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(64),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let cluster = BenchCluster::start(
+        &corpus,
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(16),
+        &opts,
+        32,
+    )
+    .await;
+
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+    // Warm directories + promote all CachedRerankPages via 2-hit admission under Path A.
+    SnapshotCache::set_default_derived_filter_columns(false);
+    let warm_unfiltered: Vec<QueryCase> = work_sets[0]
+        .2
+        .iter()
+        .take(4)
+        .map(|q| QueryCase {
+            vector: q.vector.clone(),
+            ground_truth_top10: vec!["dummy".to_owned()],
+        })
+        .collect();
+    cluster
+        .warm_directory_and_tree(&warm_unfiltered, eventual)
+        .await;
+    for (_, filter, queries) in &work_sets {
+        for _pass in 0..3 {
+            let (warm, _) = run_http1_bench_queries(
+                &cluster,
+                queries,
+                Some(filter),
+                eventual,
+                4,
+                queries.len() * 2,
+                true,
+            )
+            .await;
+            assert_eq!(warm.ok_count, queries.len() * 2);
+        }
+    }
+    cluster.telemetry.reset();
+
+    println!(
+        "\n=== Part 2: E2E Paired Alternating Rounds (32 shards, 128d ExRaBitQ4+F16, warm CachedRerankPages, 0-RTT store) ==="
+    );
+    println!(
+        "{:<28} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {:>9}",
+        "Workload",
+        "A p50(ms)",
+        "B p50(ms)",
+        "A QPS",
+        "B QPS",
+        "QPS d%",
+        "A rec@10",
+        "B rec@10",
+        "rerankGET"
+    );
+    println!("{}", "-".repeat(120));
+
+    let paired_rounds = 3usize;
+    let reqs_per_round = 64usize;
+    for (label, filter, queries) in &work_sets {
+        let mut a_p50s = Vec::with_capacity(paired_rounds);
+        let mut b_p50s = Vec::with_capacity(paired_rounds);
+        let mut a_qps = Vec::with_capacity(paired_rounds);
+        let mut b_qps = Vec::with_capacity(paired_rounds);
+        let mut a_rec = 0.0_f64;
+        let mut b_rec = 0.0_f64;
+        let mut rerank_gets = 0u64;
+
+        for round in 0..paired_rounds {
+            let order = if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for use_b in order {
+                SnapshotCache::set_default_derived_filter_columns(use_b);
+                let (res, _) = run_http1_bench_queries(
+                    &cluster,
+                    queries,
+                    Some(filter),
+                    eventual,
+                    4,
+                    reqs_per_round,
+                    true,
+                )
+                .await;
+                assert_eq!(res.ok_count, reqs_per_round);
+                rerank_gets += res.telemetry.rerank_get_calls;
+                if use_b {
+                    b_p50s.push(res.latency.p50_ms);
+                    b_qps.push(res.qps);
+                    b_rec += res.mean_recall_at_10;
+                } else {
+                    a_p50s.push(res.latency.p50_ms);
+                    a_qps.push(res.qps);
+                    a_rec += res.mean_recall_at_10;
+                }
+            }
+        }
+        let mean_a_p50 = a_p50s.iter().sum::<f64>() / paired_rounds as f64;
+        let mean_b_p50 = b_p50s.iter().sum::<f64>() / paired_rounds as f64;
+        let mean_a_qps = a_qps.iter().sum::<f64>() / paired_rounds as f64;
+        let mean_b_qps = b_qps.iter().sum::<f64>() / paired_rounds as f64;
+        let mean_a_rec = a_rec / paired_rounds as f64;
+        let mean_b_rec = b_rec / paired_rounds as f64;
+        assert!(
+            (mean_a_rec - mean_b_rec).abs() < 1e-6,
+            "{label}: E2E recall parity mismatch A={mean_a_rec} B={mean_b_rec}"
+        );
+        let qps_delta_pct = ((mean_b_qps - mean_a_qps) / mean_a_qps.max(1e-9)) * 100.0;
+        println!(
+            "{:<28} | {:>9.3} | {:>9.3} | {:>9.1} | {:>9.1} | {:>+7.1}% | {:>8.3} | {:>8.3} | {:>9}",
+            label,
+            mean_a_p50,
+            mean_b_p50,
+            mean_a_qps,
+            mean_b_qps,
+            qps_delta_pct,
+            mean_a_rec,
+            mean_b_rec,
+            rerank_gets,
+        );
+    }
+
+    cluster.shutdown().await;
+    println!(
+        "\ne2e_adaptive_metadata_comparison completed in {:.2}s",
+        t_total.elapsed().as_secs_f64()
+    );
+}
+
+/// 768d 32-shard filtered selectivity matrix repeat (`10%`, `1% scattered`, `1% clustered`,
+/// `0.1%`, `0%`, `ExRaBitQ4+F16`) validating `1%` recall >= 0.96 and `0%` latency at `768d`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "768d 32-shard filtered selectivity recall and 0% latency benchmark"]
+async fn e2e_filtered_768d_profile() {
+    let t_total = Instant::now();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    let t_seed = Instant::now();
+    let cfg = BenchSeedConfig {
+        shard_count: 32,
+        dimension: 768,
+        total_vectors: 12_000,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 32_768,
+        samples_per_centroid: 16,
+        global_tree_groups: 32,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0768,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 16).await;
+    println!(
+        "\n=== 768d Filtered Selectivity Benchmark ({} shards, {}d ExRaBitQ4+F16, {} vectors, cache_packed_pages=false except dirs, seeded in {:.2}s) ===",
+        cfg.shard_count,
+        cfg.dimension,
+        cfg.total_vectors,
+        t_seed.elapsed().as_secs_f64()
+    );
+
+    let routed_opts = ServingOptions {
+        cache_bytes: 256 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: 8,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let exhaustive_opts = ServingOptions {
+        global_tree_probes: cfg.shard_count,
+        ..routed_opts.clone()
+    };
+
+    let routed_cluster = BenchCluster::start(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &routed_opts,
+        cfg.shard_count,
+    )
+    .await;
+    routed_cluster
+        .warm_directory_and_tree(&corpus.filtered_sets[0].queries[..1], eventual)
+        .await;
+    let zero_set = corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "0%")
+        .expect("0% filtered query set");
+    let (zero_warm, _) = run_http1_bench_queries(
+        &routed_cluster,
+        &zero_set.queries[..1],
+        Some(&zero_set.filter),
+        eventual,
+        1,
+        1,
+        true,
+    )
+    .await;
+    assert_eq!(zero_warm.ok_count, 1, "zero-match directory warmup ok");
+    routed_cluster.telemetry.reset();
+    routed_cluster.batch_telemetry.reset();
+
+    let exhaustive_cluster = BenchCluster::start(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &exhaustive_opts,
+        cfg.shard_count,
+    )
+    .await;
+    exhaustive_cluster
+        .warm_directory_and_tree(&corpus.filtered_sets[0].queries[..1], eventual)
+        .await;
+
+    println!(
+        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>5}",
+        "Selectiv.",
+        "Matches",
+        "Mode",
+        "recall@10",
+        "p50",
+        "p95",
+        "GETs/q",
+        "post/q",
+        "rerank/q",
+        "errs"
+    );
+    println!("{}", "-".repeat(128));
+
+    let wanted = [
+        "100% broad",
+        "10%",
+        "1% scattered",
+        "1% clustered",
+        "0.1%",
+        "0%",
+    ];
+    let mut routed_results = Vec::new();
+    let mut exhaustive_results = Vec::new();
+    for fset in corpus
+        .filtered_sets
+        .iter()
+        .filter(|f| wanted.contains(&f.label))
+    {
+        let n = fset.queries.len();
+        if fset.label == "0.1%" {
+            assert!(
+                fset.matching_docs >= 10,
+                "expected 0.1% filter to have >= 10 matches, got {}",
+                fset.matching_docs
+            );
+        }
+        let (routed_res, _) = run_http1_bench_queries(
+            &routed_cluster,
+            &fset.queries,
+            Some(&fset.filter),
+            eventual,
+            1,
+            n,
+            true,
+        )
+        .await;
+        let (exh_res, _) = run_http1_bench_queries(
+            &exhaustive_cluster,
+            &fset.queries,
+            Some(&fset.filter),
+            eventual,
+            1,
+            n,
+            true,
+        )
+        .await;
+        for (mode_label, res) in [
+            ("routed_progressive(p=8)", &routed_res),
+            ("exhaustive(p=32)", &exh_res),
+        ] {
+            let q = res.ok_count.max(1) as f64;
+            let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+            println!(
+                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+                fset.label,
+                fset.matching_docs,
+                mode_label,
+                res.mean_recall_at_10,
+                res.latency.p50_ms,
+                res.latency.p95_ms,
+                res.gets_per_query(),
+                res.telemetry.posting_get_calls as f64 / q,
+                res.telemetry.rerank_get_calls as f64 / q,
+                errs,
+            );
+            assert_eq!(res.ok_count, n, "{} {mode_label} ok_count", fset.label);
+            assert_eq!(errs, 0, "{} {mode_label} errors", fset.label);
+        }
+        routed_results.push((fset.label, routed_res));
+        exhaustive_results.push((fset.label, exh_res));
+    }
+
+    routed_cluster.shutdown().await;
+    exhaustive_cluster.shutdown().await;
+
+    let find_result = |results: &[(&'static str, QueryLoadResult)], label: &str| -> usize {
+        results
+            .iter()
+            .position(|(l, _)| *l == label)
+            .expect("filtered selectivity result")
+    };
+    let routed_100 = &routed_results[find_result(&routed_results, "100% broad")].1;
+    let exh_100 = &exhaustive_results[find_result(&exhaustive_results, "100% broad")].1;
+    let routed_10 = &routed_results[find_result(&routed_results, "10%")].1;
+    let exh_10 = &exhaustive_results[find_result(&exhaustive_results, "10%")].1;
+    let routed_1_scattered = &routed_results[find_result(&routed_results, "1% scattered")].1;
+    let routed_1_clustered = &routed_results[find_result(&routed_results, "1% clustered")].1;
+    let routed_0 = &routed_results[find_result(&routed_results, "0%")].1;
+
+    assert!(
+        routed_100.gets_per_query() * 2.5 < exh_100.gets_per_query(),
+        "expected 100% broad routed GETs/q ({:.1}) to avoid expansion waves vs exhaustive ({:.1})",
+        routed_100.gets_per_query(),
+        exh_100.gets_per_query()
+    );
+    assert!(
+        routed_10.gets_per_query() < exh_10.gets_per_query(),
+        "expected 768d 10% routed GETs/q ({:.1}) < exhaustive ({:.1})",
+        routed_10.gets_per_query(),
+        exh_10.gets_per_query()
+    );
+    assert!(
+        routed_1_scattered.mean_recall_at_10 >= 0.96,
+        "768d routed 1% scattered recall@10 {:.3} fell below 0.96",
+        routed_1_scattered.mean_recall_at_10
+    );
+    assert!(
+        routed_1_clustered.mean_recall_at_10 >= 0.96,
+        "768d routed 1% clustered recall@10 {:.3} fell below 0.96",
+        routed_1_clustered.mean_recall_at_10
+    );
+    assert_eq!(routed_0.telemetry.rerank_get_calls, 0);
+    println!(
+        "\ne2e_filtered_768d_profile completed in {:.2}s (0% routed p50={:.2}ms p95={:.2}ms GETs/q={:.1})",
+        t_total.elapsed().as_secs_f64(),
+        routed_0.latency.p50_ms,
+        routed_0.latency.p95_ms,
+        routed_0.gets_per_query(),
     );
 }

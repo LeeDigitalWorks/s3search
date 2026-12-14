@@ -5433,3 +5433,467 @@ async fn packed_manifest_reuses_cached_centroid_directory_without_duplicating_po
     assert_eq!(cache.stats().packed_manifests_bytes, 0);
     assert_eq!(cache.resident_bytes(), 4096);
 }
+
+#[test]
+fn derived_filter_columns_match_canonical_filter_semantics_across_all_operators_and_edge_cases() {
+    use serde_json::{Number, json};
+
+    let make_doc = |idx: usize, metadata: BTreeMap<String, serde_json::Value>| VersionedDocument {
+        sequence: idx as u64 + 1,
+        document: Document {
+            key: format!("doc-{idx:04}"),
+            vector: vec![1.0, 0.0],
+            metadata,
+            text: None,
+        },
+    };
+
+    let two_pow_53 = Number::from(9_007_199_254_740_992_u64);
+    let two_pow_53_plus_1 = Number::from(9_007_199_254_740_993_u64);
+    let two_pow_53_f64 = Number::from_f64(9_007_199_254_740_992.0).unwrap();
+    let neg_zero = Number::from_f64(-0.0).unwrap();
+
+    let docs = vec![
+        make_doc(0, BTreeMap::new()),
+        make_doc(
+            1,
+            BTreeMap::from([
+                ("tier".into(), json!("gold")),
+                ("num".into(), json!(1)),
+                ("opt".into(), serde_json::Value::Null),
+                ("flag".into(), json!(true)),
+            ]),
+        ),
+        make_doc(
+            2,
+            BTreeMap::from([
+                ("tier".into(), json!("silver")),
+                (
+                    "num".into(),
+                    serde_json::Value::Number(Number::from_f64(1.0).unwrap()),
+                ),
+                ("opt".into(), json!("present")),
+                ("flag".into(), json!(false)),
+            ]),
+        ),
+        make_doc(
+            3,
+            BTreeMap::from([
+                ("tier".into(), json!("gold")),
+                ("num".into(), serde_json::Value::Number(two_pow_53.clone())),
+                ("flag".into(), json!(0)),
+            ]),
+        ),
+        make_doc(
+            4,
+            BTreeMap::from([
+                ("tier".into(), json!("bronze")),
+                (
+                    "num".into(),
+                    serde_json::Value::Number(two_pow_53_plus_1.clone()),
+                ),
+                ("opt".into(), json!(0)),
+            ]),
+        ),
+        make_doc(
+            5,
+            BTreeMap::from([
+                ("num".into(), json!(i64::MAX)),
+                ("tier".into(), serde_json::Value::Null),
+            ]),
+        ),
+        make_doc(
+            6,
+            BTreeMap::from([
+                ("num".into(), json!(u64::MAX)),
+                ("tier".into(), json!("gold")),
+            ]),
+        ),
+        make_doc(
+            7,
+            BTreeMap::from([
+                ("num".into(), json!(i64::MIN)),
+                ("opt".into(), serde_json::Value::Number(neg_zero.clone())),
+            ]),
+        ),
+        make_doc(
+            8,
+            BTreeMap::from([
+                ("num".into(), json!(-1.5)),
+                ("tier".into(), json!("silver")),
+            ]),
+        ),
+        make_doc(
+            9,
+            BTreeMap::from([
+                (
+                    "num".into(),
+                    serde_json::Value::Number(Number::from_f64(1e30).unwrap()),
+                ),
+                ("tier".into(), json!("escaped\"quote")),
+            ]),
+        ),
+    ];
+
+    let page = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Cosine);
+
+    let filters = vec![
+        // Missing vs Null vs Scalar Eq/Ne
+        s3v_filter::Filter::Eq {
+            field: "opt".into(),
+            value: serde_json::Value::Null,
+        },
+        s3v_filter::Filter::Ne {
+            field: "opt".into(),
+            value: serde_json::Value::Null,
+        },
+        s3v_filter::Filter::Eq {
+            field: "tier".into(),
+            value: json!("gold"),
+        },
+        s3v_filter::Filter::Eq {
+            field: "tier".into(),
+            value: json!("escaped\"quote"),
+        },
+        s3v_filter::Filter::Eq {
+            field: "tier".into(),
+            value: json!("absent_string"),
+        },
+        s3v_filter::Filter::Ne {
+            field: "tier".into(),
+            value: json!("gold"),
+        },
+        s3v_filter::Filter::Eq {
+            field: "flag".into(),
+            value: json!(true),
+        },
+        s3v_filter::Filter::Eq {
+            field: "flag".into(),
+            value: json!(false),
+        },
+        s3v_filter::Filter::Exists {
+            field: "opt".into(),
+            exists: true,
+        },
+        s3v_filter::Filter::Exists {
+            field: "opt".into(),
+            exists: false,
+        },
+        s3v_filter::Filter::Exists {
+            field: "never_seen".into(),
+            exists: true,
+        },
+        s3v_filter::Filter::Exists {
+            field: "never_seen".into(),
+            exists: false,
+        },
+        // 1 vs 1.0 & -0.0 vs 0
+        s3v_filter::Filter::Eq {
+            field: "num".into(),
+            value: json!(1),
+        },
+        s3v_filter::Filter::Eq {
+            field: "num".into(),
+            value: json!(1.0),
+        },
+        s3v_filter::Filter::Ne {
+            field: "num".into(),
+            value: json!(1),
+        },
+        s3v_filter::Filter::NumericEq {
+            field: "num".into(),
+            value: Number::from_f64(1.0).unwrap(),
+        },
+        s3v_filter::Filter::NumericNe {
+            field: "num".into(),
+            value: Number::from(1),
+        },
+        s3v_filter::Filter::Eq {
+            field: "opt".into(),
+            value: json!(0),
+        },
+        s3v_filter::Filter::NumericEq {
+            field: "opt".into(),
+            value: Number::from(0),
+        },
+        // 2^53, 2^53+1, i64::MAX, u64::MAX, i64::MIN
+        s3v_filter::Filter::Gt {
+            field: "num".into(),
+            value: two_pow_53_f64.clone(),
+        },
+        s3v_filter::Filter::Gte {
+            field: "num".into(),
+            value: two_pow_53_f64.clone(),
+        },
+        s3v_filter::Filter::Lt {
+            field: "num".into(),
+            value: two_pow_53_plus_1.clone(),
+        },
+        s3v_filter::Filter::Lte {
+            field: "num".into(),
+            value: Number::from(i64::MAX),
+        },
+        s3v_filter::Filter::Gt {
+            field: "num".into(),
+            value: Number::from(i64::MAX),
+        },
+        s3v_filter::Filter::Lte {
+            field: "num".into(),
+            value: Number::from(u64::MAX),
+        },
+        s3v_filter::Filter::Lt {
+            field: "num".into(),
+            value: Number::from(i64::MIN),
+        },
+        s3v_filter::Filter::Gte {
+            field: "num".into(),
+            value: Number::from_f64(-1.5).unwrap(),
+        },
+        // In / Nin across scalars, Null, int==float
+        s3v_filter::Filter::In {
+            field: "num".into(),
+            values: vec![json!(1.0), json!(i64::MAX), serde_json::Value::Null],
+        },
+        s3v_filter::Filter::Nin {
+            field: "num".into(),
+            values: vec![json!(1.0), json!(i64::MIN)],
+        },
+        s3v_filter::Filter::In {
+            field: "opt".into(),
+            values: vec![serde_json::Value::Null, json!("present")],
+        },
+        s3v_filter::Filter::Nin {
+            field: "opt".into(),
+            values: vec![serde_json::Value::Null],
+        },
+        s3v_filter::Filter::In {
+            field: "tier".into(),
+            values: vec![json!("gold"), json!("bronze")],
+        },
+        // Compound And / Or
+        s3v_filter::Filter::And {
+            filters: vec![
+                s3v_filter::Filter::Eq {
+                    field: "tier".into(),
+                    value: json!("gold"),
+                },
+                s3v_filter::Filter::Gte {
+                    field: "num".into(),
+                    value: two_pow_53.clone(),
+                },
+            ],
+        },
+        s3v_filter::Filter::Or {
+            filters: vec![
+                s3v_filter::Filter::Eq {
+                    field: "tier".into(),
+                    value: json!("bronze"),
+                },
+                s3v_filter::Filter::Lt {
+                    field: "num".into(),
+                    value: Number::from(0),
+                },
+                s3v_filter::Filter::Exists {
+                    field: "flag".into(),
+                    exists: true,
+                },
+            ],
+        },
+    ];
+
+    // Evaluate twice so both first-use column build and warm cached evaluation are checked.
+    for pass in 0..2 {
+        for (f_idx, filter) in filters.iter().enumerate() {
+            for (row, doc) in docs.iter().enumerate() {
+                let expected = s3v_filter::matches(filter, &doc.document.metadata);
+                let path_a = page
+                    .matches_filter_at_with_derived(row, filter, false)
+                    .unwrap();
+                let path_b = page
+                    .matches_filter_at_with_derived(row, filter, true)
+                    .unwrap();
+                assert_eq!(
+                    path_a, expected,
+                    "pass={pass} filter={f_idx} row={row} path_a mismatch for {filter:?}"
+                );
+                assert_eq!(
+                    path_b, expected,
+                    "pass={pass} filter={f_idx} row={row} path_b mismatch for {filter:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(page.is_derived_column_fallback("tier"), Some(false));
+    assert_eq!(page.is_derived_column_fallback("num"), Some(false));
+    assert_eq!(page.is_derived_column_fallback("never_seen"), Some(false));
+}
+
+#[test]
+fn derived_filter_columns_fallback_on_unsupported_high_cardinality_pool_exhaustion_and_reclaim_on_drop()
+ {
+    use serde_json::json;
+
+    let make_doc = |idx: usize, metadata: BTreeMap<String, serde_json::Value>| VersionedDocument {
+        sequence: idx as u64 + 1,
+        document: Document {
+            key: format!("doc-{idx:04}"),
+            vector: vec![1.0, 0.0],
+            metadata,
+            text: None,
+        },
+    };
+
+    // 1. Unsupported (Array / Object) and high-cardinality strings (> len/2 for len >= 16) mark FallbackJson.
+    let docs_mixed: Vec<VersionedDocument> = (0..32)
+        .map(|i| {
+            let mut meta = BTreeMap::from([
+                ("tier".into(), json!(format!("t-{}", i % 4))),
+                ("unique_id".into(), json!(format!("uuid-{i:04}"))),
+            ]);
+            if i == 10 {
+                meta.insert("nested".into(), json!([1, 2, 3]));
+            } else if i == 11 {
+                meta.insert("nested".into(), json!({"k": "v"}));
+            }
+            make_doc(i, meta)
+        })
+        .collect();
+    let pool = super::read_cache::SharedSnapshotBytePool::new(1024 * 1024);
+    let mut page = CachedRerankPage::from_validated_sorted_vec(docs_mixed.clone(), Metric::Cosine);
+    let base_charge = page.resident_bytes_estimate();
+    assert!(pool.try_reserve(base_charge));
+    page.attach_derived_pool(Arc::clone(&pool), None);
+
+    let f_tier = s3v_filter::Filter::Eq {
+        field: "tier".into(),
+        value: json!("t-2"),
+    };
+    let f_uuid = s3v_filter::Filter::Eq {
+        field: "unique_id".into(),
+        value: json!("uuid-0007"),
+    };
+    let f_nested = s3v_filter::Filter::Exists {
+        field: "nested".into(),
+        exists: true,
+    };
+    for (row, doc) in docs_mixed.iter().enumerate() {
+        for filter in [&f_tier, &f_uuid, &f_nested] {
+            let expected = s3v_filter::matches(filter, &doc.document.metadata);
+            assert_eq!(
+                page.matches_filter_at_with_derived(row, filter, true)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+    assert_eq!(page.is_derived_column_fallback("tier"), Some(false));
+    assert_eq!(page.is_derived_column_fallback("unique_id"), Some(true));
+    assert_eq!(page.is_derived_column_fallback("nested"), Some(true));
+    let reserved_for_tier = page.derived_reserved_bytes();
+    assert!(reserved_for_tier > 0);
+    assert_eq!(pool.used_bytes(), base_charge + reserved_for_tier);
+    drop(page);
+    pool.release(base_charge);
+    assert_eq!(
+        pool.used_bytes(),
+        0,
+        "derived bytes must be released on Drop"
+    );
+
+    // 2. High-cardinality > 1024 distinct strings on large page falls back cleanly.
+    let docs_large: Vec<VersionedDocument> = (0..2200)
+        .map(|i| {
+            make_doc(
+                i,
+                BTreeMap::from([("big_str".into(), json!(format!("s-{}", i % 1050)))]),
+            )
+        })
+        .collect();
+    let large_page =
+        CachedRerankPage::from_validated_sorted_vec(docs_large.clone(), Metric::Cosine);
+    let f_big = s3v_filter::Filter::Eq {
+        field: "big_str".into(),
+        value: json!("s-1000"),
+    };
+    assert!(
+        large_page
+            .matches_filter_at_with_derived(1000, &f_big, true)
+            .unwrap()
+    );
+    assert_eq!(large_page.is_derived_column_fallback("big_str"), Some(true));
+
+    // 3. Pool-budget exhaustion falls back cleanly without exceeding pool limit, and recovers when room frees.
+    let tight_docs: Vec<VersionedDocument> = (0..64)
+        .map(|i| {
+            make_doc(
+                i,
+                BTreeMap::from([("tier".into(), json!(format!("t-{}", i % 4)))]),
+            )
+        })
+        .collect();
+    let mut tight_page =
+        CachedRerankPage::from_validated_sorted_vec(tight_docs.clone(), Metric::Cosine);
+    let tight_base = tight_page.resident_bytes_estimate();
+    let tight_pool = super::read_cache::SharedSnapshotBytePool::new(tight_base + 4096);
+    assert!(tight_pool.try_reserve(tight_base + 4064));
+    tight_page.attach_derived_pool(Arc::clone(&tight_pool), None);
+    for (row, doc) in tight_docs.iter().enumerate() {
+        let expected = s3v_filter::matches(&f_tier, &doc.document.metadata);
+        assert_eq!(
+            tight_page
+                .matches_filter_at_with_derived(row, &f_tier, true)
+                .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(tight_page.derived_reserved_bytes(), 0);
+    assert!(tight_pool.used_bytes() <= tight_pool.limit());
+    // Free external headroom and verify the same page recovers and caches the column.
+    tight_pool.release(4064);
+    assert_eq!(
+        tight_page
+            .matches_filter_at_with_derived(0, &f_tier, true)
+            .unwrap(),
+        s3v_filter::matches(&f_tier, &tight_docs[0].document.metadata)
+    );
+    assert!(tight_page.derived_reserved_bytes() > 0);
+    drop(tight_page);
+    tight_pool.release(tight_base);
+    assert_eq!(tight_pool.used_bytes(), 0);
+
+    // 4. Corrupt JSON fails closed on Path B as well.
+    let mut corrupt_page =
+        CachedRerankPage::from_validated_sorted_vec(docs_mixed[..4].to_vec(), Metric::Cosine);
+    corrupt_page.corrupt_metadata_json_for_test(b"{corrupt");
+    assert!(matches!(
+        corrupt_page.matches_filter_at_with_derived(0, &f_tier, true),
+        Err(crate::QueryError::Corrupt(_))
+    ));
+    assert!(matches!(
+        corrupt_page.matches_filter_at_with_derived(
+            0,
+            &s3v_filter::Filter::Exists {
+                field: "tier".into(),
+                exists: false,
+            },
+            true
+        ),
+        Err(crate::QueryError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn derived_filter_columns_task_local_scopes_without_mutating_default() {
+    assert!(SnapshotCache::default_derived_filter_columns());
+    assert!(super::compact_search::derived_filter_columns_enabled());
+    SnapshotCache::with_derived_filter_columns(false, async {
+        assert!(!super::compact_search::derived_filter_columns_enabled());
+        SnapshotCache::with_derived_filter_columns(true, async {
+            assert!(super::compact_search::derived_filter_columns_enabled());
+        })
+        .await;
+        assert!(!super::compact_search::derived_filter_columns_enabled());
+    })
+    .await;
+    assert!(super::compact_search::derived_filter_columns_enabled());
+}
