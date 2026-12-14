@@ -100,9 +100,9 @@ pub(crate) use centroid_blocks::{
     MAX_BYTES as MAX_CENTROID_BYTES, MAX_PAGES as MAX_CENTROID_PAGES,
 };
 pub(crate) use centroid_blocks::{
-    is_candidate_bundle, read_page as read_centroid_page,
-    read_page_with_budget as read_centroid_page_with_budget, read_rerank_page,
-    read_rerank_page_selected_with_workspace, read_rerank_page_with_workspace,
+    evict_columnar_rerank_index_cache_for_tenant, is_candidate_bundle,
+    read_page as read_centroid_page, read_page_with_budget as read_centroid_page_with_budget,
+    read_rerank_page, read_rerank_page_selected_with_workspace, read_rerank_page_with_workspace,
 };
 #[cfg(test)]
 use planning::encode_pages;

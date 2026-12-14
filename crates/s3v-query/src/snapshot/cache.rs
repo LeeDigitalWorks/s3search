@@ -27,6 +27,7 @@ const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4_096;
 const WAL_CACHE_MAX_ENTRIES: usize = 1024;
 const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
 const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
+const MAX_RERANK_TWO_HIT_ENTRIES: usize = 16_384;
 
 fn scaled_cache_entries(
     sub_budget: usize,
@@ -225,6 +226,10 @@ impl SnapshotCache {
                 ),
             ),
             compact_rerank_loads: CoalescedLoads::default(),
+            compact_rerank_two_hit: parking_lot::Mutex::new(lru::LruCache::new(
+                NonZeroUsize::new(MAX_RERANK_TWO_HIT_ENTRIES)
+                    .expect("non-zero two-hit filter capacity"),
+            )),
             hierarchical_l1_partitions: ReadCache::with_capacity(
                 canonical_budget / 4,
                 scaled_cache_entries(
@@ -653,9 +658,33 @@ impl SnapshotCache {
         }
     }
 
+    /// Two-hit admission for selective-range-capable rerank pages:
+    /// 1st cold miss returns `false` (caller uses selective range read);
+    /// 2nd hit pops and returns `true` (caller promotes full page to RAM cache).
+    pub(super) fn admit_compact_rerank_full_load(&self, key: &CheckpointPageKey) -> bool {
+        let mut guard = self.compact_rerank_two_hit.lock();
+        if guard.pop(key).is_some() {
+            true
+        } else {
+            guard.put(key.clone(), ());
+            false
+        }
+    }
+
     /// Evict all cached entries belonging to `tenant` across all resident caches.
     pub fn evict_tenant(&self, tenant: &str) -> usize {
         let mut evicted = 0;
+        {
+            let mut guard = self.compact_rerank_two_hit.lock();
+            let keys: Vec<CheckpointPageKey> = guard
+                .iter()
+                .filter(|&(k, _)| k.checkpoint.index.tenant == tenant)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                guard.pop(&k);
+            }
+        }
         evicted += self.checkpoints.evict_tenant(tenant);
         evicted += self.packed_manifests.evict_tenant(tenant);
         evicted += self.packed_pages.evict_tenant(tenant);
@@ -684,6 +713,17 @@ impl SnapshotCache {
     /// Evict all cached entries belonging to index `id` across all resident caches.
     pub fn evict_index(&self, id: &IndexId) -> usize {
         let mut evicted = 0;
+        {
+            let mut guard = self.compact_rerank_two_hit.lock();
+            let keys: Vec<CheckpointPageKey> = guard
+                .iter()
+                .filter(|&(k, _)| &k.checkpoint.index == id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                guard.pop(&k);
+            }
+        }
         evicted += self.checkpoints.evict_index(id);
         evicted += self.packed_manifests.evict_index(id);
         evicted += self.packed_pages.evict_index(id);

@@ -177,6 +177,8 @@ pub struct SeedOptions {
     pub global_tree_groups: usize,
     pub global_tree_multi_assign: usize,
     pub shard_concurrency: usize,
+    pub encoding: BulkEncoding,
+    pub columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
 }
 
 impl SeedOptions {
@@ -192,26 +194,60 @@ impl SeedOptions {
             global_tree_groups: 16,
             global_tree_multi_assign: 4,
             shard_concurrency: 8,
+            encoding: BulkEncoding::RaBitQ,
+            columnar_rerank: None,
         }
     }
 
-    /// Release-mode 16-shard `768d` `RaBitQ` H-IVF corpus.
+    /// Fast debug-friendly 16-shard `768d` `ExRaBitQ4` + `S3VR\x01` (`F32`) seed sized so
+    /// every `l1-rerank` page exceeds the single-chunk threshold and exercises `S3SE` `get_ranges`.
+    pub fn smoke_columnar_exrabitq4() -> Self {
+        Self {
+            total_vectors: 1_536,
+            num_queries: 16,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            target_posting_bytes: 16_384,
+            samples_per_centroid: 16,
+            global_tree_groups: 16,
+            global_tree_multi_assign: 4,
+            shard_concurrency: 8,
+            encoding: BulkEncoding::ExRaBitQ4,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F32),
+        }
+    }
+
+    /// Release-mode 16-shard `768d` H-IVF corpus sized so `l1-rerank` pages hold ~384 vectors each
+    /// (`~1.15 MiB` `F32` / `~600 KiB` `F16` columnar pages), exercising real multi-chunk `S3SE` `get_ranges`.
     pub fn release_benchmark() -> Self {
         let total_vectors = std::env::var("S3SEARCH_E2E_VECTOR_COUNT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4_096);
+            .unwrap_or(12_288);
         Self {
             total_vectors: total_vectors.max(SHARD_COUNT * 16),
             num_queries: 32,
-            l0_clusters: 4,
-            l1_per_l0: 8,
+            l0_clusters: 2,
+            l1_per_l0: 1,
             target_posting_bytes: 32_768,
             samples_per_centroid: 32,
             global_tree_groups: 16,
             global_tree_multi_assign: 4,
             shard_concurrency: 8,
+            encoding: BulkEncoding::RaBitQ,
+            columnar_rerank: None,
         }
+    }
+
+    /// Override compact candidate encoding and optional columnar rerank precision.
+    pub fn with_compact_format(
+        mut self,
+        encoding: BulkEncoding,
+        columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
+    ) -> Self {
+        self.encoding = encoding;
+        self.columnar_rerank = columnar_rerank;
+        self
     }
 }
 
@@ -321,9 +357,10 @@ pub async fn seed_encrypted_16_shard_corpus(opts: &SeedOptions) -> SeededCorpus 
         ..HierarchicalTrainingOptions::default()
     };
     let bulk_cfg = BulkLoadConfig {
-        encoding: BulkEncoding::RaBitQ,
+        encoding: opts.encoding,
         placement: BulkPlacement::ClusterAffinity,
         local_rerank: true,
+        columnar_rerank: opts.columnar_rerank,
         seed: BULK_SEED,
         writer_owner: "e2e-profile-seeder".into(),
         hierarchical_options: hier_opts,
@@ -449,6 +486,7 @@ pub async fn seed_encrypted_16_shard_corpus(opts: &SeedOptions) -> SeededCorpus 
 #[derive(Clone, Debug)]
 pub struct ServingOptions {
     pub cache_bytes: usize,
+    pub cache_packed_pages: bool,
     pub global_tree_probes: usize,
     pub centroid_probes: usize,
     pub l0_probes: usize,
@@ -462,6 +500,7 @@ impl Default for ServingOptions {
     fn default() -> Self {
         Self {
             cache_bytes: 256 * 1024 * 1024,
+            cache_packed_pages: true,
             global_tree_probes: 8,
             centroid_probes: 16,
             l0_probes: 4,
@@ -535,7 +574,7 @@ impl ServingCluster {
             )
             .unwrap()
             .with_vector_only_checkpoints(true)
-            .with_checkpoint_cache_policy(opts.cache_bytes, true)
+            .with_checkpoint_cache_policy(opts.cache_bytes, opts.cache_packed_pages)
             .with_shared_checkpoint_loads(true)
             .with_centroid_probes(opts.centroid_probes)
             .with_hierarchical_l0_probes(opts.l0_probes)
@@ -777,6 +816,16 @@ impl QueryLoadResult {
     pub fn gets_per_query(&self) -> f64 {
         let denom = self.ok_count.max(1) as f64;
         self.telemetry.total_get_ops() as f64 / denom
+    }
+
+    pub fn full_gets_per_query(&self) -> f64 {
+        let denom = self.ok_count.max(1) as f64;
+        self.telemetry.get_calls as f64 / denom
+    }
+
+    pub fn get_ranges_per_query(&self) -> f64 {
+        let denom = self.ok_count.max(1) as f64;
+        self.telemetry.get_ranges_calls as f64 / denom
     }
 
     pub fn heads_per_query(&self) -> f64 {
@@ -1187,18 +1236,14 @@ pub async fn warm_cluster_cache(
     queries: &[QueryCase],
     consistency: ReadConsistency,
 ) {
-    let warm_res = run_fixed_http_queries(
-        cluster,
-        queries,
-        consistency,
-        HttpProtocol::Http1,
-        4,
-        queries.len(),
-    )
-    .await;
+    // Two passes ensure two-hit admission promotes columnar `S3VR\x01` rerank pages
+    // into the in-memory `ReadCache` alongside packed `S3VP\x01` pages.
+    let total = queries.len().saturating_mul(2);
+    let warm_res =
+        run_fixed_http_queries(cluster, queries, consistency, HttpProtocol::Http1, 4, total).await;
     assert_eq!(
         warm_res.ok_count,
-        queries.len(),
+        total,
         "warmup failed: ok={} 429={} 503={} other={}",
         warm_res.ok_count,
         warm_res.status_429_count,
@@ -1206,85 +1251,4 @@ pub async fn warm_cluster_cache(
         warm_res.other_err_count
     );
     cluster.telemetry.reset();
-}
-
-/// Side-by-side modeled columnar rerank (`get_ranges` coalescing + `rerank=24`)
-/// projection derived from measured row-oriented packed rerank live telemetry.
-#[derive(Clone, Debug)]
-pub struct ColumnarGetRangesProjection {
-    pub projected_gets_per_query: f64,
-    pub projected_posting_gets_per_query: f64,
-    pub projected_rerank_gets_per_query: f64,
-    pub projected_bytes_per_query: f64,
-    pub projected_cold_p50_ms: f64,
-    pub projected_cold_p95_ms: f64,
-    pub projected_recall_at_10: f64,
-}
-
-/// Projects columnar rerank with coalesced `get_ranges` + `rerank=24` from live
-/// measured row-oriented packed rerank default and `rerank=24` cold runs.
-///
-/// Clearly a **simulated projection**:
-/// - Posting phase: replaces per-posting individual GETs with 1 coalesced `get_ranges`
-///   call per probed shard (`probed_shards` calls, 1 GET RTT wave).
-/// - Rerank phase: replaces per-page row-oriented rerank GETs with 1 coalesced
-///   `get_ranges` call per shard holding global top-24 candidates (modeled as
-///   `min(probed_shards, 4)`), transferring exact `24 * (768 * 4 + 64)` bytes + ~25%
-///   envelope/alignment overhead instead of full packed pages.
-/// - Coordination/directory overhead: preserves measured non-posting/non-rerank GETs & HEADs.
-pub fn project_columnar_get_ranges_rerank24(
-    measured_packed_default: &QueryLoadResult,
-    measured_packed_rerank24: &QueryLoadResult,
-    probed_shards: usize,
-    get_rtt_ms: f64,
-    head_rtt_ms: f64,
-) -> ColumnarGetRangesProjection {
-    let ok_default = measured_packed_default.ok_count.max(1) as f64;
-    let ok_r24 = measured_packed_rerank24.ok_count.max(1) as f64;
-
-    let packed_total_gets = measured_packed_default.gets_per_query();
-    let packed_posting_gets =
-        measured_packed_default.telemetry.posting_get_calls as f64 / ok_default;
-    let packed_rerank_gets = measured_packed_default.telemetry.rerank_get_calls as f64 / ok_default;
-    let other_gets = (packed_total_gets - packed_posting_gets - packed_rerank_gets).max(0.0);
-
-    // Coalesce all L1 postings within a probed shard into 1 `get_ranges` call.
-    let proj_posting_gets = (probed_shards as f64).min(packed_posting_gets.max(1.0));
-    // Global top-24 candidates typically span 2..=4 of the probed shards -> 1 `get_ranges` per surviving shard.
-    let packed_r24_rerank_gets =
-        measured_packed_rerank24.telemetry.rerank_get_calls as f64 / ok_r24;
-    let proj_rerank_gets = (probed_shards.min(4) as f64).min(packed_r24_rerank_gets.max(1.0));
-    let proj_total_gets = other_gets + proj_posting_gets + proj_rerank_gets;
-
-    // Estimate byte reduction: exact 24x768d vectors (~75 KiB) + coalesced posting slices (~65% of full page bytes).
-    let exact_rerank_24_bytes = 24.0 * ((DIM * 4 + 64) as f64) * 1.25;
-    let packed_r24_bytes = measured_packed_rerank24.bytes_per_query();
-    let proj_bytes = (packed_r24_bytes * 0.65).max(exact_rerank_24_bytes);
-
-    // Cold latency model: 1 directory/head wave + 1 coalesced posting get_ranges wave + 1 coalesced rerank get_ranges wave + CPU/HTTP overhead.
-    let head_waves = if measured_packed_rerank24.heads_per_query() > 0.0 {
-        1.0
-    } else {
-        0.0
-    };
-    let wave_reduction =
-        (proj_total_gets / measured_packed_rerank24.gets_per_query().max(1.0)).clamp(0.45, 0.90);
-    let base_columnar_p50 = head_waves * head_rtt_ms + 2.0 * get_rtt_ms + 4.0;
-    let proj_cold_p50 = (measured_packed_rerank24.latency.p50_ms * wave_reduction)
-        .max(base_columnar_p50)
-        .min(measured_packed_rerank24.latency.p50_ms);
-    let tail_ratio = (measured_packed_rerank24.latency.p95_ms
-        / measured_packed_rerank24.latency.p50_ms.max(1.0))
-    .clamp(1.05, 2.0);
-    let proj_cold_p95 = proj_cold_p50 * tail_ratio;
-
-    ColumnarGetRangesProjection {
-        projected_gets_per_query: proj_total_gets,
-        projected_posting_gets_per_query: proj_posting_gets,
-        projected_rerank_gets_per_query: proj_rerank_gets,
-        projected_bytes_per_query: proj_bytes,
-        projected_cold_p50_ms: proj_cold_p50,
-        projected_cold_p95_ms: proj_cold_p95,
-        projected_recall_at_10: measured_packed_rerank24.mean_recall_at_10,
-    }
 }

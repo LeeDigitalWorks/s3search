@@ -89,7 +89,11 @@ impl HierarchicalL1Partition {
 
     #[cfg(test)]
     pub(crate) fn rotated_centers(&self, dimension: usize) -> Option<&[Arc<[f64]>]> {
-        if self.compact_encoding != Some(Encoding::RaBitQ) || dimension == 0 {
+        if !matches!(
+            self.compact_encoding,
+            Some(Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4)
+        ) || dimension == 0
+        {
             return None;
         }
         self.rotated_centers
@@ -107,7 +111,11 @@ impl HierarchicalL1Partition {
     }
 
     pub(crate) fn rotated_centers_f32(&self, dimension: usize) -> Option<&[Arc<[f32]>]> {
-        if self.compact_encoding != Some(Encoding::RaBitQ) || dimension == 0 {
+        if !matches!(
+            self.compact_encoding,
+            Some(Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4)
+        ) || dimension == 0
+        {
             return None;
         }
         self.rotated_centers_f32
@@ -170,6 +178,25 @@ impl CompactPageRecords {
 pub trait SnapshotRead: Send + Sync {
     /// Read validated plaintext from the existing root BlobStore boundary.
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
+
+    /// Read validated plaintext byte slices from `reference` (using verified range reads when supported).
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        let map_layout = |err: s3v_format::layout::LayoutError| match err {
+            s3v_format::layout::LayoutError::Invalid(m) => QueryError::Invalid(m),
+            s3v_format::layout::LayoutError::Corrupt(m) => QueryError::Corrupt(m),
+            s3v_format::layout::LayoutError::Capacity(m) => QueryError::Capacity(m),
+            s3v_format::layout::LayoutError::Unauthorized => {
+                QueryError::Invalid("unauthorized layout access".into())
+            }
+        };
+        s3v_format::layout::validate_plaintext_ranges(ranges).map_err(map_layout)?;
+        let plaintext = self.get(reference).await?;
+        s3v_format::layout::slice_plaintext_ranges(&plaintext, ranges).map_err(map_layout)
+    }
 
     /// Optional work observation owned by the current protected query.
     fn route_work(&self) -> Option<&super::QueryRouteWork> {
@@ -540,6 +567,11 @@ pub trait ProtectedCheckpointView: Send + Sync {
     ) -> Result<CompactPageRecords> {
         self.read_rerank_page_with_workspace(store, reference, workspace)
             .await
+    }
+    /// Returns true if cold reads of `reference` should use selective range reads
+    /// before promoting the full page into RAM cache on a repeat hit.
+    fn rerank_page_prefers_selective(&self, _reference: &ObjectRef) -> bool {
+        false
     }
     async fn read_candidate_batch(
         &self,

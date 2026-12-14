@@ -20,6 +20,7 @@ pub const SHA256_HEX_BYTES: usize = 64;
 pub const ENVELOPE_HEADER_BYTES: usize = 16;
 pub const MAX_PLAINTEXT_OBJECT_BYTES: usize = MAX_BATCH_BYTES + ENVELOPE_HEADER_BYTES;
 pub const MAX_OBJECT_BYTES: usize = MAX_BATCH_BYTES + 8192;
+pub const MAX_PLAINTEXT_RANGES: usize = 1024;
 const MAGIC: &[u8; 4] = b"S3SW";
 const VERSION: u32 = 1;
 
@@ -1278,6 +1279,47 @@ pub fn decode_envelope(encoded: Bytes) -> Result<Bytes, LayoutError> {
         return Err(corrupt("invalid envelope payload length"));
     }
     Ok(encoded.slice(ENVELOPE_HEADER_BYTES..))
+}
+
+/// Validates a batch of plaintext byte ranges before I/O or slicing.
+pub fn validate_plaintext_ranges(ranges: &[std::ops::Range<u64>]) -> Result<(), LayoutError> {
+    if ranges.len() > MAX_PLAINTEXT_RANGES {
+        return Err(invalid("plaintext range batch exceeds limit"));
+    }
+    let mut total = 0usize;
+    for range in ranges {
+        if range.start > range.end {
+            return Err(corrupt("plaintext range start exceeds end"));
+        }
+        let span = usize::try_from(range.end - range.start)
+            .map_err(|_| corrupt("plaintext range length overflow"))?;
+        total = total
+            .checked_add(span)
+            .filter(|&sum| sum <= MAX_BATCH_BYTES)
+            .ok_or_else(|| LayoutError::Capacity("plaintext range batch exceeds 1 MiB".into()))?;
+    }
+    Ok(())
+}
+
+/// Validates and slices requested plaintext byte ranges out of a decoded full payload.
+pub fn slice_plaintext_ranges(
+    plaintext: &Bytes,
+    ranges: &[std::ops::Range<u64>],
+) -> Result<Vec<Bytes>, LayoutError> {
+    validate_plaintext_ranges(ranges)?;
+    let len = plaintext.len() as u64;
+    let mut out = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if range.end > len {
+            return Err(corrupt("plaintext range out of bounds"));
+        }
+        let start =
+            usize::try_from(range.start).map_err(|_| corrupt("plaintext range offset overflow"))?;
+        let end =
+            usize::try_from(range.end).map_err(|_| corrupt("plaintext range offset overflow"))?;
+        out.push(plaintext.slice(start..end));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

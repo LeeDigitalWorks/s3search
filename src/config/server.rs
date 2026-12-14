@@ -1007,10 +1007,10 @@ impl IndexingSection {
         )?;
         if !matches!(
             self.compact_candidates.as_str(),
-            "none" | "int8" | "one-bit" | "one_bit" | "rabitq"
+            "none" | "int8" | "one-bit" | "one_bit" | "rabitq" | "exrabitq2" | "exrabitq4"
         ) {
             return Err(Error::Invalid(
-                "indexing.compact_candidates must be none, int8, one-bit, one_bit or rabitq".into(),
+                "indexing.compact_candidates must be none, int8, one-bit, one_bit, rabitq, exrabitq2 or exrabitq4".into(),
             ));
         }
         if let Some(rerank) = self.compact_rerank {
@@ -1028,10 +1028,13 @@ impl IndexingSection {
         if self.hierarchical_ivf
             && (!self.vector_only_checkpoints
                 || !build_centroids
-                || !matches!(self.compact_candidates.as_str(), "none" | "int8" | "rabitq"))
+                || !matches!(
+                    self.compact_candidates.as_str(),
+                    "none" | "int8" | "rabitq" | "exrabitq2" | "exrabitq4"
+                ))
         {
             return Err(Error::Invalid(
-                "indexing.hierarchical_ivf requires vector-only centroid builds with compact_candidates none, int8 or rabitq"
+                "indexing.hierarchical_ivf requires vector-only centroid builds with compact_candidates none, int8, rabitq, exrabitq2 or exrabitq4"
                     .into(),
             ));
         }

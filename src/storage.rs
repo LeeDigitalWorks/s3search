@@ -29,10 +29,27 @@ pub use s3v_objstore::{
     ImmutableIoBudget, ORPHAN_GRACE, ORPHAN_GRACE_MS, PreparedBlob, S3Config, VerifiedOrphanProof,
 };
 
+/// One bounded page of objects under a prefix, with lookahead indicator.
+#[derive(Clone, Debug)]
+pub struct PrefixListingPage {
+    pub entries: Vec<object_store::ObjectMeta>,
+    pub has_more: bool,
+}
+
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef>;
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
+    /// Read validated plaintext slices for the requested byte `ranges` within `reference`.
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        s3v_format::layout::validate_plaintext_ranges(ranges)?;
+        let plaintext = self.get(reference).await?;
+        s3v_format::layout::slice_plaintext_ranges(&plaintext, ranges).map_err(Error::from)
+    }
     /// Prepare one exact immutable representation before reserving physical bytes.
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
         checked_path(key)?;
@@ -271,6 +288,36 @@ impl ObjectStoreBlob {
         Ok(self.inner.list_prefix_complete(prefix, max_entries).await?)
     }
 
+    pub async fn list_prefix_page(
+        &self,
+        prefix: &Path,
+        after: Option<&Path>,
+        max_entries: usize,
+    ) -> Result<PrefixListingPage> {
+        let page = self
+            .inner
+            .list_prefix_page(prefix, after, max_entries)
+            .await?;
+        Ok(PrefixListingPage {
+            entries: page.entries,
+            has_more: page.has_more,
+        })
+    }
+
+    pub async fn delete_global_tree_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        Ok(self
+            .inner
+            .delete_global_tree_orphan(tenant, logical_index, key, now_ms, last_modified_ms)
+            .await?)
+    }
+
     pub async fn read_coordination_bytes(
         &self,
         id: &IndexId,
@@ -300,6 +347,14 @@ impl BlobStore for ObjectStoreBlob {
 
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         Ok(s3v_objstore::BlobStore::get(&self.inner, reference).await?)
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        Ok(s3v_objstore::BlobStore::get_plaintext_ranges(&self.inner, reference, ranges).await?)
     }
 
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {

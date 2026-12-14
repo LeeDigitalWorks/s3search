@@ -118,8 +118,12 @@ impl ScaledFlatDirectory {
         let compact = self.recipe == RECIPE_COMPACT;
         let compact_mode = CompactRerankMode::from_clusters(prefix, clusters);
         let compact_encoding = if compact {
-            let Some(encoding @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) =
-                clusters.first().and_then(|block| block.encoding)
+            let Some(
+                encoding @ (CompactEncoding::Int8
+                | CompactEncoding::RaBitQ
+                | CompactEncoding::ExRaBitQ2
+                | CompactEncoding::ExRaBitQ4),
+            ) = clusters.first().and_then(|block| block.encoding)
             else {
                 return Err(corrupt("scaled flat compact encoding invalid"));
             };
@@ -528,8 +532,13 @@ impl ScaledPostings {
             .iter()
             .filter(|posting| !posting.pages.is_empty())
             .count();
-        if !matches!(encoding, CompactEncoding::Int8 | CompactEncoding::RaBitQ)
-            || dimension == 0
+        if !matches!(
+            encoding,
+            CompactEncoding::Int8
+                | CompactEncoding::RaBitQ
+                | CompactEncoding::ExRaBitQ2
+                | CompactEncoding::ExRaBitQ4
+        ) || dimension == 0
             || !encoding.supported(schema)
             || occupied == 0
             || occupied > MAX_SCALED_FLAT_CLUSTERS

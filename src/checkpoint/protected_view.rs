@@ -674,6 +674,14 @@ macro_rules! impl_protected_view {
                 .map_err(QueryError::backend)
             }
 
+            fn rerank_page_prefers_selective(&self, reference: &ObjectRef) -> bool {
+                self.0
+                    .hierarchical_ivf
+                    .as_ref()
+                    .is_some_and(|dir| dir.columnar_rerank.is_some() && dir.local_rerank)
+                    && reference.key.contains("/l1-rerank/")
+            }
+
             async fn read_candidate_batch(
                 &self,
                 store: SnapshotReadRef<'_>,
@@ -721,6 +729,8 @@ fn require_centroid_reference(
                     dir.recipe,
                     super::hierarchical_ivf::RECIPE_COMPACT_INT8
                         | super::hierarchical_ivf::RECIPE_COMPACT_RABITQ
+                        | super::hierarchical_ivf::RECIPE_COMPACT_EXRABITQ2
+                        | super::hierarchical_ivf::RECIPE_COMPACT_EXRABITQ4
                 ))
         {
             return Err(QueryError::backend(corrupt("unreferenced centroid object")));
@@ -839,7 +849,12 @@ impl RootCandidateBatch {
 
 impl ProtectedCandidateBatch for RootCandidateBatch {
     fn supports_prepared_rabitq(&self) -> bool {
-        self.encoding == s3v_index::Encoding::RaBitQ && self.dimension > 0
+        matches!(
+            self.encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        ) && self.dimension > 0
     }
 
     fn frame_for_member(&self, member: usize) -> QueryResult<Option<CandidateFrame<'_>>> {

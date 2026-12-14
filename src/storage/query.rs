@@ -92,6 +92,27 @@ impl BlobStore for DeadlineQueryStore<'_> {
         Ok(bytes)
     }
 
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        check_query_deadline(self.deadline)?;
+        let slices = timeout_at(
+            self.deadline,
+            self.store.get_plaintext_ranges(reference, ranges),
+        )
+        .await
+        .map_err(|_| query_deadline_error())?
+        .inspect_err(|error| {
+            if matches!(error, Error::Capacity(reason) if reason == "storage pending operation limit") {
+                crate::read_trace::pending_get(&reference.key);
+            }
+        })?;
+        check_query_deadline(self.deadline)?;
+        Ok(slices)
+    }
+
     async fn read_global_tree_head(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
         check_query_deadline(self.deadline)?;
         let result = timeout_at(self.deadline, self.store.read_global_tree_head(key))
@@ -146,6 +167,26 @@ impl SnapshotRead for RootQueryStore<'_> {
         Ok(bytes)
     }
 
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> s3v_query::Result<Vec<Bytes>> {
+        if let Some(work) = self.work {
+            work.start_object_get();
+        }
+        let slices = self
+            .store
+            .get_plaintext_ranges(reference, ranges)
+            .await
+            .map_err(QueryError::backend)?;
+        if let Some(work) = self.work {
+            let bytes: u64 = slices.iter().map(|s| s.len() as u64).sum();
+            work.complete_object_range_get(bytes);
+        }
+        Ok(slices)
+    }
+
     fn route_work(&self) -> Option<&QueryRouteWork> {
         self.work
     }
@@ -170,6 +211,17 @@ impl BlobStore for QueryStore<'_> {
 
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         self.0.get(reference).await.map_err(Error::from)
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.0
+            .get_plaintext_ranges(reference, ranges)
+            .await
+            .map_err(Error::from)
     }
 
     async fn delete(&self, _: &crate::model::IndexId, _: &ObjectRef) -> Result<()> {

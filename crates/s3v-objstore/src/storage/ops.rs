@@ -17,6 +17,13 @@ use object_store::{ObjectMeta, ObjectStoreExt, PutMode, PutOptions, path::Path};
 use s3v_proto::{IndexId, MAX_BATCH_BYTES, ObjectRef, RequestDecision};
 use std::{sync::Arc, time::Duration};
 
+/// One bounded page of objects under a prefix, with lookahead indicator.
+#[derive(Clone, Debug)]
+pub struct PrefixListingPage {
+    pub entries: Vec<ObjectMeta>,
+    pub has_more: bool,
+}
+
 impl ObjectStoreBlob {
     /// Read exact original encrypted bytes without minting mutation or copy
     /// authority. Envelope framing and original index/path are checked; callers
@@ -29,6 +36,30 @@ impl ObjectStoreBlob {
         self.read_optional_encrypted_ciphertext(id, reference)
             .await?
             .ok_or_else(|| Error::Corrupt("committed object is missing".into()))
+    }
+
+    /// List up to `max_entries` objects under `prefix`, optionally strictly after `after`.
+    /// Peeks one extra entry to set `has_more`; any stream error fails closed.
+    pub async fn list_prefix_page(
+        &self,
+        prefix: &Path,
+        after: Option<&Path>,
+        max_entries: usize,
+    ) -> Result<PrefixListingPage> {
+        let mut stream = match after {
+            Some(offset) => self.backend.list_with_offset(Some(prefix), offset),
+            None => self.backend.list(Some(prefix)),
+        };
+        let mut entries = Vec::with_capacity(max_entries.min(1024));
+        let mut has_more = false;
+        while let Some(meta) = stream.try_next().await.map_err(dependency)? {
+            if entries.len() >= max_entries {
+                has_more = true;
+                break;
+            }
+            entries.push(meta);
+        }
+        Ok(PrefixListingPage { entries, has_more })
     }
 
     /// List up to `max_entries` objects under `prefix`. Returns `Ok(None)` if the
@@ -69,6 +100,19 @@ impl ObjectStoreBlob {
                 encoded: Bytes,
             ) -> Result<Bytes> {
                 self.0.decrypt(context, encoded).await
+            }
+
+            async fn decrypt_ranges(
+                &self,
+                context: &s3v_format::layout::ScopedContext,
+                store: &dyn object_store::ObjectStore,
+                path: &Path,
+                expected_bytes: u64,
+                ranges: &[std::ops::Range<u64>],
+            ) -> Result<Option<Vec<Bytes>>> {
+                self.0
+                    .decrypt_ranges(context, store, path, expected_bytes, ranges)
+                    .await
             }
 
             fn inspect(_encoded: &[u8]) -> Result<crate::CipherIdentity> {
@@ -214,6 +258,43 @@ impl ObjectStoreBlob {
             }
         }
 
+        self.delete_aged_path(&path, proof.now_ms).await
+    }
+
+    /// Reclaim one unreferenced global read tree artifact after verifying canonical layout,
+    /// strict logical-index prefix scope, non-`/head` target, and `ORPHAN_GRACE`.
+    pub async fn delete_global_tree_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        s3v_format::layout::validate_resource_id(tenant)?;
+        s3v_format::layout::validate_resource_id(logical_index)?;
+        s3v_format::layout::validate_global_read_tree_key(key)?;
+        let scope_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}/");
+        if !key.starts_with(&scope_prefix) {
+            return Err(Error::Invalid(
+                "global read tree orphan key outside scope".into(),
+            ));
+        }
+        if key == format!("{scope_prefix}head") || key.ends_with("/head") {
+            return Err(Error::Invalid(
+                "global read tree head cannot be deleted as orphan".into(),
+            ));
+        }
+        if now_ms < last_modified_ms || now_ms - last_modified_ms < ORPHAN_GRACE_MS {
+            return Err(Error::Invalid(
+                "global read tree orphan age is below ORPHAN_GRACE".into(),
+            ));
+        }
+        let path = checked_path(key)?;
+        self.delete_aged_path(&path, now_ms).await
+    }
+
+    async fn delete_aged_path(&self, path: &Path, now_ms: u64) -> Result<()> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.delete_admission(deadline).await?;
         tokio::time::timeout_at(deadline, async {
@@ -223,20 +304,19 @@ impl ObjectStoreBlob {
                 .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
             let key_lock = self.writes.acquire(path.as_ref());
             let _write = immutable_write_lock(key_lock.mutex()).await;
-            let meta = match self.backend.head(&path).await {
+            let meta = match self.backend.head(path).await {
                 Ok(meta) => meta,
                 Err(object_store::Error::NotFound { .. }) => return Ok(()),
                 Err(error) => return Err(dependency(error)),
             };
             let head_modified_ms = u64::try_from(meta.last_modified.timestamp_millis())
                 .map_err(|_| Error::Corrupt("invalid object timestamp".into()))?;
-            if proof.now_ms < head_modified_ms || proof.now_ms - head_modified_ms < ORPHAN_GRACE_MS
-            {
+            if now_ms < head_modified_ms || now_ms - head_modified_ms < ORPHAN_GRACE_MS {
                 return Err(Error::Invalid(
                     "live object age is below ORPHAN_GRACE".into(),
                 ));
             }
-            match self.backend.delete(&path).await {
+            match self.backend.delete(path).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                 Err(error) => Err(dependency(error)),
             }
@@ -828,39 +908,113 @@ impl BlobStore for ObjectStoreBlob {
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.get_admission(deadline, &reference.key).await?;
-        let path = checked_path(&reference.key)
-            .map_err(|_| Error::Corrupt("invalid object reference key".into()))?;
-        if reference.bytes < ENVELOPE_HEADER_BYTES as u64
-            || reference.bytes > MAX_OBJECT_BYTES as u64
-            || reference.sha256.len() != 64
-            || !reference
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(Error::Corrupt(
-                "invalid object reference length or checksum".into(),
-            ));
-        }
+        let path = validate_object_ref_for_read(reference)?;
         tokio::time::timeout_at(deadline, async {
             let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
                 error.into_error(|| Error::Dependency("object read deadline exceeded".into()))
             })?;
             let encoded = self.read_committed(&path, reference).await?;
-            if let Some(codec) = &self.codec {
-                codec
-                    .decrypt(&encryption_context(&reference.key)?, encoded)
-                    .await
+            self.decrypt_committed_payload(&reference.key, encoded)
+                .await
+        })
+        .await
+        .map_err(|_| Error::Dependency("object read deadline exceeded".into()))?
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        s3v_format::layout::validate_plaintext_ranges(ranges)?;
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let _admission = self.get_admission(deadline, &reference.key).await?;
+        let path = validate_object_ref_for_read(reference)?;
+        tokio::time::timeout_at(deadline, async {
+            let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
+                error.into_error(|| Error::Dependency("object read deadline exceeded".into()))
+            })?;
+            let protected_checkpoint =
+                self.codec.is_some() && reference.key.split('/').nth(5) == Some("checkpoints");
+            let disk = if protected_checkpoint {
+                self.checkpoint_disk.as_ref()
             } else {
-                decode_envelope(encoded)
+                None
+            };
+            if let Some(disk) = disk
+                && let ciphertext_cache::CacheReadOutcome::Hit(encoded) = disk.get(reference).await
+            {
+                if let Some(metrics) = &self.metrics {
+                    metrics.observe_checkpoint_storage_read("disk", reference.bytes);
+                }
+                let plaintext = self
+                    .decrypt_committed_payload(&reference.key, encoded)
+                    .await?;
+                return Ok(s3v_format::layout::slice_plaintext_ranges(
+                    &plaintext, ranges,
+                )?);
             }
+            if let Some(codec) = &self.codec {
+                let context = encryption_context(&reference.key)?;
+                if let Some(slices) = codec
+                    .decrypt_ranges(
+                        &context,
+                        self.backend.as_ref(),
+                        &path,
+                        reference.bytes,
+                        ranges,
+                    )
+                    .await?
+                {
+                    if slices.len() != ranges.len() {
+                        return Err(Error::Corrupt("decrypted range count mismatch".into()));
+                    }
+                    if protected_checkpoint && let Some(metrics) = &self.metrics {
+                        let read_bytes: u64 = slices.iter().map(|s| s.len() as u64).sum();
+                        metrics.observe_checkpoint_storage_read("object", read_bytes);
+                    }
+                    return Ok(slices);
+                }
+            }
+            let encoded = self.read_committed(&path, reference).await?;
+            let plaintext = self
+                .decrypt_committed_payload(&reference.key, encoded)
+                .await?;
+            Ok(s3v_format::layout::slice_plaintext_ranges(
+                &plaintext, ranges,
+            )?)
         })
         .await
         .map_err(|_| Error::Dependency("object read deadline exceeded".into()))?
     }
 }
 
+fn validate_object_ref_for_read(reference: &ObjectRef) -> Result<Path> {
+    let path = checked_path(&reference.key)
+        .map_err(|_| Error::Corrupt("invalid object reference key".into()))?;
+    if reference.bytes < ENVELOPE_HEADER_BYTES as u64
+        || reference.bytes > MAX_OBJECT_BYTES as u64
+        || reference.sha256.len() != 64
+        || !reference
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Corrupt(
+            "invalid object reference length or checksum".into(),
+        ));
+    }
+    Ok(path)
+}
+
 impl ObjectStoreBlob {
+    async fn decrypt_committed_payload(&self, key: &str, encoded: Bytes) -> Result<Bytes> {
+        if let Some(codec) = &self.codec {
+            codec.decrypt(&encryption_context(key)?, encoded).await
+        } else {
+            decode_envelope(encoded)
+        }
+    }
     // Only a contended operation in the current builder's canonical index is
     // eligible. Foreign objects, foreground reads and metadata stay ordinary.
     fn checkpoint_pressure_operation(&self, key: &str, write: bool) -> Option<&'static str> {
@@ -1224,5 +1378,206 @@ impl ObjectStoreBlob {
             return Err(Error::Corrupt("recovered ciphertext scope".into()));
         }
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutPayload, PutResult, memory::InMemory,
+    };
+
+    #[tokio::test]
+    async fn list_prefix_page_paginates_peeks_has_more_and_fails_closed_on_stream_error() {
+        let backend = Arc::new(InMemory::new());
+        for i in 0..5u8 {
+            let path = Path::from(format!("v1/tenants/t/indexes/i/checkpoints/u-{i}/manifest"));
+            backend
+                .put(&path, Bytes::from_static(b"data").into())
+                .await
+                .unwrap();
+        }
+        let store = ObjectStoreBlob::new(backend.clone());
+        let prefix = Path::from("v1/tenants/t/indexes/i/checkpoints");
+
+        let p1 = store.list_prefix_page(&prefix, None, 2).await.unwrap();
+        assert_eq!(p1.entries.len(), 2);
+        assert!(p1.has_more);
+
+        let p2 = store
+            .list_prefix_page(&prefix, Some(&p1.entries[1].location), 2)
+            .await
+            .unwrap();
+        assert_eq!(p2.entries.len(), 2);
+        assert!(p2.has_more);
+
+        let p3 = store
+            .list_prefix_page(&prefix, Some(&p2.entries[1].location), 2)
+            .await
+            .unwrap();
+        assert_eq!(p3.entries.len(), 1);
+        assert!(!p3.has_more);
+
+        // Zero max_entries peeks one entry without consuming it.
+        let p0 = store.list_prefix_page(&prefix, None, 0).await.unwrap();
+        assert!(p0.entries.is_empty());
+        assert!(p0.has_more);
+
+        // Stream error on peeked extra entry fails closed.
+        #[derive(Debug)]
+        struct ErrorOnThirdStore(Arc<InMemory>);
+        impl std::fmt::Display for ErrorOnThirdStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ErrorOnThirdStore")
+            }
+        }
+        #[async_trait]
+        impl ObjectStore for ErrorOnThirdStore {
+            async fn put_opts(
+                &self,
+                l: &Path,
+                p: PutPayload,
+                o: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.0.put_opts(l, p, o).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                l: &Path,
+                o: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.0.put_multipart_opts(l, o).await
+            }
+            async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+                self.0.get_opts(l, o).await
+            }
+            fn delete_stream(
+                &self,
+                locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+                self.0.delete_stream(locs)
+            }
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.0
+                    .list(prefix)
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        if idx == 2 {
+                            Err(object_store::Error::Generic {
+                                store: "ErrorOnThirdStore",
+                                source: Box::new(std::io::Error::other("injected stream err")),
+                            })
+                        } else {
+                            item
+                        }
+                    })
+                    .boxed()
+            }
+            async fn list_with_delimiter(
+                &self,
+                p: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.0.list_with_delimiter(p).await
+            }
+            async fn copy_opts(
+                &self,
+                f: &Path,
+                t: &Path,
+                o: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.0.copy_opts(f, t, o).await
+            }
+        }
+
+        let fail_store = ObjectStoreBlob::new(Arc::new(ErrorOnThirdStore(backend)));
+        assert!(fail_store.list_prefix_page(&prefix, None, 2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_global_tree_orphan_validates_scope_head_key_and_grace() {
+        let backend = Arc::new(InMemory::new());
+        let store = ObjectStoreBlob::new(backend.clone());
+        let tenant = "tenant-a";
+        let logical_index = "idx-a";
+        let uuid = uuid::Uuid::new_v4();
+        let head_key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/head");
+        let valid_key =
+            format!("v1/tenants/{tenant}/global-trees/{logical_index}/{uuid}/l0-centers/0");
+        let other_idx_key = format!("v1/tenants/{tenant}/global-trees/idx-other/{uuid}/manifest");
+
+        for key in [&head_key, &valid_key, &other_idx_key] {
+            backend
+                .put(&Path::from(key.as_str()), Bytes::from_static(b"obj").into())
+                .await
+                .unwrap();
+        }
+        let meta = backend.head(&Path::from(valid_key.clone())).await.unwrap();
+        let last_ms = u64::try_from(meta.last_modified.timestamp_millis()).unwrap();
+        let aged_now_ms = last_ms + ORPHAN_GRACE_MS + 1_000;
+
+        // Reject /head, cross-index scope, non-canonical key, and young object.
+        assert!(
+            store
+                .delete_global_tree_orphan(tenant, logical_index, &head_key, aged_now_ms, last_ms)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_global_tree_orphan(
+                    tenant,
+                    logical_index,
+                    &other_idx_key,
+                    aged_now_ms,
+                    last_ms
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_global_tree_orphan(
+                    tenant,
+                    logical_index,
+                    &format!(
+                        "v1/tenants/{tenant}/global-trees/{logical_index}/not-a-uuid/manifest"
+                    ),
+                    aged_now_ms,
+                    last_ms
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_global_tree_orphan(
+                    tenant,
+                    logical_index,
+                    &valid_key,
+                    last_ms + ORPHAN_GRACE_MS - 1,
+                    last_ms
+                )
+                .await
+                .is_err()
+        );
+
+        // Aged valid artifact deletes cleanly and is idempotent if already absent.
+        store
+            .delete_global_tree_orphan(tenant, logical_index, &valid_key, aged_now_ms, last_ms)
+            .await
+            .unwrap();
+        assert!(backend.head(&Path::from(valid_key.clone())).await.is_err());
+        store
+            .delete_global_tree_orphan(tenant, logical_index, &valid_key, aged_now_ms, last_ms)
+            .await
+            .unwrap();
+        assert!(backend.head(&Path::from(head_key)).await.is_ok());
+        assert!(backend.head(&Path::from(other_idx_key)).await.is_ok());
     }
 }

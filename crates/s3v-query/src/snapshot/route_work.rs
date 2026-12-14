@@ -39,6 +39,10 @@ impl QueryRouteWork {
         self.object_bytes.fetch_add(reference.bytes, Relaxed);
     }
 
+    pub fn complete_object_range_get(&self, bytes: u64) {
+        self.object_bytes.fetch_add(bytes, Relaxed);
+    }
+
     pub fn actual(&self) -> QueryRouteActual {
         QueryRouteActual {
             probe_groups: self.probe_groups.load(Relaxed),

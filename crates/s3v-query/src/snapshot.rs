@@ -154,6 +154,7 @@ pub struct SnapshotCache {
     compact_candidate_loads: CoalescedLoads<CheckpointPageKey, CachedCandidateBatch>,
     compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
     compact_rerank_loads: CoalescedLoads<CheckpointPageKey, CachedRerankPage>,
+    compact_rerank_two_hit: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, ()>>,
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:
         CoalescedLoads<HierarchicalPartitionKey, HierarchicalL1Partition>,

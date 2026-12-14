@@ -20,7 +20,8 @@ pub use checkpoint::columnar_rerank::{
     COLUMNAR_RERANK_MAGIC, ColumnarRerankHeader, ColumnarRowMetadata, VectorStoragePrecision,
     decode_columnar_keys_and_sequences, decode_columnar_metadata_slice,
     decode_columnar_rerank_page, decode_columnar_vector_slice, encode_columnar_rerank_page,
-    encode_columnar_rerank_page_with_limit, f16_to_f32, f32_to_f16,
+    encode_columnar_rerank_page_with_limit, encode_columnar_rerank_pages_with_limit, f16_to_f32,
+    f32_to_f16,
 };
 pub use sharding::{
     MAX_LOGICAL_SHARDS, ShardRouting, bucket_index_for_index, shard_for_key, shard_for_key_bytes,

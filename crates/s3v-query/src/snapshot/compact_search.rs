@@ -1026,8 +1026,12 @@ impl CompactScoringScratch {
         q_rot: Option<&[f32]>,
         c_rot: Option<&[f32]>,
     ) -> Result<Option<&s3v_index::compact_candidates::PreparedRaBitQTables<4>>> {
-        if encoding == s3v_index::Encoding::RaBitQ
-            && let (Some(qr), Some(cr)) = (q_rot, c_rot)
+        if matches!(
+            encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        ) && let (Some(qr), Some(cr)) = (q_rot, c_rot)
             && let Some(tables) = self.tables.as_deref_mut()
             && tables.fill_rotated_diff_f32_with_scratch(dimension, qr, cr, &mut self.f32_buf)?
         {
@@ -1047,7 +1051,13 @@ struct CompactWaveScratch {
 
 impl CompactWaveScratch {
     fn new(encoding: s3v_index::Encoding, enable_tables: bool, dimension: usize) -> Self {
-        let cluster_scratch = if encoding == s3v_index::Encoding::RaBitQ && enable_tables {
+        let cluster_scratch = if matches!(
+            encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        ) && enable_tables
+        {
             s3v_index::compact_candidates::ClusterScoringScratch::new()
         } else {
             s3v_index::compact_candidates::ClusterScoringScratch::with_capacity(encoding, dimension)
@@ -1202,7 +1212,12 @@ pub(super) async fn search_compact_pages_timed(
             &owned_coordinates
         }
     };
-    let q_rot: Option<Arc<[f64]>> = if encoding == s3v_index::Encoding::RaBitQ {
+    let q_rot: Option<Arc<[f64]>> = if matches!(
+        encoding,
+        s3v_index::Encoding::RaBitQ
+            | s3v_index::Encoding::ExRaBitQ2
+            | s3v_index::Encoding::ExRaBitQ4
+    ) {
         match prepared.as_deref() {
             Some(prepared) => prepared.rotated_query_arc(),
             None => s3v_index::rabitq::rotate(key.schema.dimension, coordinates)
@@ -1212,7 +1227,12 @@ pub(super) async fn search_compact_pages_timed(
     } else {
         None
     };
-    let q_rot_f32: Option<Arc<[f32]>> = if encoding == s3v_index::Encoding::RaBitQ {
+    let q_rot_f32: Option<Arc<[f32]>> = if matches!(
+        encoding,
+        s3v_index::Encoding::RaBitQ
+            | s3v_index::Encoding::ExRaBitQ2
+            | s3v_index::Encoding::ExRaBitQ4
+    ) {
         match prepared.as_deref() {
             Some(prepared) => prepared.rotated_query_f32_arc(),
             None => q_rot
@@ -1253,6 +1273,8 @@ pub(super) async fn search_compact_pages_timed(
                 s3v_index::Encoding::Int8 => 32,
                 s3v_index::Encoding::OneBit => 512,
                 s3v_index::Encoding::RaBitQ => 128,
+                s3v_index::Encoding::ExRaBitQ2 => 32,
+                s3v_index::Encoding::ExRaBitQ4 => 16,
             }
             .min(max_candidates)
         })
@@ -1270,7 +1292,12 @@ pub(super) async fn search_compact_pages_timed(
     let mut nonempty: Vec<bool> = Vec::new();
     let mut scoring_scratch = CompactWaveScratch::new(
         encoding,
-        encoding == s3v_index::Encoding::RaBitQ && q_rot_f32.is_some(),
+        matches!(
+            encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        ) && q_rot_f32.is_some(),
         vector.len(),
     );
     while next < ranked.len()
@@ -1789,10 +1816,21 @@ pub(super) async fn search_compact_pages_timed(
             if cache_misses.capacity() == 0 {
                 cache_misses.reserve(candidates.len() - group_start);
             }
+            let promote_full = if local
+                .is_some_and(|reference| checkpoint.rerank_page_prefers_selective(reference))
+            {
+                let owned_rerank_key = CheckpointPageKey {
+                    checkpoint: key.clone(),
+                    object: rerank_object.clone(),
+                };
+                cache.admit_compact_rerank_full_load(&owned_rerank_key)
+            } else {
+                true
+            };
             cache_misses.push(RerankCacheMiss {
                 ordinal,
                 cluster,
-                use_cache: true,
+                use_cache: promote_full,
                 start: group_start,
                 end: group_end,
             });

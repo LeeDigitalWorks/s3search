@@ -166,7 +166,12 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 &owned_coordinates
             }
         };
-        let rot_dim = if encoding == s3v_index::Encoding::RaBitQ {
+        let rot_dim = if matches!(
+            encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        ) {
             snapshot.schema.dimension
         } else {
             0
@@ -187,6 +192,8 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             s3v_index::Encoding::Int8 => 32,
             s3v_index::Encoding::OneBit => 512,
             s3v_index::Encoding::RaBitQ => 128,
+            s3v_index::Encoding::ExRaBitQ2 => 32,
+            s3v_index::Encoding::ExRaBitQ4 => 16,
         };
         let base_rerank = if request.filter.is_none() {
             COMPACT_RERANK_OVERRIDE

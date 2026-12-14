@@ -591,10 +591,13 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
             .as_deref()
         {
             Some("int8") => BulkEncoding::Int8,
+            Some("exrabitq2") => BulkEncoding::ExRaBitQ2,
+            Some("exrabitq4") => BulkEncoding::ExRaBitQ4,
             Some("rabitq") | Some("none") | None => BulkEncoding::RaBitQ,
             Some("one-bit" | "one_bit") => {
                 return Err(Error::Invalid(
-                    "bulk-load hierarchical IVF supports rabitq, int8, or f32 (not one-bit)".into(),
+                    "bulk-load hierarchical IVF supports rabitq, exrabitq2, exrabitq4, int8, or f32 (not one-bit)"
+                        .into(),
                 ));
             }
             Some(other) => {

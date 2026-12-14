@@ -1420,6 +1420,7 @@ async fn format_16_hierarchical_ivf_int8_local_rerank_roundtrips_and_references_
             options,
             spill_dir: Some(spill_base.clone()),
             max_l1_delta_segments: 0,
+            columnar_rerank: None,
         }),
     };
 
@@ -1609,6 +1610,7 @@ async fn format_16_hierarchical_ivf_f32_full_precision_roundtrips_and_cleans_spi
             options,
             spill_dir: None,
             max_l1_delta_segments: 0,
+            columnar_rerank: None,
         }),
     };
 
@@ -1730,6 +1732,7 @@ async fn format_16_hierarchical_ivf_rabitq_local_rerank_roundtrip_and_protected_
             options,
             spill_dir: None,
             max_l1_delta_segments: 0,
+            columnar_rerank: None,
         }),
     };
 
@@ -1858,6 +1861,7 @@ async fn format_16_l1_delta_append_preserves_l2_overlay_reads_and_compacts_at_th
             options,
             spill_dir: None,
             max_l1_delta_segments: 2,
+            columnar_rerank: None,
         }),
     };
 
@@ -2186,6 +2190,7 @@ async fn delta_segment_tombstone_tamper_rejected() {
             options,
             spill_dir: None,
             max_l1_delta_segments: 4,
+            columnar_rerank: None,
         }),
     };
     let cp1_ref = save_vector_checkpoint_with_options(
@@ -2304,6 +2309,7 @@ async fn hierarchical_ivf_dynamic_sizing_scales_down_tiny_corpora_and_preserves_
             options: default_opts,
             spill_dir: None,
             max_l1_delta_segments: 4,
+            columnar_rerank: None,
         }),
     };
     let cp1_ref = save_vector_checkpoint_with_options(
@@ -2400,6 +2406,7 @@ async fn hierarchical_ivf_dynamic_sizing_scales_down_tiny_corpora_and_preserves_
                 options: multi_opts,
                 spill_dir: None,
                 max_l1_delta_segments: 0,
+                columnar_rerank: None,
             }),
         }),
         true,

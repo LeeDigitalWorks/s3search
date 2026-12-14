@@ -483,6 +483,47 @@ impl Engine {
         )
     }
 
+    pub fn with_exrabitq2_compact_candidates(
+        self,
+        rerank: Option<usize>,
+        local_rerank: bool,
+    ) -> Self {
+        self.with_compact_candidates(
+            Some(checkpoint::CompactEncoding::ExRaBitQ2),
+            rerank,
+            local_rerank,
+            None,
+        )
+    }
+
+    pub fn with_exrabitq4_compact_candidates(
+        self,
+        rerank: Option<usize>,
+        local_rerank: bool,
+    ) -> Self {
+        self.with_compact_candidates(
+            Some(checkpoint::CompactEncoding::ExRaBitQ4),
+            rerank,
+            local_rerank,
+            None,
+        )
+    }
+
+    pub(crate) fn parse_compact_encoding(raw: &str) -> Result<Option<checkpoint::CompactEncoding>> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(None),
+            "int8" => Ok(Some(checkpoint::CompactEncoding::Int8)),
+            "one-bit" | "one_bit" => Ok(Some(checkpoint::CompactEncoding::OneBit)),
+            "rabitq" => Ok(Some(checkpoint::CompactEncoding::RaBitQ)),
+            "exrabitq2" => Ok(Some(checkpoint::CompactEncoding::ExRaBitQ2)),
+            "exrabitq4" => Ok(Some(checkpoint::CompactEncoding::ExRaBitQ4)),
+            _ => Err(Error::Invalid(
+                "compact_candidates must be none, int8, one-bit, one_bit, rabitq, exrabitq2 or exrabitq4"
+                    .into(),
+            )),
+        }
+    }
+
     pub(crate) fn with_checkpoint_page_budget(mut self, bytes: u64) -> Result<Self> {
         if self.page_budget.available_bytes() as u64 != self.page_budget.capacity_bytes() {
             return Err(Error::Invalid(

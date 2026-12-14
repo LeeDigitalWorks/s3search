@@ -965,26 +965,14 @@ fn configured_engine_resolved<E: EnvLookup>(
         .optional("S3SEARCH_COMPACT_CANDIDATES", None)?
         .as_deref()
     {
-        None => match idx.compact_candidates.as_str() {
-            "none" => None,
-            "int8" => Some(CompactEncoding::Int8),
-            "one-bit" | "one_bit" => Some(CompactEncoding::OneBit),
-            "rabitq" => Some(CompactEncoding::RaBitQ),
-            _ => {
-                return Err(Error::Invalid(
-                    "indexing.compact_candidates must be none, int8, one-bit, one_bit or rabitq"
-                        .into(),
-                ));
-            }
-        },
-        Some("int8") => Some(CompactEncoding::Int8),
-        Some("one-bit" | "one_bit") => Some(CompactEncoding::OneBit),
-        Some("rabitq") => Some(CompactEncoding::RaBitQ),
-        Some(_) => {
+        None => Engine::parse_compact_encoding(idx.compact_candidates.as_str())?,
+        Some("none") => {
             return Err(Error::Invalid(
-                "S3SEARCH_COMPACT_CANDIDATES must be int8, one-bit, one_bit or rabitq".into(),
+                "S3SEARCH_COMPACT_CANDIDATES must be int8, one-bit, one_bit, rabitq, exrabitq2 or exrabitq4"
+                    .into(),
             ));
         }
+        Some(raw) => Engine::parse_compact_encoding(raw)?,
     };
     let vector_only = resolver.flag(
         "S3SEARCH_VECTOR_ONLY_CHECKPOINTS",
@@ -1036,7 +1024,7 @@ fn configured_engine_resolved<E: EnvLookup>(
             || matches!(compact_encoding, Some(CompactEncoding::OneBit)))
     {
         return Err(Error::Invalid(
-            "S3SEARCH_HIERARCHICAL_IVF requires vector-only centroid builds with compact_candidates none, int8 or rabitq"
+            "S3SEARCH_HIERARCHICAL_IVF requires vector-only centroid builds with compact_candidates none, int8, rabitq, exrabitq2 or exrabitq4"
                 .into(),
         ));
     }
@@ -1045,7 +1033,12 @@ fn configured_engine_resolved<E: EnvLookup>(
             || !build_centroids
             || matches!(
                 compact_encoding,
-                Some(CompactEncoding::OneBit | CompactEncoding::RaBitQ)
+                Some(
+                    CompactEncoding::OneBit
+                        | CompactEncoding::RaBitQ
+                        | CompactEncoding::ExRaBitQ2
+                        | CompactEncoding::ExRaBitQ4
+                )
             ))
     {
         return Err(Error::Invalid(

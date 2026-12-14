@@ -100,11 +100,135 @@ pub struct ExRaBitQCode {
     pub planes: Vec<u8>,
 }
 
+/// Zero-copy borrowed view of a validated serialized `ExRaBitQCode` record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExRaBitQCodeParts<'a> {
+    pub bits: ExRaBitQBits,
+    /// L2 norm `||x||_2` of the residual vector.
+    pub norm: f32,
+    /// Unbiased asymmetric estimator scale `||x||_2 / <v, o>` (zero iff `norm == 0.0`).
+    pub dot_scale: f32,
+    /// Byte length of a single bit-plane (`padded_dim.div_ceil(8)`).
+    pub plane_bytes: usize,
+    /// Borrowed contiguous bit-planes (`bits.total_bits() * plane_bytes` bytes).
+    pub planes: &'a [u8],
+}
+
+impl<'a> ExRaBitQCodeParts<'a> {
+    /// Returns the MSB sign bit-plane (compatible with 1-bit RaBitQ sign codes).
+    #[inline]
+    pub fn sign_plane(&self) -> &'a [u8] {
+        &self.planes[..self.plane_bytes]
+    }
+
+    /// Returns bit-plane `plane_idx` (`0` = sign MSB, `total_bits - 1` = LSB).
+    #[inline]
+    pub fn plane(&self, plane_idx: usize) -> Option<&'a [u8]> {
+        if plane_idx >= self.bits.total_bits() {
+            return None;
+        }
+        let start = plane_idx.checked_mul(self.plane_bytes)?;
+        let end = start.checked_add(self.plane_bytes)?;
+        self.planes.get(start..end)
+    }
+
+    /// Materializes an owned `ExRaBitQCode` by copying the borrowed bit-planes.
+    pub fn to_owned_code(&self) -> ExRaBitQCode {
+        ExRaBitQCode {
+            bits: self.bits,
+            norm: self.norm,
+            dot_scale: self.dot_scale,
+            planes: self.planes.to_vec(),
+        }
+    }
+}
+
+/// Returns the fixed binary record byte length for an `ExRaBitQCode` of `bits` at `dimension`.
+pub fn exrabitq_code_byte_len(bits: ExRaBitQBits, dimension: usize) -> Result<usize> {
+    bits.encoded_bytes(dimension)
+}
+
+fn write_exrabitq_code_bytes(code: &ExRaBitQCode, out: &mut Vec<u8>) {
+    out.push(EXRABITQ_FORMAT_VERSION);
+    out.push(code.bits as u8);
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&code.norm.to_le_bytes());
+    out.extend_from_slice(&code.dot_scale.to_le_bytes());
+    out.extend_from_slice(&code.planes);
+}
+
+/// Validates `code` against `dimension` and appends its canonical versioned binary
+/// representation into `out` using checked arithmetic without modifying `out` on error.
+pub fn encode_exrabitq_code_into(
+    dimension: usize,
+    code: &ExRaBitQCode,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    code.validate(dimension)?;
+    let encoded_len = exrabitq_code_byte_len(code.bits, dimension)?;
+    if out.len().checked_add(encoded_len).is_none() {
+        return Err(corrupt("ExRaBitQ output buffer length overflow"));
+    }
+    out.reserve(encoded_len);
+    write_exrabitq_code_bytes(code, out);
+    Ok(())
+}
+
+/// Decodes and validates a serialized `ExRaBitQCode` record for `dimension` into borrowed
+/// slices with zero unnecessary copies and checked arithmetic.
+pub fn decode_exrabitq_code_parts(dimension: usize, bytes: &[u8]) -> Result<ExRaBitQCodeParts<'_>> {
+    if bytes.len() < EXRABITQ_CODE_HEADER_BYTES {
+        return Err(corrupt("truncated ExRaBitQ code header"));
+    }
+    let version = bytes[0];
+    if version != EXRABITQ_FORMAT_VERSION {
+        return Err(corrupt(&format!(
+            "unsupported ExRaBitQ format version {version}"
+        )));
+    }
+    let bits = ExRaBitQBits::from_u8(bytes[1])?;
+    let reserved = u16::from_le_bytes([bytes[2], bytes[3]]);
+    if reserved != 0 {
+        return Err(corrupt("non-zero reserved bytes in ExRaBitQ header"));
+    }
+    let expected_len = exrabitq_code_byte_len(bits, dimension)?;
+    if bytes.len() != expected_len {
+        return Err(corrupt(&format!(
+            "invalid ExRaBitQ encoded length: expected {expected_len}, got {}",
+            bytes.len()
+        )));
+    }
+    let norm = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let dot_scale = f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let planes = &bytes[EXRABITQ_CODE_HEADER_BYTES..];
+    validate_exrabitq_code_parts(dimension, bits, norm, dot_scale, planes)?;
+    let plane_bytes = sign_code_bytes_len(dimension)?;
+    Ok(ExRaBitQCodeParts {
+        bits,
+        norm,
+        dot_scale,
+        plane_bytes,
+        planes,
+    })
+}
+
 impl ExRaBitQCode {
     /// Returns the byte length of a single bit-plane in `self`.
     #[inline]
     pub fn plane_bytes(&self) -> usize {
         self.planes.len() / self.bits.total_bits()
+    }
+
+    /// Returns a zero-copy borrowed view of `self`.
+    #[inline]
+    pub fn as_parts(&self) -> ExRaBitQCodeParts<'_> {
+        ExRaBitQCodeParts {
+            bits: self.bits,
+            norm: self.norm,
+            dot_scale: self.dot_scale,
+            plane_bytes: self.plane_bytes(),
+            planes: &self.planes,
+        }
     }
 
     /// Returns the MSB sign bit-plane (compatible with 1-bit RaBitQ sign codes).
@@ -133,96 +257,72 @@ impl ExRaBitQCode {
 
     /// Serializes `self` into the canonical versioned binary representation.
     pub fn encode_to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(EXRABITQ_CODE_HEADER_BYTES + self.planes.len());
-        out.push(EXRABITQ_FORMAT_VERSION);
-        out.push(self.bits as u8);
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&self.norm.to_le_bytes());
-        out.extend_from_slice(&self.dot_scale.to_le_bytes());
-        out.extend_from_slice(&self.planes);
+        let cap = EXRABITQ_CODE_HEADER_BYTES
+            .checked_add(self.planes.len())
+            .expect("ExRaBitQ serialized byte length overflow");
+        let mut out = Vec::with_capacity(cap);
+        write_exrabitq_code_bytes(self, &mut out);
         out
     }
 
     /// Decodes and validates a serialized `ExRaBitQCode` for `dimension` fail-closed.
     pub fn decode_from_bytes(dimension: usize, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < EXRABITQ_CODE_HEADER_BYTES {
-            return Err(corrupt("truncated ExRaBitQ code header"));
-        }
-        let version = bytes[0];
-        if version != EXRABITQ_FORMAT_VERSION {
-            return Err(corrupt(&format!(
-                "unsupported ExRaBitQ format version {version}"
-            )));
-        }
-        let bits = ExRaBitQBits::from_u8(bytes[1])?;
-        let reserved = u16::from_le_bytes([bytes[2], bytes[3]]);
-        if reserved != 0 {
-            return Err(corrupt("non-zero reserved bytes in ExRaBitQ header"));
-        }
-        let expected_len = bits.encoded_bytes(dimension)?;
-        if bytes.len() != expected_len {
-            return Err(corrupt(&format!(
-                "invalid ExRaBitQ encoded length: expected {expected_len}, got {}",
-                bytes.len()
-            )));
-        }
-        let norm = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let dot_scale = f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let code = Self {
-            bits,
-            norm,
-            dot_scale,
-            planes: bytes[EXRABITQ_CODE_HEADER_BYTES..].to_vec(),
-        };
-        validate_exrabitq_code(dimension, &code)?;
-        Ok(code)
+        Ok(decode_exrabitq_code_parts(dimension, bytes)?.to_owned_code())
     }
 }
 
-/// Validates decoded or constructed `ExRaBitQCode` invariants fail-closed.
-pub fn validate_exrabitq_code(dimension: usize, code: &ExRaBitQCode) -> Result<()> {
+/// Validates decoded or borrowed ExRaBitQ `(bits, norm, dot_scale, planes)` invariants fail-closed.
+pub fn validate_exrabitq_code_parts(
+    dimension: usize,
+    bits: ExRaBitQBits,
+    norm: f32,
+    dot_scale: f32,
+    planes: &[u8],
+) -> Result<()> {
     let padded_dim = padded_dimension(dimension)?;
     let plane_bytes = padded_dim.div_ceil(8);
-    let expected_payload = code.bits.payload_bytes(dimension)?;
-    if code.planes.len() != expected_payload {
+    let expected_payload = bits.payload_bytes(dimension)?;
+    if planes.len() != expected_payload {
         return Err(corrupt(&format!(
             "invalid ExRaBitQ plane payload length: expected {expected_payload}, got {}",
-            code.planes.len()
+            planes.len()
         )));
     }
-    if !code.norm.is_finite() || code.norm < 0.0 {
-        return Err(corrupt(&format!("invalid ExRaBitQ norm {}", code.norm)));
+    if !norm.is_finite() || norm < 0.0 {
+        return Err(corrupt(&format!("invalid ExRaBitQ norm {norm}")));
     }
-    if !code.dot_scale.is_finite() || code.dot_scale < 0.0 {
+    if !dot_scale.is_finite() || dot_scale < 0.0 {
+        return Err(corrupt(&format!("invalid ExRaBitQ dot_scale {dot_scale}")));
+    }
+    if (norm == 0.0) != (dot_scale == 0.0) {
         return Err(corrupt(&format!(
-            "invalid ExRaBitQ dot_scale {}",
-            code.dot_scale
+            "inconsistent zero state in ExRaBitQ header: norm={norm}, dot_scale={dot_scale}"
         )));
     }
-    if (code.norm == 0.0) != (code.dot_scale == 0.0) {
-        return Err(corrupt(&format!(
-            "inconsistent zero state in ExRaBitQ header: norm={}, dot_scale={}",
-            code.norm, code.dot_scale
-        )));
-    }
-    if code.norm > 0.0 {
-        let norm_f64 = f64::from(code.norm);
-        let scale_f64 = f64::from(code.dot_scale);
+    if norm > 0.0 {
+        let norm_f64 = f64::from(norm);
+        let scale_f64 = f64::from(dot_scale);
         let sqrt_d = (padded_dim as f64).sqrt();
-        let min_scale = (norm_f64 / (code.bits.max_odd_weight() * sqrt_d)) * 0.999;
+        let min_scale = (norm_f64 / (bits.max_odd_weight() * sqrt_d)) * 0.999;
         let max_scale = norm_f64 * 1.001;
         if scale_f64 < min_scale || scale_f64 > max_scale {
             return Err(corrupt(&format!(
-                "ExRaBitQ dot_scale {} outside valid bounds [{min_scale}, {max_scale}]",
-                code.dot_scale
+                "ExRaBitQ dot_scale {dot_scale} outside valid bounds [{min_scale}, {max_scale}]"
             )));
         }
     }
     let rem = padded_dim % 8;
     if rem != 0 {
         let mask = !((1_u8 << rem) - 1);
-        for plane_idx in 0..code.bits.total_bits() {
-            let tail = code.planes[(plane_idx + 1) * plane_bytes - 1];
+        for plane_idx in 0..bits.total_bits() {
+            let tail_idx = plane_idx
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(plane_bytes))
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| corrupt("ExRaBitQ plane offset overflow"))?;
+            let tail = *planes
+                .get(tail_idx)
+                .ok_or_else(|| corrupt("truncated ExRaBitQ plane payload"))?;
             if (tail & mask) != 0 {
                 return Err(corrupt(
                     "non-zero padding bits in partial ExRaBitQ bit-plane byte",
@@ -231,6 +331,17 @@ pub fn validate_exrabitq_code(dimension: usize, code: &ExRaBitQCode) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Validates decoded or constructed `ExRaBitQCode` invariants fail-closed.
+pub fn validate_exrabitq_code(dimension: usize, code: &ExRaBitQCode) -> Result<()> {
+    validate_exrabitq_code_parts(
+        dimension,
+        code.bits,
+        code.norm,
+        code.dot_scale,
+        &code.planes,
+    )
 }
 
 /// Finds the globally optimal 2-bit magnitude assignment `m_i in {0, 1}` maximizing
@@ -442,15 +553,65 @@ pub fn quantize_exrabitq_residual(
 
 /// Prepared query tables for fast asymmetric ExRaBitQ distance scoring.
 ///
-/// Reuses `crate::rabitq::NibbleTablesF32` (4-row batched L1d tables) with exact
-/// `crate::rabitq::NibbleTables` (`f64`) fallback if any query coordinate overflows `f32`.
+/// Reuses `crate::rabitq::NibbleTablesF32` (4-row batched L1d tables) and only constructs
+/// `crate::rabitq::NibbleTables` (`f64`) lazily if any query coordinate overflows `f32`.
+#[derive(Clone, Debug)]
+enum PreparedExRaBitQTables {
+    F32(NibbleTablesF32),
+    F64(NibbleTables),
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedExRaBitQQuery {
     padded_dim: usize,
     plane_bytes: usize,
     q_norm_sq: f64,
-    tables_f32: Option<NibbleTablesF32>,
-    tables_f64: NibbleTables,
+    tables: PreparedExRaBitQTables,
+}
+
+trait ExRaBitQCodeView {
+    fn bits(&self) -> ExRaBitQBits;
+    fn norm(&self) -> f32;
+    fn dot_scale(&self) -> f32;
+    fn planes(&self) -> &[u8];
+}
+
+impl ExRaBitQCodeView for ExRaBitQCode {
+    #[inline]
+    fn bits(&self) -> ExRaBitQBits {
+        self.bits
+    }
+    #[inline]
+    fn norm(&self) -> f32 {
+        self.norm
+    }
+    #[inline]
+    fn dot_scale(&self) -> f32 {
+        self.dot_scale
+    }
+    #[inline]
+    fn planes(&self) -> &[u8] {
+        &self.planes
+    }
+}
+
+impl ExRaBitQCodeView for ExRaBitQCodeParts<'_> {
+    #[inline]
+    fn bits(&self) -> ExRaBitQBits {
+        self.bits
+    }
+    #[inline]
+    fn norm(&self) -> f32 {
+        self.norm
+    }
+    #[inline]
+    fn dot_scale(&self) -> f32 {
+        self.dot_scale
+    }
+    #[inline]
+    fn planes(&self) -> &[u8] {
+        self.planes
+    }
 }
 
 impl PreparedExRaBitQQuery {
@@ -473,20 +634,24 @@ impl PreparedExRaBitQQuery {
                 "invalid ExRaBitQ query squared norm {q_norm_sq}"
             )));
         }
-        let tables_f64 = NibbleTables::from_rotated(q_rot)?;
         let sum_abs: f64 = q_rot.iter().map(|v| v.abs()).sum();
-        let tables_f32 = if sum_abs.is_finite() && sum_abs <= f64::from(f32::MAX) * 0.25 {
-            NibbleTablesF32::from_rotated(q_rot)?
+        let tables = if sum_abs.is_finite()
+            && sum_abs <= f64::from(f32::MAX) * 0.25
+            && let Some(tables_f32) = NibbleTablesF32::from_rotated(q_rot)?
+        {
+            PreparedExRaBitQTables::F32(tables_f32)
         } else {
-            None
+            PreparedExRaBitQTables::F64(NibbleTables::from_rotated(q_rot)?)
         };
-        let padded_dim = tables_f64.padded_dim();
+        let padded_dim = match &tables {
+            PreparedExRaBitQTables::F32(t) => t.padded_dim(),
+            PreparedExRaBitQTables::F64(t) => t.padded_dim(),
+        };
         Ok(Self {
             padded_dim,
             plane_bytes: padded_dim.div_ceil(8),
             q_norm_sq,
-            tables_f32,
-            tables_f64,
+            tables,
         })
     }
 
@@ -497,24 +662,28 @@ impl PreparedExRaBitQQuery {
                 "invalid ExRaBitQ query squared norm {q_norm_sq}"
             )));
         }
-        let tables_f64 = NibbleTables::from_rotated_diff(q_rot, c_rot)?;
         let sum_abs: f64 = q_rot
             .iter()
             .zip(c_rot.iter())
             .map(|(q, c)| (q - c).abs())
             .sum();
-        let tables_f32 = if sum_abs.is_finite() && sum_abs <= f64::from(f32::MAX) * 0.25 {
-            NibbleTablesF32::from_rotated_diff(q_rot, c_rot)?
+        let tables = if sum_abs.is_finite()
+            && sum_abs <= f64::from(f32::MAX) * 0.25
+            && let Some(tables_f32) = NibbleTablesF32::from_rotated_diff(q_rot, c_rot)?
+        {
+            PreparedExRaBitQTables::F32(tables_f32)
         } else {
-            None
+            PreparedExRaBitQTables::F64(NibbleTables::from_rotated_diff(q_rot, c_rot)?)
         };
-        let padded_dim = tables_f64.padded_dim();
+        let padded_dim = match &tables {
+            PreparedExRaBitQTables::F32(t) => t.padded_dim(),
+            PreparedExRaBitQTables::F64(t) => t.padded_dim(),
+        };
         Ok(Self {
             padded_dim,
             plane_bytes: padded_dim.div_ceil(8),
             q_norm_sq,
-            tables_f32,
-            tables_f64,
+            tables,
         })
     }
 
@@ -534,38 +703,54 @@ impl PreparedExRaBitQQuery {
     /// precision used by `score_exrabitq_batch_into` so scores never depend on batch position.
     #[inline]
     pub fn estimate_squared_distance(&self, code: &ExRaBitQCode) -> Result<f64> {
-        let total_bits = code.bits.total_bits();
-        let expected_len = total_bits * self.plane_bytes;
-        if code.planes.len() != expected_len {
+        self.estimate_squared_distance_view(code)
+    }
+
+    /// Zero-copy counterpart to `estimate_squared_distance` for borrowed `ExRaBitQCodeParts`.
+    #[inline]
+    pub fn estimate_squared_distance_parts(&self, parts: &ExRaBitQCodeParts<'_>) -> Result<f64> {
+        self.estimate_squared_distance_view(parts)
+    }
+
+    #[inline]
+    fn estimate_squared_distance_view<T: ExRaBitQCodeView>(&self, code: &T) -> Result<f64> {
+        let total_bits = code.bits().total_bits();
+        let expected_len = total_bits
+            .checked_mul(self.plane_bytes)
+            .ok_or_else(|| corrupt("ExRaBitQ payload byte length overflow"))?;
+        let planes = code.planes();
+        if planes.len() != expected_len {
             return Err(corrupt(&format!(
                 "invalid ExRaBitQ plane payload length: expected {expected_len}, got {}",
-                code.planes.len()
+                planes.len()
             )));
         }
-        if code.norm == 0.0 || code.dot_scale == 0.0 {
+        let norm = code.norm();
+        let dot_scale = code.dot_scale();
+        if norm == 0.0 || dot_scale == 0.0 {
             return Ok(self.q_norm_sq.max(0.0));
         }
         let mut dot_v = 0.0_f64;
-        if let Some(tables_f32) = self.tables_f32.as_ref() {
-            for plane_idx in 0..total_bits {
-                let start = plane_idx * self.plane_bytes;
-                let plane = &code.planes[start..start + self.plane_bytes];
-                let weight = f64::from(1_u32 << (total_bits - 1 - plane_idx));
-                dot_v += weight * f64::from(tables_f32.sign_dot(plane)?);
+        match &self.tables {
+            PreparedExRaBitQTables::F32(tables_f32) => {
+                for plane_idx in 0..total_bits {
+                    let start = plane_idx * self.plane_bytes;
+                    let plane = &planes[start..start + self.plane_bytes];
+                    let weight = f64::from(1_u32 << (total_bits - 1 - plane_idx));
+                    dot_v += weight * f64::from(tables_f32.sign_dot(plane)?);
+                }
             }
-        } else {
-            for plane_idx in 0..total_bits {
-                let start = plane_idx * self.plane_bytes;
-                let plane = &code.planes[start..start + self.plane_bytes];
-                let weight = f64::from(1_u32 << (total_bits - 1 - plane_idx));
-                dot_v += weight * self.tables_f64.sign_dot(plane)?;
+            PreparedExRaBitQTables::F64(tables_f64) => {
+                for plane_idx in 0..total_bits {
+                    let start = plane_idx * self.plane_bytes;
+                    let plane = &planes[start..start + self.plane_bytes];
+                    let weight = f64::from(1_u32 << (total_bits - 1 - plane_idx));
+                    dot_v += weight * tables_f64.sign_dot(plane)?;
+                }
             }
         }
-        let norm_f64 = f64::from(code.norm);
-        Ok(
-            (norm_f64 * norm_f64 + self.q_norm_sq - 2.0 * f64::from(code.dot_scale) * dot_v)
-                .max(0.0),
-        )
+        let norm_f64 = f64::from(norm);
+        Ok((norm_f64 * norm_f64 + self.q_norm_sq - 2.0 * f64::from(dot_scale) * dot_v).max(0.0))
     }
 }
 
@@ -588,40 +773,74 @@ pub fn score_exrabitq_batch_into(
     codes: &[ExRaBitQCode],
     out: &mut Vec<f64>,
 ) -> Result<()> {
+    score_exrabitq_view_batch_into(query, codes, out)
+}
+
+/// Zero-copy counterpart to `score_exrabitq_batch` for borrowed `ExRaBitQCodeParts`.
+pub fn score_exrabitq_parts_batch(
+    query: &PreparedExRaBitQQuery,
+    parts: &[ExRaBitQCodeParts<'_>],
+) -> Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(parts.len());
+    score_exrabitq_parts_batch_into(query, parts, &mut out)?;
+    Ok(out)
+}
+
+/// Zero-copy counterpart to `score_exrabitq_batch_into` for borrowed `ExRaBitQCodeParts`.
+pub fn score_exrabitq_parts_batch_into(
+    query: &PreparedExRaBitQQuery,
+    parts: &[ExRaBitQCodeParts<'_>],
+    out: &mut Vec<f64>,
+) -> Result<()> {
+    score_exrabitq_view_batch_into(query, parts, out)
+}
+
+fn score_exrabitq_view_batch_into<T: ExRaBitQCodeView>(
+    query: &PreparedExRaBitQQuery,
+    codes: &[T],
+    out: &mut Vec<f64>,
+) -> Result<()> {
     out.clear();
     out.reserve(codes.len());
 
     let plane_bytes = query.plane_bytes;
-    let Some(tables_f32) = query.tables_f32.as_ref() else {
+    let PreparedExRaBitQTables::F32(tables_f32) = &query.tables else {
         for code in codes {
-            out.push(query.estimate_squared_distance(code)?);
+            out.push(query.estimate_squared_distance_view(code)?);
         }
         return Ok(());
     };
 
     let mut chunks = codes.chunks_exact(4);
     for group in &mut chunks {
-        let bits = group[0].bits;
-        let same_bits = group[1].bits == bits && group[2].bits == bits && group[3].bits == bits;
+        let bits = group[0].bits();
+        let same_bits =
+            group[1].bits() == bits && group[2].bits() == bits && group[3].bits() == bits;
         let total_bits = bits.total_bits();
-        let expected_len = total_bits * plane_bytes;
-        let valid_lens = group.iter().all(|c| c.planes.len() == expected_len);
+        let expected_len = total_bits
+            .checked_mul(plane_bytes)
+            .ok_or_else(|| corrupt("ExRaBitQ payload byte length overflow"))?;
+        let valid_lens = group.iter().all(|c| c.planes().len() == expected_len);
         if !same_bits || !valid_lens {
             for code in group {
-                out.push(query.estimate_squared_distance(code)?);
+                out.push(query.estimate_squared_distance_view(code)?);
             }
             continue;
         }
 
+        let p0 = group[0].planes();
+        let p1 = group[1].planes();
+        let p2 = group[2].planes();
+        let p3 = group[3].planes();
         let mut dots = [0.0_f64; 4];
         for plane_idx in 0..total_bits {
             let start = plane_idx * plane_bytes;
             let end = start + plane_bytes;
             let plane_dots = tables_f32.sign_dot_4(
-                &group[0].planes[start..end],
-                &group[1].planes[start..end],
-                &group[2].planes[start..end],
-                &group[3].planes[start..end],
+                &p0[start..end],
+                &p1[start..end],
+                &p2[start..end],
+                &p3[start..end],
             )?;
             let weight = f64::from(1_u32 << (total_bits - 1 - plane_idx));
             dots[0] += weight * f64::from(plane_dots[0]);
@@ -631,12 +850,14 @@ pub fn score_exrabitq_batch_into(
         }
 
         for (code, dot_v) in group.iter().zip(dots) {
-            if code.norm == 0.0 || code.dot_scale == 0.0 {
+            let norm = code.norm();
+            let dot_scale = code.dot_scale();
+            if norm == 0.0 || dot_scale == 0.0 {
                 out.push(query.q_norm_sq.max(0.0));
             } else {
-                let norm_f64 = f64::from(code.norm);
+                let norm_f64 = f64::from(norm);
                 let dist = (norm_f64 * norm_f64 + query.q_norm_sq
-                    - 2.0 * f64::from(code.dot_scale) * dot_v)
+                    - 2.0 * f64::from(dot_scale) * dot_v)
                     .max(0.0);
                 out.push(dist);
             }
@@ -644,7 +865,7 @@ pub fn score_exrabitq_batch_into(
     }
 
     for code in chunks.remainder() {
-        out.push(query.estimate_squared_distance(code)?);
+        out.push(query.estimate_squared_distance_view(code)?);
     }
     Ok(())
 }
@@ -1002,7 +1223,7 @@ mod tests {
         let code = quantize_exrabitq_residual(dim, &res, ExRaBitQBits::TwoBit).unwrap();
         let large_query = [2e38_f64, 0.0, 0.0, 0.0];
         let prepared = PreparedExRaBitQQuery::from_residual(dim, &large_query).unwrap();
-        assert!(prepared.tables_f32.is_none());
+        assert!(matches!(prepared.tables, PreparedExRaBitQTables::F64(_)));
 
         let scalar = prepared.estimate_squared_distance(&code).unwrap();
         let batch = score_exrabitq_batch(&prepared, &[code]).unwrap();
@@ -1022,6 +1243,282 @@ mod tests {
         let single = prepared.estimate_squared_distance(&code).unwrap();
         for d in batch {
             assert_eq!(d.to_bits(), single.to_bits());
+        }
+    }
+
+    #[test]
+    fn exrabitq_compact_binary_helpers_table_roundtrip_and_zero_copy_slices() {
+        let cases: &[(&str, usize, ExRaBitQBits, usize)] = &[
+            (
+                "d1_2bit",
+                1,
+                ExRaBitQBits::TwoBit,
+                EXRABITQ_CODE_HEADER_BYTES + 2,
+            ),
+            (
+                "d1_4bit",
+                1,
+                ExRaBitQBits::FourBit,
+                EXRABITQ_CODE_HEADER_BYTES + 4,
+            ),
+            (
+                "d7_2bit",
+                7,
+                ExRaBitQBits::TwoBit,
+                EXRABITQ_CODE_HEADER_BYTES + 2,
+            ),
+            (
+                "d9_2bit",
+                9,
+                ExRaBitQBits::TwoBit,
+                EXRABITQ_CODE_HEADER_BYTES + 4,
+            ),
+            (
+                "d16_4bit",
+                16,
+                ExRaBitQBits::FourBit,
+                EXRABITQ_CODE_HEADER_BYTES + 8,
+            ),
+            (
+                "d128_2bit",
+                128,
+                ExRaBitQBits::TwoBit,
+                EXRABITQ_CODE_HEADER_BYTES + 32,
+            ),
+            (
+                "d768_4bit",
+                768,
+                ExRaBitQBits::FourBit,
+                EXRABITQ_CODE_HEADER_BYTES + 512,
+            ),
+        ];
+
+        for &(name, dim, bits, expected_len) in cases {
+            assert_eq!(
+                exrabitq_code_byte_len(bits, dim).unwrap(),
+                expected_len,
+                "case={name}"
+            );
+            let mut rng = SplitMix64(0x9a11_2233_4455_6677 ^ (dim as u64));
+            let residual_a: Vec<f64> = (0..dim).map(|_| rng.next_gaussian()).collect();
+            let residual_b = vec![0.0_f64; dim];
+            let code_a = quantize_exrabitq_residual(dim, &residual_a, bits).unwrap();
+            let code_b = quantize_exrabitq_residual(dim, &residual_b, bits).unwrap();
+
+            let mut page_buf = vec![0xAA_u8; 4];
+            encode_exrabitq_code_into(dim, &code_a, &mut page_buf).unwrap();
+            encode_exrabitq_code_into(dim, &code_b, &mut page_buf).unwrap();
+            assert_eq!(page_buf.len(), 4 + 2 * expected_len, "case={name}");
+            assert_eq!(&page_buf[..4], &[0xAA, 0xAA, 0xAA, 0xAA], "case={name}");
+
+            let slice_a = &page_buf[4..4 + expected_len];
+            let slice_b = &page_buf[4 + expected_len..];
+            assert_eq!(slice_a, code_a.encode_to_bytes().as_slice(), "case={name}");
+
+            let parts_a = decode_exrabitq_code_parts(dim, slice_a).unwrap();
+            let parts_b = decode_exrabitq_code_parts(dim, slice_b).unwrap();
+            assert_eq!(parts_a.bits, bits, "case={name}");
+            assert_eq!(parts_a.norm, code_a.norm, "case={name}");
+            assert_eq!(parts_a.dot_scale, code_a.dot_scale, "case={name}");
+            assert_eq!(parts_a.plane_bytes, code_a.plane_bytes(), "case={name}");
+            // Borrowed planes must point directly inside `slice_a` with zero copy.
+            assert_eq!(
+                parts_a.planes.as_ptr(),
+                slice_a[EXRABITQ_CODE_HEADER_BYTES..].as_ptr(),
+                "case={name}"
+            );
+            assert_eq!(parts_a.sign_plane(), code_a.sign_plane(), "case={name}");
+            for p in 0..bits.total_bits() {
+                assert_eq!(parts_a.plane(p), code_a.plane(p), "case={name} plane={p}");
+            }
+            assert!(parts_a.plane(bits.total_bits()).is_none(), "case={name}");
+            assert_eq!(parts_a.to_owned_code(), code_a, "case={name}");
+            assert_eq!(parts_b.to_owned_code(), code_b, "case={name}");
+        }
+    }
+
+    #[test]
+    fn exrabitq_compact_binary_helpers_reject_truncation_dim_mismatch_and_overflow() {
+        let invalid_dims = [0_usize, rabitq::MAX_DIMENSION + 1, usize::MAX];
+        for bits in [ExRaBitQBits::TwoBit, ExRaBitQBits::FourBit] {
+            for dim in invalid_dims {
+                assert!(
+                    matches!(exrabitq_code_byte_len(bits, dim), Err(Error::Invalid(_))),
+                    "expected Invalid for bits={bits:?} dim={dim}"
+                );
+            }
+        }
+
+        let dim = 16_usize;
+        let code = quantize_exrabitq_residual(dim, &[0.5_f64; 16], ExRaBitQBits::FourBit).unwrap();
+        let encoded = code.encode_to_bytes();
+
+        let bad_decode_cases: &[(&str, usize, &[u8])] = &[
+            ("empty", dim, &[]),
+            (
+                "truncated_header",
+                dim,
+                &encoded[..EXRABITQ_CODE_HEADER_BYTES - 1],
+            ),
+            ("header_only", dim, &encoded[..EXRABITQ_CODE_HEADER_BYTES]),
+            ("truncated_payload", dim, &encoded[..encoded.len() - 1]),
+            ("dim_mismatch_smaller", 8, &encoded),
+            ("dim_mismatch_larger", 32, &encoded),
+        ];
+        for (name, decode_dim, buf) in bad_decode_cases {
+            assert!(
+                matches!(
+                    decode_exrabitq_code_parts(*decode_dim, buf),
+                    Err(Error::Corrupt(_))
+                ),
+                "expected Corrupt for case={name}"
+            );
+        }
+
+        // Overflow/invalid dimension in decode_exrabitq_code_parts fails closed.
+        for bad_dim in invalid_dims {
+            assert!(
+                matches!(
+                    decode_exrabitq_code_parts(bad_dim, &encoded),
+                    Err(Error::Invalid(_))
+                ),
+                "expected Invalid for bad_dim={bad_dim}"
+            );
+        }
+
+        // encode_exrabitq_code_into must fail before mutating `out` on dimension mismatch/corrupt code.
+        let mut out = vec![1_u8, 2, 3];
+        assert!(matches!(
+            encode_exrabitq_code_into(32, &code, &mut out),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(out, vec![1_u8, 2, 3]);
+
+        let mut corrupt_code = code.clone();
+        corrupt_code.norm = f32::NAN;
+        assert!(matches!(
+            encode_exrabitq_code_into(dim, &corrupt_code, &mut out),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(out, vec![1_u8, 2, 3]);
+    }
+
+    #[test]
+    fn exrabitq_batch_vs_scalar_scoring_parity_euclidean_and_cosine() {
+        use s3v_proto::Metric;
+
+        let dim = 64_usize;
+        let cases: &[(&str, Metric, ExRaBitQBits, usize)] = &[
+            ("euc_2bit_empty", Metric::Euclidean, ExRaBitQBits::TwoBit, 0),
+            (
+                "euc_2bit_single",
+                Metric::Euclidean,
+                ExRaBitQBits::TwoBit,
+                1,
+            ),
+            ("euc_2bit_tail3", Metric::Euclidean, ExRaBitQBits::TwoBit, 3),
+            (
+                "euc_2bit_exact4",
+                Metric::Euclidean,
+                ExRaBitQBits::TwoBit,
+                4,
+            ),
+            (
+                "euc_2bit_batch9",
+                Metric::Euclidean,
+                ExRaBitQBits::TwoBit,
+                9,
+            ),
+            (
+                "euc_4bit_batch9",
+                Metric::Euclidean,
+                ExRaBitQBits::FourBit,
+                9,
+            ),
+            ("cos_2bit_batch9", Metric::Cosine, ExRaBitQBits::TwoBit, 9),
+            ("cos_4bit_batch9", Metric::Cosine, ExRaBitQBits::FourBit, 9),
+        ];
+
+        for &(name, metric, bits, count) in cases {
+            let mut rng = SplitMix64(0xfeed_face_cafe_0001 ^ (count as u64) ^ (bits as u64));
+            let center: Vec<f64> = (0..dim).map(|_| rng.next_gaussian() * 0.2).collect();
+            let raw_query: Vec<f64> = (0..dim).map(|_| rng.next_gaussian() + 0.3).collect();
+            let query_residual: Vec<f64> = match metric {
+                Metric::Euclidean => raw_query.iter().zip(&center).map(|(q, c)| q - c).collect(),
+                Metric::Cosine => {
+                    let q_norm = raw_query.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    raw_query
+                        .iter()
+                        .zip(&center)
+                        .map(|(q, c)| (q / q_norm) - c)
+                        .collect()
+                }
+            };
+            let prepared = PreparedExRaBitQQuery::from_residual(dim, &query_residual).unwrap();
+
+            let mut owned_codes = Vec::with_capacity(count);
+            let mut serialized = Vec::new();
+            let record_len = exrabitq_code_byte_len(bits, dim).unwrap();
+
+            for row in 0..count {
+                let doc_residual: Vec<f64> = if row + 1 == count && count > 1 {
+                    // Include an exact zero-residual row to cover zero-norm fast path.
+                    vec![0.0_f64; dim]
+                } else {
+                    let raw_doc: Vec<f64> = (0..dim).map(|_| rng.next_gaussian()).collect();
+                    match metric {
+                        Metric::Euclidean => {
+                            raw_doc.iter().zip(&center).map(|(d, c)| d - c).collect()
+                        }
+                        Metric::Cosine => {
+                            let d_norm = raw_doc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                            raw_doc
+                                .iter()
+                                .zip(&center)
+                                .map(|(d, c)| (d / d_norm) - c)
+                                .collect()
+                        }
+                    }
+                };
+                let code = quantize_exrabitq_residual(dim, &doc_residual, bits).unwrap();
+                encode_exrabitq_code_into(dim, &code, &mut serialized).unwrap();
+                owned_codes.push(code);
+            }
+
+            let borrowed_parts: Vec<ExRaBitQCodeParts<'_>> = (0..count)
+                .map(|i| {
+                    let start = i * record_len;
+                    decode_exrabitq_code_parts(dim, &serialized[start..start + record_len]).unwrap()
+                })
+                .collect();
+
+            let owned_batch = score_exrabitq_batch(&prepared, &owned_codes).unwrap();
+            let parts_batch = score_exrabitq_parts_batch(&prepared, &borrowed_parts).unwrap();
+            assert_eq!(owned_batch.len(), count, "case={name}");
+            assert_eq!(parts_batch.len(), count, "case={name}");
+
+            for i in 0..count {
+                let scalar_owned = prepared.estimate_squared_distance(&owned_codes[i]).unwrap();
+                let scalar_parts = prepared
+                    .estimate_squared_distance_parts(&borrowed_parts[i])
+                    .unwrap();
+                assert_eq!(
+                    scalar_owned.to_bits(),
+                    scalar_parts.to_bits(),
+                    "case={name} row={i} scalar owned vs parts"
+                );
+                assert_eq!(
+                    parts_batch[i].to_bits(),
+                    owned_batch[i].to_bits(),
+                    "case={name} row={i} batch owned vs parts"
+                );
+                let tol = scalar_owned.abs().max(1.0) * 1e-4;
+                assert!(
+                    (owned_batch[i] - scalar_owned).abs() <= tol,
+                    "case={name} row={i}: batch={} scalar={scalar_owned}",
+                    owned_batch[i]
+                );
+            }
         }
     }
 }

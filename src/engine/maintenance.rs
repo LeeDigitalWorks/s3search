@@ -365,6 +365,7 @@ impl Engine {
                     options,
                     spill_dir: self.checkpoint_spill_dir.clone(),
                     max_l1_delta_segments: self.max_l1_delta_segments,
+                    columnar_rerank: None,
                 }
             }),
         }

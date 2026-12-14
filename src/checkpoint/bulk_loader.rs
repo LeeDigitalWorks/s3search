@@ -74,6 +74,10 @@ const MAX_JSONL_LINE_BYTES: usize = 2 * MAX_BATCH_BYTES;
 pub enum BulkEncoding {
     #[serde(rename = "rabitq")]
     RaBitQ,
+    #[serde(rename = "exrabitq2")]
+    ExRaBitQ2,
+    #[serde(rename = "exrabitq4")]
+    ExRaBitQ4,
     Int8,
     F32,
 }
@@ -82,10 +86,12 @@ impl BulkEncoding {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rabitq" => Ok(Self::RaBitQ),
+            "exrabitq2" => Ok(Self::ExRaBitQ2),
+            "exrabitq4" => Ok(Self::ExRaBitQ4),
             "int8" => Ok(Self::Int8),
             "f32" | "none" | "float32" => Ok(Self::F32),
             other => Err(Error::Invalid(format!(
-                "unsupported bulk encoding '{other}'; expected rabitq, int8, or f32"
+                "unsupported bulk encoding '{other}'; expected rabitq, exrabitq2, exrabitq4, int8, or f32"
             ))),
         }
     }
@@ -93,6 +99,8 @@ impl BulkEncoding {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RaBitQ => "rabitq",
+            Self::ExRaBitQ2 => "exrabitq2",
+            Self::ExRaBitQ4 => "exrabitq4",
             Self::Int8 => "int8",
             Self::F32 => "f32",
         }
@@ -101,6 +109,8 @@ impl BulkEncoding {
     pub(crate) fn compact_encoding(self) -> Option<CompactEncoding> {
         match self {
             Self::RaBitQ => Some(CompactEncoding::RaBitQ),
+            Self::ExRaBitQ2 => Some(CompactEncoding::ExRaBitQ2),
+            Self::ExRaBitQ4 => Some(CompactEncoding::ExRaBitQ4),
             Self::Int8 => Some(CompactEncoding::Int8),
             Self::F32 => None,
         }
@@ -190,6 +200,7 @@ pub struct BulkLoadConfig {
     pub encoding: BulkEncoding,
     pub placement: BulkPlacement,
     pub local_rerank: bool,
+    pub columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
     pub seed: u64,
     pub batch_size: usize,
     pub reservoir_cap: usize,
@@ -206,6 +217,7 @@ impl Default for BulkLoadConfig {
             encoding: BulkEncoding::RaBitQ,
             placement: BulkPlacement::KeyHash,
             local_rerank: true,
+            columnar_rerank: None,
             seed: HierarchicalTrainingOptions::default().seed,
             batch_size: DEFAULT_BULK_BATCH_SIZE,
             reservoir_cap: DEFAULT_BULK_RESERVOIR_CAP,
@@ -940,6 +952,7 @@ struct L1EncodeContext<'a> {
     cursor: u64,
     encoding: Option<CompactEncoding>,
     local_rerank: bool,
+    columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
     canonical_ranges: Option<&'a [RecordPageRange]>,
 }
 
@@ -954,6 +967,7 @@ fn encode_l1_cluster(
         cursor,
         encoding,
         local_rerank,
+        columnar_rerank,
         canonical_ranges,
     } = *ctx;
     bucket.sort_by(|a, b| a.document.key.cmp(&b.document.key));
@@ -962,20 +976,36 @@ fn encode_l1_cluster(
     let filter_hints = centroid_blocks::summarize_hints(refs);
 
     match encoding {
-        Some(enc @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) => {
+        Some(
+            enc @ (CompactEncoding::Int8
+            | CompactEncoding::RaBitQ
+            | CompactEncoding::ExRaBitQ2
+            | CompactEncoding::ExRaBitQ4),
+        ) => {
             if !enc.supported(schema) {
                 return Err(Error::Invalid(format!(
                     "{enc:?} compact encoding unsupported for bulk hierarchical IVF schema"
                 )));
             }
             let rerank_blocks = if local_rerank {
-                packed_vectors::encode_pages_with_limit(
-                    id,
-                    schema,
-                    cursor,
-                    bucket.iter(),
-                    MAX_BATCH_BYTES,
-                )?
+                if let Some(precision) = columnar_rerank {
+                    s3v_format::encode_columnar_rerank_pages_with_limit(
+                        id,
+                        schema,
+                        cursor,
+                        precision,
+                        bucket.iter(),
+                        MAX_BATCH_BYTES,
+                    )?
+                } else {
+                    packed_vectors::encode_pages_with_limit(
+                        id,
+                        schema,
+                        cursor,
+                        bucket.iter(),
+                        MAX_BATCH_BYTES,
+                    )?
+                }
             } else {
                 Vec::new()
             };
@@ -1975,9 +2005,14 @@ async fn seed_single_shard(
 
     let compact_encoding = config.encoding.compact_encoding();
     let effective_local_rerank = compact_encoding.is_some() && config.local_rerank;
+    let effective_columnar_rerank = effective_local_rerank
+        .then_some(config.columnar_rerank)
+        .flatten();
     let recipe = match compact_encoding {
         Some(CompactEncoding::Int8) => hierarchical_ivf::RECIPE_COMPACT_INT8,
         Some(CompactEncoding::RaBitQ) => hierarchical_ivf::RECIPE_COMPACT_RABITQ,
+        Some(CompactEncoding::ExRaBitQ2) => hierarchical_ivf::RECIPE_COMPACT_EXRABITQ2,
+        Some(CompactEncoding::ExRaBitQ4) => hierarchical_ivf::RECIPE_COMPACT_EXRABITQ4,
         _ => hierarchical_ivf::RECIPE_F32,
     };
 
@@ -2046,6 +2081,7 @@ async fn seed_single_shard(
                     cursor,
                     encoding: compact_encoding,
                     local_rerank: effective_local_rerank,
+                    columnar_rerank: effective_columnar_rerank,
                     canonical_ranges: enc_ranges.as_deref(),
                 };
                 encode_l1_cluster(&ctx, &enc_center, bucket)
@@ -2193,6 +2229,7 @@ async fn seed_single_shard(
         center_f32: true,
         compact_encoding,
         local_rerank: effective_local_rerank,
+        columnar_rerank: effective_columnar_rerank,
     };
     dir.validate(shard_id, &prefix, schema, false)?;
 

@@ -445,6 +445,8 @@ impl MaintenanceScheduler {
                             continue;
                         }
                         let orphan_scanner = self.orphan_scanner.clone();
+                        let scan_global_tree = index.is_sharded();
+                        let logical_id = &index.id;
                         for (offset, shard_id) in shards[start_shard..].iter().enumerate() {
                             let shard_pos = start_shard + offset;
                             if let Some(outcome) =
@@ -466,6 +468,8 @@ impl MaintenanceScheduler {
                                 report.visited += 1;
                                 report.attempted += 1;
                                 let orphan_scanner = orphan_scanner.clone();
+                                let scan_global_tree_here =
+                                    scan_global_tree && shard_pos + 1 == shards.len();
                                 let operation = async {
                                     match work {
                                         ActiveWork::Index {
@@ -535,6 +539,47 @@ impl MaintenanceScheduler {
                                                             "orphan cleanup scan {}: {error}",
                                                             shard_id.index
                                                         );
+                                                    }
+                                                }
+                                                if scan_global_tree_here
+                                                    && !*stopped.borrow()
+                                                    && item_deadline
+                                                        .saturating_duration_since(Instant::now())
+                                                        >= Duration::from_secs(3)
+                                                {
+                                                    match scanner
+                                                        .scan_global_tree_orphans(
+                                                            logical_id, now_ms,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(tree_scan) => {
+                                                            if tree_scan.deleted > 0
+                                                                || tree_scan.truncated
+                                                            {
+                                                                eprintln!(
+                                                                    "global tree orphan cleanup {} ({}): scanned={} deleted={} skipped_young={} skipped_protected={} truncated={}",
+                                                                    logical_id.tenant,
+                                                                    logical_id.index,
+                                                                    tree_scan.scanned,
+                                                                    tree_scan.deleted,
+                                                                    tree_scan.skipped_young,
+                                                                    tree_scan.skipped_protected,
+                                                                    tree_scan.truncated
+                                                                );
+                                                            }
+                                                        }
+                                                        Err(
+                                                            Error::RecoveryProtected
+                                                            | Error::GenerationConflict
+                                                            | Error::Dependency(_),
+                                                        ) => {}
+                                                        Err(error) => {
+                                                            eprintln!(
+                                                                "global tree orphan cleanup {}: {error}",
+                                                                logical_id.index
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1010,7 +1055,36 @@ impl OrphanProtectionSet {
     }
 }
 
-/// Bounded scan-and-reclaim pass for abandoned pre-CAS / orphaned objects under an index.
+const MAX_ORPHAN_SCAN_CURSORS: usize = 4_096;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OrphanScanCursor {
+    prefix_idx: usize,
+    after_key: Option<String>,
+}
+
+enum OrphanPageEntryOutcome {
+    SkippedProtected,
+    AlreadyAbsent,
+    Deleted,
+    Stopped,
+}
+
+struct PageEvaluationContext<'a> {
+    id: &'a IndexId,
+    schema: &'a crate::model::IndexSchema,
+    now_ms: u64,
+    last_modified_ms: u64,
+    slot_control_revision: u64,
+    terminal_slot: u64,
+    has_active_job: bool,
+    req_prefix: &'a str,
+    member_prefix: &'a str,
+    protected: &'a OrphanProtectionSet,
+    stopped: Option<&'a watch::Receiver<bool>>,
+}
+
+/// Bounded resumable scan-and-reclaim pass for abandoned pre-CAS / orphaned objects under an index.
 pub(crate) struct OrphanScanner {
     blobs: std::sync::Arc<crate::storage::ObjectStoreBlob>,
     metadata: std::sync::Arc<dyn crate::metadata::Metadata>,
@@ -1018,6 +1092,7 @@ pub(crate) struct OrphanScanner {
     max_listed_per_prefix: usize,
     max_deletes_per_scan: usize,
     scan_timeout: Duration,
+    cursors: parking_lot::Mutex<std::collections::HashMap<IndexId, OrphanScanCursor>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1045,7 +1120,47 @@ impl OrphanScanner {
             max_listed_per_prefix: 10_000,
             max_deletes_per_scan: 256,
             scan_timeout: Duration::from_secs(30),
+            cursors: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn load_cursor(&self, id: &IndexId) -> OrphanScanCursor {
+        self.cursors.lock().get(id).cloned().unwrap_or_default()
+    }
+
+    fn store_cursor(&self, id: &IndexId, cursor: OrphanScanCursor) {
+        let mut cursors = self.cursors.lock();
+        if !cursors.contains_key(id) && cursors.len() >= MAX_ORPHAN_SCAN_CURSORS {
+            let victim = cursors
+                .iter()
+                .find(|(_, c)| c.prefix_idx == 0 && c.after_key.is_none())
+                .map(|(k, _)| k.clone())
+                .or_else(|| cursors.keys().next().cloned());
+            if let Some(key) = victim {
+                cursors.remove(&key);
+            }
+        }
+        cursors.insert(id.clone(), cursor);
+    }
+
+    pub(crate) async fn scan_global_tree_orphans(
+        &self,
+        logical_id: &IndexId,
+        now_ms: u64,
+    ) -> crate::Result<crate::checkpoint::global_read_tree::GlobalTreeOrphanScanReport> {
+        tokio::time::timeout(
+            self.scan_timeout,
+            crate::checkpoint::global_read_tree::scan_global_tree_orphans(
+                self.blobs.as_ref(),
+                &logical_id.tenant,
+                &logical_id.index,
+                now_ms,
+                self.max_listed_per_prefix,
+                self.max_deletes_per_scan,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Dependency("global tree orphan scan deadline exceeded".into()))?
     }
 
     pub(crate) fn with_max_listed_per_prefix(mut self, max: usize) -> Self {
@@ -1091,6 +1206,145 @@ impl OrphanScanner {
         .map_err(|_| Error::Dependency("orphan scan deadline exceeded".into()))?
     }
 
+    async fn evaluate_and_delete_page_entry(
+        &self,
+        kind: PrefixKind,
+        key: String,
+        ctx: &PageEvaluationContext<'_>,
+    ) -> crate::Result<OrphanPageEntryOutcome> {
+        use s3v_format::layout::request_coordination_context;
+        use s3v_proto::RequestDecision;
+
+        if ctx.protected.contains_key(&key) {
+            return Ok(OrphanPageEntryOutcome::SkippedProtected);
+        }
+        let group_request_key = match kind {
+            PrefixKind::Wal => {
+                if s3v_format::layout::slot_ordinal(ctx.id, &key)
+                    .is_ok_and(|slot| slot <= ctx.terminal_slot)
+                {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                }
+                None
+            }
+            PrefixKind::Checkpoints => {
+                if ctx.has_active_job || ctx.protected.has_protected_cp_prefix(&key) {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                }
+                None
+            }
+            PrefixKind::Requests => {
+                let digest = key.strip_prefix(ctx.req_prefix).unwrap_or("");
+                if ctx.protected.contains_request_digest(digest) {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                }
+                let Some(bytes) = self
+                    .blobs
+                    .read_coordination_bytes(ctx.id, &self.namespace, &key)
+                    .await?
+                else {
+                    return Ok(OrphanPageEntryOutcome::AlreadyAbsent);
+                };
+                let Ok(record) = s3v_format::slot::decode_request(
+                    &bytes,
+                    &self.namespace,
+                    ctx.id,
+                    ctx.schema,
+                    &key,
+                ) else {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                };
+                if !matches!(record.decision, RequestDecision::Planned { .. }) {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                }
+                None
+            }
+            PrefixKind::RequestMembers => {
+                let digest = key.strip_prefix(ctx.member_prefix).unwrap_or("");
+                if ctx.protected.contains_request_digest(digest) {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                }
+                let Some(bytes) = self
+                    .blobs
+                    .read_coordination_bytes(ctx.id, &self.namespace, &key)
+                    .await?
+                else {
+                    return Ok(OrphanPageEntryOutcome::AlreadyAbsent);
+                };
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                };
+                let Some(group_id) = value.get("group_id").and_then(|v| v.as_str()) else {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                };
+                if ctx.protected.is_request_id_protected(group_id) {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                }
+                let Ok(group_ctx) = request_coordination_context(&self.namespace, ctx.id, group_id)
+                else {
+                    return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                };
+                if let Some(group_bytes) = self
+                    .blobs
+                    .read_coordination_bytes(ctx.id, &self.namespace, &group_ctx.object_key)
+                    .await?
+                {
+                    let Ok(record) = s3v_format::slot::decode_request(
+                        &group_bytes,
+                        &self.namespace,
+                        ctx.id,
+                        ctx.schema,
+                        &group_ctx.object_key,
+                    ) else {
+                        return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                    };
+                    if !matches!(record.decision, RequestDecision::Planned { .. }) {
+                        return Ok(OrphanPageEntryOutcome::SkippedProtected);
+                    }
+                }
+                Some(group_ctx.object_key)
+            }
+        };
+        if Self::is_stopped(ctx.stopped) {
+            return Ok(OrphanPageEntryOutcome::Stopped);
+        }
+        let proof = crate::storage::VerifiedOrphanProof::new(
+            ctx.id.clone(),
+            ctx.schema.clone(),
+            &self.namespace,
+            ctx.slot_control_revision,
+            key,
+            ctx.last_modified_ms,
+            ctx.now_ms,
+            group_request_key,
+        )?;
+        self.blobs.delete_orphan(ctx.id, &proof).await?;
+        Ok(OrphanPageEntryOutcome::Deleted)
+    }
+
+    fn page_has_aged_candidates(
+        entries: &[object_store::ObjectMeta],
+        exact_prefix: &str,
+        now_ms: u64,
+    ) -> crate::Result<bool> {
+        for row in entries {
+            if !row.location.as_ref().starts_with(exact_prefix) {
+                continue;
+            }
+            let last_modified_ms: u64 = row
+                .last_modified
+                .timestamp_millis()
+                .try_into()
+                .map_err(|_| Error::Corrupt("invalid object timestamp".into()))?;
+            if now_ms >= last_modified_ms
+                && now_ms - last_modified_ms >= crate::storage::ORPHAN_GRACE_MS
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn scan_index_inner(
         &self,
         id: &IndexId,
@@ -1098,8 +1352,6 @@ impl OrphanScanner {
         stopped: Option<&watch::Receiver<bool>>,
     ) -> crate::Result<OrphanScanReport> {
         use object_store::path::Path;
-        use s3v_format::layout::request_coordination_context;
-        use s3v_proto::RequestDecision;
 
         let wal_prefix = format!("v1/tenants/{}/indexes/{}/wal/", id.tenant, id.index);
         let cp_prefix = format!("v1/tenants/{}/indexes/{}/checkpoints/", id.tenant, id.index);
@@ -1141,212 +1393,194 @@ impl OrphanScanner {
             ),
         ];
 
+        let initial_cursor = self.load_cursor(id);
+        let (mut prefix_idx, mut after_key) = if initial_cursor.prefix_idx < prefixes.len() {
+            (initial_cursor.prefix_idx, initial_cursor.after_key)
+        } else {
+            (0, None)
+        };
+        let mut remaining_budget = self.max_listed_per_prefix;
         let mut report = OrphanScanReport::default();
-        let mut aged = Vec::new();
-        for (kind, list_root, exact_prefix) in prefixes {
-            if Self::is_stopped(stopped) {
-                return Ok(report);
+
+        while prefix_idx < prefixes.len() {
+            if Self::is_stopped(stopped)
+                || remaining_budget == 0
+                || (report.deleted > 0 && report.deleted >= self.max_deletes_per_scan)
+            {
+                break;
             }
-            let Some(rows) = self
+            let (kind, list_root, exact_prefix) = &prefixes[prefix_idx];
+            let after_path = after_key
+                .as_deref()
+                .map(Path::parse)
+                .transpose()
+                .map_err(|_| Error::Corrupt("invalid orphan cursor path".into()))?;
+            let page = self
                 .blobs
-                .list_prefix_complete(&Path::from(list_root), self.max_listed_per_prefix)
-                .await?
-            else {
-                // Any truncated prefix listing forbids all orphan deletions in this pass.
-                return Ok(OrphanScanReport {
-                    scanned: report.scanned,
-                    truncated: true,
-                    ..Default::default()
-                });
-            };
-            for row in rows {
+                .list_prefix_page(
+                    &Path::from(list_root.as_str()),
+                    after_path.as_ref(),
+                    remaining_budget,
+                )
+                .await?;
+            remaining_budget = remaining_budget.saturating_sub(page.entries.len());
+
+            if page.entries.is_empty() {
+                prefix_idx += 1;
+                after_key = None;
+                continue;
+            }
+
+            if !Self::page_has_aged_candidates(&page.entries, exact_prefix, now_ms)? {
+                let mut last_key = None;
+                for row in &page.entries {
+                    let key = row.location.to_string();
+                    if key.starts_with(exact_prefix.as_str()) {
+                        report.scanned += 1;
+                        report.skipped_young += 1;
+                    }
+                    last_key = Some(key);
+                }
+                if page.has_more {
+                    after_key = last_key;
+                } else {
+                    prefix_idx += 1;
+                    after_key = None;
+                }
+                continue;
+            }
+
+            // Re-read authoritative recovery/slot/lifecycle authority for this page before any deletion.
+            self.metadata.ensure_deletion_allowed(id).await?;
+            let closure = self.metadata.slot_closure(id).await?;
+            let snapshot = self.metadata.snapshot(id).await?;
+            let lifecycle = self.metadata.lifecycle_view(id).await?;
+            if lifecycle.revision != closure.lifecycle.revision {
+                return Err(Error::GenerationConflict);
+            }
+
+            let mut protected = OrphanProtectionSet::new(cp_prefix.as_str());
+            protected.protect_snapshot(&snapshot);
+            let has_active_job = protected.protect_lifecycle(&lifecycle);
+            protected.protect_closure(&closure);
+
+            if matches!(kind, PrefixKind::Checkpoints) {
+                // Delta/reused checkpoints reference child pages (packed-records, centers,
+                // postings, lexical packs) under earlier checkpoint UUID prefixes. Fail
+                // closed if any protected manifest cannot be read/authenticated.
+                let mut stopped_before_manifests = false;
+                for manifest in protected.take_manifests().into_values() {
+                    if Self::is_stopped(stopped) {
+                        stopped_before_manifests = true;
+                        break;
+                    }
+                    let references = crate::checkpoint::checkpoint_references(
+                        self.blobs.as_ref(),
+                        id,
+                        &snapshot.schema,
+                        manifest.indexed_through,
+                        &manifest.object,
+                    )
+                    .await?;
+                    for obj in references {
+                        protected.insert_key(obj.key);
+                    }
+                }
+                if stopped_before_manifests {
+                    break;
+                }
+            }
+
+            let mut page_aborted = false;
+            let mut last_inspected_key: Option<String> = None;
+            for row in page.entries {
+                if Self::is_stopped(stopped) || report.deleted >= self.max_deletes_per_scan {
+                    page_aborted = true;
+                    break;
+                }
                 let key = row.location.to_string();
-                if !key.starts_with(exact_prefix) {
+                if !key.starts_with(exact_prefix.as_str()) {
+                    last_inspected_key = Some(key);
                     continue;
                 }
-                report.scanned += 1;
                 let last_modified_ms: u64 = row
                     .last_modified
                     .timestamp_millis()
                     .try_into()
                     .map_err(|_| Error::Corrupt("invalid object timestamp".into()))?;
+                report.scanned += 1;
                 if now_ms < last_modified_ms
                     || now_ms - last_modified_ms < crate::storage::ORPHAN_GRACE_MS
                 {
                     report.skipped_young += 1;
+                    last_inspected_key = Some(key);
                     continue;
                 }
-                aged.push((kind, key, last_modified_ms));
-            }
-        }
-
-        report.candidates = aged.len();
-        if aged.is_empty() {
-            return Ok(report);
-        }
-
-        // Re-read authoritative recovery/slot/lifecycle authority before any deletion.
-        self.metadata.ensure_deletion_allowed(id).await?;
-        let closure = self.metadata.slot_closure(id).await?;
-        let snapshot = self.metadata.snapshot(id).await?;
-        let lifecycle = self.metadata.lifecycle_view(id).await?;
-        if lifecycle.revision != closure.lifecycle.revision {
-            return Err(Error::GenerationConflict);
-        }
-
-        let mut protected = OrphanProtectionSet::new(cp_prefix);
-        protected.protect_snapshot(&snapshot);
-        let has_active_job = protected.protect_lifecycle(&lifecycle);
-        protected.protect_closure(&closure);
-
-        if aged
-            .iter()
-            .any(|(kind, _, _)| matches!(kind, PrefixKind::Checkpoints))
-        {
-            // Delta/reused checkpoints reference child pages (packed-records, centers,
-            // postings, lexical packs) under earlier checkpoint UUID prefixes. Fail
-            // closed if any protected manifest cannot be read/authenticated.
-            for manifest in protected.take_manifests().into_values() {
-                if Self::is_stopped(stopped) {
-                    return Ok(report);
-                }
-                let references = crate::checkpoint::checkpoint_references(
-                    self.blobs.as_ref(),
+                report.candidates += 1;
+                let ctx = PageEvaluationContext {
                     id,
-                    &snapshot.schema,
-                    manifest.indexed_through,
-                    &manifest.object,
-                )
-                .await?;
-                for obj in references {
-                    protected.insert_key(obj.key);
+                    schema: &snapshot.schema,
+                    now_ms,
+                    last_modified_ms,
+                    slot_control_revision: closure.control.revision,
+                    terminal_slot: closure.control.sealed_cut.terminal_slot,
+                    has_active_job,
+                    req_prefix: &req_prefix,
+                    member_prefix: &member_prefix,
+                    protected: &protected,
+                    stopped,
+                };
+                match self
+                    .evaluate_and_delete_page_entry(*kind, key.clone(), &ctx)
+                    .await?
+                {
+                    OrphanPageEntryOutcome::Deleted => {
+                        report.deleted += 1;
+                        last_inspected_key = Some(key);
+                    }
+                    OrphanPageEntryOutcome::SkippedProtected => {
+                        report.skipped_protected += 1;
+                        last_inspected_key = Some(key);
+                    }
+                    OrphanPageEntryOutcome::AlreadyAbsent => {
+                        last_inspected_key = Some(key);
+                    }
+                    OrphanPageEntryOutcome::Stopped => {
+                        page_aborted = true;
+                        break;
+                    }
                 }
+            }
+
+            if page_aborted {
+                if let Some(last_key) = last_inspected_key {
+                    after_key = Some(last_key);
+                }
+                break;
+            }
+
+            if page.has_more {
+                after_key = last_inspected_key;
+            } else {
+                prefix_idx += 1;
+                after_key = None;
             }
         }
 
-        for (kind, key, last_modified_ms) in aged {
-            if Self::is_stopped(stopped) || report.deleted >= self.max_deletes_per_scan {
-                break;
+        let next_cursor = if prefix_idx >= prefixes.len() {
+            report.truncated = false;
+            OrphanScanCursor {
+                prefix_idx: 0,
+                after_key: None,
             }
-            if protected.contains_key(&key) {
-                report.skipped_protected += 1;
-                continue;
+        } else {
+            report.truncated = true;
+            OrphanScanCursor {
+                prefix_idx,
+                after_key,
             }
-            let group_request_key = match kind {
-                PrefixKind::Wal => {
-                    if s3v_format::layout::slot_ordinal(id, &key)
-                        .is_ok_and(|slot| slot <= closure.control.sealed_cut.terminal_slot)
-                    {
-                        report.skipped_protected += 1;
-                        continue;
-                    }
-                    None
-                }
-                PrefixKind::Checkpoints => {
-                    if has_active_job || protected.has_protected_cp_prefix(&key) {
-                        report.skipped_protected += 1;
-                        continue;
-                    }
-                    None
-                }
-                PrefixKind::Requests => {
-                    let digest = key.strip_prefix(&req_prefix).unwrap_or("");
-                    if protected.contains_request_digest(digest) {
-                        report.skipped_protected += 1;
-                        continue;
-                    }
-                    let Some(bytes) = self
-                        .blobs
-                        .read_coordination_bytes(id, &self.namespace, &key)
-                        .await?
-                    else {
-                        continue;
-                    };
-                    let Ok(record) = s3v_format::slot::decode_request(
-                        &bytes,
-                        &self.namespace,
-                        id,
-                        &snapshot.schema,
-                        &key,
-                    ) else {
-                        report.skipped_protected += 1;
-                        continue;
-                    };
-                    if !matches!(record.decision, RequestDecision::Planned { .. }) {
-                        report.skipped_protected += 1;
-                        continue;
-                    }
-                    None
-                }
-                PrefixKind::RequestMembers => {
-                    let digest = key.strip_prefix(&member_prefix).unwrap_or("");
-                    if protected.contains_request_digest(digest) {
-                        report.skipped_protected += 1;
-                        continue;
-                    }
-                    let Some(bytes) = self
-                        .blobs
-                        .read_coordination_bytes(id, &self.namespace, &key)
-                        .await?
-                    else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                        report.skipped_protected += 1;
-                        continue;
-                    };
-                    let Some(group_id) = value.get("group_id").and_then(|v| v.as_str()) else {
-                        report.skipped_protected += 1;
-                        continue;
-                    };
-                    if protected.is_request_id_protected(group_id) {
-                        report.skipped_protected += 1;
-                        continue;
-                    }
-                    let Ok(group_ctx) = request_coordination_context(&self.namespace, id, group_id)
-                    else {
-                        report.skipped_protected += 1;
-                        continue;
-                    };
-                    if let Some(group_bytes) = self
-                        .blobs
-                        .read_coordination_bytes(id, &self.namespace, &group_ctx.object_key)
-                        .await?
-                    {
-                        let Ok(record) = s3v_format::slot::decode_request(
-                            &group_bytes,
-                            &self.namespace,
-                            id,
-                            &snapshot.schema,
-                            &group_ctx.object_key,
-                        ) else {
-                            report.skipped_protected += 1;
-                            continue;
-                        };
-                        if !matches!(record.decision, RequestDecision::Planned { .. }) {
-                            report.skipped_protected += 1;
-                            continue;
-                        }
-                    }
-                    Some(group_ctx.object_key)
-                }
-            };
-            if Self::is_stopped(stopped) {
-                break;
-            }
-            let proof = crate::storage::VerifiedOrphanProof::new(
-                id.clone(),
-                snapshot.schema.clone(),
-                &self.namespace,
-                closure.control.revision,
-                key,
-                last_modified_ms,
-                now_ms,
-                group_request_key,
-            )?;
-            self.blobs.delete_orphan(id, &proof).await?;
-            report.deleted += 1;
-        }
+        };
+        self.store_cursor(id, next_cursor);
         Ok(report)
     }
 }

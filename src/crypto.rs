@@ -12,11 +12,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use lru::LruCache;
+use s3v_format::layout::ScopedContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
+    ops::Range,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -47,6 +49,7 @@ impl EnvelopeAlgorithm {
 pub const MAX_ENCRYPTED_BYTES: usize = MAX_BATCH_BYTES + 8192;
 const SMALL_PAYLOAD_INLINE_BYTES: usize = 16 * 1024;
 const HEADER_PREFIX_FAST_BYTES: u64 = 4096;
+const HEADER_PLUS_CHUNK0_PREFETCH_BYTES: u64 = 72 * 1024;
 const FIXED_HEADER: usize = 64;
 const DIRECTORY_BYTES: usize = 16;
 const MAX_CHUNKS: usize = MAX_BATCH_BYTES / CHUNK_BYTES;
@@ -1054,11 +1057,16 @@ fn map_object_store_error(category: &'static str, source: ::object_store::Error)
 async fn fetch_envelope_header_bytes(
     store: &dyn ::object_store::ObjectStore,
     path: &::object_store::path::Path,
-) -> Result<(Bytes, u64)> {
+    expected_object_bytes: Option<u64>,
+    probe_bytes: u64,
+) -> Result<(Bytes, Bytes, u64)> {
+    let probe_end = expected_object_bytes
+        .map_or(probe_bytes, |expected| expected.min(probe_bytes))
+        .max(
+            HEADER_PREFIX_FAST_BYTES.min(expected_object_bytes.unwrap_or(HEADER_PREFIX_FAST_BYTES)),
+        );
     let initial_opts = ::object_store::GetOptions {
-        range: Some(::object_store::GetRange::Bounded(
-            0..HEADER_PREFIX_FAST_BYTES,
-        )),
+        range: Some(::object_store::GetRange::Bounded(0..probe_end)),
         ..Default::default()
     };
     let initial_res = store
@@ -1066,6 +1074,11 @@ async fn fetch_envelope_header_bytes(
         .await
         .map_err(|e| map_object_store_error("envelope header prefix read", e))?;
     let object_size = initial_res.meta.size;
+    if let Some(expected) = expected_object_bytes
+        && object_size != expected
+    {
+        return Err(corrupt("encrypted envelope size mismatch"));
+    }
     let initial = initial_res
         .bytes()
         .await
@@ -1075,9 +1088,9 @@ async fn fetch_envelope_header_bytes(
     }
     let header_bytes = peek_envelope_header_bytes(&initial)?;
     if initial.len() >= header_bytes {
-        return Ok((initial.slice(..header_bytes), object_size));
+        return Ok((initial.slice(..header_bytes), initial, object_size));
     }
-    if (initial.len() as u64) < HEADER_PREFIX_FAST_BYTES {
+    if (initial.len() as u64) < probe_end {
         return Err(corrupt("truncated encrypted envelope header"));
     }
     let tail_opts = ::object_store::GetOptions {
@@ -1104,7 +1117,8 @@ async fn fetch_envelope_header_bytes(
         return Err(corrupt("truncated encrypted envelope header"));
     }
     combined.truncate(header_bytes);
-    Ok((Bytes::from(combined), object_size))
+    let combined = Bytes::from(combined);
+    Ok((combined.clone(), combined, object_size))
 }
 
 #[cfg(test)]
@@ -1116,6 +1130,94 @@ pub const DEFAULT_ENVELOPE_OPERATIONS: usize = 16;
 pub const MAX_ENVELOPE_OPERATIONS: usize = 512;
 pub const DEFAULT_DEK_CACHE_ENTRIES: usize = 4096;
 pub const DEFAULT_DEK_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_VERIFIED_HEADER_CACHE_ENTRIES: usize = 4096;
+
+/// Manifest-bound expectation for verified `S3SE` range decryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedRangeTarget {
+    pub expected_bytes: u64,
+    pub expected_header_sha256: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VerifiedHeaderCacheKey {
+    tenant: String,
+    index: String,
+    object_key: String,
+    expected_bytes: u64,
+}
+
+#[derive(Clone)]
+struct CachedVerifiedEnvelopeHeader {
+    info: EnvelopeInfo,
+    wrapped: WrappedKey,
+    header_bytes: Bytes,
+    header_bytes_len: usize,
+    header_sha256: [u8; 32],
+}
+
+struct VerifiedHeaderCacheState {
+    entries: LruCache<VerifiedHeaderCacheKey, CachedVerifiedEnvelopeHeader>,
+    eviction_epoch: u64,
+}
+
+struct VerifiedEnvelopeHeaderCache {
+    state: parking_lot::Mutex<VerifiedHeaderCacheState>,
+}
+
+impl VerifiedEnvelopeHeaderCache {
+    fn new(capacity: usize) -> Self {
+        let cap = NonZeroUsize::new(capacity.max(1)).expect("non-zero verified header cache");
+        Self {
+            state: parking_lot::Mutex::new(VerifiedHeaderCacheState {
+                entries: LruCache::new(cap),
+                eviction_epoch: 0,
+            }),
+        }
+    }
+
+    fn get(&self, key: &VerifiedHeaderCacheKey) -> (Option<CachedVerifiedEnvelopeHeader>, u64) {
+        let mut guard = self.state.lock();
+        let epoch = guard.eviction_epoch;
+        let entry = guard.entries.get(key).cloned();
+        (entry, epoch)
+    }
+
+    fn insert_if_epoch(
+        &self,
+        key: VerifiedHeaderCacheKey,
+        value: CachedVerifiedEnvelopeHeader,
+        expected_epoch: u64,
+    ) {
+        let mut guard = self.state.lock();
+        if guard.eviction_epoch == expected_epoch {
+            guard.entries.put(key, value);
+        }
+    }
+
+    fn evict_tenant(&self, tenant: &str) -> usize {
+        let mut guard = self.state.lock();
+        guard.eviction_epoch = guard.eviction_epoch.wrapping_add(1);
+        let victims: Vec<VerifiedHeaderCacheKey> = guard
+            .entries
+            .iter()
+            .filter(|(key, _)| key.tenant == tenant)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut evicted = 0_usize;
+        for victim in victims {
+            if guard.entries.pop(&victim).is_some() {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+}
 
 struct CachedDek {
     tenant: String,
@@ -1265,6 +1367,7 @@ pub struct EnvelopeCodec {
     encryption_cpu_wait: Duration,
     checkpoint_encryption_cpu_wait: Option<Duration>,
     dek_cache: Arc<DekCache>,
+    verified_header_cache: Arc<VerifiedEnvelopeHeaderCache>,
 }
 
 impl EnvelopeCodec {
@@ -1281,6 +1384,9 @@ impl EnvelopeCodec {
             encryption_cpu_wait: Duration::ZERO,
             checkpoint_encryption_cpu_wait: None,
             dek_cache: Arc::new(DekCache::new(0, Duration::ZERO)),
+            verified_header_cache: Arc::new(VerifiedEnvelopeHeaderCache::new(
+                DEFAULT_VERIFIED_HEADER_CACHE_ENTRIES,
+            )),
             #[cfg(test)]
             encryption_cpu_contention: None,
         }
@@ -1299,9 +1405,10 @@ impl EnvelopeCodec {
         self
     }
 
-    /// Immediately evict and zeroize all cached unwrapped DEKs scoped to `tenant`.
+    /// Immediately evict and zeroize all cached unwrapped DEKs and cached verified
+    /// envelope headers scoped to `tenant`.
     pub fn evict_tenant(&self, tenant: &str) -> usize {
-        self.dek_cache.evict_tenant(tenant)
+        self.dek_cache.evict_tenant(tenant) + self.verified_header_cache.evict_tenant(tenant)
     }
 
     /// Immediately clear and zeroize all cached unwrapped DEKs.
@@ -1694,85 +1801,200 @@ impl EnvelopeCodec {
         context: &KeyContext,
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
-        ranges: &[std::ops::Range<u64>],
+        ranges: &[Range<u64>],
     ) -> Result<Vec<Bytes>> {
-        context.validate()?;
+        self.open_plaintext_ranges_inner(context, store, path, ranges, None)
+            .await
+    }
+
+    /// Authenticate and decrypt multiple plaintext byte ranges from a manifest-bound
+    /// `S3SE` object, caching verified envelope headers to eliminate repeat header GETs.
+    ///
+    /// On cache miss, fetches the header prefix, verifies `object_size` and
+    /// `expected_encoded_object_bytes(&info)` equal `target.expected_bytes`, verifies
+    /// `sha256(header_bytes)` against `target.expected_header_sha256` if provided,
+    /// authenticates chunk 0 alongside any requested covering chunks in one
+    /// `store.get_ranges` call, and caches the verified header. On cache hit, skips
+    /// header prefix GETs completely and fetches only covering ciphertext chunks.
+    pub async fn open_plaintext_ranges_verified(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &VerifiedRangeTarget,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<Bytes>> {
+        let key_context = KeyContext {
+            index: context.index.clone(),
+            object_key: context.object_key.clone(),
+        };
+        key_context.validate()?;
         if ranges.len() > MAX_PLAINTEXT_RANGES {
             return Err(Error::Invalid("plaintext range batch exceeds limit".into()));
         }
-        let mut total_requested_bytes = 0_u64;
+        let mut u64_ranges = Vec::with_capacity(ranges.len());
         for range in ranges {
-            if range.start > range.end {
-                return Err(corrupt("invalid plaintext byte range"));
-            }
-            total_requested_bytes = total_requested_bytes
-                .checked_add(range.end - range.start)
-                .ok_or_else(|| corrupt("plaintext range batch length overflow"))?;
-            if total_requested_bytes > MAX_BATCH_BYTES as u64 {
-                return Err(Error::Capacity(
-                    "plaintext range batch output exceeds object limit".into(),
-                ));
-            }
+            let start = u64::try_from(range.start)
+                .map_err(|_| corrupt("plaintext range offset overflow"))?;
+            let end =
+                u64::try_from(range.end).map_err(|_| corrupt("plaintext range offset overflow"))?;
+            u64_ranges.push(start..end);
         }
+        self.open_plaintext_ranges_inner(&key_context, store, path, &u64_ranges, Some(target))
+            .await
+    }
+
+    async fn resolve_envelope_header_for_ranges(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        verified_target: Option<&VerifiedRangeTarget>,
+        prefetch_chunk_zero: bool,
+    ) -> Result<ResolvedEnvelopeHeader> {
+        let probe_bytes = if prefetch_chunk_zero {
+            HEADER_PLUS_CHUNK0_PREFETCH_BYTES
+        } else {
+            HEADER_PREFIX_FAST_BYTES
+        };
+        if let Some(target) = verified_target {
+            let cache_key = VerifiedHeaderCacheKey {
+                tenant: context.index.tenant.clone(),
+                index: context.index.index.clone(),
+                object_key: context.object_key.clone(),
+                expected_bytes: target.expected_bytes,
+            };
+            let (cached, evict_epoch) = self.verified_header_cache.get(&cache_key);
+            if let Some(entry) = cached {
+                if let Some(expected_sha) = target.expected_header_sha256
+                    && entry.header_sha256 != expected_sha
+                {
+                    return Err(corrupt("encrypted envelope header sha256 mismatch"));
+                }
+                if entry.header_bytes.len() != entry.header_bytes_len {
+                    return Err(corrupt("cached encrypted header length mismatch"));
+                }
+                return Ok(ResolvedEnvelopeHeader {
+                    info: entry.info,
+                    wrapped: entry.wrapped,
+                    header_bytes: entry.header_bytes,
+                    prefetched_prefix: Bytes::new(),
+                    from_cache: true,
+                    pending_cache: None,
+                });
+            }
+
+            let (header_bytes, prefetched_prefix, object_size) = fetch_envelope_header_bytes(
+                store,
+                path,
+                Some(target.expected_bytes),
+                HEADER_PLUS_CHUNK0_PREFETCH_BYTES,
+            )
+            .await?;
+            let (info, wrapped) = parse_and_validate_header(&header_bytes, context)?;
+            let expected_size = expected_encoded_object_bytes(&info)?;
+            if object_size != target.expected_bytes || expected_size != target.expected_bytes {
+                return Err(corrupt("encrypted envelope size mismatch"));
+            }
+            let header_sha256: [u8; 32] = Sha256::digest(&header_bytes).into();
+            if let Some(expected_sha) = target.expected_header_sha256
+                && header_sha256 != expected_sha
+            {
+                return Err(corrupt("encrypted envelope header sha256 mismatch"));
+            }
+            return Ok(ResolvedEnvelopeHeader {
+                info,
+                wrapped,
+                header_bytes,
+                prefetched_prefix,
+                from_cache: false,
+                pending_cache: Some((cache_key, evict_epoch, header_sha256)),
+            });
+        }
+
+        let (header_bytes, prefetched_prefix, object_size) =
+            fetch_envelope_header_bytes(store, path, None, probe_bytes).await?;
+        let (info, wrapped) = parse_and_validate_header(&header_bytes, context)?;
+        let expected_size = expected_encoded_object_bytes(&info)?;
+        if object_size != expected_size {
+            return Err(corrupt("encrypted envelope size mismatch"));
+        }
+        Ok(ResolvedEnvelopeHeader {
+            info,
+            wrapped,
+            header_bytes,
+            prefetched_prefix,
+            from_cache: false,
+            pending_cache: None,
+        })
+    }
+
+    async fn open_plaintext_ranges_inner(
+        &self,
+        context: &KeyContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        ranges: &[Range<u64>],
+        verified_target: Option<&VerifiedRangeTarget>,
+    ) -> Result<Vec<Bytes>> {
+        validate_plaintext_ranges(context, ranges)?;
+        if let Some(target) = verified_target
+            && (target.expected_bytes < FIXED_HEADER as u64
+                || target.expected_bytes > MAX_ENCRYPTED_BYTES as u64)
+        {
+            return Err(corrupt("encrypted envelope size mismatch"));
+        }
+        let prefetch_chunk_zero = verified_target.is_some();
         let _admission = self
             .operations
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Capacity("decryption operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let (header_bytes, object_size) = fetch_envelope_header_bytes(store, path).await?;
-            let parsed = parse_header_prefix(&header_bytes)?;
-            if parsed.info.index != context.index || parsed.info.object_key != context.object_key {
-                return Err(corrupt("encrypted object identity mismatch"));
-            }
-            let Parsed { info, wrapped, .. } = parsed;
-            let expected_size = expected_encoded_object_bytes(&info)?;
-            if object_size != expected_size {
-                return Err(corrupt("encrypted envelope size mismatch"));
-            }
+            let resolved = self
+                .resolve_envelope_header_for_ranges(
+                    context,
+                    store,
+                    path,
+                    verified_target,
+                    prefetch_chunk_zero,
+                )
+                .await?;
+            let ensure_chunk_zero = verified_target.is_some() && !resolved.from_cache;
+            let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)?;
 
-            let mut per_range_chunks: Vec<Vec<usize>> = Vec::with_capacity(ranges.len());
-            let mut unique_chunks: BTreeMap<usize, std::ops::Range<u64>> = BTreeMap::new();
-            for range in ranges {
-                let mapped = chunk_byte_ranges_for_plaintext(&info, range.clone())?;
-                let mut indices = Vec::with_capacity(mapped.len());
-                for (chunk_idx, cipher_range) in mapped {
-                    indices.push(chunk_idx);
-                    unique_chunks.entry(chunk_idx).or_insert(cipher_range);
+            let prefetched_len = resolved.prefetched_prefix.len() as u64;
+            let mut fetched_map: BTreeMap<usize, Bytes> = BTreeMap::new();
+            let mut missing_indices = Vec::new();
+            let mut missing_ranges = Vec::new();
+            for (chunk_idx, byte_range) in planned.unique_chunks {
+                if byte_range.end <= prefetched_len {
+                    let slice = resolved
+                        .prefetched_prefix
+                        .slice(byte_range.start as usize..byte_range.end as usize);
+                    fetched_map.insert(chunk_idx, slice);
+                } else {
+                    missing_indices.push(chunk_idx);
+                    missing_ranges.push(byte_range);
                 }
-                per_range_chunks.push(indices);
             }
-
-            // Always authenticate at least chunk 0 so empty ranges cannot accept an
-            // unauthenticated or header-only object.
-            if unique_chunks.is_empty() {
-                let first = info
-                    .chunks
-                    .first()
-                    .ok_or_else(|| corrupt("encrypted envelope missing chunks"))?;
-                let cipher_start = u64::from(info.header_bytes)
-                    .checked_add(u64::from(first.offset))
-                    .ok_or_else(|| corrupt("ciphertext chunk start overflow"))?;
-                let cipher_end = cipher_start
-                    .checked_add(u64::from(first.ciphertext_bytes))
-                    .ok_or_else(|| corrupt("ciphertext chunk end overflow"))?;
-                unique_chunks.insert(0, cipher_start..cipher_end);
+            if !missing_ranges.is_empty() {
+                let fetched = store
+                    .get_ranges(path, &missing_ranges)
+                    .await
+                    .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
+                if fetched.len() != missing_indices.len() {
+                    return Err(corrupt("object store range count mismatch"));
+                }
+                for (idx, chunk_bytes) in missing_indices.into_iter().zip(fetched) {
+                    fetched_map.insert(idx, chunk_bytes);
+                }
             }
+            let total_cipher_bytes: usize = fetched_map.values().map(Bytes::len).sum();
 
-            let unique_indices: Vec<usize> = unique_chunks.keys().copied().collect();
-            let fetch_ranges: Vec<std::ops::Range<u64>> = unique_chunks.into_values().collect();
-            let fetched = store
-                .get_ranges(path, &fetch_ranges)
-                .await
-                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
-            if fetched.len() != unique_indices.len() {
-                return Err(corrupt("object store range count mismatch"));
-            }
-            let total_cipher_bytes: usize = fetched.iter().map(Bytes::len).sum();
-            let fetched_map: BTreeMap<usize, Bytes> =
-                unique_indices.into_iter().zip(fetched).collect();
-
-            let (key, pending_cache) = self.unwrap_data_key_cached(context, &wrapped).await?;
+            let (key, pending_dek_cache) = self
+                .unwrap_data_key_cached(context, &resolved.wrapped)
+                .await?;
             let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
                 self.cpu.clone(),
                 "decrypt",
@@ -1786,17 +2008,20 @@ impl EnvelopeCodec {
                 s3v_objstore::cpu_owner_label,
             );
             let ranges_owned = ranges.to_vec();
+            let per_range_chunks = planned.per_range_chunks;
             let opened = if total_cipher_bytes <= SMALL_PAYLOAD_INLINE_BYTES {
                 let _cpu = cpu;
                 open_multi_ranges_from_chunks(
-                    &info,
-                    &header_bytes,
+                    &resolved.info,
+                    &resolved.header_bytes,
                     &fetched_map,
                     &ranges_owned,
                     &per_range_chunks,
                     key,
                 )?
             } else {
+                let info = resolved.info.clone();
+                let header_bytes = resolved.header_bytes.clone();
                 tokio::task::spawn_blocking(move || {
                     let _cpu = cpu;
                     open_multi_ranges_from_chunks(
@@ -1811,12 +2036,114 @@ impl EnvelopeCodec {
                 .await
                 .map_err(|_| Error::Dependency("decryption worker failed".into()))??
             };
-            self.cache_authenticated_dek(context, &wrapped, pending_cache);
+            if let Some((cache_key, evict_epoch, header_sha256)) = resolved.pending_cache {
+                self.verified_header_cache.insert_if_epoch(
+                    cache_key,
+                    CachedVerifiedEnvelopeHeader {
+                        info: resolved.info,
+                        wrapped: resolved.wrapped.clone(),
+                        header_bytes_len: resolved.header_bytes.len(),
+                        header_bytes: resolved.header_bytes,
+                        header_sha256,
+                    },
+                    evict_epoch,
+                );
+            }
+            self.cache_authenticated_dek(context, &resolved.wrapped, pending_dek_cache);
             Ok(opened)
         })
         .await
         .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))?
     }
+}
+
+struct ResolvedEnvelopeHeader {
+    info: EnvelopeInfo,
+    wrapped: WrappedKey,
+    header_bytes: Bytes,
+    prefetched_prefix: Bytes,
+    from_cache: bool,
+    pending_cache: Option<(VerifiedHeaderCacheKey, u64, [u8; 32])>,
+}
+
+fn validate_plaintext_ranges(context: &KeyContext, ranges: &[Range<u64>]) -> Result<()> {
+    context.validate()?;
+    if ranges.len() > MAX_PLAINTEXT_RANGES {
+        return Err(Error::Invalid("plaintext range batch exceeds limit".into()));
+    }
+    let mut total_requested_bytes = 0_u64;
+    for range in ranges {
+        if range.start > range.end {
+            return Err(corrupt("invalid plaintext byte range"));
+        }
+        total_requested_bytes = total_requested_bytes
+            .checked_add(range.end - range.start)
+            .ok_or_else(|| corrupt("plaintext range batch length overflow"))?;
+        if total_requested_bytes > MAX_BATCH_BYTES as u64 {
+            return Err(Error::Capacity(
+                "plaintext range batch output exceeds object limit".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_and_validate_header(
+    header_bytes: &[u8],
+    context: &KeyContext,
+) -> Result<(EnvelopeInfo, WrappedKey)> {
+    let parsed = parse_header_prefix(header_bytes)?;
+    if parsed.info.index != context.index || parsed.info.object_key != context.object_key {
+        return Err(corrupt("encrypted object identity mismatch"));
+    }
+    Ok((parsed.info, parsed.wrapped))
+}
+
+fn chunk_cipher_range(info: &EnvelopeInfo, chunk_idx: usize) -> Result<Range<u64>> {
+    let chunk = info
+        .chunks
+        .get(chunk_idx)
+        .ok_or_else(|| corrupt("encrypted envelope missing chunks"))?;
+    let cipher_start = u64::from(info.header_bytes)
+        .checked_add(u64::from(chunk.offset))
+        .ok_or_else(|| corrupt("ciphertext chunk start overflow"))?;
+    let cipher_end = cipher_start
+        .checked_add(u64::from(chunk.ciphertext_bytes))
+        .ok_or_else(|| corrupt("ciphertext chunk end overflow"))?;
+    Ok(cipher_start..cipher_end)
+}
+
+struct PlannedRangeChunks {
+    per_range_chunks: Vec<Vec<usize>>,
+    unique_chunks: BTreeMap<usize, Range<u64>>,
+}
+
+fn plan_plaintext_range_chunks(
+    info: &EnvelopeInfo,
+    ranges: &[Range<u64>],
+    ensure_chunk_zero: bool,
+) -> Result<PlannedRangeChunks> {
+    let mut per_range_chunks: Vec<Vec<usize>> = Vec::with_capacity(ranges.len());
+    let mut unique_chunks: BTreeMap<usize, Range<u64>> = BTreeMap::new();
+    for range in ranges {
+        let mapped = chunk_byte_ranges_for_plaintext(info, range.clone())?;
+        let mut indices = Vec::with_capacity(mapped.len());
+        for (chunk_idx, cipher_range) in mapped {
+            indices.push(chunk_idx);
+            unique_chunks.entry(chunk_idx).or_insert(cipher_range);
+        }
+        per_range_chunks.push(indices);
+    }
+    // Always authenticate at least chunk 0 on uncached/empty opens so tampered or
+    // header-only objects fail closed even when requested ranges skip chunk 0.
+    if ensure_chunk_zero || unique_chunks.is_empty() {
+        let chunk_zero_range = chunk_cipher_range(info, 0)?;
+        unique_chunks.entry(0).or_insert(chunk_zero_range);
+    }
+    Ok(PlannedRangeChunks {
+        per_range_chunks,
+        unique_chunks,
+    })
 }
 
 fn open_multi_ranges_from_chunks(
@@ -2778,11 +3105,18 @@ mod tests {
             self.bytes_read.load(std::sync::atomic::Ordering::SeqCst)
         }
 
+        fn get_opts_calls(&self) -> usize {
+            self.get_opts_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         fn get_ranges_calls(&self) -> usize {
             self.get_ranges_calls
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
+
+    type CountingRangeStore = CountingObjectStore;
 
     impl std::fmt::Display for CountingObjectStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3521,5 +3855,555 @@ mod tests {
         ));
         assert_eq!(store.get_ranges_calls(), 0);
         assert_eq!(store.bytes_read(), 0);
+    }
+
+    fn scoped_context(tenant: &str, index: &str, suffix: &str) -> ScopedContext {
+        ScopedContext {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            },
+            object_key: format!("v1/tenants/{tenant}/indexes/{index}/wal/{suffix}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_verified_caches_header_and_skips_repeat_header_gets() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([41; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys).with_dek_cache(8, Duration::from_secs(60));
+        let scoped = scoped_context("tenant", "index", "11111111-1111-4111-8111-111111111111");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        // 4 chunks so chunk 2 and chunk 3 do not overlap chunk 0.
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 3 + 512, 4242);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+        let target = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(header_sha256),
+        };
+
+        let store = CountingRangeStore::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+        store.reset_counters();
+
+        // 1st call (cache miss): fetches header prefix + authenticates chunk 0 + chunk 2.
+        let r1 = (CHUNK_BYTES * 2 + 17)..(CHUNK_BYTES * 2 + 145);
+        let got1 = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                std::slice::from_ref(&r1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got1.len(), 1);
+        assert_eq!(got1[0].as_ref(), &payload[r1.clone()]);
+        assert_eq!(store.get_opts_calls(), 1);
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(codec.verified_header_cache.len(), 1);
+        // Miss fetched chunk 0 + chunk 2 + header prefix.
+        let miss_bytes = store.bytes_read();
+        assert!(
+            miss_bytes
+                > u64::from(info.chunks[0].ciphertext_bytes + info.chunks[2].ciphertext_bytes)
+        );
+
+        // 2nd call (cache hit) targeting chunk 1 and chunk 3: 0 header GETs, 1 get_ranges call,
+        // and only chunks 1 & 3 are fetched (no chunk 0!).
+        store.reset_counters();
+        let r2a = (CHUNK_BYTES + 10)..(CHUNK_BYTES + 250);
+        let r2b = (CHUNK_BYTES * 3 + 32)..(CHUNK_BYTES * 3 + 96);
+        let got2 = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                &[r2a.clone(), r2b.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(got2.len(), 2);
+        assert_eq!(got2[0].as_ref(), &payload[r2a]);
+        assert_eq!(got2[1].as_ref(), &payload[r2b]);
+        assert_eq!(store.get_opts_calls(), 0);
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(
+            store.bytes_read(),
+            u64::from(info.chunks[1].ciphertext_bytes + info.chunks[3].ciphertext_bytes)
+        );
+
+        // Cache hit when target omits expected_header_sha256 also skips header GETs.
+        store.reset_counters();
+        let target_no_sha = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: None,
+        };
+        let got3 = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &target_no_sha,
+                std::slice::from_ref(&(10..50)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got3[0].as_ref(), &payload[10..50]);
+        assert_eq!(store.get_opts_calls(), 0);
+        assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(
+            store.bytes_read(),
+            u64::from(info.chunks[0].ciphertext_bytes)
+        );
+
+        // When chunk 0 IS requested on a cache miss, chunk 0 is served from the single
+        // header+chunk0 prefix GET and only chunk 2 is fetched via `get_ranges`.
+        codec.evict_tenant("tenant");
+        store.reset_counters();
+        let got4 = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                &[0..64, (CHUNK_BYTES * 2)..(CHUNK_BYTES * 2 + 64)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(got4[0].as_ref(), &payload[0..64]);
+        assert_eq!(
+            got4[1].as_ref(),
+            &payload[(CHUNK_BYTES * 2)..(CHUNK_BYTES * 2 + 64)]
+        );
+        assert_eq!(store.get_opts_calls(), 1);
+        assert_eq!(store.get_ranges_calls(), 1);
+        let expected_hdr_read = (encoded.len() as u64).min(HEADER_PLUS_CHUNK0_PREFETCH_BYTES);
+        assert_eq!(
+            store.bytes_read(),
+            expected_hdr_read + u64::from(info.chunks[2].ciphertext_bytes)
+        );
+
+        // Cold prefix-only read within chunk 0 completes in 1 single GET RTT (`get_ranges_calls == 0`).
+        codec.evict_tenant("tenant");
+        store.reset_counters();
+        let got5 = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                std::slice::from_ref(&(0..1024)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got5[0].as_ref(), &payload[0..1024]);
+        assert_eq!(store.get_opts_calls(), 1);
+        assert_eq!(store.get_ranges_calls(), 0);
+        assert_eq!(store.bytes_read(), expected_hdr_read);
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_verified_rejects_mismatched_bytes_sha_or_tampered_chunk0_with_zero_decrypts()
+     {
+        use ::object_store::ObjectStoreExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDecryptKeys {
+            inner: LocalKeyManager,
+            unwraps: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl KeyManager for CountingDecryptKeys {
+            async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+                self.inner.generate_data_key(context).await
+            }
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.unwraps.fetch_add(1, Ordering::SeqCst);
+                self.inner.unwrap_data_key(context, wrapped).await
+            }
+        }
+
+        let keys = Arc::new(CountingDecryptKeys {
+            inner: LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([47; 32]))
+                .unwrap(),
+            unwraps: AtomicUsize::new(0),
+        });
+        let codec = EnvelopeCodec::new(keys.clone());
+        let scoped = scoped_context("tenant", "index", "22222222-2222-4222-8222-222222222222");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 64, 7373);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+
+        let store = CountingRangeStore::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+
+        // 1. Pre-I/O range bounds fail before any store or key-manager call.
+        store.reset_counters();
+        let valid_target = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(header_sha256),
+        };
+        let too_many = vec![0..1; MAX_PLAINTEXT_RANGES + 1];
+        assert!(matches!(
+            codec
+                .open_plaintext_ranges_verified(&scoped, &store, &path, &valid_target, &too_many)
+                .await,
+            Err(Error::Invalid(_))
+        ));
+        let too_big = vec![0..(128 * 1024); 20];
+        assert!(matches!(
+            codec
+                .open_plaintext_ranges_verified(&scoped, &store, &path, &valid_target, &too_big)
+                .await,
+            Err(Error::Capacity(_))
+        ));
+        assert_eq!(store.get_opts_calls(), 0);
+        assert_eq!(store.get_ranges_calls(), 0);
+        assert_eq!(keys.unwraps.load(Ordering::SeqCst), 0);
+
+        // 2. Wrong expected_bytes on cold cache fails Corrupt with 0 chunk fetches & 0 decrypts.
+        for bad_bytes in [
+            0_u64,
+            encoded.len() as u64 - 1,
+            encoded.len() as u64 + 1,
+            (MAX_ENCRYPTED_BYTES + 1) as u64,
+        ] {
+            store.reset_counters();
+            keys.unwraps.store(0, Ordering::SeqCst);
+            let bad_target = VerifiedRangeTarget {
+                expected_bytes: bad_bytes,
+                expected_header_sha256: Some(header_sha256),
+            };
+            assert!(
+                matches!(
+                    codec
+                        .open_plaintext_ranges_verified(
+                            &scoped,
+                            &store,
+                            &path,
+                            &bad_target,
+                            std::slice::from_ref(&(0..32)),
+                        )
+                        .await,
+                    Err(Error::Corrupt(_))
+                ),
+                "expected Corrupt for bad_bytes={bad_bytes}"
+            );
+            assert_eq!(store.get_ranges_calls(), 0);
+            assert_eq!(keys.unwraps.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. Wrong expected_header_sha256 on cold cache fails Corrupt with 0 chunk fetches & 0 decrypts.
+        let mut wrong_sha = header_sha256;
+        wrong_sha[0] ^= 0xff;
+        let bad_sha_target = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(wrong_sha),
+        };
+        store.reset_counters();
+        keys.unwraps.store(0, Ordering::SeqCst);
+        assert!(matches!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &scoped,
+                    &store,
+                    &path,
+                    &bad_sha_target,
+                    std::slice::from_ref(&(0..32)),
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(store.get_ranges_calls(), 0);
+        assert_eq!(keys.unwraps.load(Ordering::SeqCst), 0);
+        assert_eq!(codec.verified_header_cache.len(), 0);
+
+        // 4. Populate cache with valid target, then verify wrong expected_header_sha256 on warm
+        //    cache STILL fails Corrupt with 0 header GETs, 0 chunk GETs, and 0 decrypts.
+        let got = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &valid_target,
+                std::slice::from_ref(&((CHUNK_BYTES + 4)..(CHUNK_BYTES + 20))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            got[0].as_ref(),
+            &payload[(CHUNK_BYTES + 4)..(CHUNK_BYTES + 20)]
+        );
+        assert_eq!(codec.verified_header_cache.len(), 1);
+
+        store.reset_counters();
+        keys.unwraps.store(0, Ordering::SeqCst);
+        assert!(matches!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &scoped,
+                    &store,
+                    &path,
+                    &bad_sha_target,
+                    std::slice::from_ref(&(0..32)),
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(store.get_opts_calls(), 0);
+        assert_eq!(store.get_ranges_calls(), 0);
+        assert_eq!(keys.unwraps.load(Ordering::SeqCst), 0);
+
+        // 5. Tampered chunk 0 when requesting only chunk 2 fails closed on cache miss and never
+        //    caches the unauthenticated header.
+        let tampered_scoped =
+            scoped_context("tenant", "index", "33333333-3333-4333-8333-333333333333");
+        let tampered_key_ctx = KeyContext {
+            index: tampered_scoped.index.clone(),
+            object_key: tampered_scoped.object_key.clone(),
+        };
+        let tampered_encoded = codec.encrypt(&tampered_key_ctx, &payload).await.unwrap();
+        let tampered_info = inspect_envelope(&tampered_encoded).unwrap();
+        let tampered_sha: [u8; 32] =
+            Sha256::digest(&tampered_encoded[..tampered_info.header_bytes as usize]).into();
+        let mut tampered_bytes = tampered_encoded.to_vec();
+        tampered_bytes[tampered_info.header_bytes as usize] ^= 0x55;
+        let tampered_path = ::object_store::path::Path::from(tampered_scoped.object_key.as_str());
+        store
+            .put(&tampered_path, Bytes::from(tampered_bytes).into())
+            .await
+            .unwrap();
+        let cache_len_before = codec.verified_header_cache.len();
+        assert!(matches!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &tampered_scoped,
+                    &store,
+                    &tampered_path,
+                    &VerifiedRangeTarget {
+                        expected_bytes: tampered_encoded.len() as u64,
+                        expected_header_sha256: Some(tampered_sha),
+                    },
+                    std::slice::from_ref(&((CHUNK_BYTES * 2)..(CHUNK_BYTES * 2 + 16))),
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(codec.verified_header_cache.len(), cache_len_before);
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_verified_evict_tenant_is_tenant_scoped_and_bounded() {
+        use ::object_store::ObjectStoreExt as _;
+
+        struct MultiTenantKeys {
+            managers: BTreeMap<String, LocalKeyManager>,
+        }
+
+        #[async_trait]
+        impl KeyManager for MultiTenantKeys {
+            async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+                self.managers
+                    .get(&context.index.tenant)
+                    .ok_or(Error::Unauthorized)?
+                    .generate_data_key(context)
+                    .await
+            }
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.managers
+                    .get(&context.index.tenant)
+                    .ok_or(Error::Unauthorized)?
+                    .unwrap_data_key(context, wrapped)
+                    .await
+            }
+        }
+
+        let keys = Arc::new(MultiTenantKeys {
+            managers: BTreeMap::from([
+                (
+                    "tenant-a".into(),
+                    LocalKeyManager::new(
+                        "tenant-a".into(),
+                        "k1".into(),
+                        SecretKey::new([0x1a; 32]),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "tenant-b".into(),
+                    LocalKeyManager::new(
+                        "tenant-b".into(),
+                        "k1".into(),
+                        SecretKey::new([0x2b; 32]),
+                    )
+                    .unwrap(),
+                ),
+            ]),
+        });
+        let codec = EnvelopeCodec::new(keys);
+        let store = CountingRangeStore::new();
+
+        let scoped_a = scoped_context("tenant-a", "idx-1", "11111111-1111-4111-8111-111111111111");
+        let scoped_b = scoped_context("tenant-b", "idx-1", "22222222-2222-4222-8222-222222222222");
+        let enc_a = codec
+            .encrypt(
+                &KeyContext {
+                    index: scoped_a.index.clone(),
+                    object_key: scoped_a.object_key.clone(),
+                },
+                b"tenant-a-secret-payload",
+            )
+            .await
+            .unwrap();
+        let enc_b = codec
+            .encrypt(
+                &KeyContext {
+                    index: scoped_b.index.clone(),
+                    object_key: scoped_b.object_key.clone(),
+                },
+                b"tenant-b-secret-payload",
+            )
+            .await
+            .unwrap();
+
+        let path_a = ::object_store::path::Path::from(scoped_a.object_key.as_str());
+        let path_b = ::object_store::path::Path::from(scoped_b.object_key.as_str());
+        store.put(&path_a, enc_a.clone().into()).await.unwrap();
+        store.put(&path_b, enc_b.clone().into()).await.unwrap();
+
+        let target_a = VerifiedRangeTarget {
+            expected_bytes: enc_a.len() as u64,
+            expected_header_sha256: None,
+        };
+        let target_b = VerifiedRangeTarget {
+            expected_bytes: enc_b.len() as u64,
+            expected_header_sha256: None,
+        };
+
+        // Populate cache for both tenants.
+        assert_eq!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &scoped_a,
+                    &store,
+                    &path_a,
+                    &target_a,
+                    std::slice::from_ref(&(0..8)),
+                )
+                .await
+                .unwrap()[0]
+                .as_ref(),
+            b"tenant-a"
+        );
+        assert_eq!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &scoped_b,
+                    &store,
+                    &path_b,
+                    &target_b,
+                    std::slice::from_ref(&(0..8)),
+                )
+                .await
+                .unwrap()[0]
+                .as_ref(),
+            b"tenant-b"
+        );
+        assert_eq!(codec.verified_header_cache.len(), 2);
+
+        // Evict only tenant-a.
+        assert_eq!(codec.evict_tenant("tenant-a"), 1);
+        assert_eq!(codec.verified_header_cache.len(), 1);
+        assert_eq!(codec.evict_tenant("tenant-missing"), 0);
+
+        // tenant-b remains cached (0 header GETs), while tenant-a must re-fetch header+chunk0 (1 GET, 0 get_ranges).
+        store.reset_counters();
+        assert_eq!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &scoped_b,
+                    &store,
+                    &path_b,
+                    &target_b,
+                    std::slice::from_ref(&(0..8)),
+                )
+                .await
+                .unwrap()[0]
+                .as_ref(),
+            b"tenant-b"
+        );
+        assert_eq!(store.get_opts_calls(), 0);
+        assert_eq!(store.get_ranges_calls(), 1);
+
+        store.reset_counters();
+        assert_eq!(
+            codec
+                .open_plaintext_ranges_verified(
+                    &scoped_a,
+                    &store,
+                    &path_a,
+                    &target_a,
+                    std::slice::from_ref(&(0..8)),
+                )
+                .await
+                .unwrap()[0]
+                .as_ref(),
+            b"tenant-a"
+        );
+        assert_eq!(store.get_opts_calls(), 1);
+        assert_eq!(store.get_ranges_calls(), 0);
+
+        // Verify LRU capacity cap on VerifiedEnvelopeHeaderCache.
+        let small_cache = VerifiedEnvelopeHeaderCache::new(3);
+        let info_a = inspect_envelope(&enc_a).unwrap();
+        let parsed_a = parse(&enc_a).unwrap();
+        let entry = CachedVerifiedEnvelopeHeader {
+            header_bytes_len: info_a.header_bytes as usize,
+            header_bytes: enc_a.slice(..info_a.header_bytes as usize),
+            header_sha256: [0_u8; 32],
+            info: info_a,
+            wrapped: parsed_a.wrapped,
+        };
+        for i in 0..5_u64 {
+            small_cache.insert_if_epoch(
+                VerifiedHeaderCacheKey {
+                    tenant: "tenant-a".into(),
+                    index: "idx".into(),
+                    object_key: format!("key-{i}"),
+                    expected_bytes: 128 + i,
+                },
+                entry.clone(),
+                0,
+            );
+        }
+        assert_eq!(small_cache.len(), 3);
     }
 }

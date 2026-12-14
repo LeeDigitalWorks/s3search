@@ -82,7 +82,7 @@ spec:
             command: [/bin/busybox, wget, -q, -T, "3", -O, /dev/null, "http://127.0.0.1:9108/readyz"]
           periodSeconds: 5
           timeoutSeconds: 4
-          failureThreshold: 1
+          failureThreshold: 3
       volumes:
       - name: credentials
         secret: {secretName: s3search-api-credentials, defaultMode: 0440}

@@ -1,6 +1,6 @@
 //! Compact postings for Euclidean and Cosine ANN. The checkpoint manifest binds each page
 //! to its centroid, and the canonical page supplies the full-precision record.
-use crate::{Error, Result, candidate_bundles, corrupt, rabitq};
+use crate::{Error, Result, candidate_bundles, corrupt, exrabitq, rabitq};
 use bytes::{Buf, Bytes};
 use s3v_filter::{MAX_ID_BYTES, validate_key};
 use s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES;
@@ -20,6 +20,10 @@ pub enum Encoding {
     OneBit,
     #[serde(rename = "rabitq")]
     RaBitQ,
+    #[serde(rename = "exrabitq2")]
+    ExRaBitQ2,
+    #[serde(rename = "exrabitq4")]
+    ExRaBitQ4,
 }
 
 impl Encoding {
@@ -33,18 +37,28 @@ impl Encoding {
         (1..=s3v_format::MAX_DIMENSION).contains(&dimension)
     }
 
+    fn exrabitq_bits(self) -> Option<exrabitq::ExRaBitQBits> {
+        match self {
+            Self::ExRaBitQ2 => Some(exrabitq::ExRaBitQBits::TwoBit),
+            Self::ExRaBitQ4 => Some(exrabitq::ExRaBitQBits::FourBit),
+            Self::Int8 | Self::OneBit | Self::RaBitQ => None,
+        }
+    }
+
     fn tag(self) -> u8 {
         match self {
             Self::Int8 => 1,
             Self::OneBit => 2,
             Self::RaBitQ => 3,
+            Self::ExRaBitQ2 => 4,
+            Self::ExRaBitQ4 => 5,
         }
     }
 
     fn scales_bytes(self, dimension: usize) -> usize {
         match self {
             Self::Int8 => dimension * size_of::<f64>(),
-            Self::OneBit | Self::RaBitQ => 0,
+            Self::OneBit | Self::RaBitQ | Self::ExRaBitQ2 | Self::ExRaBitQ4 => 0,
         }
     }
 
@@ -53,6 +67,14 @@ impl Encoding {
             Self::Int8 => dimension,
             Self::OneBit => 2 * size_of::<f64>() + dimension.div_ceil(8),
             Self::RaBitQ => rabitq::CODE_HEADER_BYTES + dimension.next_power_of_two().div_ceil(8),
+            Self::ExRaBitQ2 => {
+                exrabitq::exrabitq_code_byte_len(exrabitq::ExRaBitQBits::TwoBit, dimension)
+                    .unwrap_or(0)
+            }
+            Self::ExRaBitQ4 => {
+                exrabitq::exrabitq_code_byte_len(exrabitq::ExRaBitQBits::FourBit, dimension)
+                    .unwrap_or(0)
+            }
         }
     }
 
@@ -203,6 +225,13 @@ pub fn encode_with_metric<'a>(
                 payload.extend_from_slice(&quantized.norm.to_le_bytes());
                 payload.extend_from_slice(&quantized.inner_corr.to_le_bytes());
                 payload.extend_from_slice(&quantized.code_bytes);
+            }
+            Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
+                let bits = encoding.exrabitq_bits().expect("exrabitq bits");
+                let relative_row: Vec<_> = residual.collect();
+                let quantized =
+                    exrabitq::quantize_exrabitq_residual(dimension, &relative_row, bits)?;
+                exrabitq::encode_exrabitq_code_into(dimension, &quantized, &mut payload)?;
             }
         }
     }
@@ -492,6 +521,12 @@ fn parse_next_row<'a>(
         let inner_corr = numbers.get_f32_le();
         rabitq::validate_code(dimension, norm, inner_corr, numbers)
             .map_err(|_| corrupt("invalid compact candidate residual"))?;
+    } else if let Some(bits) = encoding.exrabitq_bits() {
+        let parts = exrabitq::decode_exrabitq_code_parts(dimension, code)
+            .map_err(|_| corrupt("invalid compact candidate residual"))?;
+        if parts.bits != bits {
+            return Err(corrupt("compact candidate ExRaBitQ bit width mismatch"));
+        }
     }
     *rest = remaining;
     Ok((page, sequence, key, code))
@@ -882,7 +917,7 @@ impl<const RABITQ_BITS: usize> ClusterScoringScratch<RABITQ_BITS> {
                 rabitq_tables: None,
                 rabitq_scratch: Vec::new(),
             },
-            Encoding::RaBitQ => {
+            Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
                 let padded_dim = dimension.checked_next_power_of_two().unwrap_or(0);
                 let use_bp = PreparedRaBitQTables::<RABITQ_BITS>::use_bitplanes(padded_dim);
                 Self {
@@ -1076,14 +1111,26 @@ impl<'a, const RABITQ_BITS: usize> PreparedClusterScorer<'a, RABITQ_BITS> {
                             Error::Invalid("missing RaBitQ scoring tables".into())
                         })?,
                     };
-                page.score_rabitq_with_prepared(
-                    q_norm_sq,
-                    tables,
-                    cutoff,
-                    has_changed,
-                    is_changed,
-                    visit,
-                )
+                if let Some(bits) = self.encoding.exrabitq_bits() {
+                    page.score_exrabitq_with_prepared(
+                        bits,
+                        q_norm_sq,
+                        tables,
+                        cutoff,
+                        has_changed,
+                        is_changed,
+                        visit,
+                    )
+                } else {
+                    page.score_rabitq_with_prepared(
+                        q_norm_sq,
+                        tables,
+                        cutoff,
+                        has_changed,
+                        is_changed,
+                        visit,
+                    )
+                }
             }
         }
     }
@@ -1178,7 +1225,7 @@ fn prepare_cluster_state<'a, const RABITQ_BITS: usize>(
             build_one_bit_nibble_tables_into(&scratch.relative, &mut scratch.one_bit_tables);
             Ok(PreparedClusterState::OneBit { query_norm_sq })
         }
-        Encoding::RaBitQ => {
+        Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
             let padded_dim = dimension.next_power_of_two();
             let prepared = q_rot
                 .zip(c_rot)
@@ -1311,6 +1358,25 @@ pub struct OwnedPage {
     max_sequence: u64,
 }
 
+fn pack_bitplane_into_words(plane: &[u8], codes_u64: &mut Vec<u64>, row_popcnt: &mut Vec<u16>) {
+    let mut popcnt = 0_u32;
+    let mut chunks = plane.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+        popcnt += word.count_ones();
+        codes_u64.push(word);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut buf = [0_u8; 8];
+        buf[..rem.len()].copy_from_slice(rem);
+        let word = u64::from_le_bytes(buf);
+        popcnt += word.count_ones();
+        codes_u64.push(word);
+    }
+    row_popcnt.push(popcnt as u16);
+}
+
 /// Decodes and validates a compact candidate payload once into a flat cacheable [`OwnedPage`].
 pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<OwnedPage> {
     let header = parse_header(payload, encoding, dimension)?;
@@ -1320,9 +1386,17 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
         Encoding::Int8 => dimension,
         Encoding::OneBit => dimension.div_ceil(8),
         Encoding::RaBitQ => dimension.next_power_of_two().div_ceil(8),
+        Encoding::ExRaBitQ2 => exrabitq::ExRaBitQBits::TwoBit.payload_bytes(dimension)?,
+        Encoding::ExRaBitQ4 => exrabitq::ExRaBitQBits::FourBit.payload_bytes(dimension)?,
     };
-    let word_stride = if encoding == Encoding::RaBitQ {
-        dimension.next_power_of_two().div_ceil(64)
+    let planes_per_row = match encoding {
+        Encoding::RaBitQ => 1,
+        Encoding::ExRaBitQ2 => 2,
+        Encoding::ExRaBitQ4 => 4,
+        Encoding::Int8 | Encoding::OneBit => 0,
+    };
+    let word_stride = if planes_per_row > 0 {
+        dimension.next_power_of_two().div_ceil(64) * planes_per_row
     } else {
         0
     };
@@ -1337,18 +1411,18 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
     let mut keys_buf = String::new();
     let mut key_offsets = Vec::with_capacity(count + 1);
     key_offsets.push(0);
-    let mut codes_buf = if encoding == Encoding::RaBitQ {
+    let mut codes_buf = if planes_per_row > 0 {
         Vec::new()
     } else {
         Vec::with_capacity(count * code_stride)
     };
-    let mut codes_u64 = if encoding == Encoding::RaBitQ {
+    let mut codes_u64 = if planes_per_row > 0 {
         Vec::with_capacity(count * word_stride)
     } else {
         Vec::new()
     };
-    let mut row_popcnt = if encoding == Encoding::RaBitQ {
-        Vec::with_capacity(count)
+    let mut row_popcnt = if planes_per_row > 0 {
+        Vec::with_capacity(count * planes_per_row)
     } else {
         Vec::new()
     };
@@ -1357,11 +1431,12 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
     } else {
         Vec::new()
     };
-    let (mut row_norm_sq, mut row_neg_two_scale) = if encoding != Encoding::Int8 {
-        (Vec::with_capacity(count), Vec::with_capacity(count))
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (mut row_norm_sq, mut row_neg_two_scale) =
+        if planes_per_row > 0 || encoding == Encoding::OneBit {
+            (Vec::with_capacity(count), Vec::with_capacity(count))
+        } else {
+            (Vec::new(), Vec::new())
+        };
     let mut max_ordinal = 0_u32;
     let mut max_sequence = 0_u64;
 
@@ -1394,22 +1469,7 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
                 let mut numbers = code;
                 let norm = numbers.get_f32_le();
                 let inner_corr = numbers.get_f32_le();
-                let mut popcnt = 0_u32;
-                let mut chunks = numbers.chunks_exact(8);
-                for chunk in chunks.by_ref() {
-                    let word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
-                    popcnt += word.count_ones();
-                    codes_u64.push(word);
-                }
-                let rem = chunks.remainder();
-                if !rem.is_empty() {
-                    let mut buf = [0_u8; 8];
-                    buf[..rem.len()].copy_from_slice(rem);
-                    let word = u64::from_le_bytes(buf);
-                    popcnt += word.count_ones();
-                    codes_u64.push(word);
-                }
-                row_popcnt.push(popcnt as u16);
+                pack_bitplane_into_words(numbers, &mut codes_u64, &mut row_popcnt);
                 let norm_f64 = f64::from(norm);
                 row_norm_sq.push(norm_f64 * norm_f64);
                 let neg_two_scale = if norm == 0.0 || inner_corr == 0.0 {
@@ -1418,6 +1478,21 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
                     -2.0 * norm_f64 / (f64::from(inner_corr) * sqrt_padded_dim)
                 };
                 row_neg_two_scale.push(neg_two_scale);
+            }
+            Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
+                let parts = exrabitq::decode_exrabitq_code_parts(dimension, code)
+                    .map_err(|_| corrupt("invalid compact candidate residual"))?;
+                for plane in parts.planes.chunks_exact(parts.plane_bytes) {
+                    pack_bitplane_into_words(plane, &mut codes_u64, &mut row_popcnt);
+                }
+                if parts.norm == 0.0 || parts.dot_scale == 0.0 {
+                    row_norm_sq.push(0.0);
+                    row_neg_two_scale.push(0.0);
+                } else {
+                    let norm_f64 = f64::from(parts.norm);
+                    row_norm_sq.push(norm_f64 * norm_f64);
+                    row_neg_two_scale.push(-2.0 * f64::from(parts.dot_scale));
+                }
             }
         }
     }
@@ -1593,6 +1668,24 @@ impl Page<'_> {
                     let inner_corr = code.get_f32_le();
                     let distance = nibble_tables
                         .estimate_squared_distance(q_norm_sq, code, norm, inner_corr)?;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    visit(row.page, row.sequence, row.key, distance);
+                }
+            }
+            Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
+                let prepared =
+                    exrabitq::PreparedExRaBitQQuery::from_residual(self.dimension, &relative)?;
+                let mut parts = Vec::with_capacity(self.rows.len());
+                for row in &self.rows {
+                    parts.push(exrabitq::decode_exrabitq_code_parts(
+                        self.dimension,
+                        row.code,
+                    )?);
+                }
+                let distances = exrabitq::score_exrabitq_parts_batch(&prepared, &parts)?;
+                for (row, distance) in self.rows.iter().zip(distances) {
                     if !distance.is_finite() {
                         return Err(corrupt("invalid compact candidate score"));
                     }
@@ -2300,6 +2393,256 @@ impl OwnedPage {
         }
         Ok(eligible)
     }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn score_exrabitq_with_prepared<const RABITQ_BITS: usize, F, V>(
+        &self,
+        bits: exrabitq::ExRaBitQBits,
+        q_norm_sq: f64,
+        kernel: &PreparedRaBitQTables<RABITQ_BITS>,
+        cutoff: &mut f64,
+        has_changed: bool,
+        mut is_changed: F,
+        mut visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u64, &str, f64, &mut f64),
+    {
+        let count = self.pages.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let total_bits = bits.total_bits();
+        let stride = self.word_stride;
+        if stride == 0 || !stride.is_multiple_of(total_bits) {
+            return Err(corrupt("invalid compact candidate ExRaBitQ layout"));
+        }
+        let plane_words = stride / total_bits;
+        let expected_words = count
+            .checked_mul(stride)
+            .ok_or_else(|| corrupt("compact candidate ExRaBitQ word overflow"))?;
+        let expected_popcnt = count
+            .checked_mul(total_bits)
+            .ok_or_else(|| corrupt("compact candidate ExRaBitQ popcnt overflow"))?;
+        if plane_words > rabitq::MAX_WORDS
+            || self.codes_u64.len() < expected_words
+            || self.row_popcnt.len() < expected_popcnt
+            || self.row_norm_sq.len() < count
+            || self.row_neg_two_scale.len() < count
+        {
+            return Err(corrupt("invalid compact candidate ExRaBitQ layout"));
+        }
+
+        let mut eligible = !has_changed;
+        let batch_stride = 4 * stride;
+        let mut rem_codes = &self.codes_u64[..expected_words];
+        let mut rem_pop = &self.row_popcnt[..expected_popcnt];
+        let mut rem_norm = &self.row_norm_sq[..count];
+        let mut rem_nts = &self.row_neg_two_scale[..count];
+        let mut i = 0_usize;
+
+        match kernel {
+            PreparedRaBitQTables::BitPlane(tables) => {
+                if tables.words() != plane_words {
+                    return Err(corrupt("invalid ExRaBitQ BitPlane word stride"));
+                }
+                while rem_codes.len() >= batch_stride
+                    && rem_pop.len() >= 4 * total_bits
+                    && rem_norm.len() >= 4
+                    && rem_nts.len() >= 4
+                {
+                    let (batch, rest_codes) = rem_codes.split_at(batch_stride);
+                    rem_codes = rest_codes;
+                    let (pop_batch, rest_pop) = rem_pop.split_at(4 * total_bits);
+                    rem_pop = rest_pop;
+                    let (norm_slice, rest_norm) = rem_norm.split_at(4);
+                    rem_norm = rest_norm;
+                    let (nts_slice, rest_nts) = rem_nts.split_at(4);
+                    rem_nts = rest_nts;
+
+                    let mut dot_v = [0.0_f64; 4];
+                    for b in 0..total_bits {
+                        let p_off = b * plane_words;
+                        let p0 = &batch[p_off..p_off + plane_words];
+                        let p1 = &batch[stride + p_off..stride + p_off + plane_words];
+                        let p2 = &batch[2 * stride + p_off..2 * stride + p_off + plane_words];
+                        let p3 = &batch[3 * stride + p_off..3 * stride + p_off + plane_words];
+                        let pop4 = [
+                            pop_batch[b],
+                            pop_batch[total_bits + b],
+                            pop_batch[2 * total_bits + b],
+                            pop_batch[3 * total_bits + b],
+                        ];
+                        let plane_dots = tables.sign_dot_4(p0, p1, p2, p3, pop4);
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v[0] += weight * plane_dots[0];
+                        dot_v[1] += weight * plane_dots[1];
+                        dot_v[2] += weight * plane_dots[2];
+                        dot_v[3] += weight * plane_dots[3];
+                    }
+                    for lane in 0..4 {
+                        let distance = norm_slice[lane] + q_norm_sq + nts_slice[lane] * dot_v[lane];
+                        if !distance.is_finite() {
+                            return Err(corrupt("invalid compact candidate score"));
+                        }
+                        self.emit_row(
+                            i + lane,
+                            distance.max(0.0),
+                            cutoff,
+                            &mut eligible,
+                            has_changed,
+                            &mut is_changed,
+                            &mut visit,
+                        );
+                    }
+                    i += 4;
+                }
+                while rem_codes.len() >= stride
+                    && rem_pop.len() >= total_bits
+                    && !rem_norm.is_empty()
+                    && !rem_nts.is_empty()
+                {
+                    let (row_words, rest_codes) = rem_codes.split_at(stride);
+                    rem_codes = rest_codes;
+                    let (row_pops, rest_pop) = rem_pop.split_at(total_bits);
+                    rem_pop = rest_pop;
+                    let norm_sq = rem_norm[0];
+                    rem_norm = &rem_norm[1..];
+                    let nts = rem_nts[0];
+                    rem_nts = &rem_nts[1..];
+
+                    let mut dot_v = 0.0_f64;
+                    for (b, &pop) in row_pops.iter().enumerate().take(total_bits) {
+                        let p_off = b * plane_words;
+                        let plane = &row_words[p_off..p_off + plane_words];
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v += weight * tables.sign_dot(plane, pop);
+                    }
+                    let distance = norm_sq + q_norm_sq + nts * dot_v;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    self.emit_row(
+                        i,
+                        distance.max(0.0),
+                        cutoff,
+                        &mut eligible,
+                        has_changed,
+                        &mut is_changed,
+                        &mut visit,
+                    );
+                    i += 1;
+                }
+            }
+            PreparedRaBitQTables::NibbleF32(tables) => {
+                while rem_codes.len() >= batch_stride && rem_norm.len() >= 4 && rem_nts.len() >= 4 {
+                    let (batch, rest_codes) = rem_codes.split_at(batch_stride);
+                    rem_codes = rest_codes;
+                    let (norm_slice, rest_norm) = rem_norm.split_at(4);
+                    rem_norm = rest_norm;
+                    let (nts_slice, rest_nts) = rem_nts.split_at(4);
+                    rem_nts = rest_nts;
+
+                    let mut dot_v = [0.0_f64; 4];
+                    for b in 0..total_bits {
+                        let p_off = b * plane_words;
+                        let plane_dots = tables.sign_dot_4_u64(
+                            &batch[p_off..p_off + plane_words],
+                            &batch[stride + p_off..stride + p_off + plane_words],
+                            &batch[2 * stride + p_off..2 * stride + p_off + plane_words],
+                            &batch[3 * stride + p_off..3 * stride + p_off + plane_words],
+                        );
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v[0] += weight * f64::from(plane_dots[0]);
+                        dot_v[1] += weight * f64::from(plane_dots[1]);
+                        dot_v[2] += weight * f64::from(plane_dots[2]);
+                        dot_v[3] += weight * f64::from(plane_dots[3]);
+                    }
+                    for lane in 0..4 {
+                        let distance = norm_slice[lane] + q_norm_sq + nts_slice[lane] * dot_v[lane];
+                        if !distance.is_finite() {
+                            return Err(corrupt("invalid compact candidate score"));
+                        }
+                        self.emit_row(
+                            i + lane,
+                            distance.max(0.0),
+                            cutoff,
+                            &mut eligible,
+                            has_changed,
+                            &mut is_changed,
+                            &mut visit,
+                        );
+                    }
+                    i += 4;
+                }
+                while rem_codes.len() >= stride && !rem_norm.is_empty() && !rem_nts.is_empty() {
+                    let (row_words, rest_codes) = rem_codes.split_at(stride);
+                    rem_codes = rest_codes;
+                    let norm_sq = rem_norm[0];
+                    rem_norm = &rem_norm[1..];
+                    let nts = rem_nts[0];
+                    rem_nts = &rem_nts[1..];
+
+                    let mut dot_v = 0.0_f64;
+                    for b in 0..total_bits {
+                        let p_off = b * plane_words;
+                        let plane = &row_words[p_off..p_off + plane_words];
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v += weight * f64::from(tables.sign_dot_u64(plane));
+                    }
+                    let distance = norm_sq + q_norm_sq + nts * dot_v;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    self.emit_row(
+                        i,
+                        distance.max(0.0),
+                        cutoff,
+                        &mut eligible,
+                        has_changed,
+                        &mut is_changed,
+                        &mut visit,
+                    );
+                    i += 1;
+                }
+            }
+            PreparedRaBitQTables::FallbackF64(tables_f64) => {
+                while rem_codes.len() >= stride && !rem_norm.is_empty() && !rem_nts.is_empty() {
+                    let (row_words, rest_codes) = rem_codes.split_at(stride);
+                    rem_codes = rest_codes;
+                    let norm_sq = rem_norm[0];
+                    rem_norm = &rem_norm[1..];
+                    let nts = rem_nts[0];
+                    rem_nts = &rem_nts[1..];
+
+                    let mut dot_v = 0.0_f64;
+                    for b in 0..total_bits {
+                        let p_off = b * plane_words;
+                        let plane = &row_words[p_off..p_off + plane_words];
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v += weight * tables_f64.sign_dot_u64(plane)?;
+                    }
+                    let distance = norm_sq + q_norm_sq + nts * dot_v;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    self.emit_row(
+                        i,
+                        distance.max(0.0),
+                        cutoff,
+                        &mut eligible,
+                        has_changed,
+                        &mut is_changed,
+                        &mut visit,
+                    );
+                    i += 1;
+                }
+            }
+        }
+        Ok(eligible)
+    }
 }
 
 fn build_one_bit_nibble_tables_into(values: &[f64], out: &mut Vec<([f64; 16], [f64; 16])>) {
@@ -2348,7 +2691,13 @@ mod tests {
 
     #[test]
     fn codecs_preserve_row_identity_and_score_zero_residual_exactly() {
-        for encoding in [Encoding::Int8, Encoding::OneBit, Encoding::RaBitQ] {
+        for encoding in [
+            Encoding::Int8,
+            Encoding::OneBit,
+            Encoding::RaBitQ,
+            Encoding::ExRaBitQ2,
+            Encoding::ExRaBitQ4,
+        ] {
             let center = [2.0; 128];
             let base = record("at-center", vec![2.0; 128]);
             let mut neighbor = record("neighbor", vec![4.0; 128]);
@@ -2359,10 +2708,10 @@ mod tests {
                 page.rows().collect::<Vec<_>>(),
                 [(3, 1, "at-center"), (7, 2, "neighbor")]
             );
-            let tol = if encoding == Encoding::RaBitQ {
-                1e-3
-            } else {
-                1e-10
+            let tol = match encoding {
+                Encoding::RaBitQ => 1e-3,
+                Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => 1e-2,
+                Encoding::Int8 | Encoding::OneBit => 1e-10,
             };
             let mut scores = Vec::new();
             page.score(&center, &[2.0; 128], |_, _, _, score| scores.push(score))
@@ -2383,7 +2732,13 @@ mod tests {
 
     #[test]
     fn codecs_reject_every_single_row_truncation_and_trailing_byte() {
-        for encoding in [Encoding::Int8, Encoding::OneBit, Encoding::RaBitQ] {
+        for encoding in [
+            Encoding::Int8,
+            Encoding::OneBit,
+            Encoding::RaBitQ,
+            Encoding::ExRaBitQ2,
+            Encoding::ExRaBitQ4,
+        ] {
             let item = record("valid", vec![1.0; 8]);
             let payload = encode(encoding, &[0.0; 8], 8, [(5, &item)]).unwrap();
             for end in 0..payload.len() {
@@ -4631,5 +4986,149 @@ mod tests {
             ),
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn exrabitq2_and_exrabitq4_compact_pages_roundtrip_and_match_scalar() {
+        for encoding in [Encoding::ExRaBitQ2, Encoding::ExRaBitQ4] {
+            for metric in [Metric::Euclidean, Metric::Cosine] {
+                for dim in [13_usize, 128, 768] {
+                    let mut center = vec![0.0_f64; dim];
+                    for (i, c) in center.iter_mut().enumerate() {
+                        *c = ((i % 11) as f64 - 5.0) * 0.05;
+                    }
+                    let mut docs = Vec::with_capacity(9);
+                    for r in 0..9usize {
+                        let mut v = vec![0.0_f32; dim];
+                        for (i, slot) in v.iter_mut().enumerate() {
+                            *slot = (((r * 17 + i * 31) % 97) as f32 - 48.0) * 0.02 + 0.1;
+                        }
+                        let mut doc = record(&format!("ex-{r:02}"), v);
+                        doc.sequence = (r + 1) as u64;
+                        docs.push(doc);
+                    }
+                    let payload = encode_with_metric(
+                        encoding,
+                        metric,
+                        &center,
+                        dim,
+                        docs.iter().enumerate().map(|(i, d)| (i as u32, d)),
+                    )
+                    .unwrap();
+                    let raw_page = decode(&payload, encoding, dim).unwrap();
+                    let owned_page = decode_owned(&payload, encoding, dim).unwrap();
+                    assert_eq!(owned_page.len(), 9);
+                    assert_eq!(owned_page.encoding(), encoding);
+
+                    // Cross-encoding decode must fail closed.
+                    let wrong_encoding = if encoding == Encoding::ExRaBitQ2 {
+                        Encoding::ExRaBitQ4
+                    } else {
+                        Encoding::ExRaBitQ2
+                    };
+                    assert!(matches!(
+                        decode(&payload, wrong_encoding, dim),
+                        Err(Error::Corrupt(_))
+                    ));
+                    assert!(matches!(
+                        decode_owned(&payload, wrong_encoding, dim),
+                        Err(Error::Corrupt(_))
+                    ));
+
+                    let mut query = vec![0.0_f32; dim];
+                    for (i, slot) in query.iter_mut().enumerate() {
+                        *slot = (((i * 19 + 7) % 53) as f32 - 26.0) * 0.03 + 0.05;
+                    }
+                    let mut raw_scores = Vec::new();
+                    raw_page
+                        .score_with_metric(&center, metric, &query, |p, s, k, d| {
+                            raw_scores.push((p, s, k.to_string(), d));
+                        })
+                        .unwrap();
+
+                    let mut nibble_scratch =
+                        ClusterScoringScratch::<0>::with_capacity(encoding, dim);
+                    let mut nibble_scorer = nibble_scratch
+                        .prepare(
+                            encoding,
+                            dim,
+                            Some(&center),
+                            metric,
+                            &query,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let mut nibble_scores = Vec::new();
+                    let mut cutoff = f64::INFINITY;
+                    assert!(
+                        nibble_scorer
+                            .score_page(
+                                &owned_page,
+                                &mut cutoff,
+                                false,
+                                |_| false,
+                                |p, s, k, d, _| nibble_scores.push((p, s, k.to_string(), d)),
+                            )
+                            .unwrap()
+                    );
+                    assert_eq!(nibble_scores.len(), raw_scores.len());
+                    for ((rp, rs, rk, rd), (op, os, ok, od)) in
+                        raw_scores.iter().zip(nibble_scores.iter())
+                    {
+                        assert_eq!((rp, rs, rk), (op, os, ok));
+                        let tol = 1e-4 * rd.abs().max(1.0);
+                        assert!(
+                            (rd - od).abs() <= tol,
+                            "ExRaBitQ NibbleF32 drift exceeded tol for dim={dim} {encoding:?}: raw={rd} owned={od}"
+                        );
+                    }
+
+                    // BitPlaneTables<4> path (used at dim >= 256) reuses prebuilt scratch tables with zero allocs.
+                    let mut bp_scratch = ClusterScoringScratch::<4>::with_capacity(encoding, dim);
+                    let mut bp_scorer = bp_scratch
+                        .prepare(
+                            encoding,
+                            dim,
+                            Some(&center),
+                            metric,
+                            &query,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let mut bp_scores = Vec::new();
+                    let mut bp_cutoff = f64::INFINITY;
+                    assert!(
+                        bp_scorer
+                            .score_page(
+                                &owned_page,
+                                &mut bp_cutoff,
+                                false,
+                                |_| false,
+                                |p, s, k, d, _| bp_scores.push((p, s, k.to_string(), d)),
+                            )
+                            .unwrap()
+                    );
+                    assert_eq!(bp_scores.len(), raw_scores.len());
+                    for ((rp, rs, rk, rd), (op, os, ok, od)) in
+                        raw_scores.iter().zip(bp_scores.iter())
+                    {
+                        assert_eq!((rp, rs, rk), (op, os, ok));
+                        let tol = 0.25 * rd.abs().max(2.0);
+                        assert!(
+                            (rd - od).abs() <= tol,
+                            "ExRaBitQ BitPlane drift exceeded tol for dim={dim} {encoding:?}: raw={rd} owned={od}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -38,6 +38,39 @@ impl ObjectCipher for EnvelopeCodec {
             .map_err(cipher)
     }
 
+    async fn decrypt_ranges(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        expected_bytes: u64,
+        ranges: &[std::ops::Range<u64>],
+    ) -> ObjectResult<Option<Vec<Bytes>>> {
+        let mut usize_ranges = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let start = usize::try_from(range.start)
+                .map_err(|_| cipher(Error::Corrupt("plaintext range offset overflow".into())))?;
+            let end = usize::try_from(range.end)
+                .map_err(|_| cipher(Error::Corrupt("plaintext range offset overflow".into())))?;
+            usize_ranges.push(start..end);
+        }
+        let target = super::VerifiedRangeTarget {
+            expected_bytes,
+            expected_header_sha256: None,
+        };
+        EnvelopeCodec::open_plaintext_ranges_verified(
+            self,
+            context,
+            store,
+            path,
+            &target,
+            &usize_ranges,
+        )
+        .await
+        .map(Some)
+        .map_err(cipher)
+    }
+
     fn evict_tenant(&self, tenant: &str) {
         let _ = EnvelopeCodec::evict_tenant(self, tenant);
     }
@@ -337,5 +370,214 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[derive(Debug)]
+    struct RangeCountingStore {
+        inner: Arc<InMemory>,
+        get_calls: std::sync::atomic::AtomicUsize,
+        get_ranges_calls: std::sync::atomic::AtomicUsize,
+        bytes_read: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RangeCountingStore {
+        fn new(inner: Arc<InMemory>) -> Self {
+            Self {
+                inner,
+                get_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
+                bytes_read: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.get_calls.store(0, SeqCst);
+            self.get_ranges_calls.store(0, SeqCst);
+            self.bytes_read.store(0, SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for RangeCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RangeCountingStore")
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for RangeCountingStore {
+        async fn put_opts(
+            &self,
+            l: &object_store::path::Path,
+            p: object_store::PutPayload,
+            o: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            l: &object_store::path::Path,
+            o: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+
+        async fn get_opts(
+            &self,
+            l: &object_store::path::Path,
+            o: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let is_head = o.head;
+            let res = self.inner.get_opts(l, o).await?;
+            if !is_head {
+                self.get_calls.fetch_add(1, SeqCst);
+                self.bytes_read
+                    .fetch_add((res.range.end - res.range.start) as usize, SeqCst);
+            }
+            Ok(res)
+        }
+
+        async fn get_ranges(
+            &self,
+            l: &object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.get_ranges_calls.fetch_add(1, SeqCst);
+            let chunks = self.inner.get_ranges(l, ranges).await?;
+            let bytes: usize = chunks.iter().map(Bytes::len).sum();
+            self.bytes_read.fetch_add(bytes, SeqCst);
+            Ok(chunks)
+        }
+
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locs)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+
+        async fn copy_opts(
+            &self,
+            f: &object_store::path::Path,
+            t: &object_store::path::Path,
+            o: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    #[tokio::test]
+    async fn object_store_blob_get_plaintext_ranges_uses_s3se_disk_cache_and_plaintext_fallback() {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([9; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let enc_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(codec)
+            .with_checkpoint_disk_cache_limits(
+                disk_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut payload = Vec::with_capacity(512 * 1024);
+        while payload.len() < 512 * 1024 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            payload.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        let payload_bytes = Bytes::from(payload);
+        let ckpt_key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000001/l1-rerank/0/0/0";
+        let reference = enc_store
+            .put(ckpt_key, payload_bytes.clone())
+            .await
+            .unwrap();
+
+        let ranges = [0..1024_u64, 200_000..204_096_u64];
+        counting.reset_counts();
+        let slices = enc_store
+            .get_plaintext_ranges(&reference, &ranges)
+            .await
+            .unwrap();
+        assert_eq!(slices[0].as_ref(), &payload_bytes[0..1024]);
+        assert_eq!(slices[1].as_ref(), &payload_bytes[200_000..204_096]);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
+        assert!(
+            counting.bytes_read.load(SeqCst) < reference.bytes as usize / 2,
+            "expected S3SE range read to transfer far less than full object ({} vs {})",
+            counting.bytes_read.load(SeqCst),
+            reference.bytes
+        );
+
+        // Full get populates S3-FIFO disk cache; subsequent range read performs 0 remote S3 I/O.
+        let full = enc_store.get(&reference).await.unwrap();
+        assert_eq!(full, payload_bytes);
+        enc_store.checkpoint_disk_cache_idle().await;
+        counting.reset_counts();
+        let cached_slices = enc_store
+            .get_plaintext_ranges(&reference, &ranges)
+            .await
+            .unwrap();
+        assert_eq!(cached_slices, slices);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert_eq!(counting.bytes_read.load(SeqCst), 0);
+
+        // Plaintext ObjectStoreBlob (codec == None) falls back cleanly to verified full get + slice.
+        let plain_store = ObjectStoreBlob::new(counting.clone());
+        let plain_ref = plain_store
+            .put(
+                "v1/tenants/tenant/indexes/index/checkpoints/plain",
+                payload_bytes.clone(),
+            )
+            .await
+            .unwrap();
+        counting.reset_counts();
+        let plain_slices = plain_store
+            .get_plaintext_ranges(&plain_ref, &ranges)
+            .await
+            .unwrap();
+        assert_eq!(plain_slices, slices);
+        assert_eq!(counting.get_calls.load(SeqCst), 1);
+        assert!(matches!(
+            plain_store
+                .get_plaintext_ranges(
+                    &plain_ref,
+                    std::slice::from_ref(&(0..(payload_bytes.len() as u64 + 1))),
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
     }
 }

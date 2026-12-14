@@ -240,6 +240,13 @@ impl crate::storage::BlobStore for ReservedBlobStore {
     async fn get(&self, reference: &crate::model::ObjectRef) -> Result<bytes::Bytes> {
         self.inner.get(reference).await
     }
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &crate::model::ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        self.inner.get_plaintext_ranges(reference, ranges).await
+    }
     async fn delete(
         &self,
         id: &crate::model::IndexId,

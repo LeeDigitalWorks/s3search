@@ -17,6 +17,19 @@ pub trait ObjectCipher: Send + Sync {
     async fn encrypt(&self, context: &ScopedContext, plaintext: &[u8]) -> Result<Bytes>;
     async fn decrypt(&self, context: &ScopedContext, encoded: Bytes) -> Result<Bytes>;
 
+    /// Optionally authenticate and decrypt plaintext byte ranges directly from `store`
+    /// without downloading the full object. Returns `Ok(None)` to fall back to full `decrypt`.
+    async fn decrypt_ranges(
+        &self,
+        _context: &ScopedContext,
+        _store: &dyn object_store::ObjectStore,
+        _path: &object_store::path::Path,
+        _expected_bytes: u64,
+        _ranges: &[std::ops::Range<u64>],
+    ) -> Result<Option<Vec<Bytes>>> {
+        Ok(None)
+    }
+
     /// Evict any cached unwrapped key material scoped to `tenant`.
     fn evict_tenant(&self, _tenant: &str) {}
 

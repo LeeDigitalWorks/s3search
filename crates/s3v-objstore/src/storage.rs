@@ -27,6 +27,8 @@ mod hedge;
 pub use hedge::HedgeOutcome;
 use hedge::{ImmutableHedgePolicy, MIN_IMMUTABLE_HEDGE_DELAY};
 mod ops;
+#[allow(unused_imports)]
+pub use ops::PrefixListingPage;
 mod s3;
 pub use s3::S3Config;
 #[cfg(test)]
@@ -288,6 +290,18 @@ fn validate_orphan_key(id: &IndexId, namespace: &str, key: &str) -> Result<(Path
 pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef>;
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
+    /// Read validated plaintext slices for the requested byte `ranges` within `reference`.
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        s3v_format::layout::validate_plaintext_ranges(ranges)?;
+        let plaintext = self.get(reference).await?;
+        Ok(s3v_format::layout::slice_plaintext_ranges(
+            &plaintext, ranges,
+        )?)
+    }
     /// Prepare one exact immutable representation before reserving physical bytes.
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
         checked_path(key)?;

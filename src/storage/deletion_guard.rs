@@ -24,6 +24,14 @@ impl BlobStore for DeleteGuard {
         self.inner.get(reference).await
     }
 
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
         self.inner.prepare_put(key, payload).await
     }

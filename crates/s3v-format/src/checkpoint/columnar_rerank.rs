@@ -10,7 +10,7 @@
 //! candidate vectors for exact reranking and never fetch or parse metadata until final
 //! `top_k` winners are selected.
 
-use super::{Result, corrupt};
+use super::{RecordPageRange, Result, corrupt};
 use crate::{FormatError, MAX_DIMENSION, MAX_METADATA_FIELDS, MAX_TEXT_BYTES, json_encoded_len};
 use bytes::Bytes;
 use s3v_filter::{MAX_METADATA_BYTES, is_finite_scalar, validate_key};
@@ -466,6 +466,76 @@ pub fn encode_columnar_rerank_page(
     records: &[VersionedDocument],
 ) -> Result<Bytes> {
     encode_columnar_rerank_page_with_limit(id, schema, cursor, precision, records, MAX_BATCH_BYTES)
+}
+
+/// Encodes sorted, validated checkpoint records into one or more columnar rerank pages (`S3VR\x01`),
+/// each bounded by `max_page_bytes` (`1..=MAX_BATCH_BYTES`), returning `(page_bytes, RecordPageRange)`.
+pub fn encode_columnar_rerank_pages_with_limit<'a>(
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    precision: VectorStoragePrecision,
+    records: impl IntoIterator<Item = &'a VersionedDocument>,
+    max_page_bytes: usize,
+) -> Result<Vec<(Bytes, RecordPageRange)>> {
+    crate::validate_schema(schema)?;
+    if !(1..=MAX_BATCH_BYTES).contains(&max_page_bytes) {
+        return Err(FormatError::Invalid(
+            "invalid columnar rerank page byte limit".into(),
+        ));
+    }
+    let all: Vec<VersionedDocument> = records.into_iter().cloned().collect();
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let per_row_fixed = size_of::<u32>()
+        + size_of::<u64>()
+        + schema.dimension * precision.bytes_per_element()
+        + size_of::<u32>();
+    // Conservative header JSON + initial offset sentinel reservation.
+    let base_overhead = MAGIC_AND_LEN_BYTES + 1024 + 2 * size_of::<u32>();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < all.len() {
+        let mut end = start;
+        let mut est_bytes = base_overhead;
+        while end < all.len() {
+            let doc = &all[end].document;
+            let row_meta = ColumnarRowMetadata {
+                text: doc.text.clone(),
+                metadata: doc.metadata.clone(),
+            };
+            let meta_len = serde_json::to_vec(&row_meta)?.len();
+            let row_est = per_row_fixed + doc.key.len() + meta_len;
+            if end > start && est_bytes + row_est > max_page_bytes {
+                break;
+            }
+            est_bytes += row_est;
+            end += 1;
+        }
+        let encoded = loop {
+            match encode_columnar_rerank_page_with_limit(
+                id,
+                schema,
+                cursor,
+                precision,
+                &all[start..end],
+                max_page_bytes,
+            ) {
+                Ok(bytes) => break bytes,
+                Err(FormatError::Capacity(_)) if end - start > 1 => {
+                    end -= 1;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let first = all[start].document.key.clone();
+        let last = all[end - 1].document.key.clone();
+        let range = RecordPageRange::new(first, last, encoded.len() as u64);
+        out.push((encoded, range));
+        start = end;
+    }
+    Ok(out)
 }
 
 /// Encodes sorted, validated checkpoint records into a columnar rerank page (`S3VR\x01`)

@@ -2891,7 +2891,7 @@ async fn orphan_scanner_reclaims_aged_abandoned_uploads_and_protects_live_young_
     assert!(young_report.skipped_young >= 4);
     assert!(blobs.get(&orphan_wal_ref).await.is_ok());
 
-    // 2. Truncated listing => zero deletions even past ORPHAN_GRACE.
+    // 2. Paginated single-entry pass => truncated=true, protects live slot, advances cursor without deleting yet.
     let truncated_scanner = OrphanScanner::new(blobs.clone(), metadata.clone(), &fixture.namespace)
         .unwrap()
         .with_max_listed_per_prefix(1);
@@ -2901,12 +2901,14 @@ async fn orphan_scanner_reclaims_aged_abandoned_uploads_and_protects_live_young_
         .unwrap();
     assert!(truncated_report.truncated);
     assert_eq!(truncated_report.deleted, 0);
+    assert_eq!(truncated_report.scanned, 1);
     assert!(blobs.get(&orphan_wal_ref).await.is_ok());
 
-    // 3. Errored listing => Err and zero deletions.
+    // 3. Errored listing => Err, zero deletions, and cursor stays unadvanced.
     #[derive(Debug)]
     struct FailListStore {
         inner: Arc<crate::object_coordinator::TestStore>,
+        fail: AtomicBool,
     }
     impl std::fmt::Display for FailListStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2941,15 +2943,19 @@ async fn orphan_scanner_reclaims_aged_abandoned_uploads_and_protects_live_young_
         }
         fn list(
             &self,
-            _prefix: Option<&Path>,
+            prefix: Option<&Path>,
         ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
-            futures::stream::once(async {
-                Err(object_store::Error::Generic {
-                    store: "FailListStore",
-                    source: Box::new(std::io::Error::other("injected list failure")),
+            if self.fail.load(Ordering::SeqCst) {
+                futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "FailListStore",
+                        source: Box::new(std::io::Error::other("injected list failure")),
+                    })
                 })
-            })
-            .boxed()
+                .boxed()
+            } else {
+                self.inner.list(prefix)
+            }
         }
         async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
             self.inner.list_with_delimiter(p).await
@@ -2958,11 +2964,23 @@ async fn orphan_scanner_reclaims_aged_abandoned_uploads_and_protects_live_young_
             self.inner.copy_opts(f, t, o).await
         }
     }
-    let err_blobs = Arc::new(ObjectStoreBlob::new(Arc::new(FailListStore {
+    let fail_store = Arc::new(FailListStore {
         inner: fixture.store.clone(),
-    })));
-    let err_scanner = OrphanScanner::new(err_blobs, metadata.clone(), &fixture.namespace).unwrap();
+        fail: AtomicBool::new(false),
+    });
+    let err_blobs = Arc::new(ObjectStoreBlob::new(fail_store.clone()));
+    let err_scanner = OrphanScanner::new(err_blobs, metadata.clone(), &fixture.namespace)
+        .unwrap()
+        .with_max_listed_per_prefix(1);
+    // Advance one page cleanly (live slot 1), then inject list failure on pass 2.
+    let pre_err = err_scanner.scan_index(&id, aged_now_ms).await.unwrap();
+    assert!(pre_err.truncated);
+    assert_eq!(pre_err.deleted, 0);
+    let cursor_before_err = err_scanner.load_cursor(&id);
+    assert_ne!(cursor_before_err, OrphanScanCursor::default());
+    fail_store.fail.store(true, Ordering::SeqCst);
     assert!(err_scanner.scan_index(&id, aged_now_ms).await.is_err());
+    assert_eq!(err_scanner.load_cursor(&id), cursor_before_err);
     assert!(blobs.get(&orphan_wal_ref).await.is_ok());
 
     // 4. Recovery hold blocks orphan deletion cleanly.
@@ -3833,6 +3851,7 @@ async fn orphan_scanner_protects_format_16_hierarchical_ivf_and_fails_closed_on_
             options,
             spill_dir: None,
             max_l1_delta_segments: 0,
+            columnar_rerank: None,
         }),
     };
     let snap = Snapshot {
@@ -4041,6 +4060,7 @@ async fn orphan_scanner_protects_format_16_l1_delta_segments_and_reused_l2_acros
             options,
             spill_dir: None,
             max_l1_delta_segments: 4,
+            columnar_rerank: None,
         }),
     };
 
@@ -4845,4 +4865,305 @@ async fn sharded_maintenance_checkpoints_and_cleans_all_16_shards_across_budgete
 
     let expected_shard_ids: BTreeSet<String> = shards.iter().map(|id| id.index.clone()).collect();
     assert_eq!(*listed_shards.lock().unwrap(), expected_shard_ids);
+}
+
+#[tokio::test]
+async fn orphan_scanner_paginated_multipass_protects_live_young_and_respects_delete_budget() {
+    use crate::storage::{BlobStore, ORPHAN_GRACE_MS};
+    use futures::StreamExt;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct TimestampOrFailListStore {
+        inner: Arc<crate::object_coordinator::TestStore>,
+        young_marker: String,
+        shift: Duration,
+        fail_after_lists: std::sync::Mutex<Option<usize>>,
+    }
+
+    impl TimestampOrFailListStore {
+        fn adjust(&self, mut meta: ObjectMeta) -> ObjectMeta {
+            if !meta.location.as_ref().contains(&self.young_marker) {
+                meta.last_modified -= self.shift;
+            }
+            meta
+        }
+    }
+
+    impl std::fmt::Display for TimestampOrFailListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "TimestampOrFailListStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for TimestampOrFailListStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            let mut res = self.inner.get_opts(l, o).await?;
+            res.meta = self.adjust(res.meta);
+            Ok(res)
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locs)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let should_fail = {
+                let mut guard = self.fail_after_lists.lock().unwrap();
+                match *guard {
+                    Some(0) => true,
+                    Some(ref mut rem) => {
+                        *rem -= 1;
+                        false
+                    }
+                    None => false,
+                }
+            };
+            if should_fail {
+                return futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "TimestampOrFailListStore",
+                        source: Box::new(std::io::Error::other("injected paginated list error")),
+                    })
+                })
+                .boxed();
+            }
+            let young_marker = self.young_marker.clone();
+            let shift = self.shift;
+            self.inner
+                .list(prefix)
+                .map(move |item| {
+                    item.map(|mut meta| {
+                        if !meta.location.as_ref().contains(&young_marker) {
+                            meta.last_modified -= shift;
+                        }
+                        meta
+                    })
+                })
+                .boxed()
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    for (case_name, max_listed, max_deletes) in [
+        ("page_1_full_deletes", 1usize, 256usize),
+        ("page_3_full_deletes", 3usize, 256usize),
+        ("page_5_delete_cap_1_mid_page", 5usize, 1usize),
+    ] {
+        let fixture = Fixture::new("orphan_paginated").await;
+        let id = fixture.id.clone();
+        let young_uuid = uuid::Uuid::new_v4().to_string();
+        let shift = Duration::from_millis(ORPHAN_GRACE_MS + 60_000);
+        let wrapped_store = Arc::new(TimestampOrFailListStore {
+            inner: fixture.store.clone(),
+            young_marker: young_uuid.clone(),
+            shift,
+            fail_after_lists: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(ObjectStoreBlob::new(wrapped_store.clone()));
+        let metadata =
+            Arc::new(ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None).unwrap());
+        let engine =
+            Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        engine
+            .create_index(&principal, &id, &schema())
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "paginated-orphan-writer")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "seed-req",
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: "doc-live".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let cp = engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+
+        // Stage 11 aged checkpoint orphans + 2 young checkpoint orphans (>10 checkpoint objects total).
+        let mut aged_orphans = Vec::new();
+        for i in 0..11usize {
+            let key = format!(
+                "v1/tenants/{}/indexes/{}/checkpoints/{}/packed-records/{i}",
+                id.tenant,
+                id.index,
+                uuid::Uuid::new_v4()
+            );
+            aged_orphans.push(
+                blobs
+                    .put(&key, Bytes::from(format!("aged-orphan-{i}")))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut young_orphans = Vec::new();
+        for i in 0..2usize {
+            let key = format!(
+                "v1/tenants/{}/indexes/{}/checkpoints/{young_uuid}/packed-records/{i}",
+                id.tenant, id.index
+            );
+            young_orphans.push(
+                blobs
+                    .put(&key, Bytes::from(format!("young-orphan-{i}")))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let now_ms = u64::try_from(
+            fixture
+                .store
+                .head(&Path::from(young_orphans[0].key.clone()))
+                .await
+                .unwrap()
+                .last_modified
+                .timestamp_millis(),
+        )
+        .unwrap();
+
+        let scanner = OrphanScanner::new(blobs.clone(), metadata.clone(), &fixture.namespace)
+            .unwrap()
+            .with_max_listed_per_prefix(max_listed)
+            .with_max_deletes_per_scan(max_deletes);
+
+        // Inject a list failure mid-cycle after pass1: must Err without advancing cursor.
+        let pass1 = scanner.scan_index(&id, now_ms).await.unwrap();
+        assert!(pass1.truncated, "{case_name}: pass1 must be truncated");
+        let cursor_before_fail = scanner.load_cursor(&id);
+        *wrapped_store.fail_after_lists.lock().unwrap() = Some(0);
+        let err = scanner.scan_index(&id, now_ms).await;
+        assert!(
+            err.is_err(),
+            "{case_name}: injected list error must fail closed"
+        );
+        assert_eq!(
+            scanner.load_cursor(&id),
+            cursor_before_fail,
+            "{case_name}: list error must not advance cursor"
+        );
+        *wrapped_store.fail_after_lists.lock().unwrap() = None;
+
+        // Resume across passes until the full 4-prefix cycle wraps back to (0, None).
+        let mut total_deleted = pass1.deleted;
+        let mut passes = 1usize;
+        let mut finished = false;
+        for _ in 0..64 {
+            let report = scanner.scan_index(&id, now_ms).await.unwrap();
+            total_deleted += report.deleted;
+            passes += 1;
+            assert!(
+                report.deleted <= max_deletes,
+                "{case_name}: exceeded max_deletes_per_scan"
+            );
+            if !report.truncated {
+                finished = true;
+                break;
+            }
+            assert_ne!(
+                scanner.load_cursor(&id),
+                OrphanScanCursor::default(),
+                "{case_name}: truncated pass should preserve non-initial cursor"
+            );
+        }
+        assert!(finished, "{case_name}: paginated scan must complete cycle");
+        assert!(passes >= 2, "{case_name}: expected multi-pass pagination");
+        assert_eq!(
+            scanner.load_cursor(&id),
+            OrphanScanCursor::default(),
+            "{case_name}: completed cycle must wrap cursor to (0, None)"
+        );
+        assert_eq!(
+            total_deleted,
+            aged_orphans.len(),
+            "{case_name}: must reclaim all 11 aged orphans without skipping mid-page"
+        );
+
+        for orphan in &aged_orphans {
+            assert!(
+                blobs.get(orphan).await.is_err(),
+                "{case_name}: aged orphan {} should be deleted",
+                orphan.key
+            );
+        }
+        for young in &young_orphans {
+            assert!(
+                blobs.get(young).await.is_ok(),
+                "{case_name}: young orphan {} must survive",
+                young.key
+            );
+        }
+        assert!(
+            blobs.get(&cp.object).await.is_ok(),
+            "{case_name}: live checkpoint manifest must survive"
+        );
+        let live_doc = engine.read(&principal, &id).await.unwrap();
+        assert_eq!(live_doc.records["doc-live"].document.vector, vec![1.0, 0.0]);
+    }
+}
+
+#[test]
+fn orphan_scanner_cursor_map_stays_bounded() {
+    let store = Arc::new(crate::object_coordinator::TestStore::new());
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+    let metadata = Arc::new(ObjectMetadata::new(store, "ns", None).unwrap());
+    let scanner = OrphanScanner::new(blobs, metadata, "ns").unwrap();
+
+    for i in 0..(MAX_ORPHAN_SCAN_CURSORS + 128) {
+        let id = IndexId {
+            tenant: "t".into(),
+            index: format!("idx-{i}"),
+        };
+        scanner.store_cursor(
+            &id,
+            OrphanScanCursor {
+                prefix_idx: 1,
+                after_key: Some(format!("k-{i}")),
+            },
+        );
+    }
+    assert_eq!(scanner.cursors.lock().len(), MAX_ORPHAN_SCAN_CURSORS);
 }

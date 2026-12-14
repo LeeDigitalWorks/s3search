@@ -123,11 +123,21 @@ fn matching_hierarchical_l1_target(
         return None;
     }
     let expected_encoding = (*encoding).filter(|e| {
-        matches!(e, CompactEncoding::Int8 | CompactEncoding::RaBitQ) && e.supported(schema)
+        matches!(
+            e,
+            CompactEncoding::Int8
+                | CompactEncoding::RaBitQ
+                | CompactEncoding::ExRaBitQ2
+                | CompactEncoding::ExRaBitQ4
+        ) && e.supported(schema)
     });
     let expected_local_rerank = expected_encoding.is_some() && *local_rerank;
+    let expected_columnar_rerank = expected_local_rerank
+        .then_some(h_config.columnar_rerank)
+        .flatten();
     (base_dir.compact_encoding == expected_encoding
-        && base_dir.local_rerank == expected_local_rerank)
+        && base_dir.local_rerank == expected_local_rerank
+        && base_dir.columnar_rerank == expected_columnar_rerank)
         .then_some(
             h_config
                 .max_l1_delta_segments
@@ -473,7 +483,12 @@ pub(crate) async fn save_vector_checkpoint_with_options(
         let canonical_pages = checkpoint.records_pages.len();
         let (clusters, directory) = match scaled {
             ScaledBuild::Trained(postings) => match encoding {
-                Some(encoding @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) => {
+                Some(
+                    encoding @ (CompactEncoding::Int8
+                    | CompactEncoding::RaBitQ
+                    | CompactEncoding::ExRaBitQ2
+                    | CompactEncoding::ExRaBitQ4),
+                ) => {
                     postings
                         .upload_compact(
                             store,

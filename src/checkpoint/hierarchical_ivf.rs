@@ -28,6 +28,8 @@ use tokio::sync::Semaphore;
 pub(super) const RECIPE_F32: u32 = 1;
 pub(super) const RECIPE_COMPACT_INT8: u32 = 2;
 pub(super) const RECIPE_COMPACT_RABITQ: u32 = 3;
+pub(super) const RECIPE_COMPACT_EXRABITQ2: u32 = 4;
+pub(super) const RECIPE_COMPACT_EXRABITQ4: u32 = 5;
 const IO_CONCURRENCY: usize = 4;
 const RESERVE_PASSES_BOUND: u64 = 32;
 const MAX_SAMPLE_CAP: usize = 131_072;
@@ -37,6 +39,7 @@ pub(crate) struct HierarchicalBuildConfig {
     pub options: HierarchicalTrainingOptions,
     pub spill_dir: Option<PathBuf>,
     pub max_l1_delta_segments: usize,
+    pub columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,6 +55,8 @@ pub(super) struct HierarchicalIvfDirectory {
     pub(super) compact_encoding: Option<CompactEncoding>,
     #[serde(default)]
     pub(super) local_rerank: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -199,7 +204,27 @@ impl HierarchicalIvfDirectory {
                     return Err(corrupt("hierarchical compact RaBitQ recipe unsupported"));
                 }
             }
+            RECIPE_COMPACT_EXRABITQ2 => {
+                if self.compact_encoding != Some(CompactEncoding::ExRaBitQ2)
+                    || !CompactEncoding::ExRaBitQ2.supported(schema)
+                {
+                    return Err(corrupt("hierarchical compact ExRaBitQ2 recipe unsupported"));
+                }
+            }
+            RECIPE_COMPACT_EXRABITQ4 => {
+                if self.compact_encoding != Some(CompactEncoding::ExRaBitQ4)
+                    || !CompactEncoding::ExRaBitQ4.supported(schema)
+                {
+                    return Err(corrupt("hierarchical compact ExRaBitQ4 recipe unsupported"));
+                }
+            }
             _ => return Err(corrupt("unsupported hierarchical IVF recipe")),
+        }
+        if self.columnar_rerank.is_some() && (!self.local_rerank || self.compact_encoding.is_none())
+        {
+            return Err(corrupt(
+                "hierarchical columnar rerank requires compact local rerank",
+            ));
         }
 
         let dir_prefix = checkpoint_prefix_from_dir(self)?;
@@ -265,8 +290,13 @@ pub(super) fn validate_l1_partition(
         )?;
     }
 
-    let expect_rerank =
-        matches!(dir.recipe, RECIPE_COMPACT_INT8 | RECIPE_COMPACT_RABITQ) && dir.local_rerank;
+    let expect_rerank = matches!(
+        dir.recipe,
+        RECIPE_COMPACT_INT8
+            | RECIPE_COMPACT_RABITQ
+            | RECIPE_COMPACT_EXRABITQ2
+            | RECIPE_COMPACT_EXRABITQ4
+    ) && dir.local_rerank;
     for (l1, cluster) in part.clusters.iter().enumerate() {
         if !cluster.center.is_empty()
             || cluster.encoding != dir.compact_encoding
@@ -419,6 +449,7 @@ struct L1EncodeContext<'a> {
     cursor: u64,
     encoding: Option<CompactEncoding>,
     local_rerank: bool,
+    columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
     canonical_ranges: Option<&'a [RecordPageRange]>,
 }
 
@@ -433,6 +464,7 @@ fn encode_l1_cluster_pages(
         cursor,
         encoding,
         local_rerank,
+        columnar_rerank,
         canonical_ranges,
     } = *ctx;
     bucket.sort_by(|a, b| a.document.key.cmp(&b.document.key));
@@ -441,20 +473,36 @@ fn encode_l1_cluster_pages(
     let filter_hints = centroid_blocks::summarize_hints(refs);
 
     match encoding {
-        Some(enc @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) => {
+        Some(
+            enc @ (CompactEncoding::Int8
+            | CompactEncoding::RaBitQ
+            | CompactEncoding::ExRaBitQ2
+            | CompactEncoding::ExRaBitQ4),
+        ) => {
             if !enc.supported(schema) {
                 return Err(Error::Invalid(format!(
                     "{enc:?} compact encoding unsupported for hierarchical IVF schema"
                 )));
             }
             let rerank_blocks = if local_rerank {
-                packed_vectors::encode_pages_with_limit(
-                    id,
-                    schema,
-                    cursor,
-                    bucket.iter(),
-                    centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
-                )?
+                if let Some(precision) = columnar_rerank {
+                    s3v_format::encode_columnar_rerank_pages_with_limit(
+                        id,
+                        schema,
+                        cursor,
+                        precision,
+                        bucket.iter(),
+                        centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
+                    )?
+                } else {
+                    packed_vectors::encode_pages_with_limit(
+                        id,
+                        schema,
+                        cursor,
+                        bucket.iter(),
+                        centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
+                    )?
+                }
             } else {
                 Vec::new()
             };
@@ -555,22 +603,35 @@ pub(super) async fn build_hierarchical_ivf(
         return Ok(None);
     }
     let compact_encoding = match encoding {
-        Some(enc @ (CompactEncoding::Int8 | CompactEncoding::RaBitQ)) if enc.supported(schema) => {
-            Some(enc)
-        }
-        Some(CompactEncoding::Int8 | CompactEncoding::RaBitQ) => None,
+        Some(
+            enc @ (CompactEncoding::Int8
+            | CompactEncoding::RaBitQ
+            | CompactEncoding::ExRaBitQ2
+            | CompactEncoding::ExRaBitQ4),
+        ) if enc.supported(schema) => Some(enc),
+        Some(
+            CompactEncoding::Int8
+            | CompactEncoding::RaBitQ
+            | CompactEncoding::ExRaBitQ2
+            | CompactEncoding::ExRaBitQ4,
+        ) => None,
         Some(_) => {
             return Err(Error::Invalid(
-                "hierarchical IVF supports only full-precision, Int8, or RaBitQ compact encoding"
+                "hierarchical IVF supports only full-precision, Int8, RaBitQ, ExRaBitQ2, or ExRaBitQ4 compact encoding"
                     .into(),
             ));
         }
         None => None,
     };
     let effective_local_rerank = compact_encoding.is_some() && local_rerank;
+    let effective_columnar_rerank = effective_local_rerank
+        .then_some(config.columnar_rerank)
+        .flatten();
     let recipe = match compact_encoding {
         Some(CompactEncoding::Int8) => RECIPE_COMPACT_INT8,
         Some(CompactEncoding::RaBitQ) => RECIPE_COMPACT_RABITQ,
+        Some(CompactEncoding::ExRaBitQ2) => RECIPE_COMPACT_EXRABITQ2,
+        Some(CompactEncoding::ExRaBitQ4) => RECIPE_COMPACT_EXRABITQ4,
         _ => RECIPE_F32,
     };
 
@@ -724,6 +785,7 @@ pub(super) async fn build_hierarchical_ivf(
                 cursor,
                 encoding: compact_encoding,
                 local_rerank: effective_local_rerank,
+                columnar_rerank: effective_columnar_rerank,
                 canonical_ranges: canonical_owned.as_deref(),
             };
             active_buckets
@@ -884,6 +946,7 @@ pub(super) async fn build_hierarchical_ivf(
         center_f32: true,
         compact_encoding,
         local_rerank: effective_local_rerank,
+        columnar_rerank: effective_columnar_rerank,
     };
     dir.validate(id, prefix, schema, false)?;
     Ok(Some((dir, active_l0_centers)))
