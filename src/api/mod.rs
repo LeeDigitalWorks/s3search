@@ -7,9 +7,14 @@ pub mod http;
 pub mod memory;
 pub mod native;
 pub mod native_http;
+pub mod reader_affinity;
 pub use directory::{TenantDirectoryCursor, TenantDirectoryPage, TenantRoster};
 pub use memory::MemoryApi;
 pub use native::NativeApi;
+pub use reader_affinity::{
+    AffinityKey, ReaderAffinityConfig, ReaderAffinityMetrics, ReaderLease, ReaderNodeSnapshot,
+    ReaderNodeSpec, ReaderPool, ReaderRoutingMode, RoutingDecision,
+};
 pub mod resolver;
 pub use resolver::{
     CachedTenantResolver, LookupError, LookupResult, TenantContext, TenantResolver,
