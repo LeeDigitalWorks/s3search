@@ -1914,6 +1914,89 @@ impl AdmissionWorkloadClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueryModePeek {
+    LexicalOrHybrid,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for QueryModePeek {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct QueryModePeekVisitor;
+
+        impl Visitor<'_> for QueryModePeekVisitor {
+            type Value = QueryModePeek;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a query mode string")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(match value {
+                    "lexical" | "hybrid" => QueryModePeek::LexicalOrHybrid,
+                    _ => QueryModePeek::Other,
+                })
+            }
+        }
+
+        deserializer.deserialize_str(QueryModePeekVisitor)
+    }
+}
+
+pub(super) fn deserialize_seq_len<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<usize, D::Error> {
+    struct SeqLenVisitor;
+
+    impl<'de> Visitor<'de> for SeqLenVisitor {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut count = 0usize;
+            while let Some(de::IgnoredAny) = seq.next_element()? {
+                count = count.saturating_add(1);
+            }
+            Ok(count)
+        }
+    }
+
+    deserializer.deserialize_seq(SeqLenVisitor)
+}
+
+pub(super) fn deserialize_seq_non_empty<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    struct SeqNonEmptyVisitor;
+
+    impl<'de> Visitor<'de> for SeqNonEmptyVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut non_empty = false;
+            while let Some(de::IgnoredAny) = seq.next_element()? {
+                non_empty = true;
+            }
+            Ok(non_empty)
+        }
+    }
+
+    deserializer.deserialize_seq(SeqNonEmptyVisitor)
+}
+
 #[derive(serde::Deserialize)]
 struct S3vQueryWorkloadPeek {
     #[serde(default)]
@@ -1922,14 +2005,14 @@ struct S3vQueryWorkloadPeek {
 
 #[derive(serde::Deserialize)]
 struct S3vPutWorkloadPeek {
-    #[serde(default)]
-    vectors: Vec<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "deserialize_seq_len")]
+    vectors: usize,
 }
 
 #[derive(serde::Deserialize)]
 struct S3vDeleteWorkloadPeek {
-    #[serde(default)]
-    keys: Vec<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "deserialize_seq_len")]
+    keys: usize,
 }
 
 fn classify_s3v_operation(
@@ -1958,13 +2041,13 @@ fn classify_s3v_operation(
             }
         }
         "PutVectors" => {
-            let batch_len = serde_json::from_slice::<S3vPutWorkloadPeek>(body)
-                .map_or(1, |peek| peek.vectors.len());
+            let batch_len =
+                serde_json::from_slice::<S3vPutWorkloadPeek>(body).map_or(1, |peek| peek.vectors);
             AdmissionWorkloadClass::Mutation { batch_len }
         }
         "DeleteVectors" => {
-            let batch_len = serde_json::from_slice::<S3vDeleteWorkloadPeek>(body)
-                .map_or(1, |peek| peek.keys.len());
+            let batch_len =
+                serde_json::from_slice::<S3vDeleteWorkloadPeek>(body).map_or(1, |peek| peek.keys);
             AdmissionWorkloadClass::Mutation { batch_len }
         }
         _ => AdmissionWorkloadClass::Admin,
@@ -2801,5 +2884,366 @@ mod admission_metrics_tests {
             !after.contains("SENSITIVE_KEY_ALPHA"),
             "credential key leaked into Prometheus metrics: {after}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::BudgetClass;
+
+    #[test]
+    fn zero_alloc_seq_and_query_mode_peek_deserializers() {
+        #[derive(serde::Deserialize)]
+        struct SeqProbe {
+            #[serde(default, deserialize_with = "deserialize_seq_len")]
+            len: usize,
+            #[serde(default, deserialize_with = "deserialize_seq_non_empty")]
+            non_empty: bool,
+            #[serde(default)]
+            mode: Option<QueryModePeek>,
+        }
+
+        let empty = serde_json::from_slice::<SeqProbe>(br#"{"len":[],"non_empty":[]}"#).unwrap();
+        assert_eq!(empty.len, 0);
+        assert!(!empty.non_empty);
+        assert_eq!(empty.mode, None);
+
+        let missing = serde_json::from_slice::<SeqProbe>(br#"{}"#).unwrap();
+        assert_eq!(missing.len, 0);
+        assert!(!missing.non_empty);
+        assert_eq!(missing.mode, None);
+
+        let populated = serde_json::from_slice::<SeqProbe>(
+            br#"{"len":[1,"two",{"three":3}],"non_empty":[null],"mode":"lexic\u0061l"}"#,
+        )
+        .unwrap();
+        assert_eq!(populated.len, 3);
+        assert!(populated.non_empty);
+        assert_eq!(populated.mode, Some(QueryModePeek::LexicalOrHybrid));
+
+        let hybrid_escaped =
+            serde_json::from_slice::<SeqProbe>(br#"{"mode":"hybri\u0064"}"#).unwrap();
+        assert_eq!(hybrid_escaped.mode, Some(QueryModePeek::LexicalOrHybrid));
+
+        let other_mode = serde_json::from_slice::<SeqProbe>(br#"{"mode":"vector"}"#).unwrap();
+        assert_eq!(other_mode.mode, Some(QueryModePeek::Other));
+
+        let null_mode = serde_json::from_slice::<SeqProbe>(br#"{"mode":null}"#).unwrap();
+        assert_eq!(null_mode.mode, None);
+
+        assert!(serde_json::from_slice::<SeqProbe>(br#"{"len":null}"#).is_err());
+        assert!(serde_json::from_slice::<SeqProbe>(br#"{"non_empty":null}"#).is_err());
+        assert!(serde_json::from_slice::<SeqProbe>(br#"{"len":{}}"#).is_err());
+        assert!(serde_json::from_slice::<SeqProbe>(br#"{"non_empty":"x"}"#).is_err());
+        assert!(serde_json::from_slice::<SeqProbe>(br#"{"mode":123}"#).is_err());
+    }
+
+    #[test]
+    fn s3v_workload_classification_table() {
+        let put_1 = br#"{"vectors":[{"key":"k1"}]}"#.to_vec();
+        let put_16 = serde_json::to_vec(&json!({
+            "vectors": vec![json!({"key": "k"}); 16]
+        }))
+        .unwrap();
+        let put_17 = serde_json::to_vec(&json!({
+            "vectors": vec![json!({"key": "k"}); 17]
+        }))
+        .unwrap();
+        let put_256 = serde_json::to_vec(&json!({
+            "vectors": vec![json!({"key": "k"}); 256]
+        }))
+        .unwrap();
+        let put_1024 = serde_json::to_vec(&json!({
+            "vectors": vec![json!({"key": "k"}); 1024]
+        }))
+        .unwrap();
+        let delete_16 = serde_json::to_vec(&json!({
+            "keys": vec!["k"; 16]
+        }))
+        .unwrap();
+        let delete_17 = serde_json::to_vec(&json!({
+            "keys": vec!["k"; 17]
+        }))
+        .unwrap();
+        let delete_512 = serde_json::to_vec(&json!({
+            "keys": vec!["k"; 512]
+        }))
+        .unwrap();
+
+        struct Case<'a> {
+            name: &'static str,
+            operation: &'static str,
+            body: &'a [u8],
+            expected_budget: BudgetClass,
+            expected_workload: AdmissionWorkloadClass,
+            expected_units: u64,
+        }
+
+        let cases = [
+            Case {
+                name: "get_vectors_point_read",
+                operation: "GetVectors",
+                body: br#"{"keys":["k1"]}"#,
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "get_vectors_leading_slash",
+                operation: "/GetVectors",
+                body: br#"{"keys":["k1"]}"#,
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "get_vector_bucket_point_read",
+                operation: "GetVectorBucket",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "get_index_point_read",
+                operation: "GetIndex",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "list_vector_buckets_point_read",
+                operation: "ListVectorBuckets",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "list_indexes_point_read",
+                operation: "ListIndexes",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "get_vector_bucket_policy_point_read",
+                operation: "GetVectorBucketPolicy",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "list_tags_for_resource_point_read",
+                operation: "ListTagsForResource",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "list_vectors_vector_query",
+                operation: "ListVectors",
+                body: b"{}",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_vectors_unfiltered",
+                operation: "QueryVectors",
+                body: br#"{"queryVector":{"float32":[1.0,2.0]},"topK":10}"#,
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_vectors_null_filter_is_unfiltered",
+                operation: "QueryVectors",
+                body: br#"{"queryVector":{"float32":[1.0,2.0]},"filter":null}"#,
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_vectors_malformed_fallback",
+                operation: "QueryVectors",
+                body: b"{not-json",
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_vectors_filtered",
+                operation: "QueryVectors",
+                body: br#"{"queryVector":{"float32":[1.0,2.0]},"filter":{"tag":"a"}}"#,
+                expected_budget: BudgetClass::Query,
+                expected_workload: AdmissionWorkloadClass::FilteredOrHybridQuery,
+                expected_units: 4,
+            },
+            Case {
+                name: "put_vectors_empty",
+                operation: "PutVectors",
+                body: br#"{"vectors":[]}"#,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 0 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_missing_field",
+                operation: "PutVectors",
+                body: b"{}",
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 0 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_null_fallback",
+                operation: "PutVectors",
+                body: br#"{"vectors":null}"#,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_malformed_fallback",
+                operation: "PutVectors",
+                body: b"{not-json",
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_non_seq_fallback",
+                operation: "PutVectors",
+                body: br#"{"vectors":{}}"#,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_1",
+                operation: "PutVectors",
+                body: &put_1,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_16_weight_1",
+                operation: "PutVectors",
+                body: &put_16,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 16 },
+                expected_units: 1,
+            },
+            Case {
+                name: "put_vectors_17_weight_2",
+                operation: "PutVectors",
+                body: &put_17,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 17 },
+                expected_units: 2,
+            },
+            Case {
+                name: "put_vectors_256_weight_16",
+                operation: "PutVectors",
+                body: &put_256,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 256 },
+                expected_units: 16,
+            },
+            Case {
+                name: "put_vectors_1024_capped_at_16",
+                operation: "PutVectors",
+                body: &put_1024,
+                expected_budget: BudgetClass::Write,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1024 },
+                expected_units: 16,
+            },
+            Case {
+                name: "delete_vectors_empty",
+                operation: "DeleteVectors",
+                body: br#"{"keys":[]}"#,
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 0 },
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_vectors_missing_field",
+                operation: "DeleteVectors",
+                body: b"{}",
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 0 },
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_vectors_null_fallback",
+                operation: "DeleteVectors",
+                body: br#"{"keys":null}"#,
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1 },
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_vectors_malformed_fallback",
+                operation: "DeleteVectors",
+                body: b"{not-json",
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 1 },
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_vectors_16_weight_1",
+                operation: "DeleteVectors",
+                body: &delete_16,
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 16 },
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_vectors_17_weight_2",
+                operation: "DeleteVectors",
+                body: &delete_17,
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 17 },
+                expected_units: 2,
+            },
+            Case {
+                name: "delete_vectors_512_capped_at_16",
+                operation: "DeleteVectors",
+                body: &delete_512,
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Mutation { batch_len: 512 },
+                expected_units: 16,
+            },
+            Case {
+                name: "create_index_admin",
+                operation: "CreateIndex",
+                body: b"{}",
+                expected_budget: BudgetClass::Admin,
+                expected_workload: AdmissionWorkloadClass::Admin,
+                expected_units: 1,
+            },
+            Case {
+                name: "delete_index_maintenance_admin",
+                operation: "DeleteIndex",
+                body: b"{}",
+                expected_budget: BudgetClass::Maintenance,
+                expected_workload: AdmissionWorkloadClass::Admin,
+                expected_units: 1,
+            },
+        ];
+
+        for case in cases {
+            let (budget, workload) = classify_s3v_operation(case.operation, case.body);
+            assert_eq!(budget, case.expected_budget, "case {}", case.name);
+            assert_eq!(workload, case.expected_workload, "case {}", case.name);
+            assert_eq!(workload.units(), case.expected_units, "case {}", case.name);
+        }
     }
 }
