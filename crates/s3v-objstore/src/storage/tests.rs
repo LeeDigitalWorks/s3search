@@ -2731,6 +2731,162 @@ async fn io_context_partial_scope_dynamically_inherits_changing_ambient_across_p
     assert_eq!(IoContext::capture(), IoContext::default());
 }
 
+#[tokio::test]
+async fn io_context_panicking_destructor_and_nested_reentrant_drop_restore_ambient() {
+    use std::future::poll_fn;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    struct PendingThenPanicOnDrop(Arc<Mutex<Option<IoContext>>>);
+    impl Future for PendingThenPanicOnDrop {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PendingThenPanicOnDrop {
+        fn drop(&mut self) {
+            *self.0.lock().expect("drop lock") = Some(IoContext::capture());
+            panic!("synthetic destructor panic");
+        }
+    }
+
+    let outer = ambient_outer_io_context(false);
+    let inner_override = IoContext {
+        owner: Some(IoOwner::HotQuery),
+        read_scope: Some(505),
+        ..Default::default()
+    };
+
+    // 1. Custom future destructor panics between `DropEnterGuard` and `DropRestoreGuard`.
+    let panic_drop_seen = Arc::new(Mutex::new(None));
+    let mut panicking_scoped = Box::pin(
+        inner_override
+            .clone()
+            .scope(PendingThenPanicOnDrop(Arc::clone(&panic_drop_seen))),
+    );
+    let after_panic = outer
+        .clone()
+        .scope(async {
+            assert!(
+                poll_fn(|cx| Poll::Ready(panicking_scoped.as_mut().poll(cx).is_pending())).await
+            );
+            let res = catch_unwind(AssertUnwindSafe(move || {
+                drop(panicking_scoped);
+            }));
+            assert!(res.is_err());
+            IoContext::capture()
+        })
+        .await;
+    assert_eq!(after_panic, outer);
+    assert_eq!(IoContext::capture(), IoContext::default());
+    assert_eq!(
+        panic_drop_seen.lock().expect("drop lock").take(),
+        Some(IoContext {
+            owner: inner_override.owner,
+            read_scope: inner_override.read_scope,
+            ..outer.clone()
+        })
+    );
+
+    // 2. Nested scoped destruction (`outer_partial -> inner_partial`) plus a re-entrant
+    // third scoped poll & drop running inside the inner destructor while `drop_saved` is populated.
+    struct PendingCapture(Arc<Mutex<Option<IoContext>>>);
+    impl Future for PendingCapture {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PendingCapture {
+        fn drop(&mut self) {
+            *self.0.lock().expect("drop lock") = Some(IoContext::capture());
+        }
+    }
+
+    struct ReentrantDropChild {
+        outer_seen_on_drop: Arc<Mutex<Option<IoContext>>>,
+        reentrant_seen_on_drop: Arc<Mutex<Option<IoContext>>>,
+        after_reentrant_seen: Arc<Mutex<Option<IoContext>>>,
+    }
+    impl Future for ReentrantDropChild {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+    impl Drop for ReentrantDropChild {
+        fn drop(&mut self) {
+            *self.outer_seen_on_drop.lock().expect("drop lock") = Some(IoContext::capture());
+            let reentrant_partial = IoContext {
+                snapshot_pending_wait: Some(Duration::from_millis(123)),
+                ..Default::default()
+            };
+            let mut nested = Box::pin(
+                reentrant_partial.scope(PendingCapture(Arc::clone(&self.reentrant_seen_on_drop))),
+            );
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(nested.as_mut().poll(&mut cx).is_pending());
+            drop(nested);
+            *self.after_reentrant_seen.lock().expect("drop lock") = Some(IoContext::capture());
+        }
+    }
+
+    let outer_partial = IoContext {
+        owner: Some(IoOwner::HotQuery),
+        ..Default::default()
+    };
+    let inner_partial = IoContext {
+        read_scope: Some(808),
+        ..Default::default()
+    };
+    let outer_seen_on_drop = Arc::new(Mutex::new(None));
+    let reentrant_seen_on_drop = Arc::new(Mutex::new(None));
+    let after_reentrant_seen = Arc::new(Mutex::new(None));
+
+    let mut nested_scoped =
+        Box::pin(outer_partial.scope(inner_partial.scope(ReentrantDropChild {
+            outer_seen_on_drop: Arc::clone(&outer_seen_on_drop),
+            reentrant_seen_on_drop: Arc::clone(&reentrant_seen_on_drop),
+            after_reentrant_seen: Arc::clone(&after_reentrant_seen),
+        })));
+
+    let after_nested_drop = outer
+        .clone()
+        .scope(async {
+            assert!(poll_fn(|cx| Poll::Ready(nested_scoped.as_mut().poll(cx).is_pending())).await);
+            drop(nested_scoped);
+            IoContext::capture()
+        })
+        .await;
+
+    let expected_mid = IoContext {
+        owner: Some(IoOwner::HotQuery),
+        read_scope: Some(808),
+        ..outer.clone()
+    };
+    assert_eq!(after_nested_drop, outer);
+    assert_eq!(IoContext::capture(), IoContext::default());
+    assert_eq!(
+        outer_seen_on_drop.lock().expect("drop lock").take(),
+        Some(expected_mid.clone())
+    );
+    assert_eq!(
+        reentrant_seen_on_drop.lock().expect("drop lock").take(),
+        Some(IoContext {
+            snapshot_pending_wait: Some(Duration::from_millis(123)),
+            ..expected_mid.clone()
+        })
+    );
+    assert_eq!(
+        after_reentrant_seen.lock().expect("drop lock").take(),
+        Some(expected_mid)
+    );
+}
+
 #[ignore = "release microbenchmark"]
 #[tokio::test]
 async fn io_context_scope_zero_alloc_microbench() {

@@ -4124,6 +4124,23 @@ async fn native_http_sha256_hashed_bearer_authenticates_and_enforces_scope() {
 
 #[test]
 fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
+    use futures::TryStreamExt;
+    use s3search::{
+        api::native::{
+            NamespaceRef, NativeApi, NativeQueryBatchItem, NativeQueryMode, NativeQueryRequest,
+        },
+        engine::{Principal, ReadConsistency},
+        text::FusionStrategy,
+    };
+    use std::sync::Mutex;
+
+    struct DropContextRecorder(Arc<Mutex<Option<s3v_objstore::IoContext>>>);
+    impl Drop for DropContextRecorder {
+        fn drop(&mut self) {
+            *self.0.lock().expect("drop observer lock") = Some(s3v_objstore::IoContext::capture());
+        }
+    }
+
     let handle = std::thread::Builder::new()
         .name("native-query-batch-2mib".into())
         .stack_size(2 * 1024 * 1024)
@@ -4133,11 +4150,57 @@ fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let (api, verifier) = setup_api("stack-2mib-tenant").await;
-                let server =
-                    NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
-                        .await
-                        .unwrap();
+                let backing = Arc::new(TestStore::new());
+                let store: Arc<dyn object_store::ObjectStore> = backing.clone();
+                let metadata = Arc::new(
+                    ObjectMetadata::new(store.clone(), "stack-2mib-test", None)
+                        .unwrap()
+                        .with_collapsed_direct_wal(true),
+                );
+                let catalog = Arc::new(
+                    ObjectCatalog::new(store.clone(), "stack-2mib-test", None, metadata.clone())
+                        .unwrap(),
+                );
+                let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+                let engine = Arc::new(Engine::new(metadata, blobs));
+                let api = Arc::new(
+                    Api::new(
+                        engine,
+                        catalog,
+                        ApiConfig {
+                            region: REGION.into(),
+                            account_id: ACCOUNT_ID.into(),
+                            writer_owner: "stack-2mib-writer".into(),
+                        },
+                    )
+                    .unwrap(),
+                );
+                let verifier = Arc::new(
+                    SigV4Verifier::new_with_sessions(
+                        REGION.into(),
+                        vec![LocalCredential {
+                            access_key: ACCESS_KEY.into(),
+                            secret_key: SECRET_KEY.into(),
+                            tenant: "stack-2mib-tenant".into(),
+                        }],
+                        vec![SessionCredential {
+                            access_key: STS_ACCESS_KEY.into(),
+                            secret_key: STS_SECRET_KEY.into(),
+                            session_token: STS_TOKEN.into(),
+                            tenant: "stack-2mib-tenant".into(),
+                        }],
+                    )
+                    .unwrap(),
+                );
+
+                let server = NativeApiServer::bind(
+                    "127.0.0.1:0".parse().unwrap(),
+                    true,
+                    Arc::clone(&api),
+                    verifier,
+                )
+                .await
+                .unwrap();
                 let addr = server.local_addr();
                 let client = reqwest::Client::new();
                 let creds = static_creds("s3search");
@@ -4203,31 +4266,77 @@ fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
                 assert_eq!(results[0]["hits"][0]["key"], "k1");
                 assert_eq!(results[1]["hits"][0]["key"], "k2");
 
-                // 2. Poll an in-flight HTTP query batch wrapped in IoContext and cancel mid-flight.
-                let mut cancel_fut = Box::pin(
-                    s3v_objstore::IoContext {
-                        owner: Some(s3v_objstore::IoOwner::HotQuery),
-                        ..Default::default()
-                    }
-                    .scope(send_signed(
-                        &client,
-                        addr,
-                        creds,
-                        "POST",
-                        "/v1/namespaces/stack-batch-ns/queries",
-                        Some(&batch_body),
-                        None,
-                    )),
-                );
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel_fut => {}
-                    _ = tokio::task::yield_now() => {
-                        drop(cancel_fut);
-                    }
-                }
+                // 2. Deterministically block strong query_batch execution at a held object read,
+                // cancel mid-flight, and verify destructor + ambient context restoration.
+                let all_paths: Vec<object_store::path::Path> =
+                    object_store::ObjectStore::list(backing.as_ref(), None)
+                        .map_ok(|meta| meta.location)
+                        .try_collect()
+                        .await
+                        .unwrap();
+                assert!(!all_paths.is_empty(), "expected objects to hold");
+                let held = backing.hold_reads_at(all_paths);
 
-                // 3. Follow-up request still completes cleanly on the 2 MiB thread.
+                let native = NativeApi::new(Arc::clone(&api));
+                let principal = Principal::local("stack-2mib-tenant".into()).unwrap();
+                let ns = NamespaceRef {
+                    namespace: "stack-batch-ns".into(),
+                    index: NativeApi::DEFAULT_INDEX_NAME.into(),
+                };
+                let vec_item = |vector: Vec<f32>| NativeQueryBatchItem {
+                    request: NativeQueryRequest {
+                        namespace: ns.clone(),
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(vector),
+                        text_query: None,
+                        top_k: 1,
+                        filter: None,
+                        fusion: FusionStrategy::default(),
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                    text_fields: None,
+                    facets: Vec::new(),
+                };
+                let items = vec![
+                    vec_item(vec![1.0, 0.0, 0.0, 0.0]),
+                    vec_item(vec![0.0, 1.0, 0.0, 0.0]),
+                ];
+
+                let cancel_ctx = s3v_objstore::IoContext {
+                    owner: Some(s3v_objstore::IoOwner::HotQuery),
+                    read_scope: Some(777),
+                    ..Default::default()
+                };
+                let drop_observed = Arc::new(Mutex::new(None));
+                let mut batch_fut = Box::pin(cancel_ctx.clone().scope(async {
+                    let _rec = DropContextRecorder(Arc::clone(&drop_observed));
+                    native
+                        .query_batch(&principal, &ns, items, ReadConsistency::Strong)
+                        .await
+                }));
+
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = held.wait_for(1) => true,
+                    res = &mut batch_fut => {
+                        panic!("query_batch completed instead of blocking on held read: {res:?}");
+                    }
+                };
+                assert!(cancelled);
+                drop(batch_fut);
+                assert_eq!(
+                    drop_observed.lock().expect("drop observer lock").take(),
+                    Some(cancel_ctx)
+                );
+                assert_eq!(
+                    s3v_objstore::IoContext::capture(),
+                    s3v_objstore::IoContext::default()
+                );
+                held.release();
+
+                // 3. Follow-up HTTP request still completes cleanly on the 2 MiB thread.
                 let (status, err, resp) = send_signed(
                     &client,
                     addr,
@@ -4239,7 +4348,10 @@ fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
                 )
                 .await;
                 assert_eq!(status, 200, "post-cancel query batch: {err:?} {resp}");
-                assert_eq!(resp["results"][0]["hits"][0]["key"], "k1");
+                let results = resp["results"].as_array().unwrap();
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0]["hits"][0]["key"], "k1");
+                assert_eq!(results[1]["hits"][0]["key"], "k2");
 
                 server.shutdown().await.unwrap();
             });
