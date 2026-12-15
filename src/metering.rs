@@ -189,11 +189,21 @@ impl MeteringSink for JsonlFileSink {
             file.write_all(&encoded)
                 .map_err(|_| Error::UnknownOutcome)?;
             file.flush().map_err(|_| Error::UnknownOutcome)?;
-            #[cfg(test)]
-            if fail_sync_once.swap(false, Ordering::SeqCst) {
-                return Err(Error::UnknownOutcome);
-            }
-            file.sync_data().map_err(|_| Error::UnknownOutcome)?;
+            let sync_result: std::io::Result<()> = {
+                #[cfg(test)]
+                {
+                    if fail_sync_once.swap(false, Ordering::SeqCst) {
+                        Err(std::io::Error::other("injected sync failure"))
+                    } else {
+                        file.sync_data()
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    file.sync_data()
+                }
+            };
+            sync_result.map_err(|_| Error::UnknownOutcome)?;
             Ok(())
         })
         .await
@@ -489,6 +499,9 @@ impl UsageMeterCounters {
     }
 }
 
+#[cfg(test)]
+type AfterFlushDequeueHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Bounded asynchronous usage meter using non-blocking `try_send` on request threads.
 pub struct UsageMeter {
     sender: mpsc::Sender<UsageEvent>,
@@ -498,6 +511,8 @@ pub struct UsageMeter {
     worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     metrics: Arc<Metrics>,
     counters: Arc<UsageMeterCounters>,
+    #[cfg(test)]
+    after_flush_dequeue_hook: Arc<Mutex<Option<AfterFlushDequeueHook>>>,
 }
 
 impl UsageMeter {
@@ -538,6 +553,11 @@ impl UsageMeter {
         let worker_metrics = metrics.clone();
         let counters = Arc::new(UsageMeterCounters::default());
         let worker_counters = counters.clone();
+        #[cfg(test)]
+        let after_flush_dequeue_hook: Arc<Mutex<Option<AfterFlushDequeueHook>>> =
+            Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let worker_dequeue_hook = after_flush_dequeue_hook.clone();
         let handle = tokio::spawn(run_flusher(
             sink,
             worker_metrics,
@@ -550,6 +570,8 @@ impl UsageMeter {
             queue_capacity,
             flush_interval,
             breaker_cooldown,
+            #[cfg(test)]
+            worker_dequeue_hook,
         ));
         Ok(Self {
             sender: tx,
@@ -559,7 +581,17 @@ impl UsageMeter {
             worker: tokio::sync::Mutex::new(Some(handle)),
             metrics,
             counters,
+            #[cfg(test)]
+            after_flush_dequeue_hook,
         })
+    }
+
+    #[cfg(test)]
+    fn set_after_flush_dequeue_hook(&self, hook: Option<AfterFlushDequeueHook>) {
+        *self
+            .after_flush_dequeue_hook
+            .lock()
+            .expect("after_flush_dequeue_hook lock") = hook;
     }
 
     /// Returns a point-in-time snapshot of metering counters.
@@ -865,6 +897,7 @@ async fn run_flusher(
     queue_capacity: usize,
     flush_interval: Duration,
     breaker_cooldown: Duration,
+    #[cfg(test)] after_flush_dequeue_hook: Arc<Mutex<Option<AfterFlushDequeueHook>>>,
 ) {
     let mut buffer = Vec::with_capacity(batch_size);
     let mut next_flush: Option<tokio::time::Instant> = None;
@@ -921,7 +954,19 @@ async fn run_flusher(
             Some(ack) = flush_rx.recv() => {
                 for _ in 0..queue_capacity {
                     match rx.try_recv() {
-                        Ok(event) => buffer.push(event),
+                        Ok(event) => {
+                            buffer.push(event);
+                            #[cfg(test)]
+                            {
+                                let hook = after_flush_dequeue_hook
+                                    .lock()
+                                    .expect("after_flush_dequeue_hook lock")
+                                    .clone();
+                                if let Some(hook) = hook {
+                                    hook();
+                                }
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
@@ -1390,6 +1435,18 @@ mod tests {
         let meter = Arc::new(
             UsageMeter::new(sink.clone(), metrics, 4, 8, Duration::from_secs(60)).unwrap(),
         );
+        let replenish_count = Arc::new(AtomicUsize::new(0));
+        let hook_meter = meter.clone();
+        let hook_replenishes = replenish_count.clone();
+        // Deterministically replenish rx inside flush's dequeue loop so an unbounded drain
+        // would pull > queue_capacity items (8), stall on call #4, and fail.
+        meter.set_after_flush_dequeue_hook(Some(Arc::new(move || {
+            let n = hook_replenishes.load(Ordering::SeqCst);
+            if n < 24 {
+                hook_replenishes.fetch_add(1, Ordering::SeqCst);
+                hook_meter.record(synthetic_event("t-load", &format!("replenish-{n}")));
+            }
+        })));
         let barrier = Arc::new(Barrier::new(2));
         let producer_queued = Arc::new(Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1457,19 +1514,26 @@ mod tests {
                     + live.ambiguous_sink_events
         );
 
-        // Release batch 1 while call #4 remains gated: flush() must finish after at most
-        // batch_size + queue_capacity (4 + 8 = 12) delivered events even while the producer runs.
+        // Release batch 1 while call #4 remains gated: flush() must pop exactly queue_capacity (8)
+        // queued events despite synchronous replenishment on each dequeue, finishing with <= 12
+        // delivered events while the concurrent producer is still running.
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), &mut flush_fut)
             .await
             .expect("flush must drain boundedly even under continuous producer load")
             .unwrap();
         let delivered_at_flush = sink.delivered_len();
-        assert!(
-            delivered_at_flush <= 12,
-            "explicit flush must drain at most batch_size + queue_capacity (12), delivered {delivered_at_flush}"
+        assert_eq!(
+            replenish_count.load(Ordering::SeqCst),
+            8,
+            "explicit flush must pop at most queue_capacity (8) events under synchronous replenishment"
+        );
+        assert_eq!(
+            delivered_at_flush, 12,
+            "explicit flush must deliver exactly batch_size + queue_capacity (4 + 8 = 12), delivered {delivered_at_flush}"
         );
 
+        meter.set_after_flush_dequeue_hook(None);
         stop.store(true, Ordering::Release);
         sink.disarm_post_flush_gate();
         tokio::time::timeout(TEST_TIMEOUT, producer)
