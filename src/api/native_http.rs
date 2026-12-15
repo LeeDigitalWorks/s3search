@@ -2135,6 +2135,12 @@ struct NativeQueryWorkloadPeek {
     facets_non_empty: bool,
     #[serde(default)]
     text_query: Option<serde::de::IgnoredAny>,
+    // Retained strictly to preserve Serde duplicate-key rejection on `vector`/`query_vector`
+    // before full request deserialization runs.
+    #[serde(default, rename = "query_vector")]
+    _query_vector: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "vector")]
+    _vector: Option<serde::de::IgnoredAny>,
 }
 
 fn deserialize_query_batch_units<'de, D: Deserializer<'de>>(
@@ -4746,6 +4752,9 @@ mod tests {
             encode_binary_query_body(br#"{"top_k":10,"facets":["tag"]}"#, &[1.0, 2.0]).unwrap();
         let s3qb_empty_facets =
             encode_binary_query_body(br#"{"top_k":10,"facets":[]}"#, &[1.0, 2.0]).unwrap();
+        let s3qb_dups =
+            encode_binary_query_body(br#"{"mode":"hybrid","vector":[1],"vector":[2]}"#, &[1.0])
+                .unwrap();
         let s3qb_bad_magic = build_binary_query_frame_raw(b"NOPE\x01", 2, 1, b"{}\0\0\0\0");
         let s3qb_truncated = build_binary_query_frame_raw(BINARY_QUERY_MAGIC, 100, 1, b"{}");
 
@@ -5194,6 +5203,38 @@ mod tests {
                 body: &ids_300,
                 expected_class: AdmissionWorkloadClass::Mutation { batch_len: 300 },
                 expected_units: 16,
+            },
+            Case {
+                name: "query_duplicate_vector_falls_back_to_vector_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"mode":"hybrid","vector":[1.0],"vector":[2.0]}"#,
+                expected_class: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_duplicate_query_vector_falls_back_to_vector_query",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"filter":{"k":"v"},"query_vector":[1.0],"query_vector":[2.0]}"#,
+                expected_class: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_s3qb_duplicate_vector_meta_falls_back",
+                route: NativeRoute::QueryNamespace(ns.clone()),
+                content_type: Some("application/vnd.s3search.query+bin"),
+                body: &s3qb_dups,
+                expected_class: AdmissionWorkloadClass::VectorQuery,
+                expected_units: 1,
+            },
+            Case {
+                name: "query_batch_duplicate_vector_falls_back_to_one",
+                route: NativeRoute::QueryBatchNamespace(ns.clone()),
+                content_type: Some("application/json"),
+                body: br#"{"queries":[{"mode":"hybrid","vector":[1],"vector":[2]}]}"#,
+                expected_class: AdmissionWorkloadClass::BatchQuery(1),
+                expected_units: 1,
             },
             // Admin routes
             Case {
