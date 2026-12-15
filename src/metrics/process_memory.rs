@@ -3,6 +3,9 @@ use std::sync::Arc;
 #[cfg(any(target_os = "linux", test))]
 const MAX_PROC_OR_CGROUP_READ_BYTES: u64 = 65_536;
 
+#[cfg(any(target_os = "linux", test))]
+const MAX_PROC_MOUNTINFO_READ_BYTES: u64 = 512 * 1024;
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1_u64 << 60;
 
@@ -126,15 +129,24 @@ pub(super) fn parse_cgroup_memory_stat(text: &str) -> (u64, u64, u64) {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn read_bounded_utf8(path: &std::path::Path) -> Option<String> {
+fn read_bounded_utf8_with_limit(path: &std::path::Path, max_bytes: u64) -> Option<String> {
     use std::io::Read;
 
     let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
-    file.take(MAX_PROC_OR_CGROUP_READ_BYTES)
+    file.take(max_bytes.saturating_add(1))
         .read_to_string(&mut text)
         .ok()?;
+    if text.len() as u64 > max_bytes {
+        // Fail closed rather than parsing a silently truncated proc/cgroup line.
+        return None;
+    }
     Some(text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_bounded_utf8(path: &std::path::Path) -> Option<String> {
+    read_bounded_utf8_with_limit(path, MAX_PROC_OR_CGROUP_READ_BYTES)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -180,28 +192,161 @@ fn path_exists_via_metadata(path: &std::path::Path) -> std::io::Result<bool> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_cgroup_dir_with<F, P>(
+fn unescape_mountinfo_field(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('\\') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(b' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push(b'\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push(b'\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push(b'\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| raw.to_owned()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct CgroupMountSpec<'a> {
+    base_root: &'a std::path::Path,
+    canonical_mount_point: &'a str,
+    probe_files: &'a [&'a str],
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_cgroup_mount_root<M>(
+    proc_mountinfo: &str,
     base_root: &std::path::Path,
+    canonical_mount_point: &str,
+    matches_mount_fs: M,
+) -> Option<String>
+where
+    M: Fn(&str, &str) -> bool,
+{
+    let mut exact_match: Option<String> = None;
+    let mut canonical_match: Option<String> = None;
+
+    for line in proc_mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut pre_fields = pre.split_whitespace();
+        let (
+            Some(_mount_id),
+            Some(_parent_id),
+            Some(_maj_min),
+            Some(raw_mount_root),
+            Some(raw_mount_point),
+        ) = (
+            pre_fields.next(),
+            pre_fields.next(),
+            pre_fields.next(),
+            pre_fields.next(),
+            pre_fields.next(),
+        )
+        else {
+            continue;
+        };
+
+        let mut post_fields = post.split_whitespace();
+        let (Some(fs_type), Some(_mount_source)) = (post_fields.next(), post_fields.next()) else {
+            continue;
+        };
+        let super_opts = post_fields.next().unwrap_or("");
+        if !matches_mount_fs(fs_type, super_opts) {
+            continue;
+        }
+
+        let mount_point = unescape_mountinfo_field(raw_mount_point);
+        if std::path::Path::new(mount_point.as_ref()) == base_root {
+            exact_match = Some(unescape_mountinfo_field(raw_mount_root).into_owned());
+        } else if mount_point.as_ref() == canonical_mount_point {
+            canonical_match = Some(unescape_mountinfo_field(raw_mount_root).into_owned());
+        }
+    }
+
+    exact_match.or(canonical_match)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_cgroup_rel_path<'a>(
+    proc_rel: CgroupRelPath<'a>,
+    mount_root: CgroupRelPath<'_>,
+) -> Option<CgroupRelPath<'a>> {
+    match (mount_root, proc_rel) {
+        (CgroupRelPath::Root, _) => Some(proc_rel),
+        (CgroupRelPath::Nested(_), CgroupRelPath::Root) => None,
+        (CgroupRelPath::Nested(mount_path), CgroupRelPath::Nested(proc_path)) => {
+            let remainder = proc_path.strip_prefix(mount_path).ok()?;
+            if remainder.as_os_str().is_empty() {
+                Some(CgroupRelPath::Root)
+            } else {
+                Some(CgroupRelPath::Nested(remainder))
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_cgroup_dir_with<F, M, P>(
+    spec: &CgroupMountSpec<'_>,
     proc_cgroup: Option<&str>,
-    probe_files: &[&str],
+    proc_mountinfo: Option<&str>,
     matches_entry: F,
+    matches_mount_fs: M,
     path_exists: P,
 ) -> Option<std::path::PathBuf>
 where
     F: Fn(&str, &str) -> bool,
+    M: Fn(&str, &str) -> bool,
     P: Fn(&std::path::Path) -> std::io::Result<bool>,
 {
-    // Without a readable `/proc/self/cgroup`, process membership cannot be established;
-    // fail closed rather than attributing root cgroup values.
-    let text = proc_cgroup?;
+    // Without readable `/proc/self/cgroup` and `/proc/self/mountinfo`, process
+    // membership and mount root cannot be established; fail closed rather than
+    // attributing parent or host root cgroup values.
+    let cgroup_text = proc_cgroup?;
+    let mountinfo_text = proc_mountinfo?;
+
+    let mount_root_raw = resolve_cgroup_mount_root(
+        mountinfo_text,
+        spec.base_root,
+        spec.canonical_mount_point,
+        matches_mount_fs,
+    )?;
+    let mount_root = parse_cgroup_rel_path(&mount_root_raw)?;
 
     let has_probe_files = |dir: &std::path::Path| -> bool {
-        probe_files
+        spec.probe_files
             .iter()
             .any(|file| matches!(path_exists(&dir.join(file)), Ok(true)))
     };
 
-    for line in text.lines() {
+    for line in cgroup_text.lines() {
         let mut parts = line.splitn(3, ':');
         let (Some(id), Some(controllers), Some(raw_rel)) =
             (parts.next(), parts.next(), parts.next())
@@ -211,26 +356,16 @@ where
         if !matches_entry(id.trim(), controllers.trim()) {
             continue;
         }
-        return match parse_cgroup_rel_path(raw_rel) {
-            None => None,
-            Some(CgroupRelPath::Root) => {
-                has_probe_files(base_root).then(|| base_root.to_path_buf())
+        let proc_rel = parse_cgroup_rel_path(raw_rel)?;
+        return match effective_cgroup_rel_path(proc_rel, mount_root)? {
+            CgroupRelPath::Root => {
+                has_probe_files(spec.base_root).then(|| spec.base_root.to_path_buf())
             }
-            Some(CgroupRelPath::Nested(rel)) => {
-                let candidate = base_root.join(rel);
+            CgroupRelPath::Nested(rel) => {
+                let candidate = spec.base_root.join(rel);
                 match path_exists(&candidate) {
                     Ok(true) => has_probe_files(&candidate).then_some(candidate),
-                    Ok(false) => {
-                        // Mount-namespaced container where `<base_root><rel>` is absent
-                        // (`ErrorKind::NotFound`) and the container's cgroup is mounted
-                        // directly at `<base_root>`.
-                        has_probe_files(base_root).then(|| base_root.to_path_buf())
-                    }
-                    Err(_) => {
-                        // PermissionDenied / I/O error probing `candidate`: fail closed and
-                        // never fall back to ancestor `base_root`.
-                        None
-                    }
+                    Ok(false) | Err(_) => None,
                 }
             }
         };
@@ -239,20 +374,23 @@ where
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_cgroup_dir<F>(
-    base_root: &std::path::Path,
+fn resolve_cgroup_dir<F, M>(
+    spec: &CgroupMountSpec<'_>,
     proc_cgroup: Option<&str>,
-    probe_files: &[&str],
+    proc_mountinfo: Option<&str>,
     matches_entry: F,
+    matches_mount_fs: M,
 ) -> Option<std::path::PathBuf>
 where
     F: Fn(&str, &str) -> bool,
+    M: Fn(&str, &str) -> bool,
 {
     resolve_cgroup_dir_with(
-        base_root,
+        spec,
         proc_cgroup,
-        probe_files,
+        proc_mountinfo,
         matches_entry,
+        matches_mount_fs,
         path_exists_via_metadata,
     )
 }
@@ -261,12 +399,19 @@ where
 fn resolve_cgroup_v2_dir(
     cgroup_root: &std::path::Path,
     proc_cgroup: Option<&str>,
+    proc_mountinfo: Option<&str>,
 ) -> Option<std::path::PathBuf> {
+    let spec = CgroupMountSpec {
+        base_root: cgroup_root,
+        canonical_mount_point: "/sys/fs/cgroup",
+        probe_files: &["memory.current", "memory.max"],
+    };
     resolve_cgroup_dir(
-        cgroup_root,
+        &spec,
         proc_cgroup,
-        &["memory.current", "memory.max"],
+        proc_mountinfo,
         |id, controllers| id == "0" && controllers.is_empty(),
+        |fs_type, _super_opts| fs_type == "cgroup2",
     )
 }
 
@@ -274,13 +419,22 @@ fn resolve_cgroup_v2_dir(
 fn resolve_cgroup_v1_memory_dir(
     cgroup_root: &std::path::Path,
     proc_cgroup: Option<&str>,
+    proc_mountinfo: Option<&str>,
 ) -> Option<std::path::PathBuf> {
     let v1_root = cgroup_root.join("memory");
+    let spec = CgroupMountSpec {
+        base_root: &v1_root,
+        canonical_mount_point: "/sys/fs/cgroup/memory",
+        probe_files: &["memory.usage_in_bytes", "memory.limit_in_bytes"],
+    };
     resolve_cgroup_dir(
-        &v1_root,
+        &spec,
         proc_cgroup,
-        &["memory.usage_in_bytes", "memory.limit_in_bytes"],
+        proc_mountinfo,
         |id, controllers| id != "0" && controllers.split(',').any(|c| c == "memory"),
+        |fs_type, super_opts| {
+            fs_type == "cgroup" && super_opts.split(',').any(|opt| opt == "memory")
+        },
     )
 }
 
@@ -325,9 +479,21 @@ pub(super) fn sample_os_process_memory_from(
         .unwrap_or((0, 0, 0));
 
     let proc_cgroup = read_bounded_utf8(&proc_root.join("self/cgroup"));
-    let v2_dir = resolve_cgroup_v2_dir(cgroup_root, proc_cgroup.as_deref());
+    let proc_mountinfo = read_bounded_utf8_with_limit(
+        &proc_root.join("self/mountinfo"),
+        MAX_PROC_MOUNTINFO_READ_BYTES,
+    );
+    let v2_dir = resolve_cgroup_v2_dir(
+        cgroup_root,
+        proc_cgroup.as_deref(),
+        proc_mountinfo.as_deref(),
+    );
     let v1_dir = if v2_dir.is_none() {
-        resolve_cgroup_v1_memory_dir(cgroup_root, proc_cgroup.as_deref())
+        resolve_cgroup_v1_memory_dir(
+            cgroup_root,
+            proc_cgroup.as_deref(),
+            proc_mountinfo.as_deref(),
+        )
     } else {
         None
     };
@@ -532,6 +698,18 @@ inactive_file 102400
         std::fs::write(path, contents).unwrap();
     }
 
+    fn cgroup_v2_mountinfo(mount_root: &str) -> String {
+        format!(
+            "29 22 0:26 {mount_root} /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:7 - cgroup2 cgroup2 rw\n"
+        )
+    }
+
+    fn cgroup_v1_memory_mountinfo(mount_root: &str) -> String {
+        format!(
+            "31 24 0:27 {mount_root} /sys/fs/cgroup/memory rw,nosuid,nodev,noexec,relatime shared:14 - cgroup cgroup rw,memory\n"
+        )
+    }
+
     #[test]
     fn nested_host_cgroup_v2_wins_over_populated_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -543,6 +721,7 @@ inactive_file 102400
             "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
         );
         write_test_file(&proc_root.join("self/cgroup"), "0::/kubepods/pod1\n");
+        write_test_file(&proc_root.join("self/mountinfo"), &cgroup_v2_mountinfo("/"));
 
         // Root cgroup files also exist with larger host-wide numbers.
         write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
@@ -576,12 +755,18 @@ inactive_file 102400
 
     #[test]
     fn namespaced_container_cgroup_v2_falls_back_to_root() {
-        for proc_cgroup_line in ["0::/kubepods/pod1\n", "0::/\n"] {
+        for (proc_cgroup_line, mount_root) in
+            [("0::/kubepods/pod1\n", "/kubepods/pod1"), ("0::/\n", "/")]
+        {
             let dir = tempfile::tempdir().unwrap();
             let proc_root = dir.path().join("proc");
             let cgroup_root = dir.path().join("sys/fs/cgroup");
 
             write_test_file(&proc_root.join("self/cgroup"), proc_cgroup_line);
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo(mount_root),
+            );
             write_test_file(&cgroup_root.join("memory.current"), "512000000\n");
             write_test_file(&cgroup_root.join("memory.max"), "2147483648\n");
             write_test_file(
@@ -612,6 +797,10 @@ inactive_file 102400
             let cgroup_root = dir.path().join("sys/fs/cgroup");
 
             write_test_file(&proc_root.join("self/cgroup"), proc_cgroup_content);
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v1_memory_mountinfo("/"),
+            );
             // Populate root v1 memory dir as well to verify nested wins.
             let v1_root = cgroup_root.join("memory");
             write_test_file(&v1_root.join("memory.usage_in_bytes"), "9999999999\n");
@@ -646,6 +835,7 @@ inactive_file 102400
             let cgroup_root = dir.path().join("sys/fs/cgroup");
 
             write_test_file(&proc_root.join("self/cgroup"), "0::/kubepods/pod1\n");
+            write_test_file(&proc_root.join("self/mountinfo"), &cgroup_v2_mountinfo("/"));
             let nested = cgroup_root.join("kubepods/pod1");
             write_test_file(&nested.join("memory.max"), &format!("{four_gib}\n"));
             if let Some(contents) = current_contents {
@@ -693,6 +883,14 @@ inactive_file 102400
             );
 
             write_test_file(&proc_root.join("self/cgroup"), bad_cgroup);
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &format!(
+                    "{}{}",
+                    cgroup_v2_mountinfo("/"),
+                    cgroup_v1_memory_mountinfo("/")
+                ),
+            );
 
             let sample = sample_os_process_memory_from(&proc_root, &cgroup_root);
             assert!(
@@ -727,14 +925,28 @@ inactive_file 102400
             sample_os_process_memory_from(&proc_root, &cgroup_root),
             None
         );
-        assert_eq!(resolve_cgroup_v2_dir(&cgroup_root, None), None);
-        assert_eq!(resolve_cgroup_v1_memory_dir(&cgroup_root, None), None);
+        let v2_mountinfo = cgroup_v2_mountinfo("/");
+        let v1_mountinfo = cgroup_v1_memory_mountinfo("/");
+        assert_eq!(resolve_cgroup_v2_dir(&cgroup_root, None, None), None);
+        assert_eq!(
+            resolve_cgroup_v2_dir(&cgroup_root, None, Some(&v2_mountinfo)),
+            None
+        );
+        assert_eq!(resolve_cgroup_v1_memory_dir(&cgroup_root, None, None), None);
+        assert_eq!(
+            resolve_cgroup_v1_memory_dir(&cgroup_root, None, Some(&v1_mountinfo)),
+            None
+        );
 
-        // With `proc_root/self/status` present but `self/cgroup` omitted, RSS is sampled
-        // while cgroup fields stay unknown/zero instead of reading root cgroup values.
+        // With `proc_root/self/status` and `self/mountinfo` present but `self/cgroup` omitted,
+        // RSS is sampled while cgroup fields stay unknown/zero instead of reading root cgroup values.
         write_test_file(
             &proc_root.join("self/status"),
             "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+        );
+        write_test_file(
+            &proc_root.join("self/mountinfo"),
+            &format!("{v2_mountinfo}{v1_mountinfo}"),
         );
         let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
             .expect("proc status should produce sample without cgroup metrics");
@@ -752,16 +964,25 @@ inactive_file 102400
     fn resolve_cgroup_dir_fails_closed_on_non_not_found_errors_without_root_fallback() {
         let base_root = std::path::Path::new("/sys/fs/cgroup");
         let candidate = base_root.join("kubepods/pod1");
+        let spec = CgroupMountSpec {
+            base_root,
+            canonical_mount_point: "/sys/fs/cgroup",
+            probe_files: &["memory.current", "memory.max"],
+        };
+        let root_mountinfo = cgroup_v2_mountinfo("/");
+        let matches_v2_entry = |id: &str, controllers: &str| id == "0" && controllers.is_empty();
+        let matches_v2_fs = |fs_type: &str, _super_opts: &str| fs_type == "cgroup2";
 
         for err_kind in [
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::Other,
         ] {
             let resolved = resolve_cgroup_dir_with(
-                base_root,
+                &spec,
                 Some("0::/kubepods/pod1\n"),
-                &["memory.current", "memory.max"],
-                |id, controllers| id == "0" && controllers.is_empty(),
+                Some(&root_mountinfo),
+                matches_v2_entry,
+                matches_v2_fs,
                 |path| {
                     if path == candidate {
                         Err(std::io::Error::new(err_kind, "injected error"))
@@ -781,10 +1002,11 @@ inactive_file 102400
         // Reachable candidate without probe files (e.g. probe PermissionDenied or empty dir)
         // must also fail closed rather than falling back to populated `base_root`.
         let reachable_no_probes = resolve_cgroup_dir_with(
-            base_root,
+            &spec,
             Some("0::/kubepods/pod1\n"),
-            &["memory.current", "memory.max"],
-            |id, controllers| id == "0" && controllers.is_empty(),
+            Some(&root_mountinfo),
+            matches_v2_entry,
+            matches_v2_fs,
             |path| {
                 if path == candidate {
                     Ok(true)
@@ -802,12 +1024,14 @@ inactive_file 102400
         );
         assert_eq!(reachable_no_probes, None);
 
-        // Only `ErrorKind::NotFound` on `candidate` allows mount-namespaced fallback to `base_root`.
-        let not_found_fallback = resolve_cgroup_dir_with(
-            base_root,
+        // `ErrorKind::NotFound` (`Ok(false)`) on `candidate` when `mount_root == "/"` must also
+        // fail closed rather than blindly falling back to `base_root`.
+        let not_found_with_root_mount = resolve_cgroup_dir_with(
+            &spec,
             Some("0::/kubepods/pod1\n"),
-            &["memory.current", "memory.max"],
-            |id, controllers| id == "0" && controllers.is_empty(),
+            Some(&root_mountinfo),
+            matches_v2_entry,
+            matches_v2_fs,
             |path| {
                 if path == candidate {
                     Ok(false)
@@ -818,7 +1042,226 @@ inactive_file 102400
                 }
             },
         );
-        assert_eq!(not_found_fallback, Some(base_root.to_path_buf()));
+        assert_eq!(not_found_with_root_mount, None);
+
+        // Partial mount (`mount_root == "/kubepods"`) with missing leaf `pod1` must fail closed
+        // instead of falling back to parent `base_root`.
+        let partial_mountinfo = cgroup_v2_mountinfo("/kubepods");
+        let missing_partial_leaf = resolve_cgroup_dir_with(
+            &spec,
+            Some("0::/kubepods/pod1\n"),
+            Some(&partial_mountinfo),
+            matches_v2_entry,
+            matches_v2_fs,
+            |path| {
+                if path == base_root.join("pod1") {
+                    Ok(false)
+                } else if path.parent() == Some(base_root) {
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+        );
+        assert_eq!(missing_partial_leaf, None);
+
+        // Exact mount (`mount_root == "/kubepods/pod1"`) matches `base_root` itself.
+        let exact_mountinfo = cgroup_v2_mountinfo("/kubepods/pod1");
+        let exact_mount_resolved = resolve_cgroup_dir_with(
+            &spec,
+            Some("0::/kubepods/pod1\n"),
+            Some(&exact_mountinfo),
+            matches_v2_entry,
+            matches_v2_fs,
+            |path| Ok(path.parent() == Some(base_root)),
+        );
+        assert_eq!(exact_mount_resolved, Some(base_root.to_path_buf()));
+    }
+
+    #[test]
+    fn partially_mounted_cgroup_v2_resolves_leaf_over_populated_parent_mount_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+        write_test_file(
+            &proc_root.join("self/status"),
+            "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+        );
+        write_test_file(
+            &proc_root.join("self/cgroup"),
+            "0::/kubepods/pod1/container1\n",
+        );
+        write_test_file(
+            &proc_root.join("self/mountinfo"),
+            &cgroup_v2_mountinfo("/kubepods/pod1"),
+        );
+
+        // `<cgroup_root>` holds the parent pod cgroup `/kubepods/pod1` with larger pod numbers.
+        write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+        write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+        write_test_file(
+            &cgroup_root.join("memory.stat"),
+            "anon 8000000000\nfile 1000000000\ninactive_file 500000000\n",
+        );
+
+        // `<cgroup_root>/container1` is the process's actual leaf cgroup.
+        let leaf = cgroup_root.join("container1");
+        write_test_file(&leaf.join("memory.current"), "512000000\n");
+        write_test_file(&leaf.join("memory.max"), "2147483648\n");
+        write_test_file(
+            &leaf.join("memory.stat"),
+            "anon 400000000\nfile 112000000\ninactive_file 32000000\n",
+        );
+
+        let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+            .expect("partially mounted leaf cgroup should resolve");
+        assert_eq!(sample.rss_bytes, 2048 * 1024);
+        assert!(sample.cgroup_current_known);
+        assert_eq!(sample.cgroup_current_bytes, 512_000_000);
+        assert_eq!(sample.cgroup_limit_bytes, 2_147_483_648);
+        assert_eq!(sample.cgroup_anon_bytes, 400_000_000);
+        assert_eq!(sample.cgroup_file_bytes, 112_000_000);
+        assert_eq!(sample.cgroup_inactive_file_bytes, 32_000_000);
+        assert_eq!(sample.cgroup_headroom_bytes(), 1_635_483_648);
+    }
+
+    #[test]
+    fn partially_mounted_cgroup_v2_missing_leaf_or_mountinfo_fails_closed() {
+        // Case 1: `mount_root = /kubepods/pod1`, `cgroup = 0::/kubepods/pod1/container1`,
+        // `<cgroup_root>/container1` is missing while `<cgroup_root>` has pod metrics.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(
+                &proc_root.join("self/cgroup"),
+                "0::/kubepods/pod1/container1\n",
+            );
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo("/kubepods/pod1"),
+            );
+
+            write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status should still yield RSS sample");
+            assert_eq!(sample.rss_bytes, 2048 * 1024);
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 2: missing `self/mountinfo` on nested `/proc/self/cgroup` fails closed
+        // without blind `base_root` fallback.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(
+                &proc_root.join("self/cgroup"),
+                "0::/kubepods/pod1/container1\n",
+            );
+            write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status should still yield RSS sample");
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 3: component-boundary prefix mismatch (`/kubepods/pod1` vs `/kubepods/pod10/container1`)
+        // fails closed without reading `<cgroup_root>` or `<cgroup_root>/container1`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(
+                &proc_root.join("self/cgroup"),
+                "0::/kubepods/pod10/container1\n",
+            );
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo("/kubepods/pod1"),
+            );
+            write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+            write_test_file(
+                &cgroup_root.join("container1/memory.current"),
+                "512000000\n",
+            );
+            write_test_file(&cgroup_root.join("container1/memory.max"), "2147483648\n");
+
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status should still yield RSS sample");
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn mountinfo_unescapes_octal_paths_and_rejects_malformed_mount_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+        write_test_file(
+            &proc_root.join("self/cgroup"),
+            "0::/kubepods/my pod\\leaf/container1\n",
+        );
+        // Custom cgroup_root mount point with octal-escaped space and backslash in mount_root.
+        let mountinfo = format!(
+            "29 22 0:26 /kubepods/my\\040pod\\134leaf {} rw - cgroup2 cgroup2 rw\n",
+            cgroup_root.display()
+        );
+        write_test_file(&proc_root.join("self/mountinfo"), &mountinfo);
+        write_test_file(
+            &cgroup_root.join("container1/memory.current"),
+            "256000000\n",
+        );
+        write_test_file(&cgroup_root.join("container1/memory.max"), "1073741824\n");
+
+        let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+            .expect("octal-escaped mount_root matching cgroup_root should resolve");
+        assert!(sample.cgroup_current_known);
+        assert_eq!(sample.cgroup_current_bytes, 256_000_000);
+        assert_eq!(sample.cgroup_limit_bytes, 1_073_741_824);
+
+        // Malformed `mount_root` values must be rejected.
+        for bad_mount_root in ["/../etc", "relative/path", "/./kubepods", "/kubepods/../x"] {
+            assert_eq!(
+                resolve_cgroup_v2_dir(
+                    &cgroup_root,
+                    Some("0::/kubepods/pod1\n"),
+                    Some(&cgroup_v2_mountinfo(bad_mount_root)),
+                ),
+                None,
+                "expected malformed mount_root `{bad_mount_root}` to fail closed"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -838,6 +1281,7 @@ inactive_file 102400
         let cgroup_root = dir.path().join("sys/fs/cgroup");
 
         write_test_file(&proc_root.join("self/cgroup"), "0::/kubepods/pod1\n");
+        write_test_file(&proc_root.join("self/mountinfo"), &cgroup_v2_mountinfo("/"));
         write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
         write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
 
@@ -888,6 +1332,38 @@ inactive_file 102400
             assert_eq!(sample.cgroup_limit_bytes, 4_294_967_296);
             assert_eq!(sample.cgroup_headroom_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn oversized_mountinfo_fails_closed_instead_of_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let cgroup_root = dir.path().join("sys/fs/cgroup");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        let nested = cgroup_root.join("kubepods/pod1");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(proc_root.join("self/status"), "VmRSS:\t   1024 kB\n").unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "0::/kubepods/pod1\n").unwrap();
+        std::fs::write(nested.join("memory.current"), "100\n").unwrap();
+        std::fs::write(nested.join("memory.max"), "200\n").unwrap();
+
+        let line = "20 1 0:20 / /tmp rw - tmpfs tmpfs rw\n";
+        let repeats = (MAX_PROC_MOUNTINFO_READ_BYTES as usize / line.len()) + 8;
+        let mut oversized = String::with_capacity(repeats * line.len() + 64);
+        for _ in 0..repeats {
+            oversized.push_str(line);
+        }
+        oversized.push_str("30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+        std::fs::write(proc_root.join("self/mountinfo"), &oversized).unwrap();
+
+        let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+            .expect("status remains readable");
+        assert_eq!(sample.rss_bytes, 1024 * 1024);
+        assert!(!sample.cgroup_current_known);
+        assert_eq!(sample.cgroup_current_bytes, 0);
+        assert_eq!(sample.cgroup_limit_bytes, 0);
+        assert_eq!(sample.cgroup_headroom_bytes(), 0);
     }
 
     #[test]
