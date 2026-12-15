@@ -8430,3 +8430,917 @@ fn derived_filter_path_a_b_c_selectivity_benchmark() {
         }
     }
 }
+
+#[test]
+fn borrowed_key_refs_match_owned_hash_and_key_equivalent() {
+    use super::read_cache::{
+        CheckpointKeyRef, CheckpointPagePartsRef, KeyEquivalent, WalKeyRef, cache_key_hash,
+    };
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let base_index = IndexId {
+        tenant: "tenant-a".into(),
+        index: "idx-1".into(),
+    };
+    let base_schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 128,
+        metric: Metric::Cosine,
+    };
+    let base_manifest_obj = ObjectRef {
+        key: "checkpoints/1/manifest.json".into(),
+        sha256: "a".repeat(64),
+        bytes: 4096,
+    };
+    let base_manifest = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 7,
+        indexed_through: 512,
+        object: base_manifest_obj.clone(),
+    };
+    let base_page_obj = ObjectRef {
+        key: "checkpoints/1/pages/page-000.bin".into(),
+        sha256: "b".repeat(64),
+        bytes: 65536,
+    };
+    let base_wal = WalRef {
+        object: ObjectRef {
+            key: "wal/000001.bin".into(),
+            sha256: "c".repeat(64),
+            bytes: 1024,
+        },
+        token: CommitToken {
+            first_sequence: 513,
+            last_sequence: 520,
+        },
+        request_id: "req-513".into(),
+        digest: "d".repeat(64),
+        slot: Some(11),
+    };
+
+    // 1. CheckpointKeyRef <-> CheckpointKey
+    let owned_ckpt = CheckpointKey::new(
+        base_index.clone(),
+        base_schema.clone(),
+        base_manifest.clone(),
+    );
+    let ckpt_ref = CheckpointKeyRef {
+        index: &base_index,
+        schema: &base_schema,
+        manifest: &base_manifest,
+    };
+    assert_eq!(cache_key_hash(&owned_ckpt), cache_key_hash(&ckpt_ref));
+    assert!(ckpt_ref.equivalent(&owned_ckpt));
+    assert_eq!(
+        KeyEquivalent::tenant(&ckpt_ref),
+        KeyEquivalent::tenant(&owned_ckpt)
+    );
+
+    let ckpt_mismatches: [(&str, CheckpointKey); 11] = [
+        ("tenant", {
+            let mut k = owned_ckpt.clone();
+            k.index.tenant = "tenant-b".into();
+            k
+        }),
+        ("index", {
+            let mut k = owned_ckpt.clone();
+            k.index.index = "idx-2".into();
+            k
+        }),
+        ("schema.version", {
+            let mut k = owned_ckpt.clone();
+            k.schema.version += 1;
+            k
+        }),
+        ("schema.dimension", {
+            let mut k = owned_ckpt.clone();
+            k.schema.dimension += 1;
+            k
+        }),
+        ("schema.metric", {
+            let mut k = owned_ckpt.clone();
+            k.schema.metric = Metric::Euclidean;
+            k
+        }),
+        ("manifest.format_version", {
+            let mut k = owned_ckpt.clone();
+            k.manifest.format_version += 1;
+            k
+        }),
+        ("manifest.generation", {
+            let mut k = owned_ckpt.clone();
+            k.manifest.generation += 1;
+            k
+        }),
+        ("manifest.indexed_through", {
+            let mut k = owned_ckpt.clone();
+            k.manifest.indexed_through += 1;
+            k
+        }),
+        ("manifest.object.key", {
+            let mut k = owned_ckpt.clone();
+            k.manifest.object.key = "checkpoints/2/manifest.json".into();
+            k
+        }),
+        ("manifest.object.sha256", {
+            let mut k = owned_ckpt.clone();
+            k.manifest.object.sha256 = "f".repeat(64);
+            k
+        }),
+        ("manifest.object.bytes", {
+            let mut k = owned_ckpt.clone();
+            k.manifest.object.bytes += 1;
+            k
+        }),
+    ];
+    for (case, mutated) in &ckpt_mismatches {
+        assert!(
+            !ckpt_ref.equivalent(mutated),
+            "CheckpointKeyRef unexpectedly matched mismatch case '{case}'"
+        );
+    }
+
+    // 2. CheckpointPagePartsRef <-> CheckpointPageKey
+    let owned_page = CheckpointPageKey {
+        checkpoint: owned_ckpt.clone(),
+        object: base_page_obj.clone(),
+    };
+    let page_parts_ref = CheckpointPagePartsRef {
+        checkpoint: ckpt_ref,
+        object: &base_page_obj,
+    };
+    assert_eq!(cache_key_hash(&owned_page), cache_key_hash(&page_parts_ref));
+    assert!(page_parts_ref.equivalent(&owned_page));
+    assert_eq!(
+        KeyEquivalent::tenant(&page_parts_ref),
+        KeyEquivalent::tenant(&owned_page)
+    );
+
+    let page_mismatches: [(&str, CheckpointPageKey); 8] = [
+        (
+            "checkpoint.tenant",
+            CheckpointPageKey {
+                checkpoint: ckpt_mismatches[0].1.clone(),
+                object: base_page_obj.clone(),
+            },
+        ),
+        (
+            "checkpoint.index",
+            CheckpointPageKey {
+                checkpoint: ckpt_mismatches[1].1.clone(),
+                object: base_page_obj.clone(),
+            },
+        ),
+        (
+            "checkpoint.schema.metric",
+            CheckpointPageKey {
+                checkpoint: ckpt_mismatches[4].1.clone(),
+                object: base_page_obj.clone(),
+            },
+        ),
+        (
+            "checkpoint.manifest.generation",
+            CheckpointPageKey {
+                checkpoint: ckpt_mismatches[6].1.clone(),
+                object: base_page_obj.clone(),
+            },
+        ),
+        (
+            "checkpoint.manifest.object.sha256",
+            CheckpointPageKey {
+                checkpoint: ckpt_mismatches[9].1.clone(),
+                object: base_page_obj.clone(),
+            },
+        ),
+        ("object.key", {
+            let mut k = owned_page.clone();
+            k.object.key = "checkpoints/1/pages/page-001.bin".into();
+            k
+        }),
+        ("object.sha256", {
+            let mut k = owned_page.clone();
+            k.object.sha256 = "e".repeat(64);
+            k
+        }),
+        ("object.bytes", {
+            let mut k = owned_page.clone();
+            k.object.bytes += 1;
+            k
+        }),
+    ];
+    for (case, mutated) in &page_mismatches {
+        assert!(
+            !page_parts_ref.equivalent(mutated),
+            "CheckpointPagePartsRef unexpectedly matched mismatch case '{case}'"
+        );
+    }
+
+    // 3. WalKeyRef <-> WalKey
+    let owned_wal = WalKey {
+        index: base_index.clone(),
+        schema: base_schema.clone(),
+        reference: base_wal.clone(),
+    };
+    let wal_ref = WalKeyRef {
+        index: &base_index,
+        schema: &base_schema,
+        reference: &base_wal,
+    };
+    assert_eq!(cache_key_hash(&owned_wal), cache_key_hash(&wal_ref));
+    assert!(wal_ref.equivalent(&owned_wal));
+    assert_eq!(
+        KeyEquivalent::tenant(&wal_ref),
+        KeyEquivalent::tenant(&owned_wal)
+    );
+
+    let wal_mismatches: [(&str, WalKey); 14] = [
+        ("tenant", {
+            let mut k = owned_wal.clone();
+            k.index.tenant = "tenant-b".into();
+            k
+        }),
+        ("index", {
+            let mut k = owned_wal.clone();
+            k.index.index = "idx-2".into();
+            k
+        }),
+        ("schema.version", {
+            let mut k = owned_wal.clone();
+            k.schema.version += 1;
+            k
+        }),
+        ("schema.dimension", {
+            let mut k = owned_wal.clone();
+            k.schema.dimension += 1;
+            k
+        }),
+        ("schema.metric", {
+            let mut k = owned_wal.clone();
+            k.schema.metric = Metric::Euclidean;
+            k
+        }),
+        ("reference.object.key", {
+            let mut k = owned_wal.clone();
+            k.reference.object.key = "wal/000002.bin".into();
+            k
+        }),
+        ("reference.object.sha256", {
+            let mut k = owned_wal.clone();
+            k.reference.object.sha256 = "9".repeat(64);
+            k
+        }),
+        ("reference.object.bytes", {
+            let mut k = owned_wal.clone();
+            k.reference.object.bytes += 1;
+            k
+        }),
+        ("reference.token.first_sequence", {
+            let mut k = owned_wal.clone();
+            k.reference.token.first_sequence += 1;
+            k
+        }),
+        ("reference.token.last_sequence", {
+            let mut k = owned_wal.clone();
+            k.reference.token.last_sequence += 1;
+            k
+        }),
+        ("reference.request_id", {
+            let mut k = owned_wal.clone();
+            k.reference.request_id = "req-514".into();
+            k
+        }),
+        ("reference.digest", {
+            let mut k = owned_wal.clone();
+            k.reference.digest = "1".repeat(64);
+            k
+        }),
+        ("reference.slot.some_diff", {
+            let mut k = owned_wal.clone();
+            k.reference.slot = Some(12);
+            k
+        }),
+        ("reference.slot.none", {
+            let mut k = owned_wal.clone();
+            k.reference.slot = None;
+            k
+        }),
+    ];
+    for (case, mutated) in &wal_mismatches {
+        assert!(
+            !wal_ref.equivalent(mutated),
+            "WalKeyRef unexpectedly matched mismatch case '{case}'"
+        );
+    }
+}
+
+#[test]
+fn read_cache_borrowed_peek_methods_preserve_clock_and_eviction_order() {
+    use super::read_cache::{
+        CheckpointKeyRef, CheckpointPagePartsRef, READ_CACHE_STRIPES, cache_key_hash,
+    };
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let make_page_key = |tenant: &str, page_num: usize| -> CheckpointPageKey {
+        let index = IndexId {
+            tenant: tenant.into(),
+            index: "idx".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            },
+        };
+        CheckpointPageKey {
+            checkpoint: CheckpointKey::new(index, schema, manifest),
+            object: ObjectRef {
+                key: format!("page-{page_num}"),
+                sha256: format!("{page_num:016x}{:048x}", 0),
+                bytes: 128 + page_num as u64,
+            },
+        }
+    };
+
+    let stripe_of = |key: &CheckpointPageKey| -> usize {
+        (cache_key_hash(key) as usize) & (READ_CACHE_STRIPES - 1)
+    };
+    fn as_parts_ref(key: &CheckpointPageKey) -> CheckpointPagePartsRef<'_> {
+        CheckpointPagePartsRef {
+            checkpoint: CheckpointKeyRef {
+                index: &key.checkpoint.index,
+                schema: &key.checkpoint.schema,
+                manifest: &key.checkpoint.manifest,
+            },
+            object: &key.object,
+        }
+    }
+
+    // Pick 3 keys in the exact same stripe so CLOCK/LRU eviction competes deterministically.
+    let target_stripe = 0usize;
+    let same_stripe: Vec<CheckpointPageKey> = (0usize..)
+        .map(|n| make_page_key("tenant-a", n))
+        .filter(|k| stripe_of(k) == target_stripe)
+        .take(3)
+        .collect();
+    let k0 = &same_stripe[0];
+    let k1 = &same_stripe[1];
+    let k2 = &same_stripe[2];
+    let other_stripe_key = (0usize..)
+        .map(|n| make_page_key("tenant-b", n))
+        .find(|k| stripe_of(k) != target_stripe)
+        .unwrap();
+    let other_stripe = stripe_of(&other_stripe_key);
+
+    // Budget = 200 (fits two 100-byte entries) across 64 stripes.
+    let cache = ReadCache::<CheckpointPageKey, usize>::with_capacity(200, 64);
+
+    // Empty-stripe lock-free fast path: holding an exclusive write lock on an empty stripe
+    // must not block `peek_exists_ref`, `peek_with_ref`, or `peek_ref`.
+    {
+        assert!(cache.stripes[other_stripe].is_empty_hint());
+        let _write_guard = cache.stripes[other_stripe]
+            .try_write()
+            .expect("empty stripe write lock");
+        let empty_ref = as_parts_ref(&other_stripe_key);
+        assert!(!cache.peek_exists_ref(&empty_ref));
+        assert!(cache.peek_with_ref(&empty_ref, |v| *v).is_none());
+        assert!(cache.peek_ref(&empty_ref).is_none());
+    }
+
+    cache.remember(k0.clone(), 100, 100);
+    cache.remember(k1.clone(), 200, 100);
+
+    // Miss on populated stripe (k2 not inserted yet).
+    let k2_ref = as_parts_ref(k2);
+    assert!(!cache.peek_exists_ref(&k2_ref));
+    assert!(cache.peek_with_ref(&k2_ref, |v| *v).is_none());
+    assert!(cache.peek_ref(&k2_ref).is_none());
+
+    // Hit checks via both borrowed and owned peek wrappers.
+    let k0_ref = as_parts_ref(k0);
+    for _ in 0..5 {
+        assert!(cache.peek_exists_ref(&k0_ref));
+        assert_eq!(cache.peek_with_ref(&k0_ref, |v| *v + 1), Some(101));
+        assert_eq!(cache.peek_ref(&k0_ref).as_deref(), Some(&100));
+        assert!(cache.peek(k0));
+        assert_eq!(cache.peek_with(k0, |v| *v + 2), Some(102));
+        assert_eq!(cache.peek_clone(k0).as_deref(), Some(&100));
+    }
+
+    // Peeks must leave k0 cold (freq == 0) and as the oldest LRU candidate.
+    {
+        let stripe = cache.stripes[target_stripe].read();
+        let (f0, _) = stripe
+            .entries
+            .peek_hashed_with_freq(cache_key_hash(&k0_ref), &k0_ref)
+            .expect("k0 resident");
+        let (f1, _) = stripe
+            .entries
+            .peek_hashed_with_freq(cache_key_hash(k1), k1)
+            .expect("k1 resident");
+        assert_eq!(f0, 0, "peek must not increment CLOCK freq");
+        assert_eq!(f1, 0);
+        let (lru_freq, lru_entry) = stripe.entries.peek_lru_with_freq().unwrap();
+        assert_eq!(lru_freq, 0);
+        assert!(lru_entry.key() == k0);
+    }
+
+    // Inserting k2 when k0 and k1 are both cold evicts k0 (even though k0 was peeked 5x),
+    // confirming peeks neither increment freq nor move k0 in LRU order.
+    cache.remember(k2.clone(), 300, 100);
+    assert!(!cache.peek_exists_ref(&k0_ref));
+    assert!(cache.peek_exists_ref(&as_parts_ref(k1)));
+    assert!(cache.peek_exists_ref(&k2_ref));
+
+    // Also verify when k1 is warmed via get_ref (freq=1), peeking k2 does not promote k2:
+    // inserting k0 back evicts cold k2 rather than warm k1.
+    assert_eq!(cache.get_ref(&as_parts_ref(k1)).as_deref(), Some(&200));
+    for _ in 0..4 {
+        assert!(cache.peek_exists_ref(&k2_ref));
+        assert_eq!(cache.peek_with_ref(&k2_ref, |v| *v), Some(300));
+        assert_eq!(cache.peek_ref(&k2_ref).as_deref(), Some(&300));
+    }
+    cache.remember(k0.clone(), 101, 100);
+    assert!(cache.peek_exists_ref(&k0_ref));
+    assert!(cache.peek_exists_ref(&as_parts_ref(k1)));
+    assert!(!cache.peek_exists_ref(&k2_ref));
+}
+
+#[test]
+fn snapshot_cache_borrowed_residency_and_filter_empty_table_driven() {
+    use s3v_filter::Filter;
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let id_a = IndexId {
+        tenant: "tenant-a".into(),
+        index: "shared-index".into(),
+    };
+    let id_b = IndexId {
+        tenant: "tenant-b".into(),
+        index: "shared-index".into(),
+    };
+    let manifest_obj = ObjectRef {
+        key: "checkpoints/1/manifest".into(),
+        sha256: "a".repeat(64),
+        bytes: 128,
+    };
+    let manifest = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 100,
+        object: manifest_obj,
+    };
+    let page_hit = ObjectRef {
+        key: "pages/000".into(),
+        sha256: "b".repeat(64),
+        bytes: 256,
+    };
+    let page_miss = ObjectRef {
+        key: "pages/001".into(),
+        sha256: "c".repeat(64),
+        bytes: 256,
+    };
+    let wal_hit = wal_key(&id_a, &schema, 99);
+    let wal_miss = wal_key(&id_a, &schema, 100);
+    let wal_ahead = wal_key(&id_a, &schema, 101);
+
+    let cache = SnapshotCache::new(
+        8 * 1024 * 1024,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+    );
+    let ckpt_a = CheckpointKey::new(id_a.clone(), schema.clone(), manifest.clone());
+    cache.packed_manifests.remember(ckpt_a.clone(), None, 1024);
+    cache.packed_pages.remember(
+        CheckpointPageKey {
+            checkpoint: ckpt_a.clone(),
+            object: page_hit.clone(),
+        },
+        Records::new(),
+        1024,
+    );
+    let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+    let batch = WalBatch {
+        format_version: FORMAT_VERSION,
+        index: id_a.clone(),
+        schema_version: FORMAT_VERSION,
+        request_id: wal_hit.reference.request_id.clone(),
+        mutations: Vec::new(),
+    };
+    cache.wal.remember(
+        wal_hit.clone(),
+        budget.retain(batch, 64).expect("retain wal batch"),
+        1024,
+    );
+    cache.centroid_directories.remember(
+        ckpt_a,
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: vec![(false, Some([0; 4])), (false, Some([0; 4]))],
+            obj: page_hit.clone(),
+        }),
+        1024,
+    );
+
+    let base_snap = Snapshot {
+        wal_floor: 100,
+        schema: schema.clone(),
+        cursor: 100,
+        wal: Vec::new(),
+        manifest: Some(manifest),
+        slot_cut: None,
+    };
+
+    // 1. Table-driven packed_residency checks (note packed_manifests stores None -> false, Some -> true).
+    struct ResidencyCase<'a> {
+        name: &'a str,
+        index: &'a IndexId,
+        manifest_present: bool,
+        packed_manifest_is_some: Option<bool>,
+        wal_refs: Vec<WalRef>,
+        expected: (bool, Vec<bool>),
+    }
+    let ckpt_b = CheckpointKey::new(
+        id_b.clone(),
+        schema.clone(),
+        base_snap.manifest.clone().unwrap(),
+    );
+    let view_b: ProtectedView = Arc::new(TestSummaryView {
+        packed: true,
+        has_delta: Some(false),
+        pages: Vec::new(),
+        obj: page_hit.clone(),
+    });
+    cache.packed_manifests.remember(ckpt_b, Some(view_b), 1024);
+    // Replace tenant-a's None manifest with Some for hit test while keeping a separate miss case without manifest.
+    let residency_cases = [
+        ResidencyCase {
+            name: "tenant-a-none-manifest-mixed-wal",
+            index: &id_a,
+            manifest_present: true,
+            packed_manifest_is_some: Some(false),
+            wal_refs: vec![wal_hit.reference.clone(), wal_miss.reference.clone()],
+            expected: (false, vec![true, false]),
+        },
+        ResidencyCase {
+            name: "tenant-b-some-manifest-no-wal-leakage-from-a",
+            index: &id_b,
+            manifest_present: true,
+            packed_manifest_is_some: Some(true),
+            wal_refs: vec![wal_hit.reference.clone()],
+            expected: (true, vec![false]),
+        },
+        ResidencyCase {
+            name: "no-manifest-wal-only",
+            index: &id_a,
+            manifest_present: false,
+            packed_manifest_is_some: None,
+            wal_refs: vec![wal_hit.reference.clone()],
+            expected: (false, vec![true]),
+        },
+    ];
+    for case in residency_cases {
+        let _ = case.packed_manifest_is_some;
+        let mut snap = base_snap.clone();
+        if !case.manifest_present {
+            snap.manifest = None;
+        }
+        snap.wal = case.wal_refs;
+        assert_eq!(
+            cache.packed_residency(case.index, &snap),
+            case.expected,
+            "packed_residency case '{}'",
+            case.name
+        );
+    }
+
+    // 2. Table-driven packed_page_resident checks.
+    struct PageResidentCase<'a> {
+        name: &'a str,
+        index: &'a IndexId,
+        manifest_present: bool,
+        object: ObjectRef,
+        expected: bool,
+    }
+    let page_cases = [
+        PageResidentCase {
+            name: "tenant-a-hit",
+            index: &id_a,
+            manifest_present: true,
+            object: page_hit.clone(),
+            expected: true,
+        },
+        PageResidentCase {
+            name: "tenant-a-miss",
+            index: &id_a,
+            manifest_present: true,
+            object: page_miss,
+            expected: false,
+        },
+        PageResidentCase {
+            name: "tenant-a-bytes-mismatch",
+            index: &id_a,
+            manifest_present: true,
+            object: ObjectRef {
+                bytes: page_hit.bytes + 1,
+                ..page_hit.clone()
+            },
+            expected: false,
+        },
+        PageResidentCase {
+            name: "tenant-b-cross-tenant-isolation",
+            index: &id_b,
+            manifest_present: true,
+            object: page_hit.clone(),
+            expected: false,
+        },
+        PageResidentCase {
+            name: "no-manifest",
+            index: &id_a,
+            manifest_present: false,
+            object: page_hit,
+            expected: false,
+        },
+    ];
+    for case in page_cases {
+        let mut snap = base_snap.clone();
+        if !case.manifest_present {
+            snap.manifest = None;
+        }
+        assert_eq!(
+            cache.packed_page_resident(case.index, &snap, &case.object),
+            case.expected,
+            "packed_page_resident case '{}'",
+            case.name
+        );
+    }
+
+    // 3. Table-driven cached_shard_filter_definitely_empty_compiled checks.
+    let filter_eq = Filter::Eq {
+        field: "shard".into(),
+        value: serde_json::json!(0),
+    };
+    let compiled_eq = s3v_format::checkpoint::CompiledPageFilter::compile(&filter_eq);
+    let filter_true = Filter::And {
+        filters: Vec::new(),
+    };
+    let compiled_true = s3v_format::checkpoint::CompiledPageFilter::compile(&filter_true);
+    struct EmptyCompiledCase<'a> {
+        name: &'a str,
+        index: &'a IndexId,
+        manifest_present: bool,
+        cursor: u64,
+        wal: Vec<WalRef>,
+        filter: &'a Filter,
+        compiled: &'a s3v_format::checkpoint::CompiledPageFilter,
+        expected: bool,
+    }
+    let empty_cases = [
+        EmptyCompiledCase {
+            name: "tenant-a-cached-empty-hit",
+            index: &id_a,
+            manifest_present: true,
+            cursor: 100,
+            wal: Vec::new(),
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: true,
+        },
+        EmptyCompiledCase {
+            name: "tenant-a-pre-watermark-wal-still-empty",
+            index: &id_a,
+            manifest_present: true,
+            cursor: 100,
+            wal: vec![wal_miss.reference.clone()],
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: true,
+        },
+        EmptyCompiledCase {
+            name: "tenant-a-wal-ahead-not-excluded",
+            index: &id_a,
+            manifest_present: true,
+            cursor: 100,
+            wal: vec![wal_ahead.reference],
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: false,
+        },
+        EmptyCompiledCase {
+            name: "tenant-a-cursor-ahead-not-excluded",
+            index: &id_a,
+            manifest_present: true,
+            cursor: 101,
+            wal: Vec::new(),
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: false,
+        },
+        EmptyCompiledCase {
+            name: "tenant-a-always-true-filter",
+            index: &id_a,
+            manifest_present: true,
+            cursor: 100,
+            wal: Vec::new(),
+            filter: &filter_true,
+            compiled: &compiled_true,
+            expected: false,
+        },
+        EmptyCompiledCase {
+            name: "tenant-a-no-manifest",
+            index: &id_a,
+            manifest_present: false,
+            cursor: 100,
+            wal: Vec::new(),
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: false,
+        },
+        EmptyCompiledCase {
+            name: "tenant-b-cross-tenant-no-directory-leak",
+            index: &id_b,
+            manifest_present: true,
+            cursor: 100,
+            wal: Vec::new(),
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: false,
+        },
+    ];
+    for case in empty_cases {
+        let mut snap = base_snap.clone();
+        snap.cursor = case.cursor;
+        snap.wal = case.wal;
+        if !case.manifest_present {
+            snap.manifest = None;
+        }
+        assert_eq!(
+            cache.cached_shard_filter_definitely_empty_compiled(
+                case.index,
+                &snap,
+                case.compiled,
+                case.filter,
+            ),
+            case.expected,
+            "cached_shard_filter_definitely_empty_compiled case '{}'",
+            case.name
+        );
+    }
+}
+
+#[test]
+#[ignore = "Batch 9 Track 2 borrowed-peek vs owned-clone microbenchmark"]
+fn borrowed_peek_checkpoint_page_microbenchmark() {
+    use super::read_cache::{CheckpointKeyRef, CheckpointPagePartsRef};
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const SHARDS: usize = 1024;
+    const PAGES_PER_SHARD: usize = 256;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 128,
+        metric: Metric::Cosine,
+    };
+    let cache = ReadCache::<CheckpointPageKey, usize>::with_capacity(
+        SHARDS * PAGES_PER_SHARD * 64,
+        SHARDS * PAGES_PER_SHARD,
+    );
+
+    let shards: Vec<(CheckpointKey, Vec<ObjectRef>)> = (0..SHARDS)
+        .map(|s| {
+            let ckpt = CheckpointKey::new(
+                IndexId {
+                    tenant: format!("tenant-{:04}", s % 16),
+                    index: format!("shard-{s:04}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10_000,
+                    object: ObjectRef {
+                        key: format!("tenants/t/indexes/shard-{s:04}/checkpoints/1/manifest.json"),
+                        sha256: format!("{s:016x}{:048x}", 0),
+                        bytes: 4096,
+                    },
+                },
+            );
+            let pages: Vec<ObjectRef> = (0..PAGES_PER_SHARD)
+                .map(|p| ObjectRef {
+                    key: format!(
+                        "tenants/t/indexes/shard-{s:04}/checkpoints/1/pages/page-{p:04}.bin"
+                    ),
+                    sha256: format!("{:016x}{:048x}", s * PAGES_PER_SHARD + p, 0),
+                    bytes: 65_536,
+                })
+                .collect();
+            for (p, obj) in pages.iter().enumerate() {
+                // Populate half of pages so both hit and miss paths execute.
+                if p % 2 == 0 {
+                    cache.remember(
+                        CheckpointPageKey {
+                            checkpoint: ckpt.clone(),
+                            object: obj.clone(),
+                        },
+                        p,
+                        32,
+                    );
+                }
+            }
+            (ckpt, pages)
+        })
+        .collect();
+
+    let total_ops = (SHARDS * PAGES_PER_SHARD) as f64;
+
+    let start_owned = Instant::now();
+    let mut owned_hits = 0usize;
+    for (ckpt, pages) in &shards {
+        for obj in pages {
+            let owned = CheckpointPageKey {
+                checkpoint: ckpt.clone(),
+                object: obj.clone(),
+            };
+            if cache.peek(black_box(&owned)) {
+                owned_hits += 1;
+            }
+        }
+    }
+    let owned_elapsed = start_owned.elapsed();
+
+    let start_borrowed_page = Instant::now();
+    let mut borrowed_page_hits = 0usize;
+    for (ckpt, pages) in &shards {
+        for obj in pages {
+            let borrowed = CheckpointPageKeyRef {
+                checkpoint: ckpt,
+                object: obj,
+            };
+            if cache.peek_exists_ref(black_box(&borrowed)) {
+                borrowed_page_hits += 1;
+            }
+        }
+    }
+    let borrowed_page_elapsed = start_borrowed_page.elapsed();
+
+    let start_borrowed_parts = Instant::now();
+    let mut borrowed_parts_hits = 0usize;
+    for (ckpt, pages) in &shards {
+        let ckpt_ref = CheckpointKeyRef {
+            index: &ckpt.index,
+            schema: &ckpt.schema,
+            manifest: &ckpt.manifest,
+        };
+        for obj in pages {
+            let borrowed = CheckpointPagePartsRef {
+                checkpoint: ckpt_ref,
+                object: obj,
+            };
+            if cache.peek_exists_ref(black_box(&borrowed)) {
+                borrowed_parts_hits += 1;
+            }
+        }
+    }
+    let borrowed_parts_elapsed = start_borrowed_parts.elapsed();
+
+    assert_eq!(owned_hits, borrowed_page_hits);
+    assert_eq!(owned_hits, borrowed_parts_hits);
+    let owned_ns = owned_elapsed.as_nanos() as f64 / total_ops;
+    let borrowed_page_ns = borrowed_page_elapsed.as_nanos() as f64 / total_ops;
+    let borrowed_parts_ns = borrowed_parts_elapsed.as_nanos() as f64 / total_ops;
+    println!(
+        "\n=== Borrowed Peek Microbenchmark ({SHARDS} shards x {PAGES_PER_SHARD} pages = {} ops, hits={owned_hits}) ===",
+        SHARDS * PAGES_PER_SHARD
+    );
+    println!("owned clone + peek           : {owned_ns:.2} ns/op ({owned_elapsed:?})");
+    println!(
+        "CheckpointPageKeyRef peek    : {borrowed_page_ns:.2} ns/op ({borrowed_page_elapsed:?}, {:.2}x speedup)",
+        owned_ns / borrowed_page_ns
+    );
+    println!(
+        "CheckpointPagePartsRef peek  : {borrowed_parts_ns:.2} ns/op ({borrowed_parts_elapsed:?}, {:.2}x speedup)",
+        owned_ns / borrowed_parts_ns
+    );
+}

@@ -1,5 +1,5 @@
 use super::{
-    CheckpointKey, CheckpointPageKey, ProtectedCheckpointView, ProtectedView, SnapshotCache,
+    CheckpointKey, CheckpointPageKeyRef, ProtectedCheckpointView, ProtectedView, SnapshotCache,
     SnapshotReadRef,
 };
 use crate::{CentroidQuery, Result};
@@ -219,9 +219,9 @@ fn count_resident_all_packed_pages(
     (0..directory.page_count())
         .filter(|&ordinal| {
             let page = directory.page_identity(ordinal);
-            cache.packed_pages.peek(&CheckpointPageKey {
-                checkpoint: key.clone(),
-                object: page.object.clone(),
+            cache.packed_pages.peek_exists_ref(&CheckpointPageKeyRef {
+                checkpoint: key,
+                object: page.object,
             })
         })
         .count()
@@ -243,10 +243,10 @@ fn count_resident_ann_pages<'a>(
             clusters
                 .into_iter()
                 .flat_map(|cluster| &cluster.pages)
-                .filter(|object| {
-                    cache.centroid_pages.peek(&CheckpointPageKey {
-                        checkpoint: key.clone(),
-                        object: (*object).clone(),
+                .filter(|&object| {
+                    cache.centroid_pages.peek_exists_ref(&CheckpointPageKeyRef {
+                        checkpoint: key,
+                        object,
                     })
                 })
                 .count()
@@ -258,10 +258,10 @@ fn count_resident_ann_pages<'a>(
     clusters
         .into_iter()
         .flat_map(|cluster| &cluster.pages)
-        .filter(|object| {
-            target.peek(&CheckpointPageKey {
-                checkpoint: key.clone(),
-                object: (*object).clone(),
+        .filter(|&object| {
+            target.peek_exists_ref(&CheckpointPageKeyRef {
+                checkpoint: key,
+                object,
             })
         })
         .count()
@@ -501,9 +501,9 @@ pub async fn plan_filtered_query<'query>(
                             let page = directory.page_identity(ordinal);
                             page.summary?;
                             let hit = check_packed_cache
-                                && cache.packed_pages.peek(&CheckpointPageKey {
-                                    checkpoint: key.clone(),
-                                    object: page.object.clone(),
+                                && cache.packed_pages.peek_exists_ref(&CheckpointPageKeyRef {
+                                    checkpoint: &key,
+                                    object: page.object,
                                 });
                             Some((
                                 pages + 1,
@@ -540,9 +540,9 @@ pub async fn plan_filtered_query<'query>(
                 };
                 if may_match {
                     let hit = check_packed_cache
-                        && cache.packed_pages.peek(&CheckpointPageKey {
-                            checkpoint: key.clone(),
-                            object: page.object.clone(),
+                        && cache.packed_pages.peek_exists_ref(&CheckpointPageKeyRef {
+                            checkpoint: &key,
+                            object: page.object,
                         });
                     if let Some((pages, bytes, plaintext, resident)) = acc.as_mut() {
                         *pages += 1;
@@ -709,7 +709,7 @@ pub async fn plan_filtered_query<'query>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::SnapshotRead;
+    use super::super::{CheckpointPageKey, SnapshotRead};
     use super::*;
     use s3v_proto::ObjectRef;
     use std::sync::Arc;

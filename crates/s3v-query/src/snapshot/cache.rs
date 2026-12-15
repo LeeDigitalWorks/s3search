@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::CentroidScoringGate;
+use super::read_cache::{CheckpointKeyRef, CheckpointPagePartsRef, WalKeyRef};
 use super::{
     CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey,
     CheckpointPageKeyRef, CheckpointPointKey, CheckpointPointKeyRef, CoalescedLoads,
@@ -589,19 +590,23 @@ impl SnapshotCache {
     /// Report packed manifest and WAL residency without warming the cache.
     pub fn packed_residency(&self, index: &IndexId, snapshot: &Snapshot) -> (bool, Vec<bool>) {
         let checkpoint = snapshot.manifest.as_ref().is_some_and(|manifest| {
-            let key = CheckpointKey::new(index.clone(), snapshot.schema.clone(), manifest.clone());
+            let key = CheckpointKeyRef {
+                index,
+                schema: &snapshot.schema,
+                manifest,
+            };
             self.packed_manifests
-                .peek_with(&key, |manifest| manifest.is_some())
+                .peek_with_ref(&key, |manifest| manifest.is_some())
                 .unwrap_or(false)
         });
         let batches = snapshot
             .wal
             .iter()
             .map(|reference| {
-                self.wal.peek(&WalKey {
-                    index: index.clone(),
-                    schema: snapshot.schema.clone(),
-                    reference: reference.clone(),
+                self.wal.peek_exists_ref(&WalKeyRef {
+                    index,
+                    schema: &snapshot.schema,
+                    reference,
                 })
             })
             .collect();
@@ -618,15 +623,15 @@ impl SnapshotCache {
         let Some(manifest) = &snapshot.manifest else {
             return false;
         };
-        let key = CheckpointPageKey {
-            checkpoint: CheckpointKey::new(
-                index.clone(),
-                snapshot.schema.clone(),
-                manifest.clone(),
-            ),
-            object: object.clone(),
+        let key = CheckpointPagePartsRef {
+            checkpoint: CheckpointKeyRef {
+                index,
+                schema: &snapshot.schema,
+                manifest,
+            },
+            object,
         };
-        self.packed_pages.peek(&key)
+        self.packed_pages.peek_exists_ref(&key)
     }
 
     /// Return `true` without performing I/O when a cached packed checkpoint
@@ -653,8 +658,12 @@ impl SnapshotCache {
         {
             return false;
         }
-        let key = CheckpointKey::new(index.clone(), snapshot.schema.clone(), manifest.clone());
-        let Some(dir) = self.centroid_directories.peek_clone(&key) else {
+        let key = CheckpointKeyRef {
+            index,
+            schema: &snapshot.schema,
+            manifest,
+        };
+        let Some(dir) = self.centroid_directories.peek_ref(&key) else {
             return false;
         };
         dir.packed()

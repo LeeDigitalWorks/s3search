@@ -1116,6 +1116,37 @@ impl CheckpointKey {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CheckpointKeyRef<'a> {
+    pub(super) index: &'a IndexId,
+    pub(super) schema: &'a IndexSchema,
+    pub(super) manifest: &'a ManifestRef,
+}
+
+impl Hash for CheckpointKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.schema.hash(state);
+        self.manifest.format_version.hash(state);
+        self.manifest.generation.hash(state);
+        self.manifest.indexed_through.hash(state);
+        hash_object_ref_fast(&self.manifest.object, state);
+    }
+}
+
+impl KeyEquivalent<CheckpointKey> for CheckpointKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &CheckpointKey) -> bool {
+        self.index == &key.index && self.schema == &key.schema && self.manifest == &key.manifest
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        &self.index.tenant
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CheckpointPageKey {
     pub(super) checkpoint: CheckpointKey,
@@ -1163,6 +1194,32 @@ impl KeyEquivalent<CheckpointPageKey> for CheckpointPageKeyRef<'_> {
     #[inline]
     fn tenant(&self) -> &str {
         CacheScope::tenant(self.checkpoint)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CheckpointPagePartsRef<'a> {
+    pub(super) checkpoint: CheckpointKeyRef<'a>,
+    pub(super) object: &'a ObjectRef,
+}
+
+impl Hash for CheckpointPagePartsRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.checkpoint.hash(state);
+        hash_object_ref_fast(self.object, state);
+    }
+}
+
+impl KeyEquivalent<CheckpointPageKey> for CheckpointPagePartsRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &CheckpointPageKey) -> bool {
+        self.checkpoint.equivalent(&key.checkpoint) && self.object == &key.object
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        KeyEquivalent::tenant(&self.checkpoint)
     }
 }
 
@@ -1260,6 +1317,38 @@ impl WalKey {
             + self.reference.object.sha256.len()
             + self.reference.request_id.len()
             + self.reference.digest.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WalKeyRef<'a> {
+    pub(super) index: &'a IndexId,
+    pub(super) schema: &'a IndexSchema,
+    pub(super) reference: &'a WalRef,
+}
+
+impl Hash for WalKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.schema.hash(state);
+        hash_object_ref_fast(&self.reference.object, state);
+        self.reference.token.hash(state);
+        self.reference.request_id.hash(state);
+        self.reference.digest.hash(state);
+        self.reference.slot.hash(state);
+    }
+}
+
+impl KeyEquivalent<WalKey> for WalKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &WalKey) -> bool {
+        self.index == &key.index && self.schema == &key.schema && self.reference == &key.reference
+    }
+
+    #[inline]
+    fn tenant(&self) -> &str {
+        &self.index.tenant
     }
 }
 
@@ -3586,17 +3675,27 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn peek(&self, key: &K) -> bool {
-        let hash = cache_key_hash(key);
-        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        let stripe_slot = &self.stripes[idx];
-        if stripe_slot.is_empty_hint() {
-            return false;
-        }
-        stripe_slot.read().entries.peek_hashed(hash, key).is_some()
+        self.peek_exists_ref(key)
     }
 
+    /// Read-only cache residency check without modifying LRU frequency or access order.
+    pub(super) fn peek_exists_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> bool {
+        self.peek_with_ref(key, |_| ()).is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn peek_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.peek_with_ref(key, f)
+    }
+
+    /// Read-only cache inspection without modifying LRU frequency or access order.
+    pub(super) fn peek_with_ref<Q: KeyEquivalent<K> + ?Sized, R>(
+        &self,
+        key: &Q,
+        f: impl FnOnce(&V) -> R,
+    ) -> Option<R> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let stripe_slot = &self.stripes[idx];
@@ -3610,18 +3709,9 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             .map(|entry| f(entry.value.as_ref()))
     }
 
+    #[cfg(test)]
     pub(super) fn peek_clone(&self, key: &K) -> Option<Arc<V>> {
-        let hash = cache_key_hash(key);
-        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        let stripe_slot = &self.stripes[idx];
-        if stripe_slot.is_empty_hint() {
-            return None;
-        }
-        stripe_slot
-            .read()
-            .entries
-            .peek_hashed(hash, key)
-            .map(|entry| Arc::clone(&entry.value))
+        self.peek_ref(key)
     }
 
     pub(super) fn find_max_by<T, B: Ord>(
