@@ -26,11 +26,11 @@ pub use checkpoint::columnar_rerank::{
     f32_to_f16,
 };
 pub use sharding::{
-    DEFAULT_VIRTUAL_PARTITIONS, MAX_LOGICAL_SHARDS, MAX_VIRTUAL_PARTITIONS, PartitionMove,
-    RebalancePlan, ScaleLayoutEstimate, ScaleLayoutSpec, ShardRouting,
-    TENANT_CATALOG_RESOURCE_LIMIT, VirtualPartitionMap, bucket_index_for_index,
-    estimate_scale_layout, shard_for_key, shard_for_key_bytes, shard_for_key_with_routing,
-    shard_idempotency_token,
+    DEFAULT_VIRTUAL_PARTITIONS, EXRABITQ_CODE_HEADER_BYTES, MAX_LOGICAL_SHARDS,
+    MAX_VIRTUAL_PARTITIONS, PartitionMove, RABITQ_1BIT_CODE_HEADER_BYTES, RebalancePlan,
+    ScaleLayoutEstimate, ScaleLayoutSpec, ShardRouting, TENANT_CATALOG_RESOURCE_LIMIT,
+    VirtualPartitionMap, bucket_index_for_index, compact_vector_code_bytes, estimate_scale_layout,
+    shard_for_key, shard_for_key_bytes, shard_for_key_with_routing, shard_idempotency_token,
 };
 
 pub const MAX_DIMENSION: usize = 4096;

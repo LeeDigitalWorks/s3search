@@ -329,10 +329,232 @@ pub struct PartitionMove {
 }
 
 /// Target partition map and explicit partition moves produced by a rebalance planner.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RebalancePlan {
-    pub next_map: VirtualPartitionMap,
-    pub moves: Vec<PartitionMove>,
+    next_map: VirtualPartitionMap,
+    moves: Vec<PartitionMove>,
+}
+
+impl<'de> serde::Deserialize<'de> for RebalancePlan {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            NextMap,
+            Moves,
+            #[serde(other)]
+            Ignore,
+        }
+
+        struct BoundedMovesSeed;
+
+        impl<'de> serde::de::DeserializeSeed<'de> for BoundedMovesSeed {
+            type Value = Vec<PartitionMove>;
+
+            fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct MovesVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for MovesVisitor {
+                    type Value = Vec<PartitionMove>;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        write!(
+                            formatter,
+                            "a sequence of at most {MAX_VIRTUAL_PARTITIONS} partition moves"
+                        )
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        let capacity = seq
+                            .size_hint()
+                            .map_or(0, |hint| hint.min(MAX_VIRTUAL_PARTITIONS));
+                        let mut moves = Vec::with_capacity(capacity);
+                        while let Some(mv) = seq.next_element::<PartitionMove>()? {
+                            if moves.len() >= MAX_VIRTUAL_PARTITIONS {
+                                return Err(serde::de::Error::custom(format!(
+                                    "rebalance plan moves exceed maximum {MAX_VIRTUAL_PARTITIONS}"
+                                )));
+                            }
+                            moves.push(mv);
+                        }
+                        Ok(moves)
+                    }
+                }
+
+                deserializer.deserialize_seq(MovesVisitor)
+            }
+        }
+
+        struct RebalancePlanVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RebalancePlanVisitor {
+            type Value = RebalancePlan;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct RebalancePlan")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let next_map = seq
+                    .next_element::<VirtualPartitionMap>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let moves = seq
+                    .next_element_seed(BoundedMovesSeed)?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                RebalancePlan::from_parts(next_map, moves).map_err(serde::de::Error::custom)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut next_map = None;
+                let mut moves = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::NextMap => {
+                            if next_map.is_some() {
+                                return Err(serde::de::Error::duplicate_field("next_map"));
+                            }
+                            next_map = Some(map.next_value()?);
+                        }
+                        Field::Moves => {
+                            if moves.is_some() {
+                                return Err(serde::de::Error::duplicate_field("moves"));
+                            }
+                            moves = Some(map.next_value_seed(BoundedMovesSeed)?);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let next_map =
+                    next_map.ok_or_else(|| serde::de::Error::missing_field("next_map"))?;
+                let moves = moves.ok_or_else(|| serde::de::Error::missing_field("moves"))?;
+
+                RebalancePlan::from_parts(next_map, moves).map_err(serde::de::Error::custom)
+            }
+        }
+
+        const FIELDS: &[&str] = &["next_map", "moves"];
+        deserializer.deserialize_struct("RebalancePlan", FIELDS, RebalancePlanVisitor)
+    }
+}
+
+fn validate_rebalance_plan_parts(
+    next_map: &VirtualPartitionMap,
+    moves: &[PartitionMove],
+) -> Result<(), String> {
+    next_map.validate()?;
+    let vp_count = next_map.owners().len();
+    if moves.len() > vp_count {
+        return Err(format!(
+            "rebalance plan move count ({}) exceeds virtual partition count ({vp_count})",
+            moves.len()
+        ));
+    }
+
+    let mut seen = vec![false; vp_count];
+    for &mv in moves {
+        let vp = usize::from(mv.virtual_partition);
+        if vp >= vp_count {
+            return Err(format!(
+                "partition move virtual_partition {vp} out of range 0..{vp_count}"
+            ));
+        }
+        if seen[vp] {
+            return Err(format!(
+                "duplicate partition move for virtual_partition {vp}"
+            ));
+        }
+        seen[vp] = true;
+
+        if mv.from_shard == mv.to_shard {
+            return Err(format!(
+                "partition move for virtual_partition {vp} has identical from_shard and to_shard ({})",
+                mv.from_shard
+            ));
+        }
+        if usize::from(mv.from_shard) >= MAX_LOGICAL_SHARDS {
+            return Err(format!(
+                "partition move virtual_partition {vp} from_shard {} exceeds MAX_LOGICAL_SHARDS ({MAX_LOGICAL_SHARDS})",
+                mv.from_shard
+            ));
+        }
+        if usize::from(mv.to_shard) >= next_map.shard_count() {
+            return Err(format!(
+                "partition move virtual_partition {vp} to_shard {} exceeds next_map shard_count ({})",
+                mv.to_shard,
+                next_map.shard_count()
+            ));
+        }
+        if next_map.owners()[vp] != mv.to_shard {
+            return Err(format!(
+                "partition move virtual_partition {vp} to_shard {} disagrees with next_map owner {}",
+                mv.to_shard,
+                next_map.owners()[vp]
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl RebalancePlan {
+    /// Validates and constructs a [`RebalancePlan`] from its target map and move list.
+    pub fn from_parts(
+        next_map: VirtualPartitionMap,
+        moves: Vec<PartitionMove>,
+    ) -> Result<Self, String> {
+        validate_rebalance_plan_parts(&next_map, &moves)?;
+        Ok(Self { next_map, moves })
+    }
+
+    /// Returns the target virtual partition map after applying this rebalance plan.
+    pub fn next_map(&self) -> &VirtualPartitionMap {
+        &self.next_map
+    }
+
+    /// Returns the explicit virtual-partition ownership transitions in this plan.
+    pub fn moves(&self) -> &[PartitionMove] {
+        &self.moves
+    }
+
+    /// Validates internal invariants of `next_map` and `moves`.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_rebalance_plan_parts(&self.next_map, &self.moves)
+    }
+
+    /// Validates this plan and verifies that `moves` matches `source.diff(&self.next_map)`.
+    pub fn validate_against(&self, source: &VirtualPartitionMap) -> Result<(), String> {
+        self.validate()?;
+        let expected_moves = source.diff(&self.next_map)?;
+        if self.moves != expected_moves {
+            return Err(format!(
+                "rebalance plan moves do not match source-to-next diff (plan has {} move(s), diff has {} move(s))",
+                self.moves.len(),
+                expected_moves.len()
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn validate_virtual_partition_count(virtual_partitions: usize) -> Result<(), String> {
@@ -518,8 +740,8 @@ impl VirtualPartitionMap {
             });
         }
 
-        Ok(RebalancePlan {
-            next_map: VirtualPartitionMap {
+        RebalancePlan::from_parts(
+            VirtualPartitionMap {
                 map_version: next_version,
                 shard_count: target_shard_count,
                 pin_shard_count: self.pin_shard_count,
@@ -527,7 +749,7 @@ impl VirtualPartitionMap {
                 owners: next_owners,
             },
             moves,
-        })
+        )
     }
 
     /// Plans an expansion to `target_shard_count`, moving partitions only from existing shards
@@ -676,8 +898,8 @@ impl VirtualPartitionMap {
             });
         }
 
-        Ok(RebalancePlan {
-            next_map: VirtualPartitionMap {
+        RebalancePlan::from_parts(
+            VirtualPartitionMap {
                 map_version: next_version,
                 shard_count: new_shard_count,
                 pin_shard_count: self.pin_shard_count,
@@ -685,7 +907,7 @@ impl VirtualPartitionMap {
                 owners: next_owners,
             },
             moves,
-        })
+        )
     }
 
     /// Returns the sorted list of partition ownership changes from `self` to `next`.
@@ -761,7 +983,44 @@ pub struct ScaleLayoutEstimate {
     pub exceeds_tenant_catalog_budget: bool,
 }
 
+/// Fixed binary header size for 1-bit RaBitQ residual codes (`norm: f32` + `inner_corr: f32`).
+pub const RABITQ_1BIT_CODE_HEADER_BYTES: usize = 2 * size_of::<f32>();
+
+/// Fixed binary header size for 2-bit and 4-bit ExRaBitQ residual codes
+/// (`version: u8` + `bits: u8` + `reserved: u16` + `norm: f32` + `dot_scale: f32`).
+pub const EXRABITQ_CODE_HEADER_BYTES: usize = 12;
+
+/// Returns the exact serialized compact residual code byte length per vector used by
+/// `s3v-index` (`dim.next_power_of_two()` padded bit-planes plus the 8-byte 1-bit RaBitQ
+/// header or 12-byte 2/4-bit ExRaBitQ header).
+pub fn compact_vector_code_bytes(dimension: usize, code_bits: u8) -> Result<usize, String> {
+    if dimension == 0 {
+        return Err("dimension must be >= 1".into());
+    }
+    let header_bytes = match code_bits {
+        1 => RABITQ_1BIT_CODE_HEADER_BYTES,
+        2 | 4 => EXRABITQ_CODE_HEADER_BYTES,
+        _ => return Err("rabitq_bits must be 1, 2, or 4".into()),
+    };
+    let padded_dimension = dimension
+        .checked_next_power_of_two()
+        .ok_or_else(|| "padded_dimension overflow".to_string())?;
+    let plane_bytes = padded_dimension.div_ceil(8);
+    let payload_bytes = plane_bytes
+        .checked_mul(usize::from(code_bits))
+        .ok_or_else(|| "compact_code_bytes_per_vector overflow".to_string())?;
+    header_bytes
+        .checked_add(payload_bytes)
+        .ok_or_else(|| "compact_code_bytes_per_vector overflow".to_string())
+}
+
 /// Estimates per-shard and total corpus sizes alongside OSS shard and tenant catalog limits.
+///
+/// Compact candidate code footprints use the exact serialized per-vector code size from
+/// [`compact_vector_code_bytes`] (`dimension.next_power_of_two()` padded bit-planes plus the
+/// 8-byte 1-bit RaBitQ header or 12-byte 2/4-bit ExRaBitQ header, excluding page-level framing
+/// and key/identity overhead). Full-precision rerank footprints include
+/// `average_metadata_bytes_per_vector`.
 pub fn estimate_scale_layout(spec: &ScaleLayoutSpec) -> Result<ScaleLayoutEstimate, String> {
     if spec.total_vectors == 0 {
         return Err("total_vectors must be >= 1".into());
@@ -775,22 +1034,16 @@ pub fn estimate_scale_layout(spec: &ScaleLayoutSpec) -> Result<ScaleLayoutEstima
     if !matches!(spec.rerank_precision_bytes, 2 | 4) {
         return Err("rerank_precision_bytes must be 2 (F16) or 4 (F32)".into());
     }
-    if !matches!(spec.rabitq_bits, 1 | 2 | 4) {
-        return Err("rabitq_bits must be 1, 2, or 4".into());
-    }
-
+    let code_bits =
+        u8::try_from(spec.rabitq_bits).map_err(|_| "rabitq_bits must be 1, 2, or 4".to_string())?;
+    let compact_code_bytes_per_vector =
+        compact_vector_code_bytes(spec.dimension, code_bits)? as u128;
     let padded_dimension = spec
         .dimension
-        .div_ceil(64)
-        .checked_mul(64)
+        .checked_next_power_of_two()
         .ok_or_else(|| "padded_dimension overflow".to_string())?;
     let vectors_per_shard = spec.total_vectors.div_ceil(spec.shard_count as u64);
 
-    let compact_code_bytes_per_vector = (padded_dimension as u128)
-        .checked_mul(spec.rabitq_bits as u128)
-        .map(|bits| bits / 8)
-        .and_then(|bytes| bytes.checked_add(16))
-        .ok_or_else(|| "compact_code_bytes_per_vector overflow".to_string())?;
     let rerank_bytes_per_vector = (spec.dimension as u128)
         .checked_mul(spec.rerank_precision_bytes as u128)
         .and_then(|bytes| bytes.checked_add(spec.average_metadata_bytes_per_vector as u128))
@@ -1194,12 +1447,12 @@ mod tests {
             VirtualPartitionMap::uniform(512, DEFAULT_VIRTUAL_PARTITIONS, ShardRouting::KeyHash)
                 .unwrap();
         let plan = map_512.plan_expand(1024).unwrap();
-        plan.next_map.validate().unwrap();
-        assert_eq!(plan.next_map.map_version, 2);
-        assert_eq!(plan.next_map.shard_count, 1024);
+        plan.validate_against(&map_512).unwrap();
+        assert_eq!(plan.next_map().map_version(), 2);
+        assert_eq!(plan.next_map().shard_count(), 1024);
 
         let mut counts = vec![0usize; 1024];
-        for &owner in &plan.next_map.owners {
+        for &owner in plan.next_map().owners() {
             counts[usize::from(owner)] += 1;
         }
         let min_count = *counts.iter().min().unwrap();
@@ -1207,12 +1460,12 @@ mod tests {
         assert!(max_count - min_count <= 1);
         assert_eq!((min_count, max_count), (4, 4));
 
-        assert_eq!(plan.moves.len(), DEFAULT_VIRTUAL_PARTITIONS / 2);
-        for mv in &plan.moves {
+        assert_eq!(plan.moves().len(), DEFAULT_VIRTUAL_PARTITIONS / 2);
+        for mv in plan.moves() {
             assert!(usize::from(mv.from_shard) < 512);
             assert!((512..1024).contains(&usize::from(mv.to_shard)));
         }
-        assert_eq!(plan.moves, map_512.diff(&plan.next_map).unwrap());
+        assert_eq!(plan.moves(), map_512.diff(plan.next_map()).unwrap());
 
         let total_keys = 20_000usize;
         let mut modulo_moved = 0usize;
@@ -1224,7 +1477,7 @@ mod tests {
                 modulo_moved += 1;
             }
             let before = map_512.shard_for_key(&key);
-            let after = plan.next_map.shard_for_key(&key);
+            let after = plan.next_map().shard_for_key(&key);
             if before != after {
                 vpm_moved += 1;
                 if after < 512 {
@@ -1240,8 +1493,9 @@ mod tests {
 
         // Also check non-power-of-two target shard count (512 -> 768) balances within 1.
         let plan_768 = map_512.plan_expand(768).unwrap();
+        plan_768.validate_against(&map_512).unwrap();
         let mut counts_768 = vec![0usize; 768];
-        for &owner in &plan_768.next_map.owners {
+        for &owner in plan_768.next_map().owners() {
             counts_768[usize::from(owner)] += 1;
         }
         let min_768 = *counts_768.iter().min().unwrap();
@@ -1249,15 +1503,15 @@ mod tests {
         assert!(max_768 - min_768 <= 1);
         assert!(
             plan_768
-                .moves
+                .moves()
                 .iter()
                 .all(|mv| usize::from(mv.to_shard) >= 512)
         );
-        assert_eq!(plan_768.moves, map_512.diff(&plan_768.next_map).unwrap());
+        assert_eq!(plan_768.moves(), map_512.diff(plan_768.next_map()).unwrap());
 
         assert!(map_512.plan_expand(512).is_err());
         assert!(map_512.plan_expand(1025).is_err());
-        assert!(plan.next_map.diff(&map_512).is_err());
+        assert!(plan.next_map().diff(&map_512).is_err());
     }
 
     #[test]
@@ -1267,13 +1521,13 @@ mod tests {
                 .unwrap();
         let hot_shard = 17usize;
         let plan = map_512.plan_hot_shard_split(hot_shard, 513).unwrap();
-        plan.next_map.validate().unwrap();
-        assert_eq!(plan.next_map.map_version, 2);
-        assert_eq!(plan.next_map.shard_count, 513);
+        plan.validate_against(&map_512).unwrap();
+        assert_eq!(plan.next_map().map_version(), 2);
+        assert_eq!(plan.next_map().shard_count(), 513);
 
         // Initial uniform 4096 / 512 = 8 partitions per shard; hot shard splits 8 -> 4 + 4.
         let mut counts = vec![0usize; 513];
-        for &owner in &plan.next_map.owners {
+        for &owner in plan.next_map().owners() {
             counts[usize::from(owner)] += 1;
         }
         assert_eq!(counts[hot_shard], 4);
@@ -1284,12 +1538,12 @@ mod tests {
             }
         }
 
-        assert_eq!(plan.moves.len(), 4);
-        for mv in &plan.moves {
+        assert_eq!(plan.moves().len(), 4);
+        for mv in plan.moves() {
             assert_eq!(usize::from(mv.from_shard), hot_shard);
             assert_eq!(usize::from(mv.to_shard), 512);
         }
-        assert_eq!(plan.moves, map_512.diff(&plan.next_map).unwrap());
+        assert_eq!(plan.moves(), map_512.diff(plan.next_map()).unwrap());
 
         let total_keys = 100_000usize;
         let mut moved_from_hot = 0usize;
@@ -1297,7 +1551,7 @@ mod tests {
         for i in 0..total_keys {
             let key = format!("hot-split-key-{i:06}");
             let before = map_512.shard_for_key(&key);
-            let after = plan.next_map.shard_for_key(&key);
+            let after = plan.next_map().shard_for_key(&key);
             if before != after {
                 if before == hot_shard && after == 512 {
                     moved_from_hot += 1;
@@ -1336,9 +1590,9 @@ mod tests {
             VirtualPartitionMap::uniform(512, DEFAULT_VIRTUAL_PARTITIONS, ShardRouting::HashTag)
                 .unwrap();
         let split_plan = v1.plan_hot_shard_split(7, 513).unwrap();
-        let expand_plan = split_plan.next_map.plan_expand(1024).unwrap();
+        let expand_plan = split_plan.next_map().plan_expand(1024).unwrap();
 
-        for map in [&v1, &split_plan.next_map, &expand_plan.next_map] {
+        for map in [&v1, split_plan.next_map(), expand_plan.next_map()] {
             assert_eq!(map.shard_for_key("s0__doc"), 0);
             assert_eq!(map.shard_for_key("s7__doc"), 7);
             assert_eq!(map.shard_for_key("s511__doc"), 511);
@@ -1354,24 +1608,25 @@ mod tests {
 
         // pin_shard_count remains 512 across splits and expansions, so keys >= 512 continue
         // routing via virtual partitions instead of jumping outside diff()/moves.
-        assert_eq!(split_plan.next_map.pin_shard_count(), 512);
-        assert_eq!(expand_plan.next_map.pin_shard_count(), 512);
+        assert_eq!(split_plan.next_map().pin_shard_count(), 512);
+        assert_eq!(expand_plan.next_map().pin_shard_count(), 512);
         assert_eq!(
-            split_plan.next_map.shard_for_key("s512__doc"),
+            split_plan.next_map().shard_for_key("s512__doc"),
             v1.shard_for_key("s512__doc")
         );
         assert_eq!(
-            split_plan.next_map.shard_for_key("s512__doc"),
+            split_plan.next_map().shard_for_key("s512__doc"),
             usize::from(
-                split_plan.next_map.owners()
-                    [split_plan.next_map.virtual_partition_for_key("s512__doc")]
+                split_plan.next_map().owners()
+                    [split_plan.next_map().virtual_partition_for_key("s512__doc")]
             )
         );
         assert_eq!(
-            expand_plan.next_map.shard_for_key("s1023__doc"),
+            expand_plan.next_map().shard_for_key("s1023__doc"),
             usize::from(
-                expand_plan.next_map.owners()
-                    [expand_plan.next_map.virtual_partition_for_key("s1023__doc")]
+                expand_plan.next_map().owners()[expand_plan
+                    .next_map()
+                    .virtual_partition_for_key("s1023__doc")]
             )
         );
     }
@@ -1387,12 +1642,12 @@ mod tests {
 
         let hot_shard = 7usize;
         let split_plan = v1.plan_hot_shard_split(hot_shard, 513).unwrap();
-        assert_eq!(split_plan.next_map.shard_count(), 513);
-        assert_eq!(split_plan.next_map.pin_shard_count(), 512);
-        assert_eq!(split_plan.next_map.shard_for_key("s512__doc"), 88);
+        assert_eq!(split_plan.next_map().shard_count(), 513);
+        assert_eq!(split_plan.next_map().pin_shard_count(), 512);
+        assert_eq!(split_plan.next_map().shard_for_key("s512__doc"), 88);
 
         let moved_vps: Vec<usize> = split_plan
-            .moves
+            .moves()
             .iter()
             .map(|mv| usize::from(mv.virtual_partition))
             .collect();
@@ -1400,7 +1655,7 @@ mod tests {
             let key = format!("s512__item-{i:04}");
             let vp = v1.virtual_partition_for_key(&key);
             let before = v1.shard_for_key(&key);
-            let after = split_plan.next_map.shard_for_key(&key);
+            let after = split_plan.next_map().shard_for_key(&key);
             if before != after {
                 assert!(
                     moved_vps.contains(&vp),
@@ -1415,28 +1670,29 @@ mod tests {
         // [16, 16, 16, 16] -> hot split shard 0 -> [8, 16, 16, 16, 8]
         let v1 = VirtualPartitionMap::uniform(4, 64, ShardRouting::KeyHash).unwrap();
         let split = v1.plan_hot_shard_split(0, 5).unwrap();
-        assert_eq!(split.next_map.pin_shard_count(), 4);
+        split.validate_against(&v1).unwrap();
+        assert_eq!(split.next_map().pin_shard_count(), 4);
 
         let mut post_split_counts = vec![0usize; 5];
-        for &owner in split.next_map.owners() {
+        for &owner in split.next_map().owners() {
             post_split_counts[usize::from(owner)] += 1;
         }
         assert_eq!(post_split_counts, vec![8, 16, 16, 16, 8]);
 
-        let expand_err = split.next_map.plan_expand(6).unwrap_err();
+        let expand_err = split.next_map().plan_expand(6).unwrap_err();
         assert!(
             expand_err.contains("plan_rebalance_balanced"),
             "expected guidance toward plan_rebalance_balanced, got: {expand_err}"
         );
 
-        let rebalanced = split.next_map.plan_rebalance_balanced(6).unwrap();
-        rebalanced.next_map.validate().unwrap();
-        assert_eq!(rebalanced.next_map.map_version(), 3);
-        assert_eq!(rebalanced.next_map.shard_count(), 6);
-        assert_eq!(rebalanced.next_map.pin_shard_count(), 4);
+        let rebalanced = split.next_map().plan_rebalance_balanced(6).unwrap();
+        rebalanced.validate_against(split.next_map()).unwrap();
+        assert_eq!(rebalanced.next_map().map_version(), 3);
+        assert_eq!(rebalanced.next_map().shard_count(), 6);
+        assert_eq!(rebalanced.next_map().pin_shard_count(), 4);
 
         let mut balanced_counts = [0usize; 6];
-        for &owner in rebalanced.next_map.owners() {
+        for &owner in rebalanced.next_map().owners() {
             balanced_counts[usize::from(owner)] += 1;
         }
         let min_load = *balanced_counts.iter().min().unwrap();
@@ -1444,30 +1700,35 @@ mod tests {
         assert_eq!((min_load, max_load), (10, 11));
         assert!(balanced_counts.iter().all(|&c| (10..=11).contains(&c)));
         // Shards 1, 2, 3 must donate at least 16 - 11 = 5 each = 15 total; minimum is achieved.
-        assert_eq!(rebalanced.moves.len(), 15);
+        assert_eq!(rebalanced.moves().len(), 15);
         assert_eq!(
-            rebalanced.moves,
-            split.next_map.diff(&rebalanced.next_map).unwrap()
+            rebalanced.moves(),
+            split.next_map().diff(rebalanced.next_map()).unwrap()
         );
 
         // Same-shard-count rebalance also resolves skew with minimum moves.
-        let same_count_rebalance = split.next_map.plan_rebalance_balanced(5).unwrap();
-        same_count_rebalance.next_map.validate().unwrap();
+        let same_count_rebalance = split.next_map().plan_rebalance_balanced(5).unwrap();
+        same_count_rebalance
+            .validate_against(split.next_map())
+            .unwrap();
         let mut same_counts = [0usize; 5];
-        for &owner in same_count_rebalance.next_map.owners() {
+        for &owner in same_count_rebalance.next_map().owners() {
             same_counts[usize::from(owner)] += 1;
         }
         assert_eq!(*same_counts.iter().min().unwrap(), 12);
         assert_eq!(*same_counts.iter().max().unwrap(), 13);
-        assert_eq!(same_count_rebalance.moves.len(), 9);
+        assert_eq!(same_count_rebalance.moves().len(), 9);
         assert_eq!(
-            same_count_rebalance.moves,
-            split.next_map.diff(&same_count_rebalance.next_map).unwrap()
+            same_count_rebalance.moves(),
+            split
+                .next_map()
+                .diff(same_count_rebalance.next_map())
+                .unwrap()
         );
 
-        assert!(split.next_map.plan_rebalance_balanced(0).is_err());
-        assert!(split.next_map.plan_rebalance_balanced(3).is_err());
-        assert!(split.next_map.plan_rebalance_balanced(1025).is_err());
+        assert!(split.next_map().plan_rebalance_balanced(0).is_err());
+        assert!(split.next_map().plan_rebalance_balanced(3).is_err());
+        assert!(split.next_map().plan_rebalance_balanced(1025).is_err());
     }
 
     #[test]
@@ -1509,11 +1770,183 @@ mod tests {
     }
 
     #[test]
+    fn rebalance_plan_deserialization_and_validate_against_enforce_bounds_and_consistency() {
+        let v1 = VirtualPartitionMap::uniform(4, 16, ShardRouting::KeyHash).unwrap();
+        let plan = v1.plan_expand(8).unwrap();
+        plan.validate().unwrap();
+        plan.validate_against(&v1).unwrap();
+
+        let json = serde_json::to_string(&plan).unwrap();
+        let decoded: RebalancePlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, plan);
+        decoded.validate_against(&v1).unwrap();
+
+        let seq_json = serde_json::to_string(&(plan.next_map(), plan.moves())).unwrap();
+        let decoded_seq: RebalancePlan = serde_json::from_str(&seq_json).unwrap();
+        assert_eq!(decoded_seq, plan);
+
+        // Reject > MAX_VIRTUAL_PARTITIONS moves during deserialization (both map and seq forms).
+        let oversized_moves = vec![
+            PartitionMove {
+                virtual_partition: 0,
+                from_shard: 0,
+                to_shard: 0,
+            };
+            MAX_VIRTUAL_PARTITIONS + 1
+        ];
+        let oversized_map_json = serde_json::json!({
+            "next_map": plan.next_map(),
+            "moves": oversized_moves,
+        })
+        .to_string();
+        let err = serde_json::from_str::<RebalancePlan>(&oversized_map_json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("exceed maximum {MAX_VIRTUAL_PARTITIONS}")),
+            "unexpected oversized moves error: {err}"
+        );
+        let oversized_seq_json = serde_json::json!([plan.next_map(), oversized_moves]).to_string();
+        assert!(serde_json::from_str::<RebalancePlan>(&oversized_seq_json).is_err());
+
+        // Reject out-of-range virtual_partition (65535 and owners.len()).
+        let next_map_4vp =
+            VirtualPartitionMap::from_parts(2, 4, 4, ShardRouting::KeyHash, vec![0, 1, 2, 3])
+                .unwrap();
+        for bad_vp in [u16::MAX, 4u16] {
+            let bad_json = serde_json::json!({
+                "next_map": next_map_4vp,
+                "moves": [{
+                    "virtual_partition": bad_vp,
+                    "from_shard": 0,
+                    "to_shard": 1,
+                }]
+            })
+            .to_string();
+            assert!(
+                serde_json::from_str::<RebalancePlan>(&bad_json).is_err(),
+                "expected out-of-range vp {bad_vp} to fail"
+            );
+        }
+
+        // Reject duplicate virtual_partition entries in moves.
+        let dup_json = serde_json::json!({
+            "next_map": next_map_4vp,
+            "moves": [
+                {"virtual_partition": 1, "from_shard": 0, "to_shard": 1},
+                {"virtual_partition": 1, "from_shard": 0, "to_shard": 1},
+            ]
+        })
+        .to_string();
+        let dup_err = serde_json::from_str::<RebalancePlan>(&dup_json).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate partition move"),
+            "unexpected duplicate error: {dup_err}"
+        );
+
+        // Reject from_shard == to_shard.
+        let same_shard_json = serde_json::json!({
+            "next_map": next_map_4vp,
+            "moves": [{"virtual_partition": 1, "from_shard": 1, "to_shard": 1}]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<RebalancePlan>(&same_shard_json).is_err());
+
+        // Reject move whose to_shard disagrees with next_map.owners(), or exceeds shard_count().
+        let wrong_owner_json = serde_json::json!({
+            "next_map": next_map_4vp,
+            "moves": [{"virtual_partition": 1, "from_shard": 0, "to_shard": 2}]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<RebalancePlan>(&wrong_owner_json).is_err());
+
+        let oob_to_shard_json = serde_json::json!({
+            "next_map": next_map_4vp,
+            "moves": [{"virtual_partition": 1, "from_shard": 0, "to_shard": 4}]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<RebalancePlan>(&oob_to_shard_json).is_err());
+
+        // Reject from_shard >= MAX_LOGICAL_SHARDS.
+        let oob_from_shard_json = serde_json::json!({
+            "next_map": next_map_4vp,
+            "moves": [{"virtual_partition": 1, "from_shard": 1024, "to_shard": 1}]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<RebalancePlan>(&oob_from_shard_json).is_err());
+
+        // validate_against rejects missing moves, wrong from_shard, and mismatched source maps.
+        let partial_plan =
+            RebalancePlan::from_parts(plan.next_map().clone(), plan.moves()[1..].to_vec()).unwrap();
+        assert!(partial_plan.validate_against(&v1).is_err());
+
+        let wrong_from_plan = RebalancePlan::from_parts(
+            next_map_4vp.clone(),
+            vec![PartitionMove {
+                virtual_partition: 1,
+                from_shard: 3,
+                to_shard: 1,
+            }],
+        )
+        .unwrap();
+        let src_4vp =
+            VirtualPartitionMap::from_parts(1, 4, 4, ShardRouting::KeyHash, vec![0, 0, 2, 3])
+                .unwrap();
+        assert!(wrong_from_plan.validate_against(&src_4vp).is_err());
+
+        let matching_4vp = RebalancePlan::from_parts(
+            next_map_4vp,
+            vec![PartitionMove {
+                virtual_partition: 1,
+                from_shard: 0,
+                to_shard: 1,
+            }],
+        )
+        .unwrap();
+        matching_4vp.validate_against(&src_4vp).unwrap();
+        assert!(matching_4vp.validate_against(plan.next_map()).is_err());
+    }
+
+    #[test]
+    fn compact_vector_code_bytes_matches_s3v_index_encoding_layout() {
+        assert_eq!(RABITQ_1BIT_CODE_HEADER_BYTES, 8);
+        assert_eq!(EXRABITQ_CODE_HEADER_BYTES, 12);
+
+        for (dim, bits, expected) in [
+            (1usize, 1u8, 9usize),
+            (1, 2, 14),
+            (1, 4, 16),
+            (8, 1, 9),
+            (700, 1, 136),
+            (700, 2, 268),
+            (700, 4, 524),
+            (768, 1, 136),
+            (768, 2, 268),
+            (768, 4, 524),
+            (1024, 1, 136),
+            (4096, 1, 520),
+            (4096, 2, 1036),
+            (4096, 4, 2060),
+        ] {
+            assert_eq!(
+                compact_vector_code_bytes(dim, bits).unwrap(),
+                expected,
+                "dim={dim} bits={bits}"
+            );
+        }
+
+        assert!(compact_vector_code_bytes(0, 1).is_err());
+        assert!(compact_vector_code_bytes(768, 0).is_err());
+        assert!(compact_vector_code_bytes(768, 3).is_err());
+        assert!(compact_vector_code_bytes(768, 8).is_err());
+    }
+
+    #[test]
     fn estimate_scale_layout_evaluates_2b_and_4b_deployments_and_limits() {
         let gib = 1024_u64 * 1024 * 1024;
         let reader_ram = 256 * gib;
 
-        // 2B x 768d: compact = 768*1/8 + 16 = 112 B/vec, rerank = 768*2 + 64 = 1600 B/vec.
+        // 2B x 768d (1-bit RaBitQ): padded = 1024, compact = 1024*1/8 + 8 = 136 B/vec,
+        // rerank = 768*2 + 64 = 1600 B/vec.
         let est_2b_768_512 = estimate_scale_layout(&ScaleLayoutSpec {
             total_vectors: 2_000_000_000,
             dimension: 768,
@@ -1524,12 +1957,12 @@ mod tests {
             average_metadata_bytes_per_vector: 64,
         })
         .unwrap();
-        assert_eq!(est_2b_768_512.padded_dimension, 768);
+        assert_eq!(est_2b_768_512.padded_dimension, 1_024);
         assert_eq!(est_2b_768_512.vectors_per_shard, 3_906_250);
-        assert_eq!(est_2b_768_512.compact_code_bytes_per_shard, 437_500_000);
+        assert_eq!(est_2b_768_512.compact_code_bytes_per_shard, 531_250_000);
         assert_eq!(est_2b_768_512.rerank_bytes_per_shard, 6_250_000_000);
-        assert_eq!(est_2b_768_512.total_shard_bytes, 6_687_500_000);
-        assert_eq!(est_2b_768_512.total_corpus_bytes, 3_424_000_000_000);
+        assert_eq!(est_2b_768_512.total_shard_bytes, 6_781_250_000);
+        assert_eq!(est_2b_768_512.total_corpus_bytes, 3_472_000_000_000);
         assert_eq!(est_2b_768_512.catalog_entries_with_single_bucket, 513);
         assert!(!est_2b_768_512.exceeds_current_oss_shard_limit);
         assert!(!est_2b_768_512.exceeds_tenant_catalog_budget);
@@ -1544,9 +1977,10 @@ mod tests {
             average_metadata_bytes_per_vector: 64,
         })
         .unwrap();
+        assert_eq!(est_2b_768_1024.padded_dimension, 1_024);
         assert_eq!(est_2b_768_1024.vectors_per_shard, 1_953_125);
-        assert_eq!(est_2b_768_1024.total_shard_bytes, 3_343_750_000);
-        assert_eq!(est_2b_768_1024.total_corpus_bytes, 3_424_000_000_000);
+        assert_eq!(est_2b_768_1024.total_shard_bytes, 3_390_625_000);
+        assert_eq!(est_2b_768_1024.total_corpus_bytes, 3_472_000_000_000);
         assert!(!est_2b_768_1024.exceeds_current_oss_shard_limit);
         assert!(!est_2b_768_1024.exceeds_tenant_catalog_budget);
 
@@ -1567,17 +2001,19 @@ mod tests {
                 average_metadata_bytes_per_vector: 64,
             })
             .unwrap();
+            assert_eq!(est.padded_dimension, 1_024);
             assert_eq!(est.vectors_per_shard, expected_vps);
-            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 112);
+            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 136);
             assert_eq!(est.rerank_bytes_per_shard, expected_vps * 1_600);
-            assert_eq!(est.total_corpus_bytes, 6_848_000_000_000);
+            assert_eq!(est.total_corpus_bytes, 6_944_000_000_000);
             assert_eq!(est.catalog_entries_with_single_bucket, shards + 1);
             assert_eq!(est.exceeds_current_oss_shard_limit, exceeds_oss);
             assert_eq!(est.exceeds_tenant_catalog_budget, exceeds_catalog);
             assert!((0.0..=1.0).contains(&est.warm_cache_fraction_per_reader));
         }
 
-        // 2B x 4096d (4-bit RaBitQ, F32 rerank): compact = 4096*4/8 + 16 = 2064, rerank = 4096*4 + 64 = 16448.
+        // 2B x 4096d (4-bit ExRaBitQ, F32 rerank): compact = 4096*4/8 + 12 = 2060,
+        // rerank = 4096*4 + 64 = 16448.
         for (shards, expected_vps, exceeds_oss) in [
             (512usize, 3_906_250_u64, false),
             (1_024, 1_953_125, false),
@@ -1595,14 +2031,14 @@ mod tests {
             .unwrap();
             assert_eq!(est.padded_dimension, 4_096);
             assert_eq!(est.vectors_per_shard, expected_vps);
-            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 2_064);
+            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 2_060);
             assert_eq!(est.rerank_bytes_per_shard, expected_vps * 16_448);
-            assert_eq!(est.total_corpus_bytes, 37_024_000_000_000);
+            assert_eq!(est.total_corpus_bytes, 37_016_000_000_000);
             assert_eq!(est.exceeds_current_oss_shard_limit, exceeds_oss);
             assert!(!est.exceeds_tenant_catalog_budget);
         }
 
-        // 4B x 4096d (4-bit RaBitQ, F32 rerank) across 512, 1024, 2048, and 4096 shards.
+        // 4B x 4096d (4-bit ExRaBitQ, F32 rerank) across 512, 1024, 2048, and 4096 shards.
         for (shards, expected_vps, exceeds_oss, exceeds_catalog) in [
             (512usize, 7_812_500_u64, false, false),
             (1_024, 3_906_250, false, false),
@@ -1621,17 +2057,18 @@ mod tests {
             .unwrap();
             assert_eq!(est.padded_dimension, 4_096);
             assert_eq!(est.vectors_per_shard, expected_vps);
-            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 2_064);
+            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 2_060);
             assert_eq!(est.rerank_bytes_per_shard, expected_vps * 16_448);
-            assert_eq!(est.total_shard_bytes, expected_vps * 18_512);
-            assert_eq!(est.total_corpus_bytes, 74_048_000_000_000);
+            assert_eq!(est.total_shard_bytes, expected_vps * 18_508);
+            assert_eq!(est.total_corpus_bytes, 74_032_000_000_000);
             assert_eq!(est.catalog_entries_with_single_bucket, shards + 1);
             assert_eq!(est.exceeds_current_oss_shard_limit, exceeds_oss);
             assert_eq!(est.exceeds_tenant_catalog_budget, exceeds_catalog);
             assert!((0.0..=1.0).contains(&est.warm_cache_fraction_per_reader));
         }
 
-        // Non-multiple-of-64 dimension pads up to next 64-element boundary.
+        // Non-power-of-two dimension (700d, 2-bit ExRaBitQ) pads to next_power_of_two() = 1024,
+        // giving 1024*2/8 + 12 = 268 B/vec.
         let est_padded = estimate_scale_layout(&ScaleLayoutSpec {
             total_vectors: 1_000,
             dimension: 700,
@@ -1642,11 +2079,8 @@ mod tests {
             average_metadata_bytes_per_vector: 0,
         })
         .unwrap();
-        assert_eq!(est_padded.padded_dimension, 704);
-        assert_eq!(
-            est_padded.compact_code_bytes_per_shard,
-            1_000 * (704 * 2 / 8 + 16)
-        );
+        assert_eq!(est_padded.padded_dimension, 1_024);
+        assert_eq!(est_padded.compact_code_bytes_per_shard, 1_000 * 268);
         assert_eq!(est_padded.rerank_bytes_per_shard, 1_000 * (700 * 2));
         assert_eq!(est_padded.warm_cache_fraction_per_reader, 1.0);
 
