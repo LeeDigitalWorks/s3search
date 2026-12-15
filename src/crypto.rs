@@ -2832,6 +2832,7 @@ impl KeyManager for LocalKeyManager {
     ) -> Result<SecretKey> {
         let scope = self.check(context)?;
         validate_wrapped(wrapped)?;
+        validate_wrapped_structure(EnvelopeAlgorithm::Aes256GcmV1, wrapped)?;
         let state = self.state.read().await;
         let kek = state
             .keys
@@ -2839,6 +2840,24 @@ impl KeyManager for LocalKeyManager {
             .ok_or_else(|| Error::Dependency("required key version unavailable".into()))?;
         unwrap_local_aes256_gcm(kek, &scope, wrapped)
     }
+}
+
+fn validate_wrapped_structure(algorithm: EnvelopeAlgorithm, wrapped: &WrappedKey) -> Result<()> {
+    match algorithm {
+        EnvelopeAlgorithm::Aes256GcmV1 => {
+            if wrapped.bytes.len() != 60 {
+                return Err(corrupt("local wrapped key length"));
+            }
+        }
+        EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1 => {
+            if wrapped.bytes.len() != HYBRID_MLKEM1024_WRAPPED_KEY_LEN
+                || wrapped.bytes[0] != HYBRID_MLKEM1024_WRAP_VERSION
+            {
+                return Err(corrupt("hybrid wrapped key format"));
+            }
+        }
+    }
+    Ok(())
 }
 
 enum HybridKeyEntry {
@@ -2857,6 +2876,17 @@ struct HybridKeys {
 
 /// Hybrid post-quantum (`ML-KEM-1024` + `AES-256-GCM`) envelope key provider with
 /// read-only `alg_id = 1` unwrap support for rolling upgrades.
+///
+/// Key versions are held in memory only. To recover across process restarts,
+/// callers must durably persist `(key_id, classical_kek, ml_kem_secret_key)` before
+/// sealing objects—either by pre-generating `ml_kem_secret_key` via
+/// [`Self::generate_mlkem1024_secret_key`] and registering it via
+/// [`Self::from_keypair_bytes`] / [`Self::rotate_hybrid_with_keypair_bytes`], or
+/// by exporting keys created by [`Self::generate`] / [`Self::rotate_hybrid`] via
+/// [`Self::export_secret_key_bytes`]. On restart, reconstruct the active key
+/// version with [`Self::from_keypair_bytes`], restore older hybrid key versions
+/// with [`Self::register_historical_hybrid_key`], and restore legacy `alg_id = 1`
+/// key versions with [`Self::register_legacy_aes256_gcm_key`].
 pub struct HybridMlKemKeyManager {
     tenant: String,
     state: RwLock<HybridKeys>,
@@ -2904,7 +2934,8 @@ fn hybrid_entry_from_secret_key(
     let ss_dec = dk
         .decapsulate(ct)
         .map_err(|_| corrupt("invalid ML-KEM-1024 private key"))?;
-    if ss_enc.as_ref() != ss_dec.as_ref() {
+    if aws_lc_rs::constant_time::verify_slices_are_equal(ss_enc.as_ref(), ss_dec.as_ref()).is_err()
+    {
         return Err(corrupt("ML-KEM-1024 keypair consistency check failed"));
     }
     let ml_kem_public = ek
@@ -2965,6 +2996,27 @@ fn derive_hybrid_kek(
 }
 
 impl HybridMlKemKeyManager {
+    /// Generates a fresh `ML-KEM-1024` decapsulation key in `Zeroizing<Vec<u8>>`
+    /// so callers can durably persist key material before constructing or rotating
+    /// a key version with [`Self::from_keypair_bytes`],
+    /// [`Self::rotate_hybrid_with_keypair_bytes`], or
+    /// [`Self::register_historical_hybrid_key`].
+    pub fn generate_mlkem1024_secret_key() -> Result<Zeroizing<Vec<u8>>> {
+        let dk = DecapsulationKey::generate(&ML_KEM_1024)
+            .map_err(|_| Error::Dependency("ML-KEM-1024 key generation failed".into()))?;
+        let dk_bytes = dk
+            .key_bytes()
+            .map_err(|_| corrupt("ML-KEM-1024 private key encoding failed"))?;
+        Ok(Zeroizing::new(dk_bytes.as_ref().to_vec()))
+    }
+
+    /// Generates an initial in-memory hybrid key version for `tenant`.
+    ///
+    /// Callers requiring restart recovery must export the generated `ML-KEM-1024`
+    /// secret key via [`Self::export_secret_key_bytes`] and persist it durably
+    /// alongside `(key_id, classical_kek)` before sealing objects, or pre-generate
+    /// the key with [`Self::generate_mlkem1024_secret_key`] and call
+    /// [`Self::from_keypair_bytes`].
     pub fn generate(tenant: String, key_id: String, classical_kek: SecretKey) -> Result<Self> {
         validate_tenant_key_manager_args(&tenant, &key_id)?;
         let entry = generate_hybrid_key_entry(classical_kek)?;
@@ -2980,6 +3032,13 @@ impl HybridMlKemKeyManager {
         })
     }
 
+    /// Constructs a manager with an externally provisioned or persisted active
+    /// hybrid key version `(key_id, classical_kek, ml_kem_secret_key)`.
+    ///
+    /// On process restart, restore the latest active version with this constructor
+    /// and re-register historical versions via
+    /// [`Self::register_historical_hybrid_key`] and
+    /// [`Self::register_legacy_aes256_gcm_key`].
     pub fn from_keypair_bytes(
         tenant: String,
         key_id: String,
@@ -3000,6 +3059,35 @@ impl HybridMlKemKeyManager {
         })
     }
 
+    async fn insert_key_version(
+        &self,
+        key_id: String,
+        entry: HybridKeyEntry,
+        make_current: bool,
+    ) -> Result<()> {
+        let mut state = self.state.write().await;
+        if state.keys.contains_key(&key_id) {
+            return Err(Error::AlreadyExists);
+        }
+        if state.keys.len() >= MAX_KEY_VERSIONS {
+            return Err(Error::Capacity("hybrid key versions".into()));
+        }
+        state.keys.insert(key_id.clone(), entry);
+        if make_current {
+            state.current = key_id;
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Generates and activates a new in-memory hybrid key version while keeping
+    /// previous versions available for unwrapping.
+    ///
+    /// Callers requiring restart recovery must export the generated secret key
+    /// via [`Self::export_secret_key_bytes`] and persist it durably before using
+    /// the rotated key, or pre-generate the key via
+    /// [`Self::generate_mlkem1024_secret_key`] and call
+    /// [`Self::rotate_hybrid_with_keypair_bytes`].
     pub async fn rotate_hybrid(&self, key_id: String, classical_kek: SecretKey) -> Result<()> {
         if !self::key_id(&key_id) {
             return Err(Error::Invalid("invalid hybrid key identifier".into()));
@@ -3018,6 +3106,39 @@ impl HybridMlKemKeyManager {
         Ok(())
     }
 
+    /// Validates and activates an externally persisted hybrid key version
+    /// `(key_id, classical_kek, ml_kem_secret_key)` as the new current wrapping
+    /// key, keeping prior versions registered for unwrapping and bumping `epoch`.
+    pub async fn rotate_hybrid_with_keypair_bytes(
+        &self,
+        key_id: String,
+        classical_kek: SecretKey,
+        ml_kem_secret_key: &[u8],
+    ) -> Result<()> {
+        if !self::key_id(&key_id) {
+            return Err(Error::Invalid("invalid hybrid key identifier".into()));
+        }
+        let entry = hybrid_entry_from_secret_key(classical_kek, ml_kem_secret_key)?;
+        self.insert_key_version(key_id, entry, true).await
+    }
+
+    /// Registers a non-current historical `HybridMlKem1024` key version for
+    /// `alg_id = 2` unwrap support across process restarts, bumping `epoch`.
+    pub async fn register_historical_hybrid_key(
+        &self,
+        key_id: String,
+        classical_kek: SecretKey,
+        ml_kem_secret_key: &[u8],
+    ) -> Result<()> {
+        if !self::key_id(&key_id) {
+            return Err(Error::Invalid("invalid hybrid key identifier".into()));
+        }
+        let entry = hybrid_entry_from_secret_key(classical_kek, ml_kem_secret_key)?;
+        self.insert_key_version(key_id, entry, false).await
+    }
+
+    /// Registers a non-current legacy `AES-256-GCM` key version for read-only
+    /// `alg_id = 1` unwrap support across rolling upgrades and restarts.
     pub async fn register_legacy_aes256_gcm_key(
         &self,
         key_id: String,
@@ -3026,18 +3147,30 @@ impl HybridMlKemKeyManager {
         if !self::key_id(&key_id) {
             return Err(Error::Invalid("invalid legacy key identifier".into()));
         }
-        let mut state = self.state.write().await;
-        if state.keys.contains_key(&key_id) {
-            return Err(Error::AlreadyExists);
-        }
-        if state.keys.len() >= MAX_KEY_VERSIONS {
-            return Err(Error::Capacity("hybrid key versions".into()));
-        }
-        state
-            .keys
-            .insert(key_id, HybridKeyEntry::LegacyAes256Gcm(classical_kek));
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.insert_key_version(
+            key_id,
+            HybridKeyEntry::LegacyAes256Gcm(classical_kek),
+            false,
+        )
+        .await
+    }
+
+    /// Exports the raw `ML-KEM-1024` decapsulation key bytes in `Zeroizing`
+    /// storage for a `HybridMlKem1024` version so callers can persist keys
+    /// created via [`Self::generate`] or [`Self::rotate_hybrid`].
+    ///
+    /// Returns `None` for missing key IDs or `LegacyAes256Gcm` versions.
+    pub async fn export_secret_key_bytes(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let state = self.state.read().await;
+        Ok(match state.keys.get(key_id) {
+            Some(HybridKeyEntry::HybridMlKem1024 { ml_kem_private, .. }) => {
+                Some(Zeroizing::new(ml_kem_private.as_slice().to_vec()))
+            }
+            Some(HybridKeyEntry::LegacyAes256Gcm(_)) | None => None,
+        })
     }
 
     pub async fn encapsulation_key_bytes(&self, key_id: &str) -> Result<Option<Vec<u8>>> {
@@ -3160,10 +3293,10 @@ impl KeyManager for HybridMlKemKeyManager {
         let scope = self.check(context)?;
         validate_wrapped(wrapped)?;
         let state = self.state.read().await;
-        let entry = state
-            .keys
-            .get(&wrapped.key_id)
-            .ok_or_else(|| Error::Dependency("required key version unavailable".into()))?;
+        let Some(entry) = state.keys.get(&wrapped.key_id) else {
+            validate_wrapped_structure(algorithm, wrapped)?;
+            return Err(Error::Dependency("required key version unavailable".into()));
+        };
         match (algorithm, entry) {
             (
                 EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
@@ -3173,11 +3306,7 @@ impl KeyManager for HybridMlKemKeyManager {
                     ..
                 },
             ) => {
-                if wrapped.bytes.len() != HYBRID_MLKEM1024_WRAPPED_KEY_LEN
-                    || wrapped.bytes[0] != HYBRID_MLKEM1024_WRAP_VERSION
-                {
-                    return Err(corrupt("hybrid wrapped key format"));
-                }
+                validate_wrapped_structure(algorithm, wrapped)?;
                 let nonce_start = 1 + ML_KEM_1024_CIPHERTEXT_LEN;
                 let ct_start = nonce_start + 12;
                 let kem_ct = &wrapped.bytes[1..nonce_start];
@@ -6667,6 +6796,373 @@ mod tests {
                 )
                 .await,
             Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hybrid_mlkem1024_restart_recovery_across_legacy_initial_and_rotated_versions() {
+        let ctx = range_test_context();
+
+        // 1. Encrypt an alg_id = 1 object with LocalKeyManager ("legacy-v1").
+        let legacy_kek_bytes = [0x15u8; 32];
+        let legacy_keys = Arc::new(
+            LocalKeyManager::new(
+                "tenant".into(),
+                "legacy-v1".into(),
+                SecretKey::new(legacy_kek_bytes),
+            )
+            .unwrap(),
+        );
+        let legacy_codec = EnvelopeCodec::new(legacy_keys);
+        let legacy_payload = b"restart-recovery-legacy-alg1-payload";
+        let legacy_encoded = legacy_codec.encrypt(&ctx, legacy_payload).await.unwrap();
+        assert_eq!(
+            inspect_envelope(&legacy_encoded).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+
+        // 2. Pre-generate external k1_sk, build manager via from_keypair_bytes("hybrid-v1"),
+        //    register legacy-v1, encrypt an alg_id = 2 object, and mint a DurableCiphertextRecipe.
+        let k1_sk = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let kek1_bytes = [0x26u8; 32];
+        let keys = Arc::new(
+            HybridMlKemKeyManager::from_keypair_bytes(
+                "tenant".into(),
+                "hybrid-v1".into(),
+                SecretKey::new(kek1_bytes),
+                &k1_sk,
+            )
+            .unwrap(),
+        );
+        keys.register_legacy_aes256_gcm_key("legacy-v1".into(), SecretKey::new(legacy_kek_bytes))
+            .await
+            .unwrap();
+        assert_eq!(keys.unwrap_epoch(), 1);
+        assert_eq!(
+            keys.export_secret_key_bytes("hybrid-v1")
+                .await
+                .unwrap()
+                .as_deref()
+                .map(|s| s.as_slice()),
+            Some(k1_sk.as_slice())
+        );
+        assert!(
+            keys.export_secret_key_bytes("legacy-v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            keys.export_secret_key_bytes("missing-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let codec = EnvelopeCodec::new(Arc::clone(&keys) as Arc<dyn KeyManager>)
+            .with_dek_cache(64, Duration::from_secs(60));
+        let v1_hybrid_payload = b"restart-recovery-hybrid-v1-payload-for-recipe";
+        let v1_hybrid_sha256: [u8; 32] = Sha256::digest(v1_hybrid_payload).into();
+        let v1_hybrid_encoded = codec.encrypt(&ctx, v1_hybrid_payload).await.unwrap();
+        assert_eq!(
+            inspect_envelope(&v1_hybrid_encoded).unwrap().key_id,
+            "hybrid-v1"
+        );
+        let v1_recipe = codec
+            .recipe(&ctx, v1_hybrid_payload, &v1_hybrid_encoded)
+            .await
+            .unwrap();
+
+        // 3. Pre-generate external k2_sk and rotate via rotate_hybrid_with_keypair_bytes("hybrid-v2").
+        let k2_sk = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let kek2_bytes = [0x37u8; 32];
+
+        // Validation failure must not mutate current key or epoch.
+        assert!(matches!(
+            keys.rotate_hybrid_with_keypair_bytes(
+                "hybrid-v2".into(),
+                SecretKey::new(kek2_bytes),
+                &[0u8; 64]
+            )
+            .await,
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            keys.rotate_hybrid_with_keypair_bytes(
+                "invalid key!".into(),
+                SecretKey::new(kek2_bytes),
+                &k2_sk
+            )
+            .await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            keys.rotate_hybrid_with_keypair_bytes(
+                "hybrid-v1".into(),
+                SecretKey::new(kek2_bytes),
+                &k2_sk
+            )
+            .await,
+            Err(Error::AlreadyExists)
+        ));
+        assert_eq!(keys.unwrap_epoch(), 1);
+
+        keys.rotate_hybrid_with_keypair_bytes(
+            "hybrid-v2".into(),
+            SecretKey::new(kek2_bytes),
+            &k2_sk,
+        )
+        .await
+        .unwrap();
+        assert_eq!(keys.unwrap_epoch(), 2);
+
+        let v2_hybrid_payload = b"restart-recovery-hybrid-v2-payload";
+        let v2_hybrid_encoded = codec.encrypt(&ctx, v2_hybrid_payload).await.unwrap();
+        assert_eq!(
+            inspect_envelope(&v2_hybrid_encoded).unwrap().key_id,
+            "hybrid-v2"
+        );
+
+        // 4. Rotate via rotate_hybrid("hybrid-v3-generated") + export_secret_key_bytes, then encrypt.
+        let kek3_bytes = [0x48u8; 32];
+        keys.rotate_hybrid("hybrid-v3-generated".into(), SecretKey::new(kek3_bytes))
+            .await
+            .unwrap();
+        assert_eq!(keys.unwrap_epoch(), 3);
+        let k3_sk = keys
+            .export_secret_key_bytes("hybrid-v3-generated")
+            .await
+            .unwrap()
+            .expect("generated v3 secret key exported");
+
+        let v3_hybrid_payload = b"restart-recovery-hybrid-v3-generated-payload";
+        let v3_hybrid_encoded = codec.encrypt(&ctx, v3_hybrid_payload).await.unwrap();
+        assert_eq!(
+            inspect_envelope(&v3_hybrid_encoded).unwrap().key_id,
+            "hybrid-v3-generated"
+        );
+
+        // 5. Simulate full process restart by dropping manager and codec completely.
+        drop(codec);
+        drop(keys);
+
+        // 6. Reconstruct a fresh HybridMlKemKeyManager from persisted key materials.
+        let restarted_keys = Arc::new(
+            HybridMlKemKeyManager::from_keypair_bytes(
+                "tenant".into(),
+                "hybrid-v3-generated".into(),
+                SecretKey::new(kek3_bytes),
+                &k3_sk,
+            )
+            .unwrap(),
+        );
+        restarted_keys
+            .register_historical_hybrid_key("hybrid-v2".into(), SecretKey::new(kek2_bytes), &k2_sk)
+            .await
+            .unwrap();
+        restarted_keys
+            .register_historical_hybrid_key("hybrid-v1".into(), SecretKey::new(kek1_bytes), &k1_sk)
+            .await
+            .unwrap();
+        restarted_keys
+            .register_legacy_aes256_gcm_key("legacy-v1".into(), SecretKey::new(legacy_kek_bytes))
+            .await
+            .unwrap();
+        assert_eq!(restarted_keys.unwrap_epoch(), 3);
+
+        // Historical registration guards: duplicate and invalid key material fail cleanly.
+        assert!(matches!(
+            restarted_keys
+                .register_historical_hybrid_key(
+                    "hybrid-v2".into(),
+                    SecretKey::new(kek2_bytes),
+                    &k2_sk
+                )
+                .await,
+            Err(Error::AlreadyExists)
+        ));
+        assert!(matches!(
+            restarted_keys
+                .register_historical_hybrid_key(
+                    "hybrid-bad".into(),
+                    SecretKey::new(kek2_bytes),
+                    &vec![0u8; k2_sk.len()]
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        let restarted_codec = EnvelopeCodec::new(restarted_keys);
+
+        // All 4 ciphertexts across legacy + v1 + v2 + v3 decrypt identically after restart.
+        assert_eq!(
+            restarted_codec
+                .decrypt(&ctx, &legacy_encoded)
+                .await
+                .unwrap()
+                .as_ref(),
+            legacy_payload
+        );
+        assert_eq!(
+            restarted_codec
+                .decrypt(&ctx, &v1_hybrid_encoded)
+                .await
+                .unwrap()
+                .as_ref(),
+            v1_hybrid_payload
+        );
+        assert_eq!(
+            restarted_codec
+                .decrypt(&ctx, &v2_hybrid_encoded)
+                .await
+                .unwrap()
+                .as_ref(),
+            v2_hybrid_payload
+        );
+        assert_eq!(
+            restarted_codec
+                .decrypt(&ctx, &v3_hybrid_encoded)
+                .await
+                .unwrap()
+                .as_ref(),
+            v3_hybrid_payload
+        );
+
+        // DurableCiphertextRecipe reconstruct + decrypt reproduces exact ciphertext, plaintext, and SHA-256.
+        let reconstructed = restarted_codec
+            .reconstruct(&ctx, v1_hybrid_payload, &v1_recipe)
+            .await
+            .unwrap();
+        assert_eq!(reconstructed.as_ref(), v1_hybrid_encoded.as_ref());
+        let decrypted_reconstructed = restarted_codec.decrypt(&ctx, &reconstructed).await.unwrap();
+        assert_eq!(decrypted_reconstructed.as_ref(), v1_hybrid_payload);
+        let decrypted_sha256: [u8; 32] = Sha256::digest(&decrypted_reconstructed).into();
+        assert_eq!(decrypted_sha256, v1_hybrid_sha256);
+    }
+
+    #[tokio::test]
+    async fn unwrap_unknown_key_id_validates_wrapped_structure_before_dependency_error() {
+        let ctx = range_test_context();
+        let local = LocalKeyManager::new(
+            "tenant".into(),
+            "local-v1".into(),
+            SecretKey::new([0x11; 32]),
+        )
+        .unwrap();
+        let hybrid = HybridMlKemKeyManager::generate(
+            "tenant".into(),
+            "hybrid-v1".into(),
+            SecretKey::new([0x22; 32]),
+        )
+        .unwrap();
+
+        let unknown_local_cases = [
+            ("local_too_short_59", vec![0xAA; 59]),
+            ("local_too_long_61", vec![0xAA; 61]),
+            (
+                "local_hybrid_len",
+                vec![HYBRID_MLKEM1024_WRAP_VERSION; HYBRID_MLKEM1024_WRAPPED_KEY_LEN],
+            ),
+        ];
+        for (name, bytes) in unknown_local_cases {
+            let wrapped = WrappedKey {
+                key_id: "unknown-key-id".into(),
+                bytes,
+            };
+            let local_err = local.unwrap_data_key(&ctx, &wrapped).await.err();
+            assert!(
+                matches!(local_err, Some(Error::Corrupt(_))),
+                "expected Error::Corrupt on LocalKeyManager for {name}, got {local_err:?}"
+            );
+            let hybrid_alg1_err = hybrid
+                .unwrap_data_key_for_algorithm(&ctx, EnvelopeAlgorithm::Aes256GcmV1, &wrapped)
+                .await
+                .err();
+            assert!(
+                matches!(hybrid_alg1_err, Some(Error::Corrupt(_))),
+                "expected Error::Corrupt on HybridMlKemKeyManager(Aes256GcmV1) for {name}, got {hybrid_alg1_err:?}"
+            );
+        }
+
+        let valid_len_unknown_local = WrappedKey {
+            key_id: "unknown-key-id".into(),
+            bytes: vec![0xAA; 60],
+        };
+        assert!(matches!(
+            local.unwrap_data_key(&ctx, &valid_len_unknown_local).await,
+            Err(Error::Dependency(_))
+        ));
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(
+                    &ctx,
+                    EnvelopeAlgorithm::Aes256GcmV1,
+                    &valid_len_unknown_local
+                )
+                .await,
+            Err(Error::Dependency(_))
+        ));
+
+        let mut bad_ver_1 = vec![0xBB; HYBRID_MLKEM1024_WRAPPED_KEY_LEN];
+        bad_ver_1[0] = 1;
+        let mut bad_ver_3 = vec![0xBB; HYBRID_MLKEM1024_WRAPPED_KEY_LEN];
+        bad_ver_3[0] = 3;
+        let unknown_hybrid_cases = [
+            ("hybrid_local_len_60", vec![0xBB; 60]),
+            (
+                "hybrid_truncated",
+                vec![HYBRID_MLKEM1024_WRAP_VERSION; HYBRID_MLKEM1024_WRAPPED_KEY_LEN - 1],
+            ),
+            (
+                "hybrid_extended",
+                vec![HYBRID_MLKEM1024_WRAP_VERSION; HYBRID_MLKEM1024_WRAPPED_KEY_LEN + 1],
+            ),
+            ("hybrid_bad_version_1", bad_ver_1),
+            ("hybrid_bad_version_3", bad_ver_3),
+        ];
+        for (name, bytes) in unknown_hybrid_cases {
+            let wrapped = WrappedKey {
+                key_id: "unknown-key-id".into(),
+                bytes,
+            };
+            let err = hybrid
+                .unwrap_data_key_for_algorithm(
+                    &ctx,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &wrapped,
+                )
+                .await
+                .err();
+            assert!(
+                matches!(err, Some(Error::Corrupt(_))),
+                "expected Error::Corrupt on HybridMlKemKeyManager(Hybrid) for {name}, got {err:?}"
+            );
+            let default_err = hybrid.unwrap_data_key(&ctx, &wrapped).await.err();
+            assert!(
+                matches!(default_err, Some(Error::Corrupt(_))),
+                "expected Error::Corrupt on HybridMlKemKeyManager::unwrap_data_key for {name}, got {default_err:?}"
+            );
+        }
+
+        let mut valid_len_unknown_hybrid = vec![0xCC; HYBRID_MLKEM1024_WRAPPED_KEY_LEN];
+        valid_len_unknown_hybrid[0] = HYBRID_MLKEM1024_WRAP_VERSION;
+        let valid_unknown_hybrid = WrappedKey {
+            key_id: "unknown-key-id".into(),
+            bytes: valid_len_unknown_hybrid,
+        };
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(
+                    &ctx,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &valid_unknown_hybrid
+                )
+                .await,
+            Err(Error::Dependency(_))
+        ));
+        assert!(matches!(
+            hybrid.unwrap_data_key(&ctx, &valid_unknown_hybrid).await,
+            Err(Error::Dependency(_))
         ));
     }
 }
