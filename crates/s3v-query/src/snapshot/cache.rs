@@ -66,17 +66,19 @@ impl ColumnarRerankIndexCacheInner {
         true
     }
 
-    fn pop_lru_one(&mut self) -> usize {
-        let Some((_, (_, charge))) = self.entries.pop_lru() else {
-            return 0;
-        };
+    fn pop_lru_entry(&mut self) -> Option<(usize, Arc<CachedColumnarRerankIndex>)> {
+        let (_, (entry, charge)) = self.entries.pop_lru()?;
         self.bytes -= charge;
         self.bytes_atomic
             .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
             pool.release(super::read_cache::PoolEvictionTier::Metadata, charge);
         }
-        charge
+        Some((charge, entry))
+    }
+
+    fn pop_lru_one(&mut self) -> usize {
+        self.pop_lru_entry().map_or(0, |(charge, _)| charge)
     }
 }
 
@@ -354,15 +356,17 @@ impl ColumnarRerankIndexCache {
         let inner_w = Arc::downgrade(&inner);
         pool.register_trimmer(
             super::read_cache::PoolEvictionTier::Metadata,
-            Box::new(move |_target_bytes, _hard_cap| {
+            Box::new(move |_target_bytes, _hard_cap, deferred| {
                 let Some(inner) = inner_w.upgrade() else {
                     return super::read_cache::TrimOutcome::Empty;
                 };
                 let Some(mut guard) = inner.try_lock() else {
                     return super::read_cache::TrimOutcome::Busy;
                 };
-                let freed = guard.pop_lru_one();
-                if freed > 0 {
+                let popped = guard.pop_lru_entry();
+                drop(guard);
+                if let Some((freed, entry)) = popped {
+                    deferred.push(Box::new(entry));
                     super::read_cache::TrimOutcome::Freed(freed)
                 } else {
                     super::read_cache::TrimOutcome::Empty

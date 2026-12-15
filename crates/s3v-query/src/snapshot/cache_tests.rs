@@ -3981,6 +3981,7 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
         target_stripe: usize,
         probe_key: ScopedKey,
         insert_key: ScopedKey,
+        insert_charge: usize,
         dropped_once: Arc<AtomicBool>,
         drop_count: Arc<AtomicUsize>,
         reentered_get: Arc<AtomicBool>,
@@ -4010,12 +4011,13 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
                     target_stripe: self.target_stripe,
                     probe_key: self.probe_key.clone(),
                     insert_key: self.insert_key.clone(),
+                    insert_charge: self.insert_charge,
                     dropped_once: Arc::new(AtomicBool::new(true)),
                     drop_count: Arc::clone(&self.drop_count),
                     reentered_get: Arc::clone(&self.reentered_get),
                     reentered_insert: Arc::clone(&self.reentered_insert),
                 },
-                50,
+                self.insert_charge,
             );
             self.reentered_insert.store(true, Ordering::SeqCst);
             drop(inserted);
@@ -4053,6 +4055,7 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
             target_stripe: 0,
             probe_key: keys[1].clone(),
             insert_key: keys[3].clone(),
+            insert_charge: 50,
             dropped_once: Arc::new(AtomicBool::new(dropped_once)),
             drop_count: Arc::clone(&drop_count),
             reentered_get: Arc::clone(&reentered_get),
@@ -4087,6 +4090,7 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
             target_stripe: 3,
             probe_key: keys_b[0].clone(),
             insert_key: keys_b[1].clone(),
+            insert_charge: 50,
             dropped_once: Arc::new(AtomicBool::new(false)),
             drop_count: Arc::clone(&drop_count),
             reentered_get: Arc::clone(&reentered_get),
@@ -4097,6 +4101,7 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
             target_stripe: 3,
             probe_key: keys_b[0].clone(),
             insert_key: keys_b[1].clone(),
+            insert_charge: 50,
             dropped_once: Arc::new(AtomicBool::new(true)),
             drop_count: Arc::clone(&drop_count),
             reentered_get: Arc::clone(&reentered_get),
@@ -4120,6 +4125,62 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
         cache.evict_tenant("tenant-b");
         assert_eq!(cache.len(), 0);
         assert_eq!(drop_count.load(Ordering::SeqCst), 3);
+    }
+
+    // 3. SharedSnapshotBytePool-backed eviction whose victim destructor re-enters remember()
+    //    with insufficient headroom must not deadlock on the per-tier trim mutex.
+    {
+        use super::read_cache::{PoolEvictionTier, SharedSnapshotBytePool};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let keys = make_stripe_keys("tenant-pool", "idx-pool", 1, 4);
+        let pool = SharedSnapshotBytePool::new(100);
+        let mut cache_init = ReadCache::<ScopedKey, ReenteringDrop>::with_capacity(100, 16);
+        cache_init.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+        let cache = Arc::new(cache_init);
+
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        let reentered_get = Arc::new(AtomicBool::new(false));
+        let reentered_insert = Arc::new(AtomicBool::new(false));
+
+        let make_val = |dropped_once: bool| ReenteringDrop {
+            cache: CacheHandle::Weak(Arc::downgrade(&cache)),
+            target_stripe: 1,
+            probe_key: keys[1].clone(),
+            insert_key: keys[3].clone(),
+            insert_charge: 50,
+            dropped_once: Arc::new(AtomicBool::new(dropped_once)),
+            drop_count: Arc::clone(&drop_count),
+            reentered_get: Arc::clone(&reentered_get),
+            reentered_insert: Arc::clone(&reentered_insert),
+        };
+
+        cache.remember(keys[0].clone(), make_val(false), 20);
+        cache.remember(keys[1].clone(), make_val(true), 80);
+        assert_eq!(pool.used_bytes(), 100);
+
+        let cache_bg = Arc::clone(&cache);
+        let key2 = keys[2].clone();
+        let val2 = make_val(true);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            cache_bg.remember(key2, val2, 10);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("pool-backed reentrant drop must not deadlock on per-tier trim_lock");
+        handle.join().expect("worker thread completes");
+
+        assert!(reentered_get.load(Ordering::SeqCst));
+        assert!(reentered_insert.load(Ordering::SeqCst));
+        assert!(cache.get(&keys[2]).is_some());
+        assert!(cache.get(&keys[3]).is_some());
+        assert_eq!(cache.bytes(), 60);
+        assert_eq!(pool.used_bytes(), 60);
+        drop(cache);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 4);
     }
 }
 

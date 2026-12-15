@@ -196,7 +196,10 @@ pub(super) enum TrimOutcome {
     Empty,
 }
 
-pub(super) type PoolTrimmer = Box<dyn Fn(usize, Option<usize>) -> TrimOutcome + Send + Sync>;
+pub(super) type DeferredDrops = Vec<Box<dyn std::any::Any>>;
+
+pub(super) type PoolTrimmer =
+    Box<dyn Fn(usize, Option<usize>, &mut DeferredDrops) -> TrimOutcome + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PoolEvictionTier {
@@ -307,72 +310,94 @@ impl SharedSnapshotBytePool {
         surplus_floor: Option<usize>,
     ) -> bool {
         const MAX_BUSY_RETRIES: usize = 4;
-        // Serialize trims per tier ring so concurrent callers share freed headroom and
-        // surplus-floor trims never double-spend surplus or falsely spill on try_acquire() races.
-        let _trim_guard = trim_lock.lock();
-        if self.has_room(charge) {
-            return true;
-        }
-        if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
-            return false;
-        }
-        let trimmers = ring.read();
-        let len = trimmers.len();
-        if len == 0 {
-            return self.has_room(charge);
-        }
-        let mut busy_retries = 0usize;
-        while !self.has_room(charge) {
-            if let Some(floor) = surplus_floor
-                && self.rerank_bytes.load(Acquire) <= floor
-            {
-                break;
-            }
-            let start = cursor.fetch_add(1, Relaxed) % len;
-            let mut saw_freed = 0usize;
-            let mut saw_busy = false;
-            for offset in 0..len {
-                let idx = (start + offset) % len;
-                let mut deficit = self
-                    .used_bytes
-                    .load(Acquire)
-                    .saturating_add(charge)
-                    .saturating_sub(self.limit)
-                    .max(1);
-                let hard_cap = surplus_floor
-                    .map(|floor| self.rerank_bytes.load(Acquire).saturating_sub(floor));
-                if let Some(cap) = hard_cap {
-                    if cap == 0 {
-                        return self.has_room(charge);
-                    }
-                    deficit = deficit.min(cap);
-                }
-                match trimmers[idx](deficit, hard_cap) {
-                    TrimOutcome::Freed(freed) => {
-                        saw_freed = saw_freed.saturating_add(freed);
-                    }
-                    TrimOutcome::Busy => {
-                        saw_busy = true;
-                    }
-                    TrimOutcome::Empty => {}
-                }
-                if self.has_room(charge) {
-                    return true;
-                }
-                if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
-                    return false;
-                }
-            }
-            if saw_freed > 0 {
-                busy_retries = 0;
-            } else if saw_busy && busy_retries < MAX_BUSY_RETRIES {
-                busy_retries += 1;
-                std::thread::yield_now();
+        // Defer dropping evicted entries until `trimmers` and `_trim_guard` are released so
+        // reentrant victim destructors never deadlock on `trim_lock`.
+        let mut deferred_drops = DeferredDrops::new();
+        let reached_room = {
+            // Serialize trims per tier ring so concurrent callers share freed headroom and
+            // surplus-floor trims never double-spend surplus or falsely spill on try_acquire() races.
+            let _trim_guard = trim_lock.lock();
+            if self.has_room(charge) {
+                true
+            } else if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
+                false
             } else {
-                break;
+                let trimmers = ring.read();
+                let len = trimmers.len();
+                if len == 0 {
+                    self.has_room(charge)
+                } else {
+                    let mut busy_retries = 0usize;
+                    let mut hit_floor = false;
+                    'trim: while !self.has_room(charge) {
+                        if let Some(floor) = surplus_floor
+                            && self.rerank_bytes.load(Acquire) <= floor
+                        {
+                            hit_floor = true;
+                            break;
+                        }
+                        let start = cursor.fetch_add(1, Relaxed) % len;
+                        let mut saw_freed = 0usize;
+                        let mut saw_busy = false;
+                        for offset in 0..len {
+                            let idx = (start + offset) % len;
+                            let mut deficit = self
+                                .used_bytes
+                                .load(Acquire)
+                                .saturating_add(charge)
+                                .saturating_sub(self.limit)
+                                .max(1);
+                            let hard_cap = surplus_floor
+                                .map(|floor| self.rerank_bytes.load(Acquire).saturating_sub(floor));
+                            if let Some(cap) = hard_cap {
+                                if cap == 0 {
+                                    break 'trim;
+                                }
+                                deficit = deficit.min(cap);
+                            }
+                            match trimmers[idx](deficit, hard_cap, &mut deferred_drops) {
+                                TrimOutcome::Freed(freed) => {
+                                    saw_freed = saw_freed.saturating_add(freed);
+                                }
+                                TrimOutcome::Busy => {
+                                    saw_busy = true;
+                                }
+                                TrimOutcome::Empty => {}
+                            }
+                            if self.has_room(charge) {
+                                break 'trim;
+                            }
+                            if surplus_floor
+                                .is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor)
+                            {
+                                hit_floor = true;
+                                break 'trim;
+                            }
+                        }
+                        if saw_freed > 0 {
+                            busy_retries = 0;
+                        } else if saw_busy && busy_retries < MAX_BUSY_RETRIES {
+                            busy_retries += 1;
+                            std::thread::yield_now();
+                        } else {
+                            break;
+                        }
+                    }
+                    if hit_floor {
+                        false
+                    } else {
+                        self.has_room(charge)
+                    }
+                }
             }
+        };
+        let had_deferred = !deferred_drops.is_empty();
+        drop(deferred_drops);
+        if had_deferred {
+            self.has_room(charge)
+        } else {
+            reached_room
         }
-        self.has_room(charge)
     }
 
     pub(super) fn evict_to_make_room(&self, charge: usize, caller_tier: PoolEvictionTier) -> bool {
@@ -3418,7 +3443,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let pool_w = Arc::downgrade(&pool);
         pool.register_trimmer(
             tier,
-            Box::new(move |target_bytes, hard_cap| {
+            Box::new(move |target_bytes, hard_cap, deferred| {
                 let (
                     Some(stripes),
                     Some(total_entries),
@@ -3459,7 +3484,9 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     &mut evicted,
                 );
                 drop(_evict);
-                drop(evicted);
+                if !evicted.is_empty() {
+                    deferred.push(Box::new(evicted));
+                }
                 if freed > 0 {
                     TrimOutcome::Freed(freed)
                 } else {
@@ -4793,7 +4820,7 @@ mod tests {
         let pool_c = Arc::clone(&pool);
         pool.register_trimmer(
             PoolEvictionTier::Bulk,
-            Box::new(move |target_bytes, _| {
+            Box::new(move |target_bytes, _, _| {
                 seen_targets_c.lock().push(target_bytes);
                 let call = bulk_calls_c.fetch_add(1, SeqCst);
                 if call < 3 {
@@ -4809,7 +4836,7 @@ mod tests {
         let pool_m = Arc::clone(&pool);
         pool.register_trimmer(
             PoolEvictionTier::Metadata,
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 meta_calls_c.fetch_add(1, SeqCst);
                 pool_m.release(PoolEvictionTier::Metadata, 50);
                 TrimOutcome::Freed(50)
@@ -4829,7 +4856,7 @@ mod tests {
         let bulk2_c = Arc::clone(&bulk2);
         pool2.register_trimmer(
             PoolEvictionTier::Bulk,
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 bulk2_c.fetch_add(1, SeqCst);
                 TrimOutcome::Busy
             }),
@@ -4838,7 +4865,7 @@ mod tests {
         let pool2_m = Arc::clone(&pool2);
         pool2.register_trimmer(
             PoolEvictionTier::Metadata,
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 meta2_c.fetch_add(1, SeqCst);
                 pool2_m.release(PoolEvictionTier::Metadata, 40);
                 TrimOutcome::Freed(40)
@@ -4854,9 +4881,14 @@ mod tests {
         let pool = SharedSnapshotBytePool::new(200);
         let mut cache = ReadCache::<usize, usize>::with_capacity(200, 16);
         cache.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+        let mut deferred = DeferredDrops::new();
 
         // Empty cache returns TrimOutcome::Empty.
-        assert_eq!(pool.bulk_trimmers.read()[0](100, None), TrimOutcome::Empty);
+        assert_eq!(
+            pool.bulk_trimmers.read()[0](100, None, &mut deferred),
+            TrimOutcome::Empty
+        );
+        assert!(deferred.is_empty());
 
         let k1 = keys_in_stripe(0, 1, 0)[0];
         let k2 = keys_in_stripe(1, 1, 0)[0];
@@ -4865,14 +4897,20 @@ mod tests {
 
         // Held evict_lock returns TrimOutcome::Busy.
         let guard = cache.evict_lock.acquire();
-        assert_eq!(pool.bulk_trimmers.read()[0](100, None), TrimOutcome::Busy);
+        assert_eq!(
+            pool.bulk_trimmers.read()[0](100, None, &mut deferred),
+            TrimOutcome::Busy
+        );
+        assert!(deferred.is_empty());
         drop(guard);
 
-        // Unlocked cache trims up to target_bytes and returns TrimOutcome::Freed.
+        // Unlocked cache trims up to target_bytes, queues deferred drops, and returns TrimOutcome::Freed.
         assert_eq!(
-            pool.bulk_trimmers.read()[0](100, None),
+            pool.bulk_trimmers.read()[0](100, None, &mut deferred),
             TrimOutcome::Freed(100)
         );
+        assert_eq!(deferred.len(), 1);
+        drop(deferred);
         assert_eq!(cache.bytes(), 100);
         assert_eq!(pool.used_bytes(), 100);
     }
@@ -4899,7 +4937,7 @@ mod tests {
             let pool_c = Arc::clone(&pool);
             pool.register_trimmer(
                 tier,
-                Box::new(move |_, hard_cap| {
+                Box::new(move |_, hard_cap, _| {
                     let cur = rem_c.load(SeqCst);
                     if cur == 0 || hard_cap.is_some_and(|cap| cur > cap) {
                         return TrimOutcome::Empty;
