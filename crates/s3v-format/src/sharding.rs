@@ -125,12 +125,199 @@ pub fn bucket_index_for_index(index_id: &str, bucket_count: usize) -> usize {
 }
 
 /// Versioned indirection table mapping power-of-two virtual partitions to physical shards.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VirtualPartitionMap {
-    pub map_version: u64,
-    pub shard_count: usize,
-    pub routing: ShardRouting,
-    pub owners: Vec<u16>,
+    map_version: u64,
+    shard_count: usize,
+    pin_shard_count: usize,
+    routing: ShardRouting,
+    owners: Vec<u16>,
+}
+
+impl<'de> serde::Deserialize<'de> for VirtualPartitionMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            MapVersion,
+            ShardCount,
+            PinShardCount,
+            Routing,
+            Owners,
+            #[serde(other)]
+            Ignore,
+        }
+
+        struct BoundedOwnersSeed;
+
+        impl<'de> serde::de::DeserializeSeed<'de> for BoundedOwnersSeed {
+            type Value = Vec<u16>;
+
+            fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct OwnersVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for OwnersVisitor {
+                    type Value = Vec<u16>;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        write!(
+                            formatter,
+                            "a sequence of at most {MAX_VIRTUAL_PARTITIONS} virtual partition owners"
+                        )
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        let capacity = seq
+                            .size_hint()
+                            .map_or(0, |hint| hint.min(MAX_VIRTUAL_PARTITIONS));
+                        let mut owners = Vec::with_capacity(capacity);
+                        while let Some(owner) = seq.next_element::<u16>()? {
+                            if owners.len() >= MAX_VIRTUAL_PARTITIONS {
+                                return Err(serde::de::Error::custom(format!(
+                                    "virtual_partitions exceeds maximum {MAX_VIRTUAL_PARTITIONS}"
+                                )));
+                            }
+                            owners.push(owner);
+                        }
+                        Ok(owners)
+                    }
+                }
+
+                deserializer.deserialize_seq(OwnersVisitor)
+            }
+        }
+
+        struct VirtualPartitionMapVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for VirtualPartitionMapVisitor {
+            type Value = VirtualPartitionMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct VirtualPartitionMap")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let map_version = seq
+                    .next_element::<u64>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let shard_count = seq
+                    .next_element::<usize>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                validate_logical_shard_count(shard_count).map_err(serde::de::Error::custom)?;
+                let pin_shard_count = seq
+                    .next_element::<usize>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                let routing = seq
+                    .next_element::<ShardRouting>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                let owners = seq
+                    .next_element_seed(BoundedOwnersSeed)?
+                    .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                VirtualPartitionMap::from_parts(
+                    map_version,
+                    shard_count,
+                    pin_shard_count,
+                    routing,
+                    owners,
+                )
+                .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut map_version = None;
+                let mut shard_count = None;
+                let mut pin_shard_count = None;
+                let mut routing = None;
+                let mut owners = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::MapVersion => {
+                            if map_version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("map_version"));
+                            }
+                            map_version = Some(map.next_value()?);
+                        }
+                        Field::ShardCount => {
+                            if shard_count.is_some() {
+                                return Err(serde::de::Error::duplicate_field("shard_count"));
+                            }
+                            let value = map.next_value()?;
+                            validate_logical_shard_count(value)
+                                .map_err(serde::de::Error::custom)?;
+                            shard_count = Some(value);
+                        }
+                        Field::PinShardCount => {
+                            if pin_shard_count.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pin_shard_count"));
+                            }
+                            pin_shard_count = Some(map.next_value()?);
+                        }
+                        Field::Routing => {
+                            if routing.is_some() {
+                                return Err(serde::de::Error::duplicate_field("routing"));
+                            }
+                            routing = Some(map.next_value()?);
+                        }
+                        Field::Owners => {
+                            if owners.is_some() {
+                                return Err(serde::de::Error::duplicate_field("owners"));
+                            }
+                            owners = Some(map.next_value_seed(BoundedOwnersSeed)?);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let map_version =
+                    map_version.ok_or_else(|| serde::de::Error::missing_field("map_version"))?;
+                let shard_count =
+                    shard_count.ok_or_else(|| serde::de::Error::missing_field("shard_count"))?;
+                let pin_shard_count = pin_shard_count
+                    .ok_or_else(|| serde::de::Error::missing_field("pin_shard_count"))?;
+                let routing = routing.ok_or_else(|| serde::de::Error::missing_field("routing"))?;
+                let owners = owners.ok_or_else(|| serde::de::Error::missing_field("owners"))?;
+
+                VirtualPartitionMap::from_parts(
+                    map_version,
+                    shard_count,
+                    pin_shard_count,
+                    routing,
+                    owners,
+                )
+                .map_err(serde::de::Error::custom)
+            }
+        }
+
+        const FIELDS: &[&str] = &[
+            "map_version",
+            "shard_count",
+            "pin_shard_count",
+            "routing",
+            "owners",
+        ];
+        deserializer.deserialize_struct("VirtualPartitionMap", FIELDS, VirtualPartitionMapVisitor)
+    }
 }
 
 /// Single virtual-partition ownership reassignment in a rebalance plan.
@@ -160,6 +347,32 @@ fn validate_virtual_partition_count(virtual_partitions: usize) -> Result<(), Str
     }
 }
 
+fn validate_parts(
+    map_version: u64,
+    shard_count: usize,
+    pin_shard_count: usize,
+    owners: &[u16],
+) -> Result<(), String> {
+    if map_version == 0 {
+        return Err("virtual partition map_version must be >= 1".into());
+    }
+    validate_logical_shard_count(shard_count)?;
+    if !(1..=shard_count).contains(&pin_shard_count) {
+        return Err(format!(
+            "virtual partition pin_shard_count ({pin_shard_count}) must be 1..={shard_count}"
+        ));
+    }
+    validate_virtual_partition_count(owners.len())?;
+    for (vp, &owner) in owners.iter().enumerate() {
+        if usize::from(owner) >= shard_count {
+            return Err(format!(
+                "virtual partition {vp} owner {owner} exceeds shard_count {shard_count}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl VirtualPartitionMap {
     /// Builds an initial version-1 map assigning virtual partitions round-robin across shards.
     pub fn uniform(
@@ -175,27 +388,64 @@ impl VirtualPartitionMap {
         Ok(Self {
             map_version: 1,
             shard_count,
+            pin_shard_count: shard_count,
             routing,
             owners,
         })
     }
 
-    /// Validates version, shard count, power-of-two partition table size, and owner bounds.
+    /// Validates all bounds and invariants before constructing a [`VirtualPartitionMap`].
+    pub fn from_parts(
+        map_version: u64,
+        shard_count: usize,
+        pin_shard_count: usize,
+        routing: ShardRouting,
+        owners: Vec<u16>,
+    ) -> Result<Self, String> {
+        validate_parts(map_version, shard_count, pin_shard_count, &owners)?;
+        Ok(Self {
+            map_version,
+            shard_count,
+            pin_shard_count,
+            routing,
+            owners,
+        })
+    }
+
+    /// Returns the monotonic version of this virtual partition map.
+    pub const fn map_version(&self) -> u64 {
+        self.map_version
+    }
+
+    /// Returns the physical shard count covered by this map.
+    pub const fn shard_count(&self) -> usize {
+        self.shard_count
+    }
+
+    /// Returns the direct-pin shard ceiling (`s<N>__` with `N < pin_shard_count`).
+    pub const fn pin_shard_count(&self) -> usize {
+        self.pin_shard_count
+    }
+
+    /// Returns the key-to-partition routing strategy.
+    pub const fn routing(&self) -> ShardRouting {
+        self.routing
+    }
+
+    /// Returns the slice mapping each virtual partition ordinal to its physical shard.
+    pub fn owners(&self) -> &[u16] {
+        &self.owners
+    }
+
+    /// Validates version, shard count, pin shard count, power-of-two partition table size,
+    /// and owner bounds.
     pub fn validate(&self) -> Result<(), String> {
-        if self.map_version == 0 {
-            return Err("virtual partition map_version must be >= 1".into());
-        }
-        validate_logical_shard_count(self.shard_count)?;
-        validate_virtual_partition_count(self.owners.len())?;
-        for (vp, &owner) in self.owners.iter().enumerate() {
-            if usize::from(owner) >= self.shard_count {
-                return Err(format!(
-                    "virtual partition {vp} owner {owner} exceeds shard_count {}",
-                    self.shard_count
-                ));
-            }
-        }
-        Ok(())
+        validate_parts(
+            self.map_version,
+            self.shard_count,
+            self.pin_shard_count,
+            &self.owners,
+        )
     }
 
     /// Deterministically maps `key` to its virtual partition ordinal using SHA-256 bitmasking.
@@ -207,21 +457,85 @@ impl VirtualPartitionMap {
         (prefix & ((self.owners.len() as u64) - 1)) as usize
     }
 
-    /// Maps `key` to a physical shard ordinal, honoring explicit `s<N>__` pins under `HashTag`.
+    /// Maps `key` to a physical shard ordinal, honoring explicit `s<N>__` pins under `HashTag`
+    /// only when `N < self.pin_shard_count`.
     pub fn shard_for_key(&self, key: &str) -> usize {
         if self.shard_count <= 1 {
             return 0;
         }
         if self.routing == ShardRouting::HashTag
-            && let Some(ord) = parse_direct_shard_pin(key, self.shard_count)
+            && let Some(ord) = parse_direct_shard_pin(key, self.pin_shard_count)
         {
             return ord;
         }
         usize::from(self.owners[self.virtual_partition_for_key(key)])
     }
 
+    fn shard_partition_counts(&self) -> Vec<usize> {
+        let mut counts = vec![0usize; self.shard_count];
+        for &owner in &self.owners {
+            counts[usize::from(owner)] += 1;
+        }
+        counts
+    }
+
+    fn build_rebalance_plan(
+        &self,
+        target_shard_count: usize,
+        target_counts: &[usize],
+    ) -> Result<RebalancePlan, String> {
+        let next_version = self
+            .map_version
+            .checked_add(1)
+            .ok_or_else(|| "virtual partition map_version overflow".to_string())?;
+
+        let mut next_owners = self.owners.clone();
+        let mut assigned_counts = vec![0usize; target_shard_count];
+        let mut donated_vps = Vec::new();
+        for (vp, &owner) in self.owners.iter().enumerate() {
+            let shard = usize::from(owner);
+            if shard < target_shard_count && assigned_counts[shard] < target_counts[shard] {
+                assigned_counts[shard] += 1;
+            } else {
+                donated_vps.push(vp);
+            }
+        }
+
+        let mut receiver_cursor = 0usize;
+        let mut moves = Vec::with_capacity(donated_vps.len());
+        for vp in donated_vps {
+            while assigned_counts[receiver_cursor] >= target_counts[receiver_cursor] {
+                receiver_cursor += 1;
+            }
+            let from_shard = self.owners[vp];
+            let to_shard = receiver_cursor as u16;
+            next_owners[vp] = to_shard;
+            assigned_counts[receiver_cursor] += 1;
+            moves.push(PartitionMove {
+                virtual_partition: vp as u16,
+                from_shard,
+                to_shard,
+            });
+        }
+
+        Ok(RebalancePlan {
+            next_map: VirtualPartitionMap {
+                map_version: next_version,
+                shard_count: target_shard_count,
+                pin_shard_count: self.pin_shard_count,
+                routing: self.routing,
+                owners: next_owners,
+            },
+            moves,
+        })
+    }
+
     /// Plans an expansion to `target_shard_count`, moving partitions only from existing shards
     /// onto newly added shards `self.shard_count..target_shard_count`.
+    ///
+    /// Returns an error if post-split skew on the current map prevents zero-churn expansion
+    /// from reaching `max_load - min_load <= 1`; callers should use [`Self::plan_rebalance_balanced`]
+    /// in that case.
     pub fn plan_expand(&self, target_shard_count: usize) -> Result<RebalancePlan, String> {
         self.validate()?;
         if target_shard_count <= self.shard_count || target_shard_count > MAX_LOGICAL_SHARDS {
@@ -230,16 +544,9 @@ impl VirtualPartitionMap {
                 self.shard_count + 1
             ));
         }
-        let next_version = self
-            .map_version
-            .checked_add(1)
-            .ok_or_else(|| "virtual partition map_version overflow".to_string())?;
 
         let total_vps = self.owners.len();
-        let mut cur_counts = vec![0usize; self.shard_count];
-        for &owner in &self.owners {
-            cur_counts[usize::from(owner)] += 1;
-        }
+        let cur_counts = self.shard_partition_counts();
 
         // Water-fill targets across 0..target_shard_count while capping existing shards at their
         // current count so zero partitions move between existing shards.
@@ -258,47 +565,63 @@ impl VirtualPartitionMap {
             }
         }
 
-        let mut next_owners = self.owners.clone();
-        let mut kept_counts = vec![0usize; self.shard_count];
-        let mut donated_vps = Vec::new();
-        for (vp, &owner) in self.owners.iter().enumerate() {
-            let shard = usize::from(owner);
-            if kept_counts[shard] < target_counts[shard] {
-                kept_counts[shard] += 1;
-            } else {
-                donated_vps.push(vp);
+        let min_load = *target_counts.iter().min().unwrap_or(&0);
+        let max_load = *target_counts.iter().max().unwrap_or(&0);
+        if max_load - min_load > 1 {
+            return Err(format!(
+                "zero-churn plan_expand to {target_shard_count} shards cannot balance post-split partition skew (min_load={min_load}, max_load={max_load}); use plan_rebalance_balanced instead"
+            ));
+        }
+
+        self.build_rebalance_plan(target_shard_count, &target_counts)
+    }
+
+    /// Plans a balanced rebalance to `target_shard_count`, permitting bounded existing-shard
+    /// donations so `max_load - min_load <= 1` across all target shards while minimizing moved
+    /// virtual partitions.
+    pub fn plan_rebalance_balanced(
+        &self,
+        target_shard_count: usize,
+    ) -> Result<RebalancePlan, String> {
+        self.validate()?;
+        validate_logical_shard_count(target_shard_count)?;
+        if target_shard_count < self.pin_shard_count {
+            return Err(format!(
+                "target_shard_count ({target_shard_count}) must be >= pin_shard_count ({})",
+                self.pin_shard_count
+            ));
+        }
+
+        let cur_counts = self.shard_partition_counts();
+        let total_vps = self.owners.len();
+        let base = total_vps / target_shard_count;
+        let extra = total_vps % target_shard_count;
+
+        let mut target_counts = vec![base; target_shard_count];
+        let mut remaining_extra = extra;
+
+        // First award `base + 1` to existing shards holding at least `base + 1` partitions so
+        // they keep one more existing partition and minimize total moves.
+        for shard in 0..self.shard_count.min(target_shard_count) {
+            if remaining_extra == 0 {
+                break;
+            }
+            if cur_counts[shard] > base {
+                target_counts[shard] += 1;
+                remaining_extra -= 1;
+            }
+        }
+        for target_count in &mut target_counts {
+            if remaining_extra == 0 {
+                break;
+            }
+            if *target_count == base {
+                *target_count += 1;
+                remaining_extra -= 1;
             }
         }
 
-        let mut new_shard_cursor = self.shard_count;
-        let mut assigned_to_new = vec![0usize; target_shard_count - self.shard_count];
-        let mut moves = Vec::with_capacity(donated_vps.len());
-        for vp in donated_vps {
-            while assigned_to_new[new_shard_cursor - self.shard_count]
-                >= target_counts[new_shard_cursor]
-            {
-                new_shard_cursor += 1;
-            }
-            let from_shard = self.owners[vp];
-            let to_shard = new_shard_cursor as u16;
-            next_owners[vp] = to_shard;
-            assigned_to_new[new_shard_cursor - self.shard_count] += 1;
-            moves.push(PartitionMove {
-                virtual_partition: vp as u16,
-                from_shard,
-                to_shard,
-            });
-        }
-
-        Ok(RebalancePlan {
-            next_map: VirtualPartitionMap {
-                map_version: next_version,
-                shard_count: target_shard_count,
-                routing: self.routing,
-                owners: next_owners,
-            },
-            moves,
-        })
+        self.build_rebalance_plan(target_shard_count, &target_counts)
     }
 
     /// Plans a targeted split of `hot_shard` onto one new shard (`self.shard_count`), moving
@@ -357,6 +680,7 @@ impl VirtualPartitionMap {
             next_map: VirtualPartitionMap {
                 map_version: next_version,
                 shard_count: new_shard_count,
+                pin_shard_count: self.pin_shard_count,
                 routing: self.routing,
                 owners: next_owners,
             },
@@ -368,6 +692,18 @@ impl VirtualPartitionMap {
     pub fn diff(&self, next: &VirtualPartitionMap) -> Result<Vec<PartitionMove>, String> {
         self.validate()?;
         next.validate()?;
+        if self.routing != next.routing {
+            return Err(format!(
+                "routing strategy mismatch: {:?} vs {:?}",
+                self.routing, next.routing
+            ));
+        }
+        if self.pin_shard_count != next.pin_shard_count {
+            return Err(format!(
+                "pin_shard_count mismatch: {} vs {}",
+                self.pin_shard_count, next.pin_shard_count
+            ));
+        }
         if self.owners.len() != next.owners.len() {
             return Err(format!(
                 "virtual partition count mismatch: {} vs {}",
@@ -720,7 +1056,11 @@ mod tests {
 
         let valid_min = VirtualPartitionMap::uniform(1, 1, ShardRouting::KeyHash).unwrap();
         valid_min.validate().unwrap();
-        assert_eq!(valid_min.map_version, 1);
+        assert_eq!(valid_min.map_version(), 1);
+        assert_eq!(valid_min.shard_count(), 1);
+        assert_eq!(valid_min.pin_shard_count(), 1);
+        assert_eq!(valid_min.routing(), ShardRouting::KeyHash);
+        assert_eq!(valid_min.owners(), &[0]);
 
         let valid_max = VirtualPartitionMap::uniform(
             MAX_LOGICAL_SHARDS,
@@ -729,6 +1069,10 @@ mod tests {
         )
         .unwrap();
         valid_max.validate().unwrap();
+        assert_eq!(valid_max.shard_count(), MAX_LOGICAL_SHARDS);
+        assert_eq!(valid_max.pin_shard_count(), MAX_LOGICAL_SHARDS);
+        assert_eq!(valid_max.routing(), ShardRouting::HashTag);
+        assert_eq!(valid_max.owners().len(), MAX_VIRTUAL_PARTITIONS);
 
         assert!(VirtualPartitionMap::uniform(0, 16, ShardRouting::KeyHash).is_err());
         assert!(VirtualPartitionMap::uniform(1025, 16, ShardRouting::KeyHash).is_err());
@@ -740,26 +1084,108 @@ mod tests {
                 .is_err()
         );
 
-        let mut bad_version = VirtualPartitionMap::uniform(4, 16, ShardRouting::KeyHash).unwrap();
-        bad_version.map_version = 0;
-        assert!(bad_version.validate().is_err());
+        let constructed = VirtualPartitionMap::from_parts(
+            7,
+            4,
+            3,
+            ShardRouting::HashTag,
+            vec![0, 1, 2, 3, 0, 1, 2, 3],
+        )
+        .unwrap();
+        assert_eq!(constructed.map_version(), 7);
+        assert_eq!(constructed.shard_count(), 4);
+        assert_eq!(constructed.pin_shard_count(), 3);
+        assert_eq!(constructed.routing(), ShardRouting::HashTag);
+        assert_eq!(constructed.owners(), &[0, 1, 2, 3, 0, 1, 2, 3]);
 
-        let mut non_pow2 = VirtualPartitionMap::uniform(4, 16, ShardRouting::KeyHash).unwrap();
-        non_pow2.owners.pop();
-        assert!(non_pow2.validate().is_err());
-
-        let mut bad_shard = VirtualPartitionMap::uniform(4, 16, ShardRouting::KeyHash).unwrap();
-        bad_shard.shard_count = 0;
-        assert!(bad_shard.validate().is_err());
-
-        let mut out_of_range_owner =
-            VirtualPartitionMap::uniform(4, 16, ShardRouting::KeyHash).unwrap();
-        out_of_range_owner.owners[15] = 4;
-        assert!(out_of_range_owner.validate().is_err());
+        assert!(
+            VirtualPartitionMap::from_parts(0, 4, 4, ShardRouting::KeyHash, vec![0, 1, 2, 3])
+                .is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(1, 0, 1, ShardRouting::KeyHash, vec![0, 0, 0, 0])
+                .is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(1, 1025, 4, ShardRouting::KeyHash, vec![0, 1, 2, 3])
+                .is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(1, 4, 0, ShardRouting::KeyHash, vec![0, 1, 2, 3])
+                .is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(1, 4, 5, ShardRouting::KeyHash, vec![0, 1, 2, 3])
+                .is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(1, 4, 4, ShardRouting::KeyHash, vec![0, 1, 2]).is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(1, 4, 4, ShardRouting::KeyHash, vec![0, 1, 2, 4])
+                .is_err()
+        );
+        assert!(
+            VirtualPartitionMap::from_parts(
+                1,
+                4,
+                4,
+                ShardRouting::KeyHash,
+                vec![0; MAX_VIRTUAL_PARTITIONS * 2],
+            )
+            .is_err()
+        );
 
         let json = serde_json::to_string(&valid_min).unwrap();
         let decoded: VirtualPartitionMap = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, valid_min);
+
+        let seq_json = "[2,4,3,\"hash_tag\",[0,1,2,3]]";
+        let decoded_seq: VirtualPartitionMap = serde_json::from_str(seq_json).unwrap();
+        assert_eq!(decoded_seq.map_version(), 2);
+        assert_eq!(decoded_seq.shard_count(), 4);
+        assert_eq!(decoded_seq.pin_shard_count(), 3);
+        assert_eq!(decoded_seq.routing(), ShardRouting::HashTag);
+        assert_eq!(decoded_seq.owners(), &[0, 1, 2, 3]);
+
+        // Bounded Deserialize rejects > MAX_VIRTUAL_PARTITIONS owners before accepting oversized maps.
+        let oversized_owners = vec![0u16; MAX_VIRTUAL_PARTITIONS + 1];
+        let oversized_json = serde_json::json!({
+            "map_version": 1,
+            "shard_count": 4,
+            "pin_shard_count": 4,
+            "routing": "key_hash",
+            "owners": oversized_owners,
+        })
+        .to_string();
+        let err = serde_json::from_str::<VirtualPartitionMap>(&oversized_json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("exceeds maximum {MAX_VIRTUAL_PARTITIONS}")),
+            "unexpected error: {err}"
+        );
+
+        let oversized_seq_json =
+            serde_json::json!([1, 4, 4, "key_hash", vec![0u16; MAX_VIRTUAL_PARTITIONS + 1]])
+                .to_string();
+        assert!(serde_json::from_str::<VirtualPartitionMap>(&oversized_seq_json).is_err());
+
+        for bad_json in [
+            r#"{"map_version":0,"shard_count":4,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
+            r#"{"map_version":1,"shard_count":0,"pin_shard_count":1,"routing":"key_hash","owners":[0]}"#,
+            r#"{"map_version":1,"shard_count":1025,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
+            r#"{"map_version":1,"shard_count":4,"pin_shard_count":0,"routing":"key_hash","owners":[0,1,2,3]}"#,
+            r#"{"map_version":1,"shard_count":4,"pin_shard_count":5,"routing":"key_hash","owners":[0,1,2,3]}"#,
+            r#"{"map_version":1,"shard_count":4,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2]}"#,
+            r#"{"map_version":1,"shard_count":4,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,4]}"#,
+            r#"{"map_version":1,"shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
+            r#"{"map_version":1,"shard_count":4,"shard_count":4,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<VirtualPartitionMap>(bad_json).is_err(),
+                "expected deserialization error for {bad_json}"
+            );
+        }
     }
 
     #[test]
@@ -926,10 +1352,160 @@ mod tests {
             );
         }
 
-        // s512__doc falls back to hash on 512 shards, then becomes direct pin 512 on 513 and 1024.
-        assert_eq!(split_plan.next_map.shard_for_key("s512__doc"), 512);
-        assert_eq!(expand_plan.next_map.shard_for_key("s512__doc"), 512);
-        assert_eq!(expand_plan.next_map.shard_for_key("s1023__doc"), 1023);
+        // pin_shard_count remains 512 across splits and expansions, so keys >= 512 continue
+        // routing via virtual partitions instead of jumping outside diff()/moves.
+        assert_eq!(split_plan.next_map.pin_shard_count(), 512);
+        assert_eq!(expand_plan.next_map.pin_shard_count(), 512);
+        assert_eq!(
+            split_plan.next_map.shard_for_key("s512__doc"),
+            v1.shard_for_key("s512__doc")
+        );
+        assert_eq!(
+            split_plan.next_map.shard_for_key("s512__doc"),
+            usize::from(
+                split_plan.next_map.owners()
+                    [split_plan.next_map.virtual_partition_for_key("s512__doc")]
+            )
+        );
+        assert_eq!(
+            expand_plan.next_map.shard_for_key("s1023__doc"),
+            usize::from(
+                expand_plan.next_map.owners()
+                    [expand_plan.next_map.virtual_partition_for_key("s1023__doc")]
+            )
+        );
+    }
+
+    #[test]
+    fn hot_shard_split_512_to_513_prevents_s512_pin_bypass() {
+        let v1 =
+            VirtualPartitionMap::uniform(512, DEFAULT_VIRTUAL_PARTITIONS, ShardRouting::HashTag)
+                .unwrap();
+        assert_eq!(v1.pin_shard_count(), 512);
+        let pre_split_shard = v1.shard_for_key("s512__doc");
+        assert_eq!(pre_split_shard, 88);
+
+        let hot_shard = 7usize;
+        let split_plan = v1.plan_hot_shard_split(hot_shard, 513).unwrap();
+        assert_eq!(split_plan.next_map.shard_count(), 513);
+        assert_eq!(split_plan.next_map.pin_shard_count(), 512);
+        assert_eq!(split_plan.next_map.shard_for_key("s512__doc"), 88);
+
+        let moved_vps: Vec<usize> = split_plan
+            .moves
+            .iter()
+            .map(|mv| usize::from(mv.virtual_partition))
+            .collect();
+        for i in 0..2_000 {
+            let key = format!("s512__item-{i:04}");
+            let vp = v1.virtual_partition_for_key(&key);
+            let before = v1.shard_for_key(&key);
+            let after = split_plan.next_map.shard_for_key(&key);
+            if before != after {
+                assert!(
+                    moved_vps.contains(&vp),
+                    "key {key} jumped {before}->{after} without a recorded move for vp {vp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn post_split_skew_plan_expand_rejects_and_plan_rebalance_balanced_balances() {
+        // [16, 16, 16, 16] -> hot split shard 0 -> [8, 16, 16, 16, 8]
+        let v1 = VirtualPartitionMap::uniform(4, 64, ShardRouting::KeyHash).unwrap();
+        let split = v1.plan_hot_shard_split(0, 5).unwrap();
+        assert_eq!(split.next_map.pin_shard_count(), 4);
+
+        let mut post_split_counts = vec![0usize; 5];
+        for &owner in split.next_map.owners() {
+            post_split_counts[usize::from(owner)] += 1;
+        }
+        assert_eq!(post_split_counts, vec![8, 16, 16, 16, 8]);
+
+        let expand_err = split.next_map.plan_expand(6).unwrap_err();
+        assert!(
+            expand_err.contains("plan_rebalance_balanced"),
+            "expected guidance toward plan_rebalance_balanced, got: {expand_err}"
+        );
+
+        let rebalanced = split.next_map.plan_rebalance_balanced(6).unwrap();
+        rebalanced.next_map.validate().unwrap();
+        assert_eq!(rebalanced.next_map.map_version(), 3);
+        assert_eq!(rebalanced.next_map.shard_count(), 6);
+        assert_eq!(rebalanced.next_map.pin_shard_count(), 4);
+
+        let mut balanced_counts = [0usize; 6];
+        for &owner in rebalanced.next_map.owners() {
+            balanced_counts[usize::from(owner)] += 1;
+        }
+        let min_load = *balanced_counts.iter().min().unwrap();
+        let max_load = *balanced_counts.iter().max().unwrap();
+        assert_eq!((min_load, max_load), (10, 11));
+        assert!(balanced_counts.iter().all(|&c| (10..=11).contains(&c)));
+        // Shards 1, 2, 3 must donate at least 16 - 11 = 5 each = 15 total; minimum is achieved.
+        assert_eq!(rebalanced.moves.len(), 15);
+        assert_eq!(
+            rebalanced.moves,
+            split.next_map.diff(&rebalanced.next_map).unwrap()
+        );
+
+        // Same-shard-count rebalance also resolves skew with minimum moves.
+        let same_count_rebalance = split.next_map.plan_rebalance_balanced(5).unwrap();
+        same_count_rebalance.next_map.validate().unwrap();
+        let mut same_counts = [0usize; 5];
+        for &owner in same_count_rebalance.next_map.owners() {
+            same_counts[usize::from(owner)] += 1;
+        }
+        assert_eq!(*same_counts.iter().min().unwrap(), 12);
+        assert_eq!(*same_counts.iter().max().unwrap(), 13);
+        assert_eq!(same_count_rebalance.moves.len(), 9);
+        assert_eq!(
+            same_count_rebalance.moves,
+            split.next_map.diff(&same_count_rebalance.next_map).unwrap()
+        );
+
+        assert!(split.next_map.plan_rebalance_balanced(0).is_err());
+        assert!(split.next_map.plan_rebalance_balanced(3).is_err());
+        assert!(split.next_map.plan_rebalance_balanced(1025).is_err());
+    }
+
+    #[test]
+    fn diff_rejects_routing_and_pin_shard_count_mismatches() {
+        let base = VirtualPartitionMap::uniform(4, 16, ShardRouting::KeyHash).unwrap();
+        let routing_changed =
+            VirtualPartitionMap::from_parts(2, 4, 4, ShardRouting::HashTag, base.owners().to_vec())
+                .unwrap();
+        let routing_err = base.diff(&routing_changed).unwrap_err();
+        assert!(
+            routing_err.contains("routing strategy mismatch"),
+            "unexpected routing error: {routing_err}"
+        );
+
+        let routing_changed_rev = VirtualPartitionMap::from_parts(
+            2,
+            4,
+            4,
+            ShardRouting::KeyHash,
+            routing_changed.owners().to_vec(),
+        )
+        .unwrap();
+        let base_ht = VirtualPartitionMap::uniform(4, 16, ShardRouting::HashTag).unwrap();
+        assert!(base_ht.diff(&routing_changed_rev).is_err());
+
+        let expanded = VirtualPartitionMap::from_parts(
+            2,
+            5,
+            5,
+            ShardRouting::HashTag,
+            base_ht.owners().to_vec(),
+        )
+        .unwrap();
+        let pin_err = base_ht.diff(&expanded).unwrap_err();
+        assert!(
+            pin_err.contains("pin_shard_count mismatch"),
+            "unexpected pin_shard_count error: {pin_err}"
+        );
     }
 
     #[test]
@@ -1024,6 +1600,35 @@ mod tests {
             assert_eq!(est.total_corpus_bytes, 37_024_000_000_000);
             assert_eq!(est.exceeds_current_oss_shard_limit, exceeds_oss);
             assert!(!est.exceeds_tenant_catalog_budget);
+        }
+
+        // 4B x 4096d (4-bit RaBitQ, F32 rerank) across 512, 1024, 2048, and 4096 shards.
+        for (shards, expected_vps, exceeds_oss, exceeds_catalog) in [
+            (512usize, 7_812_500_u64, false, false),
+            (1_024, 3_906_250, false, false),
+            (2_048, 1_953_125, true, false),
+            (4_096, 976_563, true, true),
+        ] {
+            let est = estimate_scale_layout(&ScaleLayoutSpec {
+                total_vectors: 4_000_000_000,
+                dimension: 4_096,
+                shard_count: shards,
+                reader_ram_bytes: reader_ram,
+                rerank_precision_bytes: 4,
+                rabitq_bits: 4,
+                average_metadata_bytes_per_vector: 64,
+            })
+            .unwrap();
+            assert_eq!(est.padded_dimension, 4_096);
+            assert_eq!(est.vectors_per_shard, expected_vps);
+            assert_eq!(est.compact_code_bytes_per_shard, expected_vps * 2_064);
+            assert_eq!(est.rerank_bytes_per_shard, expected_vps * 16_448);
+            assert_eq!(est.total_shard_bytes, expected_vps * 18_512);
+            assert_eq!(est.total_corpus_bytes, 74_048_000_000_000);
+            assert_eq!(est.catalog_entries_with_single_bucket, shards + 1);
+            assert_eq!(est.exceeds_current_oss_shard_limit, exceeds_oss);
+            assert_eq!(est.exceeds_tenant_catalog_budget, exceeds_catalog);
+            assert!((0.0..=1.0).contains(&est.warm_cache_fraction_per_reader));
         }
 
         // Non-multiple-of-64 dimension pads up to next 64-element boundary.
