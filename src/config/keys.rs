@@ -3,8 +3,8 @@ use super::MAX_PRIVATE_PROFILE_BYTES;
 use crate::{
     Error, Result,
     crypto::{
-        DataKey, EnvelopeCodec, KeyContext, KeyManager, LocalKeyManager, SecretKey,
-        TenantKeyProvider, WrappedKey,
+        DataKey, EnvelopeAlgorithm, EnvelopeCodec, HybridMlKemKeyManager, KeyContext, KeyManager,
+        LocalKeyManager, ML_KEM_1024_SECRET_KEY_LEN, SecretKey, TenantKeyProvider, WrappedKey,
     },
 };
 use async_trait::async_trait;
@@ -91,10 +91,15 @@ struct Version {
     key_id: String,
     #[serde(deserialize_with = "deserialize_secret")]
     key_hex: Zeroizing<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_secret")]
+    ml_kem_1024_secret_key_hex: Option<Zeroizing<String>>,
 }
 impl Drop for Version {
     fn drop(&mut self) {
         self.key_hex.zeroize();
+        if let Some(secret) = &mut self.ml_kem_1024_secret_key_hex {
+            secret.zeroize();
+        }
     }
 }
 struct ScopedKeys {
@@ -109,6 +114,16 @@ impl KeyManager for ScopedKeys {
             .generate_data_key(context)
             .await
     }
+    async fn generate_data_key_for_envelope(
+        &self,
+        context: &KeyContext,
+    ) -> Result<(DataKey, EnvelopeAlgorithm)> {
+        self.tenants
+            .get(&context.index.tenant)
+            .ok_or(Error::Unauthorized)?
+            .generate_data_key_for_envelope(context)
+            .await
+    }
     async fn unwrap_data_key(
         &self,
         context: &KeyContext,
@@ -118,6 +133,18 @@ impl KeyManager for ScopedKeys {
             .get(&context.index.tenant)
             .ok_or(Error::Unauthorized)?
             .unwrap_data_key(context, wrapped)
+            .await
+    }
+    async fn unwrap_data_key_for_algorithm(
+        &self,
+        context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        self.tenants
+            .get(&context.index.tenant)
+            .ok_or(Error::Unauthorized)?
+            .unwrap_data_key_for_algorithm(context, algorithm, wrapped)
             .await
     }
 }
@@ -138,6 +165,13 @@ impl ReloadableKeyManager {
             required_tenants,
             epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    fn snapshot(&self) -> Arc<dyn KeyManager> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Parse and validate `bytes`, build the replacement per-tenant keys, and
@@ -168,12 +202,16 @@ impl KeyManager for ReloadableKeyManager {
     }
 
     async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
-        let manager = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        manager.generate_data_key(context).await
+        self.snapshot().generate_data_key(context).await
+    }
+
+    async fn generate_data_key_for_envelope(
+        &self,
+        context: &KeyContext,
+    ) -> Result<(DataKey, EnvelopeAlgorithm)> {
+        self.snapshot()
+            .generate_data_key_for_envelope(context)
+            .await
     }
 
     async fn unwrap_data_key(
@@ -181,12 +219,18 @@ impl KeyManager for ReloadableKeyManager {
         context: &KeyContext,
         wrapped: &WrappedKey,
     ) -> Result<SecretKey> {
-        let manager = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        manager.unwrap_data_key(context, wrapped).await
+        self.snapshot().unwrap_data_key(context, wrapped).await
+    }
+
+    async fn unwrap_data_key_for_algorithm(
+        &self,
+        context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        self.snapshot()
+            .unwrap_data_key_for_algorithm(context, algorithm, wrapped)
+            .await
     }
 }
 
@@ -422,7 +466,8 @@ impl KeyProfile {
             {
                 return Err(Error::Invalid("invalid encryption key scope".into()));
             }
-            let mut keys = BTreeMap::new();
+            type ParsedTenantKeyVersion = (SecretKey, Option<Zeroizing<Vec<u8>>>);
+            let mut keys: BTreeMap<String, ParsedTenantKeyVersion> = BTreeMap::new();
             for version in tenant.keys {
                 if keys.contains_key(&version.key_id)
                     || version.key_hex.len() != 64
@@ -435,22 +480,62 @@ impl KeyProfile {
                     *octet = u8::from_str_radix(&version.key_hex[i * 2..i * 2 + 2], 16)
                         .map_err(|_| Error::Invalid("invalid encryption key material".into()))?;
                 }
-                keys.insert(version.key_id.clone(), SecretKey::new(*secret));
+                let ml_kem_sk = version
+                    .ml_kem_1024_secret_key_hex
+                    .as_deref()
+                    .map(|hex| decode_ml_kem_1024_secret_key(hex.as_str()))
+                    .transpose()?;
+                keys.insert(version.key_id.clone(), (SecretKey::new(*secret), ml_kem_sk));
             }
-            let current = keys
+            let (current_kek, current_sk) = keys
                 .remove(&tenant.current_key_id)
                 .ok_or_else(|| Error::Invalid("current encryption key is missing".into()))?;
-            let manager = if let Some((id, secret)) = keys.pop_first() {
-                let manager = LocalKeyManager::new(tenant.tenant.clone(), id, secret)?;
-                for (id, secret) in keys {
-                    manager.rotate(id, secret).await?;
+            let manager: Arc<dyn KeyManager> = match current_sk {
+                Some(current_sk) => {
+                    let manager = HybridMlKemKeyManager::from_keypair_bytes(
+                        tenant.tenant.clone(),
+                        tenant.current_key_id.clone(),
+                        current_kek,
+                        &current_sk,
+                    )?;
+                    for (id, (kek, hist_sk)) in keys {
+                        match hist_sk {
+                            Some(hist_sk) => {
+                                manager
+                                    .register_historical_hybrid_key(id, kek, &hist_sk)
+                                    .await?;
+                            }
+                            None => {
+                                manager.register_legacy_aes256_gcm_key(id, kek).await?;
+                            }
+                        }
+                    }
+                    Arc::new(manager)
                 }
-                manager.rotate(tenant.current_key_id, current).await?;
-                manager
-            } else {
-                LocalKeyManager::new(tenant.tenant.clone(), tenant.current_key_id, current)?
+                None => {
+                    if keys.values().any(|(_, sk)| sk.is_some()) {
+                        return Err(Error::Invalid(
+                            "active classical key cannot mix with historical hybrid key".into(),
+                        ));
+                    }
+                    let manager = if let Some((id, (secret, _))) = keys.pop_first() {
+                        let manager = LocalKeyManager::new(tenant.tenant.clone(), id, secret)?;
+                        for (id, (secret, _)) in keys {
+                            manager.rotate(id, secret).await?;
+                        }
+                        manager.rotate(tenant.current_key_id, current_kek).await?;
+                        manager
+                    } else {
+                        LocalKeyManager::new(
+                            tenant.tenant.clone(),
+                            tenant.current_key_id,
+                            current_kek,
+                        )?
+                    };
+                    Arc::new(manager)
+                }
             };
-            tenants.insert(tenant.tenant, Arc::new(manager));
+            tenants.insert(tenant.tenant, manager);
         }
         Ok(ScopedKeys { tenants })
     }
@@ -467,5 +552,405 @@ impl KeyProfile {
             ));
         }
         Ok(())
+    }
+}
+
+fn decode_ml_kem_1024_secret_key(hex: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if hex.len() != ML_KEM_1024_SECRET_KEY_LEN * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("invalid encryption key material".into()));
+    }
+    let mut secret = Zeroizing::new(vec![0u8; ML_KEM_1024_SECRET_KEY_LEN]);
+    for (i, octet) in secret.iter_mut().enumerate() {
+        *octet = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| Error::Invalid("invalid encryption key material".into()))?;
+    }
+    Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{crypto::inspect_envelope, model::IndexId};
+    use aws_lc_rs::constant_time::verify_slices_are_equal;
+    use serde_json::json;
+    use std::fmt::Write as _;
+
+    fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
+        let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+        for byte in bytes {
+            let _ = write!(&mut *out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn context(tenant: &str) -> KeyContext {
+        KeyContext {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: "index".into(),
+            },
+            object_key: format!(
+                "v1/tenants/{tenant}/indexes/index/wal/11111111-1111-4111-8111-111111111111"
+            ),
+        }
+    }
+
+    fn classical_version(key_id: &str, fill: u8) -> serde_json::Value {
+        json!({
+            "key_id": key_id,
+            "key_hex": encode_hex(&[fill; 32]).as_str(),
+        })
+    }
+
+    fn hybrid_version(key_id: &str, fill: u8, ml_kem_sk: &[u8]) -> serde_json::Value {
+        json!({
+            "key_id": key_id,
+            "key_hex": encode_hex(&[fill; 32]).as_str(),
+            "ml_kem_1024_secret_key_hex": encode_hex(ml_kem_sk).as_str(),
+        })
+    }
+
+    #[tokio::test]
+    async fn mixed_tenant_profile_routes_classical_and_hybrid_through_one_codec() {
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let profile_json = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [
+                {
+                    "tenant": "tenant-v1",
+                    "current_key_id": "v1",
+                    "keys": [classical_version("v1", 0x11)],
+                },
+                {
+                    "tenant": "tenant-v2",
+                    "current_key_id": "v2",
+                    "keys": [hybrid_version("v2", 0x22, &sk_v2)],
+                },
+            ],
+        }))
+        .unwrap();
+
+        let profile = KeyProfile::from_json(&profile_json).await.unwrap();
+        let ctx_v1 = context("tenant-v1");
+        let ctx_v2 = context("tenant-v2");
+
+        let ct_v1 = profile
+            .codec
+            .encrypt(&ctx_v1, b"classical-payload")
+            .await
+            .unwrap();
+        let ct_v2 = profile
+            .codec
+            .encrypt(&ctx_v2, b"hybrid-payload")
+            .await
+            .unwrap();
+
+        let info_v1 = inspect_envelope(&ct_v1).unwrap();
+        let info_v2 = inspect_envelope(&ct_v2).unwrap();
+        assert_eq!(info_v1.algorithm, EnvelopeAlgorithm::Aes256GcmV1);
+        assert_eq!(info_v1.key_id, "v1");
+        assert_eq!(
+            info_v2.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(info_v2.key_id, "v2");
+
+        assert_eq!(
+            profile
+                .codec
+                .decrypt(&ctx_v1, &ct_v1)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"classical-payload"
+        );
+        assert_eq!(
+            profile
+                .codec
+                .decrypt(&ctx_v2, &ct_v2)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"hybrid-payload"
+        );
+        assert!(matches!(
+            profile.codec.decrypt(&ctx_v1, &ct_v2).await,
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            profile.codec.decrypt(&ctx_v2, &ct_v1).await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // Direct KeyManager forwarding preserves atomic (DataKey, EnvelopeAlgorithm) and unwrap checks.
+        let keys = profile.keys();
+        let (dk_v1, alg_v1) = keys.generate_data_key_for_envelope(&ctx_v1).await.unwrap();
+        let (dk_v2, alg_v2) = keys.generate_data_key_for_envelope(&ctx_v2).await.unwrap();
+        assert_eq!(alg_v1, EnvelopeAlgorithm::Aes256GcmV1);
+        assert_eq!(alg_v2, EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1);
+
+        let unwrapped_v1 = keys
+            .unwrap_data_key_for_algorithm(&ctx_v1, alg_v1, &dk_v1.wrapped)
+            .await
+            .unwrap();
+        let unwrapped_v2 = keys
+            .unwrap_data_key_for_algorithm(&ctx_v2, alg_v2, &dk_v2.wrapped)
+            .await
+            .unwrap();
+        assert!(
+            verify_slices_are_equal(unwrapped_v1.as_bytes(), dk_v1.plaintext.as_bytes()).is_ok()
+        );
+        assert!(
+            verify_slices_are_equal(unwrapped_v2.as_bytes(), dk_v2.plaintext.as_bytes()).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn rolling_upgrade_from_classical_to_hybrid_via_reload_preserves_legacy_and_bumps_epoch()
+    {
+        let ctx = context("tenant-a");
+        let initial_json = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [{
+                "tenant": "tenant-a",
+                "current_key_id": "v1",
+                "keys": [classical_version("v1", 0x10)],
+            }],
+        }))
+        .unwrap();
+
+        let profile = KeyProfile::from_json(&initial_json).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+
+        let cached_codec =
+            EnvelopeCodec::new(profile.keys()).with_dek_cache(16, Duration::from_secs(60));
+        let ct_v1 = profile
+            .codec
+            .encrypt(&ctx, b"legacy-v1-object")
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v1).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+        // Populate DekCache at epoch 0.
+        assert_eq!(
+            cached_codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"legacy-v1-object"
+        );
+
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let upgraded_json = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [{
+                "tenant": "tenant-a",
+                "current_key_id": "v2",
+                "keys": [
+                    classical_version("v1", 0x10),
+                    hybrid_version("v2", 0x20, &sk_v2),
+                ],
+            }],
+        }))
+        .unwrap();
+        profile.reload_from_json(&upgraded_json).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 1);
+
+        let ct_v2 = profile
+            .codec
+            .encrypt(&ctx, b"hybrid-v2-object")
+            .await
+            .unwrap();
+        let info_v2 = inspect_envelope(&ct_v2).unwrap();
+        assert_eq!(
+            info_v2.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(info_v2.key_id, "v2");
+
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"legacy-v1-object"
+        );
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v2).await.unwrap().as_ref(),
+            b"hybrid-v2-object"
+        );
+        assert_eq!(
+            cached_codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"legacy-v1-object"
+        );
+        assert_eq!(
+            cached_codec.decrypt(&ctx, &ct_v2).await.unwrap().as_ref(),
+            b"hybrid-v2-object"
+        );
+
+        // Rotate again to hybrid v3, keeping historical hybrid v2 and retiring legacy v1.
+        // Without calling cached_codec.clear_dek_cache(), the epoch bump invalidates cached v1 DEK.
+        let sk_v3 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let rotated_json = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [{
+                "tenant": "tenant-a",
+                "current_key_id": "v3",
+                "keys": [
+                    hybrid_version("v2", 0x20, &sk_v2),
+                    hybrid_version("v3", 0x30, &sk_v3),
+                ],
+            }],
+        }))
+        .unwrap();
+        profile.reload_from_json(&rotated_json).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 2);
+
+        let ct_v3 = profile
+            .codec
+            .encrypt(&ctx, b"hybrid-v3-object")
+            .await
+            .unwrap();
+        assert_eq!(inspect_envelope(&ct_v3).unwrap().key_id, "v3");
+        assert_eq!(
+            cached_codec.decrypt(&ctx, &ct_v2).await.unwrap().as_ref(),
+            b"hybrid-v2-object"
+        );
+        assert_eq!(
+            cached_codec.decrypt(&ctx, &ct_v3).await.unwrap().as_ref(),
+            b"hybrid-v3-object"
+        );
+        assert!(matches!(
+            cached_codec.decrypt(&ctx, &ct_v1).await,
+            Err(Error::Dependency(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_ml_kem_config_and_preserves_active_hybrid_on_failed_reload() {
+        let valid_sk = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let valid_hex = encode_hex(&valid_sk);
+
+        let make_single = |keys: serde_json::Value, current: &str| {
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": current,
+                    "keys": keys,
+                }],
+            }))
+            .unwrap()
+        };
+
+        // 1. Bad hex lengths: short, odd, and too-long.
+        for bad_hex in [
+            "ab".repeat(32),
+            format!("{}a", "ab".repeat(ML_KEM_1024_SECRET_KEY_LEN)),
+            "ab".repeat(ML_KEM_1024_SECRET_KEY_LEN + 1),
+        ] {
+            let bytes = make_single(
+                json!([{
+                    "key_id": "v1",
+                    "key_hex": encode_hex(&[0x11; 32]).as_str(),
+                    "ml_kem_1024_secret_key_hex": bad_hex,
+                }]),
+                "v1",
+            );
+            assert!(matches!(
+                KeyProfile::from_json(&bytes).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        // 2. Non-hex ASCII characters and non-ASCII characters.
+        let mut non_hex = valid_hex.as_str().to_owned();
+        non_hex.replace_range(0..1, "z");
+        let bytes_non_hex = make_single(
+            json!([{
+                "key_id": "v1",
+                "key_hex": encode_hex(&[0x11; 32]).as_str(),
+                "ml_kem_1024_secret_key_hex": non_hex,
+            }]),
+            "v1",
+        );
+        assert!(matches!(
+            KeyProfile::from_json(&bytes_non_hex).await,
+            Err(Error::Invalid(_))
+        ));
+
+        // 3. Corrupt ML-KEM secret bytes (valid hex length, fails pairwise consistency check).
+        let mut corrupt_sk = Zeroizing::new(valid_sk.to_vec());
+        corrupt_sk[ML_KEM_1024_SECRET_KEY_LEN - 100] ^= 0xff;
+        let bytes_corrupt = make_single(json!([hybrid_version("v1", 0x11, &corrupt_sk)]), "v1");
+        assert!(matches!(
+            KeyProfile::from_json(&bytes_corrupt).await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 4. Active classical key alongside historical hybrid key must fail closed.
+        let bytes_downgrade = make_single(
+            json!([
+                classical_version("v1", 0x11),
+                hybrid_version("v2", 0x22, &valid_sk),
+            ]),
+            "v1",
+        );
+        assert!(matches!(
+            KeyProfile::from_json(&bytes_downgrade).await,
+            Err(Error::Invalid(_))
+        ));
+
+        // 5. Failed reload preserves prior active hybrid KeyManager and epoch.
+        let active_bytes = make_single(json!([hybrid_version("v1", 0x11, &valid_sk)]), "v1");
+        let profile = KeyProfile::from_json(&active_bytes).await.unwrap();
+        let ctx = context("tenant-a");
+        let ct_before = profile
+            .codec
+            .encrypt(&ctx, b"active-hybrid-before-failed-reload")
+            .await
+            .unwrap();
+        let epoch_before = profile.keys().unwrap_epoch();
+
+        for bad_reload in [
+            bytes_non_hex,
+            bytes_corrupt,
+            bytes_downgrade,
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "other-tenant",
+                    "current_key_id": "v1",
+                    "keys": [hybrid_version("v1", 0x11, &valid_sk)],
+                }],
+            }))
+            .unwrap(),
+        ] {
+            assert!(profile.reload_from_json(&bad_reload).await.is_err());
+        }
+
+        assert_eq!(profile.keys().unwrap_epoch(), epoch_before);
+        assert_eq!(
+            profile
+                .codec
+                .decrypt(&ctx, &ct_before)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"active-hybrid-before-failed-reload"
+        );
+        let ct_after = profile
+            .codec
+            .encrypt(&ctx, b"still-hybrid-after-failed-reload")
+            .await
+            .unwrap();
+        let info_after = inspect_envelope(&ct_after).unwrap();
+        assert_eq!(
+            info_after.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(info_after.key_id, "v1");
     }
 }

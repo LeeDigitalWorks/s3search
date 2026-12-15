@@ -4,8 +4,8 @@ use crate::{
     Error, Result,
     config::ProjectedSecretRoot,
     crypto::{
-        DataKey, EnvelopeCodec, KeyContext, KeyManager, SecretKey, TenantChangeHook,
-        TenantKeyProvider, WrappedKey,
+        DataKey, EnvelopeAlgorithm, EnvelopeCodec, KeyContext, KeyManager, SecretKey,
+        TenantChangeHook, TenantKeyProvider, WrappedKey,
     },
 };
 use async_trait::async_trait;
@@ -206,6 +206,16 @@ impl KeyManager for DirectoryKeys {
             .await
     }
 
+    async fn generate_data_key_for_envelope(
+        &self,
+        context: &KeyContext,
+    ) -> Result<(DataKey, EnvelopeAlgorithm)> {
+        self.manager(&context.index.tenant)
+            .await?
+            .generate_data_key_for_envelope(context)
+            .await
+    }
+
     async fn unwrap_data_key(
         &self,
         context: &KeyContext,
@@ -214,6 +224,18 @@ impl KeyManager for DirectoryKeys {
         self.manager(&context.index.tenant)
             .await?
             .unwrap_data_key(context, wrapped)
+            .await
+    }
+
+    async fn unwrap_data_key_for_algorithm(
+        &self,
+        context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        self.manager(&context.index.tenant)
+            .await?
+            .unwrap_data_key_for_algorithm(context, algorithm, wrapped)
             .await
     }
 }
@@ -478,6 +500,143 @@ mod tests {
         assert_eq!(
             codec.decrypt(&ctx_a, &sealed_v2).await.unwrap().as_ref(),
             b"rotated-v2"
+        );
+        assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_supports_mixed_classical_and_hybrid_tenants_and_rolling_upgrade() {
+        use crate::crypto::{HybridMlKemKeyManager, inspect_envelope};
+        use std::fmt::Write as _;
+        use zeroize::Zeroizing;
+
+        fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
+            let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+            for byte in bytes {
+                let _ = write!(&mut *out, "{byte:02x}");
+            }
+            out
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_b = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let sk_a_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+
+        let tenant_a_v1 = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [{
+                "tenant": "tenant-a",
+                "current_key_id": "v1",
+                "keys": [{
+                    "key_id": "v1",
+                    "key_hex": "11".repeat(32),
+                }],
+            }],
+        }))
+        .unwrap();
+        let tenant_b_hybrid = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [{
+                "tenant": "tenant-b",
+                "current_key_id": "hb1",
+                "keys": [{
+                    "key_id": "hb1",
+                    "key_hex": "22".repeat(32),
+                    "ml_kem_1024_secret_key_hex": encode_hex(&sk_b).as_str(),
+                }],
+            }],
+        }))
+        .unwrap();
+
+        write(root.path(), "tenant-a", tenant_a_v1);
+        write(root.path(), "tenant-b", tenant_b_hybrid);
+
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&evicted);
+        concrete.set_eviction_hook(Arc::new(move |tenant| {
+            recorded.lock().unwrap().push(tenant.to_owned());
+        }));
+        let provider: Arc<dyn TenantKeyProvider> = concrete;
+        let codec = KeyProfile::codec_for_provider(
+            provider,
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+
+        let ctx_a = context("tenant-a");
+        let ctx_b = context("tenant-b");
+
+        let ct_a_v1 = codec
+            .encrypt(&ctx_a, b"dir-classical-tenant-a")
+            .await
+            .unwrap();
+        let ct_b_v1 = codec.encrypt(&ctx_b, b"dir-hybrid-tenant-b").await.unwrap();
+
+        assert_eq!(
+            inspect_envelope(&ct_a_v1).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+        assert_eq!(
+            inspect_envelope(&ct_b_v1).unwrap().algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_a_v1).await.unwrap().as_ref(),
+            b"dir-classical-tenant-a"
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_b, &ct_b_v1).await.unwrap().as_ref(),
+            b"dir-hybrid-tenant-b"
+        );
+        assert!(codec.decrypt(&ctx_a, &ct_b_v1).await.is_err());
+
+        // Rolling upgrade of tenant-a from alg_id = 1 to alg_id = 2 across profile expiry.
+        let tenant_a_v2 = serde_json::to_vec(&json!({
+            "provider": "self_managed",
+            "format_version": 1,
+            "tenants": [{
+                "tenant": "tenant-a",
+                "current_key_id": "v2",
+                "keys": [
+                    {
+                        "key_id": "v1",
+                        "key_hex": "11".repeat(32),
+                    },
+                    {
+                        "key_id": "v2",
+                        "key_hex": "33".repeat(32),
+                        "ml_kem_1024_secret_key_hex": encode_hex(&sk_a_v2).as_str(),
+                    },
+                ],
+            }],
+        }))
+        .unwrap();
+        write(root.path(), "tenant-a", tenant_a_v2);
+        tokio::time::advance(PROFILE_TTL).await;
+
+        let ct_a_v2 = codec.encrypt(&ctx_a, b"dir-hybrid-tenant-a").await.unwrap();
+        let info_a_v2 = inspect_envelope(&ct_a_v2).unwrap();
+        assert_eq!(
+            info_a_v2.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(info_a_v2.key_id, "v2");
+
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_a_v1).await.unwrap().as_ref(),
+            b"dir-classical-tenant-a"
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_a_v2).await.unwrap().as_ref(),
+            b"dir-hybrid-tenant-a"
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_b, &ct_b_v1).await.unwrap().as_ref(),
+            b"dir-hybrid-tenant-b"
         );
         assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
     }

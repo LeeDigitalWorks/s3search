@@ -116,6 +116,17 @@ pub trait KeyManager: Send + Sync {
         EnvelopeAlgorithm::Aes256GcmV1
     }
 
+    /// Generate a data key paired with the envelope algorithm that wrapped it.
+    async fn generate_data_key_for_envelope(
+        &self,
+        context: &KeyContext,
+    ) -> Result<(DataKey, EnvelopeAlgorithm)> {
+        Ok((
+            self.generate_data_key(context).await?,
+            self.envelope_algorithm(),
+        ))
+    }
+
     /// Unwrap a data key while enforcing that `algorithm` is authorized for the key.
     async fn unwrap_data_key_for_algorithm(
         &self,
@@ -1848,11 +1859,12 @@ impl EnvelopeCodec {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity("encryption operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let algorithm = self.keys.envelope_algorithm();
-            let key =
-                tokio::time::timeout(Duration::from_secs(2), self.keys.generate_data_key(context))
-                    .await
-                    .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
+            let (key, algorithm) = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.keys.generate_data_key_for_envelope(context),
+            )
+            .await
+            .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
             // The operation permit bounds queued encryption, and the enclosing
             // deadline includes this wait. Copy the plaintext only after admission.
             #[cfg(test)]
@@ -2699,6 +2711,7 @@ const HYBRID_MLKEM1024_WRAP_VERSION: u8 = 2;
 const ML_KEM_1024_CIPHERTEXT_LEN: usize = 1568;
 const ML_KEM_1024_PUBLIC_KEY_OFFSET_IN_SECRET: usize = 1536;
 const ML_KEM_1024_PUBLIC_KEY_LEN: usize = 1568;
+pub(crate) const ML_KEM_1024_SECRET_KEY_LEN: usize = 3168;
 const HYBRID_MLKEM1024_WRAPPED_KEY_LEN: usize = 1 + ML_KEM_1024_CIPHERTEXT_LEN + 12 + 48;
 
 fn validate_tenant_key_manager_args(tenant: &str, id: &str) -> Result<()> {
