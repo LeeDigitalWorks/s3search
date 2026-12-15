@@ -171,6 +171,74 @@ fn parse_cgroup_rel_path(raw: &str) -> Option<CgroupRelPath<'_>> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn path_exists_via_metadata(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_cgroup_dir_with<F, P>(
+    base_root: &std::path::Path,
+    proc_cgroup: Option<&str>,
+    probe_files: &[&str],
+    matches_entry: F,
+    path_exists: P,
+) -> Option<std::path::PathBuf>
+where
+    F: Fn(&str, &str) -> bool,
+    P: Fn(&std::path::Path) -> std::io::Result<bool>,
+{
+    // Without a readable `/proc/self/cgroup`, process membership cannot be established;
+    // fail closed rather than attributing root cgroup values.
+    let text = proc_cgroup?;
+
+    let has_probe_files = |dir: &std::path::Path| -> bool {
+        probe_files
+            .iter()
+            .any(|file| matches!(path_exists(&dir.join(file)), Ok(true)))
+    };
+
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(raw_rel)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !matches_entry(id.trim(), controllers.trim()) {
+            continue;
+        }
+        return match parse_cgroup_rel_path(raw_rel) {
+            None => None,
+            Some(CgroupRelPath::Root) => {
+                has_probe_files(base_root).then(|| base_root.to_path_buf())
+            }
+            Some(CgroupRelPath::Nested(rel)) => {
+                let candidate = base_root.join(rel);
+                match path_exists(&candidate) {
+                    Ok(true) => has_probe_files(&candidate).then_some(candidate),
+                    Ok(false) => {
+                        // Mount-namespaced container where `<base_root><rel>` is absent
+                        // (`ErrorKind::NotFound`) and the container's cgroup is mounted
+                        // directly at `<base_root>`.
+                        has_probe_files(base_root).then(|| base_root.to_path_buf())
+                    }
+                    Err(_) => {
+                        // PermissionDenied / I/O error probing `candidate`: fail closed and
+                        // never fall back to ancestor `base_root`.
+                        None
+                    }
+                }
+            }
+        };
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn resolve_cgroup_dir<F>(
     base_root: &std::path::Path,
     proc_cgroup: Option<&str>,
@@ -180,44 +248,13 @@ fn resolve_cgroup_dir<F>(
 where
     F: Fn(&str, &str) -> bool,
 {
-    let has_probe_files =
-        |dir: &std::path::Path| -> bool { probe_files.iter().any(|file| dir.join(file).exists()) };
-
-    match proc_cgroup {
-        Some(text) => {
-            for line in text.lines() {
-                let mut parts = line.splitn(3, ':');
-                let (Some(id), Some(controllers), Some(raw_rel)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                if !matches_entry(id.trim(), controllers.trim()) {
-                    continue;
-                }
-                return match parse_cgroup_rel_path(raw_rel) {
-                    None => None,
-                    Some(CgroupRelPath::Root) => {
-                        has_probe_files(base_root).then(|| base_root.to_path_buf())
-                    }
-                    Some(CgroupRelPath::Nested(rel)) => {
-                        let candidate = base_root.join(rel);
-                        if has_probe_files(&candidate) {
-                            Some(candidate)
-                        } else if !candidate.exists() && has_probe_files(base_root) {
-                            // Mount-namespaced container where `<base_root><rel>` is absent
-                            // and the container's cgroup is mounted directly at `<base_root>`.
-                            Some(base_root.to_path_buf())
-                        } else {
-                            None
-                        }
-                    }
-                };
-            }
-            None
-        }
-        None => has_probe_files(base_root).then(|| base_root.to_path_buf()),
-    }
+    resolve_cgroup_dir_with(
+        base_root,
+        proc_cgroup,
+        probe_files,
+        matches_entry,
+        path_exists_via_metadata,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -664,6 +701,192 @@ inactive_file 102400
                 bad_cgroup.trim(),
                 sample
             );
+        }
+    }
+
+    #[test]
+    fn missing_or_unreadable_proc_cgroup_does_not_attribute_root_cgroup() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+        // Populate both cgroup v2 root and cgroup v1 memory root.
+        write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+        write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+        write_test_file(
+            &cgroup_root.join("memory/memory.usage_in_bytes"),
+            "9000000000\n",
+        );
+        write_test_file(
+            &cgroup_root.join("memory/memory.limit_in_bytes"),
+            "16000000000\n",
+        );
+
+        // Omitted `proc_root/self/cgroup` and omitted `self/status` yields None.
+        assert_eq!(
+            sample_os_process_memory_from(&proc_root, &cgroup_root),
+            None
+        );
+        assert_eq!(resolve_cgroup_v2_dir(&cgroup_root, None), None);
+        assert_eq!(resolve_cgroup_v1_memory_dir(&cgroup_root, None), None);
+
+        // With `proc_root/self/status` present but `self/cgroup` omitted, RSS is sampled
+        // while cgroup fields stay unknown/zero instead of reading root cgroup values.
+        write_test_file(
+            &proc_root.join("self/status"),
+            "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+        );
+        let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+            .expect("proc status should produce sample without cgroup metrics");
+        assert_eq!(sample.rss_bytes, 2048 * 1024);
+        assert!(!sample.cgroup_current_known);
+        assert_eq!(sample.cgroup_current_bytes, 0);
+        assert_eq!(sample.cgroup_limit_bytes, 0);
+        assert_eq!(sample.cgroup_anon_bytes, 0);
+        assert_eq!(sample.cgroup_file_bytes, 0);
+        assert_eq!(sample.cgroup_inactive_file_bytes, 0);
+        assert_eq!(sample.cgroup_headroom_bytes(), 0);
+    }
+
+    #[test]
+    fn resolve_cgroup_dir_fails_closed_on_non_not_found_errors_without_root_fallback() {
+        let base_root = std::path::Path::new("/sys/fs/cgroup");
+        let candidate = base_root.join("kubepods/pod1");
+
+        for err_kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let resolved = resolve_cgroup_dir_with(
+                base_root,
+                Some("0::/kubepods/pod1\n"),
+                &["memory.current", "memory.max"],
+                |id, controllers| id == "0" && controllers.is_empty(),
+                |path| {
+                    if path == candidate {
+                        Err(std::io::Error::new(err_kind, "injected error"))
+                    } else if path.parent() == Some(base_root) {
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+            );
+            assert_eq!(
+                resolved, None,
+                "expected {err_kind:?} on candidate to fail closed without base_root fallback"
+            );
+        }
+
+        // Reachable candidate without probe files (e.g. probe PermissionDenied or empty dir)
+        // must also fail closed rather than falling back to populated `base_root`.
+        let reachable_no_probes = resolve_cgroup_dir_with(
+            base_root,
+            Some("0::/kubepods/pod1\n"),
+            &["memory.current", "memory.max"],
+            |id, controllers| id == "0" && controllers.is_empty(),
+            |path| {
+                if path == candidate {
+                    Ok(true)
+                } else if path.parent() == Some(&candidate) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "probe unreadable",
+                    ))
+                } else if path.parent() == Some(base_root) {
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+        );
+        assert_eq!(reachable_no_probes, None);
+
+        // Only `ErrorKind::NotFound` on `candidate` allows mount-namespaced fallback to `base_root`.
+        let not_found_fallback = resolve_cgroup_dir_with(
+            base_root,
+            Some("0::/kubepods/pod1\n"),
+            &["memory.current", "memory.max"],
+            |id, controllers| id == "0" && controllers.is_empty(),
+            |path| {
+                if path == candidate {
+                    Ok(false)
+                } else if path.parent() == Some(base_root) {
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+        );
+        assert_eq!(not_found_fallback, Some(base_root.to_path_buf()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_nested_cgroup_dir_and_unreadable_proc_cgroup_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms<'a>(&'a std::path::Path, u32);
+        impl Drop for RestorePerms<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+        write_test_file(&proc_root.join("self/cgroup"), "0::/kubepods/pod1\n");
+        write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+        write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+
+        let kubepods = cgroup_root.join("kubepods");
+        let nested = kubepods.join("pod1");
+        write_test_file(&nested.join("memory.current"), "1000000000\n");
+        write_test_file(&nested.join("memory.max"), "4294967296\n");
+
+        // Case 1: unreadable `proc_root/self/cgroup` must not attribute root cgroup values.
+        let proc_cgroup_path = proc_root.join("self/cgroup");
+        std::fs::set_permissions(&proc_cgroup_path, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let proc_guard = RestorePerms(&proc_cgroup_path, 0o644);
+        if std::fs::File::open(&proc_cgroup_path).is_err() {
+            assert_eq!(
+                sample_os_process_memory_from(&proc_root, &cgroup_root),
+                None
+            );
+        }
+        drop(proc_guard);
+
+        // Case 2: `kubepods` chmod 0o000 yields PermissionDenied on `nested`; must not fall
+        // back to populated root cgroup.
+        std::fs::set_permissions(&kubepods, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dir_guard = RestorePerms(&kubepods, 0o755);
+        if matches!(
+            std::fs::metadata(&nested),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ) {
+            assert_eq!(
+                sample_os_process_memory_from(&proc_root, &cgroup_root),
+                None
+            );
+        }
+        drop(dir_guard);
+
+        // Case 3: `nested` is reachable, `memory.current` is unreadable (0o000), and
+        // `memory.max` is readable -> uses `nested` with unknown current / 0 headroom
+        // instead of falling back to populated root cgroup.
+        let nested_current = nested.join("memory.current");
+        std::fs::set_permissions(&nested_current, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _file_guard = RestorePerms(&nested_current, 0o644);
+        if std::fs::File::open(&nested_current).is_err() {
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("reachable nested cgroup with readable memory.max should sample");
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 4_294_967_296);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
         }
     }
 
