@@ -4143,6 +4143,402 @@ fn read_cache_strict_lru_read_lock_paths_do_not_take_write_lock_on_misses_or_cur
 }
 
 #[test]
+fn stripe_slot_len_stays_exact_across_mutations_unwind_and_concurrency() {
+    use super::read_cache::{CacheEntry, cache_key_hash};
+
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let make_key = |tenant: &str, index: &str, seq: u64| ScopedKey {
+        id: IndexId {
+            tenant: tenant.into(),
+            index: index.into(),
+        },
+        seq,
+    };
+    let assert_stripes_exact = |cache: &ReadCache<ScopedKey, usize>| {
+        let mut total = 0usize;
+        for slot in cache.stripes.iter() {
+            let guard = slot.read();
+            assert_eq!(slot.len_hint(), guard.entries.len());
+            assert_eq!(slot.is_empty_hint(), guard.entries.is_empty());
+            total += guard.entries.len();
+        }
+        assert_eq!(cache.len(), total);
+    };
+
+    let cache = ReadCache::<ScopedKey, usize>::with_capacity(600, 6);
+    assert_stripes_exact(&cache);
+
+    // 1. Inserts + duplicate remember + direct put_hashed overwrite on StripeWriteGuard.
+    let s0_keys: Vec<ScopedKey> = (0u64..)
+        .map(|seq| make_key("tenant-a", "idx-1", seq))
+        .filter(|k| cache_stripe_index(k) == 0)
+        .take(3)
+        .collect();
+    cache.remember(s0_keys[0].clone(), 1, 100);
+    cache.remember(s0_keys[1].clone(), 2, 100);
+    assert_eq!(cache.stripes[0].len_hint(), 2);
+    assert_eq!(*cache.remember(s0_keys[0].clone(), 99, 100), 1);
+    assert_eq!(cache.stripes[0].len_hint(), 2);
+    {
+        let hash = cache_key_hash(&s0_keys[0]);
+        let mut guard = cache.stripes[0].write();
+        let replaced = guard.entries.put_hashed(
+            hash,
+            CacheEntry::new(Arc::new(s0_keys[0].clone()), Arc::new(42), 100, 999),
+        );
+        assert!(replaced.is_some());
+    }
+    assert_eq!(cache.stripes[0].len_hint(), 2);
+    assert_eq!(*cache.get(&s0_keys[0]).unwrap(), 42);
+    assert_stripes_exact(&cache);
+
+    // 2. Unwind safety: panicking while holding StripeWriteGuard still syncs len on Drop.
+    let panic_key = s0_keys[2].clone();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let hash = cache_key_hash(&panic_key);
+        let mut guard = cache.stripes[0].write();
+        let _ = guard.entries.put_hashed(
+            hash,
+            CacheEntry::new(Arc::new(panic_key.clone()), Arc::new(77), 0, 1000),
+        );
+        panic!("simulated panic during stripe write");
+    }));
+    assert!(res.is_err());
+    assert_eq!(cache.stripes[0].len_hint(), 3);
+    {
+        let hash = cache_key_hash(&s0_keys[2]);
+        let mut guard = cache.stripes[0].write();
+        assert!(guard.entries.pop_hashed(hash, &s0_keys[2]).is_some());
+    }
+    assert_stripes_exact(&cache);
+
+    // 3. Evictions, evict_index, evict_tenant, and full trim_to_locked(0) clear.
+    for seq in 0..10u64 {
+        let tenant = if seq % 2 == 0 { "tenant-a" } else { "tenant-b" };
+        let idx = if seq % 4 == 0 { "idx-drop" } else { "idx-keep" };
+        cache.remember(make_key(tenant, idx, 1_000 + seq), seq as usize, 100);
+        assert_stripes_exact(&cache);
+    }
+    assert!(
+        cache.evict_index(&IndexId {
+            tenant: "tenant-a".into(),
+            index: "idx-drop".into(),
+        }) <= 6
+    );
+    assert_stripes_exact(&cache);
+
+    let _ = cache.evict_tenant("tenant-b");
+    assert_stripes_exact(&cache);
+
+    let _ = cache.trim_to_locked(0);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.bytes(), 0);
+    assert_stripes_exact(&cache);
+
+    // 4. Concurrent reads/writes/evictions leave every stripe's len_hint exact.
+    let shared = Arc::new(ReadCache::<ScopedKey, usize>::with_capacity(2_000, 16));
+    let threads = 6usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    std::thread::scope(|scope| {
+        for tid in 0..threads {
+            let c = Arc::clone(&shared);
+            let b = Arc::clone(&barrier);
+            let make_key = &make_key;
+            scope.spawn(move || {
+                b.wait();
+                for step in 0..250u64 {
+                    let tenant = if (step + tid as u64).is_multiple_of(2) {
+                        "tenant-x"
+                    } else {
+                        "tenant-y"
+                    };
+                    let idx = if step.is_multiple_of(3) {
+                        "idx-1"
+                    } else {
+                        "idx-2"
+                    };
+                    let key = make_key(tenant, idx, step % 24);
+                    let _ = c.remember(key.clone(), step as usize, 100);
+                    let _ = c.get(&key);
+                    let _ = c.peek(&key);
+                    if step % 25 == 0 {
+                        let _ = c.tenant_bytes(tenant);
+                        c.for_each_resident(|_, _| {});
+                    }
+                    if step % 50 == 10 && tid == 0 {
+                        let _ = c.evict_tenant("tenant-x");
+                    }
+                    if step % 50 == 30 && tid == 1 {
+                        let _ = c.evict_index(&IndexId {
+                            tenant: "tenant-y".into(),
+                            index: "idx-1".into(),
+                        });
+                    }
+                }
+            });
+        }
+    });
+    assert_stripes_exact(&shared);
+}
+
+#[test]
+fn lock_free_empty_stripe_skip_avoids_locking_empty_stripes() {
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct ScopedKey {
+        id: IndexId,
+        seq: u64,
+    }
+    impl CacheScope for ScopedKey {
+        fn tenant(&self) -> &str {
+            &self.id.tenant
+        }
+        fn index_id(&self) -> &IndexId {
+            &self.id
+        }
+    }
+
+    let keys_in_stripe =
+        |tenant: &str, index: &str, stripe: usize, count: usize| -> Vec<ScopedKey> {
+            let id = IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            };
+            (0u64..)
+                .map(|seq| ScopedKey {
+                    id: id.clone(),
+                    seq,
+                })
+                .filter(|k| cache_stripe_index(k) == stripe)
+                .take(count)
+                .collect()
+        };
+
+    let cache = ReadCache::<ScopedKey, usize>::with_capacity(2_000, 32);
+    let s0 = keys_in_stripe("tenant-a", "idx-a", 0, 2);
+    let s1_miss = keys_in_stripe("tenant-a", "idx-a", 1, 1);
+    let s2 = keys_in_stripe("tenant-b", "idx-b", 2, 2);
+
+    cache.remember(s0[0].clone(), 10, 100);
+    cache.remember(s0[1].clone(), 20, 100);
+    cache.remember(s2[0].clone(), 30, 150);
+    cache.remember(s2[1].clone(), 40, 150);
+
+    // Hold an exclusive write lock on empty stripe 1; every read/scan/evict path must skip
+    // stripe 1 via is_empty_hint() without attempting to acquire its RwLock.
+    assert!(cache.stripes[1].is_empty_hint());
+    let _empty_stripe_write_guard = cache.stripes[1].write();
+
+    assert_eq!(cache.tenant_bytes("tenant-a"), 200);
+    assert_eq!(cache.tenant_bytes("tenant-b"), 300);
+    assert!(!cache.peek(&s1_miss[0]));
+    assert!(cache.get(&s1_miss[0]).is_none());
+
+    let mut seen_resident = 0usize;
+    cache.for_each_resident(|_, _| seen_resident += 1);
+    assert_eq!(seen_resident, 4);
+
+    let mut seen_entries = 0usize;
+    cache.for_each_resident_entry(|_, _, _| seen_entries += 1);
+    assert_eq!(seen_entries, 4);
+
+    let expected_max_val = s0
+        .iter()
+        .zip([10usize, 20])
+        .chain(s2.iter().zip([30usize, 40]))
+        .max_by_key(|(k, _)| k.seq)
+        .map(|(_, v)| v)
+        .unwrap();
+    assert_eq!(
+        cache.find_max_by(|_, _| true, |k| k.seq, |_, v| **v),
+        Some(expected_max_val)
+    );
+
+    let mut evicted = Vec::new();
+    let freed = {
+        let _evict = cache.evict_lock.acquire();
+        cache.evict_across_stripes_for_test(100, None, usize::MAX, &mut evicted)
+    };
+    assert_eq!(freed, 100);
+    assert_eq!(evicted.len(), 1);
+    drop(evicted);
+
+    assert_eq!(cache.evict_index(&s2[0].id), 2);
+    assert_eq!(cache.evict_tenant("tenant-a"), 1);
+    assert_eq!(cache.len(), 0);
+}
+
+#[test]
+fn batched_eviction_pops_multi_victim_under_single_lock_and_respects_priority_and_caps() {
+    use super::read_cache::{PoolEvictionTier, SharedSnapshotBytePool};
+
+    let keys_in_stripe = |stripe: usize, count: usize| -> Vec<usize> {
+        (0usize..)
+            .filter(|k| cache_stripe_index(k) == stripe)
+            .take(count)
+            .collect()
+    };
+
+    // 1. Single-stripe pressure > MAX_VICTIMS_PER_LOCK_PASS (8): pops all 10 across 2 passes cleanly.
+    {
+        let cache = ReadCache::<usize, usize>::with_capacity(5_000, 32);
+        let keys = keys_in_stripe(0, 12);
+        for &k in &keys {
+            cache.remember(k, k, 100);
+        }
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_for_test(1_000, None, usize::MAX, &mut evicted)
+        };
+        assert_eq!(freed, 1_000);
+        assert_eq!(evicted.len(), 10);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 200);
+        assert_eq!(cache.stripes[0].len_hint(), 2);
+    }
+
+    // 2. Two-stripe batching proof: pass 1 has per_stripe_target = 600.div_ceil(2) = 300 on
+    // stripe 0 (pops s0[0..3] under one write lock), then per_stripe_target = 300.div_ceil(2) = 150
+    // on stripe 1 (pops s1[0..2] under one write lock), then pass 2 pops s0[3] to reach 600.
+    {
+        let cache = ReadCache::<usize, usize>::with_capacity(5_000, 32);
+        let s0 = keys_in_stripe(0, 4);
+        let s1 = keys_in_stripe(1, 4);
+        for &k in &s0 {
+            cache.remember(k, k, 100);
+        }
+        for &k in &s1 {
+            cache.remember(k, k, 100);
+        }
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_for_test(600, None, usize::MAX, &mut evicted)
+        };
+        assert_eq!(freed, 600);
+        let evicted_keys: Vec<usize> = evicted.iter().map(|e| *e.key()).collect();
+        assert_eq!(
+            evicted_keys,
+            vec![s0[0], s0[1], s0[2], s1[0], s1[1], s0[3]],
+            "expected multi-victim batching within each stripe's single write-lock pass"
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 200);
+    }
+
+    // 3. Cold-before-warm priority across stripes with mixed cold and warm entries.
+    {
+        let cache = ReadCache::<usize, usize>::with_capacity(5_000, 32);
+        let s0 = keys_in_stripe(0, 5); // 3 cold, 2 warm
+        let s1 = keys_in_stripe(1, 4); // 2 cold, 2 warm
+        let s2 = keys_in_stripe(2, 3); // 3 warm
+        for &k in &s0 {
+            cache.remember(k, k, 100);
+        }
+        for &k in &s1 {
+            cache.remember(k, k, 100);
+        }
+        for &k in &s2 {
+            cache.remember(k, k, 100);
+        }
+        for &k in &s0[3..] {
+            assert!(cache.get(&k).is_some());
+        }
+        for &k in &s1[2..] {
+            assert!(cache.get(&k).is_some());
+        }
+        for &k in &s2 {
+            assert!(cache.get(&k).is_some());
+        }
+
+        // Evict 500 bytes: must drain all 5 cold entries first and leave every warm entry intact.
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_for_test(500, None, usize::MAX, &mut evicted)
+        };
+        assert_eq!(freed, 500);
+        let cold_evicted: BTreeSet<usize> = evicted.iter().map(|e| *e.key()).collect();
+        let expected_cold: BTreeSet<usize> = s0[..3].iter().chain(&s1[..2]).copied().collect();
+        assert_eq!(cold_evicted, expected_cold);
+        for &k in s0[3..].iter().chain(&s1[2..]).chain(&s2) {
+            assert!(cache.peek(&k));
+        }
+
+        // Next 200 bytes must evict 2 warm entries cleanly.
+        let mut evicted_warm = Vec::new();
+        let freed_warm = {
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_for_test(200, None, usize::MAX, &mut evicted_warm)
+        };
+        assert_eq!(freed_warm, 200);
+        assert_eq!(evicted_warm.len(), 2);
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.bytes(), 500);
+    }
+
+    // 4. hard_cap enforcement with partial batch & byte_pool accounting.
+    {
+        let pool = SharedSnapshotBytePool::new(1_000);
+        let mut cache = ReadCache::<usize, usize>::with_capacity(1_000, 32);
+        cache.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+        let s0 = keys_in_stripe(0, 3);
+        let s1 = keys_in_stripe(1, 2);
+        cache.remember(s0[0], 0, 40);
+        cache.remember(s0[1], 1, 40);
+        cache.remember(s0[2], 2, 60);
+        cache.remember(s1[0], 3, 30);
+        cache.remember(s1[1], 4, 50);
+
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_for_test(200, Some(100), usize::MAX, &mut evicted)
+        };
+        assert_eq!(freed, 80);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.bytes(), 140);
+        assert_eq!(pool.used_bytes(), 140);
+        assert_eq!(cache.stripes[0].len_hint(), 1);
+        assert_eq!(cache.stripes[1].len_hint(), 2);
+    }
+
+    // 5. max_victims enforcement across stripes.
+    {
+        let cache = ReadCache::<usize, usize>::with_capacity(5_000, 32);
+        let s0 = keys_in_stripe(0, 5);
+        let s1 = keys_in_stripe(1, 5);
+        for &k in s0.iter().chain(&s1) {
+            cache.remember(k, k, 100);
+        }
+        let mut evicted = Vec::new();
+        let freed = {
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_for_test(1_000, None, 3, &mut evicted)
+        };
+        assert_eq!(freed, 300);
+        assert_eq!(evicted.len(), 3);
+        assert_eq!(cache.len(), 7);
+        assert_eq!(cache.bytes(), 700);
+        assert_eq!(cache.stripes[0].len_hint() + cache.stripes[1].len_hint(), 7);
+    }
+}
+
+#[test]
 fn cached_rerank_page_key_index_handles_threshold_hits_misses_and_collisions() {
     use super::read_cache::cache_key_hash;
 

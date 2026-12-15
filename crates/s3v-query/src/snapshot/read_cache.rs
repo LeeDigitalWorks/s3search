@@ -3,11 +3,15 @@ use super::{
     SharedWalBatchBudget, VerifiedWalFlight, WalFlightParticipant, WalRef, WalRetentionTiming,
     wal_batch_budget,
 };
-use parking_lot::{Mutex as ParkingMutex, MutexGuard as ParkingMutexGuard, RwLock};
+use parking_lot::{
+    Mutex as ParkingMutex, MutexGuard as ParkingMutexGuard, RwLock, RwLockReadGuard,
+    RwLockWriteGuard,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
     num::NonZeroUsize,
+    ops::{Deref, DerefMut},
     sync::{
         Arc,
         atomic::{
@@ -211,7 +215,9 @@ pub(super) struct SharedSnapshotBytePool {
     rerank_cursor: AtomicUsize,
     bulk_cursor: AtomicUsize,
     meta_cursor: AtomicUsize,
-    rerank_surplus_lock: ParkingMutex<()>,
+    rerank_trim_lock: ParkingMutex<()>,
+    bulk_trim_lock: ParkingMutex<()>,
+    meta_trim_lock: ParkingMutex<()>,
     rerank_trimmers: RwLock<Vec<PoolTrimmer>>,
     bulk_trimmers: RwLock<Vec<PoolTrimmer>>,
     meta_trimmers: RwLock<Vec<PoolTrimmer>>,
@@ -228,7 +234,9 @@ impl SharedSnapshotBytePool {
             rerank_cursor: AtomicUsize::new(0),
             bulk_cursor: AtomicUsize::new(0),
             meta_cursor: AtomicUsize::new(0),
-            rerank_surplus_lock: ParkingMutex::new(()),
+            rerank_trim_lock: ParkingMutex::new(()),
+            bulk_trim_lock: ParkingMutex::new(()),
+            meta_trim_lock: ParkingMutex::new(()),
             rerank_trimmers: RwLock::new(Vec::new()),
             bulk_trimmers: RwLock::new(Vec::new()),
             meta_trimmers: RwLock::new(Vec::new()),
@@ -293,15 +301,20 @@ impl SharedSnapshotBytePool {
     fn trim_ring(
         &self,
         ring: &RwLock<Vec<PoolTrimmer>>,
+        trim_lock: &ParkingMutex<()>,
         cursor: &AtomicUsize,
         charge: usize,
         surplus_floor: Option<usize>,
     ) -> bool {
         const MAX_BUSY_RETRIES: usize = 4;
-        // Serialize surplus-floor trims so concurrent callers never double-spend the same surplus.
-        let _surplus_guard = surplus_floor.map(|_| self.rerank_surplus_lock.lock());
+        // Serialize trims per tier ring so concurrent callers share freed headroom and
+        // surplus-floor trims never double-spend surplus or falsely spill on try_acquire() races.
+        let _trim_guard = trim_lock.lock();
+        if self.has_room(charge) {
+            return true;
+        }
         if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
-            return self.has_room(charge);
+            return false;
         }
         let trimmers = ring.read();
         let len = trimmers.len();
@@ -371,17 +384,36 @@ impl SharedSnapshotBytePool {
         let rerank_floor = self.limit / 4;
         let rerank_used = self.rerank_bytes.load(Acquire);
         if caller_tier == PoolEvictionTier::Rerank && rerank_used < rerank_floor {
-            if self.trim_ring(&self.bulk_trimmers, &self.bulk_cursor, charge, None) {
+            if self.trim_ring(
+                &self.bulk_trimmers,
+                &self.bulk_trim_lock,
+                &self.bulk_cursor,
+                charge,
+                None,
+            ) {
                 return true;
             }
-            if self.trim_ring(&self.rerank_trimmers, &self.rerank_cursor, charge, None) {
+            if self.trim_ring(
+                &self.rerank_trimmers,
+                &self.rerank_trim_lock,
+                &self.rerank_cursor,
+                charge,
+                None,
+            ) {
                 return true;
             }
-            return self.trim_ring(&self.meta_trimmers, &self.meta_cursor, charge, None);
+            return self.trim_ring(
+                &self.meta_trimmers,
+                &self.meta_trim_lock,
+                &self.meta_cursor,
+                charge,
+                None,
+            );
         }
         if rerank_used > rerank_floor
             && self.trim_ring(
                 &self.rerank_trimmers,
+                &self.rerank_trim_lock,
                 &self.rerank_cursor,
                 charge,
                 Some(rerank_floor),
@@ -389,13 +421,31 @@ impl SharedSnapshotBytePool {
         {
             return true;
         }
-        if self.trim_ring(&self.bulk_trimmers, &self.bulk_cursor, charge, None) {
+        if self.trim_ring(
+            &self.bulk_trimmers,
+            &self.bulk_trim_lock,
+            &self.bulk_cursor,
+            charge,
+            None,
+        ) {
             return true;
         }
-        if self.trim_ring(&self.rerank_trimmers, &self.rerank_cursor, charge, None) {
+        if self.trim_ring(
+            &self.rerank_trimmers,
+            &self.rerank_trim_lock,
+            &self.rerank_cursor,
+            charge,
+            None,
+        ) {
             return true;
         }
-        self.trim_ring(&self.meta_trimmers, &self.meta_cursor, charge, None)
+        self.trim_ring(
+            &self.meta_trimmers,
+            &self.meta_trim_lock,
+            &self.meta_cursor,
+            charge,
+            None,
+        )
     }
 }
 
@@ -409,7 +459,7 @@ pub(super) struct ReadCache<K, V> {
     access_clock: Arc<AtomicU64>,
     pub(super) evicting: Arc<AtomicBool>,
     pub(super) evict_lock: Arc<EvictLock>,
-    pub(super) stripes: Arc<[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES]>,
+    pub(super) stripes: Arc<[StripeSlot<K, V>; READ_CACHE_STRIPES]>,
     byte_pool: Option<Arc<SharedSnapshotBytePool>>,
     pool_tier: PoolEvictionTier,
 }
@@ -471,15 +521,17 @@ impl<K, V> Default for PrehashedLru<K, V> {
     }
 }
 
+impl<K, V> PrehashedLru<K, V> {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+}
+
 impl<K: Eq, V> PrehashedLru<K, V> {
     #[inline]
     pub(super) fn has_cold(&self) -> bool {
         self.cold_len > 0
-    }
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.len
     }
 
     #[inline]
@@ -871,6 +923,85 @@ pub(super) struct CacheStripe<K, V> {
     pub(super) entries: PrehashedLru<K, V>,
 }
 
+pub(super) struct StripeSlot<K, V> {
+    lock: RwLock<CacheStripe<K, V>>,
+    len: AtomicUsize,
+}
+
+pub(super) struct StripeWriteGuard<'a, K, V> {
+    guard: RwLockWriteGuard<'a, CacheStripe<K, V>>,
+    len: &'a AtomicUsize,
+}
+
+impl<K, V> StripeSlot<K, V> {
+    #[inline]
+    pub(super) fn new(stripe: CacheStripe<K, V>) -> Self {
+        let len = stripe.entries.len();
+        Self {
+            lock: RwLock::new(stripe),
+            len: AtomicUsize::new(len),
+        }
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> RwLockReadGuard<'_, CacheStripe<K, V>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    pub(super) fn write(&self) -> StripeWriteGuard<'_, K, V> {
+        StripeWriteGuard {
+            guard: self.lock.write(),
+            len: &self.len,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn try_write(&self) -> Option<StripeWriteGuard<'_, K, V>> {
+        self.lock.try_write().map(|guard| StripeWriteGuard {
+            guard,
+            len: &self.len,
+        })
+    }
+
+    #[inline]
+    pub(super) fn is_empty_hint(&self) -> bool {
+        self.len.load(Acquire) == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len_hint(&self) -> usize {
+        self.len.load(Acquire)
+    }
+}
+
+impl<K, V> Deref for StripeWriteGuard<'_, K, V> {
+    type Target = CacheStripe<K, V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<K, V> DerefMut for StripeWriteGuard<'_, K, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<K, V> Drop for StripeWriteGuard<'_, K, V> {
+    #[inline]
+    fn drop(&mut self) {
+        // Publish the committed entry count with Release before `self.guard` drops so
+        // `is_empty_hint()` Acquire readers observe every prior committed write.
+        self.len.store(self.guard.entries.len(), Release);
+    }
+}
+
 pub(super) struct CacheEntry<K, V> {
     key: Arc<K>,
     value: Arc<V>,
@@ -891,6 +1022,10 @@ impl<K, V> CacheEntry<K, V> {
 
     pub(super) fn set_access_seq(&mut self, access_seq: u64) {
         self.access_seq = access_seq;
+    }
+
+    pub(super) fn key(&self) -> &K {
+        self.key.as_ref()
     }
 }
 
@@ -3241,7 +3376,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             .expect("cache entry limit")
             .get();
         let stripes = std::array::from_fn(|_| {
-            RwLock::new(CacheStripe {
+            StripeSlot::new(CacheStripe {
                 bytes: 0,
                 tenant_bytes: HashMap::with_hasher(FastBuildHasher),
                 tenant_counts: HashMap::with_hasher(FastBuildHasher),
@@ -3361,13 +3496,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn tenant_bytes(&self, tenant: &str) -> usize {
         self.stripes
             .iter()
+            .filter(|stripe| !stripe.is_empty_hint())
             .map(|stripe| stripe.read().tenant_bytes.get(tenant).copied().unwrap_or(0))
             .sum()
     }
 
     pub(super) fn for_each_resident<F: FnMut(&K, usize)>(&self, mut f: F) {
-        for stripe_lock in self.stripes.iter() {
-            let stripe = stripe_lock.read();
+        for stripe_slot in self.stripes.iter() {
+            if stripe_slot.is_empty_hint() {
+                continue;
+            }
+            let stripe = stripe_slot.read();
             for slot in stripe.entries.slots.iter().flatten() {
                 f(slot.entry.key.as_ref(), slot.entry.charge);
             }
@@ -3375,9 +3514,12 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     pub(super) fn for_each_resident_entry<F: FnMut(&K, &V, usize)>(&self, mut f: F) {
-        for stripe_lock in self.stripes.iter() {
+        for stripe_slot in self.stripes.iter() {
+            if stripe_slot.is_empty_hint() {
+                continue;
+            }
             let entries: Vec<(Arc<K>, Arc<V>, usize)> = {
-                let stripe = stripe_lock.read();
+                let stripe = stripe_slot.read();
                 stripe
                     .entries
                     .slots
@@ -3401,17 +3543,21 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn peek(&self, key: &K) -> bool {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        self.stripes[idx]
-            .read()
-            .entries
-            .peek_hashed(hash, key)
-            .is_some()
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return false;
+        }
+        stripe_slot.read().entries.peek_hashed(hash, key).is_some()
     }
 
     pub(super) fn peek_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        self.stripes[idx]
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
+        stripe_slot
             .read()
             .entries
             .peek_hashed(hash, key)
@@ -3421,7 +3567,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn peek_clone(&self, key: &K) -> Option<Arc<V>> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        self.stripes[idx]
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
+        stripe_slot
             .read()
             .entries
             .peek_hashed(hash, key)
@@ -3435,8 +3585,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         mut map: impl FnMut(&K, &Arc<V>) -> T,
     ) -> Option<T> {
         let mut best: Option<(B, T)> = None;
-        for stripe_lock in self.stripes.iter() {
-            let stripe = stripe_lock.read();
+        for stripe_slot in self.stripes.iter() {
+            if stripe_slot.is_empty_hint() {
+                continue;
+            }
+            let stripe = stripe_slot.read();
             for (k, entry) in stripe.entries.iter() {
                 if predicate(k, entry.value.as_ref()) {
                     let s = score(k);
@@ -3462,11 +3615,14 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 let mut over: BTreeSet<String> = BTreeSet::new();
                 let mut totals: HashMap<String, usize, FastBuildHasher> =
                     HashMap::with_hasher(FastBuildHasher);
-                for stripe_lock in self.stripes.iter() {
+                for stripe_slot in self.stripes.iter() {
+                    if stripe_slot.is_empty_hint() {
+                        continue;
+                    }
                     if was_none {
-                        let needs_rebuild = !stripe_lock.read().entries.is_empty();
+                        let needs_rebuild = !stripe_slot.read().entries.is_empty();
                         if needs_rebuild {
-                            let mut stripe = stripe_lock.write();
+                            let mut stripe = stripe_slot.write();
                             if !stripe.entries.is_empty() {
                                 stripe.rebuild_tenant_order();
                             }
@@ -3476,7 +3632,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                             continue;
                         }
                     }
-                    let stripe = stripe_lock.read();
+                    let stripe = stripe_slot.read();
                     for (tenant, used) in &stripe.tenant_bytes {
                         *totals.entry(tenant.clone()).or_default() += *used;
                     }
@@ -3521,9 +3677,12 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     ) -> usize {
         let mut total_removed = 0usize;
         let mut total_freed = 0usize;
-        for stripe_lock in self.stripes.iter() {
+        for stripe_slot in self.stripes.iter() {
+            if stripe_slot.is_empty_hint() {
+                continue;
+            }
             let has_match = {
-                let stripe = stripe_lock.read();
+                let stripe = stripe_slot.read();
                 !stripe.entries.is_empty()
                     && stripe.entries.iter().any(|(k, _)| predicate(k.as_ref()))
             };
@@ -3531,7 +3690,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 continue;
             }
             let (keys, removed_from_stripe) = {
-                let mut stripe = stripe_lock.write();
+                let mut stripe = stripe_slot.write();
                 let keys: Vec<Arc<K>> = stripe
                     .entries
                     .iter()
@@ -3573,7 +3732,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn peek_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<Arc<V>> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        let stripe = self.stripes[idx].read();
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
+        let stripe = stripe_slot.read();
         let slot = stripe.entries.peek_slot_hashed(hash, key)?;
         Some(Arc::clone(&slot.entry.value))
     }
@@ -3588,9 +3751,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     ) -> Option<(Arc<V>, usize)> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
         let track_tenant = self.per_tenant_budget.is_some();
         {
-            let stripe = self.stripes[idx].read();
+            let stripe = stripe_slot.read();
             let slot = stripe.entries.peek_slot_hashed(hash, key)?;
             let f = slot.freq.load(Relaxed);
             if f > 0 {
@@ -3664,6 +3831,29 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn evict_across_stripes_for_test(
+        &self,
+        target_bytes: usize,
+        hard_cap: Option<usize>,
+        max_victims: usize,
+        evicted: &mut Vec<CacheEntry<K, V>>,
+    ) -> usize {
+        evict_across_stripes_from_parts(
+            &self.stripes,
+            &self.total_entries,
+            &self.total_bytes,
+            &self.access_clock,
+            self.per_tenant_budget.is_some(),
+            self.byte_pool.as_deref(),
+            self.pool_tier,
+            target_bytes,
+            hard_cap,
+            max_victims,
+            evicted,
+        )
+    }
+
     fn evict_oldest_across_stripes_collecting(&self, evicted: &mut Vec<CacheEntry<K, V>>) -> bool {
         let before = evicted.len();
         evict_across_stripes_from_parts(
@@ -3709,16 +3899,19 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         evicted: &mut Vec<CacheEntry<K, V>>,
     ) -> bool {
         let mut oldest: Option<((u8, u64), usize)> = None;
-        for (idx, stripe_lock) in self.stripes.iter().enumerate() {
+        for (idx, stripe_slot) in self.stripes.iter().enumerate() {
+            if stripe_slot.is_empty_hint() {
+                continue;
+            }
             let candidate = {
-                let stripe = stripe_lock.read();
+                let stripe = stripe_slot.read();
                 stripe.peek_oldest_for_tenant_read(tenant)
             };
             let found = match candidate {
                 None => None,
                 Some(Ok(pair)) => Some(pair),
                 Some(Err(())) => {
-                    let mut stripe = stripe_lock.write();
+                    let mut stripe = stripe_slot.write();
                     stripe.peek_oldest_for_tenant(tenant)
                 }
             };
@@ -4058,10 +4251,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
 }
 
 const EVICT_CANDIDATE_BATCH: usize = 8;
+const MAX_VICTIMS_PER_LOCK_PASS: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
 fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
-    stripes: &[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES],
+    stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     total_entries: &AtomicUsize,
     total_bytes: &AtomicUsize,
     access_clock: &AtomicU64,
@@ -4089,7 +4283,7 @@ fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScop
 
 #[allow(clippy::too_many_arguments)]
 fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
-    stripes: &[RwLock<CacheStripe<K, V>>; READ_CACHE_STRIPES],
+    stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     total_entries: &AtomicUsize,
     total_bytes: &AtomicUsize,
     access_clock: &AtomicU64,
@@ -4106,8 +4300,11 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
     }
     let mut candidates = [(false, 0u8, 0u64, 0usize); READ_CACHE_STRIPES];
     let mut candidate_len = 0usize;
-    for (idx, stripe_lock) in stripes.iter().enumerate() {
-        let stripe = stripe_lock.read();
+    for (idx, stripe_slot) in stripes.iter().enumerate() {
+        if stripe_slot.is_empty_hint() {
+            continue;
+        }
+        let stripe = stripe_slot.read();
         let has_cold = stripe.entries.has_cold();
         if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
             candidates[candidate_len] = (!has_cold, tail_freq, entry.access_seq, idx);
@@ -4146,46 +4343,73 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
                 if !active[slot] || (cold_only && !stripe_has_cold[slot]) {
                     continue;
                 }
+                let remaining_target = target_bytes.saturating_sub(freed);
+                let remaining_victims = max_victims.saturating_sub(removed);
+                let per_stripe_target = remaining_target.div_ceil(active_count).max(1);
+                let per_stripe_max = remaining_victims
+                    .div_ceil(active_count)
+                    .clamp(1, MAX_VICTIMS_PER_LOCK_PASS);
+
                 let mut skipped_warm = false;
                 let mut capped = false;
-                let remaining_cap = hard_cap.map(|cap| cap.saturating_sub(freed));
-                let (entry, still_cold) = {
+                let mut exhausted = false;
+                let mut stripe_freed = 0usize;
+                let mut stripe_removed = 0usize;
+                let mut batch_evicted: [Option<CacheEntry<K, V>>; MAX_VICTIMS_PER_LOCK_PASS] =
+                    [const { None }; MAX_VICTIMS_PER_LOCK_PASS];
+                let (still_cold, now_empty) = {
                     let mut stripe = stripes[idx].write();
-                    if cold_only && !stripe.entries.has_cold() {
-                        skipped_warm = true;
-                        (None, false)
-                    } else if remaining_cap == Some(0) {
-                        capped = true;
-                        (None, stripe.entries.has_cold())
-                    } else {
+                    while stripe_removed < per_stripe_max
+                        && stripe_freed < per_stripe_target
+                        && freed.saturating_add(stripe_freed) < target_bytes
+                        && removed + stripe_removed < max_victims
+                    {
+                        if stripe.entries.is_empty() {
+                            exhausted = true;
+                            break;
+                        }
+                        if cold_only && !stripe.entries.has_cold() {
+                            if stripe_removed == 0 {
+                                skipped_warm = true;
+                            }
+                            break;
+                        }
+                        let remaining_cap = hard_cap
+                            .map(|cap| cap.saturating_sub(freed.saturating_add(stripe_freed)));
+                        if remaining_cap == Some(0) {
+                            capped = true;
+                            break;
+                        }
                         let popped =
                             stripe.evict_oldest_bounded(track_tenant, access_clock, remaining_cap);
-                        if popped.is_none() && !stripe.entries.is_empty() && remaining_cap.is_some()
-                        {
-                            capped = true;
-                        }
-                        (popped, stripe.entries.has_cold())
+                        let Some(entry) = popped else {
+                            if !stripe.entries.is_empty() && remaining_cap.is_some() {
+                                capped = true;
+                            } else {
+                                exhausted = true;
+                            }
+                            break;
+                        };
+                        stripe_freed = stripe_freed.saturating_add(entry.charge);
+                        batch_evicted[stripe_removed] = Some(entry);
+                        stripe_removed += 1;
                     }
+                    (stripe.entries.has_cold(), stripe.entries.is_empty())
                 };
                 stripe_has_cold[slot] = still_cold;
+                if stripe_removed > 0 {
+                    progressed = true;
+                    removed += stripe_removed;
+                    freed = freed.saturating_add(stripe_freed);
+                    evicted.extend(batch_evicted.into_iter().take(stripe_removed).flatten());
+                }
                 if skipped_warm {
                     continue;
                 }
-                if capped {
+                if capped || exhausted || now_empty {
                     active[slot] = false;
                     active_count -= 1;
-                    continue;
                 }
-                let Some(entry) = entry else {
-                    active[slot] = false;
-                    active_count -= 1;
-                    continue;
-                };
-                progressed = true;
-                let charge = entry.charge;
-                evicted.push(entry);
-                removed += 1;
-                freed = freed.saturating_add(charge);
                 if freed >= target_bytes || removed >= max_victims {
                     break;
                 }
