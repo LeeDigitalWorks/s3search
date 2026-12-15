@@ -5880,15 +5880,18 @@ mod colocated_rerank_tests {
         struct PipeBatch {
             member: usize,
             page: OwnedPage,
+            scored_pages: Arc<AtomicUsize>,
         }
         impl ProtectedCandidateBatch for PipeBatch {
             fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+                self.scored_pages.fetch_add(1, Ordering::SeqCst);
                 Ok(vec![(
                     self.member,
                     CandidateFrame::from_decoded(&self.page),
                 )])
             }
             fn frame_for_member(&self, _: usize) -> Result<Option<CandidateFrame<'_>>> {
+                self.scored_pages.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(CandidateFrame::from_decoded(&self.page)))
             }
         }
@@ -5909,6 +5912,7 @@ mod colocated_rerank_tests {
             bytes: 1,
             sha256: String::new(),
         };
+        let scored_pages = Arc::new(AtomicUsize::new(0));
         let mut clusters = Vec::new();
         let mut batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>> = HashMap::new();
         for (i, doc) in docs.iter().enumerate() {
@@ -5942,6 +5946,7 @@ mod colocated_rerank_tests {
                 Arc::new(PipeBatch {
                     member: i,
                     page: owned,
+                    scored_pages: Arc::clone(&scored_pages),
                 }),
             );
         }
@@ -6036,23 +6041,24 @@ mod colocated_rerank_tests {
             .await
         });
 
-        // First Scored event fires for pre-warmed hit cand-k0 BEFORE slow_notify releases cand-k5;
-        // once both cand-k0 and cand-k1..k4 have returned their CPU permits (worker_returned == 2),
-        // release slow_notify so cand-k5 verifies CPU permit == 1 while waiting on network I/O.
+        // Release slow_notify only after all 5 fast pages (cand-k0..k4) have scored AND the
+        // worker has returned its CPU permit (`WorkerReturned` is non-blocking, so do not
+        // enqueue a stray `control.release` token for it).
         let cpu_ev1 = Arc::clone(&cpu);
+        let scored_pages_case1 = Arc::clone(&scored_pages);
         let ev1 = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Handle::current();
             let mut scored_batches = 0usize;
-            let mut worker_returned = 0usize;
+            let mut released_slow = false;
             while let Ok(ev) = control.events.recv_timeout(Duration::from_secs(2)) {
                 match ev {
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
                         scored_batches += 1;
+                        let _ = control.release.send(());
                     }
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
-                        worker_returned += 1;
-                        let _ = control.release.send(());
-                        if worker_returned == 2 {
+                        if !released_slow && scored_pages_case1.load(Ordering::SeqCst) == 5 {
+                            released_slow = true;
                             let _notify_guard = NotifyOnDrop(Arc::clone(&slow_notify));
                             rt.block_on(async {
                                 tokio::time::timeout(
@@ -6070,15 +6076,17 @@ mod colocated_rerank_tests {
                                 .unwrap();
                             });
                         }
-                        continue;
                     }
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkspaceReleased => {
                         let _ = control.release.send(());
                         break;
                     }
                 }
-                let _ = control.release.send(());
             }
+            assert!(
+                released_slow,
+                "expected all 5 fast pages to score and return CPU permit before WorkspaceReleased"
+            );
             assert!(
                 scored_batches >= 2,
                 "cached hit and fast misses must score before slow miss finishes (scored={scored_batches})"
@@ -6097,6 +6105,7 @@ mod colocated_rerank_tests {
         assert_eq!(hits[1].key, "k1");
 
         // Case 2: Late corruption on cand-k5 MUST fail closed even after cand-k0..k4 fill heap!
+        scored_pages.store(0, Ordering::SeqCst);
         let cold_cache = SnapshotCache::new(0, Arc::new(DummyFactory), Arc::new(UnitObserver));
         let slow_started2 = Arc::new(Notify::new());
         let slow_notify2 = Arc::new(Notify::new());
@@ -6114,52 +6123,48 @@ mod colocated_rerank_tests {
             SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
                 .unwrap();
         gated_ws2.set_workspace_gate(gate2);
-        let notify_err = tokio::spawn({
-            let started = Arc::clone(&slow_started2);
-            let n = Arc::clone(&slow_notify2);
-            let cpu_check = Arc::clone(&cpu);
-            async move {
-                started.notified().await;
-                let returned = tokio::task::spawn_blocking(move || {
-                    let mut saw_returned = false;
-                    while let Ok(ev) = control2.events.recv_timeout(Duration::from_secs(2)) {
-                        match ev {
-                            crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
-                                saw_returned = true;
-                                let _ = control2.release.send(());
-                                break;
-                            }
-                            crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkspaceReleased => {
-                                let _ = control2.release.send(());
-                                break;
-                            }
-                            crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
-                                let _ = control2.release.send(());
-                            }
+        let scored_pages_case2 = Arc::clone(&scored_pages);
+        let cpu_check = Arc::clone(&cpu);
+        let notify_err = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Handle::current();
+            let mut released_slow = false;
+            while let Ok(ev) = control2.events.recv_timeout(Duration::from_secs(2)) {
+                match ev {
+                    crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
+                        let _ = control2.release.send(());
+                    }
+                    crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
+                        if !released_slow && scored_pages_case2.load(Ordering::SeqCst) == 5 {
+                            released_slow = true;
+                            let _notify_guard = NotifyOnDrop(Arc::clone(&slow_notify2));
+                            rt.block_on(async {
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    slow_started2.notified(),
+                                )
+                                .await
+                                .expect("cand-k5 fetch must start before release");
+                                // Confirm worker CPU permit actually dropped before releasing slow miss.
+                                let _p = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    cpu_check.acquire(),
+                                )
+                                .await
+                                .expect("CPU permit must drop after WorkerReturned")
+                                .unwrap();
+                            });
                         }
                     }
-                    // Drain any trailing gate events cleanly after WorkerReturned.
-                    tokio::task::spawn_blocking(move || {
-                        while control2.events.recv_timeout(Duration::from_millis(200)).is_ok() {
-                            let _ = control2.release.send(());
-                        }
-                    });
-                    saw_returned
-                })
-                .await
-                .unwrap();
-                assert!(
-                    returned,
-                    "expected initial microbatch to fill heap and return"
-                );
-                // Confirm worker CPU permit actually dropped before releasing slow miss.
-                let _p = tokio::time::timeout(Duration::from_secs(2), cpu_check.acquire())
-                    .await
-                    .expect("CPU permit must drop after WorkerReturned")
-                    .unwrap();
-                drop(_p);
-                n.notify_one();
+                    crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkspaceReleased => {
+                        let _ = control2.release.send(());
+                        break;
+                    }
+                }
             }
+            assert!(
+                released_slow,
+                "expected all 5 fast pages to score and return CPU permit in Case 2"
+            );
         });
         let refs_err: Vec<&Cluster> = view_err.clusters_list.iter().collect();
         let err = tokio::time::timeout(
