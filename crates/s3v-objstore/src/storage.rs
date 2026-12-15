@@ -122,6 +122,51 @@ pub struct IoContext {
     pub fenced_retirement_release: bool,
 }
 
+fn maybe_scope_local<V: 'static, T, F: Future<Output = T>>(
+    key: &'static tokio::task::LocalKey<V>,
+    value: Option<V>,
+    future: F,
+) -> futures::future::Either<impl Future<Output = T>, F> {
+    match value {
+        Some(value) => futures::future::Either::Left(key.scope(value, future)),
+        None => futures::future::Either::Right(future),
+    }
+}
+
+fn maybe_scope_io_owner<T, F: Future<Output = T>>(
+    owner: Option<IoOwner>,
+    future: F,
+) -> futures::future::Either<impl Future<Output = T>, F> {
+    match owner {
+        Some(owner) => futures::future::Either::Left(with_io_owner(owner, future)),
+        None => futures::future::Either::Right(future),
+    }
+}
+
+fn maybe_scope_read_io_id<T, F: Future<Output = T>>(
+    read_scope: Option<u64>,
+    future: F,
+) -> futures::future::Either<impl Future<Output = T>, F> {
+    match read_scope {
+        Some(read_scope) => {
+            futures::future::Either::Left(admission_trace::scope_read_io_id(read_scope, future))
+        }
+        None => futures::future::Either::Right(future),
+    }
+}
+
+fn maybe_scope_checkpoint_build<T, F: Future<Output = T>>(
+    checkpoint_build: Option<(IndexId, u64)>,
+    future: F,
+) -> futures::future::Either<impl Future<Output = T>, F> {
+    match checkpoint_build {
+        Some((index, scope)) => futures::future::Either::Left(
+            CHECKPOINT_BUILD_SCOPE.scope(scope, CHECKPOINT_BUILD_INDEX.scope(index, future)),
+        ),
+        None => futures::future::Either::Right(future),
+    }
+}
+
 impl IoContext {
     /// Captures the active storage I/O task-local context from the current task.
     pub fn capture() -> Self {
@@ -140,32 +185,21 @@ impl IoContext {
     }
 
     /// Executes `future` with all populated fields of this [`IoContext`] explicitly scoped.
-    pub async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
-        let mut boxed: std::pin::Pin<Box<dyn Future<Output = T> + Send>> = Box::pin(future);
-        if let Some(owner) = self.owner {
-            boxed = Box::pin(with_io_owner(owner, boxed));
-        }
-        if let Some(read_scope) = self.read_scope {
-            boxed = Box::pin(admission_trace::scope_read_io_id(read_scope, boxed));
-        }
-        if let Some(wait) = self.snapshot_pending_wait {
-            boxed = Box::pin(SNAPSHOT_PENDING_WAIT.scope(wait, boxed));
-        }
-        if let Some((index, scope)) = self.checkpoint_build {
-            boxed = Box::pin(
-                CHECKPOINT_BUILD_SCOPE.scope(scope, CHECKPOINT_BUILD_INDEX.scope(index, boxed)),
-            );
-        }
-        if let Some((index, bounded)) = self.wal_retirement {
-            boxed = Box::pin(WAL_RETIREMENT.scope((index, bounded), boxed));
-        }
-        if let Some(visit) = self.retirement_visit_id {
-            boxed = Box::pin(RETIREMENT_VISIT_ID.scope(visit, boxed));
-        }
-        if self.fenced_retirement_release {
-            boxed = Box::pin(FENCED_RETIREMENT_RELEASE.scope((), boxed));
-        }
-        boxed.await
+    pub fn scope<T>(
+        self,
+        future: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        let future = maybe_scope_io_owner(self.owner, future);
+        let future = maybe_scope_read_io_id(self.read_scope, future);
+        let future = maybe_scope_local(&SNAPSHOT_PENDING_WAIT, self.snapshot_pending_wait, future);
+        let future = maybe_scope_checkpoint_build(self.checkpoint_build, future);
+        let future = maybe_scope_local(&WAL_RETIREMENT, self.wal_retirement, future);
+        let future = maybe_scope_local(&RETIREMENT_VISIT_ID, self.retirement_visit_id, future);
+        maybe_scope_local(
+            &FENCED_RETIREMENT_RELEASE,
+            self.fenced_retirement_release.then_some(()),
+            future,
+        )
     }
 }
 

@@ -2016,6 +2016,329 @@ async fn io_context_captures_and_restores_across_tokio_spawn() {
     );
 }
 
+fn synthetic_io_index(name: &str) -> IndexId {
+    IndexId {
+        tenant: "synthetic".into(),
+        index: name.into(),
+    }
+}
+
+fn ambient_outer_io_context(fenced: bool) -> IoContext {
+    IoContext {
+        owner: Some(IoOwner::QuietQuery),
+        read_scope: Some(11),
+        snapshot_pending_wait: Some(Duration::from_millis(25)),
+        checkpoint_build: Some((synthetic_io_index("outer-ckpt"), 22)),
+        wal_retirement: Some((synthetic_io_index("outer-wal"), true)),
+        retirement_visit_id: Some(33),
+        fenced_retirement_release: fenced,
+    }
+}
+
+fn full_inner_io_context() -> IoContext {
+    IoContext {
+        owner: Some(IoOwner::HotQuery),
+        read_scope: Some(101),
+        snapshot_pending_wait: Some(Duration::from_millis(75)),
+        checkpoint_build: Some((synthetic_io_index("inner-ckpt"), 202)),
+        wal_retirement: Some((synthetic_io_index("inner-wal"), false)),
+        retirement_visit_id: Some(303),
+        fenced_retirement_release: true,
+    }
+}
+
+#[tokio::test]
+async fn io_context_scope_is_send_and_bounded_size() {
+    fn assert_send<F: Future + Send>(_: &F) {}
+
+    let empty_ctx = IoContext::default();
+    let empty_fut = empty_ctx.scope(async {});
+    assert_send(&empty_fut);
+    let empty_size = std::mem::size_of_val(&empty_fut);
+
+    let full_ctx = full_inner_io_context();
+    let full_fut = full_ctx.clone().scope(async {});
+    assert_send(&full_fut);
+    let full_size = std::mem::size_of_val(&full_fut);
+
+    eprintln!("IoContext::scope(async {{}}) size_of_val: empty={empty_size}B, full={full_size}B");
+    assert!(
+        empty_size <= 512 && full_size <= 512,
+        "IoContext::scope future frame exceeded expected stack budget: empty={empty_size}, full={full_size}"
+    );
+    assert_eq!(empty_size, full_size);
+
+    let local_value = 42u64;
+    let borrowed = full_ctx
+        .clone()
+        .scope(async { (&local_value, IoContext::capture()) })
+        .await;
+    assert_eq!(*borrowed.0, 42);
+    assert_eq!(borrowed.1, full_ctx);
+
+    let spawned_empty = tokio::spawn(IoContext::default().scope(async { IoContext::capture() }))
+        .await
+        .unwrap();
+    assert_eq!(spawned_empty, IoContext::default());
+
+    let spawned_full = tokio::spawn(full_ctx.clone().scope(async { IoContext::capture() }))
+        .await
+        .unwrap();
+    assert_eq!(spawned_full, full_ctx);
+}
+
+#[tokio::test]
+async fn io_context_scope_propagates_and_restores_table_driven() {
+    struct Case {
+        name: &'static str,
+        outer: IoContext,
+        scoped: IoContext,
+        expected_inside: IoContext,
+    }
+
+    let outer_all = ambient_outer_io_context(true);
+    let outer_unfenced = ambient_outer_io_context(false);
+    let inner_all = full_inner_io_context();
+
+    let cases = [
+        Case {
+            name: "empty default preserves ambient outer",
+            outer: outer_all.clone(),
+            scoped: IoContext::default(),
+            expected_inside: outer_all.clone(),
+        },
+        Case {
+            name: "owner only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                owner: inner_all.owner,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                owner: inner_all.owner,
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "owner only overrides outer without clobbering others",
+            outer: outer_all.clone(),
+            scoped: IoContext {
+                owner: inner_all.owner,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                owner: inner_all.owner,
+                ..outer_all.clone()
+            },
+        },
+        Case {
+            name: "read_scope only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                read_scope: inner_all.read_scope,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                read_scope: inner_all.read_scope,
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "read_scope only overrides outer without clobbering others",
+            outer: outer_all.clone(),
+            scoped: IoContext {
+                read_scope: inner_all.read_scope,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                read_scope: inner_all.read_scope,
+                ..outer_all.clone()
+            },
+        },
+        Case {
+            name: "snapshot_pending_wait only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                snapshot_pending_wait: inner_all.snapshot_pending_wait,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                snapshot_pending_wait: inner_all.snapshot_pending_wait,
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "snapshot_pending_wait only overrides outer without clobbering others",
+            outer: outer_all.clone(),
+            scoped: IoContext {
+                snapshot_pending_wait: inner_all.snapshot_pending_wait,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                snapshot_pending_wait: inner_all.snapshot_pending_wait,
+                ..outer_all.clone()
+            },
+        },
+        Case {
+            name: "checkpoint_build only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                checkpoint_build: inner_all.checkpoint_build.clone(),
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                checkpoint_build: inner_all.checkpoint_build.clone(),
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "checkpoint_build only overrides outer without clobbering others",
+            outer: outer_all.clone(),
+            scoped: IoContext {
+                checkpoint_build: inner_all.checkpoint_build.clone(),
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                checkpoint_build: inner_all.checkpoint_build.clone(),
+                ..outer_all.clone()
+            },
+        },
+        Case {
+            name: "wal_retirement only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                wal_retirement: inner_all.wal_retirement.clone(),
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                wal_retirement: inner_all.wal_retirement.clone(),
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "wal_retirement only overrides outer without clobbering others",
+            outer: outer_all.clone(),
+            scoped: IoContext {
+                wal_retirement: inner_all.wal_retirement.clone(),
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                wal_retirement: inner_all.wal_retirement.clone(),
+                ..outer_all.clone()
+            },
+        },
+        Case {
+            name: "retirement_visit_id only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                retirement_visit_id: inner_all.retirement_visit_id,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                retirement_visit_id: inner_all.retirement_visit_id,
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "retirement_visit_id only overrides outer without clobbering others",
+            outer: outer_all.clone(),
+            scoped: IoContext {
+                retirement_visit_id: inner_all.retirement_visit_id,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                retirement_visit_id: inner_all.retirement_visit_id,
+                ..outer_all.clone()
+            },
+        },
+        Case {
+            name: "fenced_retirement_release only propagates from clean ambient",
+            outer: IoContext::default(),
+            scoped: IoContext {
+                fenced_retirement_release: true,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                fenced_retirement_release: true,
+                ..Default::default()
+            },
+        },
+        Case {
+            name: "fenced_retirement_release only sets flag without clobbering other outer fields",
+            outer: outer_unfenced.clone(),
+            scoped: IoContext {
+                fenced_retirement_release: true,
+                ..Default::default()
+            },
+            expected_inside: IoContext {
+                fenced_retirement_release: true,
+                ..outer_unfenced.clone()
+            },
+        },
+        Case {
+            name: "all seven fields populated override outer and restore on exit",
+            outer: outer_all.clone(),
+            scoped: inner_all.clone(),
+            expected_inside: inner_all.clone(),
+        },
+    ];
+
+    for case in cases {
+        let name = case.name;
+        let outer_expected = case.outer.clone();
+        let scoped = case.scoped.clone();
+        let (inside, after) = case
+            .outer
+            .scope(async move {
+                let inside = scoped.scope(async { IoContext::capture() }).await;
+                let after = IoContext::capture();
+                (inside, after)
+            })
+            .await;
+
+        assert_eq!(inside, case.expected_inside, "{name}: inside mismatch");
+        assert_eq!(after, outer_expected, "{name}: outer restore mismatch");
+    }
+}
+
+#[ignore = "release microbenchmark"]
+#[tokio::test]
+async fn io_context_scope_zero_alloc_microbench() {
+    const ITERATIONS: usize = 100_000;
+
+    let empty_start = std::time::Instant::now();
+    for i in 0..ITERATIONS {
+        let out = IoContext::default()
+            .scope(async move { std::hint::black_box(i) })
+            .await;
+        std::hint::black_box(out);
+    }
+    let empty_elapsed = empty_start.elapsed();
+
+    let full_ctx = full_inner_io_context();
+    let full_start = std::time::Instant::now();
+    for i in 0..ITERATIONS {
+        let out = full_ctx
+            .clone()
+            .scope(async move { std::hint::black_box(i) })
+            .await;
+        std::hint::black_box(out);
+    }
+    let full_elapsed = full_start.elapsed();
+
+    let empty_ns_per_op = empty_elapsed.as_nanos() as f64 / ITERATIONS as f64;
+    let full_ns_per_op = full_elapsed.as_nanos() as f64 / ITERATIONS as f64;
+    let empty_fut = IoContext::default().scope(async {});
+    let full_fut = full_ctx.scope(async {});
+    println!(
+        "io_context_scope_zero_alloc_microbench ({ITERATIONS} polls): \
+         empty={empty_elapsed:?} ({empty_ns_per_op:.1} ns/op, size={}B), \
+         full7={full_elapsed:?} ({full_ns_per_op:.1} ns/op, size={}B)",
+        std::mem::size_of_val(&empty_fut),
+        std::mem::size_of_val(&full_fut),
+    );
+}
+
 #[tokio::test]
 async fn persistent_disk_cache_survives_store_restart_and_falls_back_on_corruption() {
     let backend = Arc::new(InMemory::new());
