@@ -376,13 +376,7 @@ impl NativeApi {
         validate_non_filterable_keys(&non_filterable_metadata_keys)?;
         let effective_shards = match shard_count {
             Some(count) => {
-                if !(1..=s3v_format::MAX_LOGICAL_SHARDS).contains(&count) {
-                    return Err(Error::Invalid(format!(
-                        "shard_count must be 1..={}",
-                        s3v_format::MAX_LOGICAL_SHARDS
-                    )));
-                }
-                count
+                s3v_format::sharding::validate_logical_shard_count(count).map_err(Error::Invalid)?
             }
             None => self.api.default_index_shards,
         };
@@ -2209,3 +2203,243 @@ fn failure_to_error(failure: Failure) -> Error {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shard_count_tests {
+    use super::*;
+    use crate::{
+        api::ApiConfig,
+        catalog::{BucketRecord, CatalogResult, MemoryCatalog, Page},
+        metadata::memory::MemoryMetadata,
+        model::FORMAT_VERSION,
+        storage::ObjectStoreBlob,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyCatalog {
+        inner: MemoryCatalog,
+        create_calls: AtomicUsize,
+    }
+
+    impl SpyCatalog {
+        fn new(metadata: Arc<MemoryMetadata>) -> Self {
+            Self {
+                inner: MemoryCatalog::new(metadata),
+                create_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for SpyCatalog {
+        async fn create_bucket(&self, tenant: &str, name: &str) -> CatalogResult<BucketRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.create_bucket(tenant, name).await
+        }
+
+        async fn get_bucket(&self, tenant: &str, name: &str) -> CatalogResult<BucketRecord> {
+            self.inner.get_bucket(tenant, name).await
+        }
+
+        async fn list_buckets(
+            &self,
+            tenant: &str,
+            request: ListRequest<'_>,
+        ) -> CatalogResult<Page<BucketRecord>> {
+            self.inner.list_buckets(tenant, request).await
+        }
+
+        async fn create_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.create_index(tenant, bucket, name, schema).await
+        }
+
+        async fn create_index_with_metadata_config(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+            non_filterable_metadata_keys: Vec<String>,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .create_index_with_metadata_config(
+                    tenant,
+                    bucket,
+                    name,
+                    schema,
+                    non_filterable_metadata_keys,
+                )
+                .await
+        }
+
+        async fn create_sharded_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+            non_filterable_metadata_keys: Vec<String>,
+            shard_count: usize,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .create_sharded_index(
+                    tenant,
+                    bucket,
+                    name,
+                    schema,
+                    non_filterable_metadata_keys,
+                    shard_count,
+                )
+                .await
+        }
+
+        async fn create_sharded_index_with_routing(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+            non_filterable_metadata_keys: Vec<String>,
+            shard_count: usize,
+            shard_routing: ShardRouting,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .create_sharded_index_with_routing(
+                    tenant,
+                    bucket,
+                    name,
+                    schema,
+                    non_filterable_metadata_keys,
+                    shard_count,
+                    shard_routing,
+                )
+                .await
+        }
+
+        async fn get_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+        ) -> CatalogResult<IndexRecord> {
+            self.inner.get_index(tenant, bucket, name).await
+        }
+
+        async fn list_indexes(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            request: ListRequest<'_>,
+        ) -> CatalogResult<Page<IndexRecord>> {
+            self.inner.list_indexes(tenant, bucket, request).await
+        }
+    }
+
+    fn native_spy_fixture() -> (NativeApi, Arc<SpyCatalog>) {
+        let metadata = Arc::new(MemoryMetadata::new());
+        let catalog = Arc::new(SpyCatalog::new(metadata.clone()));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "native-shard-count-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        (NativeApi::new(api), catalog)
+    }
+
+    #[tokio::test]
+    async fn native_create_namespace_shard_count_validation_and_boundaries() {
+        let (native, catalog) = native_spy_fixture();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let bad_tenant = Principal::local("nat-bad-shards".into()).unwrap();
+
+        for invalid_count in [0usize, 1025] {
+            let err = native
+                .create_namespace_with_options(
+                    &bad_tenant,
+                    &NamespaceRef {
+                        namespace: "ns-bad".into(),
+                        index: format!("idx-{invalid_count}"),
+                    },
+                    &schema,
+                    Vec::new(),
+                    Some(invalid_count),
+                    ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap_err();
+            match err {
+                Error::Invalid(message) => {
+                    assert_eq!(
+                        message,
+                        s3v_format::sharding::INVALID_LOGICAL_SHARD_COUNT_MESSAGE,
+                        "shard_count={invalid_count}"
+                    );
+                }
+                other => panic!("expected Error::Invalid for {invalid_count}, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            catalog.create_calls.load(Ordering::SeqCst),
+            0,
+            "rejected shard_count must not allocate buckets or shards"
+        );
+        let buckets = catalog
+            .list_buckets(bad_tenant.tenant(), ListRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            buckets.items.is_empty(),
+            "rejected shard_count must not publish namespace state"
+        );
+
+        for valid_count in [511usize, 512, 513, 768, 1023, 1024] {
+            let principal = Principal::local(format!("nat-ok-{valid_count}")).unwrap();
+            let ns = NamespaceRef {
+                namespace: "ns-ok".into(),
+                index: format!("idx-{valid_count}"),
+            };
+            let record = native
+                .create_namespace_with_options(
+                    &principal,
+                    &ns,
+                    &schema,
+                    Vec::new(),
+                    Some(valid_count),
+                    ShardRouting::HashTag,
+                )
+                .await
+                .unwrap();
+            assert_eq!(record.shard_count(), valid_count);
+            assert_eq!(record.effective_shards().len(), valid_count);
+
+            let fetched = native.get_namespace(&principal, &ns).await.unwrap();
+            assert_eq!(fetched.shard_count(), valid_count);
+        }
+    }
+}

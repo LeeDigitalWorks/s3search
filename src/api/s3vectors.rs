@@ -246,13 +246,8 @@ impl Api {
         };
         query::validate_schema(&schema)?;
         let shard_count = match optional_integer(input, "shard_count")? {
-            Some(count) => {
-                if !(1..=s3v_format::MAX_LOGICAL_SHARDS).contains(&count) {
-                    const { assert!(s3v_format::MAX_LOGICAL_SHARDS == 1024) };
-                    return Err(invalid("shard_count must be 1..=1024"));
-                }
-                count
-            }
+            Some(count) => s3v_format::sharding::validate_logical_shard_count(count)
+                .map_err(|_| invalid(s3v_format::sharding::INVALID_LOGICAL_SHARD_COUNT_MESSAGE))?,
             None => self.default_index_shards,
         };
         let shard_routing = match optional_string(input, "shard_routing")? {
@@ -2204,5 +2199,258 @@ fn catalog_error_for_s3vectors(error: crate::catalog::CatalogError) -> Error {
         CatalogError::UnknownOutcome => Error::UnknownOutcome,
         CatalogError::Dependency(cause) => Error::Dependency(cause.to_string()),
         CatalogError::Corrupt => Error::Corrupt("catalog state corrupt".into()),
+    }
+}
+
+#[cfg(test)]
+mod shard_count_tests {
+    use crate::{
+        api::{Api, ApiConfig},
+        catalog::{
+            BucketRecord, Catalog, CatalogResult, IndexRecord, ListRequest, MemoryCatalog, Page,
+            ShardRouting,
+        },
+        engine::{Engine, Principal},
+        metadata::memory::MemoryMetadata,
+        model::IndexSchema,
+        storage::ObjectStoreBlob,
+    };
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct SpyCatalog {
+        inner: MemoryCatalog,
+        create_calls: AtomicUsize,
+    }
+
+    impl SpyCatalog {
+        fn new(metadata: Arc<MemoryMetadata>) -> Self {
+            Self {
+                inner: MemoryCatalog::new(metadata),
+                create_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for SpyCatalog {
+        async fn create_bucket(&self, tenant: &str, name: &str) -> CatalogResult<BucketRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.create_bucket(tenant, name).await
+        }
+
+        async fn get_bucket(&self, tenant: &str, name: &str) -> CatalogResult<BucketRecord> {
+            self.inner.get_bucket(tenant, name).await
+        }
+
+        async fn list_buckets(
+            &self,
+            tenant: &str,
+            request: ListRequest<'_>,
+        ) -> CatalogResult<Page<BucketRecord>> {
+            self.inner.list_buckets(tenant, request).await
+        }
+
+        async fn create_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.create_index(tenant, bucket, name, schema).await
+        }
+
+        async fn create_index_with_metadata_config(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+            non_filterable_metadata_keys: Vec<String>,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .create_index_with_metadata_config(
+                    tenant,
+                    bucket,
+                    name,
+                    schema,
+                    non_filterable_metadata_keys,
+                )
+                .await
+        }
+
+        async fn create_sharded_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+            non_filterable_metadata_keys: Vec<String>,
+            shard_count: usize,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .create_sharded_index(
+                    tenant,
+                    bucket,
+                    name,
+                    schema,
+                    non_filterable_metadata_keys,
+                    shard_count,
+                )
+                .await
+        }
+
+        async fn create_sharded_index_with_routing(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &IndexSchema,
+            non_filterable_metadata_keys: Vec<String>,
+            shard_count: usize,
+            shard_routing: ShardRouting,
+        ) -> CatalogResult<IndexRecord> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .create_sharded_index_with_routing(
+                    tenant,
+                    bucket,
+                    name,
+                    schema,
+                    non_filterable_metadata_keys,
+                    shard_count,
+                    shard_routing,
+                )
+                .await
+        }
+
+        async fn get_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+        ) -> CatalogResult<IndexRecord> {
+            self.inner.get_index(tenant, bucket, name).await
+        }
+
+        async fn list_indexes(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            request: ListRequest<'_>,
+        ) -> CatalogResult<Page<IndexRecord>> {
+            self.inner.list_indexes(tenant, bucket, request).await
+        }
+    }
+
+    fn s3vectors_fixture() -> (Arc<Api>, Arc<SpyCatalog>) {
+        let metadata = Arc::new(MemoryMetadata::new());
+        let catalog = Arc::new(SpyCatalog::new(metadata.clone()));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "s3v-shard-count-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        (api, catalog)
+    }
+
+    #[tokio::test]
+    async fn s3vectors_create_index_shard_count_validation_and_boundaries() {
+        let (api, catalog) = s3vectors_fixture();
+        let bad_tenant = Principal::local("s3v-bad-shards".into()).unwrap();
+        let create_bucket = serde_json::to_vec(&json!({ "vectorBucketName": "bkt-a" })).unwrap();
+        let bkt_resp = api
+            .dispatch(&bad_tenant, "CreateVectorBucket", &create_bucket)
+            .await;
+        assert_eq!(bkt_resp.status, 200);
+        let calls_before = catalog.create_calls.load(Ordering::SeqCst);
+
+        for invalid_count in [0usize, 1025] {
+            let body = serde_json::to_vec(&json!({
+                "vectorBucketName": "bkt-a",
+                "indexName": format!("bad-idx-{invalid_count}"),
+                "dataType": "float32",
+                "dimension": 4,
+                "distanceMetric": "cosine",
+                "shard_count": invalid_count,
+            }))
+            .unwrap();
+            let resp = api.dispatch(&bad_tenant, "CreateIndex", &body).await;
+            assert_eq!(resp.status, 400, "shard_count={invalid_count}");
+            assert_eq!(
+                resp.error_code,
+                Some("ValidationException"),
+                "shard_count={invalid_count}"
+            );
+            assert_eq!(
+                resp.body["message"],
+                json!(s3v_format::sharding::INVALID_LOGICAL_SHARD_COUNT_MESSAGE),
+                "shard_count={invalid_count}"
+            );
+        }
+
+        assert_eq!(
+            catalog.create_calls.load(Ordering::SeqCst),
+            calls_before,
+            "rejected shard_count must not allocate or call catalog create"
+        );
+        let listed = catalog
+            .list_indexes(bad_tenant.tenant(), "bkt-a", ListRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            listed.items.is_empty(),
+            "rejected shard_count must not publish index state"
+        );
+
+        for valid_count in [511usize, 512, 513, 768, 1023, 1024] {
+            let principal = Principal::local(format!("s3v-ok-{valid_count}")).unwrap();
+            let bkt = api
+                .dispatch(&principal, "CreateVectorBucket", &create_bucket)
+                .await;
+            assert_eq!(bkt.status, 200, "shard_count={valid_count}");
+
+            let idx_name = format!("idx-{valid_count}");
+            let body = serde_json::to_vec(&json!({
+                "vectorBucketName": "bkt-a",
+                "indexName": idx_name,
+                "dataType": "float32",
+                "dimension": 4,
+                "distanceMetric": "cosine",
+                "shard_count": valid_count,
+            }))
+            .unwrap();
+            let resp = api.dispatch(&principal, "CreateIndex", &body).await;
+            assert_eq!(
+                resp.status, 200,
+                "shard_count={valid_count}: {:?}",
+                resp.body
+            );
+
+            let record = catalog
+                .get_index(principal.tenant(), "bkt-a", &idx_name)
+                .await
+                .unwrap();
+            assert_eq!(record.shard_count(), valid_count);
+            assert_eq!(record.effective_shards().len(), valid_count);
+        }
     }
 }

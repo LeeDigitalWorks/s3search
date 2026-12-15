@@ -7,6 +7,20 @@ use sha2::{Digest, Sha256};
 /// Maximum number of physical shards permitted for one sharded logical index.
 pub const MAX_LOGICAL_SHARDS: usize = 1024;
 
+/// Canonical static validation message for out-of-range logical shard counts.
+pub const INVALID_LOGICAL_SHARD_COUNT_MESSAGE: &str = "shard_count must be 1..=1024";
+const _: () = assert!(MAX_LOGICAL_SHARDS == 1024);
+
+/// Validates that `count` lies within `1..=MAX_LOGICAL_SHARDS`, returning `Ok(count)`
+/// or a canonical range error message.
+pub fn validate_logical_shard_count(count: usize) -> std::result::Result<usize, String> {
+    if (1..=MAX_LOGICAL_SHARDS).contains(&count) {
+        Ok(count)
+    } else {
+        Err(format!("shard_count must be 1..={MAX_LOGICAL_SHARDS}"))
+    }
+}
+
 /// Key-to-shard routing strategy for sharded logical indexes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +109,23 @@ mod tests {
     #[test]
     fn max_logical_shards_matches_contract() {
         assert_eq!(MAX_LOGICAL_SHARDS, 1024);
+    }
+
+    #[test]
+    fn validate_logical_shard_count_enforces_exact_boundaries() {
+        let expected_err = format!("shard_count must be 1..={MAX_LOGICAL_SHARDS}");
+        assert_eq!(expected_err, INVALID_LOGICAL_SHARD_COUNT_MESSAGE);
+        for invalid in [0usize, 1025, usize::MAX] {
+            let err = validate_logical_shard_count(invalid).unwrap_err();
+            assert_eq!(err, expected_err, "invalid shard_count={invalid}");
+        }
+        for valid in [1usize, 511, 512, 513, 768, 1023, 1024] {
+            assert_eq!(
+                validate_logical_shard_count(valid).unwrap(),
+                valid,
+                "valid shard_count={valid}"
+            );
+        }
     }
 
     #[test]

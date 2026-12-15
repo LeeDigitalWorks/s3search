@@ -1019,6 +1019,7 @@ components:
           type: integer
           minimum: 1
           maximum: 1024
+          description: Optional logical shard count (`1..=1024`); defaults to the server's configured `indexing.default_index_shards` when omitted.
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
     NamespaceDescriptor:
@@ -1049,6 +1050,7 @@ components:
           type: integer
           minimum: 1
           maximum: 1024
+          description: Number of physical shards backing this logical namespace (`1..=1024`).
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
     ListNamespacesResponse:

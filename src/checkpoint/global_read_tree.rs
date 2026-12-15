@@ -3828,4 +3828,200 @@ mod tests {
             "multi-assigned shard 1 must take minimum distance from group 0"
         );
     }
+
+    fn build_synthetic_routing_tree(
+        shard_count: usize,
+        warm_summaries: bool,
+    ) -> LoadedGlobalReadTree {
+        let l0_count = shard_count.max(32);
+        let dim = 16usize;
+        let mut centers = Vec::with_capacity(l0_count);
+        let mut routing = Vec::with_capacity(l0_count);
+        for g in 0..l0_count {
+            let mut center = vec![0.0_f64; dim];
+            center[g % dim] = 1.0 + (g / dim) as f64 * 0.1;
+            centers.push(center);
+            if warm_summaries {
+                let shards = match g {
+                    0 => vec![
+                        shard_count - 1,
+                        511.min(shard_count - 1),
+                        512.min(shard_count - 1),
+                        0,
+                    ],
+                    1 => vec![
+                        1023.min(shard_count - 1),
+                        shard_count / 2,
+                        1.min(shard_count - 1),
+                    ],
+                    _ => vec![
+                        g % shard_count,
+                        (g + 7) % shard_count,
+                        (g + 31) % shard_count,
+                    ],
+                };
+                routing.push(shards);
+            } else {
+                routing.push(Vec::new());
+            }
+        }
+        let manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: "t-bitset".into(),
+            logical_index: "idx-bitset".into(),
+            shard_count,
+            shard_ids: (0..shard_count)
+                .map(|i| IndexId {
+                    tenant: "t-bitset".into(),
+                    index: format!("s{i:04}"),
+                })
+                .collect(),
+            l0_count,
+            l0_centers: Vec::new(),
+            coarse_shard_routing: routing,
+            shard_manifest_digests: Vec::new(),
+            shard_rep_counts: Vec::new(),
+            shard_rep_objects: Vec::new(),
+            created_at_ms: 1,
+        };
+        LoadedGlobalReadTree {
+            manifest,
+            l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers,
+        }
+    }
+
+    #[test]
+    fn routing_bitset_inline_to_heap_transition_across_boundary_shards() {
+        let boundary_counts = [1usize, 511, 512, 513, 768, 1023, 1024];
+        let query = [
+            1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+
+        for &shard_count in &boundary_counts {
+            let mut seen = ShardSeenSet::new(shard_count);
+            if shard_count <= INLINE_SHARD_BITS {
+                assert!(
+                    matches!(seen, ShardSeenSet::Inline(_)),
+                    "shard_count={shard_count} must use inline bitset"
+                );
+            } else {
+                match &seen {
+                    ShardSeenSet::Heap(words) => {
+                        assert_eq!(
+                            words.len(),
+                            shard_count.div_ceil(64),
+                            "heap bitset word count mismatch for {shard_count}"
+                        );
+                    }
+                    ShardSeenSet::Inline(_) => {
+                        panic!("shard_count={shard_count} must spill to heap bitset");
+                    }
+                }
+            }
+
+            let mut boundary_ordinals = Vec::new();
+            for ord in [0usize, 511, 512, 1023, shard_count - 1] {
+                if ord < shard_count && !boundary_ordinals.contains(&ord) {
+                    boundary_ordinals.push(ord);
+                }
+            }
+            for ord in boundary_ordinals {
+                assert!(seen.insert(ord), "first insert for {ord} in {shard_count}");
+                assert!(
+                    !seen.insert(ord),
+                    "duplicate insert for {ord} in {shard_count}"
+                );
+            }
+
+            let warm_tree = build_synthetic_routing_tree(shard_count, true);
+            let missing_tree = build_synthetic_routing_tree(shard_count, false);
+            let probe_cap = 8usize.min(shard_count);
+
+            let warm =
+                warm_tree.route_shards_with_ratio(Metric::Cosine, &query, probe_cap, f64::INFINITY);
+            assert_eq!(warm.len(), probe_cap, "warm len for {shard_count}");
+            assert_eq!(
+                warm.iter().copied().collect::<BTreeSet<_>>().len(),
+                warm.len(),
+                "duplicate warm shards for {shard_count}"
+            );
+            assert!(warm.iter().all(|&s| s < shard_count));
+
+            let missing = missing_tree.route_shards_with_ratio(
+                Metric::Cosine,
+                &query,
+                probe_cap,
+                f64::INFINITY,
+            );
+            assert_eq!(
+                missing,
+                (0..probe_cap).collect::<Vec<_>>(),
+                "missing summaries must deterministically fall back to ascending ordinals for {shard_count}"
+            );
+
+            let remaining = warm_tree.route_remaining_shards(Metric::Cosine, &query, &warm);
+            assert_eq!(
+                remaining.len() + warm.len(),
+                shard_count,
+                "remaining + probed must partition 0..{shard_count}"
+            );
+            let combined: BTreeSet<usize> = warm.iter().chain(remaining.iter()).copied().collect();
+            assert_eq!(combined.len(), shard_count);
+            assert!(combined.iter().all(|&s| s < shard_count));
+        }
+    }
+
+    #[test]
+    #[ignore = "Benchmarks GlobalReadTree routing across 511/512/513/768/1024 shards with warm vs missing summaries"]
+    fn global_read_tree_routing_benchmark_across_inline_heap_boundary() {
+        let probes = 8usize;
+        let iters = 10_000usize;
+        let query = [
+            1.0_f32, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        println!("\n=== GlobalReadTree Routing Benchmark (probes={probes}, iters={iters}) ===");
+        println!(
+            "{:<8} | {:<8} | {:>12} | {:>12}",
+            "Shards", "Bitset", "Warm (us/q)", "Missing (us/q)"
+        );
+        for &shard_count in &[511usize, 512, 513, 768, 1024] {
+            let warm_tree = build_synthetic_routing_tree(shard_count, true);
+            let missing_tree = build_synthetic_routing_tree(shard_count, false);
+
+            let mut acc = 0usize;
+            let t_warm = std::time::Instant::now();
+            for _ in 0..iters {
+                let routed = warm_tree.route_shards_with_ratio(
+                    Metric::Cosine,
+                    &query,
+                    probes,
+                    f64::INFINITY,
+                );
+                assert_eq!(routed.len(), probes);
+                acc = acc.wrapping_add(routed[0]);
+            }
+            let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t_missing = std::time::Instant::now();
+            for _ in 0..iters {
+                let routed = missing_tree.route_shards_with_ratio(
+                    Metric::Cosine,
+                    &query,
+                    probes,
+                    f64::INFINITY,
+                );
+                assert_eq!(routed.len(), probes);
+                acc = acc.wrapping_add(routed[0]);
+            }
+            let missing_us = t_missing.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            std::hint::black_box(acc);
+            let bitset = if shard_count <= INLINE_SHARD_BITS {
+                "inline"
+            } else {
+                "heap"
+            };
+            println!("{shard_count:<8} | {bitset:<8} | {warm_us:>12.3} | {missing_us:>12.3}");
+        }
+    }
 }
