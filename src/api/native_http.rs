@@ -2330,15 +2330,14 @@ fn parse_binary_query_body(body: &[u8]) -> std::result::Result<QueryBody, RouteF
         ));
     }
     if vec_len > 0 {
-        let mut vec = Vec::with_capacity(vec_len);
-        for chunk in body[meta_end..].chunks_exact(4) {
-            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            if !val.is_finite() {
-                return Err(route_invalid("Query vector values must be finite"));
-            }
-            vec.push(val);
-        }
-        parsed.vector = Some(vec);
+        parsed.vector = Some(
+            s3v_format::decode_columnar_vector_slice(
+                &body[meta_end..],
+                vec_len,
+                s3v_format::VectorStoragePrecision::F32,
+            )
+            .map_err(|_| route_invalid("Query vector values must be finite"))?,
+        );
     }
     Ok(parsed)
 }
@@ -4251,6 +4250,259 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn build_test_f32_vector(dim: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(dim);
+        for i in 0..dim {
+            let v = match i % 8 {
+                0 => -0.0_f32,
+                1 => 0.0_f32,
+                2 => f32::from_bits(0x0000_0005), // positive subnormal
+                3 => f32::from_bits(0x8000_0007), // negative subnormal
+                4 => f32::MIN_POSITIVE,
+                5 => -f32::MIN_POSITIVE,
+                _ => {
+                    let mag = (((i * 29 + 7) % 100) as f32 + 1.0) * 0.03125;
+                    if i % 2 == 0 { mag } else { -mag }
+                }
+            };
+            out.push(v);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_binary_query_body_table_driven_roundtrip_bit_parity() {
+        let meta = br#"{"mode":"vector","top_k":10}"#;
+        let mut cases: Vec<(String, Vec<f32>)> = vec![
+            ("dim_1_normal".to_owned(), vec![1.375_f32]),
+            ("dim_1_neg_zero".to_owned(), vec![-0.0_f32]),
+            (
+                "dim_1_pos_subnormal".to_owned(),
+                vec![f32::from_bits(0x0000_0001)],
+            ),
+            (
+                "dim_1_neg_subnormal".to_owned(),
+                vec![f32::from_bits(0x8000_0003)],
+            ),
+        ];
+        for &dim in &[7_usize, 8, 9, 13, 128, 768, 1536, 4096] {
+            cases.push((format!("dim_{dim}_mixed"), build_test_f32_vector(dim)));
+        }
+
+        for (case, vec_in) in &cases {
+            let encoded = encode_binary_query_body(meta, vec_in)
+                .unwrap_or_else(|e| panic!("{case}: encode failed: {e}"));
+            let decoded = parse_binary_query_body(&encoded)
+                .unwrap_or_else(|e| panic!("{case}: parse failed: {}", e.message));
+            assert_eq!(decoded.top_k, 10, "{case}");
+            let vec_out = decoded
+                .vector
+                .as_deref()
+                .unwrap_or_else(|| panic!("{case}: expected Some(vector)"));
+            assert_eq!(vec_out.len(), vec_in.len(), "{case}");
+            let expected_bits: Vec<u32> = vec_in.iter().map(|v| v.to_bits()).collect();
+            let actual_bits: Vec<u32> = vec_out.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits, "{case}: bit-for-bit parity");
+        }
+    }
+
+    #[test]
+    fn parse_binary_query_body_table_driven_non_finite_chunk_offsets() {
+        let meta = br#"{"top_k":5}"#;
+        let non_finite_values: &[(&str, f32)] = &[
+            ("nan", f32::NAN),
+            ("quiet_nan_payload", f32::from_bits(0x7fc0_1234)),
+            ("signaling_nan", f32::from_bits(0x7f80_0001)),
+            ("pos_inf", f32::INFINITY),
+            ("neg_inf", f32::NEG_INFINITY),
+        ];
+
+        struct Case {
+            name: String,
+            dim: usize,
+            bad_idx: usize,
+            bad_val: f32,
+        }
+
+        let mut cases = Vec::new();
+        for &(val_name, bad_val) in non_finite_values {
+            // dim = 1 covers tail-only path (0 full 8-lane chunks, 1 tail element).
+            cases.push(Case {
+                name: format!("dim1_tail0_{val_name}"),
+                dim: 1,
+                bad_idx: 0,
+                bad_val,
+            });
+            // dim = 13 covers all 8-lane chunk offsets 0..8 and all 5 tail positions 8..13.
+            for idx in 0..13 {
+                let kind = if idx < 8 { "chunk0" } else { "tail" };
+                cases.push(Case {
+                    name: format!("dim13_{kind}_idx{idx}_{val_name}"),
+                    dim: 13,
+                    bad_idx: idx,
+                    bad_val,
+                });
+            }
+            // Also probe multi-chunk boundaries at 768d.
+            for idx in [0_usize, 7, 8, 759, 760, 767] {
+                cases.push(Case {
+                    name: format!("dim768_idx{idx}_{val_name}"),
+                    dim: 768,
+                    bad_idx: idx,
+                    bad_val,
+                });
+            }
+        }
+
+        for case in &cases {
+            let valid_vec = build_test_f32_vector(case.dim);
+            let mut frame = encode_binary_query_body(meta, &valid_vec).unwrap();
+            let vec_start = BINARY_QUERY_HEADER_BYTES + meta.len();
+            let byte_offset = vec_start + case.bad_idx * 4;
+            frame[byte_offset..byte_offset + 4].copy_from_slice(&case.bad_val.to_le_bytes());
+
+            match parse_binary_query_body(&frame) {
+                Ok(_) => panic!("{}: expected 400 ValidationException, got Ok", case.name),
+                Err(failure) => {
+                    assert_eq!(failure.status, 400, "{}", case.name);
+                    assert_eq!(failure.code, "ValidationException", "{}", case.name);
+                    assert_eq!(
+                        failure.message.as_ref(),
+                        "Query vector values must be finite",
+                        "{}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    fn baseline_parse_binary_query_body_scalar(
+        body: &[u8],
+    ) -> std::result::Result<QueryBody, RouteFailure> {
+        if body.len() < BINARY_QUERY_HEADER_BYTES || &body[..5] != BINARY_QUERY_MAGIC {
+            return Err(route_invalid("Invalid binary query header"));
+        }
+        let meta_json_len = u32::from_le_bytes([body[5], body[6], body[7], body[8]]) as usize;
+        let vec_len = u32::from_le_bytes([body[9], body[10], body[11], body[12]]) as usize;
+        if vec_len > s3v_format::MAX_DIMENSION {
+            return Err(route_invalid(
+                "Binary query vector exceeds maximum dimension",
+            ));
+        }
+        let vec_bytes = vec_len
+            .checked_mul(4)
+            .ok_or_else(|| route_invalid("Invalid binary query length"))?;
+        let meta_end = BINARY_QUERY_HEADER_BYTES
+            .checked_add(meta_json_len)
+            .ok_or_else(|| route_invalid("Invalid binary query length"))?;
+        let expected_len = meta_end
+            .checked_add(vec_bytes)
+            .ok_or_else(|| route_invalid("Invalid binary query length"))?;
+        if expected_len != body.len() {
+            return Err(route_invalid("Binary query payload length mismatch"));
+        }
+        let mut parsed: QueryBody = parse_strict_json(&body[BINARY_QUERY_HEADER_BYTES..meta_end])?;
+        if parsed.vector.is_some() && vec_len > 0 {
+            return Err(route_invalid(
+                "Query vector must not be supplied in both JSON metadata and binary payload",
+            ));
+        }
+        if vec_len > 0 {
+            let mut vec = Vec::with_capacity(vec_len);
+            for chunk in body[meta_end..].chunks_exact(4) {
+                let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !val.is_finite() {
+                    return Err(route_invalid("Query vector values must be finite"));
+                }
+                vec.push(val);
+            }
+            parsed.vector = Some(vec);
+        }
+        Ok(parsed)
+    }
+
+    #[test]
+    #[ignore = "Release microbenchmark comparing scalar chunks_exact(4) vs chunked SIMD parse_binary_query_body across 128d/768d/1536d/4096d"]
+    fn binary_query_parse_f32_simd_microbench() {
+        use std::{hint::black_box, time::Instant};
+
+        let meta = br#"{"mode":"vector","top_k":10}"#;
+        let dims = [128_usize, 768, 1536, 4096];
+
+        println!(
+            "{:>5} {:>10} {:>12} {:>12} {:>8}",
+            "dim", "iters", "scalar_ns", "simd_ns", "speedup"
+        );
+
+        for &dim in &dims {
+            let vec_in = build_test_f32_vector(dim);
+            let frame = encode_binary_query_body(meta, &vec_in).unwrap();
+
+            // Parity check before timing.
+            let base = baseline_parse_binary_query_body_scalar(&frame)
+                .ok()
+                .unwrap();
+            let opt = parse_binary_query_body(&frame).ok().unwrap();
+            assert_eq!(
+                base.vector
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                opt.vector
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+            );
+
+            let iters: usize = match dim {
+                128 => 200_000,
+                768 => 100_000,
+                1536 => 50_000,
+                _ => 20_000,
+            };
+
+            // Warmup.
+            for _ in 0..1000 {
+                black_box(
+                    baseline_parse_binary_query_body_scalar(black_box(&frame))
+                        .ok()
+                        .unwrap(),
+                );
+                black_box(parse_binary_query_body(black_box(&frame)).ok().unwrap());
+            }
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let parsed = baseline_parse_binary_query_body_scalar(black_box(&frame))
+                    .ok()
+                    .unwrap();
+                black_box(parsed);
+            }
+            let scalar_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let parsed = parse_binary_query_body(black_box(&frame)).ok().unwrap();
+                black_box(parsed);
+            }
+            let simd_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+
+            println!(
+                "{:>5} {:>10} {:>9.1} ns {:>9.1} ns {:>7.2}x",
+                dim,
+                iters,
+                scalar_ns,
+                simd_ns,
+                scalar_ns / simd_ns,
+            );
         }
     }
 
