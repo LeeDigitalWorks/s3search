@@ -310,35 +310,42 @@ impl SharedSnapshotBytePool {
         surplus_floor: Option<usize>,
     ) -> bool {
         const MAX_BUSY_RETRIES: usize = 4;
-        // Defer dropping evicted entries until `trimmers` and `_trim_guard` are released so
-        // reentrant victim destructors never deadlock on `trim_lock`.
-        let mut deferred_drops = DeferredDrops::new();
-        let reached_room = {
-            // Serialize trims per tier ring so concurrent callers share freed headroom and
-            // surplus-floor trims never double-spend surplus or falsely spill on try_acquire() races.
-            let _trim_guard = trim_lock.lock();
-            if self.has_room(charge) {
-                true
-            } else if surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor) {
-                false
-            } else {
-                let trimmers = ring.read();
-                let len = trimmers.len();
-                if len == 0 {
-                    self.has_room(charge)
+        const MAX_STALLED_PASSES: usize = 4;
+        const MAX_TRIM_PASSES: usize = 64;
+        let mut busy_retries = 0usize;
+        let mut stalled_passes = 0usize;
+        let mut best_used = usize::MAX;
+        for _pass in 0..MAX_TRIM_PASSES {
+            // Defer dropping evicted entries until `trimmers` and `_trim_guard` are released so
+            // reentrant victim destructors never deadlock on `trim_lock`, and drain after every
+            // bounded pass so concurrent pool refills cannot accumulate deferred victims unboundedly.
+            let mut deferred_drops = DeferredDrops::new();
+            let (should_stop, saw_freed, saw_busy) = {
+                // Serialize trims per tier ring so concurrent callers share freed headroom and
+                // surplus-floor trims never double-spend surplus or falsely spill on try_acquire() races.
+                let _trim_guard = trim_lock.lock();
+                if self.has_room(charge)
+                    || surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor)
+                {
+                    (true, 0, false)
                 } else {
-                    let mut busy_retries = 0usize;
-                    let mut hit_floor = false;
-                    'trim: while !self.has_room(charge) {
-                        if let Some(floor) = surplus_floor
-                            && self.rerank_bytes.load(Acquire) <= floor
-                        {
-                            hit_floor = true;
-                            break;
+                    let trimmers = ring.read();
+                    let len = trimmers.len();
+                    if len == 0 {
+                        (true, 0, false)
+                    } else {
+                        let used_before = self.used_bytes.load(Acquire);
+                        if best_used == usize::MAX {
+                            best_used = used_before;
                         }
+                        let pass_deficit = used_before
+                            .saturating_add(charge)
+                            .saturating_sub(self.limit)
+                            .max(1);
                         let start = cursor.fetch_add(1, Relaxed) % len;
                         let mut saw_freed = 0usize;
                         let mut saw_busy = false;
+                        let mut hit_stop = false;
                         for offset in 0..len {
                             let idx = (start + offset) % len;
                             let mut deficit = self
@@ -351,7 +358,8 @@ impl SharedSnapshotBytePool {
                                 .map(|floor| self.rerank_bytes.load(Acquire).saturating_sub(floor));
                             if let Some(cap) = hard_cap {
                                 if cap == 0 {
-                                    break 'trim;
+                                    hit_stop = true;
+                                    break;
                                 }
                                 deficit = deficit.min(cap);
                             }
@@ -365,39 +373,50 @@ impl SharedSnapshotBytePool {
                                 TrimOutcome::Empty => {}
                             }
                             if self.has_room(charge) {
-                                break 'trim;
+                                hit_stop = true;
+                                break;
                             }
                             if surplus_floor
                                 .is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor)
                             {
-                                hit_floor = true;
-                                break 'trim;
+                                hit_stop = true;
+                                break;
+                            }
+                            if saw_freed >= pass_deficit {
+                                break;
                             }
                         }
-                        if saw_freed > 0 {
-                            busy_retries = 0;
-                        } else if saw_busy && busy_retries < MAX_BUSY_RETRIES {
-                            busy_retries += 1;
-                            std::thread::yield_now();
-                        } else {
-                            break;
-                        }
-                    }
-                    if hit_floor {
-                        false
-                    } else {
-                        self.has_room(charge)
+                        (hit_stop, saw_freed, saw_busy)
                     }
                 }
+            };
+            drop(deferred_drops);
+            if self.has_room(charge) {
+                return true;
             }
-        };
-        let had_deferred = !deferred_drops.is_empty();
-        drop(deferred_drops);
-        if had_deferred {
-            self.has_room(charge)
-        } else {
-            reached_room
+            if should_stop {
+                return false;
+            }
+            if saw_freed > 0 {
+                busy_retries = 0;
+                let after_used = self.used_bytes.load(Acquire);
+                if after_used < best_used {
+                    best_used = after_used;
+                    stalled_passes = 0;
+                } else {
+                    stalled_passes += 1;
+                    if stalled_passes >= MAX_STALLED_PASSES {
+                        break;
+                    }
+                }
+            } else if saw_busy && busy_retries < MAX_BUSY_RETRIES {
+                busy_retries += 1;
+                std::thread::yield_now();
+            } else {
+                break;
+            }
         }
+        self.has_room(charge)
     }
 
     pub(super) fn evict_to_make_room(&self, charge: usize, caller_tier: PoolEvictionTier) -> bool {
@@ -5060,5 +5079,120 @@ mod tests {
             "concurrent surplus trims must never breach 50-byte rerank floor; remaining={}",
             rerank.bytes()
         );
+    }
+
+    #[test]
+    fn byte_pool_trim_ring_drains_deferred_victims_per_pass_and_bounds_concurrent_refills() {
+        struct TrackedVictim {
+            live_victims: Arc<AtomicUsize>,
+        }
+        impl TrackedVictim {
+            fn new(live_victims: &Arc<AtomicUsize>, max_live_victims: &Arc<AtomicUsize>) -> Self {
+                let now_live = live_victims.fetch_add(1, SeqCst) + 1;
+                max_live_victims.fetch_max(now_live, SeqCst);
+                Self {
+                    live_victims: Arc::clone(live_victims),
+                }
+            }
+        }
+        impl Drop for TrackedVictim {
+            fn drop(&mut self) {
+                self.live_victims.fetch_sub(1, SeqCst);
+            }
+        }
+
+        // Sub-case 1: full concurrent refill on every Bulk pass (stalled net progress) drains the
+        // deferred victim between passes, caps Bulk retries at MAX_STALLED_PASSES (4), and spills
+        // cleanly to Metadata.
+        {
+            let pool = SharedSnapshotBytePool::new(100);
+            assert!(pool.try_reserve(PoolEvictionTier::Metadata, 90));
+            assert!(pool.try_reserve(PoolEvictionTier::Bulk, 10));
+
+            let bulk_calls = Arc::new(AtomicUsize::new(0));
+            let meta_calls = Arc::new(AtomicUsize::new(0));
+            let live_victims = Arc::new(AtomicUsize::new(0));
+            let max_live_victims = Arc::new(AtomicUsize::new(0));
+
+            let pool_b = Arc::clone(&pool);
+            let bulk_calls_c = Arc::clone(&bulk_calls);
+            let live_b = Arc::clone(&live_victims);
+            let max_live_b = Arc::clone(&max_live_victims);
+            pool.register_trimmer(
+                PoolEvictionTier::Bulk,
+                Box::new(move |_, _, deferred| {
+                    bulk_calls_c.fetch_add(1, SeqCst);
+                    pool_b.release(PoolEvictionTier::Bulk, 10);
+                    assert!(pool_b.try_reserve(PoolEvictionTier::Bulk, 10));
+                    deferred.push(Box::new(TrackedVictim::new(&live_b, &max_live_b)));
+                    TrimOutcome::Freed(10)
+                }),
+            );
+
+            let pool_m = Arc::clone(&pool);
+            let meta_calls_c = Arc::clone(&meta_calls);
+            pool.register_trimmer(
+                PoolEvictionTier::Metadata,
+                Box::new(move |_, _, _| {
+                    meta_calls_c.fetch_add(1, SeqCst);
+                    pool_m.release(PoolEvictionTier::Metadata, 20);
+                    TrimOutcome::Freed(20)
+                }),
+            );
+
+            assert!(pool.evict_to_make_room(20, PoolEvictionTier::Bulk));
+            assert_eq!(bulk_calls.load(SeqCst), 4);
+            assert_eq!(max_live_victims.load(SeqCst), 1);
+            assert_eq!(live_victims.load(SeqCst), 0);
+            assert_eq!(meta_calls.load(SeqCst), 1);
+            assert_eq!(pool.used_bytes(), 80);
+        }
+
+        // Sub-case 2: slow net trickle under concurrent partial refills (free 10B, refill 9B)
+        // drains deferred victims after every pass, caps Bulk at MAX_TRIM_PASSES (64), and spills
+        // cleanly to Metadata.
+        {
+            let pool = SharedSnapshotBytePool::new(1_000);
+            assert!(pool.try_reserve(PoolEvictionTier::Metadata, 900));
+            assert!(pool.try_reserve(PoolEvictionTier::Bulk, 100));
+
+            let bulk_calls = Arc::new(AtomicUsize::new(0));
+            let meta_calls = Arc::new(AtomicUsize::new(0));
+            let live_victims = Arc::new(AtomicUsize::new(0));
+            let max_live_victims = Arc::new(AtomicUsize::new(0));
+
+            let pool_b = Arc::clone(&pool);
+            let bulk_calls_c = Arc::clone(&bulk_calls);
+            let live_b = Arc::clone(&live_victims);
+            let max_live_b = Arc::clone(&max_live_victims);
+            pool.register_trimmer(
+                PoolEvictionTier::Bulk,
+                Box::new(move |_, _, deferred| {
+                    bulk_calls_c.fetch_add(1, SeqCst);
+                    pool_b.release(PoolEvictionTier::Bulk, 10);
+                    assert!(pool_b.try_reserve(PoolEvictionTier::Bulk, 9));
+                    deferred.push(Box::new(TrackedVictim::new(&live_b, &max_live_b)));
+                    TrimOutcome::Freed(10)
+                }),
+            );
+
+            let pool_m = Arc::clone(&pool);
+            let meta_calls_c = Arc::clone(&meta_calls);
+            pool.register_trimmer(
+                PoolEvictionTier::Metadata,
+                Box::new(move |_, _, _| {
+                    meta_calls_c.fetch_add(1, SeqCst);
+                    pool_m.release(PoolEvictionTier::Metadata, 150);
+                    TrimOutcome::Freed(150)
+                }),
+            );
+
+            assert!(pool.evict_to_make_room(150, PoolEvictionTier::Bulk));
+            assert_eq!(bulk_calls.load(SeqCst), 64);
+            assert_eq!(max_live_victims.load(SeqCst), 1);
+            assert_eq!(live_victims.load(SeqCst), 0);
+            assert_eq!(meta_calls.load(SeqCst), 1);
+            assert!(pool.used_bytes() <= 850);
+        }
     }
 }

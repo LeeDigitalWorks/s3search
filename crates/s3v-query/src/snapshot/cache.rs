@@ -356,17 +356,36 @@ impl ColumnarRerankIndexCache {
         let inner_w = Arc::downgrade(&inner);
         pool.register_trimmer(
             super::read_cache::PoolEvictionTier::Metadata,
-            Box::new(move |_target_bytes, _hard_cap, deferred| {
+            Box::new(move |target_bytes, hard_cap, deferred| {
+                const MAX_COLUMNAR_POP_PER_TRIM: usize = 64;
                 let Some(inner) = inner_w.upgrade() else {
                     return super::read_cache::TrimOutcome::Empty;
                 };
                 let Some(mut guard) = inner.try_lock() else {
                     return super::read_cache::TrimOutcome::Busy;
                 };
-                let popped = guard.pop_lru_entry();
+                let mut freed = 0usize;
+                let mut popped_entries = Vec::new();
+                while popped_entries.len() < MAX_COLUMNAR_POP_PER_TRIM
+                    && freed < target_bytes.max(1)
+                {
+                    if let Some(cap) = hard_cap
+                        && let Some((_, (_, next_charge))) = guard.entries.peek_lru()
+                        && freed.saturating_add(*next_charge) > cap
+                    {
+                        break;
+                    }
+                    let Some((entry_freed, entry)) = guard.pop_lru_entry() else {
+                        break;
+                    };
+                    freed = freed.saturating_add(entry_freed);
+                    popped_entries.push(entry);
+                }
                 drop(guard);
-                if let Some((freed, entry)) = popped {
-                    deferred.push(Box::new(entry));
+                if !popped_entries.is_empty() {
+                    deferred.push(Box::new(popped_entries));
+                }
+                if freed > 0 {
                     super::read_cache::TrimOutcome::Freed(freed)
                 } else {
                     super::read_cache::TrimOutcome::Empty
