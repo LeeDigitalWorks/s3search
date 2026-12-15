@@ -20,13 +20,14 @@ use tokio::sync::Semaphore;
 mod collectors;
 mod filtered_queries;
 mod guards;
+mod process_memory;
 mod server;
 #[cfg(test)]
 mod tests;
 
 use collectors::{
     AnnQueryWorkspaceCollector, ConditionalOperationCollector, DecodedValueCollector,
-    ImmutableIoCollector, READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE,
+    ImmutableIoCollector, ProcessMemoryCollector, READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE,
     RegisteredImmutableIoCollector, SnapshotCacheCollector, SnapshotCacheStatsReporter,
     reader_pin_operation_label,
 };
@@ -39,6 +40,7 @@ pub use guards::{
     ApiGuard, Operation, OperationGuard, PolicyRpcGuard, PolicyRpcOperation, PolicyRpcOutcome,
 };
 use guards::{ApiOutcome, OperationOutcome};
+pub use process_memory::{ProcessMemorySample, ProcessMemorySampler};
 pub use server::MetricsServer;
 pub(crate) use server::Readiness;
 #[cfg(test)]
@@ -118,6 +120,7 @@ pub struct MetricsInner {
     ann_query_workspace_budget: Arc<RwLock<Option<Arc<SharedAnnQueryWorkspaceBudget>>>>,
     decoded_value_budget: Arc<RwLock<Option<Arc<SharedDecodedValueBudget>>>>,
     snapshot_cache_reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    process_memory_sampler: Arc<RwLock<Option<ProcessMemorySampler>>>,
     compact_workspace_reservations: IntCounterVec,
     compact_workspace_state: IntGaugeVec,
     centroid_query_routes: IntCounterVec,
@@ -1030,6 +1033,13 @@ impl Default for MetricsInner {
                 snapshot_cache_reporter.clone(),
             )))
             .expect("unique metric");
+        let process_memory_sampler = Arc::new(RwLock::new(None));
+        registry
+            .register(Box::new(ProcessMemoryCollector::new(
+                process_memory_sampler.clone(),
+                snapshot_cache_reporter.clone(),
+            )))
+            .expect("unique metric");
         // This vector is published only through explicit observable-budget
         // registration. Raw Arc registration stays gauge-only.
         let conditional_operation_rejections = IntCounterVec::new(
@@ -1166,6 +1176,7 @@ impl Default for MetricsInner {
             ann_query_workspace_budget,
             decoded_value_budget,
             snapshot_cache_reporter,
+            process_memory_sampler,
             compact_workspace_reservations,
             compact_workspace_state,
             centroid_query_routes,
@@ -1279,6 +1290,16 @@ impl Metrics {
     pub(crate) fn set_snapshot_cache_reporter(&self, reporter: Option<SnapshotCacheStatsReporter>) {
         if let Ok(mut attached) = self.snapshot_cache_reporter.write() {
             *attached = reporter;
+        }
+    }
+
+    pub fn enable_process_memory_metrics(&self) {
+        self.set_process_memory_sampler(Some(Arc::new(process_memory::sample_os_process_memory)));
+    }
+
+    pub fn set_process_memory_sampler(&self, sampler: Option<ProcessMemorySampler>) {
+        if let Ok(mut attached) = self.process_memory_sampler.write() {
+            *attached = sampler;
         }
     }
 
@@ -2001,5 +2022,109 @@ mod inner_unit_tests {
             )
         );
         assert!(text.contains("s3search_api_requests_total{outcome=\"ok\"} 1\n"));
+    }
+
+    #[test]
+    fn process_memory_collector_defaults_to_zero_and_computes_headroom_and_unaccounted_rss() {
+        let all_kinds = [
+            "rss",
+            "rss_anon",
+            "rss_file",
+            "cgroup_current",
+            "cgroup_limit",
+            "cgroup_anon",
+            "cgroup_file",
+            "cgroup_inactive_file",
+            "pool_charged",
+            "unaccounted_rss",
+            "cgroup_headroom",
+        ];
+        let metrics = Metrics::default();
+
+        // Even with a cache reporter installed, default (sampler = None) emits deterministic zeros.
+        metrics.set_snapshot_cache_reporter(Some(Arc::new(|| {
+            s3v_query::snapshot::SnapshotCacheStats {
+                total_bytes: 500,
+                ..Default::default()
+            }
+        })));
+        let initial = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for kind in all_kinds {
+            assert!(
+                initial.contains(&format!(
+                    "s3search_process_memory_bytes{{kind=\"{kind}\"}} 0\n"
+                )),
+                "expected zeroed {kind} when sampler is None: {initial}"
+            );
+        }
+
+        // Bounded cgroup limit and RSS exceeding pool_charged.
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            rss_bytes: 1_200,
+            rss_anon_bytes: 900,
+            rss_file_bytes: 300,
+            cgroup_current_bytes: 1_500,
+            cgroup_limit_bytes: 2_000,
+            cgroup_anon_bytes: 1_100,
+            cgroup_file_bytes: 400,
+            cgroup_inactive_file_bytes: 150,
+        })));
+        let bounded = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for (kind, expected) in [
+            ("rss", 1_200_u64),
+            ("rss_anon", 900),
+            ("rss_file", 300),
+            ("cgroup_current", 1_500),
+            ("cgroup_limit", 2_000),
+            ("cgroup_anon", 1_100),
+            ("cgroup_file", 400),
+            ("cgroup_inactive_file", 150),
+            ("pool_charged", 500),
+            ("unaccounted_rss", 700),
+            ("cgroup_headroom", 500),
+        ] {
+            assert!(
+                bounded.contains(&format!(
+                    "s3search_process_memory_bytes{{kind=\"{kind}\"}} {expected}\n"
+                )),
+                "missing/mismatched bounded {kind}={expected}: {bounded}"
+            );
+        }
+
+        // Unlimited cgroup (limit == 0) -> cgroup_headroom == 0.
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            rss_bytes: 800,
+            cgroup_current_bytes: 1_500,
+            cgroup_limit_bytes: 0,
+            ..Default::default()
+        })));
+        let unlimited = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(unlimited.contains("s3search_process_memory_bytes{kind=\"cgroup_headroom\"} 0\n"));
+        assert!(
+            unlimited.contains("s3search_process_memory_bytes{kind=\"unaccounted_rss\"} 300\n")
+        );
+
+        // Over-limit cgroup (current > limit) and pool_charged > rss clamp to 0.
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            rss_bytes: 400,
+            cgroup_current_bytes: 2_500,
+            cgroup_limit_bytes: 2_000,
+            ..Default::default()
+        })));
+        let over_limit = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(over_limit.contains("s3search_process_memory_bytes{kind=\"cgroup_headroom\"} 0\n"));
+        assert!(over_limit.contains("s3search_process_memory_bytes{kind=\"unaccounted_rss\"} 0\n"));
+
+        // Clearing sampler returns all gauges to 0.
+        metrics.set_process_memory_sampler(None);
+        let cleared = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for kind in all_kinds {
+            assert!(
+                cleared.contains(&format!(
+                    "s3search_process_memory_bytes{{kind=\"{kind}\"}} 0\n"
+                )),
+                "expected zeroed {kind} after clearing sampler"
+            );
+        }
     }
 }

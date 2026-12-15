@@ -716,6 +716,7 @@ pub(super) async fn run_with_role_and_protocol_args(
     );
     require_slot_protocol("S3SEARCH_COMMIT_PROTOCOL")?;
     let metrics = Arc::new(Metrics::default());
+    metrics.enable_process_memory_metrics();
     let observability_cfg = resolver.resolve_observability()?;
     let observability = Arc::new(crate::observability::ObservabilityPipeline::from_config(
         &observability_cfg,

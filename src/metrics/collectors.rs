@@ -1,4 +1,7 @@
-use super::Metrics;
+use super::{
+    Metrics,
+    process_memory::{ProcessMemorySample, ProcessMemorySampler},
+};
 
 pub(super) const READER_PIN_LOCK_WAIT: &str = "publication_lock_wait";
 pub(super) const READER_PIN_ROOT_UPDATE: &str = "root_update";
@@ -34,10 +37,10 @@ pub(super) type CollectionHook = Arc<dyn Fn(CollectionPoint) + Send + Sync>;
 
 pub(super) type SnapshotCacheStatsReporter = Arc<dyn Fn() -> SnapshotCacheStats + Send + Sync>;
 
-fn fixed_label_gauge_samples(
+fn fixed_label_gauge_samples_by(
     state: &IntGaugeVec,
     label_name: &str,
-    values: &[(&str, usize)],
+    lookup: impl Fn(&str) -> u64,
 ) -> Vec<MetricFamily> {
     let mut families = state.collect();
     assert_eq!(families.len(), 1, "one initialized gauge family");
@@ -51,20 +54,136 @@ fn fixed_label_gauge_samples(
             .find(|label| label.name() == label_name)
             .map(|label| label.value())
             .expect("fixed gauge samples require target label");
-        let (_, value) = values
-            .iter()
-            .find(|(candidate, _)| *candidate == key)
-            .expect("fixed gauge sample label must have a supplied value");
+        let value = lookup(key);
         metric.set_gauge(prometheus::proto::Gauge {
-            value: Some(i64::try_from(*value).unwrap_or(i64::MAX) as f64),
+            value: Some(i64::try_from(value).unwrap_or(i64::MAX) as f64),
             ..Default::default()
         });
     }
     families
 }
 
+fn fixed_label_gauge_samples(
+    state: &IntGaugeVec,
+    label_name: &str,
+    values: &[(&str, usize)],
+) -> Vec<MetricFamily> {
+    fixed_label_gauge_samples_by(state, label_name, |key| {
+        values
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| *value as u64)
+            .expect("fixed gauge sample label must have a supplied value")
+    })
+}
+
+fn fixed_label_gauge_u64_samples(
+    state: &IntGaugeVec,
+    label_name: &str,
+    values: &[(&str, u64)],
+) -> Vec<MetricFamily> {
+    fixed_label_gauge_samples_by(state, label_name, |key| {
+        values
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| *value)
+            .expect("fixed gauge sample label must have a supplied value")
+    })
+}
+
 fn fixed_gauge_samples(state: &IntGaugeVec, values: &[(&str, usize)]) -> Vec<MetricFamily> {
     fixed_label_gauge_samples(state, "kind", values)
+}
+
+fn fixed_gauge_u64_samples(state: &IntGaugeVec, values: &[(&str, u64)]) -> Vec<MetricFamily> {
+    fixed_label_gauge_u64_samples(state, "kind", values)
+}
+
+pub(super) struct ProcessMemoryCollector {
+    sampler: Arc<RwLock<Option<ProcessMemorySampler>>>,
+    cache_reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    state: IntGaugeVec,
+}
+
+impl ProcessMemoryCollector {
+    pub(super) fn new(
+        sampler: Arc<RwLock<Option<ProcessMemorySampler>>>,
+        cache_reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    ) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_process_memory_bytes",
+                "Process OS RSS and cgroup memory usage contrasted with logical SnapshotCache pool charges.",
+            ),
+            &["kind"],
+        )
+        .expect("static process memory metric descriptor");
+        for kind in [
+            "rss",
+            "rss_anon",
+            "rss_file",
+            "cgroup_current",
+            "cgroup_limit",
+            "cgroup_anon",
+            "cgroup_file",
+            "cgroup_inactive_file",
+            "pool_charged",
+            "unaccounted_rss",
+            "cgroup_headroom",
+        ] {
+            state.with_label_values(&[kind]);
+        }
+        Self {
+            sampler,
+            cache_reporter,
+            state,
+        }
+    }
+}
+
+impl Collector for ProcessMemoryCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.state.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let sampler = self
+            .sampler
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let (sample, pool_charged, unaccounted_rss, cgroup_headroom) = match sampler {
+            None => (ProcessMemorySample::default(), 0, 0, 0),
+            Some(sample_fn) => {
+                let sample = sample_fn();
+                let cache_reporter = self
+                    .cache_reporter
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned());
+                let pool_charged = cache_reporter.map_or(0, |report| report().total_bytes as u64);
+                let unaccounted_rss = sample.unaccounted_rss_bytes(pool_charged);
+                let cgroup_headroom = sample.cgroup_headroom_bytes();
+                (sample, pool_charged, unaccounted_rss, cgroup_headroom)
+            }
+        };
+        fixed_gauge_u64_samples(
+            &self.state,
+            &[
+                ("rss", sample.rss_bytes),
+                ("rss_anon", sample.rss_anon_bytes),
+                ("rss_file", sample.rss_file_bytes),
+                ("cgroup_current", sample.cgroup_current_bytes),
+                ("cgroup_limit", sample.cgroup_limit_bytes),
+                ("cgroup_anon", sample.cgroup_anon_bytes),
+                ("cgroup_file", sample.cgroup_file_bytes),
+                ("cgroup_inactive_file", sample.cgroup_inactive_file_bytes),
+                ("pool_charged", pool_charged),
+                ("unaccounted_rss", unaccounted_rss),
+                ("cgroup_headroom", cgroup_headroom),
+            ],
+        )
+    }
 }
 
 pub(super) struct SnapshotCacheCollector {
