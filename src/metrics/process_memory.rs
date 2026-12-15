@@ -236,18 +236,16 @@ struct CgroupMountSpec<'a> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_cgroup_mount_root<M>(
-    proc_mountinfo: &str,
-    base_root: &std::path::Path,
-    canonical_mount_point: &str,
-    matches_mount_fs: M,
-) -> Option<String>
-where
-    M: Fn(&str, &str) -> bool,
-{
-    let mut exact_match: Option<String> = None;
-    let mut canonical_match: Option<String> = None;
+struct MountInfoEntry {
+    mount_root: String,
+    mount_point: String,
+    fs_type: String,
+    super_opts: String,
+}
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo_entries(proc_mountinfo: &str) -> Vec<MountInfoEntry> {
+    let mut entries = Vec::new();
     for line in proc_mountinfo.split_terminator('\n') {
         let Some((pre, post)) = line.split_once(" - ") else {
             continue;
@@ -275,19 +273,49 @@ where
             continue;
         };
         let super_opts = post_fields.next().unwrap_or("");
-        if !matches_mount_fs(fs_type, super_opts) {
-            continue;
-        }
-
-        let mount_point = unescape_mountinfo_field(raw_mount_point);
-        if std::path::Path::new(mount_point.as_ref()) == base_root {
-            exact_match = Some(unescape_mountinfo_field(raw_mount_root).into_owned());
-        } else if mount_point.as_ref() == canonical_mount_point {
-            canonical_match = Some(unescape_mountinfo_field(raw_mount_root).into_owned());
-        }
+        entries.push(MountInfoEntry {
+            mount_root: unescape_mountinfo_field(raw_mount_root).into_owned(),
+            mount_point: unescape_mountinfo_field(raw_mount_point).into_owned(),
+            fs_type: fs_type.to_owned(),
+            super_opts: super_opts.to_owned(),
+        });
     }
+    entries
+}
 
-    exact_match.or(canonical_match)
+#[cfg(any(target_os = "linux", test))]
+fn effective_cgroup_mount_base<'a>(
+    entries: &[MountInfoEntry],
+    spec: &'a CgroupMountSpec<'_>,
+) -> &'a std::path::Path {
+    if entries
+        .iter()
+        .any(|entry| std::path::Path::new(&entry.mount_point) == spec.base_root)
+    {
+        spec.base_root
+    } else {
+        std::path::Path::new(spec.canonical_mount_point)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_obscuring_cgroup_mount(
+    entries: &[MountInfoEntry],
+    effective_mount_base: &std::path::Path,
+    target_mount_path: &std::path::Path,
+    probe_files: &[&str],
+) -> bool {
+    entries.iter().any(|entry| {
+        let mp = std::path::Path::new(&entry.mount_point);
+        let covers_dir_or_ancestor = mp != effective_mount_base
+            && mp.starts_with(effective_mount_base)
+            && target_mount_path.starts_with(mp);
+        let covers_metric_file = probe_files
+            .iter()
+            .chain(std::iter::once(&"memory.stat"))
+            .any(|file| mp == target_mount_path.join(file));
+        covers_dir_or_ancestor || covers_metric_file
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -329,13 +357,15 @@ where
     let cgroup_text = proc_cgroup?;
     let mountinfo_text = proc_mountinfo?;
 
-    let mount_root_raw = resolve_cgroup_mount_root(
-        mountinfo_text,
-        spec.base_root,
-        spec.canonical_mount_point,
-        matches_mount_fs,
-    )?;
-    let mount_root = parse_cgroup_rel_path(&mount_root_raw)?;
+    let entries = parse_mountinfo_entries(mountinfo_text);
+    let effective_mount_base = effective_cgroup_mount_base(&entries, spec);
+    let topmost_base_mount = entries
+        .iter()
+        .rfind(|entry| std::path::Path::new(&entry.mount_point) == effective_mount_base)?;
+    if !matches_mount_fs(&topmost_base_mount.fs_type, &topmost_base_mount.super_opts) {
+        return None;
+    }
+    let mount_root = parse_cgroup_rel_path(&topmost_base_mount.mount_root)?;
 
     let has_probe_files = |dir: &std::path::Path| -> bool {
         spec.probe_files
@@ -354,7 +384,20 @@ where
             continue;
         }
         let proc_rel = parse_cgroup_rel_path(raw_rel)?;
-        return match effective_cgroup_rel_path(proc_rel, mount_root)? {
+        let effective_rel = effective_cgroup_rel_path(proc_rel, mount_root)?;
+        let target_mount_path = match effective_rel {
+            CgroupRelPath::Root => effective_mount_base.to_path_buf(),
+            CgroupRelPath::Nested(rel) => effective_mount_base.join(rel),
+        };
+        if has_obscuring_cgroup_mount(
+            &entries,
+            effective_mount_base,
+            &target_mount_path,
+            spec.probe_files,
+        ) {
+            return None;
+        }
+        return match effective_rel {
             CgroupRelPath::Root => {
                 has_probe_files(spec.base_root).then(|| spec.base_root.to_path_buf())
             }
@@ -1673,6 +1716,162 @@ inactive_file 102400
             assert_eq!(sample.cgroup_current_bytes, 3_145_728);
             assert_eq!(sample.cgroup_limit_bytes, 8_388_608);
             assert_eq!(sample.cgroup_headroom_bytes(), 5_242_880);
+        }
+    }
+
+    #[test]
+    fn nested_and_overmounted_cgroup_paths_in_mountinfo_fail_closed() {
+        // Case 1: Codex v2 nested mount fixture covering `/sys/fs/cgroup/child`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(&proc_root.join("self/cgroup"), "0::/pod/child\n");
+            let mountinfo = concat!(
+                "29 22 0:26 /pod /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+                "30 29 0:26 /other /sys/fs/cgroup/child rw - cgroup2 cgroup2 rw\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), mountinfo);
+            write_test_file(&cgroup_root.join("child/memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("child/memory.max"), "16000000000\n");
+
+            assert_eq!(
+                resolve_cgroup_v2_dir(&cgroup_root, Some("0::/pod/child\n"), Some(mountinfo)),
+                None
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status should still yield RSS sample");
+            assert_eq!(sample.rss_bytes, 2048 * 1024);
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 2: Intermediate ancestor nested mount covering `/sys/fs/cgroup/pod/sub`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(&proc_root.join("self/cgroup"), "0::/pod/sub/child\n");
+            let mountinfo = concat!(
+                "29 22 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+                "30 29 0:26 /other /sys/fs/cgroup/pod/sub rw - cgroup2 cgroup2 rw\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), mountinfo);
+            write_test_file(
+                &cgroup_root.join("pod/sub/child/memory.current"),
+                "9000000000\n",
+            );
+            write_test_file(
+                &cgroup_root.join("pod/sub/child/memory.max"),
+                "16000000000\n",
+            );
+
+            assert_eq!(
+                resolve_cgroup_v2_dir(&cgroup_root, Some("0::/pod/sub/child\n"), Some(mountinfo)),
+                None
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root).unwrap();
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 3a: Topmost `tmpfs` over-mount atop `/sys/fs/cgroup`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(&proc_root.join("self/status"), "VmRSS:\t 2048 kB\n");
+            write_test_file(&proc_root.join("self/cgroup"), "0::/pod/child\n");
+            let mountinfo = concat!(
+                "29 22 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+                "30 29 0:99 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), mountinfo);
+            write_test_file(&cgroup_root.join("pod/child/memory.current"), "1000\n");
+            write_test_file(&cgroup_root.join("pod/child/memory.max"), "4000\n");
+
+            assert_eq!(
+                resolve_cgroup_v2_dir(&cgroup_root, Some("0::/pod/child\n"), Some(mountinfo)),
+                None
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root).unwrap();
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 3b: Bind-mounted decoy file covering `memory.current`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(&proc_root.join("self/status"), "VmRSS:\t 2048 kB\n");
+            write_test_file(&proc_root.join("self/cgroup"), "0::/pod/child\n");
+            let mountinfo = concat!(
+                "29 22 0:26 /pod /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+                "30 29 0:26 /other/memory.current /sys/fs/cgroup/child/memory.current rw - cgroup2 cgroup2 rw\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), mountinfo);
+            write_test_file(&cgroup_root.join("child/memory.current"), "1000\n");
+            write_test_file(&cgroup_root.join("child/memory.max"), "4000\n");
+
+            assert_eq!(
+                resolve_cgroup_v2_dir(&cgroup_root, Some("0::/pod/child\n"), Some(mountinfo)),
+                None
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root).unwrap();
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 4: Cgroup v1 nested memory mount covering `/sys/fs/cgroup/memory/child`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(&proc_root.join("self/status"), "VmRSS:\t 2048 kB\n");
+            write_test_file(&proc_root.join("self/cgroup"), "5:memory:/pod/child\n");
+            let mountinfo = concat!(
+                "31 24 0:27 /pod /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+                "32 31 0:27 /other /sys/fs/cgroup/memory/child rw - cgroup cgroup rw,memory\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), mountinfo);
+            write_test_file(
+                &cgroup_root.join("memory/child/memory.usage_in_bytes"),
+                "9000000000\n",
+            );
+            write_test_file(
+                &cgroup_root.join("memory/child/memory.limit_in_bytes"),
+                "16000000000\n",
+            );
+
+            assert_eq!(
+                resolve_cgroup_v1_memory_dir(
+                    &cgroup_root,
+                    Some("5:memory:/pod/child\n"),
+                    Some(mountinfo),
+                ),
+                None
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root).unwrap();
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
         }
     }
 
