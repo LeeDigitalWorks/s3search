@@ -2210,4 +2210,598 @@ mod tests {
         .unwrap_err();
         assert!(matches!(nan_err, super::super::Error::Invalid(_)));
     }
+
+    #[tokio::test]
+    async fn equal_eligible_rows_clustered_prefers_packed_and_scattered_prefers_ann() {
+        use super::super::UnitObserver;
+        use s3v_proto::{IndexSchema, ManifestRef, Metric};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let id = IndexId {
+            tenant: "t-cluster-scatter".into(),
+            index: "idx-cluster-scatter".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 64,
+            metric: Metric::Euclidean,
+        };
+        let filter = Filter::NumericEq {
+            field: "score".into(),
+            value: serde_json::Number::from(150),
+        };
+        let query_vec = [0.0_f32; 64];
+        // 4 hinted ANN clusters (1 page of 2048 bytes, 100 rows each) -> ann.pages = 4, ann.bytes = 8192.
+        let ann_objs = [
+            make_test_obj("ann-cs-0", 2048),
+            make_test_obj("ann-cs-1", 2048),
+            make_test_obj("ann-cs-2", 2048),
+            make_test_obj("ann-cs-3", 2048),
+        ];
+        let clusters: Vec<_> = ann_objs
+            .iter()
+            .map(|obj| {
+                let mut cluster = make_hinted_cluster(vec![obj.clone()], 100);
+                cluster.center = vec![0.0; 64];
+                cluster
+            })
+            .collect();
+        let request = CentroidQuery {
+            vector: &query_vec,
+            top_k: 10,
+            probes: 4,
+            filter: Some(&filter),
+        };
+
+        // Case A (Clustered on 1 page): 1 matching packed page with 32,768 plaintext bytes
+        // (128 rows at dim=64, 256B/row) and 15 non-matching pages.
+        let clustered_manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 1024,
+            object: make_test_obj("manifest-clustered", 64),
+        };
+        let clustered_key =
+            CheckpointKey::new(id.clone(), schema.clone(), clustered_manifest.clone());
+        let clustered_pages: Vec<_> = std::iter::once((make_test_obj("pk-cl-0", 2048), 32_768_u64))
+            .chain((1..16).map(|i| (make_test_obj(&format!("pk-cl-{i}"), 2048), 2_048_u64)))
+            .collect();
+        let clustered_view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: clustered_pages.clone(),
+            matching_pages: 1,
+            clusters: Some(clusters.clone()),
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: false,
+            coord_loads: Arc::new(AtomicUsize::new(0)),
+        });
+        let clustered_snap = Snapshot {
+            wal_floor: 1024,
+            schema: schema.clone(),
+            manifest: Some(clustered_manifest),
+            wal: Vec::new(),
+            cursor: 1024,
+            slot_cut: None,
+        };
+        let cold_clustered_cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::clone(&clustered_view),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let clustered_cold_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &clustered_snap,
+            &cold_clustered_cache,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            clustered_cold_plan.decision(),
+            QueryRouteDecision::PackedExact
+        );
+        assert_eq!(
+            clustered_cold_plan.reason(),
+            QueryRouteChoiceReason::PackedCheaperThanAnn
+        );
+        assert!(clustered_cold_plan.prefer_packed());
+        assert_eq!(
+            clustered_cold_plan
+                .packed
+                .unwrap()
+                .eligible_rows_upper_bound,
+            128
+        );
+        assert_eq!(clustered_cold_plan.packed.unwrap().pages, 1);
+
+        let warm_clustered_cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: clustered_view,
+            }),
+            Arc::new(UnitObserver),
+        );
+        warm_clustered_cache.packed_pages.remember(
+            CheckpointPageKey {
+                checkpoint: clustered_key,
+                object: clustered_pages[0].0.clone(),
+            },
+            super::super::Records::new(),
+            64,
+        );
+        let clustered_warm_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &clustered_snap,
+            &warm_clustered_cache,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            clustered_warm_plan.decision(),
+            QueryRouteDecision::PackedExact
+        );
+        assert_eq!(
+            clustered_warm_plan.reason(),
+            QueryRouteChoiceReason::PackedResidentExact
+        );
+
+        // Case B (Scattered across 16 pages): same 128 eligible rows (16 * 2,048 plaintext bytes)
+        // spread across 16 packed pages (`pages = 16 > ann.pages = 4`).
+        let scattered_manifest = ManifestRef {
+            format_version: 1,
+            generation: 2,
+            indexed_through: 1024,
+            object: make_test_obj("manifest-scattered", 64),
+        };
+        let scattered_key =
+            CheckpointKey::new(id.clone(), schema.clone(), scattered_manifest.clone());
+        let scattered_pages: Vec<_> = (0..16)
+            .map(|i| (make_test_obj(&format!("pk-sc-{i}"), 1024), 2_048_u64))
+            .collect();
+        let scattered_view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: scattered_pages.clone(),
+            matching_pages: 16,
+            clusters: Some(clusters),
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: false,
+            coord_loads: Arc::new(AtomicUsize::new(0)),
+        });
+        let scattered_snap = Snapshot {
+            wal_floor: 1024,
+            schema,
+            manifest: Some(scattered_manifest),
+            wal: Vec::new(),
+            cursor: 1024,
+            slot_cut: None,
+        };
+        let cold_scattered_cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::clone(&scattered_view),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let scattered_cold_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &scattered_snap,
+            &cold_scattered_cache,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scattered_cold_plan.decision(),
+            QueryRouteDecision::FilteredAnn
+        );
+        assert_eq!(
+            scattered_cold_plan.reason(),
+            QueryRouteChoiceReason::AnnResidentOrCheaper
+        );
+        assert!(!scattered_cold_plan.prefer_packed());
+        assert_eq!(
+            scattered_cold_plan
+                .packed
+                .unwrap()
+                .eligible_rows_upper_bound,
+            128
+        );
+        assert_eq!(scattered_cold_plan.packed.unwrap().pages, 16);
+
+        // Even when both packed and ANN pages are resident, scattered 16-page packed yields to 4-page ANN.
+        let both_warm_cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: scattered_view,
+            }),
+            Arc::new(UnitObserver),
+        );
+        for (obj, _) in &scattered_pages {
+            both_warm_cache.packed_pages.remember(
+                CheckpointPageKey {
+                    checkpoint: scattered_key.clone(),
+                    object: obj.clone(),
+                },
+                super::super::Records::new(),
+                64,
+            );
+        }
+        for obj in &ann_objs {
+            both_warm_cache.centroid_pages.remember(
+                CheckpointPageKey {
+                    checkpoint: scattered_key.clone(),
+                    object: obj.clone(),
+                },
+                super::super::CentroidPageData::from_records(Vec::new(), 64),
+                64,
+            );
+        }
+        let scattered_both_warm_plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &scattered_snap,
+            &both_warm_cache,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scattered_both_warm_plan.decision(),
+            QueryRouteDecision::FilteredAnn
+        );
+        assert_eq!(
+            scattered_both_warm_plan.reason(),
+            QueryRouteChoiceReason::AnnResidentOrCheaper
+        );
+        assert!(!scattered_both_warm_plan.prefer_packed());
+    }
+
+    #[tokio::test]
+    async fn missing_page_summaries_forces_safe_fallback_even_with_clusters() {
+        use super::super::{
+            CanonicalPageIdentity, CentroidPageData, CompactPageRecords, HierarchicalL1Partition,
+            ProtectedCandidateBatch, SharedCompactWorkspaceBudget, SharedDecodedCentroidPageBudget,
+            TextArchiveData, UnitObserver,
+        };
+        use s3v_proto::{IndexSchema, ManifestRef, Metric};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        struct NoSummaryView {
+            pages: Vec<(ObjectRef, u64)>,
+            clusters: Option<Vec<Cluster>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for NoSummaryView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                self.pages.len()
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.pages[ordinal].0,
+                    watermark: 100,
+                    first: "a",
+                    last: "z",
+                    bytes: self.pages[ordinal].1,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                self.clusters.as_deref()
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<super::super::Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<s3v_proto::VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                unreachable!()
+            }
+        }
+
+        struct NoSummaryFactory(ProtectedView);
+
+        #[async_trait::async_trait]
+        impl super::super::ProtectedCheckpointFactory for NoSummaryFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(
+                BTreeMap<String, s3v_proto::VersionedDocument>,
+                Option<TextArchiveData>,
+            )> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(BTreeMap<String, s3v_proto::VersionedDocument>, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<BTreeMap<String, s3v_proto::VersionedDocument>> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<BTreeMap<String, s3v_proto::VersionedDocument>> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t-nosum".into(),
+            index: "idx-nosum".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Euclidean,
+        };
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("v"),
+        };
+        let query_vec = [0.0_f32; 8];
+        let pages: Vec<_> = (0..4)
+            .map(|i| (make_test_obj(&format!("nosum-{i}"), 2048), 4096_u64))
+            .collect();
+        let mut cluster = make_hinted_cluster(vec![make_test_obj("ann-ns-0", 1024)], 50);
+        cluster.center = vec![0.0; 8];
+
+        for (label, clusters) in [
+            ("no_clusters", None),
+            ("with_clusters", Some(vec![cluster])),
+        ] {
+            let view: ProtectedView = Arc::new(NoSummaryView {
+                pages: pages.clone(),
+                clusters,
+            });
+            let cache = SnapshotCache::new(
+                1024 * 1024,
+                Arc::new(NoSummaryFactory(view)),
+                Arc::new(UnitObserver),
+            );
+            let snapshot = Snapshot {
+                wal_floor: 100,
+                schema: schema.clone(),
+                manifest: Some(ManifestRef {
+                    format_version: 1,
+                    generation: 1,
+                    indexed_through: 100,
+                    object: make_test_obj(&format!("manifest-nosum-{label}"), 64),
+                }),
+                wal: Vec::new(),
+                cursor: 100,
+                slot_cut: None,
+            };
+            let plan = plan_filtered_query(
+                &PlannerNoopRead,
+                &id,
+                &snapshot,
+                &cache,
+                CentroidQuery {
+                    vector: &query_vec,
+                    top_k: 5,
+                    probes: 2,
+                    filter: Some(&filter),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                plan.packed.is_none(),
+                "{label}: packed estimate must be None"
+            );
+            assert_eq!(
+                plan.decision(),
+                QueryRouteDecision::FallbackSafe,
+                "{label}: missing summaries must trigger FallbackSafe"
+            );
+            assert_eq!(
+                plan.reason(),
+                QueryRouteChoiceReason::MissingStatsFallback,
+                "{label}: missing summaries must report MissingStatsFallback"
+            );
+            assert!(!plan.prefer_packed(), "{label}: must not prefer packed");
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_match_packed_checkpoint_with_live_wal_tail_accounts_for_wal_work_and_gets() {
+        use super::super::UnitObserver;
+        use s3v_proto::{CommitToken, IndexSchema, ManifestRef, Metric, WalRef};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let id = IndexId {
+            tenant: "t-wal-tail".into(),
+            index: "idx-wal-tail".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 16,
+            metric: Metric::Euclidean,
+        };
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("live-only"),
+        };
+        let query_vec = [0.0_f32; 16];
+        let view: ProtectedView = Arc::new(PlannerMockView {
+            packed: true,
+            packed_pages: (0..4)
+                .map(|i| (make_test_obj(&format!("pk-wal-{i}"), 2048), 4096_u64))
+                .collect(),
+            matching_pages: 0,
+            clusters: None,
+            l0_centers: None,
+            compact_encoding: None,
+            scaled_flat: true,
+            coord_loads: Arc::new(AtomicUsize::new(0)),
+        });
+        let cache = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory { view }),
+            Arc::new(UnitObserver),
+        );
+        let wal_entries = vec![
+            WalRef {
+                object: make_test_obj("wal-tail-1", 256),
+                token: CommitToken {
+                    first_sequence: 101,
+                    last_sequence: 105,
+                },
+                request_id: "r-wal-1".into(),
+                digest: "a".repeat(64),
+                slot: None,
+            },
+            WalRef {
+                object: make_test_obj("wal-tail-2", 384),
+                token: CommitToken {
+                    first_sequence: 106,
+                    last_sequence: 112,
+                },
+                request_id: "r-wal-2".into(),
+                digest: "b".repeat(64),
+                slot: None,
+            },
+        ];
+        let snapshot = Snapshot {
+            wal_floor: 100,
+            schema,
+            manifest: Some(ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 100,
+                object: make_test_obj("manifest-wal-tail", 64),
+            }),
+            wal: wal_entries.clone(),
+            cursor: 112,
+            slot_cut: None,
+        };
+        let plan = plan_filtered_query(
+            &PlannerNoopRead,
+            &id,
+            &snapshot,
+            &cache,
+            CentroidQuery {
+                vector: &query_vec,
+                top_k: 10,
+                probes: 4,
+                filter: Some(&filter),
+            },
+        )
+        .await
+        .unwrap();
+        let packed = plan.packed.expect("packed estimate present");
+        assert_eq!(packed.pages, 0);
+        assert_eq!(packed.eligible_rows_upper_bound, 12);
+        assert!(packed.eligible_rows_upper_bound > 0);
+        assert_eq!(packed.object_gets, wal_entries.len());
+        assert!(packed.object_gets >= wal_entries.len());
+        assert_eq!(packed.cold_gets, wal_entries.len());
+        assert_eq!(packed.estimated_score_work, 12 * 16);
+        assert_eq!(plan.decision(), QueryRouteDecision::PackedExact);
+        assert!(plan.prefer_packed());
+    }
 }

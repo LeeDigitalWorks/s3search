@@ -58,7 +58,7 @@ use s3search::{
     },
     engine::{Engine, EngineLimits, FilteredQueryRoute, Principal, ReadConsistency},
     metadata::object::ObjectMetadata,
-    metrics::{FilteredQueryReport, Metrics},
+    metrics::{FilteredQueryReport, Metrics, MetricsServer},
     model::{IndexId, IndexSchema, Metric},
     storage::{ImmutableIoBudget, ObjectStoreBlob},
 };
@@ -70,7 +70,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore, SpacesTelemetry};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::Write as _,
     net::SocketAddr,
@@ -1719,11 +1719,46 @@ async fn seed_bench_corpus(
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SnapshotCacheStatsSnapshot {
+    budget_bytes: usize,
+    total_bytes: usize,
+    compact_candidates_bytes: usize,
+    compact_rerank_bytes: usize,
+    hierarchical_l1_bytes: usize,
+    centroid_directories_bytes: usize,
+    packed_manifests_bytes: usize,
+    filtered_pages_bytes: usize,
+    columnar_rerank_bytes: usize,
+    delta_overlays_bytes: usize,
+    other_bytes: usize,
+}
+
+impl SnapshotCacheStatsSnapshot {
+    fn headroom_pct(self) -> f64 {
+        if self.budget_bytes == 0 {
+            return 0.0;
+        }
+        self.budget_bytes.saturating_sub(self.total_bytes) as f64 * 100.0 / self.budget_bytes as f64
+    }
+}
+
+fn parse_prometheus_cache_bytes(text: &str, label: &str) -> usize {
+    let prefix = format!("s3search_snapshot_cache_bytes{{cache=\"{label}\"}} ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|val| val.trim().parse::<f64>().ok())
+        .map(|val| val.max(0.0) as usize)
+        .unwrap_or(0)
+}
+
 struct BenchCluster {
     server: NativeApiServer,
     addr: SocketAddr,
     telemetry: Arc<SpacesTelemetry>,
     batch_telemetry: Arc<BatchTelemetry>,
+    metrics: Arc<Metrics>,
 }
 
 impl BenchCluster {
@@ -1751,6 +1786,7 @@ impl BenchCluster {
             global_approx_cutoff_enabled,
             None,
             Arc::new(Metrics::default()),
+            "e2e-profile-reader",
         )
         .await
     }
@@ -1771,10 +1807,34 @@ impl BenchCluster {
             true,
             Some(filtered_query_route),
             metrics,
+            "e2e-profile-reader",
         )
         .await
     }
 
+    async fn start_with_filtered_route_metrics_and_writer(
+        corpus: &BenchCorpus,
+        spaces_cfg: CalibratedSpacesConfig,
+        opts: &ServingOptions,
+        batch_boundary: usize,
+        filtered_query_route: FilteredQueryRoute,
+        metrics: Arc<Metrics>,
+        writer_owner: &str,
+    ) -> Self {
+        Self::start_inner(
+            corpus,
+            spaces_cfg,
+            opts,
+            batch_boundary,
+            true,
+            Some(filtered_query_route),
+            metrics,
+            writer_owner,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn start_inner(
         corpus: &BenchCorpus,
         spaces_cfg: CalibratedSpacesConfig,
@@ -1783,6 +1843,7 @@ impl BenchCluster {
         global_approx_cutoff_enabled: bool,
         filtered_query_route: Option<FilteredQueryRoute>,
         metrics: Arc<Metrics>,
+        writer_owner: &str,
     ) -> Self {
         let (striped, telemetry) =
             CalibratedSpacesStore::build_striped_from_master(&corpus.master_store, spaces_cfg)
@@ -1842,7 +1903,7 @@ impl BenchCluster {
                 cpu_tasks: opts.cpu_tasks,
                 background_operations: 8,
             },
-            metrics,
+            Arc::clone(&metrics),
         )
         .unwrap()
         .with_vector_only_checkpoints(true)
@@ -1863,14 +1924,10 @@ impl BenchCluster {
         }
         let engine = Arc::new(engine);
         let api = Arc::new(
-            Api::new(
-                Arc::clone(&engine),
-                catalog,
-                make_api_config("e2e-profile-reader"),
-            )
-            .unwrap()
-            .with_operation_limit(1_024)
-            .with_global_tree_shard_probes(opts.global_tree_probes),
+            Api::new(Arc::clone(&engine), catalog, make_api_config(writer_owner))
+                .unwrap()
+                .with_operation_limit(1_024)
+                .with_global_tree_shard_probes(opts.global_tree_probes),
         );
         let verifier = Arc::new(
             SigV4Verifier::new(
@@ -1903,6 +1960,36 @@ impl BenchCluster {
             addr,
             telemetry,
             batch_telemetry,
+            metrics,
+        }
+    }
+
+    async fn snapshot_cache_stats(&self) -> SnapshotCacheStatsSnapshot {
+        let exporter =
+            MetricsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&self.metrics))
+                .await
+                .unwrap();
+        let text = build_http1_client(1)
+            .get(format!("http://{}/metrics", exporter.local_addr()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        exporter.shutdown().await.unwrap();
+        SnapshotCacheStatsSnapshot {
+            budget_bytes: parse_prometheus_cache_bytes(&text, "budget"),
+            total_bytes: parse_prometheus_cache_bytes(&text, "total"),
+            compact_candidates_bytes: parse_prometheus_cache_bytes(&text, "compact_candidates"),
+            compact_rerank_bytes: parse_prometheus_cache_bytes(&text, "compact_rerank"),
+            hierarchical_l1_bytes: parse_prometheus_cache_bytes(&text, "hierarchical_l1"),
+            centroid_directories_bytes: parse_prometheus_cache_bytes(&text, "centroid_directories"),
+            packed_manifests_bytes: parse_prometheus_cache_bytes(&text, "packed_manifests"),
+            filtered_pages_bytes: parse_prometheus_cache_bytes(&text, "filtered_pages"),
+            columnar_rerank_bytes: parse_prometheus_cache_bytes(&text, "columnar_rerank"),
+            delta_overlays_bytes: parse_prometheus_cache_bytes(&text, "delta_overlays"),
+            other_bytes: parse_prometheus_cache_bytes(&text, "other"),
         }
     }
 
@@ -3406,7 +3493,7 @@ async fn e2e_filtered_768d_profile() {
         .await;
 
     println!(
-        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>5}",
+        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>7} | {:>5}",
         "Selectiv.",
         "Matches",
         "Mode",
@@ -3416,20 +3503,20 @@ async fn e2e_filtered_768d_profile() {
         "GETs/q",
         "post/q",
         "rerank/q",
+        "masks",
         "errs"
     );
-    println!("{}", "-".repeat(128));
+    println!("{}", "-".repeat(138));
 
-    let wanted = [
-        "100% broad",
-        "10%",
-        "1% scattered",
-        "1% clustered",
-        "0.1%",
-        "0%",
-    ];
+    let mut wanted = vec!["100% broad", "10%", "1% scattered", "1% clustered", "0.1%"];
+    if corpus.filtered_sets.iter().any(|f| f.label == "0.01%") {
+        wanted.push("0.01%");
+    }
+    wanted.push("0%");
     let mut routed_results = Vec::new();
     let mut exhaustive_results = Vec::new();
+    let mut routed_masks_total = 0u64;
+    let mut exhaustive_masks_total = 0u64;
     for fset in corpus
         .filtered_sets
         .iter()
@@ -3443,6 +3530,7 @@ async fn e2e_filtered_768d_profile() {
                 fset.matching_docs
             );
         }
+        let masks_before_routed = SnapshotCache::prescore_filter_masks_applied_total();
         let (routed_res, _) = run_http1_bench_queries(
             &routed_cluster,
             &fset.queries,
@@ -3453,6 +3541,10 @@ async fn e2e_filtered_768d_profile() {
             true,
         )
         .await;
+        let routed_masks = SnapshotCache::prescore_filter_masks_applied_total()
+            .saturating_sub(masks_before_routed);
+        routed_masks_total += routed_masks;
+        let masks_before_exh = SnapshotCache::prescore_filter_masks_applied_total();
         let (exh_res, _) = run_http1_bench_queries(
             &exhaustive_cluster,
             &fset.queries,
@@ -3463,14 +3555,17 @@ async fn e2e_filtered_768d_profile() {
             true,
         )
         .await;
-        for (mode_label, res) in [
-            ("routed_progressive(p=8)", &routed_res),
-            ("exhaustive(p=32)", &exh_res),
+        let exh_masks =
+            SnapshotCache::prescore_filter_masks_applied_total().saturating_sub(masks_before_exh);
+        exhaustive_masks_total += exh_masks;
+        for (mode_label, res, masks_delta) in [
+            ("routed_progressive(p=8)", &routed_res, routed_masks),
+            ("exhaustive(p=32)", &exh_res, exh_masks),
         ] {
             let q = res.ok_count.max(1) as f64;
             let errs = res.status_429_count + res.status_503_count + res.other_err_count;
             println!(
-                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>7} | {:>5}",
                 fset.label,
                 fset.matching_docs,
                 mode_label,
@@ -3480,6 +3575,7 @@ async fn e2e_filtered_768d_profile() {
                 res.gets_per_query(),
                 res.telemetry.posting_get_calls as f64 / q,
                 res.telemetry.rerank_get_calls as f64 / q,
+                masks_delta,
                 errs,
             );
             assert_eq!(res.ok_count, n, "{} {mode_label} ok_count", fset.label);
@@ -3488,6 +3584,26 @@ async fn e2e_filtered_768d_profile() {
         routed_results.push((fset.label, routed_res));
         exhaustive_results.push((fset.label, exh_res));
     }
+
+    let routed_cache = routed_cluster.snapshot_cache_stats().await;
+    let exhaustive_cache = exhaustive_cluster.snapshot_cache_stats().await;
+    println!(
+        "\n768d cache telemetry:\n  routed:     total={}B budget={}B headroom={:.1}% compact_cand={}B compact_rerank={}B l1={}B masks_delta={}\n  exhaustive: total={}B budget={}B headroom={:.1}% compact_cand={}B compact_rerank={}B l1={}B masks_delta={}",
+        routed_cache.total_bytes,
+        routed_cache.budget_bytes,
+        routed_cache.headroom_pct(),
+        routed_cache.compact_candidates_bytes,
+        routed_cache.compact_rerank_bytes,
+        routed_cache.hierarchical_l1_bytes,
+        routed_masks_total,
+        exhaustive_cache.total_bytes,
+        exhaustive_cache.budget_bytes,
+        exhaustive_cache.headroom_pct(),
+        exhaustive_cache.compact_candidates_bytes,
+        exhaustive_cache.compact_rerank_bytes,
+        exhaustive_cache.hierarchical_l1_bytes,
+        exhaustive_masks_total,
+    );
 
     routed_cluster.shutdown().await;
     exhaustive_cluster.shutdown().await;
@@ -3553,6 +3669,7 @@ async fn e2e_filtered_768d_profile() {
 struct PlannerReportSummary {
     decisions: BTreeMap<String, usize>,
     reasons: BTreeMap<String, usize>,
+    packed_est_rows_ub_sum: u64,
     packed_est_pages_sum: usize,
     packed_est_cold_gets_sum: usize,
     packed_est_resident_sum: usize,
@@ -3578,6 +3695,7 @@ fn summarize_planner_reports(reports: &[FilteredQueryReport]) -> PlannerReportSu
             *sum.reasons.entry(reason.as_str().to_owned()).or_insert(0) += 1;
         }
         if let Some(packed) = r.packed_estimate {
+            sum.packed_est_rows_ub_sum += packed.eligible_rows_upper_bound;
             sum.packed_est_pages_sum += packed.pages;
             sum.packed_est_cold_gets_sum += packed.cold_gets;
             sum.packed_est_resident_sum += packed.resident_pages;
@@ -3647,18 +3765,20 @@ async fn e2e_planner_and_physical_read_replay() {
         cfg.shard_count, cfg.dimension, cfg.total_vectors
     );
     println!(
-        "{:<14} | {:<18} | {:>9} | {:>8} | {:>8} | {:>7} | {:>11} | {:>11} | {:>12} | Decisions / Reasons",
+        "{:<14} | {:<18} | {:>9} | {:>8} | {:>8} | {:>8} | {:>7} | {:>10} | {:>11} | {:>11} | {:>12} | Decisions / Reasons",
         "Selectivity",
         "RouteMode",
         "recall@10",
         "p50",
+        "p95",
         "GETs/q",
         "Reports",
+        "est_rows_ub",
         "Est(P/A pg)",
         "Est(P/A gd)",
         "Act(pg/get)"
     );
-    println!("{}", "-".repeat(142));
+    println!("{}", "-".repeat(166));
 
     let modes = [
         (
@@ -3738,6 +3858,7 @@ async fn e2e_planner_and_physical_read_replay() {
         .filter(|f| wanted.contains(&f.label))
     {
         let n = fset.queries.len();
+        let mut sel_metrics: BTreeMap<&'static str, (f64, f64, f64, f64)> = BTreeMap::new();
         for (mode_label, route, cluster, reports) in &mode_clusters {
             reports.lock().unwrap().clear();
             let (res, _) = run_http1_bench_queries(
@@ -3796,6 +3917,10 @@ async fn e2e_planner_and_physical_read_replay() {
             }
 
             let summary = summarize_planner_reports(&taken);
+            let est_rows_ub = summary
+                .packed_est_rows_ub_sum
+                .checked_div(summary.packed_est_count as u64)
+                .unwrap_or(0);
             let p_pg = summary
                 .packed_est_pages_sum
                 .checked_div(summary.packed_est_count)
@@ -3815,13 +3940,15 @@ async fn e2e_planner_and_physical_read_replay() {
             let act_pg = summary.actual_pages_sum as f64 / n.max(1) as f64;
             let act_get = summary.actual_gets_sum as f64 / n.max(1) as f64;
             println!(
-                "{:<14} | {:<18} | {:>9.3} | {:>6.2}ms | {:>8.1} | {:>7} | {:>4}/{:<6} | {:>4}/{:<6} | {:>5.1}/{:<6.1} | {:?} {:?}",
+                "{:<14} | {:<18} | {:>9.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:>7} | {:>11} | {:>4}/{:<6} | {:>4}/{:<6} | {:>5.1}/{:<6.1} | {:?} {:?}",
                 fset.label,
                 mode_label,
                 res.mean_recall_at_10,
                 res.latency.p50_ms,
+                res.latency.p95_ms,
                 res.gets_per_query(),
                 summary.report_count,
+                est_rows_ub,
                 p_pg,
                 a_pg,
                 p_cold,
@@ -3830,6 +3957,43 @@ async fn e2e_planner_and_physical_read_replay() {
                 act_get,
                 summary.decisions,
                 summary.reasons,
+            );
+            sel_metrics.insert(
+                mode_label,
+                (
+                    res.latency.p50_ms,
+                    res.latency.p95_ms,
+                    res.gets_per_query(),
+                    res.mean_recall_at_10,
+                ),
+            );
+        }
+        let ann = sel_metrics["fixed_ann"];
+        let exact = sel_metrics["packed_exact"];
+        let ann_valid = fset.label == "0%" || ann.3 >= 0.96;
+        let (best_forced_name, best_forced) = if ann_valid && (ann.0, ann.2) < (exact.0, exact.2) {
+            ("fixed_ann", ann)
+        } else {
+            ("packed_exact", exact)
+        };
+        for planner_label in ["planner_cold", "planner_warm"] {
+            let p = sel_metrics[planner_label];
+            let status = if p.0 <= best_forced.0 * 1.15 && p.2 <= best_forced.2 + 0.5 {
+                "MATCH"
+            } else {
+                "TRAIL"
+            };
+            println!(
+                "  -> {:<12} vs best_valid_forced ({:<12}): {:<5} | p50={:.2}ms vs {:.2}ms | p95={:.2}ms vs {:.2}ms | GETs/q={:.1} vs {:.1}",
+                planner_label,
+                best_forced_name,
+                status,
+                p.0,
+                best_forced.0,
+                p.1,
+                best_forced.1,
+                p.2,
+                best_forced.2,
             );
         }
     }
@@ -4517,8 +4681,12 @@ async fn e2e_post_burst_warm_recovery_profile() {
     );
 
     cluster.warm_directory_and_tree(unfiltered, eventual).await;
+    let pre_masks_before = SnapshotCache::prescore_filter_masks_applied_total();
     let (pre_warm, _) =
         run_http1_bench_queries(&cluster, unfiltered, None, eventual, 8, 48, true).await;
+    let pre_masks =
+        SnapshotCache::prescore_filter_masks_applied_total().saturating_sub(pre_masks_before);
+    let pre_cache = cluster.snapshot_cache_stats().await;
     let pre_errs = pre_warm.status_429_count + pre_warm.status_503_count + pre_warm.other_err_count;
     assert_eq!(pre_warm.ok_count, 48, "pre-burst warm ok_count");
     assert_eq!(pre_errs, 0, "pre-burst warm errors");
@@ -4540,6 +4708,7 @@ async fn e2e_post_burst_warm_recovery_profile() {
     .await;
     assert_eq!(zero_probe.ok_count, 1, "zero-match warmup ok");
 
+    let zero_masks_before = SnapshotCache::prescore_filter_masks_applied_total();
     let (zero_burst, _) = run_http1_bench_queries(
         &cluster,
         &zero_set.queries,
@@ -4550,6 +4719,9 @@ async fn e2e_post_burst_warm_recovery_profile() {
         true,
     )
     .await;
+    let zero_masks =
+        SnapshotCache::prescore_filter_masks_applied_total().saturating_sub(zero_masks_before);
+    let zero_cache = cluster.snapshot_cache_stats().await;
     let zero_errs =
         zero_burst.status_429_count + zero_burst.status_503_count + zero_burst.other_err_count;
     assert_eq!(zero_burst.ok_count, 16, "zero-match burst ok_count");
@@ -4569,31 +4741,55 @@ async fn e2e_post_burst_warm_recovery_profile() {
         cfg.shard_count, cfg.dimension
     );
     println!(
-        "{:<18} | {:>5} | {:>5} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9}",
-        "Phase", "ok", "errs", "QPS", "p50", "p95", "GETs/q", "GETs_tot"
+        "{:<18} | {:>5} | {:>5} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9} | {:>7} | {:>10} | {:>10} | {:>7} | {:>9} | {:>9} | {:>9}",
+        "Phase",
+        "ok",
+        "errs",
+        "QPS",
+        "p50",
+        "p95",
+        "GETs/q",
+        "GETs_tot",
+        "masks",
+        "tot_B",
+        "budget_B",
+        "head%",
+        "cand_B",
+        "rerank_B",
+        "l1_B"
     );
-    println!("{}", "-".repeat(88));
-    println!(
-        "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
-        "pre_warm_unfilt",
-        pre_warm.ok_count,
-        pre_errs,
-        pre_warm.qps,
-        pre_warm.latency.p50_ms,
-        pre_warm.latency.p95_ms,
-        pre_warm.gets_per_query(),
-        pre_warm.telemetry.total_get_ops(),
-    );
-    println!(
-        "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+    println!("{}", "-".repeat(162));
+    let print_phase = |phase: &str,
+                       res: &QueryLoadResult,
+                       errs: usize,
+                       masks_delta: u64,
+                       stats: SnapshotCacheStatsSnapshot| {
+        println!(
+            "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9} | {:>7} | {:>10} | {:>10} | {:>6.1}% | {:>9} | {:>9} | {:>9}",
+            phase,
+            res.ok_count,
+            errs,
+            res.qps,
+            res.latency.p50_ms,
+            res.latency.p95_ms,
+            res.gets_per_query(),
+            res.telemetry.total_get_ops(),
+            masks_delta,
+            stats.total_bytes,
+            stats.budget_bytes,
+            stats.headroom_pct(),
+            stats.compact_candidates_bytes,
+            stats.compact_rerank_bytes,
+            stats.hierarchical_l1_bytes,
+        );
+    };
+    print_phase("pre_warm_unfilt", &pre_warm, pre_errs, pre_masks, pre_cache);
+    print_phase(
         "warm_zero_burst",
-        zero_burst.ok_count,
+        &zero_burst,
         zero_errs,
-        zero_burst.qps,
-        zero_burst.latency.p50_ms,
-        zero_burst.latency.p95_ms,
-        zero_burst.gets_per_query(),
-        zero_burst.telemetry.total_get_ops(),
+        zero_masks,
+        zero_cache,
     );
 
     for wanted_label in ["100% broad", "10%", "1% clustered"] {
@@ -4602,6 +4798,7 @@ async fn e2e_post_burst_warm_recovery_profile() {
             .iter()
             .find(|f| f.label == wanted_label)
             .unwrap_or_else(|| panic!("missing filtered set {wanted_label}"));
+        let masks_before = SnapshotCache::prescore_filter_masks_applied_total();
         let (burst_res, _) = run_http1_bench_queries(
             &cluster,
             &fset.queries,
@@ -4612,37 +4809,36 @@ async fn e2e_post_burst_warm_recovery_profile() {
             true,
         )
         .await;
+        let masks_delta =
+            SnapshotCache::prescore_filter_masks_applied_total().saturating_sub(masks_before);
+        let phase_cache = cluster.snapshot_cache_stats().await;
         let burst_errs =
             burst_res.status_429_count + burst_res.status_503_count + burst_res.other_err_count;
-        println!(
-            "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+        print_phase(
             wanted_label,
-            burst_res.ok_count,
+            &burst_res,
             burst_errs,
-            burst_res.qps,
-            burst_res.latency.p50_ms,
-            burst_res.latency.p95_ms,
-            burst_res.gets_per_query(),
-            burst_res.telemetry.total_get_ops(),
+            masks_delta,
+            phase_cache,
         );
         assert_eq!(burst_res.ok_count, 32, "{wanted_label} burst ok_count");
         assert_eq!(burst_errs, 0, "{wanted_label} burst errors");
     }
 
+    let post_masks_before = SnapshotCache::prescore_filter_masks_applied_total();
     let (post_warm, _) =
         run_http1_bench_queries(&cluster, unfiltered, None, eventual, 8, 48, true).await;
+    let post_masks =
+        SnapshotCache::prescore_filter_masks_applied_total().saturating_sub(post_masks_before);
+    let post_cache = cluster.snapshot_cache_stats().await;
     let post_errs =
         post_warm.status_429_count + post_warm.status_503_count + post_warm.other_err_count;
-    println!(
-        "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9}",
+    print_phase(
         "post_burst_warm",
-        post_warm.ok_count,
+        &post_warm,
         post_errs,
-        post_warm.qps,
-        post_warm.latency.p50_ms,
-        post_warm.latency.p95_ms,
-        post_warm.gets_per_query(),
-        post_warm.telemetry.total_get_ops(),
+        post_masks,
+        post_cache,
     );
     assert_eq!(post_warm.ok_count, 48, "post-burst warm ok_count");
     assert_eq!(post_errs, 0, "post-burst warm errors");
@@ -4652,11 +4848,512 @@ async fn e2e_post_burst_warm_recovery_profile() {
         post_warm.qps,
         pre_warm.qps
     );
+    assert!(
+        post_cache.total_bytes <= post_cache.budget_bytes,
+        "post-burst total_bytes {} exceeded budget_bytes {}",
+        post_cache.total_bytes,
+        post_cache.budget_bytes
+    );
+    assert!(
+        post_cache.headroom_pct() >= 15.0,
+        "post-burst memory headroom {:.1}% fell below 15.0% (total={}B budget={}B)",
+        post_cache.headroom_pct(),
+        post_cache.total_bytes,
+        post_cache.budget_bytes
+    );
 
     cluster.shutdown().await;
     println!(
-        "\ne2e_post_burst_warm_recovery_profile completed in {:.2}s (post/pre={:.2}x)",
+        "\ne2e_post_burst_warm_recovery_profile completed in {:.2}s (post/pre={:.2}x, headroom={:.1}%)",
         t_total.elapsed().as_secs_f64(),
         post_warm.qps / pre_warm.qps.max(1e-6),
+        post_cache.headroom_pct(),
+    );
+}
+
+async fn post_native_json(client: &reqwest::Client, url: &str, body: Value) {
+    let payload = Bytes::from(serde_json::to_vec(&body).unwrap());
+    let resp = client
+        .post(url)
+        .header("authorization", format!("Bearer {BEARER_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let resp_bytes = resp.bytes().await.unwrap();
+    assert_eq!(
+        status,
+        200,
+        "POST {url} failed with {status}: {}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+}
+
+async fn query_raw_top_k_hits(
+    client: &reqwest::Client,
+    cluster: &BenchCluster,
+    queries: &[QueryCase],
+    top_k: usize,
+    filter: Option<&Value>,
+    consistency: ReadConsistency,
+) -> (QueryLoadResult, Vec<Vec<String>>) {
+    let url = format!("http://{}/v1/namespaces/{NAMESPACE}/query", cluster.addr);
+    let auth = format!("Bearer {BEARER_TOKEN}");
+    cluster.telemetry.reset();
+    cluster.batch_telemetry.reset();
+    let start = Instant::now();
+    let mut latencies_us = Vec::with_capacity(queries.len());
+    let mut hit_lists = Vec::with_capacity(queries.len());
+    let mut ok_count = 0usize;
+    let mut status_429_count = 0usize;
+    let mut status_503_count = 0usize;
+    let mut other_err_count = 0usize;
+    let mut recall_sum = 0.0_f64;
+    for q in queries {
+        let body = build_filtered_query_payload(&q.vector, top_k, consistency, filter);
+        let t0 = Instant::now();
+        let resp = client
+            .post(&url)
+            .header("authorization", auth.as_str())
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let resp_bytes = resp.bytes().await.unwrap();
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        match status {
+            200 => {
+                ok_count += 1;
+                latencies_us.push(elapsed_us);
+                let hits = extract_hit_keys(&resp_bytes);
+                let norm_hits: Vec<String> = hits
+                    .iter()
+                    .map(|k| normalize_doc_key(k).to_owned())
+                    .collect();
+                recall_sum += recall_at_k(&norm_hits, &q.ground_truth_top10);
+                hit_lists.push(hits);
+            }
+            429 => status_429_count += 1,
+            503 => status_503_count += 1,
+            _ => other_err_count += 1,
+        }
+    }
+    let elapsed = start.elapsed();
+    let telemetry = cluster.telemetry.snapshot();
+    let _ = cluster.batch_telemetry.snapshot();
+    let result = QueryLoadResult {
+        protocol: HttpProtocol::Http1,
+        ok_count,
+        status_429_count,
+        status_503_count,
+        other_err_count,
+        elapsed,
+        qps: ok_count as f64 / elapsed.as_secs_f64().max(1e-6),
+        latency: summarize_latencies_us(latencies_us),
+        mean_recall_at_10: if ok_count > 0 {
+            recall_sum / ok_count as f64
+        } else {
+            0.0
+        },
+        telemetry,
+    };
+    (result, hit_lists)
+}
+
+/// Fast deterministic non-ignored E2E parity check for:
+/// 1) Clustered-few-pages vs scattered-many-pages filters (comparable eligible row counts)
+///    under forced `Exact`, forced `Ann`, and automatic `Planner`, and
+/// 2) Live un-compacted WAL upserts + deletes under `ReadConsistency::Strong` verifying
+///    1.000 top-10 freshness parity between `Planner` and `Exact`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
+    let t_total = Instant::now();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+    let strong = ReadConsistency::Strong;
+
+    let cfg = BenchSeedConfig {
+        shard_count: 8,
+        dimension: 64,
+        total_vectors: 2_400,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 4_096,
+        samples_per_centroid: 16,
+        global_tree_groups: 8,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 8,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0999,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 8).await;
+
+    let opts = ServingOptions {
+        cache_bytes: 64 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: cfg.shard_count,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 8,
+        dek_cache: true,
+    };
+
+    let modes = [
+        ("exact", FilteredQueryRoute::Exact),
+        ("ann", FilteredQueryRoute::Ann),
+        ("planner", FilteredQueryRoute::Planner),
+    ];
+    let mut clusters = Vec::with_capacity(modes.len());
+    for &(label, route) in &modes {
+        let reports = Arc::new(Mutex::new(Vec::<FilteredQueryReport>::new()));
+        let captured = Arc::clone(&reports);
+        let metrics = Arc::new(Metrics::default());
+        metrics.set_filtered_query_observer(Some(Arc::new(move |report| {
+            captured.lock().unwrap().push(report);
+        })));
+        let cluster = BenchCluster::start_with_filtered_route_metrics_and_writer(
+            &corpus,
+            CalibratedSpacesConfig::zero_rtt_cpu_profile(cfg.shard_count),
+            &opts,
+            cfg.shard_count,
+            route,
+            metrics,
+            "e2e-profile-seeder",
+        )
+        .await;
+        cluster
+            .warm_directory_and_tree(&corpus.filtered_sets[0].queries[..1], eventual)
+            .await;
+        reports.lock().unwrap().clear();
+        clusters.push((label, route, cluster, reports));
+    }
+
+    let client = build_http1_client(4);
+    let clustered_set = corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "1% clustered")
+        .expect("1% clustered query set");
+    let scattered_set = corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "1% scattered")
+        .expect("1% scattered query set");
+    println!(
+        "\n=== E2E Clustered vs Scattered & Live WAL Tail Parity ({} shards, {}d, clustered={} matches, scattered={} matches) ===",
+        cfg.shard_count, cfg.dimension, clustered_set.matching_docs, scattered_set.matching_docs
+    );
+    println!(
+        "{:<14} | {:<10} | {:>9} | {:>8} | {:>8} | {:>8} | {:>12} | Decisions / Reasons",
+        "Filter", "RouteMode", "recall@10", "p50", "p95", "GETs/q", "Act(pg/get)"
+    );
+    println!("{}", "-".repeat(120));
+
+    let mut pre_wal_top_hits: BTreeMap<&'static str, Vec<Vec<String>>> = BTreeMap::new();
+    for fset in [clustered_set, scattered_set] {
+        let n = fset.queries.len();
+        for (mode_label, route, cluster, reports) in &clusters {
+            reports.lock().unwrap().clear();
+            let (res, hits) = query_raw_top_k_hits(
+                &client,
+                cluster,
+                &fset.queries,
+                10,
+                Some(&fset.filter),
+                eventual,
+            )
+            .await;
+            let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+            assert_eq!(res.ok_count, n, "{} {mode_label} ok_count", fset.label);
+            assert_eq!(errs, 0, "{} {mode_label} errors", fset.label);
+
+            let taken: Vec<FilteredQueryReport> = {
+                let mut g = reports.lock().unwrap();
+                std::mem::take(&mut *g)
+            };
+            assert!(
+                !taken.is_empty(),
+                "{} {mode_label} must emit FilteredQueryReport",
+                fset.label
+            );
+            if *route == FilteredQueryRoute::Exact {
+                assert!(
+                    (res.mean_recall_at_10 - 1.0).abs() < 1e-6,
+                    "{} exact recall {:.3} != 1.000",
+                    fset.label,
+                    res.mean_recall_at_10
+                );
+                pre_wal_top_hits.insert(fset.label, hits);
+            } else if *route == FilteredQueryRoute::Planner {
+                assert!(
+                    res.mean_recall_at_10 >= 0.96,
+                    "{} planner recall {:.3} < 0.96",
+                    fset.label,
+                    res.mean_recall_at_10
+                );
+                for rep in &taken {
+                    assert!(
+                        rep.decision.is_some() && rep.reason.is_some(),
+                        "{} planner report missing decision/reason: {rep:?}",
+                        fset.label
+                    );
+                    assert!(
+                        rep.packed_estimate.is_some() || rep.ann_estimate.is_some(),
+                        "{} planner report missing route estimates: {rep:?}",
+                        fset.label
+                    );
+                }
+                assert!(
+                    taken
+                        .iter()
+                        .any(|r| r.actual.pages > 0 || r.actual.object_gets > 0),
+                    "{} planner actual counts must reflect query work",
+                    fset.label
+                );
+            }
+            let summary = summarize_planner_reports(&taken);
+            println!(
+                "{:<14} | {:<10} | {:>9.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:>5.1}/{:<6.1} | {:?} {:?}",
+                fset.label,
+                mode_label,
+                res.mean_recall_at_10,
+                res.latency.p50_ms,
+                res.latency.p95_ms,
+                res.gets_per_query(),
+                summary.actual_pages_sum as f64 / n.max(1) as f64,
+                summary.actual_gets_sum as f64 / n.max(1) as f64,
+                summary.decisions,
+                summary.reasons,
+            );
+        }
+    }
+
+    // Append un-compacted live WAL deletes + upserts to all 3 live clusters WITHOUT compaction.
+    let mut delete_keys = BTreeSet::new();
+    for label in ["1% clustered", "1% scattered"] {
+        let hits_for_label = &pre_wal_top_hits[label];
+        for q_hits in hits_for_label.iter().take(2) {
+            if let Some(top_key) = q_hits.first() {
+                delete_keys.insert(top_key.clone());
+            }
+        }
+    }
+    let delete_keys_vec: Vec<String> = delete_keys.iter().cloned().collect();
+    assert!(
+        !delete_keys_vec.is_empty(),
+        "expected existing matching keys to delete in WAL tail"
+    );
+
+    let wal_upserts = vec![
+        json!({
+            "key": "s0__wal-upsert-clus-0",
+            "vector": clustered_set.queries[0].vector,
+            "metadata": {
+                "bucket_10": 1,
+                "bucket_100": 1,
+                "bucket_100_clustered": 0,
+                "bucket_1000": 1,
+                "bucket_10000": 1
+            }
+        }),
+        json!({
+            "key": "s0__wal-upsert-clus-1",
+            "vector": clustered_set.queries[1].vector,
+            "metadata": {
+                "bucket_10": 1,
+                "bucket_100": 1,
+                "bucket_100_clustered": 0,
+                "bucket_1000": 1,
+                "bucket_10000": 1
+            }
+        }),
+        json!({
+            "key": "s0__wal-upsert-scat-0",
+            "vector": scattered_set.queries[0].vector,
+            "metadata": {
+                "bucket_10": 1,
+                "bucket_100": 0,
+                "bucket_100_clustered": 1,
+                "bucket_1000": 1,
+                "bucket_10000": 1
+            }
+        }),
+        json!({
+            "key": "s1__wal-upsert-scat-1",
+            "vector": scattered_set.queries[1].vector,
+            "metadata": {
+                "bucket_10": 1,
+                "bucket_100": 0,
+                "bucket_100_clustered": 1,
+                "bucket_1000": 1,
+                "bucket_10000": 1
+            }
+        }),
+    ];
+    let expected_upserts = [
+        ("1% clustered", 0usize, "s0__wal-upsert-clus-0"),
+        ("1% clustered", 1usize, "s0__wal-upsert-clus-1"),
+        ("1% scattered", 0usize, "s0__wal-upsert-scat-0"),
+        ("1% scattered", 1usize, "s1__wal-upsert-scat-1"),
+    ];
+
+    for (_, _, cluster, _) in &clusters {
+        post_native_json(
+            &client,
+            &format!(
+                "http://{}/v1/namespaces/{NAMESPACE}/documents:delete",
+                cluster.addr
+            ),
+            json!({ "keys": delete_keys_vec }),
+        )
+        .await;
+        post_native_json(
+            &client,
+            &format!(
+                "http://{}/v1/namespaces/{NAMESPACE}/documents",
+                cluster.addr
+            ),
+            json!({ "documents": wal_upserts }),
+        )
+        .await;
+    }
+
+    println!(
+        "\n--- Post-WAL (Strong consistency, un-compacted) ---\n{:<14} | {:<10} | {:>10} | {:>8} | {:>8} | {:>8} | Decisions / Reasons",
+        "Filter", "RouteMode", "strong@10", "p50", "p95", "GETs/q"
+    );
+    println!("{}", "-".repeat(110));
+
+    for fset in [clustered_set, scattered_set] {
+        let n = fset.queries.len();
+        let mut exact_strong_hits: Option<Vec<Vec<String>>> = None;
+        for (mode_label, route, cluster, reports) in &clusters {
+            reports.lock().unwrap().clear();
+            let (res, hits) = query_raw_top_k_hits(
+                &client,
+                cluster,
+                &fset.queries,
+                10,
+                Some(&fset.filter),
+                strong,
+            )
+            .await;
+            let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+            assert_eq!(
+                res.ok_count, n,
+                "{} {mode_label} strong ok_count",
+                fset.label
+            );
+            assert_eq!(errs, 0, "{} {mode_label} strong errors", fset.label);
+
+            let taken: Vec<FilteredQueryReport> = {
+                let mut g = reports.lock().unwrap();
+                std::mem::take(&mut *g)
+            };
+            assert!(
+                !taken.is_empty(),
+                "{} {mode_label} strong must emit FilteredQueryReport",
+                fset.label
+            );
+
+            if *route == FilteredQueryRoute::Exact {
+                for (q_idx, q_hits) in hits.iter().enumerate() {
+                    for del in &delete_keys_vec {
+                        assert!(
+                            !q_hits.contains(del),
+                            "exact Strong still returned deleted key {del} on {} q{q_idx}",
+                            fset.label
+                        );
+                    }
+                }
+                for &(lbl, q_idx, expected_key) in &expected_upserts {
+                    if lbl == fset.label {
+                        assert_eq!(
+                            hits[q_idx].first().map(String::as_str),
+                            Some(expected_key),
+                            "exact Strong must rank live WAL upsert {expected_key} first on {lbl} q{q_idx}"
+                        );
+                    }
+                }
+                exact_strong_hits = Some(hits);
+                let summary = summarize_planner_reports(&taken);
+                println!(
+                    "{:<14} | {:<10} | {:>10.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:?} {:?}",
+                    fset.label,
+                    mode_label,
+                    1.000,
+                    res.latency.p50_ms,
+                    res.latency.p95_ms,
+                    res.gets_per_query(),
+                    summary.decisions,
+                    summary.reasons,
+                );
+            } else {
+                let ref_hits = exact_strong_hits
+                    .as_ref()
+                    .expect("Exact runs before Ann and Planner");
+                let parity_sum: f64 = hits
+                    .iter()
+                    .zip(ref_hits.iter())
+                    .map(|(got, expected)| recall_at_k(got, expected))
+                    .sum();
+                let parity = parity_sum / n.max(1) as f64;
+                if *route == FilteredQueryRoute::Planner {
+                    assert!(
+                        (parity - 1.0).abs() < 1e-9,
+                        "{} planner Strong WAL freshness parity {:.3} != 1.000",
+                        fset.label,
+                        parity
+                    );
+                    for (q_idx, q_hits) in hits.iter().enumerate() {
+                        for del in &delete_keys_vec {
+                            assert!(
+                                !q_hits.contains(del),
+                                "planner Strong returned deleted key {del} on {} q{q_idx}",
+                                fset.label
+                            );
+                        }
+                    }
+                    for &(lbl, q_idx, expected_key) in &expected_upserts {
+                        if lbl == fset.label {
+                            assert_eq!(
+                                hits[q_idx].first().map(String::as_str),
+                                Some(expected_key),
+                                "planner Strong must rank live WAL upsert {expected_key} first on {lbl} q{q_idx}"
+                            );
+                        }
+                    }
+                }
+                let summary = summarize_planner_reports(&taken);
+                println!(
+                    "{:<14} | {:<10} | {:>10.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:?} {:?}",
+                    fset.label,
+                    mode_label,
+                    parity,
+                    res.latency.p50_ms,
+                    res.latency.p95_ms,
+                    res.gets_per_query(),
+                    summary.decisions,
+                    summary.reasons,
+                );
+            }
+        }
+    }
+
+    for (_, _, cluster, _) in clusters {
+        cluster.shutdown().await;
+    }
+    println!(
+        "\ne2e_planner_wal_tail_and_clustered_vs_scattered_parity completed in {:.2}s",
+        t_total.elapsed().as_secs_f64()
     );
 }
