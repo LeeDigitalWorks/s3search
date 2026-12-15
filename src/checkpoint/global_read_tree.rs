@@ -146,34 +146,27 @@ impl LoadedGlobalReadTree {
         } else {
             None
         };
-        if let Some(out) = self.collect_ranked_shards(
+        let mut seen = ShardBitSet::new(shard_count);
+        let mut out = if let Some(out) = self.collect_ranked_shards(
             &ranked,
-            shard_count,
             cap,
             min_probes,
             cutoff,
+            &mut seen,
             &mut allow_shard,
         ) {
-            return out;
-        }
-        // Only if partial top_l0_bound had high shard overlap (or filtered pruning) and did
-        // not hit cap or cutoff, rank all remaining L0 centroids cleanly.
-        let full = self.rank_l0_groups(metric, query, self.l0_centers.len());
-        let mut out = self
-            .collect_ranked_shards(
-                &full,
-                shard_count,
-                cap,
-                min_probes,
-                cutoff,
-                &mut allow_shard,
-            )
-            .unwrap_or_default();
+            out
+        } else if top_l0_bound < self.l0_centers.len() {
+            // Only if partial top_l0_bound had high shard overlap (or filtered pruning) and did
+            // not hit cap or cutoff, rank all remaining L0 centroids cleanly.
+            let full = self.rank_l0_groups(metric, query, self.l0_centers.len());
+            seen = ShardBitSet::new(shard_count);
+            self.collect_ranked_shards(&full, cap, min_probes, cutoff, &mut seen, &mut allow_shard)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if cutoff.is_none() && out.len() < cap {
-            let mut seen = ShardBitSet::new(shard_count);
-            for &idx in &out {
-                seen.insert(idx);
-            }
             for shard_idx in 0..shard_count {
                 if seen.insert(shard_idx) && allow_shard(shard_idx) {
                     out.push(shard_idx);
@@ -285,18 +278,18 @@ impl LoadedGlobalReadTree {
     fn collect_ranked_shards(
         &self,
         ranked: &RankedL0Groups,
-        shard_count: usize,
         cap: usize,
         min_probes: usize,
         cutoff: Option<f64>,
+        seen: &mut ShardBitSet,
         allow_shard: &mut impl FnMut(usize) -> bool,
     ) -> Option<Vec<usize>> {
         match ranked {
             RankedL0Groups::F32(rows) => {
-                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff, allow_shard)
+                self.collect_routed_shards(rows, cap, min_probes, cutoff, seen, allow_shard)
             }
             RankedL0Groups::F64(rows) => {
-                self.collect_routed_shards(rows, shard_count, cap, min_probes, cutoff, allow_shard)
+                self.collect_routed_shards(rows, cap, min_probes, cutoff, seen, allow_shard)
             }
         }
     }
@@ -304,14 +297,14 @@ impl LoadedGlobalReadTree {
     fn collect_routed_shards<D: Copy + Into<f64>>(
         &self,
         ranked: &[(usize, D)],
-        shard_count: usize,
         cap: usize,
         min_probes: usize,
         cutoff: Option<f64>,
+        seen: &mut ShardBitSet,
         allow_shard: &mut impl FnMut(usize) -> bool,
     ) -> Option<Vec<usize>> {
+        let shard_count = seen.len();
         let mut out = Vec::with_capacity(cap);
-        let mut seen = ShardBitSet::new(shard_count);
         for &(group, dist) in ranked {
             let dist = dist.into();
             if out.len() >= min_probes
@@ -324,7 +317,7 @@ impl LoadedGlobalReadTree {
                 continue;
             };
             for &shard_idx in shards {
-                if shard_idx < shard_count && allow_shard(shard_idx) && seen.insert(shard_idx) {
+                if shard_idx < shard_count && seen.insert(shard_idx) && allow_shard(shard_idx) {
                     out.push(shard_idx);
                     if out.len() == cap {
                         return Some(out);
@@ -4068,6 +4061,596 @@ mod tests {
                 "heap"
             };
             println!("{shard_count:<8} | {bitset:<8} | {warm_us:>12.3} | {missing_us:>12.3}");
+        }
+    }
+
+    fn make_parity_tree_pair(
+        shard_count: usize,
+        centers: Vec<Vec<f64>>,
+        routing: Vec<Vec<usize>>,
+    ) -> (LoadedGlobalReadTree, LoadedGlobalReadTree) {
+        let manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: "t-parity".into(),
+            logical_index: "idx-parity".into(),
+            shard_count,
+            shard_ids: (0..shard_count)
+                .map(|i| IndexId {
+                    tenant: "t-parity".into(),
+                    index: format!("s{i:04}"),
+                })
+                .collect(),
+            l0_count: centers.len(),
+            l0_centers: Vec::new(),
+            coarse_shard_routing: routing,
+            shard_manifest_digests: Vec::new(),
+            shard_rep_counts: Vec::new(),
+            shard_rep_objects: Vec::new(),
+            created_at_ms: 1,
+        };
+        let tree_f32 = LoadedGlobalReadTree {
+            manifest: manifest.clone(),
+            l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+            l0_centers: centers.clone(),
+        };
+        assert!(tree_f32.l0_centers_f32.is_some());
+        let tree_f64 = LoadedGlobalReadTree {
+            manifest,
+            l0_centers_f32: None,
+            l0_centers: centers,
+        };
+        (tree_f32, tree_f64)
+    }
+
+    fn reference_route_shards(
+        tree: &LoadedGlobalReadTree,
+        metric: Metric,
+        query: &[f32],
+        max_shards: usize,
+        distance_ratio: f64,
+        mut allow_shard: impl FnMut(usize) -> bool,
+    ) -> Vec<usize> {
+        let shard_count = tree.manifest.shard_count;
+        if max_shards == 0 || shard_count == 0 || tree.l0_centers.is_empty() {
+            return Vec::new();
+        }
+        let cap = max_shards.min(shard_count);
+        let ranked = s3v_index::rank_centers_with_distances(
+            metric,
+            &tree.l0_centers,
+            query,
+            tree.l0_centers.len(),
+        );
+        let Some(&(_, best_dist)) = ranked.first() else {
+            return Vec::new();
+        };
+        let min_probes = if cap >= 4 { 2 } else { 1 };
+        let cutoff = if distance_ratio.is_finite() && distance_ratio >= 1.0 && best_dist.is_finite()
+        {
+            Some(if best_dist <= 1e-6 {
+                1e-4 * distance_ratio
+            } else {
+                best_dist * distance_ratio
+            })
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (group, dist) in ranked {
+            if out.len() >= min_probes
+                && let Some(limit) = cutoff
+                && dist > limit
+            {
+                return out;
+            }
+            if let Some(shards) = tree.manifest.coarse_shard_routing.get(group) {
+                for &shard_idx in shards {
+                    if shard_idx < shard_count && seen.insert(shard_idx) && allow_shard(shard_idx) {
+                        out.push(shard_idx);
+                        if out.len() == cap {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        if cutoff.is_none() && out.len() < cap {
+            for shard_idx in 0..shard_count {
+                if seen.insert(shard_idx) && allow_shard(shard_idx) {
+                    out.push(shard_idx);
+                    if out.len() == cap {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn route_shards_table_parity_and_uncovered_fallback() {
+        #[derive(Clone, Copy)]
+        enum Topology {
+            CoveredOverlapping,
+            UncoveredSinglePass,
+            UncoveredTwoPass,
+        }
+
+        #[derive(Clone, Copy)]
+        enum FilterKind {
+            Unfiltered,
+            Selective10Pct,
+            Selective1Pct,
+            ZeroMatch,
+        }
+
+        impl FilterKind {
+            fn name(self) -> &'static str {
+                match self {
+                    Self::Unfiltered => "100%",
+                    Self::Selective10Pct => "~10%",
+                    Self::Selective1Pct => "~1%",
+                    Self::ZeroMatch => "0%",
+                }
+            }
+
+            fn allows(self, shard_idx: usize) -> bool {
+                match self {
+                    Self::Unfiltered => true,
+                    Self::Selective10Pct => shard_idx.is_multiple_of(10),
+                    Self::Selective1Pct => shard_idx.is_multiple_of(100),
+                    Self::ZeroMatch => false,
+                }
+            }
+        }
+
+        let shard_counts = [1usize, 16, 64, 511, 512, 513, 768, 1023, 1024, 1025];
+        let query = [0.0_f32, 0.0, 0.0, 0.0];
+
+        let cases = [
+            (
+                "covered_inf_unfiltered",
+                Topology::CoveredOverlapping,
+                8usize,
+                f64::INFINITY,
+                FilterKind::Unfiltered,
+            ),
+            (
+                "covered_inf_10pct",
+                Topology::CoveredOverlapping,
+                8,
+                f64::INFINITY,
+                FilterKind::Selective10Pct,
+            ),
+            (
+                "covered_inf_1pct",
+                Topology::CoveredOverlapping,
+                8,
+                f64::INFINITY,
+                FilterKind::Selective1Pct,
+            ),
+            (
+                "covered_inf_0pct",
+                Topology::CoveredOverlapping,
+                8,
+                f64::INFINITY,
+                FilterKind::ZeroMatch,
+            ),
+            (
+                "covered_ratio_unfiltered",
+                Topology::CoveredOverlapping,
+                8,
+                1.6,
+                FilterKind::Unfiltered,
+            ),
+            (
+                "covered_ratio_10pct",
+                Topology::CoveredOverlapping,
+                8,
+                1.6,
+                FilterKind::Selective10Pct,
+            ),
+            (
+                "uncovered_single_pass_inf_unfiltered",
+                Topology::UncoveredSinglePass,
+                8,
+                f64::INFINITY,
+                FilterKind::Unfiltered,
+            ),
+            (
+                "uncovered_single_pass_inf_10pct",
+                Topology::UncoveredSinglePass,
+                8,
+                f64::INFINITY,
+                FilterKind::Selective10Pct,
+            ),
+            (
+                "uncovered_single_pass_inf_1pct",
+                Topology::UncoveredSinglePass,
+                8,
+                f64::INFINITY,
+                FilterKind::Selective1Pct,
+            ),
+            (
+                "uncovered_single_pass_inf_0pct",
+                Topology::UncoveredSinglePass,
+                8,
+                f64::INFINITY,
+                FilterKind::ZeroMatch,
+            ),
+            (
+                "uncovered_single_pass_ratio_unfiltered",
+                Topology::UncoveredSinglePass,
+                8,
+                1.6,
+                FilterKind::Unfiltered,
+            ),
+            (
+                "uncovered_two_pass_inf_unfiltered",
+                Topology::UncoveredTwoPass,
+                4,
+                f64::INFINITY,
+                FilterKind::Unfiltered,
+            ),
+            (
+                "uncovered_two_pass_inf_10pct",
+                Topology::UncoveredTwoPass,
+                4,
+                f64::INFINITY,
+                FilterKind::Selective10Pct,
+            ),
+            (
+                "uncovered_two_pass_inf_1pct",
+                Topology::UncoveredTwoPass,
+                4,
+                f64::INFINITY,
+                FilterKind::Selective1Pct,
+            ),
+            (
+                "uncovered_two_pass_inf_0pct",
+                Topology::UncoveredTwoPass,
+                4,
+                f64::INFINITY,
+                FilterKind::ZeroMatch,
+            ),
+            (
+                "uncovered_two_pass_ratio_10pct",
+                Topology::UncoveredTwoPass,
+                4,
+                1.6,
+                FilterKind::Selective10Pct,
+            ),
+        ];
+
+        for shard_count in shard_counts {
+            assert_eq!(
+                ShardBitSet::new(shard_count).is_inline(),
+                shard_count <= INLINE_SHARD_BITSET_BITS,
+                "ShardBitSet storage class mismatch at shard_count={shard_count}"
+            );
+
+            for (case_name, topology, max_shards, distance_ratio, filter_kind) in cases {
+                let (l0_count, routing) = match topology {
+                    Topology::CoveredOverlapping => {
+                        let l0_count = shard_count.max(32);
+                        let routing = (0..l0_count)
+                            .map(|g| {
+                                vec![
+                                    (shard_count - 1 - (g % shard_count)),
+                                    g % shard_count,
+                                    (g + 7) % shard_count,
+                                ]
+                            })
+                            .collect();
+                        (l0_count, routing)
+                    }
+                    Topology::UncoveredSinglePass => {
+                        // top_l0_bound = (8*4).max(16).min(16) = 16 >= l0_centers.len().
+                        let l0_count = 16usize;
+                        let covered_cap = (shard_count / 2).clamp(1, 4);
+                        let routing = (0..l0_count)
+                            .map(|g| match g {
+                                0 => vec![0],
+                                1 => vec![shard_count - 1, 0],
+                                _ => vec![g % covered_cap],
+                            })
+                            .collect();
+                        (l0_count, routing)
+                    }
+                    Topology::UncoveredTwoPass => {
+                        // max_shards=4 => top_l0_bound = 16 < 40 (two-pass when not filled).
+                        let l0_count = 40usize;
+                        let covered_cap = (shard_count / 2).clamp(1, 4);
+                        let routing = (0..l0_count)
+                            .map(|g| {
+                                if g < 20 {
+                                    vec![0, (g % covered_cap)]
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                            .collect();
+                        (l0_count, routing)
+                    }
+                };
+                let centers: Vec<Vec<f64>> = (0..l0_count)
+                    .map(|g| vec![(g as f64 + 1.0) * 0.5, 0.0, 0.0, 0.0])
+                    .collect();
+                let (tree_f32, tree_f64) = make_parity_tree_pair(shard_count, centers, routing);
+
+                let expected = reference_route_shards(
+                    &tree_f64,
+                    Metric::Euclidean,
+                    &query,
+                    max_shards,
+                    distance_ratio,
+                    |s| filter_kind.allows(s),
+                );
+                let got_f32 = tree_f32.route_shards_with_filter(
+                    Metric::Euclidean,
+                    &query,
+                    max_shards,
+                    distance_ratio,
+                    |s| filter_kind.allows(s),
+                );
+                let got_f64 = tree_f64.route_shards_with_filter(
+                    Metric::Euclidean,
+                    &query,
+                    max_shards,
+                    distance_ratio,
+                    |s| filter_kind.allows(s),
+                );
+
+                assert_eq!(
+                    got_f32,
+                    expected,
+                    "f32 parity mismatch case={case_name} filter={} shard_count={shard_count}",
+                    filter_kind.name()
+                );
+                assert_eq!(
+                    got_f64,
+                    expected,
+                    "f64 parity mismatch case={case_name} filter={} shard_count={shard_count}",
+                    filter_kind.name()
+                );
+                assert!(got_f32.len() <= max_shards.min(shard_count));
+                assert!(
+                    got_f32
+                        .iter()
+                        .all(|&s| s < shard_count && filter_kind.allows(s)),
+                    "invalid shard emitted case={case_name} shard_count={shard_count}"
+                );
+                assert_eq!(
+                    got_f32.iter().copied().collect::<BTreeSet<_>>().len(),
+                    got_f32.len(),
+                    "duplicate shard emitted case={case_name} shard_count={shard_count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn route_shards_filter_single_evaluation_across_overlapping_groups_and_fallback() {
+        let query = [0.0_f32, 0.0, 0.0, 0.0];
+
+        // 1. Single-pass path (top_l0_bound >= l0_centers.len()): 16 overlapping L0 groups plus
+        //    uncovered shards in [covered_end..shard_count). Every shard ordinal must be checked
+        //    at most ONCE total across all overlapping L0 groups and the uncovered fallback loop.
+        for shard_count in [16usize, 64, 512, 1024, 1025] {
+            let l0_count = 16usize;
+            let max_shards = 8usize;
+            let covered_end = (shard_count / 2).max(2);
+            let centers: Vec<Vec<f64>> = (0..l0_count)
+                .map(|g| vec![(g as f64 + 1.0) * 0.5, 0.0, 0.0, 0.0])
+                .collect();
+            let routing: Vec<Vec<usize>> = (0..l0_count)
+                .map(|g| {
+                    vec![
+                        0,
+                        1,
+                        covered_end - 1,
+                        g % covered_end,
+                        (g + 3) % covered_end,
+                    ]
+                })
+                .collect();
+            let (tree_f32, tree_f64) = make_parity_tree_pair(shard_count, centers, routing);
+
+            for (case_name, predicate, expected_prefix) in [
+                (
+                    "reject_covered_accept_uncovered",
+                    Box::new(|s: usize| s >= covered_end) as Box<dyn Fn(usize) -> bool>,
+                    (covered_end..(covered_end + max_shards).min(shard_count)).collect::<Vec<_>>(),
+                ),
+                (
+                    "accept_one_covered_and_last_uncovered",
+                    Box::new(move |s: usize| s == 0 || s == shard_count - 1),
+                    vec![0, shard_count - 1],
+                ),
+                (
+                    "zero_match_full_fallback",
+                    Box::new(|_: usize| false),
+                    Vec::new(),
+                ),
+            ] {
+                for (variant, tree) in [("f32", &tree_f32), ("f64", &tree_f64)] {
+                    let mut calls = vec![0usize; shard_count];
+                    let got = tree.route_shards_with_filter(
+                        Metric::Euclidean,
+                        &query,
+                        max_shards,
+                        f64::INFINITY,
+                        |s| {
+                            calls[s] += 1;
+                            predicate(s)
+                        },
+                    );
+                    assert_eq!(
+                        got, expected_prefix,
+                        "single-pass output mismatch case={case_name} variant={variant} shard_count={shard_count}"
+                    );
+                    assert!(
+                        calls.iter().all(|&c| c <= 1),
+                        "single-pass allow_shard invoked >1 time: case={case_name} variant={variant} shard_count={shard_count} calls={calls:?}"
+                    );
+                    let total_calls: usize = calls.iter().sum();
+                    assert!(
+                        total_calls <= shard_count,
+                        "total calls {total_calls} exceeded shard_count={shard_count}"
+                    );
+                    if got.len() < max_shards.min(shard_count) {
+                        assert_eq!(
+                            total_calls, shard_count,
+                            "exhausted fallback must check every shard exactly once: case={case_name} shard_count={shard_count}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Two-pass path (top_l0_bound < l0_centers.len()): 40 L0 groups, max_shards = 4 =>
+        //    top_l0_bound = 16 < 40.
+        for shard_count in [16usize, 64, 512, 1024, 1025] {
+            let l0_count = 40usize;
+            let max_shards = 4usize;
+            let centers: Vec<Vec<f64>> = (0..l0_count)
+                .map(|g| vec![(g as f64 + 1.0) * 0.5, 0.0, 0.0, 0.0])
+                .collect();
+            // Groups 0..16 overlap heavily on {0, 1, 2, 3}.
+            // Groups 16..40 overlap heavily on {4, 5, 6, 7} (no overlap with 0..16).
+            // Shards 8..shard_count are uncovered.
+            let routing: Vec<Vec<usize>> = (0..l0_count)
+                .map(|g| {
+                    if g < 16 {
+                        vec![0, 1, 2, 3, g % 4]
+                    } else {
+                        vec![4, 5, 6, 7, 4 + (g % 4)]
+                    }
+                })
+                .collect();
+            let (tree_f32, tree_f64) = make_parity_tree_pair(shard_count, centers, routing);
+
+            // 2a: Pass 1 fills cap=4 immediately -> pass 2 never runs, every shard checked <= 1.
+            for (variant, tree) in [("f32", &tree_f32), ("f64", &tree_f64)] {
+                let mut calls = vec![0usize; shard_count];
+                let got = tree.route_shards_with_filter(
+                    Metric::Euclidean,
+                    &query,
+                    max_shards,
+                    f64::INFINITY,
+                    |s| {
+                        calls[s] += 1;
+                        true
+                    },
+                );
+                assert_eq!(got, vec![0, 1, 2, 3], "variant={variant}");
+                assert!(
+                    calls.iter().all(|&c| c <= 1),
+                    "pass-1 hit cap must check each shard <= 1 time: shard_count={shard_count}"
+                );
+            }
+
+            // 2b: Pass 1 rejects {0..4}, falls back to pass 2 (full) and uncovered fallback.
+            // Pass 2 evaluates {4..8} at most ONCE across 24 overlapping groups, and uncovered
+            // fallback reuses `seen` so {0..8} are NOT re-evaluated and {8..} are checked <= 1.
+            for (variant, tree) in [("f32", &tree_f32), ("f64", &tree_f64)] {
+                let mut calls = vec![0usize; shard_count];
+                let got = tree.route_shards_with_filter(
+                    Metric::Euclidean,
+                    &query,
+                    max_shards,
+                    f64::INFINITY,
+                    |s| {
+                        calls[s] += 1;
+                        s >= shard_count - 2
+                    },
+                );
+                assert_eq!(
+                    got,
+                    vec![shard_count - 2, shard_count - 1],
+                    "variant={variant} shard_count={shard_count}"
+                );
+                // Pass-1 shards {0..4} are evaluated once in pass 1 and once in pass 2 (<= 2),
+                // never 16+24+1 times.
+                assert!(
+                    calls[..4].iter().all(|&c| c == 2),
+                    "pass-1 + pass-2 shards must be evaluated once per pass: calls={:?}",
+                    &calls[..8]
+                );
+                // Tail-group shards {4..8} (24 overlapping groups) and uncovered shards {8..}
+                // are evaluated strictly <= 1 time (never re-evaluated in fallback!).
+                assert!(
+                    calls[4..].iter().all(|&c| c == 1),
+                    "pass-2-only and uncovered shards must be evaluated exactly once: shard_count={shard_count} calls={:?}",
+                    &calls[4..16.min(shard_count)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Release microbenchmark for GlobalReadTree routing across 511/512/513/768/1024 shards and filter selectivities"]
+    fn global_read_tree_routing_512_vs_1024_microbench() {
+        let max_probes = 8usize;
+        let warmup_iters = 1_000usize;
+        let iters = 50_000usize;
+        let query = [
+            1.0_f32, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        println!(
+            "\n=== GlobalReadTree Routing Microbenchmark (max_probes={max_probes}, iters={iters}) ==="
+        );
+        println!(
+            "{:<8} | {:<8} | {:>12} | {:>12} | {:>12} | {:>12}",
+            "Shards", "Bitset", "100% (ns/q)", "10% (ns/q)", "1% (ns/q)", "0% (ns/q)"
+        );
+        println!("{}", "-".repeat(78));
+
+        for &shard_count in &[511usize, 512, 513, 768, 1024] {
+            let tree = build_synthetic_routing_tree(shard_count, true);
+            let bitset_kind = if ShardBitSet::new(shard_count).is_inline() {
+                "inline"
+            } else {
+                "heap"
+            };
+
+            let run_fraction = |allow: fn(usize) -> bool| -> f64 {
+                let mut acc = 0usize;
+                for _ in 0..warmup_iters {
+                    let routed = tree.route_shards_with_filter(
+                        Metric::Cosine,
+                        std::hint::black_box(&query),
+                        max_probes,
+                        f64::INFINITY,
+                        allow,
+                    );
+                    acc = acc.wrapping_add(routed.len());
+                }
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let routed = tree.route_shards_with_filter(
+                        Metric::Cosine,
+                        std::hint::black_box(&query),
+                        max_probes,
+                        f64::INFINITY,
+                        allow,
+                    );
+                    acc = acc.wrapping_add(routed.first().copied().unwrap_or(0));
+                    std::hint::black_box(routed);
+                }
+                std::hint::black_box(acc);
+                t0.elapsed().as_secs_f64() * 1e9 / iters as f64
+            };
+
+            let ns_100 = run_fraction(|_| true);
+            let ns_10 = run_fraction(|s| s % 10 == 0);
+            let ns_1 = run_fraction(|s| s % 100 == 0);
+            let ns_0 = run_fraction(|_| false);
+
+            println!(
+                "{shard_count:<8} | {bitset_kind:<8} | {ns_100:>12.1} | {ns_10:>12.1} | {ns_1:>12.1} | {ns_0:>12.1}"
+            );
         }
     }
 }
