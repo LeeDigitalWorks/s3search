@@ -2100,6 +2100,8 @@ inactive_file 102400
                 "21 20 0:21 / /sys rw - sysfs sysfs rw\n",
                 "29 21 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
             ),
+            // R9-L2 / R10-L1: missing 6th pre-separator field (`mount_options`) with all post fields present
+            "29 22 0:26 / /sys/fs/cgroup - cgroup2 cgroup2 rw\n",
             // R9-L2: missing 6th pre-separator field (`mount_options`) and 3rd post field
             "29 22 0:26 / /sys/fs/cgroup - cgroup2 cgroup2\n",
             // R9-L2: missing 3rd post-separator field (`super_opts`)
