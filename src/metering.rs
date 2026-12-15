@@ -13,7 +13,10 @@ use std::{
     io::Write as _,
     net::{Ipv4Addr, Ipv6Addr},
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -31,17 +34,32 @@ const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBHOOK_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBHOOK_MAX_ATTEMPTS: usize = 3;
 const WEBHOOK_RETRY_BASE_MS: u64 = 25;
+const FLUSH_BATCH_MAX_ATTEMPTS: usize = 4;
+const FLUSH_RETRY_BASE_MS: u64 = 5;
+const SINK_EMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn webhook_retry_cap(attempt: usize) -> Duration {
+fn retry_cap(base_ms: u64, attempt: usize) -> Duration {
     if attempt == 0 {
         return Duration::ZERO;
     }
     let shift = u32::try_from((attempt - 1).min(10)).unwrap_or(10);
-    Duration::from_millis(WEBHOOK_RETRY_BASE_MS.saturating_mul(1_u64 << shift))
+    Duration::from_millis(base_ms.saturating_mul(1_u64 << shift))
+}
+
+fn webhook_retry_cap(attempt: usize) -> Duration {
+    retry_cap(WEBHOOK_RETRY_BASE_MS, attempt)
 }
 
 fn webhook_retry_backoff(attempt: usize) -> Duration {
     s3v_proto::full_jitter_duration(webhook_retry_cap(attempt))
+}
+
+fn flush_retry_backoff(attempt: usize) -> Duration {
+    s3v_proto::full_jitter_duration(retry_cap(FLUSH_RETRY_BASE_MS, attempt))
+}
+
+fn is_retryable_sink_error(err: &Error) -> bool {
+    !matches!(err, Error::Invalid(_) | Error::Unsupported(_))
 }
 
 /// Single billable/metered operation or storage snapshot event.
@@ -336,6 +354,9 @@ impl InMemoryRollupSink {
 #[async_trait]
 impl MeteringSink for InMemoryRollupSink {
     async fn emit_batch(&self, events: &[UsageEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let mut guard = self.tenants.lock().expect("rollup sink lock poisoned");
         for event in events {
             let entry = guard.entry(event.tenant_id.clone()).or_default();
@@ -389,12 +410,50 @@ impl MeteringSink for InMemoryRollupSink {
     }
 }
 
+/// Snapshot of [`UsageMeter`] enqueue, emission, drop, retry, and sink error counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct UsageMeterStats {
+    pub submitted: u64,
+    pub emitted: u64,
+    pub dropped_queue_full: u64,
+    pub dropped_closed: u64,
+    pub sink_errors: u64,
+    pub retried_batches: u64,
+    pub dropped_sink_events: u64,
+}
+
+#[derive(Default)]
+struct UsageMeterCounters {
+    submitted: AtomicU64,
+    emitted: AtomicU64,
+    dropped_queue_full: AtomicU64,
+    dropped_closed: AtomicU64,
+    sink_errors: AtomicU64,
+    retried_batches: AtomicU64,
+    dropped_sink_events: AtomicU64,
+}
+
+impl UsageMeterCounters {
+    fn snapshot(&self) -> UsageMeterStats {
+        UsageMeterStats {
+            submitted: self.submitted.load(Ordering::SeqCst),
+            emitted: self.emitted.load(Ordering::SeqCst),
+            dropped_queue_full: self.dropped_queue_full.load(Ordering::SeqCst),
+            dropped_closed: self.dropped_closed.load(Ordering::SeqCst),
+            sink_errors: self.sink_errors.load(Ordering::SeqCst),
+            retried_batches: self.retried_batches.load(Ordering::SeqCst),
+            dropped_sink_events: self.dropped_sink_events.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// Bounded asynchronous usage meter using non-blocking `try_send` on request threads.
 pub struct UsageMeter {
     sender: RwLock<Option<mpsc::Sender<UsageEvent>>>,
     flush_tx: mpsc::Sender<oneshot::Sender<()>>,
     worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     metrics: Arc<Metrics>,
+    counters: Arc<UsageMeterCounters>,
 }
 
 impl UsageMeter {
@@ -413,12 +472,16 @@ impl UsageMeter {
         let (tx, rx) = mpsc::channel(queue_capacity);
         let (flush_tx, flush_rx) = mpsc::channel(16);
         let worker_metrics = metrics.clone();
+        let counters = Arc::new(UsageMeterCounters::default());
+        let worker_counters = counters.clone();
         let handle = tokio::spawn(run_flusher(
             sink,
             worker_metrics,
+            worker_counters,
             rx,
             flush_rx,
             batch_size,
+            queue_capacity,
             flush_interval,
         ));
         Ok(Self {
@@ -426,7 +489,13 @@ impl UsageMeter {
             flush_tx,
             worker: tokio::sync::Mutex::new(Some(handle)),
             metrics,
+            counters,
         })
+    }
+
+    /// Returns a point-in-time snapshot of metering counters.
+    pub fn stats(&self) -> UsageMeterStats {
+        self.counters.snapshot()
     }
 
     /// Builds a [`UsageMeter`] from `ServerConfig.metering` when `enabled == true`.
@@ -472,12 +541,20 @@ impl UsageMeter {
 
     /// Enqueues a single [`UsageEvent`] without blocking; drops and counts on backpressure.
     pub fn record(&self, event: UsageEvent) {
+        // Increment submitted before try_send so submitted >= emitted + dropped_* holds at all times.
+        self.counters.submitted.fetch_add(1, Ordering::SeqCst);
         let guard = self.sender.read().expect("metering sender lock poisoned");
-        let sent = guard
-            .as_ref()
-            .is_some_and(|sender| sender.try_send(event).is_ok());
+        let drop_reason = match guard.as_ref() {
+            Some(sender) => match sender.try_send(event) {
+                Ok(()) => None,
+                Err(mpsc::error::TrySendError::Full(_)) => Some(&self.counters.dropped_queue_full),
+                Err(mpsc::error::TrySendError::Closed(_)) => Some(&self.counters.dropped_closed),
+            },
+            None => Some(&self.counters.dropped_closed),
+        };
         drop(guard);
-        if !sent {
+        if let Some(counter) = drop_reason {
+            counter.fetch_add(1, Ordering::SeqCst);
             self.metrics.observe_metering_dropped();
         }
     }
@@ -553,25 +630,82 @@ impl Drop for UsageMeter {
 async fn emit_chunks(
     sink: &Arc<dyn MeteringSink>,
     metrics: &Arc<Metrics>,
+    counters: &Arc<UsageMeterCounters>,
     buffer: &mut Vec<UsageEvent>,
     batch_size: usize,
 ) {
+    let mut sink_exhausted = false;
     while !buffer.is_empty() {
         let end = buffer.len().min(batch_size);
         let chunk: Vec<UsageEvent> = buffer.drain(..end).collect();
-        match sink.emit_batch(&chunk).await {
-            Ok(()) => metrics.observe_metering_emitted(chunk.len() as u64),
-            Err(_) => metrics.observe_metering_flush_error(),
+        let max_attempts = if sink_exhausted {
+            1
+        } else {
+            FLUSH_BATCH_MAX_ATTEMPTS
+        };
+        let mut retried = false;
+        let mut delivered = false;
+        let mut exhausted_retryable = false;
+
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                if !retried {
+                    counters.retried_batches.fetch_add(1, Ordering::SeqCst);
+                    retried = true;
+                }
+                let backoff = flush_retry_backoff(attempt);
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+            let emit_result =
+                match tokio::time::timeout(SINK_EMIT_TIMEOUT, sink.emit_batch(&chunk)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(Error::Dependency(
+                        "metering sink emit_batch timed out".into(),
+                    )),
+                };
+            match emit_result {
+                Ok(()) => {
+                    let count = chunk.len() as u64;
+                    counters.emitted.fetch_add(count, Ordering::SeqCst);
+                    metrics.observe_metering_emitted(count);
+                    delivered = true;
+                    sink_exhausted = false;
+                    break;
+                }
+                Err(err) => {
+                    counters.sink_errors.fetch_add(1, Ordering::SeqCst);
+                    if !is_retryable_sink_error(&err) {
+                        exhausted_retryable = false;
+                        break;
+                    }
+                    exhausted_retryable = true;
+                }
+            }
+        }
+
+        if !delivered {
+            counters
+                .dropped_sink_events
+                .fetch_add(chunk.len() as u64, Ordering::SeqCst);
+            metrics.observe_metering_flush_error();
+            if exhausted_retryable {
+                sink_exhausted = true;
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_flusher(
     sink: Arc<dyn MeteringSink>,
     metrics: Arc<Metrics>,
+    counters: Arc<UsageMeterCounters>,
     mut rx: mpsc::Receiver<UsageEvent>,
     mut flush_rx: mpsc::Receiver<oneshot::Sender<()>>,
     batch_size: usize,
+    queue_capacity: usize,
     flush_interval: Duration,
 ) {
     let mut buffer = Vec::with_capacity(batch_size);
@@ -579,7 +713,7 @@ async fn run_flusher(
 
     loop {
         if buffer.len() >= batch_size {
-            emit_chunks(&sink, &metrics, &mut buffer, batch_size).await;
+            emit_chunks(&sink, &metrics, &counters, &mut buffer, batch_size).await;
             next_flush = None;
             continue;
         }
@@ -599,12 +733,12 @@ async fn run_flusher(
                             }
                         }
                         if buffer.len() >= batch_size {
-                            emit_chunks(&sink, &metrics, &mut buffer, batch_size).await;
+                            emit_chunks(&sink, &metrics, &counters, &mut buffer, batch_size).await;
                             next_flush = None;
                         }
                     }
                     None => {
-                        emit_chunks(&sink, &metrics, &mut buffer, batch_size).await;
+                        emit_chunks(&sink, &metrics, &counters, &mut buffer, batch_size).await;
                         while let Ok(ack) = flush_rx.try_recv() {
                             let _ = ack.send(());
                         }
@@ -613,10 +747,13 @@ async fn run_flusher(
                 }
             }
             Some(ack) = flush_rx.recv() => {
-                while let Ok(event) = rx.try_recv() {
-                    buffer.push(event);
+                for _ in 0..queue_capacity {
+                    match rx.try_recv() {
+                        Ok(event) => buffer.push(event),
+                        Err(_) => break,
+                    }
                 }
-                emit_chunks(&sink, &metrics, &mut buffer, batch_size).await;
+                emit_chunks(&sink, &metrics, &counters, &mut buffer, batch_size).await;
                 next_flush = None;
                 let _ = ack.send(());
             }
@@ -626,7 +763,7 @@ async fn run_flusher(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                emit_chunks(&sink, &metrics, &mut buffer, batch_size).await;
+                emit_chunks(&sink, &metrics, &counters, &mut buffer, batch_size).await;
                 next_flush = None;
             }
         }
@@ -645,6 +782,11 @@ fn is_loopback_host(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::sync::{Barrier, Notify};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
     fn synthetic_event(tenant: &str, event_id: &str) -> UsageEvent {
         UsageEvent {
@@ -663,6 +805,504 @@ mod tests {
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
         }
+    }
+
+    struct GatedSink {
+        gate_armed: AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        delivered: Mutex<Vec<UsageEvent>>,
+    }
+
+    impl GatedSink {
+        fn new() -> (Self, Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            (
+                Self {
+                    gate_armed: AtomicBool::new(true),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    delivered: Mutex::new(Vec::new()),
+                },
+                entered,
+                release,
+            )
+        }
+
+        fn delivered_ids(&self) -> Vec<String> {
+            self.delivered
+                .lock()
+                .expect("delivered lock")
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl MeteringSink for GatedSink {
+        async fn emit_batch(&self, events: &[UsageEvent]) -> Result<()> {
+            if self.gate_armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.delivered
+                .lock()
+                .expect("delivered lock")
+                .extend_from_slice(events);
+            Ok(())
+        }
+    }
+
+    enum FailureMode {
+        Transient { fail_attempts: usize },
+        Persistent,
+        NonRetryableInvalid,
+    }
+
+    struct FailingTestSink {
+        mode: FailureMode,
+        attempts: AtomicUsize,
+        first_failure_seen: Arc<Notify>,
+        delivered: Mutex<Vec<UsageEvent>>,
+    }
+
+    impl FailingTestSink {
+        fn new(mode: FailureMode) -> (Self, Arc<Notify>) {
+            let first_failure_seen = Arc::new(Notify::new());
+            (
+                Self {
+                    mode,
+                    attempts: AtomicUsize::new(0),
+                    first_failure_seen: first_failure_seen.clone(),
+                    delivered: Mutex::new(Vec::new()),
+                },
+                first_failure_seen,
+            )
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+
+        fn delivered_ids(&self) -> Vec<String> {
+            self.delivered
+                .lock()
+                .expect("delivered lock")
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl MeteringSink for FailingTestSink {
+        async fn emit_batch(&self, events: &[UsageEvent]) -> Result<()> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                FailureMode::Transient { fail_attempts } => {
+                    if attempt < fail_attempts {
+                        if attempt == 0 {
+                            self.first_failure_seen.notify_one();
+                        }
+                        return Err(Error::Dependency("transient sink outage".into()));
+                    }
+                    self.delivered
+                        .lock()
+                        .expect("delivered lock")
+                        .extend_from_slice(events);
+                    Ok(())
+                }
+                FailureMode::Persistent => {
+                    if attempt == 0 {
+                        self.first_failure_seen.notify_one();
+                    }
+                    Err(Error::Dependency("persistent sink outage".into()))
+                }
+                FailureMode::NonRetryableInvalid => {
+                    if attempt == 0 {
+                        self.first_failure_seen.notify_one();
+                    }
+                    Err(Error::Invalid("malformed sink payload".into()))
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_overflow_under_blocked_sink_never_blocks_and_flushes_remaining_events() {
+        let metrics = Arc::new(Metrics::default());
+        let (sink, entered, release) = GatedSink::new();
+        let sink = Arc::new(sink);
+        let queue_capacity = 4;
+        let batch_size = 2;
+        let meter = UsageMeter::new(
+            sink.clone(),
+            metrics.clone(),
+            batch_size,
+            queue_capacity,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        // First event is dequeued by the worker, triggering flush_interval or batch? With batch_size=2,
+        // send two events so batch_size is reached immediately and emit_batch blocks on the Notify gate.
+        meter.record(synthetic_event("t1", "e-0"));
+        meter.record(synthetic_event("t1", "e-1"));
+        tokio::time::timeout(TEST_TIMEOUT, entered.notified())
+            .await
+            .expect("flusher must enter emit_batch");
+
+        // Now the worker is stalled inside emit_batch and the bounded queue (cap=4) is empty.
+        // Flood 10 more events; first 4 enqueue, remaining 6 drop immediately without stalling.
+        let record_start = std::time::Instant::now();
+        for idx in 2..12 {
+            meter.record(synthetic_event("t1", &format!("e-{idx}")));
+        }
+        assert!(
+            record_start.elapsed() < Duration::from_millis(50),
+            "UsageMeter::record must remain non-blocking while sink is stalled"
+        );
+
+        let mid_stats = meter.stats();
+        assert_eq!(mid_stats.submitted, 12);
+        assert_eq!(mid_stats.dropped_queue_full, 6);
+        assert_eq!(mid_stats.dropped_closed, 0);
+        assert_eq!(mid_stats.emitted, 0);
+        assert_eq!(metrics.metering_dropped_events(), 6);
+
+        // Release the blocked sink and confirm all 6 non-dropped events flush cleanly with zero loss.
+        release.notify_one();
+        tokio::time::timeout(TEST_TIMEOUT, meter.flush())
+            .await
+            .expect("flush must complete within timeout")
+            .unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, meter.shutdown())
+            .await
+            .expect("shutdown must complete within timeout")
+            .unwrap();
+
+        let final_stats = meter.stats();
+        assert!(final_stats.dropped_queue_full > 0);
+        assert_eq!(final_stats.submitted, 12);
+        assert_eq!(final_stats.emitted, 6);
+        assert_eq!(
+            final_stats.submitted,
+            final_stats.emitted + final_stats.dropped_queue_full
+        );
+        assert_eq!(final_stats.dropped_closed, 0);
+        assert_eq!(final_stats.sink_errors, 0);
+        assert_eq!(
+            sink.delivered_ids(),
+            vec!["e-0", "e-1", "e-2", "e-3", "e-4", "e-5"]
+        );
+        assert_eq!(metrics.metering_emitted_events(), 6);
+        assert_eq!(metrics.metering_dropped_events(), 6);
+        assert_eq!(metrics.metering_flush_errors(), 0);
+
+        // Recording after shutdown drops via dropped_closed without blocking.
+        meter.record(synthetic_event("t1", "e-after-close"));
+        let post_close = meter.stats();
+        assert_eq!(post_close.submitted, 13);
+        assert_eq!(post_close.dropped_closed, 1);
+        assert_eq!(metrics.metering_dropped_events(), 7);
+    }
+
+    #[tokio::test]
+    async fn transient_sink_outage_recovers_via_retry_with_zero_event_loss() {
+        let metrics = Arc::new(Metrics::default());
+        let (sink, first_failure_seen) =
+            FailingTestSink::new(FailureMode::Transient { fail_attempts: 2 });
+        let sink = Arc::new(sink);
+        let meter =
+            UsageMeter::new(sink.clone(), metrics.clone(), 3, 8, Duration::from_secs(60)).unwrap();
+
+        for idx in 0..4 {
+            meter.record(synthetic_event("t-retry", &format!("ev-{idx}")));
+        }
+        // First 3 events reach batch_size=3 immediately and trigger the initial failing attempt.
+        tokio::time::timeout(TEST_TIMEOUT, first_failure_seen.notified())
+            .await
+            .expect("initial sink failure observed");
+
+        tokio::time::timeout(TEST_TIMEOUT, meter.flush())
+            .await
+            .expect("flush must recover after transient sink failures")
+            .unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, meter.shutdown())
+            .await
+            .expect("shutdown must complete after recovery")
+            .unwrap();
+
+        let stats = meter.stats();
+        assert_eq!(stats.submitted, 4);
+        assert_eq!(stats.emitted, 4);
+        assert_eq!(stats.dropped_queue_full, 0);
+        assert_eq!(stats.dropped_closed, 0);
+        assert_eq!(stats.dropped_sink_events, 0);
+        assert_eq!(stats.sink_errors, 2);
+        assert_eq!(stats.retried_batches, 1);
+        assert_eq!(sink.attempts(), 4); // 2 failed + 1 recovered for batch 1, 1 for batch 2
+        assert_eq!(sink.delivered_ids(), vec!["ev-0", "ev-1", "ev-2", "ev-3"]);
+        assert_eq!(metrics.metering_emitted_events(), 4);
+        assert_eq!(metrics.metering_flush_errors(), 0);
+    }
+
+    #[tokio::test]
+    async fn persistent_sink_outage_bounds_retries_and_shutdown_does_not_hang() {
+        let metrics = Arc::new(Metrics::default());
+        let (sink, first_failure_seen) = FailingTestSink::new(FailureMode::Persistent);
+        let sink = Arc::new(sink);
+        let meter = UsageMeter::new(
+            sink.clone(),
+            metrics.clone(),
+            2,
+            16,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        for idx in 0..5 {
+            meter.record(synthetic_event("t-outage", &format!("outage-{idx}")));
+        }
+        tokio::time::timeout(TEST_TIMEOUT, first_failure_seen.notified())
+            .await
+            .expect("persistent failure observed");
+
+        tokio::time::timeout(TEST_TIMEOUT, meter.shutdown())
+            .await
+            .expect("shutdown must terminate boundedly during persistent sink outage")
+            .unwrap();
+
+        let stats = meter.stats();
+        assert_eq!(stats.submitted, 5);
+        assert_eq!(stats.emitted, 0);
+        assert_eq!(stats.dropped_queue_full, 0);
+        assert_eq!(stats.dropped_closed, 0);
+        assert_eq!(stats.dropped_sink_events, 5);
+        assert!(stats.sink_errors >= FLUSH_BATCH_MAX_ATTEMPTS as u64);
+        assert!(stats.retried_batches >= 1);
+        assert_eq!(
+            stats.submitted,
+            stats.emitted
+                + stats.dropped_queue_full
+                + stats.dropped_closed
+                + stats.dropped_sink_events
+        );
+        assert_eq!(metrics.metering_emitted_events(), 0);
+        assert_eq!(metrics.metering_flush_errors(), 3);
+        assert!(sink.delivered_ids().is_empty());
+
+        // Non-retryable Error::Invalid must fail immediately without retrying.
+        let invalid_metrics = Arc::new(Metrics::default());
+        let (invalid_sink, _) = FailingTestSink::new(FailureMode::NonRetryableInvalid);
+        let invalid_sink = Arc::new(invalid_sink);
+        let invalid_meter = UsageMeter::new(
+            invalid_sink.clone(),
+            invalid_metrics.clone(),
+            2,
+            4,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        invalid_meter.record(synthetic_event("t-invalid", "bad-0"));
+        invalid_meter.record(synthetic_event("t-invalid", "bad-1"));
+        tokio::time::timeout(TEST_TIMEOUT, invalid_meter.shutdown())
+            .await
+            .expect("invalid shutdown")
+            .unwrap();
+        let invalid_stats = invalid_meter.stats();
+        assert_eq!(invalid_sink.attempts(), 1);
+        assert_eq!(invalid_stats.retried_batches, 0);
+        assert_eq!(invalid_stats.sink_errors, 1);
+        assert_eq!(invalid_stats.dropped_sink_events, 2);
+        assert_eq!(invalid_metrics.metering_flush_errors(), 1);
+    }
+
+    #[tokio::test]
+    async fn flush_drains_boundedly_under_concurrent_producer_load() {
+        let metrics = Arc::new(Metrics::default());
+        let sink = Arc::new(InMemoryRollupSink::new());
+        let meter =
+            Arc::new(UsageMeter::new(sink, metrics, 4, 8, Duration::from_secs(60)).unwrap());
+        let barrier = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let producer_meter = meter.clone();
+        let producer_barrier = barrier.clone();
+        let producer_stop = stop.clone();
+        let producer = tokio::spawn(async move {
+            producer_barrier.wait().await;
+            let mut idx = 0usize;
+            while !producer_stop.load(Ordering::Relaxed) && idx < 200 {
+                producer_meter.record(synthetic_event("t-load", &format!("load-{idx}")));
+                idx += 1;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        barrier.wait().await;
+        tokio::time::timeout(TEST_TIMEOUT, meter.flush())
+            .await
+            .expect("flush must remain bounded even with active producer")
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(TEST_TIMEOUT, producer)
+            .await
+            .expect("producer join")
+            .unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, meter.shutdown())
+            .await
+            .expect("shutdown join")
+            .unwrap();
+
+        let stats = meter.stats();
+        assert_eq!(
+            stats.submitted,
+            stats.emitted + stats.dropped_queue_full + stats.dropped_closed
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_deduplication_and_jsonl_roundtrip_persistence() {
+        // 1. deterministic_event_id stability and domain separation.
+        let id_a1 = deterministic_event_id("req-replay-1", "query", 0);
+        let id_a2 = deterministic_event_id("req-replay-1", "query", 0);
+        let id_b = deterministic_event_id("req-replay-1", "query", 1);
+        let id_boundary_1 = deterministic_event_id("ab", "c", 0);
+        let id_boundary_2 = deterministic_event_id("a", "bc", 0);
+        assert_eq!(id_a1, id_a2);
+        assert_ne!(id_a1, id_b);
+        assert_ne!(id_boundary_1, id_boundary_2);
+
+        // 2. Replay deduplication across flushed & restarted meters sharing InMemoryRollupSink.
+        let rollup_sink = Arc::new(InMemoryRollupSink::new());
+        let metrics = Arc::new(Metrics::default());
+        let ev1 = UsageEvent {
+            event_id: deterministic_event_id("req-100", "upsert", 0),
+            written_bytes: 512,
+            written_vectors: 2,
+            queried_bytes: 0,
+            scanned_vectors: 0,
+            operation: "upsert",
+            ..synthetic_event("tenant-replay", "unused")
+        };
+        let ev2 = UsageEvent {
+            event_id: deterministic_event_id("req-101", "query", 0),
+            queried_bytes: 256,
+            scanned_vectors: 8,
+            lexical_docs_scored: 3,
+            ..synthetic_event("tenant-replay", "unused")
+        };
+
+        let meter_a = UsageMeter::new(
+            rollup_sink.clone(),
+            metrics.clone(),
+            2,
+            8,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        meter_a.record(ev1.clone());
+        meter_a.record(ev1.clone()); // in-batch duplicate
+        meter_a.record(ev2.clone());
+        tokio::time::timeout(TEST_TIMEOUT, meter_a.shutdown())
+            .await
+            .expect("meter_a shutdown")
+            .unwrap();
+
+        // Simulate replayed delivery through a second meter instance.
+        let meter_b =
+            UsageMeter::new(rollup_sink.clone(), metrics, 2, 8, Duration::from_secs(60)).unwrap();
+        meter_b.record(ev1.clone());
+        meter_b.record(ev2.clone());
+        tokio::time::timeout(TEST_TIMEOUT, meter_b.shutdown())
+            .await
+            .expect("meter_b shutdown")
+            .unwrap();
+
+        let rollup = rollup_sink.tenant("tenant-replay").expect("tenant rollup");
+        assert_eq!(rollup.events, 2);
+        assert_eq!(rollup.operations, 2);
+        assert_eq!(rollup.operation_counts.get("upsert"), Some(&1));
+        assert_eq!(rollup.operation_counts.get("query"), Some(&1));
+        assert_eq!(rollup.written_bytes, 512);
+        assert_eq!(rollup.written_vectors, 2);
+        assert_eq!(rollup.queried_bytes, 256);
+        assert_eq!(rollup.scanned_vectors, 8);
+        assert_eq!(rollup.lexical_docs_scored, 3);
+
+        // 3. JsonlFileSink round-trip persistence & append across meter lifecycles.
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join("metering").join("events.jsonl");
+
+        let jsonl_sink_1 = Arc::new(JsonlFileSink::new(&jsonl_path).unwrap());
+        let jsonl_metrics_1 = Arc::new(Metrics::default());
+        let jsonl_meter_1 = UsageMeter::new(
+            jsonl_sink_1,
+            jsonl_metrics_1.clone(),
+            2,
+            8,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        jsonl_meter_1.record(ev1.clone());
+        jsonl_meter_1.emit_storage_snapshot(
+            "tenant-replay",
+            "default",
+            &QuotaUsage {
+                indexes: 1,
+                live_records: 2,
+                logical_bytes: 1024,
+                reserved_physical_bytes: 2048,
+                maintenance_reserved_physical_bytes: 0,
+            },
+            SURFACE_NATIVE,
+        );
+        tokio::time::timeout(TEST_TIMEOUT, jsonl_meter_1.flush())
+            .await
+            .expect("jsonl flush")
+            .unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, jsonl_meter_1.shutdown())
+            .await
+            .expect("jsonl shutdown")
+            .unwrap();
+        assert_eq!(jsonl_meter_1.stats().submitted, 2);
+        assert_eq!(jsonl_meter_1.stats().emitted, 2);
+        assert_eq!(jsonl_meter_1.stats().sink_errors, 0);
+
+        let jsonl_sink_2 = Arc::new(JsonlFileSink::new(&jsonl_path).unwrap());
+        let jsonl_meter_2 = UsageMeter::new(
+            jsonl_sink_2,
+            Arc::new(Metrics::default()),
+            2,
+            8,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        jsonl_meter_2.record(ev2.clone());
+        tokio::time::timeout(TEST_TIMEOUT, jsonl_meter_2.shutdown())
+            .await
+            .expect("jsonl shutdown 2")
+            .unwrap();
+
+        let content = std::fs::read_to_string(&jsonl_path).unwrap();
+        let parsed: Vec<Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSONL line"))
+            .collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["event_id"], Value::String(ev1.event_id));
+        assert_eq!(parsed[0]["operation"], Value::String("upsert".into()));
+        assert_eq!(parsed[0]["written_bytes"], serde_json::json!(512));
+        assert_eq!(
+            parsed[1]["operation"],
+            Value::String("storage_snapshot".into())
+        );
+        assert_eq!(parsed[1]["storage_logical_bytes"], serde_json::json!(1024));
+        assert_eq!(parsed[2]["event_id"], Value::String(ev2.event_id));
+        assert_eq!(parsed[2]["queried_bytes"], serde_json::json!(256));
     }
 
     #[tokio::test]
