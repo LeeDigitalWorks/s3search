@@ -237,6 +237,8 @@ struct CgroupMountSpec<'a> {
 
 #[cfg(any(target_os = "linux", test))]
 struct MountInfoEntry {
+    mount_id: u64,
+    parent_id: u64,
     mount_root: String,
     mount_point: String,
     fs_type: String,
@@ -244,16 +246,17 @@ struct MountInfoEntry {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_mountinfo_entries(proc_mountinfo: &str) -> Vec<MountInfoEntry> {
+fn parse_mountinfo_entries(proc_mountinfo: &str) -> Option<Vec<MountInfoEntry>> {
     let mut entries = Vec::new();
     for line in proc_mountinfo.split_terminator('\n') {
-        let Some((pre, post)) = line.split_once(" - ") else {
+        if line.is_empty() {
             continue;
-        };
+        }
+        let (pre, post) = line.split_once(" - ")?;
         let mut pre_fields = pre.split(' ').filter(|field| !field.is_empty());
         let (
-            Some(_mount_id),
-            Some(_parent_id),
+            Some(raw_mount_id),
+            Some(raw_parent_id),
             Some(_maj_min),
             Some(raw_mount_root),
             Some(raw_mount_point),
@@ -265,22 +268,26 @@ fn parse_mountinfo_entries(proc_mountinfo: &str) -> Vec<MountInfoEntry> {
             pre_fields.next(),
         )
         else {
-            continue;
+            return None;
         };
+        let mount_id = raw_mount_id.parse::<u64>().ok()?;
+        let parent_id = raw_parent_id.parse::<u64>().ok()?;
 
         let mut post_fields = post.split(' ').filter(|field| !field.is_empty());
         let (Some(fs_type), Some(_mount_source)) = (post_fields.next(), post_fields.next()) else {
-            continue;
+            return None;
         };
         let super_opts = post_fields.next().unwrap_or("");
         entries.push(MountInfoEntry {
+            mount_id,
+            parent_id,
             mount_root: unescape_mountinfo_field(raw_mount_root).into_owned(),
             mount_point: unescape_mountinfo_field(raw_mount_point).into_owned(),
             fs_type: fs_type.to_owned(),
             super_opts: super_opts.to_owned(),
         });
     }
-    entries
+    Some(entries)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -299,12 +306,85 @@ fn effective_cgroup_mount_base<'a>(
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn selected_ancestor_ids(
+    entries: &[MountInfoEntry],
+    selected_idx: usize,
+) -> Option<std::collections::HashSet<u64>> {
+    let selected = entries.get(selected_idx)?;
+    let selected_mp = std::path::Path::new(&selected.mount_point);
+    if entries
+        .iter()
+        .filter(|entry| entry.mount_id == selected.mount_id)
+        .count()
+        != 1
+    {
+        return None;
+    }
+
+    let mut ancestors = std::collections::HashSet::with_capacity(entries.len().min(16));
+    ancestors.insert(selected.mount_id);
+    let mut cur = selected;
+
+    for _ in 0..entries.len() {
+        if cur.parent_id == cur.mount_id {
+            break;
+        }
+        let mut parent_matches = entries
+            .iter()
+            .filter(|entry| entry.mount_id == cur.parent_id);
+        let Some(parent_entry) = parent_matches.next() else {
+            // Bounded synthetic test fixtures may omit ancestor root mounts above the cgroup root.
+            break;
+        };
+        if parent_matches.next().is_some() {
+            return None;
+        }
+        if !selected_mp.starts_with(std::path::Path::new(&parent_entry.mount_point)) {
+            return None;
+        }
+        if !ancestors.insert(parent_entry.mount_id) {
+            return None;
+        }
+        cur = parent_entry;
+    }
+
+    Some(ancestors)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn has_obscuring_cgroup_mount(
     entries: &[MountInfoEntry],
+    selected_idx: usize,
     effective_mount_base: &std::path::Path,
     target_mount_path: &std::path::Path,
     probe_files: &[&str],
 ) -> bool {
+    let Some(ancestor_ids) = selected_ancestor_ids(entries, selected_idx) else {
+        return true;
+    };
+
+    // Any strict ancestor mount above `effective_mount_base` whose topmost mount
+    // (or any subsequent mount) is outside `selected`'s parent_id chain hides
+    // the selected controller beneath an ancestor over-mount.
+    for (idx, entry) in entries.iter().enumerate() {
+        let mp = std::path::Path::new(&entry.mount_point);
+        if mp != effective_mount_base && effective_mount_base.starts_with(mp) {
+            if idx > selected_idx {
+                return true;
+            }
+            let Some((top_idx, top_entry)) = entries
+                .iter()
+                .enumerate()
+                .rfind(|(_, candidate)| std::path::Path::new(&candidate.mount_point) == mp)
+            else {
+                return true;
+            };
+            if top_idx > selected_idx || !ancestor_ids.contains(&top_entry.mount_id) {
+                return true;
+            }
+        }
+    }
+
     entries.iter().any(|entry| {
         let mp = std::path::Path::new(&entry.mount_point);
         let covers_dir_or_ancestor = mp != effective_mount_base
@@ -357,11 +437,12 @@ where
     let cgroup_text = proc_cgroup?;
     let mountinfo_text = proc_mountinfo?;
 
-    let entries = parse_mountinfo_entries(mountinfo_text);
+    let entries = parse_mountinfo_entries(mountinfo_text)?;
     let effective_mount_base = effective_cgroup_mount_base(&entries, spec);
-    let topmost_base_mount = entries
+    let (selected_idx, topmost_base_mount) = entries
         .iter()
-        .rfind(|entry| std::path::Path::new(&entry.mount_point) == effective_mount_base)?;
+        .enumerate()
+        .rfind(|(_, entry)| std::path::Path::new(&entry.mount_point) == effective_mount_base)?;
     if !matches_mount_fs(&topmost_base_mount.fs_type, &topmost_base_mount.super_opts) {
         return None;
     }
@@ -391,6 +472,7 @@ where
         };
         if has_obscuring_cgroup_mount(
             &entries,
+            selected_idx,
             effective_mount_base,
             &target_mount_path,
             spec.probe_files,
@@ -1872,6 +1954,71 @@ inactive_file 102400
             assert!(!sample.cgroup_current_known);
             assert_eq!(sample.cgroup_limit_bytes, 0);
             assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+        // Case 5: Over-mounted ancestor `/sys/fs/cgroup` hiding v1 `/sys/fs/cgroup/memory`
+        // fails closed, while ordinary v1 `tmpfs` parent layout succeeds.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(&proc_root.join("self/cgroup"), "5:memory:/pod/child\n");
+            write_test_file(
+                &cgroup_root.join("memory/child/memory.usage_in_bytes"),
+                "4194304\n",
+            );
+            write_test_file(
+                &cgroup_root.join("memory/child/memory.limit_in_bytes"),
+                "8388608\n",
+            );
+
+            // Positive control: ordinary v1 `tmpfs` parent at `/sys/fs/cgroup` (mount 24)
+            // hosting the `memory` controller mount at `/sys/fs/cgroup/memory` (mount 31, parent 24).
+            let ordinary_v1 = concat!(
+                "24 22 0:25 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n",
+                "31 24 0:27 /pod /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), ordinary_v1);
+            assert_eq!(
+                resolve_cgroup_v1_memory_dir(
+                    &cgroup_root,
+                    Some("5:memory:/pod/child\n"),
+                    Some(ordinary_v1),
+                ),
+                Some(cgroup_root.join("memory/child"))
+            );
+            let ok_sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("ordinary v1 tmpfs parent layout should resolve");
+            assert!(ok_sample.cgroup_current_known);
+            assert_eq!(ok_sample.cgroup_current_bytes, 4_194_304);
+            assert_eq!(ok_sample.cgroup_limit_bytes, 8_388_608);
+            assert_eq!(ok_sample.cgroup_headroom_bytes(), 4_194_304);
+
+            // Hostile over-mounted ancestor: mount 40 covers `/sys/fs/cgroup`, hiding mount 31.
+            let overmounted_ancestor = concat!(
+                "24 22 0:25 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n",
+                "31 24 0:27 /pod /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+                "40 24 0:99 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n",
+            );
+            write_test_file(&proc_root.join("self/mountinfo"), overmounted_ancestor);
+            assert_eq!(
+                resolve_cgroup_v1_memory_dir(
+                    &cgroup_root,
+                    Some("5:memory:/pod/child\n"),
+                    Some(overmounted_ancestor),
+                ),
+                None
+            );
+            let blocked_sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status remains readable");
+            assert!(!blocked_sample.cgroup_current_known);
+            assert_eq!(blocked_sample.cgroup_current_bytes, 0);
+            assert_eq!(blocked_sample.cgroup_limit_bytes, 0);
+            assert_eq!(blocked_sample.cgroup_headroom_bytes(), 0);
         }
     }
 
