@@ -12,8 +12,10 @@ use crate::{
 };
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+#[cfg(test)]
+use s3v_format::INLINE_SHARD_BITSET_BITS;
 use s3v_format::{
-    MAX_LOGICAL_SHARDS,
+    MAX_LOGICAL_SHARDS, ShardBitSet,
     layout::{
         MAX_GLOBAL_TREE_SHARD_REP_OBJECTS, MAX_HIERARCHICAL_L0_CENTER_OBJECTS,
         MAX_HIERARCHICAL_L0_CLUSTERS, MAX_SCALED_FLAT_DIMENSION,
@@ -73,37 +75,6 @@ pub struct LoadedGlobalReadTree {
 }
 
 pub const DEFAULT_ROUTE_DISTANCE_RATIO: f64 = 1.6;
-
-const INLINE_SHARD_BITS: usize = 512;
-
-enum ShardSeenSet {
-    Inline([u64; 8]),
-    Heap(Vec<u64>),
-}
-
-impl ShardSeenSet {
-    fn new(shard_count: usize) -> Self {
-        if shard_count <= INLINE_SHARD_BITS {
-            Self::Inline([0u64; 8])
-        } else {
-            Self::Heap(vec![0u64; shard_count.div_ceil(64)])
-        }
-    }
-
-    #[inline]
-    fn insert(&mut self, shard_idx: usize) -> bool {
-        let word = shard_idx >> 6;
-        let bit = 1u64 << (shard_idx & 63);
-        let words = match self {
-            Self::Inline(buf) => &mut buf[..],
-            Self::Heap(vec) => &mut vec[..],
-        };
-        let slot = &mut words[word];
-        let fresh = (*slot & bit) == 0;
-        *slot |= bit;
-        fresh
-    }
-}
 
 enum RankedL0Groups {
     F32(Vec<(usize, f32)>),
@@ -199,7 +170,7 @@ impl LoadedGlobalReadTree {
             )
             .unwrap_or_default();
         if cutoff.is_none() && out.len() < cap {
-            let mut seen = ShardSeenSet::new(shard_count);
+            let mut seen = ShardBitSet::new(shard_count);
             for &idx in &out {
                 seen.insert(idx);
             }
@@ -242,11 +213,9 @@ impl LoadedGlobalReadTree {
         if shard_count == 0 {
             return Vec::new();
         }
-        let mut seen = ShardSeenSet::new(shard_count);
+        let mut seen = ShardBitSet::new(shard_count);
         for &idx in already_probed {
-            if idx < shard_count {
-                seen.insert(idx);
-            }
+            seen.insert(idx);
         }
         let mut remaining =
             Vec::with_capacity(shard_count.saturating_sub(already_probed.len().min(shard_count)));
@@ -283,7 +252,7 @@ impl LoadedGlobalReadTree {
         &self,
         ranked: &[(usize, D)],
         shard_count: usize,
-        seen: &mut ShardSeenSet,
+        seen: &mut ShardBitSet,
         remaining: &mut Vec<(usize, f64)>,
     ) {
         for &(group, dist) in ranked {
@@ -342,7 +311,7 @@ impl LoadedGlobalReadTree {
         allow_shard: &mut impl FnMut(usize) -> bool,
     ) -> Option<Vec<usize>> {
         let mut out = Vec::with_capacity(cap);
-        let mut seen = ShardSeenSet::new(shard_count);
+        let mut seen = ShardBitSet::new(shard_count);
         for &(group, dist) in ranked {
             let dist = dist.into();
             if out.len() >= min_probes
@@ -3661,26 +3630,33 @@ mod tests {
             assert_eq!(fallback_f32, fallback_f64, "shard_count={shard_count}");
         }
 
-        // Verify inline (<= 512) vs heap (> 512) ShardSeenSet boundaries directly.
-        let mut inline_seen = ShardSeenSet::new(512);
-        assert!(matches!(inline_seen, ShardSeenSet::Inline(_)));
+        // Verify inline (<= 1_024) vs heap (> 1_024) ShardBitSet boundaries directly.
+        let mut inline_seen = ShardBitSet::new(512);
+        assert!(inline_seen.is_inline());
         for idx in [0, 63, 64, 255, 256, 511] {
             assert!(inline_seen.insert(idx));
             assert!(!inline_seen.insert(idx));
         }
 
-        let mut heap_seen = ShardSeenSet::new(600);
-        assert!(matches!(heap_seen, ShardSeenSet::Heap(_)));
+        let mut mid_seen = ShardBitSet::new(600);
+        assert!(mid_seen.is_inline());
         for idx in [0, 511, 512, 599] {
-            assert!(heap_seen.insert(idx));
-            assert!(!heap_seen.insert(idx));
+            assert!(mid_seen.insert(idx));
+            assert!(!mid_seen.insert(idx));
         }
 
-        let mut max_seen = ShardSeenSet::new(MAX_LOGICAL_SHARDS);
-        assert!(matches!(max_seen, ShardSeenSet::Heap(_)));
+        let mut max_seen = ShardBitSet::new(MAX_LOGICAL_SHARDS);
+        assert!(max_seen.is_inline());
         for idx in [0, 511, 512, 1023] {
             assert!(max_seen.insert(idx));
             assert!(!max_seen.insert(idx));
+        }
+
+        let mut heap_seen = ShardBitSet::new(MAX_LOGICAL_SHARDS + 1);
+        assert!(!heap_seen.is_inline());
+        for idx in [0, 511, 512, 1023, 1024] {
+            assert!(heap_seen.insert(idx));
+            assert!(!heap_seen.insert(idx));
         }
     }
 
@@ -3899,26 +3875,11 @@ mod tests {
         ];
 
         for &shard_count in &boundary_counts {
-            let mut seen = ShardSeenSet::new(shard_count);
-            if shard_count <= INLINE_SHARD_BITS {
-                assert!(
-                    matches!(seen, ShardSeenSet::Inline(_)),
-                    "shard_count={shard_count} must use inline bitset"
-                );
-            } else {
-                match &seen {
-                    ShardSeenSet::Heap(words) => {
-                        assert_eq!(
-                            words.len(),
-                            shard_count.div_ceil(64),
-                            "heap bitset word count mismatch for {shard_count}"
-                        );
-                    }
-                    ShardSeenSet::Inline(_) => {
-                        panic!("shard_count={shard_count} must spill to heap bitset");
-                    }
-                }
-            }
+            let mut seen = ShardBitSet::new(shard_count);
+            assert!(
+                seen.is_inline(),
+                "shard_count={shard_count} (<= {INLINE_SHARD_BITSET_BITS}) must use inline bitset"
+            );
 
             let mut boundary_ordinals = Vec::new();
             for ord in [0usize, 511, 512, 1023, shard_count - 1] {
@@ -3970,6 +3931,91 @@ mod tests {
             assert_eq!(combined.len(), shard_count);
             assert!(combined.iter().all(|&s| s < shard_count));
         }
+
+        assert!(!ShardBitSet::new(INLINE_SHARD_BITSET_BITS + 1).is_inline());
+    }
+
+    #[test]
+    fn cross_512_boundary_routing_stays_inline_with_filtered_parity() {
+        let query = [
+            1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let fixed_probes = 8usize;
+
+        for shard_count in [511usize, 512, 513, 768, 1024] {
+            let bitset = ShardBitSet::new(shard_count);
+            assert!(
+                bitset.is_inline(),
+                "shard_count={shard_count} must remain inline"
+            );
+
+            let tree_f32 = build_synthetic_routing_tree(shard_count, true);
+            let tree_f64 = LoadedGlobalReadTree {
+                manifest: tree_f32.manifest.clone(),
+                l0_centers: tree_f32.l0_centers.clone(),
+                l0_centers_f32: None,
+            };
+
+            let unfiltered_f32 = tree_f32.route_shards_with_ratio(
+                Metric::Cosine,
+                &query,
+                fixed_probes,
+                f64::INFINITY,
+            );
+            let unfiltered_f64 = tree_f64.route_shards_with_ratio(
+                Metric::Cosine,
+                &query,
+                fixed_probes,
+                f64::INFINITY,
+            );
+            assert_eq!(unfiltered_f32.len(), fixed_probes);
+            assert_eq!(
+                unfiltered_f32, unfiltered_f64,
+                "unfiltered f32/f64 parity failed for {shard_count}"
+            );
+
+            let allow = |idx: usize| idx == 0 || idx == 511 || idx == 512 || idx % 17 == 3;
+            let filtered_f32 = tree_f32.route_shards_with_filter(
+                Metric::Cosine,
+                &query,
+                fixed_probes,
+                f64::INFINITY,
+                allow,
+            );
+            let filtered_f64 = tree_f64.route_shards_with_filter(
+                Metric::Cosine,
+                &query,
+                fixed_probes,
+                f64::INFINITY,
+                allow,
+            );
+            assert_eq!(filtered_f32.len(), fixed_probes);
+            assert_eq!(
+                filtered_f32, filtered_f64,
+                "filtered f32/f64 parity failed for {shard_count}"
+            );
+            assert!(filtered_f32.iter().all(|&s| s < shard_count && allow(s)));
+            let unique: BTreeSet<usize> = filtered_f32.iter().copied().collect();
+            assert_eq!(unique.len(), fixed_probes);
+
+            // Missing-summary tree with filter deterministically emits the first eligible ordinals.
+            let missing_tree = build_synthetic_routing_tree(shard_count, false);
+            let fallback_filtered = missing_tree.route_shards_with_filter(
+                Metric::Cosine,
+                &query,
+                fixed_probes,
+                f64::INFINITY,
+                allow,
+            );
+            let expected_fallback: Vec<usize> = (0..shard_count)
+                .filter(|&s| allow(s))
+                .take(fixed_probes)
+                .collect();
+            assert_eq!(
+                fallback_filtered, expected_fallback,
+                "filtered fallback parity failed for {shard_count}"
+            );
+        }
     }
 
     #[test]
@@ -4016,7 +4062,7 @@ mod tests {
             }
             let missing_us = t_missing.elapsed().as_secs_f64() * 1e6 / iters as f64;
             std::hint::black_box(acc);
-            let bitset = if shard_count <= INLINE_SHARD_BITS {
+            let bitset = if shard_count <= INLINE_SHARD_BITSET_BITS {
                 "inline"
             } else {
                 "heap"

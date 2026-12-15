@@ -465,7 +465,7 @@ impl FilteredExpansionPlanner {
 /// `GlobalReadTree` so proven-empty queries short-circuit without falling back to
 /// exhaustive probing.
 pub(super) struct ShardFilterEligibility {
-    bits: Vec<u64>,
+    bits: s3v_format::ShardBitSet,
     shard_count: usize,
     eligible_count: usize,
     skipped_max_age_ms: u64,
@@ -476,14 +476,14 @@ impl ShardFilterEligibility {
         shard_count: usize,
         mut check_skip: impl FnMut(usize) -> Option<u64>,
     ) -> Self {
-        let mut bits = vec![0u64; shard_count.div_ceil(64)];
+        let mut bits = s3v_format::ShardBitSet::new(shard_count);
         let mut eligible_count = 0usize;
         let mut skipped_max_age_ms = 0u64;
         for idx in 0..shard_count {
             if let Some(skipped_age) = check_skip(idx) {
                 skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
             } else {
-                bits[idx >> 6] |= 1u64 << (idx & 63);
+                bits.insert(idx);
                 eligible_count += 1;
             }
         }
@@ -561,16 +561,12 @@ impl ShardFilterEligibility {
 
     #[inline]
     pub(super) fn allows(&self, idx: usize) -> bool {
-        idx < self.shard_count && ((self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0)
+        self.bits.contains(idx)
     }
 
     pub(super) fn eligible_indices(&self) -> Vec<usize> {
         let mut out = Vec::with_capacity(self.eligible_count);
-        for idx in 0..self.shard_count {
-            if self.allows(idx) {
-                out.push(idx);
-            }
-        }
+        out.extend(self.bits.iter_ones());
         out
     }
 }
@@ -4721,6 +4717,75 @@ mod tests {
             .unwrap();
             assert_eq!(hybrid_resp.hits.len(), 1);
             assert_eq!(hybrid_resp.hits[0].key, "s2-sparse-hit");
+        }
+    }
+
+    #[test]
+    fn shard_filter_eligibility_512_and_1024_inline_iter_ones_parity() {
+        for shard_count in [512usize, 1_024] {
+            // 1. Empty (all shards pruned).
+            let empty = ShardFilterEligibility::from_predicate(shard_count, |idx| Some(idx as u64));
+            assert!(
+                empty.bits.is_inline(),
+                "shard_count={shard_count} must stay inline"
+            );
+            assert!(empty.is_empty());
+            assert!(empty.pruned_any());
+            assert_eq!(empty.eligible_count(), 0);
+            assert_eq!(empty.skipped_max_age_ms(), (shard_count - 1) as u64);
+            assert!(empty.eligible_indices().is_empty());
+            assert!(!empty.allows(0));
+            assert!(!empty.allows(shard_count));
+            assert!(!empty.allows(usize::MAX));
+
+            // 2. Sparse (~1% eligible).
+            let sparse = ShardFilterEligibility::from_predicate(shard_count, |idx| {
+                (idx % 100 != 0).then_some(50)
+            });
+            assert!(sparse.bits.is_inline());
+            let sparse_expected: Vec<usize> = (0..shard_count).filter(|i| i % 100 == 0).collect();
+            assert_eq!(sparse.eligible_count(), sparse_expected.len());
+            assert_eq!(sparse.eligible_indices(), sparse_expected);
+            assert_eq!(
+                sparse.eligible_indices(),
+                sparse.bits.iter_ones().collect::<Vec<_>>()
+            );
+
+            // 3. Dense (~99% eligible).
+            let dense = ShardFilterEligibility::from_predicate(shard_count, |idx| {
+                (idx % 100 == 0).then_some(75)
+            });
+            assert!(dense.bits.is_inline());
+            let dense_expected: Vec<usize> = (0..shard_count).filter(|i| i % 100 != 0).collect();
+            assert_eq!(dense.eligible_count(), dense_expected.len());
+            assert_eq!(dense.eligible_indices(), dense_expected);
+            assert_eq!(
+                dense.eligible_indices(),
+                dense.bits.iter_ones().collect::<Vec<_>>()
+            );
+
+            // 4. Boundary ordinals across 64-bit word and 512/1024 limits.
+            let boundary_set = [0usize, 63, 64, 511, 512, 1_023];
+            let boundary = ShardFilterEligibility::from_predicate(shard_count, |idx| {
+                (!boundary_set.contains(&idx)).then_some(10)
+            });
+            assert!(boundary.bits.is_inline());
+            let boundary_expected: Vec<usize> = boundary_set
+                .iter()
+                .copied()
+                .filter(|&idx| idx < shard_count)
+                .collect();
+            assert_eq!(boundary.eligible_count(), boundary_expected.len());
+            assert_eq!(boundary.eligible_indices(), boundary_expected);
+            assert_eq!(
+                boundary.eligible_indices(),
+                boundary.bits.iter_ones().collect::<Vec<_>>()
+            );
+            for &ord in &boundary_expected {
+                assert!(boundary.allows(ord));
+            }
+            assert!(!boundary.allows(shard_count));
+            assert!(!boundary.allows(usize::MAX));
         }
     }
 }

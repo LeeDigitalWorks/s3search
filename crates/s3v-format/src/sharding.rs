@@ -7,6 +7,12 @@ use sha2::{Digest, Sha256};
 /// Maximum number of physical shards permitted for one sharded logical index.
 pub const MAX_LOGICAL_SHARDS: usize = 1024;
 
+/// Maximum shard capacity stored inline inside [`ShardBitSet`] without heap allocation.
+pub const INLINE_SHARD_BITSET_BITS: usize = MAX_LOGICAL_SHARDS;
+
+const INLINE_SHARD_BITSET_WORDS: usize = INLINE_SHARD_BITSET_BITS / 64;
+const _: () = assert!(INLINE_SHARD_BITSET_WORDS * 64 == INLINE_SHARD_BITSET_BITS);
+
 /// Maximum number of virtual partitions supported by a [`VirtualPartitionMap`].
 pub const MAX_VIRTUAL_PARTITIONS: usize = 16_384;
 
@@ -29,6 +35,153 @@ pub fn validate_logical_shard_count(count: usize) -> std::result::Result<usize, 
         Err(format!("shard_count must be 1..={MAX_LOGICAL_SHARDS}"))
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShardBitSetStorage {
+    Inline([u64; INLINE_SHARD_BITSET_WORDS]),
+    Heap(Vec<u64>),
+}
+
+/// Compact bitset over shard ordinals `0..shard_count`.
+///
+/// Stores up to [`INLINE_SHARD_BITSET_BITS`] (`1_024`) shards inline in a fixed
+/// `[u64; 16]` array and spills to a `Vec<u64>` only when `shard_count > 1_024`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardBitSet {
+    storage: ShardBitSetStorage,
+    shard_count: usize,
+}
+
+impl ShardBitSet {
+    /// Creates an empty bitset covering shard ordinals `0..shard_count`.
+    pub fn new(shard_count: usize) -> Self {
+        let storage = if shard_count <= INLINE_SHARD_BITSET_BITS {
+            ShardBitSetStorage::Inline([0u64; INLINE_SHARD_BITSET_WORDS])
+        } else {
+            ShardBitSetStorage::Heap(vec![0u64; shard_count.div_ceil(64)])
+        };
+        Self {
+            storage,
+            shard_count,
+        }
+    }
+
+    /// Returns the shard ordinal capacity (`shard_count`) of this bitset.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.shard_count
+    }
+
+    /// Returns `true` when `shard_count == 0`.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.shard_count == 0
+    }
+
+    /// Returns `true` when the bitset uses inline stack storage without heap allocation.
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self.storage, ShardBitSetStorage::Inline(_))
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match &self.storage {
+            ShardBitSetStorage::Inline(buf) => buf,
+            ShardBitSetStorage::Heap(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        match &mut self.storage {
+            ShardBitSetStorage::Inline(buf) => buf,
+            ShardBitSetStorage::Heap(vec) => vec,
+        }
+    }
+
+    /// Marks `shard_idx` as present, returning `true` if it was newly inserted.
+    ///
+    /// Out-of-bounds indices (`shard_idx >= self.len()`) are ignored and return `false`.
+    #[inline]
+    pub fn insert(&mut self, shard_idx: usize) -> bool {
+        if shard_idx >= self.shard_count {
+            return false;
+        }
+        let word_idx = shard_idx >> 6;
+        let bit = 1u64 << (shard_idx & 63);
+        let Some(slot) = self.words_mut().get_mut(word_idx) else {
+            return false;
+        };
+        let fresh = (*slot & bit) == 0;
+        *slot |= bit;
+        fresh
+    }
+
+    /// Returns `true` if `shard_idx` is in bounds and marked present.
+    #[inline]
+    pub fn contains(&self, shard_idx: usize) -> bool {
+        if shard_idx >= self.shard_count {
+            return false;
+        }
+        let word_idx = shard_idx >> 6;
+        let bit = 1u64 << (shard_idx & 63);
+        self.words()
+            .get(word_idx)
+            .is_some_and(|word| (*word & bit) != 0)
+    }
+
+    /// Returns the number of set shard bits across active words.
+    pub fn count_ones(&self) -> usize {
+        let active_words = self.shard_count.div_ceil(64);
+        self.words()[..active_words]
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    /// Iterates over set shard ordinals in ascending order.
+    pub fn iter_ones(&self) -> ShardBitSetOnes<'_> {
+        let active_words = self.shard_count.div_ceil(64);
+        let words = &self.words()[..active_words];
+        let current_word = words.first().copied().unwrap_or(0);
+        ShardBitSetOnes {
+            words,
+            word_idx: 0,
+            current_word,
+        }
+    }
+}
+
+/// Ascending iterator over set shard ordinals in a [`ShardBitSet`].
+#[derive(Clone, Debug)]
+pub struct ShardBitSetOnes<'a> {
+    words: &'a [u64],
+    word_idx: usize,
+    current_word: u64,
+}
+
+impl Iterator for ShardBitSetOnes<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.current_word == 0 {
+            let next_idx = self.word_idx.checked_add(1)?;
+            if next_idx >= self.words.len() {
+                self.word_idx = self.words.len();
+                return None;
+            }
+            self.word_idx = next_idx;
+            self.current_word = self.words[next_idx];
+        }
+        let bit_offset = self.current_word.trailing_zeros() as usize;
+        self.current_word &= self.current_word - 1;
+        Some((self.word_idx << 6) | bit_offset)
+    }
+}
+
+impl std::iter::FusedIterator for ShardBitSetOnes<'_> {}
 
 /// Key-to-shard routing strategy for sharded logical indexes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2209,6 +2362,114 @@ mod tests {
                 est_err_over.contains(&expected_range),
                 "expected {expected_range} in scale estimator over-max error for {code_bits}-bit, got: {est_err_over}"
             );
+        }
+    }
+
+    #[test]
+    fn shard_bitset_inline_heap_boundaries_and_oob() {
+        assert_eq!(INLINE_SHARD_BITSET_BITS, 1_024);
+
+        let mut empty = ShardBitSet::new(0);
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert!(empty.is_inline());
+        assert!(!empty.insert(0));
+        assert!(!empty.insert(usize::MAX));
+        assert!(!empty.contains(0));
+        assert!(!empty.contains(usize::MAX));
+        assert_eq!(empty.count_ones(), 0);
+        assert!(empty.iter_ones().next().is_none());
+
+        for count in [1usize, 64, 511, 512, 513, 1_024] {
+            let mut set = ShardBitSet::new(count);
+            assert_eq!(set.len(), count);
+            assert!(!set.is_empty());
+            assert!(set.is_inline(), "count={count} must stay inline");
+
+            let probes = [0usize, 1, 63, 64, 511, 512, 513, count - 1];
+            let mut expected = Vec::new();
+            for ord in probes {
+                if ord < count {
+                    let was_new = !expected.contains(&ord);
+                    assert_eq!(set.insert(ord), was_new, "count={count}, ord={ord}");
+                    assert!(set.contains(ord), "count={count}, ord={ord}");
+                    if was_new {
+                        expected.push(ord);
+                    }
+                }
+            }
+            expected.sort_unstable();
+
+            assert!(!set.insert(count), "OOB count={count} insert must be false");
+            assert!(!set.insert(usize::MAX), "usize::MAX insert must be false");
+            assert!(
+                !set.contains(count),
+                "OOB count={count} contains must be false"
+            );
+            assert!(
+                !set.contains(usize::MAX),
+                "usize::MAX contains must be false"
+            );
+
+            assert_eq!(set.count_ones(), expected.len());
+            assert_eq!(set.iter_ones().collect::<Vec<_>>(), expected);
+        }
+
+        for count in [1_025usize, 2_048, 4_096] {
+            let mut set = ShardBitSet::new(count);
+            assert_eq!(set.len(), count);
+            assert!(!set.is_empty());
+            assert!(!set.is_inline(), "count={count} must spill to heap");
+
+            let mut seen_probes = std::collections::BTreeSet::new();
+            for ord in [0usize, 63, 64, 512, 1_023, 1_024, count - 1] {
+                let is_new = seen_probes.insert(ord);
+                assert_eq!(set.insert(ord), is_new, "count={count}, ord={ord}");
+                assert!(
+                    !set.insert(ord),
+                    "duplicate insert count={count}, ord={ord}"
+                );
+                assert!(set.contains(ord), "count={count}, ord={ord}");
+            }
+            assert!(!set.insert(count));
+            assert!(!set.insert(usize::MAX));
+            assert!(!set.contains(count));
+            assert!(!set.contains(usize::MAX));
+
+            let naive: Vec<usize> = (0..set.len()).filter(|&i| set.contains(i)).collect();
+            assert_eq!(set.count_ones(), naive.len());
+            assert_eq!(set.iter_ones().collect::<Vec<_>>(), naive);
+        }
+    }
+
+    #[test]
+    fn shard_bitset_iter_ones_matches_naive_scan_across_patterns() {
+        for count in [1usize, 63, 64, 65, 511, 512, 513, 1_024, 1_025, 2_048] {
+            // Sparse pattern across word boundaries and tail.
+            let mut sparse = ShardBitSet::new(count);
+            for idx in (0..count).step_by(37) {
+                assert!(sparse.insert(idx));
+            }
+            assert!(sparse.insert(count - 1) || (count - 1).is_multiple_of(37));
+            let naive_sparse: Vec<usize> = (0..count).filter(|&i| sparse.contains(i)).collect();
+            let iter_sparse: Vec<usize> = sparse.iter_ones().collect();
+            assert_eq!(iter_sparse, naive_sparse, "sparse count={count}");
+            assert_eq!(sparse.count_ones(), naive_sparse.len());
+
+            // Dense pattern with every bit set except word boundaries.
+            let mut dense = ShardBitSet::new(count);
+            for idx in 0..count {
+                if idx % 64 != 0 {
+                    assert!(dense.insert(idx));
+                }
+            }
+            let naive_dense: Vec<usize> = (0..count).filter(|&i| dense.contains(i)).collect();
+            let mut ones = dense.iter_ones();
+            let collected: Vec<usize> = ones.by_ref().collect();
+            assert_eq!(collected, naive_dense, "dense count={count}");
+            assert_eq!(dense.count_ones(), naive_dense.len());
+            // Fused after exhaustion.
+            assert_eq!(ones.next(), None);
         }
     }
 }
