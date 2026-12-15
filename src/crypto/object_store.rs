@@ -997,7 +997,7 @@ mod tests {
             store.checkpoint_disk_cache_idle().await;
             assert!(
                 store.checkpoint_cached_on_disk(&reference),
-                "M12.3 restart SHA-256 rejection must fall back to authoritative remote GET and repair NVMe"
+                "restart SHA-256 rejection must fall back to authoritative remote GET and repair NVMe"
             );
 
             // Clean post-repair read must hit repaired NVMe locally with 0 remote S3 GETs.
@@ -1134,7 +1134,7 @@ mod tests {
         );
         drop(wrong_kek_store);
 
-        // 4. M6.1: A malformed ObjectRef keeping the healthy resident's sha256 + bytes while
+        // 4. A malformed ObjectRef keeping the healthy resident's sha256 + bytes while
         //    supplying a different valid checkpoint key on a cold header read must authenticate the
         //    header digest first, return `Error::Corrupt("encrypted object identity mismatch")`
         //    with ZERO remote S3 GETs, and preserve the original healthy resident.
@@ -1182,7 +1182,7 @@ mod tests {
             assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
         }
 
-        // 5. L6.1: An intact legacy 5-column manifest entry (lacking persisted stored_bytes and
+        // 5. An intact legacy 5-column manifest entry (lacking persisted stored_bytes and
         //    header_sha256) serves range reads locally via checksum-verified whole-object NVMe
         //    fallback with ZERO remote S3 GETs instead of bypassing local cache.
         {
@@ -1332,7 +1332,7 @@ mod tests {
         assert_eq!(slices_b[0].as_ref(), &payload_b[0..2048]);
         assert!(!store.checkpoint_cached_on_disk(&ref_b));
 
-        // 3. Submit inconsistent reference with B's key and A's sha256 + bytes (H7.1):
+        // 3. Submit inconsistent reference with B's key and A's sha256 + bytes:
         //    Must NOT evict A, fall back to remote S3, or return B's plaintext. Must verify A's
         //    local header digest and fail with `encrypted object identity mismatch` and 0 GETs.
         let inconsistent_ref = s3v_proto::ObjectRef {
@@ -1357,7 +1357,7 @@ mod tests {
         );
 
         // 4. Both healthy A (from NVMe with 0 remote GETs) and healthy B (warm header hit:
-        //    0 header get_calls, 1 chunk get_ranges_calls) still read exact bytes cleanly (L8.1).
+        //    0 header get_calls, 1 chunk get_ranges_calls) still read exact bytes cleanly.
         counting.reset_counts();
         let got_a = store
             .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
@@ -1376,7 +1376,7 @@ mod tests {
         assert_eq!(counting.get_calls.load(SeqCst), 0);
         assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
 
-        // 5. H8.1 + H10.1 Case B: if A's local NVMe file goes missing between lookup and fallback
+        // 5. If A's local NVMe file goes missing between lookup and fallback
         //    while B is warm in verified_header_cache, submitting inconsistent reference
         //    (key_B, sha_A, bytes_A) must carry A's header_sha256 into remote fallback, probe the
         //    remote header directly (1 header probe, 0 chunk range GETs) to reject B's mismatched
@@ -1485,7 +1485,7 @@ mod tests {
         assert!(!store.checkpoint_cached_on_disk(&ref_b));
 
         // Remove A's local blob so legacy lookup returns Missing, then submit inconsistent ref
-        // `{ key: B.key, bytes: A.bytes, sha256: A.sha256 }` twice (H10.1 Case A).
+        // `{ key: B.key, bytes: A.bytes, sha256: A.sha256 }` twice.
         let blob_a = find_cached_blob_by_len(persistent_dir.path(), ref_a.bytes);
         std::fs::remove_file(&blob_a).unwrap();
 
@@ -1578,7 +1578,7 @@ mod tests {
         assert!(!store.checkpoint_cached_on_disk(&ref_b));
 
         // 2. Cold B header: inconsistent ref { key: B.key, bytes: B.bytes, sha256: A.sha256 }
-        //    must fail closed with 0 remote calls and preserve NVMe resident A (H9.1).
+        //    must fail closed with 0 remote calls and preserve NVMe resident A.
         let inconsistent_ref = s3v_proto::ObjectRef {
             key: ref_b.key.clone(),
             bytes: ref_b.bytes,
@@ -1700,7 +1700,7 @@ mod tests {
         // then cleanly test:
         // (a) clean restart of unmodified A verifies once locally (0 remote GETs, full `ref_a.bytes`
         //     physical disk read) then serves sparse NVMe (`< ref_a.bytes` physical disk read, 0 remote GETs);
-        // (b) H13.1: leaving A's intact blob and rewriting manifest.v1 with `stored_bytes = -`
+        // (b) leaving A's intact blob and rewriting manifest.v1 with `stored_bytes = -`
         //     paired with B's `header_sha256` rejects the forged row at reload so A falls back to
         //     S3 cleanly without carrying B's forged digest;
         // (c) overwriting A's .blob with B's ciphertext AND forging manifest.v1's header_sha256 +
@@ -1778,7 +1778,7 @@ mod tests {
         let cache_dir = persistent_dir.path().join("ciphertext");
         let charge = ref_a.bytes.next_multiple_of(4096);
 
-        // H13.1 mixed legacy `stored_bytes = -` with forged `header_sha256` on intact blob A:
+        // Mixed legacy `stored_bytes = -` with forged `header_sha256` on intact blob A:
         // manifest row is rejected at reload instead of trusting forged header digest after legacy pass.
         {
             let mut mixed_manifest = format!(
@@ -1918,7 +1918,7 @@ mod tests {
 
         // Submit malformed reference length on restarted (unverified) resident: must verify
         // physical blob digest, preserve healthy resident A, promote it, and fail closed with
-        // zero remote S3 I/O (M13.1).
+        // zero remote S3 I/O.
         let bad_ref = s3v_proto::ObjectRef {
             key: ref_a.key.clone(),
             bytes: ref_a.bytes - 1,

@@ -1350,7 +1350,7 @@ async fn persistent_reload_rejects_offline_truncated_or_extended_blobs_and_suppo
                 "S\t0\t{bad_digest}\t{bad_charge}\t2\t{bad_stored}\t-\n"
             ));
         }
-        // Mixed legacy `stored_bytes = -` with a populated `header_sha256` must be rejected (H13.1).
+        // Mixed legacy `stored_bytes = -` with a populated `header_sha256` must be rejected.
         let mixed_digest = "a".repeat(64);
         let mixed_hdr = "11".repeat(32);
         manifest_body.push_str(&format!(
