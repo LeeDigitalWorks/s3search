@@ -483,6 +483,52 @@ async fn ann_overlay_zero_copy_prefix_reuse_compaction_safety_and_eviction() {
     );
     assert_eq!(overlay_rewritten.records["doc-3"].document.vector[0], 33.0);
 
+    // Distinct WalRef digests with identical checkpoint, terminal_slot, cursor, and WAL suffix
+    // length must emit distinct "replayed" inventory keys and not falsely deduplicate across readers.
+    let mut cache_orig = SnapshotCache::new_with_replay_cache(
+        8 * 1024 * 1024,
+        Arc::new(super::cache_tests::NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    cache_orig.enable_append_replay();
+    cache_orig
+        .ann_overlay(&store, &cp1, &snap12, &budget, None)
+        .await
+        .unwrap();
+    let mut cache_rewritten = SnapshotCache::new_with_replay_cache(
+        8 * 1024 * 1024,
+        Arc::new(super::cache_tests::NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    cache_rewritten.enable_append_replay();
+    cache_rewritten
+        .ann_overlay(&store, &cp1, &rewritten_snap, &budget, None)
+        .await
+        .unwrap();
+    let _ = store.take_gets();
+    let inv1 = cache_orig.resident_inventory();
+    let inv2 = cache_rewritten.resident_inventory();
+    let rep1: Vec<&ResidentCacheEntry> = inv1.iter().filter(|e| e.tier == "replayed").collect();
+    let rep2: Vec<&ResidentCacheEntry> = inv2.iter().filter(|e| e.tier == "replayed").collect();
+    assert_eq!(rep1.len(), 1);
+    assert_eq!(rep2.len(), 1);
+    assert!(
+        rep1[0]
+            .object_key
+            .contains(":slot=14:cursor=14:wal_digest=")
+    );
+    assert!(
+        rep2[0]
+            .object_key
+            .contains(":slot=14:cursor=14:wal_digest=")
+    );
+    assert_ne!(rep1[0].object_key, rep2[0].object_key);
+    let replay_stats = compute_fleet_duplicate_stats(&[inv1, inv2])["replayed"];
+    assert_eq!(replay_stats.unique_entries, 2);
+    assert_eq!(replay_stats.duplicate_fraction, 0.0);
+
     // (e) evict_index and evict_tenant clear replayed entries.
     assert!(cache.evict_index(&id) > 0);
     let mut t_after_idx_evict = MaterializationTiming::default();

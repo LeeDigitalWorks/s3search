@@ -1168,6 +1168,18 @@ impl FleetScenarioMetrics {
     }
 }
 
+fn accumulate_pool_metrics(dst: &mut ReaderAffinityMetrics, src: ReaderAffinityMetrics) {
+    dst.primary_hits = dst.primary_hits.saturating_add(src.primary_hits);
+    dst.load_fallbacks = dst.load_fallbacks.saturating_add(src.load_fallbacks);
+    dst.unhealthy_fallbacks = dst
+        .unhealthy_fallbacks
+        .saturating_add(src.unhealthy_fallbacks);
+    dst.no_eligible = dst.no_eligible.saturating_add(src.no_eligible);
+    dst.round_robin_dispatches = dst
+        .round_robin_dispatches
+        .saturating_add(src.round_robin_dispatches);
+}
+
 struct FleetCluster {
     obj_store: Arc<dyn object_store::ObjectStore>,
     verifier: Arc<SigV4Verifier>,
@@ -1177,6 +1189,7 @@ struct FleetCluster {
     servers: Vec<Option<NativeApiServer>>,
     specs: Vec<ReaderNodeSpec>,
     active_pool: Arc<RwLock<Arc<ReaderPool>>>,
+    retired_pool_metrics: ReaderAffinityMetrics,
 }
 
 impl FleetCluster {
@@ -1215,6 +1228,7 @@ impl FleetCluster {
             servers,
             specs,
             active_pool: Arc::new(RwLock::new(pool)),
+            retired_pool_metrics: ReaderAffinityMetrics::default(),
         }
     }
 
@@ -1228,6 +1242,12 @@ impl FleetCluster {
 
     fn pool_snapshot(&self) -> Arc<ReaderPool> {
         Arc::clone(&self.active_pool.read())
+    }
+
+    fn combined_pool_metrics(&self) -> ReaderAffinityMetrics {
+        let mut total = self.retired_pool_metrics;
+        accumulate_pool_metrics(&mut total, self.pool_snapshot().metrics_snapshot());
+        total
     }
 
     async fn wait_inflight_zero(pool: &ReaderPool, idx: usize) {
@@ -1267,6 +1287,7 @@ impl FleetCluster {
         if let Some(old_srv) = self.servers[idx].take() {
             old_srv.shutdown().await.unwrap();
         }
+        accumulate_pool_metrics(&mut self.retired_pool_metrics, old_pool.metrics_snapshot());
         self.engines[idx] = Some(new_engine);
         self.servers[idx] = Some(new_srv);
         event_at
@@ -1297,10 +1318,12 @@ enum FleetFaultKind {
     ColdReplace {
         after_completed: usize,
         target_idx: usize,
+        target_ns_idx: usize,
     },
     FailReader {
         after_completed: usize,
         target_idx: usize,
+        target_ns_idx: usize,
     },
 }
 
@@ -1404,14 +1427,18 @@ async fn execute_fleet_scenario(
                     ok += 1;
                     lats.push(us);
                     if is_post_event {
+                        let ns_idx = seq[i];
                         let matches_recovery_target = match fault {
-                            FleetFaultKind::ColdReplace { target_idx, .. } => {
-                                reader_idx == target_idx
-                                    || affinity_cfg.mode == ReaderRoutingMode::RoundRobin
-                            }
-                            FleetFaultKind::FailReader { target_idx, .. } => {
-                                reader_idx != target_idx
-                            }
+                            FleetFaultKind::ColdReplace {
+                                target_idx,
+                                target_ns_idx,
+                                ..
+                            } => reader_idx == target_idx && ns_idx == target_ns_idx,
+                            FleetFaultKind::FailReader {
+                                target_idx,
+                                target_ns_idx,
+                                ..
+                            } => reader_idx != target_idx && ns_idx == target_ns_idx,
                             FleetFaultKind::None => false,
                         };
                         if matches_recovery_target {
@@ -1446,6 +1473,7 @@ async fn execute_fleet_scenario(
         FleetFaultKind::ColdReplace {
             after_completed,
             target_idx,
+            ..
         } => {
             while completed.load(Ordering::Acquire) < after_completed {
                 let notified = trigger_notify.notified();
@@ -1464,6 +1492,7 @@ async fn execute_fleet_scenario(
         FleetFaultKind::FailReader {
             after_completed,
             target_idx,
+            ..
         } => {
             while completed.load(Ordering::Acquire) < after_completed {
                 let notified = trigger_notify.notified();
@@ -1494,7 +1523,7 @@ async fn execute_fleet_scenario(
     let snap = store.telemetry().snapshot();
     let inventories = cluster.resident_inventories();
     let dup = compute_fleet_duplicate_aggregate(&inventories);
-    let pool_metrics = cluster.pool_snapshot().metrics_snapshot();
+    let pool_metrics = cluster.combined_pool_metrics();
 
     let per_reader_counts: Vec<usize> = total_counts
         .iter()
@@ -1522,7 +1551,7 @@ async fn execute_fleet_scenario(
         _ => {
             let rec = recovery_us.load(Ordering::Acquire);
             let ev = event_epoch_us.load(Ordering::Acquire);
-            Some(rec.saturating_sub(ev) as f64 / 1000.0)
+            (rec > 0).then(|| rec.saturating_sub(ev) as f64 / 1000.0)
         }
     };
     let remote_fetch_bytes_per_success = if ok == 0 {
@@ -1739,9 +1768,9 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         cache_bytes,
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
-            max_primary_inflight: 3,
+            max_primary_inflight: 2,
         },
-        12,
+        8,
         FleetFaultKind::None,
     )
     .await;
@@ -1800,12 +1829,20 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         FleetFaultKind::ColdReplace {
             after_completed: 40,
             target_idx: hot_primary_idx,
+            target_ns_idx: 0,
         },
     )
     .await;
     assert_eq!(cold_replace.ok, cold_seq.len());
     assert_eq!(cold_replace.errs, 0);
     assert!(cold_replace.recovery_ms.is_some());
+    assert_eq!(
+        cold_replace.pool_metrics.primary_hits
+            + cold_replace.pool_metrics.load_fallbacks
+            + cold_replace.pool_metrics.unhealthy_fallbacks,
+        cold_seq.len() as u64,
+        "combined pool metrics must retain pre- and post-replacement dispatches"
+    );
 
     // 4. Loss of preferred reader (unhealthy failover + shutdown).
     let fail_seq: Vec<usize> = (0..120)
@@ -1832,6 +1869,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         FleetFaultKind::FailReader {
             after_completed: 40,
             target_idx: hot_primary_idx,
+            target_ns_idx: 0,
         },
     )
     .await;
@@ -1982,6 +2020,7 @@ async fn soft_reader_affinity_fleet_profile() {
             FleetFaultKind::ColdReplace {
                 after_completed: 80,
                 target_idx: hot_primary_idx,
+                target_ns_idx: 0,
             },
         ),
         (
@@ -1992,6 +2031,7 @@ async fn soft_reader_affinity_fleet_profile() {
             FleetFaultKind::FailReader {
                 after_completed: 80,
                 target_idx: hot_primary_idx,
+                target_ns_idx: 0,
             },
         ),
     ];

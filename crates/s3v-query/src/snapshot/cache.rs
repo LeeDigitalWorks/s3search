@@ -147,49 +147,51 @@ fn finalize_fleet_duplication(
     }
 }
 
+fn dedup_entries<'a>(
+    entries: impl Iterator<Item = &'a ResidentCacheEntry>,
+) -> FleetTierDuplication {
+    let mut keys: BTreeMap<FleetDedupKey<'a>, (u64, u64, usize)> = BTreeMap::new();
+    for entry in entries {
+        let key = FleetDedupKey {
+            tenant: entry.tenant.as_str(),
+            object_key: entry.object_key.as_str(),
+            object_sha256: entry.object_sha256.as_str(),
+            byte_interval: entry.byte_interval,
+            representation: entry.representation,
+        };
+        let bytes = entry.bytes as u64;
+        keys.entry(key)
+            .and_modify(|(max_bytes, sum_bytes, count)| {
+                *max_bytes = (*max_bytes).max(bytes);
+                *sum_bytes = sum_bytes.saturating_add(bytes);
+                *count += 1;
+            })
+            .or_insert((bytes, bytes, 1));
+    }
+    let mut unique_bytes = 0u64;
+    let mut summed_bytes = 0u64;
+    let mut total_entries = 0usize;
+    for (max_b, sum_b, count) in keys.values() {
+        unique_bytes = unique_bytes.saturating_add(*max_b);
+        summed_bytes = summed_bytes.saturating_add(*sum_b);
+        total_entries += *count;
+    }
+    finalize_fleet_duplication(unique_bytes, summed_bytes, keys.len(), total_entries)
+}
+
 /// Compute per-tier fleet cache duplication from resident inventories of multiple readers.
 pub fn compute_fleet_duplicate_stats(
     readers: &[Vec<ResidentCacheEntry>],
 ) -> BTreeMap<&'static str, FleetTierDuplication> {
-    let mut by_tier: BTreeMap<&'static str, BTreeMap<FleetDedupKey<'_>, (u64, u64, usize)>> =
-        BTreeMap::new();
+    let mut by_tier: BTreeMap<&'static str, Vec<&ResidentCacheEntry>> = BTreeMap::new();
     for reader in readers {
         for entry in reader {
-            let tier_map = by_tier.entry(entry.tier).or_default();
-            let key = FleetDedupKey {
-                tenant: entry.tenant.as_str(),
-                object_key: entry.object_key.as_str(),
-                object_sha256: entry.object_sha256.as_str(),
-                byte_interval: entry.byte_interval,
-                representation: entry.representation,
-            };
-            let bytes = entry.bytes as u64;
-            tier_map
-                .entry(key)
-                .and_modify(|(max_bytes, sum_bytes, count)| {
-                    *max_bytes = (*max_bytes).max(bytes);
-                    *sum_bytes = sum_bytes.saturating_add(bytes);
-                    *count += 1;
-                })
-                .or_insert((bytes, bytes, 1));
+            by_tier.entry(entry.tier).or_default().push(entry);
         }
     }
     by_tier
         .into_iter()
-        .map(|(tier, keys)| {
-            let mut unique_bytes = 0u64;
-            let mut summed_bytes = 0u64;
-            let mut total_entries = 0usize;
-            for (max_b, sum_b, count) in keys.values() {
-                unique_bytes = unique_bytes.saturating_add(*max_b);
-                summed_bytes = summed_bytes.saturating_add(*sum_b);
-                total_entries += *count;
-            }
-            (
-                tier,
-                finalize_fleet_duplication(unique_bytes, summed_bytes, keys.len(), total_entries),
-            )
-        })
+        .map(|(tier, entries)| (tier, dedup_entries(entries.into_iter())))
         .collect()
 }
 
@@ -197,18 +199,33 @@ pub fn compute_fleet_duplicate_stats(
 pub fn compute_fleet_duplicate_aggregate(
     readers: &[Vec<ResidentCacheEntry>],
 ) -> FleetTierDuplication {
-    let per_tier = compute_fleet_duplicate_stats(readers);
-    let mut unique_bytes = 0u64;
-    let mut summed_bytes = 0u64;
-    let mut unique_entries = 0usize;
-    let mut total_entries = 0usize;
-    for stats in per_tier.values() {
-        unique_bytes = unique_bytes.saturating_add(stats.unique_resident_bytes);
-        summed_bytes = summed_bytes.saturating_add(stats.summed_resident_bytes);
-        unique_entries += stats.unique_entries;
-        total_entries += stats.total_entries;
+    dedup_entries(readers.iter().flat_map(|reader| reader.iter()))
+}
+
+fn replay_wal_digest(wal: &[s3v_proto::WalRef]) -> String {
+    let mut buf = Vec::new();
+    let push_len_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| {
+        dst.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        dst.extend_from_slice(bytes);
+    };
+    buf.extend_from_slice(&(wal.len() as u64).to_le_bytes());
+    for entry in wal {
+        match entry.slot {
+            Some(slot) => {
+                buf.push(1);
+                buf.extend_from_slice(&slot.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&entry.token.first_sequence.to_le_bytes());
+        buf.extend_from_slice(&entry.token.last_sequence.to_le_bytes());
+        push_len_bytes(&mut buf, entry.object.key.as_bytes());
+        push_len_bytes(&mut buf, entry.object.sha256.as_bytes());
+        buf.extend_from_slice(&entry.object.bytes.to_le_bytes());
+        push_len_bytes(&mut buf, entry.digest.as_bytes());
+        push_len_bytes(&mut buf, entry.request_id.as_bytes());
     }
-    finalize_fleet_duplication(unique_bytes, summed_bytes, unique_entries, total_entries)
+    s3v_format::layout::checksum(&buf)
 }
 
 fn push_object_entry(
@@ -705,12 +722,32 @@ impl SnapshotCache {
             "compact_candidates",
             "compact_candidates",
         );
-        collect_checkpoint_page_tier(
-            &mut out,
-            &self.compact_rerank_pages,
-            "compact_rerank_pages",
-            "compact_rerank_page",
-        );
+        self.compact_rerank_pages
+            .for_each_resident_entry(|key, page, bytes| {
+                push_object_entry(
+                    &mut out,
+                    "compact_rerank_pages",
+                    &key.checkpoint.index.tenant,
+                    &key.object,
+                    "compact_rerank_page",
+                    bytes,
+                );
+                page.for_each_derived_column(|field, col_bytes| {
+                    out.push(ResidentCacheEntry {
+                        tier: "compact_rerank_pages",
+                        tenant: key.checkpoint.index.tenant.clone(),
+                        object_key: format!(
+                            "{}#derived_col:{}",
+                            key.object.key,
+                            s3v_format::layout::checksum(field.as_bytes())
+                        ),
+                        object_sha256: key.object.sha256.clone(),
+                        byte_interval: (0, key.object.bytes),
+                        representation: "derived_filter_column",
+                        bytes: col_bytes,
+                    });
+                });
+            });
         collect_checkpoint_tier(
             &mut out,
             &self.centroid_directories,
@@ -725,10 +762,11 @@ impl SnapshotCache {
         );
         collect_checkpoint_page_tier(&mut out, &self.packed_pages, "packed_pages", "packed_page");
         self.packed_point_records.for_each_resident(|key, bytes| {
+            let key_digest = s3v_format::layout::checksum(key.key.as_bytes());
             out.push(ResidentCacheEntry {
                 tier: "packed_point_records",
                 tenant: key.checkpoint.index.tenant.clone(),
-                object_key: format!("{}#point:{}", key.object.key, key.key),
+                object_key: format!("{}#point:{key_digest}", key.object.key),
                 object_sha256: key.object.sha256.clone(),
                 byte_interval: (0, key.object.bytes),
                 representation: "point_record",
@@ -755,10 +793,11 @@ impl SnapshotCache {
                 });
             });
         self.filtered_pages.for_each_resident(|key, bytes| {
+            let filter_digest = s3v_format::layout::checksum(key.filter.as_bytes());
             out.push(ResidentCacheEntry {
                 tier: "filtered_pages",
                 tenant: key.index.tenant.clone(),
-                object_key: format!("{}#filter:{}", key.object.key, key.filter),
+                object_key: format!("{}#filter:{filter_digest}", key.object.key),
                 object_sha256: key.object.sha256.clone(),
                 byte_interval: (0, key.object.bytes),
                 representation: "filtered_page",
@@ -766,6 +805,9 @@ impl SnapshotCache {
             });
         });
         collect_wal_tier(&mut out, &self.wal, "wal", "wal_batch");
+        if let Some(live_wal) = &self.live_wal {
+            collect_wal_tier(&mut out, live_wal, "live_wal", "live_wal_directory");
+        }
         if let Some(summaries) = &self.wal_key_summaries {
             collect_wal_tier(&mut out, summaries, "wal_key_summaries", "wal_key_summary");
         }
@@ -783,15 +825,13 @@ impl SnapshotCache {
         );
         if let Some(replayed) = &self.replayed {
             replayed.for_each_resident(|key, bytes| {
+                let wal_digest = replay_wal_digest(&key.wal);
                 out.push(ResidentCacheEntry {
                     tier: "replayed",
                     tenant: key.checkpoint.index.tenant.clone(),
                     object_key: format!(
-                        "{}#replay:slot={}:cursor={}:wal={}",
-                        key.checkpoint.manifest.object.key,
-                        key.cut.terminal_slot,
-                        key.cursor,
-                        key.wal.len()
+                        "{}#replay:slot={}:cursor={}:wal_digest={wal_digest}",
+                        key.checkpoint.manifest.object.key, key.cut.terminal_slot, key.cursor,
                     ),
                     object_sha256: key.checkpoint.manifest.object.sha256.clone(),
                     byte_interval: (0, key.checkpoint.manifest.object.bytes),
@@ -3749,5 +3789,256 @@ mod slice2_cache_tests {
         assert_eq!(agg.summed_resident_bytes, 2700);
         assert!(agg.unique_resident_bytes <= agg.summed_resident_bytes);
         assert!(agg.duplicate_fraction > 0.0 && agg.duplicate_fraction < 1.0);
+    }
+
+    #[test]
+    fn fleet_duplicate_aggregate_dedups_across_different_tier_labels() {
+        let e1 = make_entry(
+            "compact_candidates",
+            "t1",
+            "obj/shared",
+            "sha-shared",
+            (0, 4096),
+            "shared_repr",
+            100,
+        );
+        let e2 = make_entry(
+            "compact_rerank_pages",
+            "t1",
+            "obj/shared",
+            "sha-shared",
+            (0, 4096),
+            "shared_repr",
+            100,
+        );
+        let agg = compute_fleet_duplicate_aggregate(&[vec![e1], vec![e2]]);
+        assert_eq!(agg.unique_resident_bytes, 100);
+        assert_eq!(agg.summed_resident_bytes, 200);
+        assert!((agg.duplicate_fraction - 0.5).abs() < 1e-12);
+        assert_eq!(agg.unique_entries, 1);
+        assert_eq!(agg.total_entries, 2);
+    }
+
+    #[test]
+    fn resident_inventory_reconciles_derived_columns_and_live_wal() {
+        let mut cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.enable_verified_wal_decode_reuse();
+
+        let id = IndexId {
+            tenant: "t-inv".into(),
+            index: "idx-inv".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let ckpt = CheckpointKey::new(
+            id.clone(),
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "manifest-inv".into(),
+                    sha256: "m".repeat(64),
+                    bytes: 256,
+                },
+            },
+        );
+        let docs: Vec<VersionedDocument> = (0..32_u64)
+            .map(|i| VersionedDocument {
+                sequence: i + 1,
+                document: Document {
+                    key: format!("doc-{i}"),
+                    vector: vec![i as f32, 1.0],
+                    metadata: BTreeMap::from([(
+                        "tier".to_owned(),
+                        serde_json::json!(if i % 2 == 0 { "gold" } else { "silver" }),
+                    )]),
+                    text: None,
+                },
+            })
+            .collect();
+        let mut rpage =
+            super::super::CachedRerankPage::from_validated_sorted_vec(docs, Metric::Euclidean);
+        let base_charge = rpage.resident_bytes_estimate();
+        rpage.attach_derived_pool(
+            Arc::clone(&cache.byte_pool),
+            Some(Arc::clone(&cache.derived_filter_bytes)),
+        );
+        let cached_page = cache.compact_rerank_pages.remember(
+            CheckpointPageKey {
+                checkpoint: ckpt,
+                object: ObjectRef {
+                    key: "rerank-page-0".into(),
+                    sha256: "r".repeat(64),
+                    bytes: 4096,
+                },
+            },
+            rpage,
+            base_charge,
+        );
+        let filter = s3v_filter::Filter::Eq {
+            field: "tier".into(),
+            value: serde_json::json!("gold"),
+        };
+        assert!(
+            cached_page
+                .matches_filter_at_with_derived(0, &filter, true)
+                .unwrap()
+        );
+        let derived_bytes = cached_page.derived_reserved_bytes();
+        assert!(derived_bytes > 0);
+
+        let wal_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let wal_key = WalKey {
+            index: id.clone(),
+            schema,
+            reference: WalRef {
+                request_id: "req-live-1".into(),
+                digest: "d".repeat(64),
+                object: ObjectRef {
+                    key: "v1/tenants/t-inv/indexes/idx-inv/slots/11".into(),
+                    sha256: "w".repeat(64),
+                    bytes: 128,
+                },
+                slot: Some(11),
+                token: CommitToken {
+                    first_sequence: 11,
+                    last_sequence: 11,
+                },
+            },
+        };
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id,
+            schema_version: FORMAT_VERSION,
+            request_id: "req-live-1".into(),
+            mutations: vec![Mutation::Delete {
+                key: "doc-0".into(),
+            }],
+        };
+        let retained = cache.wal.remember(
+            wal_key.clone(),
+            wal_budget.retain(batch, 128).unwrap(),
+            1024,
+        );
+        cache
+            .live_wal
+            .as_ref()
+            .unwrap()
+            .observe(&wal_key, &retained);
+
+        let inv = cache.resident_inventory();
+        let inv_sum: usize = inv.iter().map(|e| e.bytes).sum();
+        assert_eq!(cache.stats().total_bytes, inv_sum);
+        assert!(
+            inv.iter()
+                .any(|e| e.tier == "live_wal" && e.representation == "live_wal_directory"),
+            "live_wal directory entry missing from resident_inventory: {inv:?}"
+        );
+        assert!(
+            inv.iter().any(|e| {
+                e.tier == "compact_rerank_pages"
+                    && e.representation == "derived_filter_column"
+                    && e.bytes == derived_bytes
+            }),
+            "derived_filter_column entry missing from resident_inventory: {inv:?}"
+        );
+    }
+
+    #[test]
+    fn resident_inventory_hashes_point_keys_and_filters() {
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        let id = IndexId {
+            tenant: "t-sec".into(),
+            index: "idx-sec".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let ckpt = CheckpointKey::new(
+            id.clone(),
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 5,
+                object: ObjectRef {
+                    key: "manifest-sec".into(),
+                    sha256: "m".repeat(64),
+                    bytes: 128,
+                },
+            },
+        );
+        let raw_point_key = "secret-doc-key-98765";
+        cache.packed_point_records.remember(
+            CheckpointPointKey {
+                checkpoint: ckpt,
+                object: ObjectRef {
+                    key: "packed-page-sec".into(),
+                    sha256: "p".repeat(64),
+                    bytes: 512,
+                },
+                key: Arc::from(raw_point_key),
+            },
+            None,
+            256,
+        );
+        let raw_filter = r#"{"Eq":{"field":"secret_tag","value":"vip-platinum-42"}}"#;
+        cache.filtered_pages.remember(
+            FilteredPageKey {
+                index: id,
+                object: ObjectRef {
+                    key: "filtered-page-sec".into(),
+                    sha256: "f".repeat(64),
+                    bytes: 1024,
+                },
+                schema,
+                watermark: 5,
+                first: "a".into(),
+                last: "z".into(),
+                bytes: 1024,
+                summary: None,
+                filter: Arc::from(raw_filter),
+            },
+            FilteredPage {
+                records: Arc::new(BTreeMap::new()),
+                sequences: Vec::new(),
+            },
+            512,
+        );
+
+        let inv = cache.resident_inventory();
+        assert_eq!(inv.len(), 2);
+        for entry in &inv {
+            let dbg = format!("{entry:?}");
+            assert!(!dbg.contains(raw_point_key), "leaked raw point key: {dbg}");
+            assert!(!dbg.contains("secret_tag"), "leaked filter field: {dbg}");
+            assert!(
+                !dbg.contains("vip-platinum-42"),
+                "leaked filter value: {dbg}"
+            );
+        }
+        assert!(
+            inv.iter()
+                .any(|e| e.tier == "packed_point_records" && e.object_key.contains("#point:"))
+        );
+        assert!(
+            inv.iter()
+                .any(|e| e.tier == "filtered_pages" && e.object_key.contains("#filter:"))
+        );
     }
 }

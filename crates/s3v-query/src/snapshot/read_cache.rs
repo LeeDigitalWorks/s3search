@@ -2535,6 +2535,20 @@ impl CachedRerankPage {
             .map(|(_, entry)| matches!(entry, DerivedColumnEntry::FallbackJson))
     }
 
+    pub(super) fn for_each_derived_column<F: FnMut(&str, usize)>(&self, mut f: F) {
+        let Some(cache) = self.derived_columns.get() else {
+            return;
+        };
+        let guard = cache.slots.read();
+        for (field, entry) in guard.iter() {
+            if let DerivedColumnEntry::Column(col) = entry
+                && col.reserved_bytes > 0
+            {
+                f(field.as_ref(), col.reserved_bytes);
+            }
+        }
+    }
+
     fn build_derived_column(&self, field: &str) -> crate::Result<BuiltDerivedColumn> {
         let len = self.len;
         let mut tags = vec![DerivedCellTag::Missing; len];
@@ -3356,6 +3370,30 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             let stripe = stripe_lock.read();
             for slot in stripe.entries.slots.iter().flatten() {
                 f(slot.entry.key.as_ref(), slot.entry.charge);
+            }
+        }
+    }
+
+    pub(super) fn for_each_resident_entry<F: FnMut(&K, &V, usize)>(&self, mut f: F) {
+        for stripe_lock in self.stripes.iter() {
+            let entries: Vec<(Arc<K>, Arc<V>, usize)> = {
+                let stripe = stripe_lock.read();
+                stripe
+                    .entries
+                    .slots
+                    .iter()
+                    .flatten()
+                    .map(|slot| {
+                        (
+                            Arc::clone(&slot.entry.key),
+                            Arc::clone(&slot.entry.value),
+                            slot.entry.charge,
+                        )
+                    })
+                    .collect()
+            };
+            for (key, value, charge) in entries {
+                f(key.as_ref(), value.as_ref(), charge);
             }
         }
     }
