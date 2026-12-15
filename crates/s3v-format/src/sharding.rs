@@ -990,13 +990,24 @@ pub const RABITQ_1BIT_CODE_HEADER_BYTES: usize = 2 * size_of::<f32>();
 /// (`version: u8` + `bits: u8` + `reserved: u16` + `norm: f32` + `dot_scale: f32`).
 pub const EXRABITQ_CODE_HEADER_BYTES: usize = 12;
 
+fn validate_supported_dimension(dimension: usize) -> Result<(), String> {
+    if dimension == 0 || dimension > crate::MAX_DIMENSION {
+        return Err(format!(
+            "dimension must be 1..={} (got {dimension})",
+            crate::MAX_DIMENSION
+        ));
+    }
+    Ok(())
+}
+
 /// Returns the exact serialized compact residual code byte length per vector used by
 /// `s3v-index` (`dim.next_power_of_two()` padded bit-planes plus the 8-byte 1-bit RaBitQ
 /// header or 12-byte 2/4-bit ExRaBitQ header).
+///
+/// Supported dimensions follow `s3v-index::rabitq::padded_dimension` (`1..=MAX_DIMENSION`,
+/// see [`crate::MAX_DIMENSION`]).
 pub fn compact_vector_code_bytes(dimension: usize, code_bits: u8) -> Result<usize, String> {
-    if dimension == 0 {
-        return Err("dimension must be >= 1".into());
-    }
+    validate_supported_dimension(dimension)?;
     let header_bytes = match code_bits {
         1 => RABITQ_1BIT_CODE_HEADER_BYTES,
         2 | 4 => EXRABITQ_CODE_HEADER_BYTES,
@@ -1016,7 +1027,9 @@ pub fn compact_vector_code_bytes(dimension: usize, code_bits: u8) -> Result<usiz
 
 /// Estimates per-shard and total corpus sizes alongside OSS shard and tenant catalog limits.
 ///
-/// Compact candidate code footprints use the exact serialized per-vector code size from
+/// Supported dimensions are `1..=MAX_DIMENSION` (see [`crate::MAX_DIMENSION`], matching
+/// [`compact_vector_code_bytes`] and `s3v-index::rabitq::padded_dimension`). Compact candidate
+/// code footprints use the exact serialized per-vector code size from
 /// [`compact_vector_code_bytes`] (`dimension.next_power_of_two()` padded bit-planes plus the
 /// 8-byte 1-bit RaBitQ header or 12-byte 2/4-bit ExRaBitQ header, excluding page-level framing
 /// and key/identity overhead). Full-precision rerank footprints include
@@ -1025,9 +1038,7 @@ pub fn estimate_scale_layout(spec: &ScaleLayoutSpec) -> Result<ScaleLayoutEstima
     if spec.total_vectors == 0 {
         return Err("total_vectors must be >= 1".into());
     }
-    if spec.dimension == 0 {
-        return Err("dimension must be >= 1".into());
-    }
+    validate_supported_dimension(spec.dimension)?;
     if spec.shard_count == 0 {
         return Err("shard_count must be >= 1".into());
     }
@@ -2129,5 +2140,75 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn compact_vector_code_bytes_and_scale_estimator_enforce_max_dimension_across_bit_widths() {
+        let max_dim = crate::MAX_DIMENSION;
+        let over_dim = crate::MAX_DIMENSION + 1;
+        let expected_range = format!("1..={max_dim}");
+
+        for (code_bits, expected_bytes_per_vector) in
+            [(1u8, 520usize), (2u8, 1036usize), (4u8, 2060usize)]
+        {
+            assert_eq!(
+                compact_vector_code_bytes(max_dim, code_bits).unwrap(),
+                expected_bytes_per_vector,
+                "compact_vector_code_bytes should accept MAX_DIMENSION for {code_bits}-bit"
+            );
+
+            let err_zero = compact_vector_code_bytes(0, code_bits).unwrap_err();
+            assert!(
+                err_zero.contains(&expected_range),
+                "expected {expected_range} in zero-dim error for {code_bits}-bit, got: {err_zero}"
+            );
+
+            let err_over = compact_vector_code_bytes(over_dim, code_bits).unwrap_err();
+            assert!(
+                err_over.contains(&expected_range),
+                "expected {expected_range} in over-max error for {code_bits}-bit, got: {err_over}"
+            );
+
+            let total_vectors = 1_000_u64;
+            let base = ScaleLayoutSpec {
+                total_vectors,
+                dimension: max_dim,
+                shard_count: 1,
+                reader_ram_bytes: 0,
+                rerank_precision_bytes: 2,
+                rabitq_bits: usize::from(code_bits),
+                average_metadata_bytes_per_vector: 0,
+            };
+            let est_max = estimate_scale_layout(&base).unwrap();
+            assert_eq!(est_max.padded_dimension, max_dim);
+            assert_eq!(
+                est_max.compact_code_bytes_per_shard,
+                total_vectors * expected_bytes_per_vector as u64
+            );
+            assert_eq!(
+                est_max.rerank_bytes_per_shard,
+                total_vectors * (max_dim as u64 * 2)
+            );
+
+            let est_err_zero = estimate_scale_layout(&ScaleLayoutSpec {
+                dimension: 0,
+                ..base
+            })
+            .unwrap_err();
+            assert!(
+                est_err_zero.contains(&expected_range),
+                "expected {expected_range} in scale estimator zero-dim error for {code_bits}-bit, got: {est_err_zero}"
+            );
+
+            let est_err_over = estimate_scale_layout(&ScaleLayoutSpec {
+                dimension: over_dim,
+                ..base
+            })
+            .unwrap_err();
+            assert!(
+                est_err_over.contains(&expected_range),
+                "expected {expected_range} in scale estimator over-max error for {code_bits}-bit, got: {est_err_over}"
+            );
+        }
     }
 }
