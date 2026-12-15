@@ -39,6 +39,7 @@ use object_store::{
     path::Path,
 };
 use s3search::{
+    Error,
     api::{
         Api, NativeApi,
         native::{DEFAULT_INDEX_NAME, NamespaceRef, NativeGetRequest},
@@ -52,8 +53,8 @@ use s3search::{
         global_read_tree::GLOBAL_READ_TREE_FORMAT_VERSION,
     },
     crypto::{
-        CHUNK_BYTES, EnvelopeCodec, KeyContext, PhysicalReadPolicy, PhysicalReadStrategy,
-        VerifiedRangeTarget, inspect_envelope,
+        CHUNK_BYTES, EnvelopeCodec, KeyContext, LocalKeyManager, PhysicalReadCostModel,
+        PhysicalReadPolicy, PhysicalReadStrategy, SecretKey, VerifiedRangeTarget, inspect_envelope,
     },
     engine::{Engine, EngineLimits, FilteredQueryRoute, Principal, ReadConsistency},
     metadata::object::ObjectMetadata,
@@ -2590,13 +2591,26 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
     );
 }
 
-struct DerivedColumnsResetGuard(bool);
+struct DerivedColumnsResetGuard {
+    derived: bool,
+    prescore: bool,
+}
 
 type AdaptivePredicate = Box<dyn Fn(usize, &str, usize, bool) -> bool>;
 
+impl DerivedColumnsResetGuard {
+    fn capture() -> Self {
+        Self {
+            derived: SnapshotCache::default_derived_filter_columns(),
+            prescore: SnapshotCache::default_prescore_filter_masks(),
+        }
+    }
+}
+
 impl Drop for DerivedColumnsResetGuard {
     fn drop(&mut self) {
-        SnapshotCache::set_default_derived_filter_columns(self.0);
+        SnapshotCache::set_default_derived_filter_columns(self.derived);
+        SnapshotCache::set_default_prescore_filter_masks(self.prescore);
     }
 }
 
@@ -2924,13 +2938,14 @@ async fn seed_adaptive_e2e_corpus(
     )
 }
 
-/// Paired Path A (slab JSON `matches_filter_at`) vs Path B (lazy derived columns) comparison
-/// on identical `CachedRerankPage` sets and E2E warm HTTP/1.1 query latency/QPS.
+/// Paired Path A (slab JSON `matches_filter_at`) vs Path B (lazy derived columns) vs
+/// Path C (pre-scoring cached eligible row masks) comparison on identical `CachedRerankPage`
+/// sets and E2E warm HTTP/1.1 query latency/QPS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "Paired Path A vs Path B metadata encoding microbenchmark and E2E query comparison"]
+#[ignore = "Paired Path A vs Path B vs Path C metadata encoding microbenchmark and E2E query comparison"]
 async fn e2e_adaptive_metadata_comparison() {
     let t_total = Instant::now();
-    let _reset_guard = DerivedColumnsResetGuard(SnapshotCache::default_derived_filter_columns());
+    let _reset_guard = DerivedColumnsResetGuard::capture();
 
     // Part 1: Controlled CachedRerankPage microbenchmark across filter types & row budgets.
     let pages = build_adaptive_bench_pages(16, 256, 128);
@@ -3010,24 +3025,28 @@ async fn e2e_adaptive_metadata_comparison() {
     ];
 
     println!(
-        "\n=== Part 1: CachedRerankPage Path A (Slab JSON) vs Path B (Lazy Derived Columns) (16 pages x 256 docs) ==="
+        "\n=== Part 1: CachedRerankPage Path A (Slab JSON) vs Path B (Derived) vs Path C (Mask) (16 pages x 256 docs) ==="
     );
     println!(
-        "{:<26} | {:<11} | {:>5} | {:>8} | {:>8} | {:>12} | {:>8} | {:>8} | {:>7} | {:>7} | {:>6} | {:>9}",
+        "{:<26} | {:<11} | {:>5} | {:>8} | {:>8} | {:>8} | {:>12} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>9}",
         "Filter",
         "Rows/pg",
         "Match",
         "ColdA us",
         "ColdB us",
+        "ColdC us",
         "Retained",
         "WarmA/pg",
         "WarmB/pg",
+        "WarmC/pg",
         "ns/rowA",
         "ns/rowB",
-        "Spdup",
+        "ns/rowC",
+        "B/A",
+        "C/A",
         "BreakEven"
     );
-    println!("{}", "-".repeat(137));
+    println!("{}", "-".repeat(174));
 
     for (row_label, cand_opt) in [("full(256)", None), ("cand(16)", Some(16usize))] {
         for (name, filter, probe_field) in &page_cases {
@@ -3044,13 +3063,17 @@ async fn e2e_adaptive_metadata_comparison() {
             let matches = report["matches"].as_u64().unwrap();
             let cold_a = report["cold_path_a_us"].as_f64().unwrap();
             let cold_b = report["cold_build_us"].as_f64().unwrap();
+            let cold_c = report["cold_path_c_us"].as_f64().unwrap();
             let retained_b = report["retained_bytes"].as_u64().unwrap();
             let retained_pct = report["retained_pct_of_pages"].as_f64().unwrap();
             let warm_a_pg = report["warm_path_a_us_per_page"].as_f64().unwrap();
             let warm_b_pg = report["warm_path_b_us_per_page"].as_f64().unwrap();
+            let warm_c_pg = report["warm_path_c_us_per_page"].as_f64().unwrap();
             let ns_a = report["warm_path_a_ns_per_row"].as_f64().unwrap();
             let ns_b = report["warm_path_b_ns_per_row"].as_f64().unwrap();
+            let ns_c = report["warm_path_c_ns_per_row"].as_f64().unwrap();
             let speedup = report["speedup"].as_f64().unwrap();
+            let speedup_c = report["speedup_c_vs_a"].as_f64().unwrap();
             let be_str = match report["break_even_reads_per_page"].as_f64() {
                 Some(v) => format!("{v:>6.2} rd"),
                 None => " fallback".to_owned(),
@@ -3061,18 +3084,22 @@ async fn e2e_adaptive_metadata_comparison() {
                 format!("{:.1}K({:.1}%)", retained_b as f64 / 1024.0, retained_pct)
             };
             println!(
-                "{:<26} | {:<11} | {:>5} | {:>8.1} | {:>8.1} | {:>12} | {:>6.2}us | {:>6.2}us | {:>7.1} | {:>7.1} | {:>5.1}x | {:>9}",
+                "{:<26} | {:<11} | {:>5} | {:>8.1} | {:>8.1} | {:>8.1} | {:>12} | {:>6.2}us | {:>6.2}us | {:>6.2}us | {:>7.1} | {:>7.1} | {:>7.1} | {:>5.1}x | {:>5.1}x | {:>9}",
                 name,
                 row_label,
                 matches,
                 cold_a,
                 cold_b,
+                cold_c,
                 ret_str,
                 warm_a_pg,
                 warm_b_pg,
+                warm_c_pg,
                 ns_a,
                 ns_b,
+                ns_c,
                 speedup,
+                speedup_c,
                 be_str,
             );
         }
@@ -3104,6 +3131,7 @@ async fn e2e_adaptive_metadata_comparison() {
     };
     // Warm directories + promote all CachedRerankPages via 2-hit admission under Path A.
     SnapshotCache::set_default_derived_filter_columns(false);
+    SnapshotCache::set_default_prescore_filter_masks(false);
     let warm_unfiltered: Vec<QueryCase> = work_sets[0]
         .2
         .iter()
@@ -3134,41 +3162,54 @@ async fn e2e_adaptive_metadata_comparison() {
     cluster.telemetry.reset();
 
     println!(
-        "\n=== Part 2: E2E Paired Alternating Rounds (32 shards, 128d ExRaBitQ4+F16, warm CachedRerankPages, 0-RTT store) ==="
+        "\n=== Part 2: E2E Paired Alternating Rounds (Path A vs Path B vs Path C, 32 shards, 128d ExRaBitQ4+F16, warm CachedRerankPages, 0-RTT store) ==="
     );
     println!(
-        "{:<28} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {:>9}",
+        "{:<28} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9}",
         "Workload",
         "A p50(ms)",
         "B p50(ms)",
+        "C p50(ms)",
         "A QPS",
         "B QPS",
-        "QPS d%",
-        "A rec@10",
-        "B rec@10",
+        "C QPS",
+        "B/A d%",
+        "C/A d%",
+        "C/B d%",
+        "AB rec10",
+        "C rec10",
         "rerankGET"
     );
-    println!("{}", "-".repeat(120));
+    println!("{}", "-".repeat(156));
 
     let paired_rounds = 3usize;
     let reqs_per_round = 64usize;
     for (label, filter, queries) in &work_sets {
         let mut a_p50s = Vec::with_capacity(paired_rounds);
         let mut b_p50s = Vec::with_capacity(paired_rounds);
+        let mut c_p50s = Vec::with_capacity(paired_rounds);
         let mut a_qps = Vec::with_capacity(paired_rounds);
         let mut b_qps = Vec::with_capacity(paired_rounds);
+        let mut c_qps = Vec::with_capacity(paired_rounds);
         let mut a_rec = 0.0_f64;
         let mut b_rec = 0.0_f64;
+        let mut c_rec = 0.0_f64;
         let mut rerank_gets = 0u64;
 
         for round in 0..paired_rounds {
-            let order = if round % 2 == 0 {
-                [false, true]
-            } else {
-                [true, false]
+            let order = match round % 3 {
+                0 => [0usize, 1, 2],
+                1 => [1usize, 2, 0],
+                _ => [2usize, 0, 1],
             };
-            for use_b in order {
-                SnapshotCache::set_default_derived_filter_columns(use_b);
+            for path_idx in order {
+                let (use_derived, use_prescore) = match path_idx {
+                    0 => (false, false),
+                    1 => (true, false),
+                    _ => (true, true),
+                };
+                SnapshotCache::set_default_derived_filter_columns(use_derived);
+                SnapshotCache::set_default_prescore_filter_masks(use_prescore);
                 let (res, _) = run_http1_bench_queries(
                     &cluster,
                     queries,
@@ -3181,38 +3222,59 @@ async fn e2e_adaptive_metadata_comparison() {
                 .await;
                 assert_eq!(res.ok_count, reqs_per_round);
                 rerank_gets += res.telemetry.rerank_get_calls;
-                if use_b {
-                    b_p50s.push(res.latency.p50_ms);
-                    b_qps.push(res.qps);
-                    b_rec += res.mean_recall_at_10;
-                } else {
-                    a_p50s.push(res.latency.p50_ms);
-                    a_qps.push(res.qps);
-                    a_rec += res.mean_recall_at_10;
+                match path_idx {
+                    0 => {
+                        a_p50s.push(res.latency.p50_ms);
+                        a_qps.push(res.qps);
+                        a_rec += res.mean_recall_at_10;
+                    }
+                    1 => {
+                        b_p50s.push(res.latency.p50_ms);
+                        b_qps.push(res.qps);
+                        b_rec += res.mean_recall_at_10;
+                    }
+                    _ => {
+                        c_p50s.push(res.latency.p50_ms);
+                        c_qps.push(res.qps);
+                        c_rec += res.mean_recall_at_10;
+                    }
                 }
             }
         }
         let mean_a_p50 = a_p50s.iter().sum::<f64>() / paired_rounds as f64;
         let mean_b_p50 = b_p50s.iter().sum::<f64>() / paired_rounds as f64;
+        let mean_c_p50 = c_p50s.iter().sum::<f64>() / paired_rounds as f64;
         let mean_a_qps = a_qps.iter().sum::<f64>() / paired_rounds as f64;
         let mean_b_qps = b_qps.iter().sum::<f64>() / paired_rounds as f64;
+        let mean_c_qps = c_qps.iter().sum::<f64>() / paired_rounds as f64;
         let mean_a_rec = a_rec / paired_rounds as f64;
         let mean_b_rec = b_rec / paired_rounds as f64;
+        let mean_c_rec = c_rec / paired_rounds as f64;
         assert!(
             (mean_a_rec - mean_b_rec).abs() < 1e-6,
             "{label}: E2E recall parity mismatch A={mean_a_rec} B={mean_b_rec}"
         );
-        let qps_delta_pct = ((mean_b_qps - mean_a_qps) / mean_a_qps.max(1e-9)) * 100.0;
+        assert!(
+            mean_c_rec + 1e-6 >= mean_a_rec,
+            "{label}: E2E Path C recall regressed below Path A: A={mean_a_rec} C={mean_c_rec}"
+        );
+        let b_vs_a_pct = ((mean_b_qps - mean_a_qps) / mean_a_qps.max(1e-9)) * 100.0;
+        let c_vs_a_pct = ((mean_c_qps - mean_a_qps) / mean_a_qps.max(1e-9)) * 100.0;
+        let c_vs_b_pct = ((mean_c_qps - mean_b_qps) / mean_b_qps.max(1e-9)) * 100.0;
         println!(
-            "{:<28} | {:>9.3} | {:>9.3} | {:>9.1} | {:>9.1} | {:>+7.1}% | {:>8.3} | {:>8.3} | {:>9}",
+            "{:<28} | {:>9.3} | {:>9.3} | {:>9.3} | {:>8.1} | {:>8.1} | {:>8.1} | {:>+7.1}% | {:>+7.1}% | {:>+7.1}% | {:>8.3} | {:>8.3} | {:>9}",
             label,
             mean_a_p50,
             mean_b_p50,
+            mean_c_p50,
             mean_a_qps,
             mean_b_qps,
-            qps_delta_pct,
-            mean_a_rec,
+            mean_c_qps,
+            b_vs_a_pct,
+            c_vs_a_pct,
+            c_vs_b_pct,
             mean_b_rec,
+            mean_c_rec,
             rerank_gets,
         );
     }
@@ -3905,10 +3967,353 @@ async fn e2e_planner_and_physical_read_replay() {
         }
     }
 
+    verify_adaptive_physical_read_fallbacks(CalibratedSpacesConfig::spaces_realistic(
+        1, None, None,
+    ))
+    .await;
+
     println!(
         "\ne2e_planner_and_physical_read_replay completed in {:.2}s",
         t_total.elapsed().as_secs_f64()
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FaultyRangeMode {
+    TruncateRangeSlice,
+    DropLastRangeSlice,
+    TruncateHeaderGet,
+}
+
+#[derive(Debug)]
+struct FaultyRangeStore {
+    inner: Arc<InMemory>,
+    mode: FaultyRangeMode,
+}
+
+impl fmt::Display for FaultyRangeStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FaultyRangeStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FaultyRangeStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let res = self.inner.get_opts(location, options).await?;
+        if matches!(self.mode, FaultyRangeMode::TruncateHeaderGet) {
+            let meta = res.meta.clone();
+            let attributes = res.attributes.clone();
+            let mut bytes = res.bytes().await?.to_vec();
+            bytes.truncate(bytes.len().min(8));
+            let truncated = Bytes::from(bytes);
+            return Ok(GetResult {
+                range: 0..(truncated.len() as u64),
+                payload: object_store::GetResultPayload::Stream(Box::pin(futures::stream::once(
+                    async move { Ok(truncated) },
+                ))),
+                meta,
+                attributes,
+                extensions: Default::default(),
+            });
+        }
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        let mut slices = self.inner.get_ranges(location, ranges).await?;
+        match self.mode {
+            FaultyRangeMode::TruncateRangeSlice => {
+                if let Some(first) = slices.first_mut()
+                    && !first.is_empty()
+                {
+                    *first = first.slice(..first.len() - 1);
+                }
+            }
+            FaultyRangeMode::DropLastRangeSlice => {
+                slices.pop();
+            }
+            FaultyRangeMode::TruncateHeaderGet => {}
+        }
+        Ok(slices)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+async fn verify_adaptive_physical_read_fallbacks(store_cfg: CalibratedSpacesConfig) {
+    let keys = Arc::new(
+        LocalKeyManager::new(
+            TENANT.into(),
+            "e2e-adaptive-fallback-kek-v1".into(),
+            SecretKey::new([0x42; 32]),
+        )
+        .unwrap(),
+    );
+    let make_codec = |cost_model: PhysicalReadCostModel| {
+        EnvelopeCodec::with_cpu_budget(keys.clone(), Arc::new(Semaphore::new(64)))
+            .with_physical_read_cost_model(cost_model)
+    };
+    let object_key = format!(
+        "v1/tenants/{TENANT}/indexes/fallback-idx/wal/55555555-5555-4555-8555-555555555555"
+    );
+    let scoped = encryption_context(&object_key).unwrap();
+    let key_ctx = KeyContext {
+        index: scoped.index.clone(),
+        object_key: scoped.object_key.clone(),
+    };
+    let payload_len = CHUNK_BYTES * 11 + 2048;
+    let mut payload = vec![0u8; payload_len];
+    let mut rng = XorShift64(0x2026_0915);
+    for chunk in payload.chunks_mut(8) {
+        let v = rng.next_u64().to_le_bytes();
+        let take = chunk.len();
+        chunk.copy_from_slice(&v[..take]);
+    }
+    let default_codec = make_codec(PhysicalReadCostModel::default());
+    let encoded = default_codec.encrypt(&key_ctx, &payload).await.unwrap();
+    let encoded_len = encoded.len() as u64;
+    let info = inspect_envelope(&encoded).unwrap();
+    assert_eq!(info.chunks.len(), 12);
+    let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+    let target = VerifiedRangeTarget {
+        expected_bytes: encoded_len,
+        expected_header_sha256: Some(header_sha256),
+    };
+
+    let spaces_store = CalibratedSpacesStore::new(store_cfg);
+    let obj_path = Path::from(object_key.as_str());
+    spaces_store
+        .put(&obj_path, PutPayload::from_bytes(encoded.clone()))
+        .await
+        .unwrap();
+    let telemetry = spaces_store.telemetry();
+
+    let chunk_slice = |idx: usize| -> Range<usize> {
+        let start = idx * CHUNK_BYTES + 32;
+        start..(start + 256)
+    };
+    let sparse_ranges = vec![chunk_slice(1), chunk_slice(8)];
+    let medium_ranges = vec![
+        chunk_slice(1),
+        chunk_slice(2),
+        chunk_slice(6),
+        chunk_slice(7),
+    ];
+    let dense_ranges: Vec<Range<usize>> = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+        .into_iter()
+        .map(chunk_slice)
+        .collect();
+
+    // 1. Default Adaptive promotes dense_ranges to FullObject (1 segment).
+    let _ = default_codec
+        .open_plaintext_ranges_verified(
+            &scoped,
+            &spaces_store,
+            &obj_path,
+            &target,
+            &sparse_ranges[..1],
+        )
+        .await
+        .unwrap();
+    telemetry.reset();
+    let full_got = default_codec
+        .open_plaintext_ranges_verified(&scoped, &spaces_store, &obj_path, &target, &dense_ranges)
+        .await
+        .unwrap();
+    for (slice, r) in full_got.iter().zip(&dense_ranges) {
+        assert_eq!(slice.as_ref(), &payload[r.clone()]);
+    }
+    let full_snap = telemetry.snapshot();
+    assert_eq!(full_snap.get_calls, 0);
+    assert_eq!(full_snap.get_ranges_calls, 1);
+    assert_eq!(full_snap.get_ranges_segments, 1);
+
+    // 2. Full-object admission budget exceeded falls back from FullObject (1 segment) to MergedSpans (2 segments).
+    let budget_codec = make_codec(PhysicalReadCostModel {
+        max_full_object_read_bytes: encoded_len - 1,
+        ..PhysicalReadCostModel::default()
+    });
+    let _ = budget_codec
+        .open_plaintext_ranges_verified(
+            &scoped,
+            &spaces_store,
+            &obj_path,
+            &target,
+            &sparse_ranges[..1],
+        )
+        .await
+        .unwrap();
+    telemetry.reset();
+    let budget_got = budget_codec
+        .open_plaintext_ranges_verified(&scoped, &spaces_store, &obj_path, &target, &dense_ranges)
+        .await
+        .unwrap();
+    for (slice, r) in budget_got.iter().zip(&dense_ranges) {
+        assert_eq!(slice.as_ref(), &payload[r.clone()]);
+    }
+    let budget_snap = telemetry.snapshot();
+    assert_eq!(budget_snap.get_calls, 0);
+    assert_eq!(budget_snap.get_ranges_calls, 1);
+    assert_eq!(
+        budget_snap.get_ranges_segments, 2,
+        "full-object budget exceeded should fall back to MergedSpans"
+    );
+    assert!(
+        budget_snap.bytes_read < full_snap.bytes_read,
+        "MergedSpans fallback ({}) should skip gap chunk vs FullObject ({})",
+        budget_snap.bytes_read,
+        full_snap.bytes_read
+    );
+
+    // 3. Single-chunk span budget falls back from MergedSpans (2 spans) to Ranges (4 segments).
+    let single_chunk_codec = make_codec(PhysicalReadCostModel {
+        max_coalesced_span_bytes: CHUNK_BYTES as u64,
+        ..PhysicalReadCostModel::default()
+    });
+    let _ = single_chunk_codec
+        .open_plaintext_ranges_verified(
+            &scoped,
+            &spaces_store,
+            &obj_path,
+            &target,
+            &sparse_ranges[..1],
+        )
+        .await
+        .unwrap();
+    telemetry.reset();
+    let single_got = single_chunk_codec
+        .open_plaintext_ranges_verified(&scoped, &spaces_store, &obj_path, &target, &medium_ranges)
+        .await
+        .unwrap();
+    for (slice, r) in single_got.iter().zip(&medium_ranges) {
+        assert_eq!(slice.as_ref(), &payload[r.clone()]);
+    }
+    let single_snap = telemetry.snapshot();
+    assert_eq!(single_snap.get_calls, 0);
+    assert_eq!(single_snap.get_ranges_calls, 1);
+    assert_eq!(
+        single_snap.get_ranges_segments, 4,
+        "single-chunk span budget should fall back to Ranges"
+    );
+
+    // 4. Truncated response and missing-slice response fail closed under PhysicalReadPolicy::Adaptive.
+    for (mode, expected_msg) in [
+        (
+            FaultyRangeMode::TruncateRangeSlice,
+            "object store range length mismatch",
+        ),
+        (
+            FaultyRangeMode::DropLastRangeSlice,
+            "object store range count mismatch",
+        ),
+    ] {
+        let mem = Arc::new(InMemory::new());
+        mem.put(&obj_path, PutPayload::from_bytes(encoded.clone()))
+            .await
+            .unwrap();
+        let faulty = FaultyRangeStore { inner: mem, mode };
+        let codec = make_codec(PhysicalReadCostModel::default());
+        for (label, ranges) in [
+            ("sparse", sparse_ranges.as_slice()),
+            ("medium", medium_ranges.as_slice()),
+            ("dense", dense_ranges.as_slice()),
+        ] {
+            let err = codec
+                .open_plaintext_ranges_verified_with_policy(
+                    &scoped,
+                    &faulty,
+                    &obj_path,
+                    &target,
+                    ranges,
+                    PhysicalReadPolicy::Adaptive,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(ref msg) if msg == expected_msg),
+                "{label} Adaptive faulty range unexpected error: {err:?}"
+            );
+        }
+    }
+
+    let hdr_mem = Arc::new(InMemory::new());
+    hdr_mem
+        .put(&obj_path, PutPayload::from_bytes(encoded))
+        .await
+        .unwrap();
+    let hdr_faulty = FaultyRangeStore {
+        inner: hdr_mem,
+        mode: FaultyRangeMode::TruncateHeaderGet,
+    };
+    let hdr_codec = make_codec(PhysicalReadCostModel::default());
+    let hdr_err = hdr_codec
+        .open_plaintext_ranges_verified_with_policy(
+            &scoped,
+            &hdr_faulty,
+            &obj_path,
+            &target,
+            &sparse_ranges,
+            PhysicalReadPolicy::Adaptive,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(hdr_err, Error::Corrupt(_)),
+        "cold header truncation under Adaptive should fail closed with Corrupt, got {hdr_err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_adaptive_physical_read_fallbacks() {
+    verify_adaptive_physical_read_fallbacks(CalibratedSpacesConfig::zero_rtt_cpu_profile(1)).await;
 }
 
 /// Benchmarks `LoadedGlobalReadTree::route_shards` latency across the 512-shard inline/heap
