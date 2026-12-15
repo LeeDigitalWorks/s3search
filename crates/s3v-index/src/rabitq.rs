@@ -915,13 +915,26 @@ fn ip_range_fused<const P: usize>(
     start_plane: usize,
 ) -> u32 {
     let words = code_words.len();
+    if words < 8 {
+        let mut totals = [0_u64; P];
+        for (idx, &w) in code_words.iter().enumerate() {
+            for (total, plane) in totals.iter_mut().zip(planes) {
+                *total += u64::from((w & plane[idx]).count_ones());
+            }
+        }
+        let mut ip = 0_u32;
+        for (k, &s) in totals.iter().enumerate() {
+            ip += (s as u32) << (start_plane + k);
+        }
+        return ip;
+    }
+
     let (cw_chunks, cw_rem) = code_words.as_chunks::<8>();
     let n_chunks = cw_chunks.len();
     let rem_len = cw_rem.len();
     let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
     let p_chunks: [&[[u64; 8]]; P] =
         core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().0[..n_chunks]);
-    let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().1[..rem_len]);
 
     let mut acc = [[0_u64; 8]; P];
     for (idx, w) in cw_chunks.iter().enumerate() {
@@ -931,9 +944,13 @@ fn ip_range_fused<const P: usize>(
     }
 
     let mut totals: [u64; P] = core::array::from_fn(|k| hsum_u64_8(acc[k]));
-    for (idx, &w) in cw_rem.iter().enumerate() {
-        for (total, plane_rem) in totals.iter_mut().zip(&p_rem) {
-            *total += u64::from((w & plane_rem[idx]).count_ones());
+    if rem_len != 0 {
+        let base = n_chunks * 8;
+        let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k][base..]);
+        for (idx, &w) in cw_rem.iter().enumerate() {
+            for (total, plane_rem) in totals.iter_mut().zip(&p_rem) {
+                *total += u64::from((w & plane_rem[idx]).count_ones());
+            }
         }
     }
 
@@ -975,6 +992,27 @@ fn ip_range_4_fused<const P: usize>(
     start_plane: usize,
 ) -> [u32; 4] {
     let words = c0.len();
+    if words < 8 {
+        let mut totals = [[0_u64; 4]; P];
+        for (idx, (((&w0, &w1), &w2), &w3)) in c0.iter().zip(c1).zip(c2).zip(c3).enumerate() {
+            for (plane_totals, plane) in totals.iter_mut().zip(planes) {
+                let pw = plane[idx];
+                plane_totals[0] += u64::from((w0 & pw).count_ones());
+                plane_totals[1] += u64::from((w1 & pw).count_ones());
+                plane_totals[2] += u64::from((w2 & pw).count_ones());
+                plane_totals[3] += u64::from((w3 & pw).count_ones());
+            }
+        }
+        let mut ips = [0_u32; 4];
+        for (k, plane_totals) in totals.iter().enumerate() {
+            let shift = start_plane + k;
+            for (ip, &total) in ips.iter_mut().zip(plane_totals) {
+                *ip += (total as u32) << shift;
+            }
+        }
+        return ips;
+    }
+
     let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
     let (c1_chunks, c1_rem) = c1.as_chunks::<8>();
     let (c2_chunks, c2_rem) = c2.as_chunks::<8>();
@@ -985,7 +1023,6 @@ fn ip_range_4_fused<const P: usize>(
     let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
     let p_chunks: [&[[u64; 8]]; P] =
         core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().0[..n_chunks]);
-    let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().1[..rem_len]);
 
     let mut acc = [[[0_u64; 8]; 4]; P];
     for (idx, (((w0, w1), w2), w3)) in c0_chunks
@@ -1007,19 +1044,23 @@ fn ip_range_4_fused<const P: usize>(
         }
     }
 
-    for (idx, (((&w0, &w1), &w2), &w3)) in c0_rem
-        .iter()
-        .zip(c1_rem)
-        .zip(c2_rem)
-        .zip(c3_rem)
-        .enumerate()
-    {
-        for (plane_totals, plane_rem) in totals.iter_mut().zip(&p_rem) {
-            let pw = plane_rem[idx];
-            plane_totals[0] += u64::from((w0 & pw).count_ones());
-            plane_totals[1] += u64::from((w1 & pw).count_ones());
-            plane_totals[2] += u64::from((w2 & pw).count_ones());
-            plane_totals[3] += u64::from((w3 & pw).count_ones());
+    if rem_len != 0 {
+        let base = n_chunks * 8;
+        let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k][base..]);
+        for (idx, (((&w0, &w1), &w2), &w3)) in c0_rem
+            .iter()
+            .zip(c1_rem)
+            .zip(c2_rem)
+            .zip(c3_rem)
+            .enumerate()
+        {
+            for (plane_totals, plane_rem) in totals.iter_mut().zip(&p_rem) {
+                let pw = plane_rem[idx];
+                plane_totals[0] += u64::from((w0 & pw).count_ones());
+                plane_totals[1] += u64::from((w1 & pw).count_ones());
+                plane_totals[2] += u64::from((w2 & pw).count_ones());
+                plane_totals[3] += u64::from((w3 & pw).count_ones());
+            }
         }
     }
 
@@ -3472,6 +3513,14 @@ mod tests {
                         got_fused_2[r], exp_ip,
                         "ip_range_4_fused<2> mismatch BITS={BITS} dim={dim} words={words} start={start_plane} row={r}"
                     );
+                    let got_1_fused_2 = ip_range_fused::<2>(
+                        &rows[r][..words],
+                        &bp.planes[start_plane..start_plane + 2],
+                        start_plane,
+                    );
+                    let got_1_api_2 = bp.ip_range(&rows[r], start_plane, start_plane + 2);
+                    assert_eq!(got_1_fused_2, exp_ip);
+                    assert_eq!(got_1_api_2, exp_ip);
                 }
             }
 
@@ -3506,16 +3555,45 @@ mod tests {
                             got_fused_4[r], exp_ip,
                             "ip_range_4_fused<4> mismatch BITS={BITS} dim={dim} words={words} start={start_plane} row={r}"
                         );
+                        let got_1_fused_4 = ip_range_fused::<4>(
+                            &rows[r][..words],
+                            &bp.planes[start_plane..start_plane + 4],
+                            start_plane,
+                        );
+                        let got_1_api_4 = bp.ip_range(&rows[r], start_plane, start_plane + 4);
+                        assert_eq!(got_1_fused_4, exp_ip);
+                        assert_eq!(got_1_api_4, exp_ip);
                     }
                 }
             }
 
+            // Full-range `ip_range` and `ip_range_4` (0..BITS) parity against scalar oracle,
+            // plus bit-for-bit `sign_dot` / `sign_dot_4` parity.
+            let got_full_4 = bp.ip_range_4(&rows[0], &rows[1], &rows[2], &rows[3], 0, BITS);
+            let (v_min_ref, delta_ref, q_quant_ref) = scalar_quantize_query_ref(&values, BITS);
+            let weighted_plane_sum_ref: u64 = q_quant_ref.iter().map(|&q| u64::from(q)).sum();
+            let c0_ref =
+                -f64::from(v_min_ref) * (dim as f64) - delta_ref * (weighted_plane_sum_ref as f64);
+
             // 2. Verify full floating quantized dot scores `sign_dot_4` vs scalar oracle.
             let got_dots = bp.sign_dot_4(&rows[0], &rows[1], &rows[2], &rows[3], popcnts);
             for r in 0..4 {
-                let (_, exp_dot, _) = scalar_ip_and_dot_oracle(&values, BITS, &rows[r], 0, BITS);
+                let (exp_full_ip, exp_dot, exp_pop) =
+                    scalar_ip_and_dot_oracle(&values, BITS, &rows[r], 0, BITS);
+                let got_full_1 = bp.ip_range(&rows[r], 0, BITS);
+                assert_eq!(got_full_4[r], exp_full_ip);
+                assert_eq!(got_full_1, exp_full_ip);
+                let ref_dot_bits = (c0_ref
+                    + (2.0 * f64::from(v_min_ref)) * f64::from(exp_pop)
+                    + (2.0 * delta_ref) * f64::from(exp_full_ip))
+                .to_bits();
                 let got_1 = bp.sign_dot(&rows[r], popcnts[r]);
                 assert_eq!(got_dots[r].to_bits(), got_1.to_bits());
+                assert_eq!(
+                    got_dots[r].to_bits(),
+                    ref_dot_bits,
+                    "sign_dot_4 bit-for-bit mismatch BITS={BITS} dim={dim} row={r}"
+                );
                 assert!(
                     (got_dots[r] - exp_dot).abs() <= 1e-11,
                     "sign_dot_4 mismatch BITS={BITS} dim={dim} row={r}: got={} exp={}",
@@ -3626,9 +3704,11 @@ mod tests {
 
     #[test]
     fn ip_range_4_fused_parity_across_standard_and_tail_dimensions() {
-        // Covers 128, 256 (< 8 u64 words), 768 (12 words = 1*8 + 4 tail), 1024, 1536, 4096d,
-        // plus unaligned / padded edge lengths (64, 65, 130, 300, 500, 700).
-        const DIMS: &[usize] = &[64, 65, 128, 130, 256, 300, 500, 700, 768, 1024, 1536, 4096];
+        // Covers 64, 128, 256 (< 8 u64 words), 512 (8 words), 768 (12 words = 1*8 + 4 tail),
+        // 1024, 1536, 4096d, plus unaligned / padded edge lengths (65, 130, 300, 500, 700).
+        const DIMS: &[usize] = &[
+            64, 65, 128, 130, 256, 300, 500, 512, 700, 768, 1024, 1536, 4096,
+        ];
         check_ip_range_4_fused_for_bits::<2>(DIMS);
         check_ip_range_4_fused_for_bits::<4>(DIMS);
         check_ip_range_4_fused_for_bits::<5>(DIMS);
@@ -3705,13 +3785,36 @@ mod tests {
                 })
                 .collect();
 
+            let (v_min_ref, delta_ref, q_quant_ref) = scalar_quantize_query_ref(&values, BITS);
+            let weighted_plane_sum_ref: u64 = q_quant_ref.iter().map(|&q| u64::from(q)).sum();
+            let c0_ref =
+                -f64::from(v_min_ref) * (dim as f64) - delta_ref * (weighted_plane_sum_ref as f64);
+            let plane_scale_ref = f64::from((1_u32 << EX_BITS) - 1);
+            let base_c0_ref = c0_ref * plane_scale_ref;
+
             let mut wpops = [0_u32; 4];
             let mut oracle_dots = [0.0_f64; 4];
+            let mut exact_dot_bits = [0_u64; 4];
             for r in 0..4 {
                 let (exp_dot, exp_wpop) =
                     scalar_exrabitq_dot_oracle::<EX_BITS>(&values, BITS, &row_codes[r], words);
+                let mut exp_ip = 0_u32;
+                for (coord_idx, &q_u8) in q_quant_ref.iter().enumerate() {
+                    let w_idx = coord_idx / 64;
+                    let bit_idx = coord_idx % 64;
+                    let mut ex_val = 0_u32;
+                    for b in 0..EX_BITS {
+                        let bit = ((row_codes[r][b * words + w_idx] >> bit_idx) & 1) as u32;
+                        ex_val += bit << (EX_BITS - 1 - b);
+                    }
+                    exp_ip += ex_val * u32::from(q_u8);
+                }
                 oracle_dots[r] = exp_dot;
                 wpops[r] = exp_wpop;
+                exact_dot_bits[r] = (base_c0_ref
+                    + (2.0 * f64::from(v_min_ref)) * f64::from(exp_wpop)
+                    + (2.0 * delta_ref) * f64::from(exp_ip))
+                .to_bits();
             }
 
             for extra_stride in [0_usize, 5] {
@@ -3727,6 +3830,16 @@ mod tests {
                         got4[r].to_bits(),
                         got1.to_bits(),
                         "exrabitq_dot_4 vs dot_1 bit mismatch BITS={BITS} EX={EX_BITS} dim={dim} row={r}"
+                    );
+                    assert_eq!(
+                        got4[r].to_bits(),
+                        exact_dot_bits[r],
+                        "exrabitq_dot_4 bit-for-bit scalar ref mismatch BITS={BITS} EX={EX_BITS} dim={dim} row={r}"
+                    );
+                    assert_eq!(
+                        got1.to_bits(),
+                        exact_dot_bits[r],
+                        "exrabitq_dot_1 bit-for-bit scalar ref mismatch BITS={BITS} EX={EX_BITS} dim={dim} row={r}"
                     );
                     assert!(
                         (got4[r] - oracle_dots[r]).abs() <= 1e-10,
@@ -3788,7 +3901,11 @@ mod tests {
 
     #[test]
     fn exrabitq_dot_4_parity_across_standard_and_tail_dimensions() {
-        const DIMS: &[usize] = &[64, 65, 128, 130, 256, 300, 500, 700, 768, 1024, 1536, 4096];
+        const DIMS: &[usize] = &[
+            64, 65, 128, 130, 256, 300, 500, 512, 700, 768, 1024, 1536, 4096,
+        ];
+        check_exrabitq_dot_4_oracle_for_bits::<2, 2>(DIMS);
+        check_exrabitq_dot_4_oracle_for_bits::<2, 4>(DIMS);
         check_exrabitq_dot_4_oracle_for_bits::<4, 2>(DIMS);
         check_exrabitq_dot_4_oracle_for_bits::<4, 4>(DIMS);
         check_exrabitq_dot_4_oracle_for_bits::<5, 2>(DIMS);
@@ -3923,5 +4040,184 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with `cargo test -p s3v-index --release rabitq_batch7_track3_microbench -- --ignored --nocapture`"]
+    fn rabitq_batch7_track3_microbench() {
+        const BENCH_DIMS: &[usize] = &[128, 256, 768, 1536, 4096];
+        const NUM_VECTORS: usize = 4096; // 1024 groups of 4 rows
+        const ITERS: usize = 400;
+
+        fn bench_for_bits<const BITS: usize>() {
+            println!("=== BITS={BITS} ===");
+            println!(
+                "{:<6} {:<6} {:<20} {:<12} {:<12}",
+                "dim", "words", "kernel", "ns/call", "ns/vec"
+            );
+            for &dim in BENCH_DIMS {
+                let words = dim.div_ceil(64);
+                let values: Vec<f32> = (0..dim)
+                    .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.125)
+                    .collect();
+                let v_min = values.iter().copied().fold(f32::INFINITY, f32::min);
+                let v_max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut bp = BitPlaneTables::<BITS>::empty();
+                assert!(bp.fill_f32_slice_with_range(&values, v_min, v_max));
+
+                let single_codes: Vec<Vec<u64>> = (0..NUM_VECTORS)
+                    .map(|r| deterministic_code_words(words, dim, r as u64 + 1))
+                    .collect();
+
+                let total_vecs = (NUM_VECTORS * ITERS) as f64;
+                let total_calls_4 = ((NUM_VECTORS / 4) * ITERS) as f64;
+
+                // 1. ip_range(0..BITS)
+                let mut acc_u64 = 0_u64;
+                for c in &single_codes {
+                    acc_u64 = acc_u64.wrapping_add(u64::from(bp.ip_range(c, 0, BITS)));
+                }
+                let start = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    for c in &single_codes {
+                        let ip = bp.ip_range(std::hint::black_box(c), 0, BITS);
+                        acc_u64 = acc_u64.wrapping_add(u64::from(ip));
+                    }
+                }
+                let elapsed = start.elapsed();
+                std::hint::black_box(acc_u64);
+                let ns_call = elapsed.as_nanos() as f64 / total_vecs;
+                println!(
+                    "{dim:<6} {words:<6} {:<20} {ns_call:<12.2} {ns_call:<12.2}",
+                    format!("ip_range(0..{BITS})")
+                );
+
+                // 2. ip_range_4(0..BITS)
+                let mut acc_u64 = 0_u64;
+                for chunk in single_codes.chunks_exact(4) {
+                    let ips = bp.ip_range_4(&chunk[0], &chunk[1], &chunk[2], &chunk[3], 0, BITS);
+                    acc_u64 = acc_u64.wrapping_add(u64::from(ips[0]));
+                }
+                let start = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    for chunk in single_codes.chunks_exact(4) {
+                        let ips = bp.ip_range_4(
+                            std::hint::black_box(&chunk[0]),
+                            std::hint::black_box(&chunk[1]),
+                            std::hint::black_box(&chunk[2]),
+                            std::hint::black_box(&chunk[3]),
+                            0,
+                            BITS,
+                        );
+                        acc_u64 = acc_u64.wrapping_add(
+                            u64::from(ips[0])
+                                + u64::from(ips[1])
+                                + u64::from(ips[2])
+                                + u64::from(ips[3]),
+                        );
+                    }
+                }
+                let elapsed = start.elapsed();
+                std::hint::black_box(acc_u64);
+                let ns_call = elapsed.as_nanos() as f64 / total_calls_4;
+                let ns_vec = elapsed.as_nanos() as f64 / total_vecs;
+                println!(
+                    "{dim:<6} {words:<6} {:<20} {ns_call:<12.2} {ns_vec:<12.2}",
+                    format!("ip_range_4(0..{BITS})")
+                );
+
+                // 3. exrabitq_dot_4::<EX_BITS> & exrabitq_dot_1::<EX_BITS>
+                for ex_bits in [2_usize, 4_usize] {
+                    let row_words = ex_bits * words;
+                    let batch_codes: Vec<u64> = (0..NUM_VECTORS * row_words)
+                        .map(|idx| deterministic_code_words(1, 64, idx as u64 + 1)[0])
+                        .collect();
+                    let wpops: Vec<[u32; 4]> = (0..NUM_VECTORS / 4)
+                        .map(|g| [((g * 4) as u32) & 0xff; 4])
+                        .collect();
+
+                    // exrabitq_dot_4
+                    let mut acc_f64 = 0.0_f64;
+                    for (g, wpop) in wpops.iter().enumerate() {
+                        let slice = &batch_codes[g * 4 * row_words..(g + 1) * 4 * row_words];
+                        let dots = if ex_bits == 2 {
+                            bp.exrabitq_dot_4::<2>(slice, row_words, *wpop)
+                        } else {
+                            bp.exrabitq_dot_4::<4>(slice, row_words, *wpop)
+                        };
+                        acc_f64 += dots[0];
+                    }
+                    let start = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        for (g, wpop) in wpops.iter().enumerate() {
+                            let slice = &batch_codes[g * 4 * row_words..(g + 1) * 4 * row_words];
+                            let dots = if ex_bits == 2 {
+                                bp.exrabitq_dot_4::<2>(
+                                    std::hint::black_box(slice),
+                                    row_words,
+                                    std::hint::black_box(*wpop),
+                                )
+                            } else {
+                                bp.exrabitq_dot_4::<4>(
+                                    std::hint::black_box(slice),
+                                    row_words,
+                                    std::hint::black_box(*wpop),
+                                )
+                            };
+                            acc_f64 += dots[0] + dots[1] + dots[2] + dots[3];
+                        }
+                    }
+                    let elapsed = start.elapsed();
+                    std::hint::black_box(acc_f64);
+                    let ns_call = elapsed.as_nanos() as f64 / total_calls_4;
+                    let ns_vec = elapsed.as_nanos() as f64 / total_vecs;
+                    println!(
+                        "{dim:<6} {words:<6} {:<20} {ns_call:<12.2} {ns_vec:<12.2}",
+                        format!("exrabitq_dot_4<{ex_bits}>")
+                    );
+
+                    // exrabitq_dot_1
+                    let mut acc_f64 = 0.0_f64;
+                    for r in 0..NUM_VECTORS {
+                        let row = &batch_codes[r * row_words..(r + 1) * row_words];
+                        let wpop = ((r as u32) & 0xff) + 1;
+                        acc_f64 += if ex_bits == 2 {
+                            bp.exrabitq_dot_1::<2>(row, wpop)
+                        } else {
+                            bp.exrabitq_dot_1::<4>(row, wpop)
+                        };
+                    }
+                    let start = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        for r in 0..NUM_VECTORS {
+                            let row = &batch_codes[r * row_words..(r + 1) * row_words];
+                            let wpop = ((r as u32) & 0xff) + 1;
+                            let dot = if ex_bits == 2 {
+                                bp.exrabitq_dot_1::<2>(
+                                    std::hint::black_box(row),
+                                    std::hint::black_box(wpop),
+                                )
+                            } else {
+                                bp.exrabitq_dot_1::<4>(
+                                    std::hint::black_box(row),
+                                    std::hint::black_box(wpop),
+                                )
+                            };
+                            acc_f64 += dot;
+                        }
+                    }
+                    let elapsed = start.elapsed();
+                    std::hint::black_box(acc_f64);
+                    let ns_call = elapsed.as_nanos() as f64 / total_vecs;
+                    println!(
+                        "{dim:<6} {words:<6} {:<20} {ns_call:<12.2} {ns_call:<12.2}",
+                        format!("exrabitq_dot_1<{ex_bits}>")
+                    );
+                }
+            }
+        }
+
+        bench_for_bits::<4>();
+        bench_for_bits::<6>();
     }
 }
