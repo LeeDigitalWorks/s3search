@@ -68,10 +68,12 @@ struct ShardFaultPlan {
 struct FaultInjectingStore {
     inner: Arc<InMemory>,
     slot_puts_by_shard: Mutex<BTreeMap<String, usize>>,
+    slot_put_attempts_by_shard: Mutex<BTreeMap<String, usize>>,
     slot_committed_notify: Notify,
     active_fault: Mutex<Option<Arc<ShardFaultPlan>>>,
     injected_faults: AtomicUsize,
     applied_faults: AtomicUsize,
+    readback_faults: AtomicUsize,
     gate_timed_out: AtomicBool,
 }
 
@@ -80,10 +82,12 @@ impl FaultInjectingStore {
         Self {
             inner: Arc::new(InMemory::new()),
             slot_puts_by_shard: Mutex::new(BTreeMap::new()),
+            slot_put_attempts_by_shard: Mutex::new(BTreeMap::new()),
             slot_committed_notify: Notify::new(),
             active_fault: Mutex::new(None),
             injected_faults: AtomicUsize::new(0),
             applied_faults: AtomicUsize::new(0),
+            readback_faults: AtomicUsize::new(0),
             gate_timed_out: AtomicBool::new(false),
         }
     }
@@ -97,12 +101,25 @@ impl FaultInjectingStore {
             .unwrap_or(0)
     }
 
+    fn slot_put_attempts_for(&self, shard_index: &str) -> usize {
+        self.slot_put_attempts_by_shard
+            .lock()
+            .expect("slot_put_attempts lock")
+            .get(shard_index)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn injected_faults(&self) -> usize {
         self.injected_faults.load(Ordering::SeqCst)
     }
 
     fn applied_faults(&self) -> usize {
         self.applied_faults.load(Ordering::SeqCst)
+    }
+
+    fn readback_faults(&self) -> usize {
+        self.readback_faults.load(Ordering::SeqCst)
     }
 
     fn clear_fault(&self) {
@@ -180,6 +197,14 @@ impl ObjectStore for FaultInjectingStore {
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
         let shard_idx = shard_index_from_slot_path(location.as_ref()).map(str::to_owned);
+        if let Some(idx) = &shard_idx {
+            *self
+                .slot_put_attempts_by_shard
+                .lock()
+                .expect("slot_put_attempts lock")
+                .entry(idx.clone())
+                .or_insert(0) += 1;
+        }
         let matching_plan = shard_idx.as_deref().and_then(|idx| {
             self.active_fault
                 .lock()
@@ -292,6 +317,7 @@ impl ObjectStore for FaultInjectingStore {
                 .is_ok()
         {
             self.injected_faults.fetch_add(1, Ordering::SeqCst);
+            self.readback_faults.fetch_add(1, Ordering::SeqCst);
             return Err(object_store::Error::Generic {
                 store: "multi_shard_write_faults",
                 source: Box::new(TransientInjectedError {
@@ -1414,6 +1440,8 @@ async fn multi_shard_lost_acknowledgment_after_durable_write_reconciles_without_
     // an identical replay also preserves the single WAL slot.
     let s0_before_a = store.slot_puts_for(&shard0);
     let s1_before_a = store.slot_puts_for(&shard1);
+    let s0_att_before_a = store.slot_put_attempts_for(&shard0);
+    let s1_att_before_a = store.slot_put_attempts_for(&shard1);
     assert!(s0_before_a >= 1);
     assert!(s1_before_a >= 1);
 
@@ -1442,20 +1470,33 @@ async fn multi_shard_lost_acknowledgment_after_durable_write_reconciles_without_
     assert!(!store.gate_timed_out.load(Ordering::SeqCst));
     assert!(store.injected_faults() >= 1);
     assert_eq!(store.applied_faults(), 1);
+    assert_eq!(store.readback_faults(), 0);
     assert_eq!(store.slot_puts_for(&shard0), s0_before_a + 1);
+    assert_eq!(store.slot_put_attempts_for(&shard0), s0_att_before_a + 1);
     assert_eq!(
         store.slot_puts_for(&shard1),
         s1_before_a + 1,
         "write_immutable readback reconciliation must not issue a duplicate WAL slot PUT"
     );
+    assert_eq!(
+        store.slot_put_attempts_for(&shard1),
+        s1_att_before_a + 1,
+        "write_immutable readback reconciliation must issue exactly 1 slot PUT attempt on shard 1"
+    );
 
     store.clear_fault();
     stack.native.upsert(&principal, req_a).await.unwrap();
     assert_eq!(store.slot_puts_for(&shard0), s0_before_a + 1);
+    assert_eq!(store.slot_put_attempts_for(&shard0), s0_att_before_a + 1);
     assert_eq!(
         store.slot_puts_for(&shard1),
         s1_before_a + 1,
         "idempotent replay after in-call reconciliation must not issue a duplicate WAL slot PUT"
+    );
+    assert_eq!(
+        store.slot_put_attempts_for(&shard1),
+        s1_att_before_a + 1,
+        "idempotent replay after in-call reconciliation must issue 0 additional slot PUT attempts"
     );
 
     // Subcase B: Lost slot ACK (`apply_before_fail = true`) + transient readback failure (`get_opts`)
@@ -1463,8 +1504,11 @@ async fn multi_shard_lost_acknowledgment_after_durable_write_reconciles_without_
     // idempotency_key + payload reconciles cleanly without issuing a duplicate WAL slot PUT.
     let s0_before_b = store.slot_puts_for(&shard0);
     let s1_before_b = store.slot_puts_for(&shard1);
+    let s0_att_before_b = store.slot_put_attempts_for(&shard0);
+    let s1_att_before_b = store.slot_put_attempts_for(&shard1);
     let faults_before_b = store.injected_faults();
     let applied_before_b = store.applied_faults();
+    let readback_before_b = store.readback_faults();
 
     let s0_b = key_for_shard("c4b", 0, shard_count, 0);
     let s1_b = key_for_shard("c4b", 1, shard_count, 0);
@@ -1499,11 +1543,21 @@ async fn multi_shard_lost_acknowledgment_after_durable_write_reconciles_without_
     assert!(!store.gate_timed_out.load(Ordering::SeqCst));
     assert!(store.injected_faults() >= faults_before_b + 2);
     assert_eq!(store.applied_faults(), applied_before_b + 1);
+    assert!(
+        store.readback_faults() > readback_before_b,
+        "expected transient get_opts readback fault to trigger during subcase B"
+    );
     assert_eq!(store.slot_puts_for(&shard0), s0_before_b + 1);
+    assert_eq!(store.slot_put_attempts_for(&shard0), s0_att_before_b + 1);
     assert_eq!(
         store.slot_puts_for(&shard1),
         s1_before_b + 1,
         "shard 1 durable PUT must have completed on storage before the lost-ACK + readback error"
+    );
+    assert_eq!(
+        store.slot_put_attempts_for(&shard1),
+        s1_att_before_b + 1,
+        "initial subcase B attempt must issue exactly 1 slot PUT attempt on shard 1"
     );
 
     store.clear_fault();
@@ -1514,9 +1568,19 @@ async fn multi_shard_lost_acknowledgment_after_durable_write_reconciles_without_
         "idempotent retry must not issue a duplicate WAL slot PUT on shard 0"
     );
     assert_eq!(
+        store.slot_put_attempts_for(&shard0),
+        s0_att_before_b + 1,
+        "idempotent retry must issue 0 additional slot PUT attempts on shard 0"
+    );
+    assert_eq!(
         store.slot_puts_for(&shard1),
         s1_before_b + 1,
         "caller retry reconciliation after lost ACK must not issue a duplicate WAL slot PUT on shard 1"
+    );
+    assert_eq!(
+        store.slot_put_attempts_for(&shard1),
+        s1_att_before_b + 1,
+        "write_immutable reconciles via readback on caller retry with 0 additional slot PUT attempts"
     );
 
     let expected: BTreeMap<String, (&str, i64)> = BTreeMap::from([
