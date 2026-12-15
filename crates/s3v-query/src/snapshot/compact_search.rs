@@ -2460,6 +2460,55 @@ fn finalize_compact_wave_remaining(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn load_or_fetch_candidate_batch(
+    blobs: SnapshotReadRef<'_>,
+    cache: &SnapshotCache,
+    key: &CheckpointKey,
+    checkpoint: &dyn ProtectedCheckpointView,
+    encoding: s3v_index::Encoding,
+    cache_candidates: bool,
+    reference: ObjectRef,
+    batch_idx: usize,
+) -> Result<(usize, Arc<dyn ProtectedCandidateBatch>)> {
+    let page_key = CheckpointPageKey {
+        checkpoint: key.clone(),
+        object: reference.clone(),
+    };
+    let cached = cache
+        .compact_candidate_loads
+        .get_or_init(page_key.clone(), || {}, async {
+            if cache_candidates && let Some(cached) = cache.compact_candidates.get(&page_key) {
+                return Ok(cached);
+            }
+            let batch = {
+                let _read = cache
+                    .centroid_reads
+                    .acquire()
+                    .await
+                    .expect("cache owns semaphore");
+                checkpoint
+                    .read_candidate_batch(blobs, &reference, encoding)
+                    .await?
+            };
+            cache.metrics.observe_compact_page_read("candidate");
+            let wrapped = CachedCandidateBatch(batch);
+            if cache_candidates {
+                let encoded_bytes = usize::try_from(reference.bytes).unwrap_or(usize::MAX);
+                let charge = wrapped
+                    .0
+                    .resident_bytes_estimate()
+                    .max(encoded_bytes)
+                    .max(1024);
+                Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
+            } else {
+                Ok(Arc::new(wrapped))
+            }
+        })
+        .await?;
+    Ok((batch_idx, Arc::clone(&cached.0)))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn search_compact_pages_timed(
     blobs: SnapshotReadRef<'_>,
     cache: &SnapshotCache,
@@ -2775,46 +2824,17 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     scratch.misses.drain(..).collect()
                 };
                 let fetched = futures::stream::iter(misses_owned)
-                    .map(|(reference, batch_idx)| async move {
-                        let page_key = CheckpointPageKey {
-                            checkpoint: key.clone(),
-                            object: reference.clone(),
-                        };
-                        let cached = cache
-                            .compact_candidate_loads
-                            .get_or_init(page_key.clone(), || {}, async {
-                                if cache_candidates
-                                    && let Some(cached) = cache.compact_candidates.get(&page_key)
-                                {
-                                    return Ok(cached);
-                                }
-                                let batch = {
-                                    let _read = cache
-                                        .centroid_reads
-                                        .acquire()
-                                        .await
-                                        .expect("cache owns semaphore");
-                                    checkpoint
-                                        .read_candidate_batch(blobs, &reference, encoding)
-                                        .await?
-                                };
-                                cache.metrics.observe_compact_page_read("candidate");
-                                let wrapped = CachedCandidateBatch(batch);
-                                if cache_candidates {
-                                    let encoded_bytes =
-                                        usize::try_from(reference.bytes).unwrap_or(usize::MAX);
-                                    let charge = wrapped
-                                        .0
-                                        .resident_bytes_estimate()
-                                        .max(encoded_bytes)
-                                        .max(1024);
-                                    Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
-                                } else {
-                                    Ok(Arc::new(wrapped))
-                                }
-                            })
-                            .await?;
-                        Ok::<_, Error>((batch_idx, Arc::clone(&cached.0)))
+                    .map(move |(reference, batch_idx)| {
+                        load_or_fetch_candidate_batch(
+                            blobs,
+                            cache,
+                            key,
+                            checkpoint,
+                            encoding,
+                            cache_candidates,
+                            reference,
+                            batch_idx,
+                        )
                     })
                     .buffer_unordered(fetch_window);
                 let items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
@@ -2921,48 +2941,21 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 (hits, misses)
             };
             let mut fetched = futures::stream::iter(misses_owned)
-                .map(|(reference, batch_idx)| async move {
-                    let page_key = CheckpointPageKey {
-                        checkpoint: key.clone(),
-                        object: reference.clone(),
-                    };
-                    let cached = cache
-                        .compact_candidate_loads
-                        .get_or_init(page_key.clone(), || {}, async {
-                            if cache_candidates
-                                && let Some(cached) = cache.compact_candidates.get(&page_key)
-                            {
-                                return Ok(cached);
-                            }
-                            let batch = {
-                                let _read = cache
-                                    .centroid_reads
-                                    .acquire()
-                                    .await
-                                    .expect("cache owns semaphore");
-                                checkpoint
-                                    .read_candidate_batch(blobs, &reference, encoding)
-                                    .await?
-                            };
-                            cache.metrics.observe_compact_page_read("candidate");
-                            let wrapped = CachedCandidateBatch(batch);
-                            if cache_candidates {
-                                let encoded_bytes =
-                                    usize::try_from(reference.bytes).unwrap_or(usize::MAX);
-                                let charge = wrapped
-                                    .0
-                                    .resident_bytes_estimate()
-                                    .max(encoded_bytes)
-                                    .max(1024);
-                                Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
-                            } else {
-                                Ok(Arc::new(wrapped))
-                            }
-                        })
-                        .await?;
-                    Ok::<_, Error>((batch_idx, Arc::clone(&cached.0)))
+                .map(move |(reference, batch_idx)| {
+                    load_or_fetch_candidate_batch(
+                        blobs,
+                        cache,
+                        key,
+                        checkpoint,
+                        encoding,
+                        cache_candidates,
+                        reference,
+                        batch_idx,
+                    )
                 })
                 .buffer_unordered(fetch_window);
+            let mut next_ready: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
+                Vec::with_capacity(fetch_window);
             let mut fetched_done = false;
             let mut is_first_microbatch = true;
             let mut scored_any_microbatch = false;
@@ -3059,7 +3052,6 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 );
                 is_first_microbatch = false;
 
-                let mut next_ready: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> = Vec::new();
                 let mut fetch_err: Option<Error> = None;
                 let worker_result = loop {
                     if fetched_done || fetch_err.is_some() || next_ready.len() >= fetch_window {
@@ -3096,7 +3088,8 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 candidates_truncated |= truncated;
                 masked_skipped_unchanged = updated_masked_skipped;
                 scoring_scratch_guard.scratch = Some(updated_scratch);
-                ready_batches = next_ready;
+                std::mem::swap(&mut ready_batches, &mut next_ready);
+                next_ready.clear();
             }
             if scored_any_microbatch {
                 let scratch = scoring_scratch_guard
@@ -6194,5 +6187,979 @@ mod colocated_rerank_tests {
             .unwrap();
         let _ = workspace;
         assert!(err.to_string().contains("late posting batch corrupt"));
+    }
+
+    struct CountingCandidateObserver {
+        candidate_reads: AtomicUsize,
+    }
+
+    impl CountingCandidateObserver {
+        fn new() -> Self {
+            Self {
+                candidate_reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn candidate_reads(&self) -> usize {
+            self.candidate_reads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl SnapshotObserver for CountingCandidateObserver {
+        fn observe_checkpoint_load(&self, _: &'static str) {}
+        fn observe_centroid_page_lookup(&self, _: bool) {}
+        fn observe_centroid_page_read(&self, _: usize) {}
+        fn observe_compact_page_read(&self, kind: &'static str) {
+            if kind == "candidate" {
+                self.candidate_reads.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn observe_filtered_page_lookup(&self, _: bool) {}
+        fn observe_centroid_query_route(&self, _: &'static str) {}
+    }
+
+    struct SizedBatch {
+        member: usize,
+        page: compact_candidates::OwnedPage,
+        resident_bytes: usize,
+    }
+
+    impl ProtectedCandidateBatch for SizedBatch {
+        fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Ok(vec![(
+                self.member,
+                CandidateFrame::from_decoded(&self.page),
+            )])
+        }
+
+        fn frame_for_member(&self, _: usize) -> Result<Option<CandidateFrame<'_>>> {
+            Ok(Some(CandidateFrame::from_decoded(&self.page)))
+        }
+
+        fn resident_bytes_estimate(&self) -> usize {
+            self.resident_bytes
+        }
+    }
+
+    struct CorruptWorkerBatch;
+
+    impl ProtectedCandidateBatch for CorruptWorkerBatch {
+        fn frames(&self, _: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Err(Error::Corrupt("injected worker scoring error".into()))
+        }
+
+        fn frame_for_member(&self, _: usize) -> Result<Option<CandidateFrame<'_>>> {
+            Err(Error::Corrupt("injected worker scoring error".into()))
+        }
+    }
+
+    struct MockBatchView {
+        batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        fail_key: Option<String>,
+        read_calls: AtomicUsize,
+        gate_key: Option<String>,
+        gate_started: Option<Arc<Notify>>,
+        gate_release: Option<Arc<Notify>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for MockBatchView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::Int8)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            _: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            if self.gate_key.as_deref() == Some(reference.key.as_str()) {
+                if let Some(started) = &self.gate_started {
+                    started.notify_one();
+                }
+                if let Some(release) = &self.gate_release {
+                    release.notified().await;
+                }
+            }
+            if self.fail_key.as_deref() == Some(reference.key.as_str()) {
+                return Err(Error::Corrupt(format!("corrupt batch: {}", reference.key)));
+            }
+            Ok(Arc::clone(&self.batches[&reference.key]))
+        }
+    }
+
+    fn make_test_checkpoint_key(suffix: &str) -> CheckpointKey {
+        CheckpointKey::new(
+            IndexId {
+                tenant: format!("tenant-{suffix}"),
+                index: format!("index-{suffix}"),
+            },
+            IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 20,
+                object: ObjectRef {
+                    key: format!("manifest-{suffix}"),
+                    sha256: "a".repeat(64),
+                    bytes: 64,
+                },
+            },
+        )
+    }
+
+    fn make_sized_batch(
+        member: usize,
+        doc_val: &VersionedDocument,
+        resident_bytes: usize,
+    ) -> Arc<dyn ProtectedCandidateBatch> {
+        let payload = compact_candidates::encode(
+            Encoding::Int8,
+            &[0.0, 0.0],
+            2,
+            std::iter::once((0u32, doc_val)),
+        )
+        .unwrap();
+        let page = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+        Arc::new(SizedBatch {
+            member,
+            page,
+            resident_bytes,
+        })
+    }
+
+    #[tokio::test]
+    async fn load_or_fetch_candidate_batch_cache_hit_bypasses_semaphore_store_and_metric() {
+        let observer = Arc::new(CountingCandidateObserver::new());
+        let observer_dyn: Arc<dyn SnapshotObserver> = observer.clone();
+        let cache = SnapshotCache::new(4 * 1024 * 1024, Arc::new(DummyFactory), observer_dyn)
+            .with_centroid_read_window(2);
+        let key = make_test_checkpoint_key("hit");
+        let reference = ObjectRef {
+            key: "cand-hit".into(),
+            bytes: 512,
+            sha256: String::new(),
+        };
+        let preloaded = make_sized_batch(0, &doc("k0", vec![0.1, 0.0], 1), 2048);
+        cache.compact_candidates.remember(
+            CheckpointPageKey {
+                checkpoint: key.clone(),
+                object: reference.clone(),
+            },
+            crate::snapshot::CachedCandidateBatch(Arc::clone(&preloaded)),
+            2048,
+        );
+
+        // Exhaust all semaphore permits so any semaphore acquisition on a cache hit would time out.
+        let _exhausted = cache.centroid_reads.acquire_many(2).await.unwrap();
+        let view = MockBatchView {
+            batches: HashMap::new(),
+            fail_key: Some("cand-hit".into()),
+            read_calls: AtomicUsize::new(0),
+            gate_key: None,
+            gate_started: None,
+            gate_release: None,
+        };
+
+        let (batch_idx, returned) = tokio::time::timeout(
+            Duration::from_secs(2),
+            load_or_fetch_candidate_batch(
+                &DummyStore,
+                &cache,
+                &key,
+                &view,
+                Encoding::Int8,
+                true,
+                reference,
+                7,
+            ),
+        )
+        .await
+        .expect("cache hit must bypass semaphore")
+        .unwrap();
+
+        assert_eq!(batch_idx, 7);
+        assert!(Arc::ptr_eq(&returned, &preloaded));
+        assert_eq!(view.read_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.candidate_reads(), 0);
+        assert_eq!(cache.compact_candidates.bytes(), 2048);
+    }
+
+    #[tokio::test]
+    async fn load_or_fetch_candidate_batch_coalesces_misses_and_records_exact_charge() {
+        let cases = [
+            ("resident-wins", 4096usize, 512u64, 4096usize),
+            ("encoded-wins", 512usize, 2500u64, 2500usize),
+            ("floor-1024", 256usize, 128u64, 1024usize),
+        ];
+
+        for (case_name, resident_bytes, encoded_bytes, expected_charge) in cases {
+            let observer = Arc::new(CountingCandidateObserver::new());
+            let observer_dyn: Arc<dyn SnapshotObserver> = observer.clone();
+            let cache = Arc::new(
+                SnapshotCache::new(4 * 1024 * 1024, Arc::new(DummyFactory), observer_dyn)
+                    .with_centroid_read_window(2),
+            );
+            let key = make_test_checkpoint_key(case_name);
+            let reference = ObjectRef {
+                key: format!("cand-{case_name}"),
+                bytes: encoded_bytes,
+                sha256: String::new(),
+            };
+            let batch = make_sized_batch(0, &doc("k0", vec![0.1, 0.0], 1), resident_bytes);
+            let mut batches = HashMap::new();
+            batches.insert(reference.key.clone(), Arc::clone(&batch));
+            let fetch_started = Arc::new(Notify::new());
+            let release_fetch = Arc::new(Notify::new());
+            let view = Arc::new(MockBatchView {
+                batches,
+                fail_key: None,
+                read_calls: AtomicUsize::new(0),
+                gate_key: Some(reference.key.clone()),
+                gate_started: Some(Arc::clone(&fetch_started)),
+                gate_release: Some(Arc::clone(&release_fetch)),
+            });
+
+            let t1 = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let key = key.clone();
+                let view = Arc::clone(&view);
+                let reference = reference.clone();
+                async move {
+                    load_or_fetch_candidate_batch(
+                        &DummyStore,
+                        &cache,
+                        &key,
+                        view.as_ref(),
+                        Encoding::Int8,
+                        true,
+                        reference,
+                        1,
+                    )
+                    .await
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), fetch_started.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{case_name}: first fetch did not start"));
+
+            let t2 = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let key = key.clone();
+                let view = Arc::clone(&view);
+                let reference = reference.clone();
+                async move {
+                    load_or_fetch_candidate_batch(
+                        &DummyStore,
+                        &cache,
+                        &key,
+                        view.as_ref(),
+                        Encoding::Int8,
+                        true,
+                        reference,
+                        2,
+                    )
+                    .await
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while cache.compact_candidate_loads.telemetry().overlaps < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case_name}: second caller did not join flight"));
+
+            release_fetch.notify_one();
+
+            let (idx1, b1) = t1.await.unwrap().unwrap();
+            let (idx2, b2) = t2.await.unwrap().unwrap();
+            assert_eq!(idx1, 1, "{case_name}");
+            assert_eq!(idx2, 2, "{case_name}");
+            assert!(Arc::ptr_eq(&b1, &batch), "{case_name}");
+            assert!(Arc::ptr_eq(&b2, &batch), "{case_name}");
+            assert_eq!(view.read_calls.load(Ordering::SeqCst), 1, "{case_name}");
+            assert_eq!(observer.candidate_reads(), 1, "{case_name}");
+            assert_eq!(
+                cache.compact_candidate_loads.telemetry().overlaps,
+                1,
+                "{case_name}"
+            );
+            assert_eq!(
+                cache.compact_candidates.bytes(),
+                expected_charge,
+                "{case_name}"
+            );
+            assert_eq!(cache.centroid_reads.available_permits(), 2, "{case_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn load_or_fetch_candidate_batch_respects_cache_flag_and_propagates_store_error() {
+        let observer = Arc::new(CountingCandidateObserver::new());
+        let observer_dyn: Arc<dyn SnapshotObserver> = observer.clone();
+        let cache = SnapshotCache::new(4 * 1024 * 1024, Arc::new(DummyFactory), observer_dyn)
+            .with_centroid_read_window(2);
+        let key = make_test_checkpoint_key("uncached-and-err");
+        let uncached_ref = ObjectRef {
+            key: "cand-uncached".into(),
+            bytes: 2048,
+            sha256: String::new(),
+        };
+        let err_ref = ObjectRef {
+            key: "cand-err".into(),
+            bytes: 2048,
+            sha256: String::new(),
+        };
+        let batch = make_sized_batch(0, &doc("k0", vec![0.1, 0.0], 1), 2048);
+        let mut batches = HashMap::new();
+        batches.insert(uncached_ref.key.clone(), Arc::clone(&batch));
+        let view = MockBatchView {
+            batches,
+            fail_key: Some(err_ref.key.clone()),
+            read_calls: AtomicUsize::new(0),
+            gate_key: None,
+            gate_started: None,
+            gate_release: None,
+        };
+
+        for call_idx in 0..2 {
+            let (batch_idx, returned) = load_or_fetch_candidate_batch(
+                &DummyStore,
+                &cache,
+                &key,
+                &view,
+                Encoding::Int8,
+                false,
+                uncached_ref.clone(),
+                call_idx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(batch_idx, call_idx);
+            assert!(Arc::ptr_eq(&returned, &batch));
+        }
+        assert_eq!(view.read_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(observer.candidate_reads(), 2);
+        assert!(
+            cache
+                .compact_candidates
+                .get(&CheckpointPageKey {
+                    checkpoint: key.clone(),
+                    object: uncached_ref,
+                })
+                .is_none()
+        );
+        assert_eq!(cache.compact_candidates.bytes(), 0);
+
+        let err = match load_or_fetch_candidate_batch(
+            &DummyStore,
+            &cache,
+            &key,
+            &view,
+            Encoding::Int8,
+            true,
+            err_ref.clone(),
+            9,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected store read error to propagate"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("corrupt batch: cand-err"));
+        assert_eq!(view.read_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(observer.candidate_reads(), 2);
+        assert!(
+            cache
+                .compact_candidates
+                .get(&CheckpointPageKey {
+                    checkpoint: key,
+                    object: err_ref,
+                })
+                .is_none()
+        );
+        assert_eq!(cache.compact_candidates.bytes(), 0);
+        assert_eq!(cache.centroid_reads.available_permits(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_multi_microbatch_parity_and_error_scratch_recovery() {
+        use crate::snapshot::CompactPageKind;
+
+        struct ParityView {
+            clusters_list: Vec<Cluster>,
+            batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
+            docs: Vec<VersionedDocument>,
+            fail_fetch_key: Option<String>,
+            fetch_gate_key: Option<String>,
+            fetch_started: Option<Arc<Notify>>,
+            fetch_release: Option<Arc<Notify>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for ParityView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.clusters_list[0].rerank_pages[0],
+                    watermark: self.docs.len() as u64,
+                    first: &self.docs[0].document.key,
+                    last: &self.docs.last().unwrap().document.key,
+                    bytes: 128,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                Some(&self.clusters_list)
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                Ok(self.docs.clone())
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                let map: Records = self
+                    .docs
+                    .iter()
+                    .map(|r| (r.document.key.clone(), r.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                if self.fetch_gate_key.as_deref() == Some(reference.key.as_str()) {
+                    if let Some(started) = &self.fetch_started {
+                        started.notify_one();
+                    }
+                    if let Some(release) = &self.fetch_release {
+                        release.notified().await;
+                    }
+                } else {
+                    tokio::task::yield_now().await;
+                }
+                if self.fail_fetch_key.as_deref() == Some(reference.key.as_str()) {
+                    return Err(Error::Corrupt("injected fetch failure".into()));
+                }
+                Ok(Arc::clone(&self.batches[&reference.key]))
+            }
+        }
+
+        // 10 clusters * 2 docs each = 20 docs; with fetch_window = 4 (microbatch_cap = 4),
+        // cold misses trigger 3 microbatches (4 + 4 + 2) in one wave.
+        let mut docs = Vec::new();
+        let mut clusters = Vec::new();
+        let mut batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>> = HashMap::new();
+        let rerank_ref = ObjectRef {
+            key: "rerank-parity".into(),
+            bytes: 1,
+            sha256: String::new(),
+        };
+        for c in 0..10usize {
+            let center = vec![(c as f64) * 0.5, 0.0];
+            let d0 = doc(
+                &format!("d{c}-0"),
+                vec![(c as f32) * 0.5, 0.05],
+                (c * 2 + 1) as u64,
+            );
+            let d1 = doc(
+                &format!("d{c}-1"),
+                vec![(c as f32) * 0.5 + 0.1, 0.05],
+                (c * 2 + 2) as u64,
+            );
+            let payload = compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                [(0u32, &d0), (0u32, &d1)].into_iter(),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+            let batch_key = format!("cand-parity-{c}");
+            docs.push(d0);
+            docs.push(d1);
+            clusters.push(Cluster {
+                center,
+                pages: vec![ObjectRef {
+                    key: batch_key.clone(),
+                    bytes: 1024,
+                    sha256: String::new(),
+                }],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![rerank_ref.clone()],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            });
+            batches.insert(
+                batch_key,
+                Arc::new(SizedBatch {
+                    member: c,
+                    page: owned,
+                    resident_bytes: 1024,
+                }),
+            );
+        }
+
+        let key = make_test_checkpoint_key("parity");
+        let cluster_refs: Vec<&Cluster> = clusters.iter().collect();
+        let cpu = Arc::new(Semaphore::new(1));
+        let workspace =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let empty_overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+
+        let healthy_view = ParityView {
+            clusters_list: clusters.clone(),
+            batches: batches.clone(),
+            docs: docs.clone(),
+            fail_fetch_key: None,
+            fetch_gate_key: None,
+            fetch_started: None,
+            fetch_release: None,
+        };
+
+        // Pre-warmed non-pipelined cache vs cold multi-microbatch pipelined cache across
+        // both truncated (`rerank = Some(3)`) and untruncated (`rerank = Some(30)`) runs.
+        for (top_k, rerank_limit, expected_truncated) in
+            [(2usize, 3usize, true), (20usize, 30usize, false)]
+        {
+            let warm_cache = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(DummyFactory),
+                Arc::new(UnitObserver),
+            )
+            .with_centroid_read_window(4);
+            for cluster in &clusters {
+                let obj = &cluster.pages[0];
+                warm_cache.compact_candidates.remember(
+                    CheckpointPageKey {
+                        checkpoint: key.clone(),
+                        object: obj.clone(),
+                    },
+                    crate::snapshot::CachedCandidateBatch(Arc::clone(&batches[&obj.key])),
+                    1024,
+                );
+            }
+
+            let req = crate::CentroidQuery {
+                vector: &[0.0, 0.0],
+                top_k,
+                probes: 10,
+                filter: None,
+            };
+            let (non_pipe_hits, _, non_pipe_truncated) =
+                search_compact_pages_timed_with_truncation(
+                    &DummyStore,
+                    &warm_cache,
+                    Arc::clone(&cpu),
+                    &workspace,
+                    &key,
+                    &healthy_view,
+                    Encoding::Int8,
+                    &cluster_refs,
+                    &[],
+                    &[],
+                    &[],
+                    req,
+                    Some(rerank_limit),
+                    Arc::clone(&empty_overlay),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(non_pipe_truncated, expected_truncated);
+
+            let pipe_cache = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(DummyFactory),
+                Arc::new(UnitObserver),
+            )
+            .with_centroid_read_window(4);
+            let (gate, control) =
+                crate::snapshot::compact_workspace::CompactWorkspaceGate::channel();
+            let mut gated_ws = SharedCompactWorkspaceBudget::with_capacity(
+                8 * 1024 * 1024,
+                Arc::new(UnitObserver),
+            )
+            .unwrap();
+            gated_ws.set_workspace_gate(gate);
+
+            let ev_counter = tokio::task::spawn_blocking(move || {
+                let mut scored_batches = 0usize;
+                while let Ok(ev) = control.events.recv_timeout(Duration::from_secs(2)) {
+                    match ev {
+                        crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
+                            scored_batches += 1;
+                            let _ = control.release.send(());
+                        }
+                        crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
+                            let _ = control.release.send(());
+                        }
+                        crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkspaceReleased => {
+                            let _ = control.release.send(());
+                            break;
+                        }
+                    }
+                }
+                scored_batches
+            });
+
+            let (pipe_hits, _, pipe_truncated) = search_compact_pages_timed_with_truncation(
+                &DummyStore,
+                &pipe_cache,
+                Arc::clone(&cpu),
+                &gated_ws,
+                &key,
+                &healthy_view,
+                Encoding::Int8,
+                &cluster_refs,
+                &[],
+                &[],
+                &[],
+                req,
+                Some(rerank_limit),
+                Arc::clone(&empty_overlay),
+                None,
+            )
+            .await
+            .unwrap();
+            let scored_batches = ev_counter.await.unwrap();
+            assert!(
+                scored_batches >= 2,
+                "expected multi-microbatch pipelined scoring (got {scored_batches})"
+            );
+            assert_eq!(pipe_truncated, non_pipe_truncated);
+            let non_pipe_summary: Vec<_> = non_pipe_hits
+                .iter()
+                .map(|h| (h.key.clone(), h.sequence, h.distance.to_bits()))
+                .collect();
+            let pipe_summary: Vec<_> = pipe_hits
+                .iter()
+                .map(|h| (h.key.clone(), h.sequence, h.distance.to_bits()))
+                .collect();
+            assert_eq!(pipe_summary, non_pipe_summary);
+            assert_eq!(gated_ws.reserved_bytes(), 0);
+        }
+
+        // Fetch error during multi-microbatch pipelined wave must return scratch to pool,
+        // release workspace reservations, and allow subsequent healthy searches to succeed.
+        let req_parity = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 2,
+            probes: 10,
+            filter: None,
+        };
+        let (baseline_hits, _, baseline_truncated) = search_compact_pages_timed_with_truncation(
+            &DummyStore,
+            &SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(DummyFactory),
+                Arc::new(UnitObserver),
+            )
+            .with_centroid_read_window(4),
+            Arc::clone(&cpu),
+            &workspace,
+            &key,
+            &healthy_view,
+            Encoding::Int8,
+            &cluster_refs,
+            &[],
+            &[],
+            &[],
+            req_parity,
+            Some(3),
+            Arc::clone(&empty_overlay),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let recovery_cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        )
+        .with_centroid_read_window(4);
+        let recovery_ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let fetch_started = Arc::new(Notify::new());
+        let fetch_release = Arc::new(Notify::new());
+        let fetch_err_view = Arc::new(ParityView {
+            clusters_list: clusters.clone(),
+            batches: batches.clone(),
+            docs: docs.clone(),
+            fail_fetch_key: Some("cand-parity-9".into()),
+            fetch_gate_key: Some("cand-parity-9".into()),
+            fetch_started: Some(Arc::clone(&fetch_started)),
+            fetch_release: Some(Arc::clone(&fetch_release)),
+        });
+
+        let release_task = tokio::spawn({
+            let started = Arc::clone(&fetch_started);
+            let release = Arc::clone(&fetch_release);
+            async move {
+                started.notified().await;
+                release.notify_one();
+            }
+        });
+
+        let fetch_err = search_compact_pages_timed_with_truncation(
+            &DummyStore,
+            &recovery_cache,
+            Arc::clone(&cpu),
+            &recovery_ws,
+            &key,
+            fetch_err_view.as_ref(),
+            Encoding::Int8,
+            &cluster_refs,
+            &[],
+            &[],
+            &[],
+            req_parity,
+            Some(3),
+            Arc::clone(&empty_overlay),
+            None,
+        )
+        .await
+        .unwrap_err();
+        release_task.await.unwrap();
+        assert!(fetch_err.to_string().contains("injected fetch failure"));
+        assert_eq!(recovery_ws.reserved_bytes(), 0);
+        assert_eq!(recovery_cache.compact_wave_scratch.lock().len(), 1);
+
+        // Reuse the same cache/pooled scratch and workspace on a healthy search.
+        let (after_fetch_err_hits, _, after_fetch_err_truncated) =
+            search_compact_pages_timed_with_truncation(
+                &DummyStore,
+                &recovery_cache,
+                Arc::clone(&cpu),
+                &recovery_ws,
+                &key,
+                &healthy_view,
+                Encoding::Int8,
+                &cluster_refs,
+                &[],
+                &[],
+                &[],
+                req_parity,
+                Some(3),
+                Arc::clone(&empty_overlay),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_fetch_err_truncated, baseline_truncated);
+        assert_eq!(
+            after_fetch_err_hits
+                .iter()
+                .map(|h| (&h.key, h.sequence, h.distance.to_bits()))
+                .collect::<Vec<_>>(),
+            baseline_hits
+                .iter()
+                .map(|h| (&h.key, h.sequence, h.distance.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(recovery_ws.reserved_bytes(), 0);
+
+        // Worker error during later microbatch must release workspace reservations and recover
+        // cleanly for subsequent queries.
+        let worker_err_cache =
+            SnapshotCache::new(0, Arc::new(DummyFactory), Arc::new(UnitObserver))
+                .with_centroid_read_window(4);
+        let mut bad_batches = batches;
+        bad_batches.insert("cand-parity-6".into(), Arc::new(CorruptWorkerBatch));
+        let worker_err_view = ParityView {
+            clusters_list: clusters.clone(),
+            batches: bad_batches,
+            docs: docs.clone(),
+            fail_fetch_key: None,
+            fetch_gate_key: None,
+            fetch_started: None,
+            fetch_release: None,
+        };
+        let worker_err = search_compact_pages_timed_with_truncation(
+            &DummyStore,
+            &worker_err_cache,
+            Arc::clone(&cpu),
+            &recovery_ws,
+            &key,
+            &worker_err_view,
+            Encoding::Int8,
+            &cluster_refs,
+            &[],
+            &[],
+            &[],
+            req_parity,
+            Some(3),
+            Arc::clone(&empty_overlay),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            worker_err
+                .to_string()
+                .contains("injected worker scoring error")
+        );
+        assert_eq!(recovery_ws.reserved_bytes(), 0);
+
+        let (after_worker_err_hits, _, after_worker_err_truncated) =
+            search_compact_pages_timed_with_truncation(
+                &DummyStore,
+                &worker_err_cache,
+                cpu,
+                &recovery_ws,
+                &key,
+                &healthy_view,
+                Encoding::Int8,
+                &cluster_refs,
+                &[],
+                &[],
+                &[],
+                req_parity,
+                Some(3),
+                empty_overlay,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_worker_err_truncated, baseline_truncated);
+        assert_eq!(
+            after_worker_err_hits
+                .iter()
+                .map(|h| (&h.key, h.sequence, h.distance.to_bits()))
+                .collect::<Vec<_>>(),
+            baseline_hits
+                .iter()
+                .map(|h| (&h.key, h.sequence, h.distance.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(recovery_ws.reserved_bytes(), 0);
     }
 }
