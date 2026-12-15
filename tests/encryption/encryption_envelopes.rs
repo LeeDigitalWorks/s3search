@@ -153,7 +153,7 @@ async fn malformed_structures_fail_before_key_manager_and_payload_authentication
     for (name, at, value) in [
         ("magic", 0, 0),
         ("version", 4, 3),
-        ("algorithm", 8, 2),
+        ("algorithm", 8, 3),
         ("flags", 10, 1),
         ("reserved", 48, 1),
         ("directory_reserved", directory + 13, 1),

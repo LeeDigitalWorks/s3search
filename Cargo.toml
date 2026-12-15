@@ -32,6 +32,7 @@ resolver = "3"
 base64 = "=0.23.1"
 aws-sdk-kms = { version = "=1.123.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
+aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 getrandom = "=0.4.4"
 zeroize = "=1.9.1"
 zstd = "=0.13.3"

@@ -8,6 +8,7 @@ use aes_gcm::{
     aead::{Aead, AeadInOut, Payload, inout::InOutBuf},
 };
 use async_trait::async_trait;
+use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
@@ -19,7 +20,10 @@ use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
@@ -29,19 +33,21 @@ mod object_store;
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const ENVELOPE_ALG_AES256_GCM_V1: u16 = 1;
-// Reserved: `2` = hybrid ML-KEM-1024 + AES-256-GCM key wrapping (`S3SE` PQC agility).
+pub const ENVELOPE_ALG_HYBRID_MLKEM1024_AES256_GCM_V1: u16 = 2;
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum EnvelopeAlgorithm {
     Aes256GcmV1 = ENVELOPE_ALG_AES256_GCM_V1,
+    HybridMlKem1024Aes256GcmV1 = ENVELOPE_ALG_HYBRID_MLKEM1024_AES256_GCM_V1,
 }
 
 impl EnvelopeAlgorithm {
     pub fn from_u16(raw: u16) -> Result<Self> {
         match raw {
             ENVELOPE_ALG_AES256_GCM_V1 => Ok(Self::Aes256GcmV1),
+            ENVELOPE_ALG_HYBRID_MLKEM1024_AES256_GCM_V1 => Ok(Self::HybridMlKem1024Aes256GcmV1),
             _ => Err(corrupt("unsupported encrypted algorithm")),
         }
     }
@@ -105,6 +111,24 @@ pub trait KeyManager: Send + Sync {
         wrapped: &WrappedKey,
     ) -> Result<SecretKey>;
 
+    /// Envelope algorithm identifier stamped into new `S3SE` headers.
+    fn envelope_algorithm(&self) -> EnvelopeAlgorithm {
+        EnvelopeAlgorithm::Aes256GcmV1
+    }
+
+    /// Unwrap a data key while enforcing that `algorithm` is authorized for the key.
+    async fn unwrap_data_key_for_algorithm(
+        &self,
+        context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        if algorithm != self.envelope_algorithm() {
+            return Err(corrupt("envelope algorithm mismatch"));
+        }
+        self.unwrap_data_key(context, wrapped).await
+    }
+
     /// Monotonic epoch bumped on reload/rotation so callers invalidate cached DEKs.
     fn unwrap_epoch(&self) -> u64 {
         0
@@ -128,6 +152,7 @@ pub struct ChunkInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopeInfo {
     pub format_version: u32,
+    pub algorithm: EnvelopeAlgorithm,
     pub plaintext_bytes: u64,
     pub chunk_size: u32,
     pub index: IndexId,
@@ -319,8 +344,10 @@ fn parse_inner(encoded: &[u8], mode: ParseMode) -> Result<Parsed<'_>> {
     }
     let mut reader = Reader {
         bytes: encoded,
-        position: 12,
+        position: 8,
     };
+    let algorithm = EnvelopeAlgorithm::from_u16(reader.u16()?)?;
+    reader.take(2)?; // flags already validated in peek_envelope_header_bytes
     let header_bytes = reader.u32()?;
     let plain_bytes = reader.u64()?;
     let chunk_size = reader.u32()?;
@@ -394,6 +421,7 @@ fn parse_inner(encoded: &[u8], mode: ParseMode) -> Result<Parsed<'_>> {
     Ok(Parsed {
         info: EnvelopeInfo {
             format_version: FORMAT_VERSION,
+            algorithm,
             plaintext_bytes: plain_bytes,
             chunk_size,
             index: context.index,
@@ -724,7 +752,12 @@ fn random(bytes: &mut [u8]) -> Result<()> {
 fn cipher(key: &SecretKey) -> Result<Aes256Gcm> {
     Aes256Gcm::new_from_slice(key.as_bytes()).map_err(|_| corrupt("data key length"))
 }
-fn seal(context: &KeyContext, plaintext: &[u8], key: DataKey) -> Result<Bytes> {
+fn seal(
+    context: &KeyContext,
+    algorithm: EnvelopeAlgorithm,
+    plaintext: &[u8],
+    key: DataKey,
+) -> Result<Bytes> {
     validate_wrapped(&key.wrapped)?;
     let context = context_bytes(context)?;
     let mut chunks: Vec<(bool, Zeroizing<Vec<u8>>, usize)> = Vec::new();
@@ -750,7 +783,7 @@ fn seal(context: &KeyContext, plaintext: &[u8], key: DataKey) -> Result<Bytes> {
     let mut header = Vec::with_capacity(header_len);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header.extend_from_slice(&(EnvelopeAlgorithm::Aes256GcmV1 as u16).to_le_bytes());
+    header.extend_from_slice(&(algorithm as u16).to_le_bytes());
     header.extend_from_slice(&0u16.to_le_bytes());
     header.extend_from_slice(&(header_len as u32).to_le_bytes());
     header.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
@@ -1228,6 +1261,7 @@ struct CachedDek {
     tenant: String,
     index: String,
     object_key: String,
+    algorithm: EnvelopeAlgorithm,
     key_id: String,
     wrapped_len: usize,
     epoch: u64,
@@ -1251,10 +1285,16 @@ impl DekCache {
         }
     }
 
-    fn key_digest(context: &KeyContext, wrapped: &WrappedKey) -> [u8; 32] {
+    fn key_digest(
+        context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
+        wrapped: &WrappedKey,
+    ) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"s3search-dek-cache-v1\0");
+        let alg_bytes = (algorithm as u16).to_le_bytes();
         for part in [
+            alg_bytes.as_slice(),
             context.index.tenant.as_bytes(),
             context.index.index.as_bytes(),
             context.object_key.as_bytes(),
@@ -1271,6 +1311,7 @@ impl DekCache {
         &self,
         digest: &[u8; 32],
         context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
         wrapped: &WrappedKey,
         epoch: u64,
     ) -> Option<SecretKey> {
@@ -1283,6 +1324,7 @@ impl DekCache {
         let entry = cache.peek(digest)?;
         let invalidate = now >= entry.expires
             || entry.epoch != epoch
+            || entry.algorithm != algorithm
             || entry.tenant != context.index.tenant
             || entry.index != context.index.index
             || entry.object_key != context.object_key
@@ -1299,6 +1341,7 @@ impl DekCache {
         &self,
         digest: [u8; 32],
         context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
         wrapped: &WrappedKey,
         epoch: u64,
         key: &SecretKey,
@@ -1319,6 +1362,7 @@ impl DekCache {
                 tenant: context.index.tenant.clone(),
                 index: context.index.index.clone(),
                 object_key: context.object_key.clone(),
+                algorithm,
                 key_id: wrapped.key_id.clone(),
                 wrapped_len: wrapped.bytes.len(),
                 epoch,
@@ -1469,6 +1513,8 @@ pub fn plan_physical_read(inputs: PhysicalReadInputs) -> PhysicalReadStrategy {
     }
 }
 
+type PendingDekCacheEntry = (u64, EnvelopeAlgorithm, [u8; 32], Zeroizing<[u8; 32]>);
+
 pub struct EnvelopeCodec {
     #[cfg(test)]
     pub(crate) encryption_cpu_contention: Option<EncryptionCpuContention>,
@@ -1546,16 +1592,21 @@ impl EnvelopeCodec {
     async fn unwrap_data_key_cached(
         &self,
         context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
         wrapped: &WrappedKey,
-    ) -> Result<(SecretKey, Option<(u64, [u8; 32], Zeroizing<[u8; 32]>)>)> {
+    ) -> Result<(SecretKey, Option<PendingDekCacheEntry>)> {
         let epoch = self.keys.unwrap_epoch();
-        let digest = DekCache::key_digest(context, wrapped);
-        if let Some(cached) = self.dek_cache.get(&digest, context, wrapped, epoch) {
+        let digest = DekCache::key_digest(context, algorithm, wrapped);
+        if let Some(cached) = self
+            .dek_cache
+            .get(&digest, context, algorithm, wrapped, epoch)
+        {
             return Ok((cached, None));
         }
         let unwrapped = tokio::time::timeout(
             Duration::from_secs(2),
-            self.keys.unwrap_data_key(context, wrapped),
+            self.keys
+                .unwrap_data_key_for_algorithm(context, algorithm, wrapped),
         )
         .await
         .map_err(|_| Error::Dependency("key manager deadline exceeded".into()))??;
@@ -1565,7 +1616,14 @@ impl EnvelopeCodec {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_some()
-            .then(|| (epoch, digest, Zeroizing::new(*unwrapped.as_bytes())));
+            .then(|| {
+                (
+                    epoch,
+                    algorithm,
+                    digest,
+                    Zeroizing::new(*unwrapped.as_bytes()),
+                )
+            });
         Ok((unwrapped, pending_cache))
     }
 
@@ -1573,11 +1631,12 @@ impl EnvelopeCodec {
         &self,
         context: &KeyContext,
         wrapped: &WrappedKey,
-        pending: Option<(u64, [u8; 32], Zeroizing<[u8; 32]>)>,
+        pending: Option<PendingDekCacheEntry>,
     ) {
-        if let Some((epoch, digest, raw_key)) = pending {
+        if let Some((epoch, algorithm, digest, raw_key)) = pending {
             let key = SecretKey::new(*raw_key);
-            self.dek_cache.insert(digest, context, wrapped, epoch, &key);
+            self.dek_cache
+                .insert(digest, context, algorithm, wrapped, epoch, &key);
         }
     }
 
@@ -1695,7 +1754,7 @@ impl EnvelopeCodec {
             .map_err(|_| Error::Capacity("recipe operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
             let (key, pending_cache) = self
-                .unwrap_data_key_cached(context, &parsed.wrapped)
+                .unwrap_data_key_cached(context, parsed.info.algorithm, &parsed.wrapped)
                 .await?;
             let cpu = self
                 .cpu
@@ -1750,7 +1809,7 @@ impl EnvelopeCodec {
             .map_err(|_| Error::Capacity("recipe operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
             let (key, pending_cache) = self
-                .unwrap_data_key_cached(context, &parsed.wrapped)
+                .unwrap_data_key_cached(context, parsed.info.algorithm, &parsed.wrapped)
                 .await?;
             let cpu = self
                 .cpu
@@ -1789,6 +1848,7 @@ impl EnvelopeCodec {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity("encryption operations".into()))?;
         tokio::time::timeout(Duration::from_secs(10), async {
+            let algorithm = self.keys.envelope_algorithm();
             let key =
                 tokio::time::timeout(Duration::from_secs(2), self.keys.generate_data_key(context))
                     .await
@@ -1811,12 +1871,12 @@ impl EnvelopeCodec {
             let context = context.clone();
             if plaintext.len() <= SMALL_PAYLOAD_INLINE_BYTES {
                 let _cpu = cpu;
-                return seal(&context, plaintext, key);
+                return seal(&context, algorithm, plaintext, key);
             }
             let plaintext = Zeroizing::new(plaintext.to_vec());
             tokio::task::spawn_blocking(move || {
                 let _cpu = cpu;
-                seal(&context, &plaintext, key)
+                seal(&context, algorithm, &plaintext, key)
             })
             .await
             .map_err(|_| Error::Dependency("encryption worker failed".into()))?
@@ -1857,7 +1917,9 @@ impl EnvelopeCodec {
         }
         let Parsed { info, wrapped, .. } = parsed;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let (key, pending_cache) = self.unwrap_data_key_cached(context, &wrapped).await?;
+            let (key, pending_cache) = self
+                .unwrap_data_key_cached(context, info.algorithm, &wrapped)
+                .await?;
             // The operation permit bounds this queue, and the read deadline
             // includes the time spent waiting for a CPU slot.
             let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
@@ -2207,7 +2269,7 @@ impl EnvelopeCodec {
             let total_cipher_bytes: usize = fetched_map.values().map(Bytes::len).sum();
 
             let (key, pending_dek_cache) = self
-                .unwrap_data_key_cached(context, &resolved.wrapped)
+                .unwrap_data_key_cached(context, resolved.info.algorithm, &resolved.wrapped)
                 .await?;
             let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
                 self.cpu.clone(),
@@ -2632,6 +2694,24 @@ fn open_encoded(info: &EnvelopeInfo, encoded: &[u8], key: SecretKey) -> Result<B
     open(info, header, body, key)
 }
 
+const MAX_KEY_VERSIONS: usize = 32;
+const HYBRID_MLKEM1024_WRAP_VERSION: u8 = 2;
+const ML_KEM_1024_CIPHERTEXT_LEN: usize = 1568;
+const ML_KEM_1024_PUBLIC_KEY_OFFSET_IN_SECRET: usize = 1536;
+const ML_KEM_1024_PUBLIC_KEY_LEN: usize = 1568;
+const HYBRID_MLKEM1024_WRAPPED_KEY_LEN: usize = 1 + ML_KEM_1024_CIPHERTEXT_LEN + 12 + 48;
+
+fn validate_tenant_key_manager_args(tenant: &str, id: &str) -> Result<()> {
+    crate::query::validate_id(&IndexId {
+        tenant: tenant.to_owned(),
+        index: "key_policy".into(),
+    })?;
+    if !self::key_id(id) {
+        return Err(Error::Invalid("invalid local key identifier".into()));
+    }
+    Ok(())
+}
+
 /// Local envelope key provider. Callers supply and retain versioned tenant KEKs.
 pub struct LocalKeyManager {
     tenant: String,
@@ -2644,13 +2724,7 @@ struct LocalKeys {
 }
 impl LocalKeyManager {
     pub fn new(tenant: String, key_id: String, key: SecretKey) -> Result<Self> {
-        crate::query::validate_id(&IndexId {
-            tenant: tenant.clone(),
-            index: "key_policy".into(),
-        })?;
-        if !self::key_id(&key_id) {
-            return Err(Error::Invalid("invalid local key identifier".into()));
-        }
+        validate_tenant_key_manager_args(&tenant, &key_id)?;
         let mut keys = BTreeMap::new();
         keys.insert(key_id.clone(), key);
         Ok(Self {
@@ -2669,7 +2743,7 @@ impl LocalKeyManager {
         if state.keys.contains_key(&key_id) {
             return Err(Error::AlreadyExists);
         }
-        if state.keys.len() >= 32 {
+        if state.keys.len() >= MAX_KEY_VERSIONS {
             return Err(Error::Capacity("local key versions".into()));
         }
         state.keys.insert(key_id.clone(), key);
@@ -2690,6 +2764,34 @@ fn wrap_aad(context: &[u8], id: &str) -> Vec<u8> {
     bytes.extend_from_slice(&(id.len() as u16).to_le_bytes());
     bytes.extend_from_slice(id.as_bytes());
     bytes
+}
+fn unwrap_local_aes256_gcm(
+    kek: &SecretKey,
+    scope: &[u8],
+    wrapped: &WrappedKey,
+) -> Result<SecretKey> {
+    if wrapped.bytes.len() != 60 {
+        return Err(corrupt("local wrapped key length"));
+    }
+    let wrap_nonce: [u8; 12] = wrapped.bytes[..12]
+        .try_into()
+        .map_err(|_| corrupt("local wrapped key length"))?;
+    let plaintext = Zeroizing::new(
+        cipher(kek)?
+            .decrypt(
+                &Nonce::from(wrap_nonce),
+                Payload {
+                    msg: &wrapped.bytes[12..],
+                    aad: &wrap_aad(scope, &wrapped.key_id),
+                },
+            )
+            .map_err(|_| corrupt("wrapped key authentication"))?,
+    );
+    let key: [u8; 32] = plaintext
+        .as_slice()
+        .try_into()
+        .map_err(|_| corrupt("unwrapped data key length"))?;
+    Ok(SecretKey::new(key))
 }
 #[async_trait]
 impl KeyManager for LocalKeyManager {
@@ -2730,33 +2832,406 @@ impl KeyManager for LocalKeyManager {
     ) -> Result<SecretKey> {
         let scope = self.check(context)?;
         validate_wrapped(wrapped)?;
-        if wrapped.bytes.len() != 60 {
-            return Err(corrupt("local wrapped key length"));
-        }
         let state = self.state.read().await;
         let kek = state
             .keys
             .get(&wrapped.key_id)
             .ok_or_else(|| Error::Dependency("required key version unavailable".into()))?;
-        let wrap_nonce: [u8; 12] = wrapped.bytes[..12]
-            .try_into()
-            .map_err(|_| corrupt("local wrapped key length"))?;
-        let plaintext = Zeroizing::new(
-            cipher(kek)?
-                .decrypt(
-                    &Nonce::from(wrap_nonce),
-                    Payload {
-                        msg: &wrapped.bytes[12..],
-                        aad: &wrap_aad(&scope, &wrapped.key_id),
-                    },
-                )
-                .map_err(|_| corrupt("wrapped key authentication"))?,
+        unwrap_local_aes256_gcm(kek, &scope, wrapped)
+    }
+}
+
+enum HybridKeyEntry {
+    HybridMlKem1024 {
+        classical_kek: SecretKey,
+        ml_kem_private: Zeroizing<Vec<u8>>,
+        ml_kem_public: Vec<u8>,
+    },
+    LegacyAes256Gcm(SecretKey),
+}
+
+struct HybridKeys {
+    current: String,
+    keys: BTreeMap<String, HybridKeyEntry>,
+}
+
+/// Hybrid post-quantum (`ML-KEM-1024` + `AES-256-GCM`) envelope key provider with
+/// read-only `alg_id = 1` unwrap support for rolling upgrades.
+pub struct HybridMlKemKeyManager {
+    tenant: String,
+    state: RwLock<HybridKeys>,
+    epoch: AtomicU64,
+}
+
+fn generate_hybrid_key_entry(classical_kek: SecretKey) -> Result<HybridKeyEntry> {
+    let dk = DecapsulationKey::generate(&ML_KEM_1024)
+        .map_err(|_| Error::Dependency("ML-KEM-1024 key generation failed".into()))?;
+    let dk_bytes = dk
+        .key_bytes()
+        .map_err(|_| corrupt("ML-KEM-1024 private key encoding failed"))?;
+    let ek = dk
+        .encapsulation_key()
+        .map_err(|_| corrupt("ML-KEM-1024 public key extraction failed"))?;
+    let ek_bytes = ek
+        .key_bytes()
+        .map_err(|_| corrupt("ML-KEM-1024 public key encoding failed"))?;
+    Ok(HybridKeyEntry::HybridMlKem1024 {
+        classical_kek,
+        ml_kem_private: Zeroizing::new(dk_bytes.as_ref().to_vec()),
+        ml_kem_public: ek_bytes.as_ref().to_vec(),
+    })
+}
+
+fn hybrid_entry_from_secret_key(
+    classical_kek: SecretKey,
+    ml_kem_secret_key: &[u8],
+) -> Result<HybridKeyEntry> {
+    let dk = DecapsulationKey::new(&ML_KEM_1024, ml_kem_secret_key)
+        .map_err(|_| corrupt("invalid ML-KEM-1024 private key"))?;
+    // `DecapsulationKey::new` does not populate `encapsulation_key()`; FIPS 203
+    // places `ek` directly after `dk_PKE` inside `dk`.
+    let ek_slice = ml_kem_secret_key
+        .get(
+            ML_KEM_1024_PUBLIC_KEY_OFFSET_IN_SECRET
+                ..ML_KEM_1024_PUBLIC_KEY_OFFSET_IN_SECRET + ML_KEM_1024_PUBLIC_KEY_LEN,
+        )
+        .ok_or_else(|| corrupt("invalid ML-KEM-1024 private key length"))?;
+    let ek = EncapsulationKey::new(&ML_KEM_1024, ek_slice)
+        .map_err(|_| corrupt("invalid ML-KEM-1024 public key"))?;
+    let (ct, ss_enc) = ek
+        .encapsulate()
+        .map_err(|_| corrupt("ML-KEM-1024 consistency encapsulation failed"))?;
+    let ss_dec = dk
+        .decapsulate(ct)
+        .map_err(|_| corrupt("invalid ML-KEM-1024 private key"))?;
+    if ss_enc.as_ref() != ss_dec.as_ref() {
+        return Err(corrupt("ML-KEM-1024 keypair consistency check failed"));
+    }
+    let ml_kem_public = ek
+        .key_bytes()
+        .map_err(|_| corrupt("ML-KEM-1024 public key encoding failed"))?
+        .as_ref()
+        .to_vec();
+    Ok(HybridKeyEntry::HybridMlKem1024 {
+        classical_kek,
+        ml_kem_private: Zeroizing::new(ml_kem_secret_key.to_vec()),
+        ml_kem_public,
+    })
+}
+
+fn kek_info(scope: &[u8], key_id: &str) -> Vec<u8> {
+    let mut info = Vec::with_capacity(34 + scope.len() + 2 + key_id.len());
+    info.extend_from_slice(b"s3search-hybrid-mlkem1024-kek-v1\0");
+    info.extend_from_slice(&(scope.len() as u16).to_le_bytes());
+    info.extend_from_slice(scope);
+    info.extend_from_slice(&(key_id.len() as u16).to_le_bytes());
+    info.extend_from_slice(key_id.as_bytes());
+    info
+}
+
+fn hybrid_wrap_aad(
+    algorithm: EnvelopeAlgorithm,
+    scope: &[u8],
+    key_id: &str,
+    kem_ct: &[u8],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(34 + 2 + scope.len() + 2 + key_id.len() + kem_ct.len());
+    aad.extend_from_slice(b"s3search-hybrid-mlkem1024-wrap-v1\0");
+    aad.extend_from_slice(&(algorithm as u16).to_le_bytes());
+    aad.extend_from_slice(scope);
+    aad.extend_from_slice(&(key_id.len() as u16).to_le_bytes());
+    aad.extend_from_slice(key_id.as_bytes());
+    aad.extend_from_slice(kem_ct);
+    aad
+}
+
+fn derive_hybrid_kek(
+    classical_kek: &SecretKey,
+    kem_ct: &[u8],
+    kem_ss: &[u8],
+    scope: &[u8],
+    key_id: &str,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(
+        classical_kek.as_bytes().len() + kem_ss.len(),
+    ));
+    ikm.extend_from_slice(classical_kek.as_bytes());
+    ikm.extend_from_slice(kem_ss);
+    let mut hybrid_kek = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<Sha256>::new(Some(kem_ct), &ikm)
+        .expand(&kek_info(scope, key_id), &mut *hybrid_kek)
+        .map_err(|_| corrupt("hybrid key derivation failed"))?;
+    Ok(hybrid_kek)
+}
+
+impl HybridMlKemKeyManager {
+    pub fn generate(tenant: String, key_id: String, classical_kek: SecretKey) -> Result<Self> {
+        validate_tenant_key_manager_args(&tenant, &key_id)?;
+        let entry = generate_hybrid_key_entry(classical_kek)?;
+        let mut keys = BTreeMap::new();
+        keys.insert(key_id.clone(), entry);
+        Ok(Self {
+            tenant,
+            state: RwLock::new(HybridKeys {
+                current: key_id,
+                keys,
+            }),
+            epoch: AtomicU64::new(0),
+        })
+    }
+
+    pub fn from_keypair_bytes(
+        tenant: String,
+        key_id: String,
+        classical_kek: SecretKey,
+        ml_kem_secret_key: &[u8],
+    ) -> Result<Self> {
+        validate_tenant_key_manager_args(&tenant, &key_id)?;
+        let entry = hybrid_entry_from_secret_key(classical_kek, ml_kem_secret_key)?;
+        let mut keys = BTreeMap::new();
+        keys.insert(key_id.clone(), entry);
+        Ok(Self {
+            tenant,
+            state: RwLock::new(HybridKeys {
+                current: key_id,
+                keys,
+            }),
+            epoch: AtomicU64::new(0),
+        })
+    }
+
+    pub async fn rotate_hybrid(&self, key_id: String, classical_kek: SecretKey) -> Result<()> {
+        if !self::key_id(&key_id) {
+            return Err(Error::Invalid("invalid hybrid key identifier".into()));
+        }
+        let mut state = self.state.write().await;
+        if state.keys.contains_key(&key_id) {
+            return Err(Error::AlreadyExists);
+        }
+        if state.keys.len() >= MAX_KEY_VERSIONS {
+            return Err(Error::Capacity("hybrid key versions".into()));
+        }
+        let entry = generate_hybrid_key_entry(classical_kek)?;
+        state.keys.insert(key_id.clone(), entry);
+        state.current = key_id;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub async fn register_legacy_aes256_gcm_key(
+        &self,
+        key_id: String,
+        classical_kek: SecretKey,
+    ) -> Result<()> {
+        if !self::key_id(&key_id) {
+            return Err(Error::Invalid("invalid legacy key identifier".into()));
+        }
+        let mut state = self.state.write().await;
+        if state.keys.contains_key(&key_id) {
+            return Err(Error::AlreadyExists);
+        }
+        if state.keys.len() >= MAX_KEY_VERSIONS {
+            return Err(Error::Capacity("hybrid key versions".into()));
+        }
+        state
+            .keys
+            .insert(key_id, HybridKeyEntry::LegacyAes256Gcm(classical_kek));
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub async fn encapsulation_key_bytes(&self, key_id: &str) -> Result<Option<Vec<u8>>> {
+        let state = self.state.read().await;
+        Ok(match state.keys.get(key_id) {
+            Some(HybridKeyEntry::HybridMlKem1024 { ml_kem_public, .. }) => {
+                Some(ml_kem_public.clone())
+            }
+            Some(HybridKeyEntry::LegacyAes256Gcm(_)) | None => None,
+        })
+    }
+
+    fn check(&self, context: &KeyContext) -> Result<Vec<u8>> {
+        if context.index.tenant != self.tenant {
+            return Err(Error::Unauthorized);
+        }
+        context_bytes(context)
+    }
+}
+
+#[async_trait]
+impl KeyManager for HybridMlKemKeyManager {
+    fn envelope_algorithm(&self) -> EnvelopeAlgorithm {
+        EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+    }
+
+    fn unwrap_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+        let scope = self.check(context)?;
+        let state = self.state.read().await;
+        let current = state
+            .keys
+            .get(&state.current)
+            .ok_or_else(|| corrupt("hybrid wrapping key missing"))?;
+        let (classical_kek, ml_kem_public) = match current {
+            HybridKeyEntry::HybridMlKem1024 {
+                classical_kek,
+                ml_kem_public,
+                ..
+            } => (classical_kek, ml_kem_public),
+            HybridKeyEntry::LegacyAes256Gcm(_) => {
+                return Err(corrupt("current hybrid key cannot be legacy"));
+            }
+        };
+        let ek = EncapsulationKey::new(&ML_KEM_1024, ml_kem_public)
+            .map_err(|_| corrupt("invalid ML-KEM-1024 public key"))?;
+        let (kem_ct, kem_ss) = ek
+            .encapsulate()
+            .map_err(|_| corrupt("hybrid ML-KEM encapsulation failed"))?;
+        if kem_ct.as_ref().len() != ML_KEM_1024_CIPHERTEXT_LEN {
+            return Err(corrupt("unexpected ML-KEM-1024 ciphertext length"));
+        }
+        let hybrid_kek = derive_hybrid_kek(
+            classical_kek,
+            kem_ct.as_ref(),
+            kem_ss.as_ref(),
+            &scope,
+            &state.current,
+        )?;
+        drop(kem_ss);
+
+        let mut plaintext = SecretKey::new([0u8; 32]);
+        random(&mut *plaintext.0)?;
+        let mut wrap_nonce = [0u8; 12];
+        random(&mut wrap_nonce)?;
+        let aad = hybrid_wrap_aad(
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+            &scope,
+            &state.current,
+            kem_ct.as_ref(),
         );
-        let key: [u8; 32] = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| corrupt("unwrapped data key length"))?;
-        Ok(SecretKey::new(key))
+        let aes = Aes256Gcm::new_from_slice(&*hybrid_kek)
+            .map_err(|_| corrupt("hybrid wrapping key length"))?;
+        let ciphertext = aes
+            .encrypt(
+                &Nonce::from(wrap_nonce),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| corrupt("hybrid key wrapping failed"))?;
+        let mut wrapped_bytes = Vec::with_capacity(HYBRID_MLKEM1024_WRAPPED_KEY_LEN);
+        wrapped_bytes.push(HYBRID_MLKEM1024_WRAP_VERSION);
+        wrapped_bytes.extend_from_slice(kem_ct.as_ref());
+        wrapped_bytes.extend_from_slice(&wrap_nonce);
+        wrapped_bytes.extend_from_slice(&ciphertext);
+        debug_assert_eq!(wrapped_bytes.len(), HYBRID_MLKEM1024_WRAPPED_KEY_LEN);
+        Ok(DataKey {
+            plaintext,
+            wrapped: WrappedKey {
+                key_id: state.current.clone(),
+                bytes: wrapped_bytes,
+            },
+        })
+    }
+
+    async fn unwrap_data_key(
+        &self,
+        context: &KeyContext,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        self.unwrap_data_key_for_algorithm(
+            context,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+            wrapped,
+        )
+        .await
+    }
+
+    async fn unwrap_data_key_for_algorithm(
+        &self,
+        context: &KeyContext,
+        algorithm: EnvelopeAlgorithm,
+        wrapped: &WrappedKey,
+    ) -> Result<SecretKey> {
+        let scope = self.check(context)?;
+        validate_wrapped(wrapped)?;
+        let state = self.state.read().await;
+        let entry = state
+            .keys
+            .get(&wrapped.key_id)
+            .ok_or_else(|| Error::Dependency("required key version unavailable".into()))?;
+        match (algorithm, entry) {
+            (
+                EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                HybridKeyEntry::HybridMlKem1024 {
+                    classical_kek,
+                    ml_kem_private,
+                    ..
+                },
+            ) => {
+                if wrapped.bytes.len() != HYBRID_MLKEM1024_WRAPPED_KEY_LEN
+                    || wrapped.bytes[0] != HYBRID_MLKEM1024_WRAP_VERSION
+                {
+                    return Err(corrupt("hybrid wrapped key format"));
+                }
+                let nonce_start = 1 + ML_KEM_1024_CIPHERTEXT_LEN;
+                let ct_start = nonce_start + 12;
+                let kem_ct = &wrapped.bytes[1..nonce_start];
+                let wrap_nonce: [u8; 12] = wrapped.bytes[nonce_start..ct_start]
+                    .try_into()
+                    .map_err(|_| corrupt("hybrid wrapped key format"))?;
+                let ct_tag = &wrapped.bytes[ct_start..];
+                let dk = DecapsulationKey::new(&ML_KEM_1024, ml_kem_private)
+                    .map_err(|_| corrupt("invalid ML-KEM-1024 private key"))?;
+                let kem_ss = dk
+                    .decapsulate(Ciphertext::from(kem_ct))
+                    .map_err(|_| corrupt("hybrid ML-KEM decapsulation failed"))?;
+                let hybrid_kek = derive_hybrid_kek(
+                    classical_kek,
+                    kem_ct,
+                    kem_ss.as_ref(),
+                    &scope,
+                    &wrapped.key_id,
+                )?;
+                drop(kem_ss);
+                let aad = hybrid_wrap_aad(
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &scope,
+                    &wrapped.key_id,
+                    kem_ct,
+                );
+                let aes = Aes256Gcm::new_from_slice(&*hybrid_kek)
+                    .map_err(|_| corrupt("hybrid wrapping key length"))?;
+                let plaintext = Zeroizing::new(
+                    aes.decrypt(
+                        &Nonce::from(wrap_nonce),
+                        Payload {
+                            msg: ct_tag,
+                            aad: &aad,
+                        },
+                    )
+                    .map_err(|_| corrupt("wrapped key authentication"))?,
+                );
+                let key: [u8; 32] = plaintext
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| corrupt("unwrapped data key length"))?;
+                Ok(SecretKey::new(key))
+            }
+            (EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1, HybridKeyEntry::LegacyAes256Gcm(_)) => {
+                Err(corrupt("legacy key cannot unwrap hybrid envelope"))
+            }
+            (EnvelopeAlgorithm::Aes256GcmV1, HybridKeyEntry::HybridMlKem1024 { .. }) => {
+                Err(corrupt("downgrade to legacy envelope algorithm rejected"))
+            }
+            (EnvelopeAlgorithm::Aes256GcmV1, HybridKeyEntry::LegacyAes256Gcm(kek)) => {
+                unwrap_local_aes256_gcm(kek, &scope, wrapped)
+            }
+        }
     }
 }
 
@@ -3096,12 +3571,16 @@ mod tests {
     }
 
     #[test]
-    fn envelope_algorithm_accepts_aes256_gcm_v1_and_rejects_reserved_or_unknown() {
+    fn envelope_algorithm_accepts_v1_and_hybrid_v2_and_rejects_unknown() {
         assert_eq!(
             EnvelopeAlgorithm::from_u16(ENVELOPE_ALG_AES256_GCM_V1).unwrap(),
             EnvelopeAlgorithm::Aes256GcmV1
         );
-        for unsupported in [0u16, 2u16, 99u16] {
+        assert_eq!(
+            EnvelopeAlgorithm::from_u16(ENVELOPE_ALG_HYBRID_MLKEM1024_AES256_GCM_V1).unwrap(),
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        for unsupported in [0u16, 3u16, 99u16] {
             assert!(matches!(
                 EnvelopeAlgorithm::from_u16(unsupported),
                 Err(Error::Corrupt(_))
@@ -5725,5 +6204,469 @@ mod tests {
                 "strategy {strategy:?} range count unexpected: {count_err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hybrid_mlkem1024_round_trip_ranges_and_recipe() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let scoped = scoped_context("tenant", "index", "77777777-7777-4777-8777-777777777777");
+        let ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+        let keys = Arc::new(
+            HybridMlKemKeyManager::generate(
+                "tenant".into(),
+                "hybrid-v1".into(),
+                SecretKey::new([0x42; 32]),
+            )
+            .unwrap(),
+        );
+        let pub_bytes = keys
+            .encapsulation_key_bytes("hybrid-v1")
+            .await
+            .unwrap()
+            .expect("hybrid encapsulation key present");
+        assert_eq!(pub_bytes.len(), ML_KEM_1024_PUBLIC_KEY_LEN);
+        assert!(
+            keys.encapsulation_key_bytes("missing-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let codec = EnvelopeCodec::new(keys);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&compressible_bytes(CHUNK_BYTES));
+        payload.extend_from_slice(&pseudo_random_bytes(CHUNK_BYTES + 777, 1337));
+
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(
+            info.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(info.key_id, "hybrid-v1");
+        assert_eq!(
+            u16::from_le_bytes(encoded[8..10].try_into().unwrap()),
+            ENVELOPE_ALG_HYBRID_MLKEM1024_AES256_GCM_V1
+        );
+        let parsed_prefix = parse_envelope_header_prefix(&encoded[..info.header_bytes as usize])
+            .expect("header prefix parses");
+        assert_eq!(
+            parsed_prefix.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        let parsed = parse(&encoded).unwrap();
+        assert_eq!(parsed.wrapped.bytes.len(), HYBRID_MLKEM1024_WRAPPED_KEY_LEN);
+        assert_eq!(parsed.wrapped.bytes[0], HYBRID_MLKEM1024_WRAP_VERSION);
+
+        let decrypted = codec.decrypt(&ctx, &encoded).await.unwrap();
+        assert_eq!(decrypted.as_ref(), payload.as_slice());
+
+        let store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+        let target = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(
+                Sha256::digest(&encoded[..info.header_bytes as usize]).into(),
+            ),
+        };
+        let ranges = [
+            (CHUNK_BYTES - 128)..(CHUNK_BYTES * 2 + 256),
+            (CHUNK_BYTES * 2 + 500)..(CHUNK_BYTES * 2 + 777),
+        ];
+        let sliced = codec
+            .open_plaintext_ranges_verified(&scoped, &store, &path, &target, &ranges)
+            .await
+            .unwrap();
+        assert_eq!(sliced.len(), ranges.len());
+        for (slice, range) in sliced.iter().zip(ranges.iter()) {
+            assert_eq!(slice.as_ref(), &payload[range.clone()]);
+        }
+
+        let recipe = codec.recipe(&ctx, &payload, &encoded).await.unwrap();
+        let reconstructed = codec.reconstruct(&ctx, &payload, &recipe).await.unwrap();
+        assert_eq!(reconstructed.as_ref(), encoded.as_ref());
+
+        // Verify `from_keypair_bytes` restores working wrap/unwrap and rejects invalid secret keys.
+        let dk = DecapsulationKey::generate(&ML_KEM_1024).unwrap();
+        let expected_ek = dk
+            .encapsulation_key()
+            .unwrap()
+            .key_bytes()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let dk_bytes = dk.key_bytes().unwrap();
+        let restored = Arc::new(
+            HybridMlKemKeyManager::from_keypair_bytes(
+                "tenant".into(),
+                "restored-v1".into(),
+                SecretKey::new([0x55; 32]),
+                dk_bytes.as_ref(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            restored
+                .encapsulation_key_bytes("restored-v1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected_ek.as_slice())
+        );
+        let restored_codec = EnvelopeCodec::new(restored);
+        let restored_sealed = restored_codec
+            .encrypt(&ctx, b"restored-keypair")
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_codec
+                .decrypt(&ctx, &restored_sealed)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"restored-keypair"
+        );
+        assert!(matches!(
+            HybridMlKemKeyManager::from_keypair_bytes(
+                "tenant".into(),
+                "bad-len".into(),
+                SecretKey::new([0x55; 32]),
+                &[0u8; 64],
+            ),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            HybridMlKemKeyManager::from_keypair_bytes(
+                "tenant".into(),
+                "bad-zeros".into(),
+                SecretKey::new([0x55; 32]),
+                &vec![0u8; dk_bytes.as_ref().len()],
+            ),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hybrid_mlkem1024_rolling_upgrade_from_alg_v1_and_rotation() {
+        let ctx = range_test_context();
+        let legacy_kek = SecretKey::new([0x19; 32]);
+        let legacy_keys = Arc::new(
+            LocalKeyManager::new(
+                "tenant".into(),
+                "legacy-v1".into(),
+                SecretKey::new(*legacy_kek.as_bytes()),
+            )
+            .unwrap(),
+        );
+        let legacy_codec = EnvelopeCodec::new(legacy_keys);
+        let legacy_payload = b"legacy-aes256-gcm-v1-payload";
+        let v1_encoded = legacy_codec.encrypt(&ctx, legacy_payload).await.unwrap();
+        assert_eq!(
+            inspect_envelope(&v1_encoded).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+
+        let hybrid = Arc::new(
+            HybridMlKemKeyManager::generate(
+                "tenant".into(),
+                "hybrid-v2".into(),
+                SecretKey::new([0x2A; 32]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(hybrid.unwrap_epoch(), 0);
+        hybrid
+            .register_legacy_aes256_gcm_key("legacy-v1".into(), legacy_kek)
+            .await
+            .unwrap();
+        assert_eq!(hybrid.unwrap_epoch(), 1);
+        assert!(
+            hybrid
+                .encapsulation_key_bytes("legacy-v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let codec = EnvelopeCodec::new(Arc::clone(&hybrid) as Arc<dyn KeyManager>)
+            .with_dek_cache(64, Duration::from_secs(60));
+        let v2_payload = b"hybrid-mlkem1024-v2-payload";
+        let v2_encoded = codec.encrypt(&ctx, v2_payload).await.unwrap();
+        let v2_info = inspect_envelope(&v2_encoded).unwrap();
+        assert_eq!(
+            v2_info.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(v2_info.key_id, "hybrid-v2");
+
+        // Both legacy alg_id=1 and hybrid alg_id=2 objects decrypt seamlessly (twice to hit DEK cache).
+        for _ in 0..2 {
+            assert_eq!(
+                codec.decrypt(&ctx, &v1_encoded).await.unwrap().as_ref(),
+                legacy_payload
+            );
+            assert_eq!(
+                codec.decrypt(&ctx, &v2_encoded).await.unwrap().as_ref(),
+                v2_payload
+            );
+        }
+        // Recipe/reconstruct preserves alg_id=1 on legacy objects as well.
+        let v1_recipe = codec
+            .recipe(&ctx, legacy_payload, &v1_encoded)
+            .await
+            .unwrap();
+        assert_eq!(
+            codec
+                .reconstruct(&ctx, legacy_payload, &v1_recipe)
+                .await
+                .unwrap()
+                .as_ref(),
+            v1_encoded.as_ref()
+        );
+
+        // Duplicate key_id is rejected before mutating state or epoch.
+        assert!(matches!(
+            hybrid
+                .rotate_hybrid("hybrid-v2".into(), SecretKey::new([0x2B; 32]))
+                .await,
+            Err(Error::AlreadyExists)
+        ));
+        assert_eq!(hybrid.unwrap_epoch(), 1);
+
+        // Rotate to hybrid-v3; epoch increments and all versions remain decryptable.
+        hybrid
+            .rotate_hybrid("hybrid-v3".into(), SecretKey::new([0x3C; 32]))
+            .await
+            .unwrap();
+        assert_eq!(hybrid.unwrap_epoch(), 2);
+
+        let v3_payload = b"hybrid-mlkem1024-v3-payload";
+        let v3_encoded = codec.encrypt(&ctx, v3_payload).await.unwrap();
+        let v3_info = inspect_envelope(&v3_encoded).unwrap();
+        assert_eq!(
+            v3_info.algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(v3_info.key_id, "hybrid-v3");
+
+        assert_eq!(
+            codec.decrypt(&ctx, &v1_encoded).await.unwrap().as_ref(),
+            legacy_payload
+        );
+        assert_eq!(
+            codec.decrypt(&ctx, &v2_encoded).await.unwrap().as_ref(),
+            v2_payload
+        );
+        assert_eq!(
+            codec.decrypt(&ctx, &v3_encoded).await.unwrap().as_ref(),
+            v3_payload
+        );
+
+        // Version table is bounded to 32 entries.
+        for i in 3..32 {
+            hybrid
+                .rotate_hybrid(
+                    format!("hybrid-cap-{i}"),
+                    SecretKey::new([0x40 + i as u8; 32]),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            hybrid
+                .rotate_hybrid("hybrid-overflow".into(), SecretKey::new([0x7F; 32]))
+                .await,
+            Err(Error::Capacity(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hybrid_mlkem1024_rejects_downgrade_tamper_truncation_and_context_swap() {
+        let ctx = range_test_context();
+        let legacy_kek = SecretKey::new([0x11; 32]);
+        let local_keys = Arc::new(
+            LocalKeyManager::new(
+                "tenant".into(),
+                "legacy-v1".into(),
+                SecretKey::new(*legacy_kek.as_bytes()),
+            )
+            .unwrap(),
+        );
+        let local_codec = EnvelopeCodec::new(local_keys);
+        let v1_encoded = local_codec.encrypt(&ctx, b"legacy-secret").await.unwrap();
+        let v1_wrapped = parse(&v1_encoded).unwrap().wrapped;
+
+        let hybrid = Arc::new(
+            HybridMlKemKeyManager::generate(
+                "tenant".into(),
+                "hybrid-v2".into(),
+                SecretKey::new([0x22; 32]),
+            )
+            .unwrap(),
+        );
+        hybrid
+            .register_legacy_aes256_gcm_key("legacy-v1".into(), legacy_kek)
+            .await
+            .unwrap();
+        let hybrid_codec = EnvelopeCodec::new(Arc::clone(&hybrid) as Arc<dyn KeyManager>);
+        let v2_encoded = hybrid_codec.encrypt(&ctx, b"hybrid-secret").await.unwrap();
+        let v2_wrapped = parse(&v2_encoded).unwrap().wrapped;
+
+        // DEK cache digests must domain-separate by algorithm.
+        assert_ne!(
+            DekCache::key_digest(&ctx, EnvelopeAlgorithm::Aes256GcmV1, &v2_wrapped),
+            DekCache::key_digest(
+                &ctx,
+                EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                &v2_wrapped
+            )
+        );
+
+        // 1. Header alg_id tampering in full envelopes.
+        let mut downgrade_hdr = v2_encoded.to_vec();
+        downgrade_hdr[8..10].copy_from_slice(&ENVELOPE_ALG_AES256_GCM_V1.to_le_bytes());
+        assert!(matches!(
+            hybrid_codec.decrypt(&ctx, &downgrade_hdr).await,
+            Err(Error::Corrupt(_))
+        ));
+
+        let mut upgrade_hdr = v1_encoded.to_vec();
+        upgrade_hdr[8..10]
+            .copy_from_slice(&ENVELOPE_ALG_HYBRID_MLKEM1024_AES256_GCM_V1.to_le_bytes());
+        assert!(matches!(
+            hybrid_codec.decrypt(&ctx, &upgrade_hdr).await,
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            local_codec.decrypt(&ctx, &upgrade_hdr).await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 2. Direct KeyManager algorithm/key-type mismatches.
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(&ctx, EnvelopeAlgorithm::Aes256GcmV1, &v2_wrapped)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(
+                    &ctx,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &v1_wrapped
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 3. Table-driven wrapped-key tamper, truncation/extension, and version mismatch cases.
+        let mut tampered_kem_ct = v2_wrapped.clone();
+        tampered_kem_ct.bytes[1 + 100] ^= 0x80;
+
+        let mut tampered_nonce = v2_wrapped.clone();
+        tampered_nonce.bytes[1 + ML_KEM_1024_CIPHERTEXT_LEN] ^= 0x01;
+
+        let mut tampered_tag = v2_wrapped.clone();
+        let last = tampered_tag.bytes.len() - 1;
+        tampered_tag.bytes[last] ^= 0x40;
+
+        let mut truncated = v2_wrapped.clone();
+        truncated.bytes.truncate(1628);
+
+        let mut extended = v2_wrapped.clone();
+        extended.bytes.push(0xAA);
+
+        let mut bad_ver_1 = v2_wrapped.clone();
+        bad_ver_1.bytes[0] = 1;
+
+        let mut bad_ver_3 = v2_wrapped.clone();
+        bad_ver_3.bytes[0] = 3;
+
+        let corrupt_cases = [
+            ("tampered_kem_ciphertext", tampered_kem_ct),
+            ("tampered_wrap_nonce", tampered_nonce),
+            ("tampered_aes_gcm_tag", tampered_tag),
+            ("truncated_1628", truncated),
+            ("extended_1630", extended),
+            ("bad_wrap_version_1", bad_ver_1),
+            ("bad_wrap_version_3", bad_ver_3),
+        ];
+        for (name, mutated_wrapped) in corrupt_cases {
+            let err = hybrid
+                .unwrap_data_key_for_algorithm(
+                    &ctx,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &mutated_wrapped,
+                )
+                .await
+                .err();
+            assert!(
+                matches!(err, Some(Error::Corrupt(_))),
+                "expected Error::Corrupt for case={name}, got {err:?}"
+            );
+        }
+
+        // 4. Swapped tenant / index / object_key context checks.
+        let wrong_tenant = KeyContext {
+            index: IndexId {
+                tenant: "other-tenant".into(),
+                index: ctx.index.index.clone(),
+            },
+            object_key:
+                "v1/tenants/other-tenant/indexes/index/wal/11111111-1111-4111-8111-111111111111"
+                    .into(),
+        };
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(
+                    &wrong_tenant,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &v2_wrapped
+                )
+                .await,
+            Err(Error::Unauthorized)
+        ));
+
+        let wrong_index = KeyContext {
+            index: IndexId {
+                tenant: ctx.index.tenant.clone(),
+                index: "other-index".into(),
+            },
+            object_key:
+                "v1/tenants/tenant/indexes/other-index/wal/11111111-1111-4111-8111-111111111111"
+                    .into(),
+        };
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(
+                    &wrong_index,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &v2_wrapped
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        let wrong_object_key = KeyContext {
+            index: ctx.index.clone(),
+            object_key: "v1/tenants/tenant/indexes/index/wal/22222222-2222-4222-8222-222222222222"
+                .into(),
+        };
+        assert!(matches!(
+            hybrid
+                .unwrap_data_key_for_algorithm(
+                    &wrong_object_key,
+                    EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1,
+                    &v2_wrapped
+                )
+                .await,
+            Err(Error::Corrupt(_))
+        ));
     }
 }
