@@ -1976,6 +1976,33 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
     assert_eq!(held_status, 200);
     assert_eq!(held_hits.len(), 5);
 
+    // Also hold an old-generation lease on a non-replaced node to prove replacement
+    // waits for EVERY old-pool node to drain before completing.
+    let (other_ns, non_replaced_dec) = {
+        let mut found = None;
+        let pool = active_pool.read();
+        for ns in &namespaces[1..] {
+            let dec = pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap();
+            if dec.reader_index != target_idx {
+                found = Some((ns.clone(), dec));
+                break;
+            }
+        }
+        found.expect("expected at least one namespace to route to a non-replaced reader")
+    };
+    let other_idx = non_replaced_dec.reader_index;
+    assert_ne!(other_idx, target_idx);
+    let (other_status, other_hits, _) = post_query_http(
+        &client,
+        &non_replaced_dec.endpoint,
+        &tok_fleet,
+        &other_ns,
+        query_body.clone(),
+    )
+    .await;
+    assert_eq!(other_status, 200);
+    assert_eq!(other_hits.len(), 5);
+
     let race_workers = 4usize;
     let race_queries_per_worker = 8usize;
     let mid_workers = 8usize;
@@ -2058,40 +2085,90 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
         }));
     }
 
-    let driver_fut = async {
-        tokio::time::timeout(Duration::from_secs(10), race_barrier.wait())
-            .await
-            .expect("race_barrier driver timed out");
+    let (total_ok, total_errs) = {
+        let replace_fut = cluster.replace_with_cold_reader(target_idx);
+        tokio::pin!(replace_fut);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let swapped = !Arc::ptr_eq(&*active_pool.read(), &old_pool);
-            let marked_unhealthy = !old_pool.snapshot()[target_idx].healthy;
-            if swapped && marked_unhealthy {
-                break;
+        // Phase A: Both replaced-node (`held_dec`) and non-replaced-node (`non_replaced_dec`)
+        // old-generation leases remain held across pool swap and mid-swap traffic.
+        let phase_a_fut = async {
+            tokio::time::timeout(Duration::from_secs(10), race_barrier.wait())
+                .await
+                .expect("race_barrier driver timed out");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let swapped = !Arc::ptr_eq(&*active_pool.read(), &old_pool);
+                let marked_unhealthy = !old_pool.snapshot()[target_idx].healthy;
+                if swapped && marked_unhealthy {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for replace_with_cold_reader to swap active_pool"
+                );
+                tokio::task::yield_now().await;
             }
             assert!(
-                Instant::now() < deadline,
-                "timed out waiting for replace_with_cold_reader to swap active_pool"
+                old_pool.snapshot()[target_idx].inflight >= 1,
+                "held RoutingDecision must keep replaced node inflight >= 1 across swap"
             );
-            tokio::task::yield_now().await;
+            assert!(
+                old_pool.snapshot()[other_idx].inflight >= 1,
+                "non-replaced RoutingDecision must keep non-replaced node inflight >= 1 across swap"
+            );
+
+            tokio::time::timeout(Duration::from_secs(10), mid_swap_barrier.wait())
+                .await
+                .expect("mid_swap_barrier driver timed out");
+            tokio::time::timeout(Duration::from_secs(10), mid_started_barrier.wait())
+                .await
+                .expect("mid_started_barrier driver timed out");
+        };
+        tokio::select! {
+            biased;
+            _ = &mut replace_fut => panic!(
+                "replace_with_cold_reader completed while replaced and non-replaced old-pool leases were held"
+            ),
+            () = phase_a_fut => {}
         }
-        assert!(
-            old_pool.snapshot()[target_idx].inflight >= 1,
-            "held RoutingDecision must keep old_pool inflight >= 1 across swap"
-        );
 
-        tokio::time::timeout(Duration::from_secs(10), mid_swap_barrier.wait())
-            .await
-            .expect("mid_swap_barrier driver timed out");
-        tokio::time::timeout(Duration::from_secs(10), mid_started_barrier.wait())
-            .await
-            .expect("mid_started_barrier driver timed out");
-
-        // Release the held in-flight lease so replace_with_cold_reader can finish draining old_pool.
+        // Phase B: Release only the replaced-node lease (`held_dec`) while `non_replaced_dec`
+        // remains held; replacement must STILL remain pending until `non_replaced_dec` drops.
         drop(held_dec);
+        let phase_b_deadline = Instant::now() + Duration::from_secs(10);
+        let phase_b_fut = async {
+            while old_pool.snapshot()[target_idx].inflight > 0 {
+                assert!(
+                    Instant::now() < phase_b_deadline,
+                    "timed out waiting for target_idx inflight to drop to zero"
+                );
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..32 {
+                assert!(
+                    old_pool.snapshot()[other_idx].inflight >= 1,
+                    "non-replaced lease must remain active during Phase B"
+                );
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut replace_fut => panic!(
+                "replace_with_cold_reader completed while non-replaced old-pool lease remained held"
+            ),
+            () = phase_b_fut => {}
+        }
 
-        let mut ok = 1usize;
+        // Phase C: Release final old-pool lease (`non_replaced_dec`); replacement must now finish.
+        drop(non_replaced_dec);
+        tokio::time::timeout(Duration::from_secs(10), &mut replace_fut)
+            .await
+            .expect("replace_with_cold_reader must complete after releasing final old-pool lease");
+
+        // Phase D: Join all racing and mid-swap workers and tally exact counts.
+        let mut ok = 2usize;
         let mut errs = 0usize;
         for h in handles {
             let (w_ok, w_errs) = h.await.unwrap();
@@ -2101,11 +2178,8 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
         (ok, errs)
     };
 
-    let (_, (total_ok, total_errs)) =
-        tokio::join!(cluster.replace_with_cold_reader(target_idx), driver_fut);
-
     let total_requests =
-        1 + race_workers * race_queries_per_worker + mid_workers * mid_queries_per_worker;
+        2 + race_workers * race_queries_per_worker + mid_workers * mid_queries_per_worker;
     assert_eq!(total_ok, total_requests);
     assert_eq!(total_errs, 0);
     assert_eq!(cluster.retired_pools.len(), 1);
