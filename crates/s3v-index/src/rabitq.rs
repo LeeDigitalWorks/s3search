@@ -804,9 +804,9 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         ]
     }
 
-    /// Computes fused weighted ExRaBitQ sign dot products across 4 arbitrary (possibly
-    /// non-contiguous) row slices simultaneously, loading each query bit-plane once across all
-    /// `EX_BITS` row bit-planes.
+    /// Computes weighted ExRaBitQ sign dot products across 4 arbitrary (possibly non-contiguous)
+    /// row slices in parallel by delegating each residual bit-plane `b in 0..EX_BITS` to
+    /// `ip_range_4` with bit-weighted accumulation.
     #[inline(always)]
     pub fn exrabitq_dot_4_rows<const EX_BITS: usize>(
         &self,
@@ -848,8 +848,8 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         })
     }
 
-    /// Computes fused weighted ExRaBitQ sign dot products across 4 rows simultaneously,
-    /// loading each query bit-plane once across all `EX_BITS` row bit-planes.
+    /// Computes weighted ExRaBitQ sign dot products across 4 contiguous strided rows in
+    /// `batch_codes` by slicing the 4 rows and delegating to [`Self::exrabitq_dot_4_rows`].
     #[inline(always)]
     pub fn exrabitq_dot_4<const EX_BITS: usize>(
         &self,
