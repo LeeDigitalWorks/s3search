@@ -1897,7 +1897,6 @@ fn try_build_target_filter_mask(
         eligible_mask_words.extend_from_slice(&mask_scratch[..words]);
         let end_word = start_word + words;
         let ones = count_mask_ones(&eligible_mask_words[start_word..end_word], posting_len);
-        PRESCORE_FILTER_MASKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(Some((start_word..end_word, posting_len, ones)));
     }
     if cluster.posting_row_offsets.is_empty() || cluster.columnar_rerank_meta.is_empty() {
@@ -1986,7 +1985,6 @@ fn try_build_target_filter_mask(
         }
     }
     let ones = count_mask_ones(&eligible_mask_words[start_word..end_word], posting_len);
-    PRESCORE_FILTER_MASKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Some((start_word..end_word, posting_len, ones)))
 }
 
@@ -2086,6 +2084,7 @@ fn score_compact_frame(
         },
     )?;
     if let Some((mask, ones)) = mask_info {
+        PRESCORE_FILTER_MASKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let accounted = candidates_in
             .values
             .len()

@@ -114,6 +114,8 @@ pub trait MeteringSink: Send + Sync {
 pub struct JsonlFileSink {
     path: PathBuf,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    fail_sync_once: Arc<AtomicBool>,
 }
 
 impl JsonlFileSink {
@@ -127,11 +129,18 @@ impl JsonlFileSink {
         Ok(Self {
             path,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            fail_sync_once: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_sync_failure_once(&self) {
+        self.fail_sync_once.store(true, Ordering::SeqCst);
     }
 }
 
@@ -148,6 +157,8 @@ impl MeteringSink for JsonlFileSink {
             encoded.push(b'\n');
         }
         let path = self.path.clone();
+        #[cfg(test)]
+        let fail_sync_once = Arc::clone(&self.fail_sync_once);
         // Acquire before spawn_blocking and move the owned guard inside so any timed-out
         // blocking write continues serializing subsequent writes until disk I/O finishes.
         let write_guard = Arc::clone(&self.write_lock).lock_owned().await;
@@ -173,19 +184,20 @@ impl MeteringSink for JsonlFileSink {
                         path.display()
                     ))
                 })?;
-            file.write_all(&encoded).map_err(|err| {
-                Error::Dependency(format!("failed to write metering JSONL: {err}"))
-            })?;
-            file.flush().map_err(|err| {
-                Error::Dependency(format!("failed to flush metering JSONL: {err}"))
-            })?;
-            file.sync_data().map_err(|err| {
-                Error::Dependency(format!("failed to sync metering JSONL: {err}"))
-            })?;
+            // Post-open I/O failures may have already written bytes to disk; return
+            // UnknownOutcome so callers never retry and duplicate already-appended events.
+            file.write_all(&encoded)
+                .map_err(|_| Error::UnknownOutcome)?;
+            file.flush().map_err(|_| Error::UnknownOutcome)?;
+            #[cfg(test)]
+            if fail_sync_once.swap(false, Ordering::SeqCst) {
+                return Err(Error::UnknownOutcome);
+            }
+            file.sync_data().map_err(|_| Error::UnknownOutcome)?;
             Ok(())
         })
         .await
-        .map_err(|_| Error::Dependency("metering JSONL write task failed".into()))?
+        .map_err(|_| Error::UnknownOutcome)?
     }
 }
 
@@ -890,6 +902,7 @@ async fn run_flusher(
         }
 
         tokio::select! {
+            biased;
             _ = shutdown_notify.notified() => {
                 drain_and_shutdown(
                     &sink,
@@ -904,6 +917,25 @@ async fn run_flusher(
                 )
                 .await;
                 return;
+            }
+            Some(ack) = flush_rx.recv() => {
+                for _ in 0..queue_capacity {
+                    match rx.try_recv() {
+                        Ok(event) => buffer.push(event),
+                        Err(_) => break,
+                    }
+                }
+                emit_chunks(
+                    &sink,
+                    &metrics,
+                    &counters,
+                    &mut buffer,
+                    batch_size,
+                    &mut breaker,
+                )
+                .await;
+                next_flush = None;
+                let _ = ack.send(());
             }
             maybe_event = rx.recv() => {
                 match maybe_event {
@@ -947,25 +979,6 @@ async fn run_flusher(
                         return;
                     }
                 }
-            }
-            Some(ack) = flush_rx.recv() => {
-                for _ in 0..queue_capacity {
-                    match rx.try_recv() {
-                        Ok(event) => buffer.push(event),
-                        Err(_) => break,
-                    }
-                }
-                emit_chunks(
-                    &sink,
-                    &metrics,
-                    &counters,
-                    &mut buffer,
-                    batch_size,
-                    &mut breaker,
-                )
-                .await;
-                next_flush = None;
-                let _ = ack.send(());
             }
             _ = async {
                 match next_flush {
@@ -1029,6 +1042,9 @@ mod tests {
         gate_armed: AtomicBool,
         entered: Arc<Notify>,
         release: Arc<Notify>,
+        calls: AtomicUsize,
+        post_flush_gate_from_call: AtomicUsize,
+        post_flush_release: Arc<Notify>,
         delivered: Mutex<Vec<UsageEvent>>,
     }
 
@@ -1041,11 +1057,29 @@ mod tests {
                     gate_armed: AtomicBool::new(true),
                     entered: entered.clone(),
                     release: release.clone(),
+                    calls: AtomicUsize::new(0),
+                    post_flush_gate_from_call: AtomicUsize::new(0),
+                    post_flush_release: Arc::new(Notify::new()),
                     delivered: Mutex::new(Vec::new()),
                 },
                 entered,
                 release,
             )
+        }
+
+        fn arm_post_flush_gate(&self, from_call: usize) -> Arc<Notify> {
+            self.post_flush_gate_from_call
+                .store(from_call, Ordering::SeqCst);
+            Arc::clone(&self.post_flush_release)
+        }
+
+        fn disarm_post_flush_gate(&self) {
+            self.post_flush_gate_from_call.store(0, Ordering::SeqCst);
+            self.post_flush_release.notify_waiters();
+        }
+
+        fn delivered_len(&self) -> usize {
+            self.delivered.lock().expect("delivered lock").len()
         }
 
         fn delivered_ids(&self) -> Vec<String> {
@@ -1061,9 +1095,21 @@ mod tests {
     #[async_trait]
     impl MeteringSink for GatedSink {
         async fn emit_batch(&self, events: &[UsageEvent]) -> Result<()> {
+            let call_num = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if self.gate_armed.swap(false, Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;
+            }
+            let gate_from = self.post_flush_gate_from_call.load(Ordering::SeqCst);
+            if gate_from > 0 && call_num >= gate_from {
+                loop {
+                    let notified = self.post_flush_release.notified();
+                    let current_gate = self.post_flush_gate_from_call.load(Ordering::SeqCst);
+                    if current_gate == 0 || call_num < current_gate {
+                        break;
+                    }
+                    notified.await;
+                }
             }
             self.delivered
                 .lock()
@@ -1333,11 +1379,14 @@ mod tests {
         assert_eq!(invalid_metrics.metering_flush_errors(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn flush_drains_boundedly_under_concurrent_producer_load() {
         let metrics = Arc::new(Metrics::default());
         let (sink, entered, release) = GatedSink::new();
         let sink = Arc::new(sink);
+        // batch_size = 4, queue_capacity = 8 => explicit flush() can drain at most 2 batches
+        // (calls #2 and #3 = 8 events) beyond paused batch 1 (call #1 = 4 events).
+        let _post_flush_release = sink.arm_post_flush_gate(4);
         let meter = Arc::new(
             UsageMeter::new(sink.clone(), metrics, 4, 8, Duration::from_secs(60)).unwrap(),
         );
@@ -1382,9 +1431,10 @@ mod tests {
             }
             producer_queued_notify.notify_one();
 
-            // Keep submitting concurrently while flush() drains and finishes.
+            // Uncapped concurrent producer: only stops after flush() returns, so an unbounded
+            // drain loop would stall on GatedSink's call #4 gate or spin until timeout.
             let mut idx = 0usize;
-            while !producer_stop.load(Ordering::Acquire) && idx < 2_000 {
+            while !producer_stop.load(Ordering::Acquire) {
                 producer_meter.record(synthetic_event("t-load", &format!("load-{idx}")));
                 idx += 1;
                 tokio::task::yield_now().await;
@@ -1407,14 +1457,21 @@ mod tests {
                     + live.ambiguous_sink_events
         );
 
-        // Release GatedSink; flush() must drain boundedly within 5s despite active producer.
+        // Release batch 1 while call #4 remains gated: flush() must finish after at most
+        // batch_size + queue_capacity (4 + 8 = 12) delivered events even while the producer runs.
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), &mut flush_fut)
             .await
-            .expect("flush must remain bounded even with active producer")
+            .expect("flush must drain boundedly even under continuous producer load")
             .unwrap();
+        let delivered_at_flush = sink.delivered_len();
+        assert!(
+            delivered_at_flush <= 12,
+            "explicit flush must drain at most batch_size + queue_capacity (12), delivered {delivered_at_flush}"
+        );
 
         stop.store(true, Ordering::Release);
+        sink.disarm_post_flush_gate();
         tokio::time::timeout(TEST_TIMEOUT, producer)
             .await
             .expect("producer join")
@@ -1980,5 +2037,60 @@ mod tests {
                 "attempt {attempt}: backoff should jitter across samples"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn jsonl_sync_failure_after_append_does_not_retry_or_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync-fail.jsonl");
+        let sink = Arc::new(JsonlFileSink::new(&path).unwrap());
+        sink.arm_sync_failure_once();
+
+        let metrics = Arc::new(Metrics::default());
+        let meter =
+            UsageMeter::new(sink.clone(), metrics.clone(), 2, 8, Duration::from_secs(60)).unwrap();
+
+        meter.record(synthetic_event("t-sync", "sync-e1"));
+        meter.record(synthetic_event("t-sync", "sync-e2"));
+        meter.record(synthetic_event("t-sync", "sync-e3"));
+        meter.record(synthetic_event("t-sync", "sync-e4"));
+        tokio::time::timeout(TEST_TIMEOUT, meter.shutdown())
+            .await
+            .expect("shutdown join")
+            .unwrap();
+
+        let stats = meter.stats();
+        assert_eq!(stats.submitted, 4);
+        assert_eq!(stats.emitted, 0);
+        assert_eq!(
+            stats.retried_batches, 0,
+            "post-append sync failure must return UnknownOutcome and never retry"
+        );
+        assert_eq!(stats.sink_errors, 1);
+        assert_eq!(stats.ambiguous_sink_events, 2);
+        assert_eq!(
+            stats.dropped_sink_events, 2,
+            "second batch must fail fast while breaker is open"
+        );
+        assert_eq!(metrics.metering_flush_errors(), 2);
+
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "appended batch must appear exactly once on disk without duplicate retries: {lines:?}"
+        );
+        let parsed_ids: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["event_id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(parsed_ids, vec!["sync-e1", "sync-e2"]);
     }
 }
