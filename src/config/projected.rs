@@ -92,6 +92,59 @@ mod unix {
         Ok(target[..length as usize].to_vec())
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum BoundedReadError {
+        LimitExceeded,
+        Io,
+    }
+
+    pub(crate) fn read_bounded_file(
+        mut file: File,
+        expected_len: u64,
+        limit: usize,
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, BoundedReadError> {
+        if expected_len > limit as u64 {
+            return Err(BoundedReadError::LimitExceeded);
+        }
+        // Preallocate from metadata.len() (+1 byte to observe EOF in a single pass
+        // without std::io::Read::read_to_end growing and leaving unzeroized copies).
+        let max_buf = limit.saturating_add(1);
+        let prealloc = usize::try_from(expected_len)
+            .unwrap_or(limit)
+            .saturating_add(1)
+            .min(max_buf);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(prealloc));
+        bytes.resize(prealloc, 0);
+        let mut total = 0usize;
+        loop {
+            if total == bytes.len() {
+                if total > limit || bytes.len() >= max_buf {
+                    return Err(BoundedReadError::LimitExceeded);
+                }
+                // File grew concurrently after fstat; copy into a fresh Zeroizing
+                // buffer so the previous buffer is zeroized before deallocation.
+                let next_cap = bytes.len().saturating_mul(2).min(max_buf);
+                let mut grown = Zeroizing::new(Vec::with_capacity(next_cap));
+                grown.resize(next_cap, 0);
+                grown[..total].copy_from_slice(&bytes[..total]);
+                bytes = grown;
+            }
+            match file.read(&mut bytes[total..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total > limit {
+                        return Err(BoundedReadError::LimitExceeded);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(BoundedReadError::Io),
+            }
+        }
+        bytes.truncate(total);
+        Ok(bytes)
+    }
+
     fn read_checked(file: File, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
         let metadata = file.metadata().map_err(|_| invalid())?;
         // SAFETY: both calls take no arguments and read process credentials.
@@ -104,14 +157,7 @@ mod unix {
         if !metadata.is_file() || (!private && !projected) || metadata.len() > limit as u64 {
             return Err(invalid());
         }
-        let mut bytes = Zeroizing::new(Vec::new());
-        file.take((limit as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|_| invalid())?;
-        if bytes.len() > limit {
-            return Err(invalid());
-        }
-        Ok(bytes)
+        read_bounded_file(file, metadata.len(), limit).map_err(|_| invalid())
     }
 
     fn read_projection(root: &File, name: &CStr, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -179,7 +225,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub(crate) use unix::ProjectedSecretRoot;
+pub(crate) use unix::{BoundedReadError, ProjectedSecretRoot, read_bounded_file};
 
 #[cfg(not(unix))]
 #[derive(Clone)]
@@ -249,5 +295,29 @@ mod tests {
         assert!(reader.read("private", 4).await.is_err());
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap();
         assert!(ProjectedSecretRoot::open(root.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_checked_preallocates_without_reallocation_and_rejects_oversize() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("empty", Vec::new()), ("exact", vec![0x5a; 4096])] {
+            let path = root.path().join(name);
+            fs::write(&path, &bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let over_path = root.path().join("over");
+        fs::write(&over_path, vec![0x5a; 4097]).unwrap();
+        fs::set_permissions(&over_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let reader = ProjectedSecretRoot::open(root.path()).unwrap();
+        let empty = reader.read("empty", 4096).await.unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 1);
+
+        let exact = reader.read("exact", 4096).await.unwrap();
+        assert_eq!(exact.len(), 4096);
+        assert_eq!(exact.capacity(), 4097);
+
+        assert!(reader.read("over", 4096).await.is_err());
     }
 }

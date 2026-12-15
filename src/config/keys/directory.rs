@@ -1,5 +1,10 @@
 //! Private, provider-backed tenant profiles for a dynamic serving directory.
-use super::KeyProfile;
+//!
+//! Migrating a tenant between classical (`alg_id = 1`) and hybrid (`alg_id = 2`)
+//! envelopes MUST introduce a fresh `key_id` as `current_key_id` while retaining
+//! the historical `key_id` with its original algorithm. Directory-backed reloads
+//! reject in-place algorithm changes for any previously seen `key_id`.
+use super::{KeyProfile, KeyVersionAlgorithm, validate_tenant_key_algorithm_continuity};
 use crate::{
     Error, Result,
     config::ProjectedSecretRoot,
@@ -31,10 +36,16 @@ struct CachedProfile {
     fingerprint: [u8; 32],
 }
 
+struct SeenTenantAlgorithms {
+    last_used: Instant,
+    key_algorithms: BTreeMap<String, KeyVersionAlgorithm>,
+}
+
 pub struct DirectoryKeys {
     root: ProjectedSecretRoot,
     cached: Mutex<BTreeMap<String, CachedProfile>>,
     stale_fingerprints: Mutex<BTreeMap<String, [u8; 32]>>,
+    seen_key_algorithms: Mutex<BTreeMap<String, SeenTenantAlgorithms>>,
     loading: Arc<Semaphore>,
     on_tenant_change: OnceLock<TenantChangeHook>,
 }
@@ -45,6 +56,7 @@ impl DirectoryKeys {
             root: ProjectedSecretRoot::open(root)?,
             cached: Mutex::new(BTreeMap::new()),
             stale_fingerprints: Mutex::new(BTreeMap::new()),
+            seen_key_algorithms: Mutex::new(BTreeMap::new()),
             loading: Arc::new(Semaphore::new(1)),
             on_tenant_change: OnceLock::new(),
         })
@@ -149,6 +161,7 @@ impl DirectoryKeys {
             }
             return Err(Error::Unauthorized);
         };
+        let new_algorithms = scoped.key_algorithms.remove(tenant).unwrap_or_default();
         let expires = loaded_at + PROFILE_TTL;
         let now = Instant::now();
         let mut evicted = Vec::new();
@@ -156,7 +169,46 @@ impl DirectoryKeys {
         {
             let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
             let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
+            let mut seen = self
+                .seen_key_algorithms
+                .lock()
+                .map_err(|_| cache_failed())?;
             Self::retain_active_profiles(&mut cached, &mut stale, now);
+            if let Some(previous) = seen.get(tenant)
+                && let Err(err) = validate_tenant_key_algorithm_continuity(
+                    tenant,
+                    &previous.key_algorithms,
+                    &new_algorithms,
+                )
+            {
+                let expired_evict = stale.remove(tenant).is_some();
+                drop(seen);
+                drop(stale);
+                drop(cached);
+                if expired_evict {
+                    self.notify_tenant_change(tenant);
+                }
+                return Err(err);
+            }
+            let seen_entry =
+                seen.entry(tenant.to_owned())
+                    .or_insert_with(|| SeenTenantAlgorithms {
+                        last_used: now,
+                        key_algorithms: BTreeMap::new(),
+                    });
+            seen_entry.last_used = now;
+            seen_entry.key_algorithms.extend(new_algorithms);
+            while seen.len() > MAX_STALE_FINGERPRINTS {
+                let Some(victim) = seen
+                    .iter()
+                    .filter(|(name, _)| *name != tenant && !cached.contains_key(*name))
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(name, _)| name.clone())
+                else {
+                    break;
+                };
+                seen.remove(&victim);
+            }
             prev_fingerprint = stale
                 .remove(tenant)
                 .or_else(|| cached.get(tenant).map(|profile| profile.fingerprint));
@@ -268,31 +320,22 @@ pub(super) fn codec(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::test_support::{classical_version, hybrid_version, serialize_single_tenant};
     use super::*;
     use crate::model::IndexId;
-    use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
     use zeroize::Zeroizing;
 
     fn profile(provider: &str, tenant: &str, current: &str) -> Zeroizing<Vec<u8>> {
-        let key1_hex = Zeroizing::new("12".repeat(32));
-        let key2_hex = Zeroizing::new("34".repeat(32));
-        let mut profile = json!({
-            "provider": provider,
-            "format_version": 1,
-            "tenants": [{
-                "tenant": tenant,
-                "current_key_id": current,
-                "keys": [
-                    {"key_id": "key1", "key_hex": key1_hex.as_str()},
-                    {"key_id": "key2", "key_hex": key2_hex.as_str()},
-                ],
-            }],
-        });
-        if provider == "development" {
-            profile["allow_development_keys"] = json!(true);
-        }
-        Zeroizing::new(serde_json::to_vec(&profile).unwrap())
+        serialize_single_tenant(
+            provider,
+            tenant,
+            current,
+            vec![
+                classical_version("key1", 0x12),
+                classical_version("key2", 0x34),
+            ],
+        )
     }
 
     fn write(root: &Path, tenant: &str, bytes: impl AsRef<[u8]>) {
@@ -514,53 +557,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn directory_keys_supports_mixed_classical_and_hybrid_tenants_and_rolling_upgrade() {
         use crate::crypto::{HybridMlKemKeyManager, inspect_envelope};
-        use std::fmt::Write as _;
-
-        fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
-            let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
-            for byte in bytes {
-                let _ = write!(&mut *out, "{byte:02x}");
-            }
-            out
-        }
 
         let root = tempfile::tempdir().unwrap();
         let sk_b = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
         let sk_a_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
-        let hex_11 = Zeroizing::new("11".repeat(32));
-        let hex_22 = Zeroizing::new("22".repeat(32));
-        let hex_33 = Zeroizing::new("33".repeat(32));
 
-        let tenant_a_v1 = Zeroizing::new(
-            serde_json::to_vec(&json!({
-                "provider": "self_managed",
-                "format_version": 1,
-                "tenants": [{
-                    "tenant": "tenant-a",
-                    "current_key_id": "v1",
-                    "keys": [{
-                        "key_id": "v1",
-                        "key_hex": hex_11.as_str(),
-                    }],
-                }],
-            }))
-            .unwrap(),
+        let tenant_a_v1 = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v1",
+            vec![classical_version("v1", 0x11)],
         );
-        let tenant_b_hybrid = Zeroizing::new(
-            serde_json::to_vec(&json!({
-                "provider": "self_managed",
-                "format_version": 1,
-                "tenants": [{
-                    "tenant": "tenant-b",
-                    "current_key_id": "hb1",
-                    "keys": [{
-                        "key_id": "hb1",
-                        "key_hex": hex_22.as_str(),
-                        "ml_kem_1024_secret_key_hex": encode_hex(&sk_b).as_str(),
-                    }],
-                }],
-            }))
-            .unwrap(),
+        let tenant_b_hybrid = serialize_single_tenant(
+            "self_managed",
+            "tenant-b",
+            "hb1",
+            vec![hybrid_version("hb1", 0x22, &sk_b)],
         );
 
         write(root.path(), "tenant-a", &tenant_a_v1);
@@ -608,27 +620,14 @@ mod tests {
         assert!(codec.decrypt(&ctx_a, &ct_b_v1).await.is_err());
 
         // Rolling upgrade of tenant-a from alg_id = 1 to alg_id = 2 across profile expiry.
-        let tenant_a_v2 = Zeroizing::new(
-            serde_json::to_vec(&json!({
-                "provider": "self_managed",
-                "format_version": 1,
-                "tenants": [{
-                    "tenant": "tenant-a",
-                    "current_key_id": "v2",
-                    "keys": [
-                        {
-                            "key_id": "v1",
-                            "key_hex": hex_11.as_str(),
-                        },
-                        {
-                            "key_id": "v2",
-                            "key_hex": hex_33.as_str(),
-                            "ml_kem_1024_secret_key_hex": encode_hex(&sk_a_v2).as_str(),
-                        },
-                    ],
-                }],
-            }))
-            .unwrap(),
+        let tenant_a_v2 = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![
+                classical_version("v1", 0x11),
+                hybrid_version("v2", 0x33, &sk_a_v2),
+            ],
         );
         write(root.path(), "tenant-a", &tenant_a_v2);
         tokio::time::advance(PROFILE_TTL).await;
@@ -654,5 +653,109 @@ mod tests {
             b"dir-hybrid-tenant-b"
         );
         assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_rejects_in_place_classical_to_hybrid_key_id_mutation_and_preserves_legacy()
+     {
+        use crate::crypto::{HybridMlKemKeyManager, inspect_envelope};
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_v1 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+
+        let tenant_a_v1_classical = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v1",
+            vec![classical_version("v1", 0x11)],
+        );
+        write(root.path(), "tenant-a", &tenant_a_v1_classical);
+
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&evicted);
+        concrete.set_eviction_hook(Arc::new(move |tenant| {
+            recorded.lock().unwrap().push(tenant.to_owned());
+        }));
+        let provider: Arc<dyn TenantKeyProvider> = Arc::clone(&concrete) as _;
+        let codec = KeyProfile::codec_for_provider(
+            provider,
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+
+        let ctx_a = context("tenant-a");
+        let ct_v1 = codec.encrypt(&ctx_a, b"dir-historical-v1").await.unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v1).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+
+        // Attempt in-place mutation of v1 from classical to hybrid across TTL expiry.
+        let tenant_a_v1_hybrid = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v1",
+            vec![hybrid_version("v1", 0x11, &sk_v1)],
+        );
+        write(root.path(), "tenant-a", &tenant_a_v1_hybrid);
+        tokio::time::advance(PROFILE_TTL).await;
+
+        let err = match concrete.manager("tenant-a").await {
+            Ok(_) => panic!("expected in-place key_id algorithm mutation to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, Error::Invalid(msg) if msg.contains("fresh key_id") && msg.contains("retaining the historical key_id")),
+            "unexpected error: {err:?}"
+        );
+        assert!(matches!(
+            codec.encrypt(&ctx_a, b"blocked").await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
+        evicted.lock().unwrap().clear();
+
+        // Restoring/migrating properly with fresh v2 hybrid + retained v1 classical succeeds
+        // and keeps historical v1 classical decryption working.
+        let tenant_a_v2_upgrade = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![
+                classical_version("v1", 0x11),
+                hybrid_version("v2", 0x22, &sk_v2),
+            ],
+        );
+        write(root.path(), "tenant-a", &tenant_a_v2_upgrade);
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_v1).await.unwrap().as_ref(),
+            b"dir-historical-v1"
+        );
+        let ct_v2 = codec.encrypt(&ctx_a, b"dir-upgraded-v2").await.unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v2).unwrap().algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_v2).await.unwrap().as_ref(),
+            b"dir-upgraded-v2"
+        );
+
+        // Reverse direction: mutating v2 from hybrid back to classical is also rejected.
+        let tenant_a_v2_classical = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![classical_version("v1", 0x11), classical_version("v2", 0x22)],
+        );
+        write(root.path(), "tenant-a", &tenant_a_v2_classical);
+        tokio::time::advance(PROFILE_TTL).await;
+        assert!(matches!(
+            concrete.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
     }
 }
