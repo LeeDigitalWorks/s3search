@@ -1780,6 +1780,8 @@ struct CompactScoreContext<'a> {
     has_changed: bool,
     changed: &'a BTreeSet<String>,
     limit: usize,
+    top_k: usize,
+    overlay_eligible: usize,
 }
 
 struct ColocatedRerankStore<'a> {
@@ -1993,6 +1995,7 @@ fn score_compact_frame(
     cutoff: &mut f64,
     candidates_in: &mut compact_workspace::CompactCandidates,
     candidates_truncated: &mut bool,
+    masked_skipped_unchanged: &mut usize,
     eligible_mask_words: &[u64],
 ) -> Result<bool> {
     if target.page_count > usize::from(u16::MAX) + 1 {
@@ -2004,18 +2007,19 @@ fn score_compact_frame(
     let was_full_before = candidates_in.values.len() >= ctx.limit;
     let prev_len = candidates_in.values.len();
     let mut visited_overflow = false;
-    let mask_info = target.eligible_mask.as_ref().and_then(|range| {
-        if frame
-            .decoded_len()
-            .is_some_and(|len| len != target.eligible_mask_rows)
-        {
-            return None;
+    let mask_info = match target.eligible_mask.as_ref() {
+        Some(range) => {
+            if frame.frame_len(ctx.vector.len())? != target.eligible_mask_rows {
+                None
+            } else {
+                Some((
+                    &eligible_mask_words[range.clone()],
+                    target.eligible_mask_ones,
+                ))
+            }
         }
-        Some((
-            &eligible_mask_words[range.clone()],
-            target.eligible_mask_ones,
-        ))
-    });
+        None => None,
+    };
     let eligible_mask = mask_info.map(|(words, _)| words);
     let eligible = frame.score_threshold_with_cluster_scorer_masked(
         scorer,
@@ -2076,6 +2080,24 @@ fn score_compact_frame(
                 .expect("non-empty heap");
         },
     )?;
+    if let Some((mask, ones)) = mask_info {
+        let accounted = candidates_in
+            .values
+            .len()
+            .saturating_add(*masked_skipped_unchanged)
+            .saturating_add(ctx.overlay_eligible);
+        if accounted < ctx.top_k {
+            let needed = ctx.top_k - accounted;
+            let skipped = if !ctx.has_changed {
+                target.eligible_mask_rows.saturating_sub(ones).min(needed)
+            } else {
+                frame.count_unmasked_unchanged_up_to(ctx.vector.len(), mask, needed, |key| {
+                    ctx.changed.contains(key)
+                })?
+            };
+            *masked_skipped_unchanged = masked_skipped_unchanged.saturating_add(skipped);
+        }
+    }
     let mask_count = mask_info.map(|(_, ones)| ones);
     let frame_candidate_count = mask_count.or_else(|| frame.decoded_len());
     let any_masked_candidate = mask_count.is_none_or(|ones| ones > 0);
@@ -2216,6 +2238,7 @@ type CompactScoringWorkerOutput = Result<(
     compact_workspace::CompactCandidates,
     CompactWaveScratch,
     bool,
+    usize,
 )>;
 
 #[allow(clippy::too_many_arguments)]
@@ -2226,6 +2249,9 @@ fn spawn_compact_scoring_worker(
     clear_wave_nonempty: bool,
     wave_len: usize,
     limit: usize,
+    top_k: usize,
+    overlay_eligible: usize,
+    mut masked_skipped_unchanged: usize,
     encoding: s3v_index::Encoding,
     vector: Arc<[f32]>,
     metric: s3v_proto::Metric,
@@ -2276,6 +2302,8 @@ fn spawn_compact_scoring_worker(
                 has_changed,
                 changed: &overlay_ref.changed,
                 limit,
+                top_k,
+                overlay_eligible,
             };
             for item in scored_batches.iter() {
                 let item_targets = &targets[item.clusters.clone()];
@@ -2318,6 +2346,7 @@ fn spawn_compact_scoring_worker(
                         &mut cutoff,
                         &mut candidates_in,
                         &mut batch_truncated,
+                        &mut masked_skipped_unchanged,
                         eligible_mask_words,
                     )? {
                         wave_nonempty.push(target.index);
@@ -2358,6 +2387,7 @@ fn spawn_compact_scoring_worker(
                             &mut cutoff,
                             &mut candidates_in,
                             &mut batch_truncated,
+                            &mut masked_skipped_unchanged,
                             eligible_mask_words,
                         )? {
                             wave_nonempty.push(target.index);
@@ -2379,9 +2409,12 @@ fn spawn_compact_scoring_worker(
         let result = workspace.complete_scoring_for_test(result, candidates_in.values.len());
         match result {
             Ok(()) => {
-                if let Err(unsent) =
-                    reply.send(Ok((candidates_in, worker_scratch, batch_truncated)))
-                    && let Ok((candidates_in, worker_scratch, _)) = unsent
+                if let Err(unsent) = reply.send(Ok((
+                    candidates_in,
+                    worker_scratch,
+                    batch_truncated,
+                    masked_skipped_unchanged,
+                ))) && let Ok((candidates_in, worker_scratch, _, _)) = unsent
                 {
                     drop(worker_scratch);
                     compact_workspace::release_candidates_for_worker(candidates_in);
@@ -2597,12 +2630,19 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         (ranked.len(), sorted_prefix)
     };
     let mut candidates_truncated = false;
+    let mut masked_skipped_unchanged: usize = 0;
     let mut remaining = request.probes.min(total_ranked);
     let mut next = 0;
     let mut refs: Vec<&ObjectRef> = Vec::new();
     let mut positions: HashMap<&ObjectRef, usize> = HashMap::new();
     while next < total_ranked
-        && (remaining > 0 || candidates.values.len() + overlay_eligible < request.top_k)
+        && (remaining > 0
+            || candidates
+                .values
+                .len()
+                .saturating_add(masked_skipped_unchanged)
+                .saturating_add(overlay_eligible)
+                < request.top_k)
     {
         let end = (next + remaining.max(1)).min(total_ranked);
         let cursor = key.manifest.indexed_through;
@@ -2833,6 +2873,9 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     true,
                     wave_len,
                     limit,
+                    request.top_k,
+                    overlay_eligible,
+                    masked_skipped_unchanged,
                     encoding,
                     vector.clone(),
                     key.schema.metric,
@@ -2848,9 +2891,11 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     .await
                     .map_err(|_| Error::Dependency("compact candidate scoring failed".into()));
                 let _ = worker.await;
-                let (updated, mut updated_scratch, truncated) = worker_result??;
+                let (updated, mut updated_scratch, truncated, updated_masked_skipped) =
+                    worker_result??;
                 candidates = updated;
                 candidates_truncated |= truncated;
+                masked_skipped_unchanged = updated_masked_skipped;
                 finalize_compact_wave_remaining(
                     &mut updated_scratch,
                     wave_len,
@@ -2994,6 +3039,9 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     is_first_microbatch,
                     wave_len,
                     limit,
+                    request.top_k,
+                    overlay_eligible,
+                    masked_skipped_unchanged,
                     encoding,
                     vector.clone(),
                     key.schema.metric,
@@ -3024,13 +3072,13 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     }
                 };
                 let _ = worker.await;
-                let (updated, updated_scratch, truncated) = match (
+                let (updated, updated_scratch, truncated, updated_masked_skipped) = match (
                     worker_result
                         .map_err(|_| Error::Dependency("compact candidate scoring failed".into())),
                     fetch_err,
                 ) {
                     (Ok(Ok(parts)), None) => parts,
-                    (Ok(Ok((updated, updated_scratch, _))), Some(err)) => {
+                    (Ok(Ok((updated, updated_scratch, _, _))), Some(err)) => {
                         candidates = updated;
                         scoring_scratch_guard.scratch = Some(updated_scratch);
                         drop(candidates);
@@ -3042,6 +3090,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 };
                 candidates = updated;
                 candidates_truncated |= truncated;
+                masked_skipped_unchanged = updated_masked_skipped;
                 scoring_scratch_guard.scratch = Some(updated_scratch);
                 ready_batches = next_ready;
             }
@@ -4555,6 +4604,8 @@ mod global_rerank_tests {
             q_rot: None,
             cursor: 10,
             limit: 1,
+            top_k: 1,
+            overlay_eligible: 0,
             has_changed: false,
             changed: &changed,
         };
@@ -4593,6 +4644,7 @@ mod global_rerank_tests {
         let mut candidates = workspace.candidates(1).unwrap();
         let mut cutoff = f64::INFINITY;
         let mut truncated = false;
+        let mut masked_skipped = 0usize;
         let mut scorer0 = cluster_scratch
             .prepare(
                 Encoding::Int8,
@@ -4615,11 +4667,13 @@ mod global_rerank_tests {
             &mut cutoff,
             &mut candidates,
             &mut truncated,
+            &mut masked_skipped,
             &[],
         )
         .unwrap();
         assert!(e0);
         assert!(!truncated);
+        assert_eq!(masked_skipped, 0);
 
         // Plaintext frame whose row exceeds cutoff with empty `changed` must still mark
         // `candidates_truncated = true` when the heap is already full.
@@ -4645,11 +4699,13 @@ mod global_rerank_tests {
             &mut cutoff,
             &mut candidates,
             &mut truncated,
+            &mut masked_skipped,
             &[],
         )
         .unwrap();
         assert!(e1);
         assert!(truncated);
+        assert_eq!(masked_skipped, 0);
     }
 
     #[test]

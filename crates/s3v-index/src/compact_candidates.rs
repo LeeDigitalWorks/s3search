@@ -432,7 +432,11 @@ struct ParsedHeader<'a> {
     rest: &'a [u8],
 }
 
-fn parse_header(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<ParsedHeader<'_>> {
+fn validate_header_prefix(
+    payload: &[u8],
+    encoding: Encoding,
+    dimension: usize,
+) -> Result<(usize, usize, usize, &[u8])> {
     if payload.len() < HEADER_BYTES
         || payload.len() > MAX_BATCH_BYTES
         || !payload.starts_with(MAGIC)
@@ -453,6 +457,18 @@ fn parse_header(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<
     {
         return Err(corrupt("invalid compact candidate page header"));
     }
+    Ok((count, scale_bytes, code_bytes, rest))
+}
+
+/// Validates a plaintext compact candidate payload header and returns its row count.
+pub fn payload_row_count(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<usize> {
+    let (count, ..) = validate_header_prefix(payload, encoding, dimension)?;
+    Ok(count)
+}
+
+fn parse_header(payload: &[u8], encoding: Encoding, dimension: usize) -> Result<ParsedHeader<'_>> {
+    let (count, scale_bytes, code_bytes, mut rest) =
+        validate_header_prefix(payload, encoding, dimension)?;
     let scale_count = scale_bytes / size_of::<f64>();
     let mut scales = Vec::with_capacity(scale_count);
     for _ in 0..scale_count {
@@ -1247,6 +1263,26 @@ impl<'a, const RABITQ_BITS: usize> PreparedClusterScorer<'a, RABITQ_BITS> {
             }
         }
     }
+
+    /// Counts up to `cap` masked-out (`eligible_mask` bit == 0) rows in `page` whose key is not
+    /// marked changed by `is_changed`, after validating encoding and dimension against this scorer.
+    pub fn count_unmasked_unchanged_up_to<F>(
+        &self,
+        page: &OwnedPage,
+        eligible_mask: &[u64],
+        cap: usize,
+        is_changed: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if page.encoding != self.encoding || page.dimension != self.dimension {
+            return Err(Error::Invalid(
+                "compact candidate page encoding or dimension mismatch".into(),
+            ));
+        }
+        page.count_unmasked_unchanged_up_to(eligible_mask, cap, is_changed)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1817,6 +1853,28 @@ impl Page<'_> {
             .map(|row| (row.page, row.sequence, row.key))
     }
 
+    /// Counts up to `cap` masked-out (`eligible_mask` bit == 0) rows in this page whose key is
+    /// not marked changed by `is_changed`.
+    pub fn count_unmasked_unchanged_up_to<F>(
+        &self,
+        eligible_mask: &[u64],
+        cap: usize,
+        mut is_changed: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let count = self.rows.len();
+        let required_words = validate_eligible_mask(eligible_mask, count)?;
+        Ok(count_unmasked_unchanged_words(
+            eligible_mask,
+            count,
+            required_words,
+            cap,
+            |idx| !is_changed(self.rows[idx].key),
+        ))
+    }
+
     pub fn score(
         &self,
         center: &[f64],
@@ -2366,6 +2424,28 @@ impl OwnedPage {
         scorer.score_page_with_rows(self, cutoff, has_changed, is_changed, visit)
     }
 
+    /// Counts up to `cap` masked-out (`eligible_mask` bit == 0) rows in this page whose key is
+    /// not marked changed by `is_changed`.
+    pub fn count_unmasked_unchanged_up_to<F>(
+        &self,
+        eligible_mask: &[u64],
+        cap: usize,
+        mut is_changed: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let count = self.pages.len();
+        let required_words = validate_eligible_mask(eligible_mask, count)?;
+        Ok(count_unmasked_unchanged_words(
+            eligible_mask,
+            count,
+            required_words,
+            cap,
+            |idx| !is_changed(self.row_key(idx)),
+        ))
+    }
+
     #[inline]
     fn any_unmasked_unchanged<F>(
         &self,
@@ -2377,24 +2457,9 @@ impl OwnedPage {
     where
         F: FnMut(&str) -> bool,
     {
-        let tail_bits = count & 63;
-        for (word_idx, &raw_word) in mask[..required_words].iter().enumerate() {
-            let valid = if word_idx + 1 == required_words && tail_bits != 0 {
-                (1_u64 << tail_bits) - 1
-            } else {
-                !0_u64
-            };
-            let mut w = (!raw_word) & valid;
-            let base = word_idx * 64;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                w &= w - 1;
-                if !is_changed(self.row_key(base + bit)) {
-                    return true;
-                }
-            }
-        }
-        false
+        count_unmasked_unchanged_words(mask, count, required_words, 1, |idx| {
+            !is_changed(self.row_key(idx))
+        }) > 0
     }
 
     #[inline(always)]
@@ -3241,6 +3306,41 @@ impl OwnedPage {
         }
         Ok(eligible)
     }
+}
+
+#[inline]
+fn count_unmasked_unchanged_words(
+    mask: &[u64],
+    count: usize,
+    required_words: usize,
+    cap: usize,
+    mut is_unchanged_row: impl FnMut(usize) -> bool,
+) -> usize {
+    if cap == 0 || count == 0 {
+        return 0;
+    }
+    let tail_bits = count & 63;
+    let mut found = 0usize;
+    for (word_idx, &raw_word) in mask[..required_words].iter().enumerate() {
+        let valid = if word_idx + 1 == required_words && tail_bits != 0 {
+            (1_u64 << tail_bits) - 1
+        } else {
+            !0_u64
+        };
+        let mut w = (!raw_word) & valid;
+        let base = word_idx * 64;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            if is_unchanged_row(base + bit) {
+                found += 1;
+                if found >= cap {
+                    return found;
+                }
+            }
+        }
+    }
+    found
 }
 
 #[inline]
@@ -6928,5 +7028,139 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn count_unmasked_unchanged_up_to_validates_mask_and_stops_at_cap() {
+        let dim = 4usize;
+        let center = vec![0.0_f64; dim];
+        let docs: Vec<VersionedDocument> = (0..70)
+            .map(|i| VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: Document {
+                    key: format!("k-{i:04}"),
+                    vector: vec![0.1 * (i + 1) as f32; dim],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let payload = encode_with_metric(
+            Encoding::Int8,
+            Metric::Euclidean,
+            &center,
+            dim,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        assert_eq!(
+            payload_row_count(&payload, Encoding::Int8, dim).unwrap(),
+            70
+        );
+        assert!(matches!(
+            payload_row_count(&payload, Encoding::Int8, dim + 1),
+            Err(Error::Corrupt(_))
+        ));
+
+        let owned = decode_owned(&payload, Encoding::Int8, dim).unwrap();
+        let borrowed = decode(&payload, Encoding::Int8, dim).unwrap();
+        let scorer = PreparedClusterScorer::<4>::new(
+            Encoding::Int8,
+            dim,
+            Some(&center),
+            Metric::Euclidean,
+            &[0.0_f32; 4],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Word 0: rows 0, 2 masked IN (bits 0, 2 set); rows 1, 3..63 masked OUT.
+        // Word 1: rows 64..69 valid (6 tail bits); mask bits 64..67 set, rows 68, 69 masked OUT.
+        let mask = [0b0101_u64, 0b00_1111_u64];
+        let is_changed = |k: &str| k == "k-0001" || k == "k-0003" || k == "k-0068";
+
+        // cap=0 returns 0 after validating mask.
+        assert_eq!(
+            owned
+                .count_unmasked_unchanged_up_to(&mask, 0, is_changed)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            borrowed
+                .count_unmasked_unchanged_up_to(&mask, 0, is_changed)
+                .unwrap(),
+            0
+        );
+
+        // Early-stop cap stops after finding 2 unmasked unchanged rows (k-0004, k-0005).
+        let mut seen = 0usize;
+        assert_eq!(
+            owned
+                .count_unmasked_unchanged_up_to(&mask, 2, |k| {
+                    seen += 1;
+                    is_changed(k)
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(seen, 4); // k-0001 (changed), k-0003 (changed), k-0004 (ok), k-0005 (ok)
+
+        // Exact full count across both words (62 in word 0 - 2 changed = 60, + 1 in word 1: k-0069 = 61).
+        assert_eq!(
+            owned
+                .count_unmasked_unchanged_up_to(&mask, 100, is_changed)
+                .unwrap(),
+            61
+        );
+        assert_eq!(
+            borrowed
+                .count_unmasked_unchanged_up_to(&mask, 100, is_changed)
+                .unwrap(),
+            61
+        );
+        assert_eq!(
+            scorer
+                .count_unmasked_unchanged_up_to(&owned, &mask, 100, is_changed)
+                .unwrap(),
+            61
+        );
+
+        // Short mask fails closed cleanly with Error::Invalid (even when cap == 0).
+        assert!(matches!(
+            owned.count_unmasked_unchanged_up_to(&[0_u64], 0, |_| false),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            borrowed.count_unmasked_unchanged_up_to(&[0_u64], 1, |_| false),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            scorer.count_unmasked_unchanged_up_to(&owned, &[0_u64], 1, |_| false),
+            Err(Error::Invalid(_))
+        ));
+
+        // Scorer dimension/encoding mismatch fails closed with Error::Invalid.
+        let wrong_dim_scorer = PreparedClusterScorer::<4>::new(
+            Encoding::Int8,
+            dim + 1,
+            Some(&vec![0.0_f64; dim + 1]),
+            Metric::Euclidean,
+            &vec![0.0_f32; dim + 1],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            wrong_dim_scorer.count_unmasked_unchanged_up_to(&owned, &mask, 1, |_| false),
+            Err(Error::Invalid(_))
+        ));
     }
 }

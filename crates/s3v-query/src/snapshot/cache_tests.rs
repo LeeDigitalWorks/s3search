@@ -6434,6 +6434,66 @@ fn derived_filter_mask_path_c_matches_canonical_json_across_all_operators_and_fa
         assert_eq!(got, expected, "range_mask mismatch at row={row}");
     }
 
+    // L1: Destination mask capacity & overflow validation + unaligned word-boundary carry bits.
+    let tier_gold = &filters[2];
+    let mut short_one_word = [0_u64; 1];
+    assert!(matches!(
+        page.fill_filter_mask_range_with_derived(
+            tier_gold,
+            0..10,
+            60,
+            &mut short_one_word,
+            &mut scratch,
+        ),
+        Err(crate::QueryError::Invalid(_))
+    ));
+    assert_eq!(short_one_word, [0_u64; 1]);
+
+    let mut short_empty = [];
+    assert!(matches!(
+        page.fill_filter_mask_range_with_derived(
+            tier_gold,
+            0..10,
+            0,
+            &mut short_empty,
+            &mut scratch,
+        ),
+        Err(crate::QueryError::Invalid(_))
+    ));
+
+    let mut exact_two_words = [0_u64; 2];
+    assert!(
+        page.fill_filter_mask_range_with_derived(
+            tier_gold,
+            0..10,
+            60,
+            &mut exact_two_words,
+            &mut scratch,
+        )
+        .unwrap()
+    );
+    for (row, doc) in docs.iter().enumerate().take(10) {
+        let bit = 60 + row;
+        let got = ((exact_two_words[bit >> 6] >> (bit & 63)) & 1) != 0;
+        let expected = s3v_filter::matches(tier_gold, &doc.document.metadata);
+        assert_eq!(got, expected, "unaligned carry mismatch at row={row}");
+    }
+    assert_ne!(
+        exact_two_words[1], 0,
+        "row 6 ('gold') must carry into word 1 bit 2"
+    );
+
+    assert!(matches!(
+        page.fill_filter_mask_range_with_derived(
+            tier_gold,
+            0..10,
+            usize::MAX - 2,
+            &mut exact_two_words,
+            &mut scratch,
+        ),
+        Err(crate::QueryError::Invalid(_))
+    ));
+
     // All-missing metadata page (metadata_ends.is_empty()) works for any filter
     let empty_docs: Vec<VersionedDocument> =
         (0..70).map(|i| make_doc(i, BTreeMap::new())).collect();
@@ -7286,6 +7346,495 @@ async fn compact_search_path_c_prescore_masks_match_path_a_and_b_across_encoding
         })
         .await;
         assert!(matches!(err, Err(crate::QueryError::Corrupt(_))));
+    }
+}
+
+#[tokio::test]
+async fn compact_search_path_c_preserves_path_b_expansion_budget_with_zero_match_cached_cluster() {
+    use parking_lot::Mutex;
+    use s3v_index::{Encoding, centroid_blocks::Cluster, compact_candidates};
+    use s3v_proto::model::FORMAT_VERSION;
+    use serde_json::json;
+
+    struct DummyStore;
+    #[async_trait::async_trait]
+    impl super::SnapshotRead for DummyStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            unreachable!()
+        }
+    }
+
+    struct MixedCacheBatch {
+        payload: bytes::Bytes,
+        encoding: Encoding,
+        dimension: usize,
+        decoded: std::sync::OnceLock<compact_candidates::OwnedPage>,
+        decode_plaintext: bool,
+    }
+
+    impl ProtectedCandidateBatch for MixedCacheBatch {
+        fn frames(
+            &self,
+            single_member: usize,
+        ) -> Result<Vec<(usize, super::ports::CandidateFrame<'_>)>> {
+            if !self.decode_plaintext {
+                let owned = self.decoded.get_or_init(|| {
+                    compact_candidates::decode_owned(&self.payload, self.encoding, self.dimension)
+                        .unwrap()
+                });
+                Ok(vec![(
+                    single_member,
+                    super::ports::CandidateFrame::from_decoded(owned),
+                )])
+            } else {
+                Ok(vec![(
+                    single_member,
+                    super::ports::CandidateFrame::from_plaintext(&self.payload, self.encoding),
+                )])
+            }
+        }
+    }
+
+    struct MixedCacheView {
+        clusters: Vec<Cluster>,
+        batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        rerank_pages: HashMap<String, Vec<VersionedDocument>>,
+        posting_reads: Mutex<Vec<String>>,
+        rerank_reads: Mutex<Vec<String>>,
+    }
+
+    impl MixedCacheView {
+        fn reset_reads(&self) {
+            self.posting_reads.lock().clear();
+            self.rerank_reads.lock().clear();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for MixedCacheView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            0
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            Some(&self.clusters)
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            self.clusters.first().and_then(|c| c.encoding)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            self.rerank_reads.lock().push(reference.key.clone());
+            Ok(self.rerank_pages.get(&reference.key).cloned().unwrap())
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            self.rerank_reads.lock().push(reference.key.clone());
+            let docs = self.rerank_pages.get(&reference.key).cloned().unwrap();
+            let reservation = workspace
+                .select_records_with_payload(docs.len(), 32, true, false)
+                .unwrap();
+            let map: Records = docs
+                .into_iter()
+                .map(|d| (d.document.key.clone(), d))
+                .collect();
+            Ok(CompactPageRecords::new(map, reservation))
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            _: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            self.posting_reads.lock().push(reference.key.clone());
+            Ok(Arc::clone(&self.batches[&reference.key]))
+        }
+    }
+
+    let obj = |key: &str| ObjectRef {
+        key: key.to_owned(),
+        sha256: format!(
+            "{:064x}",
+            key.bytes()
+                .fold(1u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64))
+        ),
+        bytes: 256,
+    };
+
+    let dim = 32usize;
+    let encoding = Encoding::Int8;
+    let metric = Metric::Euclidean;
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: dim,
+        metric,
+    };
+    let manifest = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 1000,
+        object: obj("manifest"),
+    };
+    let ckpt_key = CheckpointKey::new(
+        IndexId {
+            tenant: "t-m1".into(),
+            index: "i-m1".into(),
+        },
+        schema,
+        manifest,
+    );
+
+    let center0 = vec![0.0_f64; dim];
+    let center1 = vec![2.0_f64; dim];
+    // c0: 4 populated rows, ALL fail filter ("silver")
+    let docs0: Vec<VersionedDocument> = (0..4)
+        .map(|i| VersionedDocument {
+            sequence: (i + 1) as u64,
+            document: Document {
+                key: format!("c0-{i:02}"),
+                vector: vec![0.1 + i as f32 * 0.01; dim],
+                metadata: BTreeMap::from([("tier".into(), json!("silver"))]),
+                text: None,
+            },
+        })
+        .collect();
+    // c1: 4 populated rows, ALL match filter ("gold")
+    let docs1: Vec<VersionedDocument> = (0..4)
+        .map(|i| VersionedDocument {
+            sequence: (i + 10) as u64,
+            document: Document {
+                key: format!("c1-{i:02}"),
+                vector: vec![2.0 + i as f32 * 0.01; dim],
+                metadata: BTreeMap::from([("tier".into(), json!("gold"))]),
+                text: None,
+            },
+        })
+        .collect();
+
+    let c0 = Cluster {
+        center: center0.clone(),
+        pages: vec![obj("cand-0")],
+        encoding: Some(encoding),
+        rerank_pages: vec![obj("rerank-0")],
+        filter_terms: None,
+        filter_hints: None,
+        colocated_rerank: false,
+        columnar_rerank_meta: Vec::new(),
+        posting_row_offsets: Vec::new(),
+    };
+    let c1 = Cluster {
+        center: center1.clone(),
+        pages: vec![obj("cand-1")],
+        encoding: Some(encoding),
+        rerank_pages: vec![obj("rerank-1")],
+        filter_terms: None,
+        filter_hints: None,
+        colocated_rerank: false,
+        columnar_rerank_meta: Vec::new(),
+        posting_row_offsets: Vec::new(),
+    };
+    let encode_batch = |c: &[f64], docs: &[VersionedDocument], decode_plaintext: bool| {
+        let payload = compact_candidates::encode_with_metric(
+            encoding,
+            metric,
+            c,
+            dim,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        Arc::new(MixedCacheBatch {
+            payload,
+            encoding,
+            dimension: dim,
+            decoded: std::sync::OnceLock::new(),
+            decode_plaintext,
+        }) as Arc<dyn ProtectedCandidateBatch>
+    };
+
+    let query_vec = vec![0.0_f32; dim];
+    let filter = s3v_filter::Filter::Eq {
+        field: "tier".into(),
+        value: json!("gold"),
+    };
+    let clusters = [&c0, &c1];
+    let workspace =
+        SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+            .unwrap();
+    let cpu = Arc::new(Semaphore::new(2));
+
+    let make_cache_with_c0_cached = |cache_cand0: bool| {
+        let mut cache = SnapshotCache::new(
+            16 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.cache_packed_pages = true;
+        let mut rpage = CachedRerankPage::from_validated_sorted_vec(docs0.clone(), metric);
+        let charge = rpage.resident_bytes_estimate();
+        rpage.attach_derived_pool(
+            Arc::clone(&cache.byte_pool),
+            Some(Arc::clone(&cache.derived_filter_bytes)),
+        );
+        cache.compact_rerank_pages.remember(
+            CheckpointPageKey {
+                checkpoint: ckpt_key.clone(),
+                object: c0.rerank_pages[0].clone(),
+            },
+            rpage,
+            charge,
+        );
+        if cache_cand0 {
+            let batch = encode_batch(&center0, &docs0, false);
+            cache.compact_candidates.remember(
+                CheckpointPageKey {
+                    checkpoint: ckpt_key.clone(),
+                    object: c0.pages[0].clone(),
+                },
+                super::read_cache::CachedCandidateBatch(batch),
+                1024,
+            );
+        }
+        cache
+    };
+
+    for decode_plaintext in [false, true] {
+        let view = MixedCacheView {
+            clusters: vec![c0.clone(), c1.clone()],
+            batches: HashMap::from([
+                (
+                    "cand-0".into(),
+                    encode_batch(&center0, &docs0, decode_plaintext),
+                ),
+                (
+                    "cand-1".into(),
+                    encode_batch(&center1, &docs1, decode_plaintext),
+                ),
+            ]),
+            rerank_pages: HashMap::from([
+                ("rerank-0".into(), docs0.clone()),
+                ("rerank-1".into(), docs1.clone()),
+            ]),
+            posting_reads: Mutex::new(Vec::new()),
+            rerank_reads: Mutex::new(Vec::new()),
+        };
+
+        struct ExpansionCase<'a> {
+            top_k: usize,
+            changed: &'a BTreeSet<&'a str>,
+            cache_cand0: bool,
+            expected_postings: &'a [&'a str],
+            expected_reranks: &'a [&'a str],
+            expected_hits: usize,
+        }
+
+        let empty_changed: BTreeSet<&str> = BTreeSet::new();
+        let one_tombstoned = BTreeSet::from(["c0-00"]);
+
+        let cases = [
+            // Codex counterexample: probes=1, top_k=1 -> c0 has 4 unchanged zero-match rows -> stop at c0 (0 GETs on c1)
+            ExpansionCase {
+                top_k: 1,
+                changed: &empty_changed,
+                cache_cand0: false,
+                expected_postings: &["cand-0"],
+                expected_reranks: &[],
+                expected_hits: 0,
+            },
+            ExpansionCase {
+                top_k: 1,
+                changed: &empty_changed,
+                cache_cand0: true,
+                expected_postings: &[],
+                expected_reranks: &[],
+                expected_hits: 0,
+            },
+            // probes=1, top_k=2 -> c0 has 4 unchanged zero-match rows -> stop at c0 (0 GETs on c1)
+            ExpansionCase {
+                top_k: 2,
+                changed: &empty_changed,
+                cache_cand0: false,
+                expected_postings: &["cand-0"],
+                expected_reranks: &[],
+                expected_hits: 0,
+            },
+            ExpansionCase {
+                top_k: 2,
+                changed: &empty_changed,
+                cache_cand0: true,
+                expected_postings: &[],
+                expected_reranks: &[],
+                expected_hits: 0,
+            },
+            // probes=1, top_k=5 -> c0 has only 4 rows < top_k -> BOTH B and C expand to c1
+            ExpansionCase {
+                top_k: 5,
+                changed: &empty_changed,
+                cache_cand0: false,
+                expected_postings: &["cand-0", "cand-1"],
+                expected_reranks: &["rerank-1"],
+                expected_hits: 4,
+            },
+            ExpansionCase {
+                top_k: 5,
+                changed: &empty_changed,
+                cache_cand0: true,
+                expected_postings: &["cand-1"],
+                expected_reranks: &["rerank-1"],
+                expected_hits: 4,
+            },
+            // WAL-changed (has_changed=true): 1 row of c0 tombstoned -> 3 unchanged rows remain.
+            // top_k=2 stops at c0 (0 GETs on c1); top_k=4 expands to c1 for BOTH B and C.
+            ExpansionCase {
+                top_k: 2,
+                changed: &one_tombstoned,
+                cache_cand0: false,
+                expected_postings: &["cand-0"],
+                expected_reranks: &[],
+                expected_hits: 0,
+            },
+            ExpansionCase {
+                top_k: 4,
+                changed: &one_tombstoned,
+                cache_cand0: false,
+                expected_postings: &["cand-0", "cand-1"],
+                expected_reranks: &["rerank-1"],
+                expected_hits: 4,
+            },
+        ];
+
+        for case in &cases {
+            let ExpansionCase {
+                top_k,
+                changed,
+                cache_cand0,
+                expected_postings,
+                expected_reranks,
+                expected_hits,
+            } = *case;
+            let request = crate::CentroidQuery {
+                vector: &query_vec,
+                top_k,
+                probes: 1,
+                filter: Some(&filter),
+            };
+
+            let cache_b = make_cache_with_c0_cached(cache_cand0);
+            view.reset_reads();
+            let (hits_b, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                SnapshotCache::with_prescore_filter_masks(false, async {
+                    super::compact_search::search_compact_pages(
+                        &DummyStore,
+                        &cache_b,
+                        cpu.clone(),
+                        &workspace,
+                        &ckpt_key,
+                        &view,
+                        encoding,
+                        &clusters,
+                        request,
+                        Some(8),
+                        Records::new(),
+                        changed,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            let postings_b = view.posting_reads.lock().clone();
+            let reranks_b = view.rerank_reads.lock().clone();
+
+            let cache_c = make_cache_with_c0_cached(cache_cand0);
+            view.reset_reads();
+            let (hits_c, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                SnapshotCache::with_prescore_filter_masks(true, async {
+                    super::compact_search::search_compact_pages(
+                        &DummyStore,
+                        &cache_c,
+                        cpu.clone(),
+                        &workspace,
+                        &ckpt_key,
+                        &view,
+                        encoding,
+                        &clusters,
+                        request,
+                        Some(8),
+                        Records::new(),
+                        changed,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            let postings_c = view.posting_reads.lock().clone();
+            let reranks_c = view.rerank_reads.lock().clone();
+
+            assert_eq!(
+                hits_c, hits_b,
+                "decode_plaintext={decode_plaintext} top_k={top_k} cache_cand0={cache_cand0}"
+            );
+            assert_eq!(hits_c.len(), expected_hits);
+            assert_eq!(
+                postings_b, expected_postings,
+                "Path B postings mismatch (decode_plaintext={decode_plaintext} top_k={top_k})"
+            );
+            assert_eq!(
+                postings_c, postings_b,
+                "Path C postings/probe mismatch vs Path B (decode_plaintext={decode_plaintext} top_k={top_k})"
+            );
+            assert_eq!(
+                reranks_b, expected_reranks,
+                "Path B reranks mismatch (decode_plaintext={decode_plaintext} top_k={top_k})"
+            );
+            assert_eq!(
+                reranks_c, reranks_b,
+                "Path C reranks mismatch vs Path B (decode_plaintext={decode_plaintext} top_k={top_k})"
+            );
+        }
     }
 }
 

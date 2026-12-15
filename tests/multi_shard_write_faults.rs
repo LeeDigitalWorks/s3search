@@ -61,6 +61,8 @@ struct ShardFaultPlan {
     target_shard: String,
     remaining_failures: AtomicUsize,
     apply_before_fail: bool,
+    applied: AtomicBool,
+    remaining_get_failures: AtomicUsize,
 }
 
 struct FaultInjectingStore {
@@ -99,6 +101,10 @@ impl FaultInjectingStore {
         self.injected_faults.load(Ordering::SeqCst)
     }
 
+    fn applied_faults(&self) -> usize {
+        self.applied_faults.load(Ordering::SeqCst)
+    }
+
     fn clear_fault(&self) {
         *self.active_fault.lock().expect("fault lock") = None;
     }
@@ -114,12 +120,31 @@ impl FaultInjectingStore {
         failures: usize,
         apply_before_fail: bool,
     ) {
+        self.arm_slot_fault_with_readback(
+            wait_for_shard,
+            target_shard,
+            failures,
+            apply_before_fail,
+            0,
+        );
+    }
+
+    fn arm_slot_fault_with_readback(
+        &self,
+        wait_for_shard: Option<(String, usize)>,
+        target_shard: String,
+        failures: usize,
+        apply_before_fail: bool,
+        get_failures_after_apply: usize,
+    ) {
         assert!(failures > 0);
         *self.active_fault.lock().expect("fault lock") = Some(Arc::new(ShardFaultPlan {
             wait_for_shard,
             target_shard,
             remaining_failures: AtomicUsize::new(failures),
             apply_before_fail,
+            applied: AtomicBool::new(false),
+            remaining_get_failures: AtomicUsize::new(get_failures_after_apply),
         }));
     }
 }
@@ -196,6 +221,7 @@ impl ObjectStore for FaultInjectingStore {
                 if plan.apply_before_fail {
                     let applied = self.inner.put_opts(location, payload, options).await;
                     if applied.is_ok() {
+                        plan.applied.store(true, Ordering::SeqCst);
                         self.applied_faults.fetch_add(1, Ordering::SeqCst);
                         if let Some(idx) = &shard_idx {
                             *self
@@ -250,6 +276,30 @@ impl ObjectStore for FaultInjectingStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        let shard_idx = shard_index_from_slot_path(location.as_ref()).map(str::to_owned);
+        let matching_plan = shard_idx.as_deref().and_then(|idx| {
+            self.active_fault
+                .lock()
+                .expect("fault lock")
+                .as_ref()
+                .filter(|plan| plan.target_shard == idx && plan.applied.load(Ordering::SeqCst))
+                .cloned()
+        });
+        if let Some(plan) = matching_plan
+            && plan
+                .remaining_get_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_sub(1))
+                .is_ok()
+        {
+            self.injected_faults.fetch_add(1, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "multi_shard_write_faults",
+                source: Box::new(TransientInjectedError {
+                    shard_index: plan.target_shard.clone(),
+                    stage: "transient_slot_readback_failure",
+                }),
+            });
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -1203,7 +1253,7 @@ async fn multi_shard_post_ack_visibility_after_writer_handoff_and_reader_replace
         .query_with_options(
             &principal,
             NativeQueryRequest {
-                namespace: ns,
+                namespace: ns.clone(),
                 mode: NativeQueryMode::Vector,
                 vector: Some([1.0, 0.0, 0.0, 0.0].into()),
                 text_query: None,
@@ -1226,4 +1276,310 @@ async fn multi_shard_post_ack_visibility_after_writer_handoff_and_reader_replace
         warm_keys,
         expected_live.keys().cloned().collect::<BTreeSet<_>>()
     );
+    for hit in &warm_strong.hits {
+        let meta = hit.metadata.as_ref().unwrap();
+        let (tag, rev) = expected_live[&hit.key];
+        assert_eq!(meta["tag"], json!(tag));
+        assert_eq!(meta["rev"], json!(rev));
+    }
+    assert!(!warm_keys.contains(&s0_del));
+    assert!(!warm_keys.contains(&s2_del));
+    assert!(!warm_keys.contains(&s1_stale));
+
+    // Before staleness expires, warm_reader's Eventual cache still serves the pre-handoff cut.
+    let warm_stale = warm_reader
+        .native
+        .query_with_options(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some([1.0, 0.0, 0.0, 0.0].into()),
+                text_query: None,
+                top_k: 20,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            },
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 5_000,
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let warm_stale_by_key: BTreeMap<String, _> = warm_stale
+        .hits
+        .iter()
+        .map(|h| (h.key.clone(), h.metadata.as_ref().unwrap()))
+        .collect();
+    assert_eq!(warm_stale_by_key[&s0_a]["tag"], json!("writer-a"));
+    assert_eq!(warm_stale_by_key[&s0_a]["rev"], json!(1));
+    assert!(warm_stale_by_key.contains_key(&s0_del));
+    assert!(warm_stale_by_key.contains_key(&s2_del));
+
+    // After deterministic staleness expiration, Eventual consistency refreshes from S3 and
+    // observes the post-handoff live set with exact tag/rev and zero deleted/fenced keys.
+    warm_reader
+        .engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(60));
+    let warm_refreshed = warm_reader
+        .native
+        .query_with_options(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns,
+                mode: NativeQueryMode::Vector,
+                vector: Some([1.0, 0.0, 0.0, 0.0].into()),
+                text_query: None,
+                top_k: 20,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            },
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 100,
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let refreshed_keys: BTreeSet<String> =
+        warm_refreshed.hits.iter().map(|h| h.key.clone()).collect();
+    assert_eq!(
+        refreshed_keys,
+        expected_live.keys().cloned().collect::<BTreeSet<_>>()
+    );
+    for hit in &warm_refreshed.hits {
+        let meta = hit.metadata.as_ref().unwrap();
+        let (tag, rev) = expected_live[&hit.key];
+        assert_eq!(meta["tag"], json!(tag));
+        assert_eq!(meta["rev"], json!(rev));
+    }
+    assert!(!refreshed_keys.contains(&s0_del));
+    assert!(!refreshed_keys.contains(&s2_del));
+    assert!(!refreshed_keys.contains(&s1_stale));
+}
+
+#[tokio::test]
+async fn multi_shard_lost_acknowledgment_after_durable_write_reconciles_without_duplicate_slot() {
+    let store = Arc::new(FaultInjectingStore::new());
+    let stack = build_stack(
+        store.clone(),
+        "wave34-case4",
+        "writer-case4",
+        None,
+        4 * 1024 * 1024,
+    );
+    let principal = Principal::local("tenant-wave34-c4".into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: "ns-case4".into(),
+        index: "default".into(),
+    };
+    let shard_count = 4usize;
+    let record =
+        create_sharded_ns(&stack.native, &stack.catalog, &principal, &ns, shard_count).await;
+    let shards = record.effective_shards();
+    let shard0 = shards[0].index.clone();
+    let shard1 = shards[1].index.clone();
+
+    let s0_seed = key_for_shard("c4seed", 0, shard_count, 0);
+    let s1_seed = key_for_shard("c4seed", 1, shard_count, 0);
+    stack
+        .native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![
+                    doc(&s0_seed, [0.5, 0.5, 0.0, 0.0], "seed", 1),
+                    doc(&s1_seed, [0.0, 0.5, 0.5, 0.0], "seed", 1),
+                ],
+                idempotency_key: Some("wave34-c4-seed".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Subcase A: Lost slot ACK (`apply_before_fail = true`) on shard 1 with healthy `get_opts`.
+    // `write_immutable` reconciles in-call via readback and returns `Ok(())` without a duplicate PUT;
+    // an identical replay also preserves the single WAL slot.
+    let s0_before_a = store.slot_puts_for(&shard0);
+    let s1_before_a = store.slot_puts_for(&shard1);
+    assert!(s0_before_a >= 1);
+    assert!(s1_before_a >= 1);
+
+    let s0_a = key_for_shard("c4a", 0, shard_count, 0);
+    let s1_a = key_for_shard("c4a", 1, shard_count, 0);
+    let req_a = NativeUpsertRequest {
+        namespace: ns.clone(),
+        documents: vec![
+            doc(&s0_a, [1.0, 0.0, 0.0, 0.0], "subcase-a-s0", 2),
+            doc(&s1_a, [0.0, 1.0, 0.0, 0.0], "subcase-a-s1", 2),
+        ],
+        idempotency_key: Some("wave34-c4-lost-ack-a".into()),
+    };
+
+    store.arm_slot_fault(
+        Some((shard0.clone(), s0_before_a + 1)),
+        shard1.clone(),
+        4,
+        true,
+    );
+    stack
+        .native
+        .upsert(&principal, req_a.clone())
+        .await
+        .unwrap();
+    assert!(!store.gate_timed_out.load(Ordering::SeqCst));
+    assert!(store.injected_faults() >= 1);
+    assert_eq!(store.applied_faults(), 1);
+    assert_eq!(store.slot_puts_for(&shard0), s0_before_a + 1);
+    assert_eq!(
+        store.slot_puts_for(&shard1),
+        s1_before_a + 1,
+        "write_immutable readback reconciliation must not issue a duplicate WAL slot PUT"
+    );
+
+    store.clear_fault();
+    stack.native.upsert(&principal, req_a).await.unwrap();
+    assert_eq!(store.slot_puts_for(&shard0), s0_before_a + 1);
+    assert_eq!(
+        store.slot_puts_for(&shard1),
+        s1_before_a + 1,
+        "idempotent replay after in-call reconciliation must not issue a duplicate WAL slot PUT"
+    );
+
+    // Subcase B: Lost slot ACK (`apply_before_fail = true`) + transient readback failure (`get_opts`)
+    // on shard 1 -> caller receives a transient/unknown-outcome error, and retrying with the same
+    // idempotency_key + payload reconciles cleanly without issuing a duplicate WAL slot PUT.
+    let s0_before_b = store.slot_puts_for(&shard0);
+    let s1_before_b = store.slot_puts_for(&shard1);
+    let faults_before_b = store.injected_faults();
+    let applied_before_b = store.applied_faults();
+
+    let s0_b = key_for_shard("c4b", 0, shard_count, 0);
+    let s1_b = key_for_shard("c4b", 1, shard_count, 0);
+    let req_b = NativeUpsertRequest {
+        namespace: ns.clone(),
+        documents: vec![
+            doc(&s0_b, [0.8, 0.2, 0.0, 0.0], "subcase-b-s0", 3),
+            doc(&s1_b, [0.2, 0.8, 0.0, 0.0], "subcase-b-s1", 3),
+        ],
+        idempotency_key: Some("wave34-c4-lost-ack-b".into()),
+    };
+
+    store.arm_slot_fault_with_readback(
+        Some((shard0.clone(), s0_before_b + 1)),
+        shard1.clone(),
+        4,
+        true,
+        8,
+    );
+    let err = stack
+        .native
+        .upsert(&principal, req_b.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ObjectStorage { .. } | Error::Dependency(_) | Error::UnknownOutcome
+        ),
+        "expected transient/unknown-outcome error when both slot ACK and readback fail, got {err:?}"
+    );
+    assert!(!store.gate_timed_out.load(Ordering::SeqCst));
+    assert!(store.injected_faults() >= faults_before_b + 2);
+    assert_eq!(store.applied_faults(), applied_before_b + 1);
+    assert_eq!(store.slot_puts_for(&shard0), s0_before_b + 1);
+    assert_eq!(
+        store.slot_puts_for(&shard1),
+        s1_before_b + 1,
+        "shard 1 durable PUT must have completed on storage before the lost-ACK + readback error"
+    );
+
+    store.clear_fault();
+    stack.native.upsert(&principal, req_b).await.unwrap();
+    assert_eq!(
+        store.slot_puts_for(&shard0),
+        s0_before_b + 1,
+        "idempotent retry must not issue a duplicate WAL slot PUT on shard 0"
+    );
+    assert_eq!(
+        store.slot_puts_for(&shard1),
+        s1_before_b + 1,
+        "caller retry reconciliation after lost ACK must not issue a duplicate WAL slot PUT on shard 1"
+    );
+
+    let expected: BTreeMap<String, (&str, i64)> = BTreeMap::from([
+        (s0_seed.clone(), ("seed", 1)),
+        (s1_seed.clone(), ("seed", 1)),
+        (s0_a.clone(), ("subcase-a-s0", 2)),
+        (s1_a.clone(), ("subcase-a-s1", 2)),
+        (s0_b.clone(), ("subcase-b-s0", 3)),
+        (s1_b.clone(), ("subcase-b-s1", 3)),
+    ]);
+
+    let strong_get = by_key(
+        stack
+            .native
+            .get(
+                &principal,
+                NativeGetRequest {
+                    namespace: ns.clone(),
+                    keys: expected.keys().cloned().collect(),
+                    include_vector: true,
+                    include_metadata: true,
+                    include_text: false,
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(strong_get.len(), expected.len());
+    for (k, (tag, rev)) in &expected {
+        let doc = &strong_get[k];
+        assert_eq!(doc.metadata["tag"], json!(tag));
+        assert_eq!(doc.metadata["rev"], json!(rev));
+    }
+
+    let strong_query = stack
+        .native
+        .query_with_options(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns,
+                mode: NativeQueryMode::Vector,
+                vector: Some([1.0, 0.0, 0.0, 0.0].into()),
+                text_query: None,
+                top_k: 20,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            },
+            NativeQueryOptions {
+                consistency: ReadConsistency::Strong,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let hit_keys: BTreeSet<String> = strong_query.hits.iter().map(|h| h.key.clone()).collect();
+    assert_eq!(hit_keys, expected.keys().cloned().collect::<BTreeSet<_>>());
+    for hit in &strong_query.hits {
+        let meta = hit.metadata.as_ref().unwrap();
+        let (tag, rev) = expected[&hit.key];
+        assert_eq!(meta["tag"], json!(tag));
+        assert_eq!(meta["rev"], json!(rev));
+    }
 }

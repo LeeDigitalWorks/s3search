@@ -3022,24 +3022,50 @@ impl CachedRerankPage {
         if row_len == 0 {
             return Ok(true);
         }
+        let end_bit = dest_bit_offset.checked_add(row_len).ok_or_else(|| {
+            crate::QueryError::Invalid("filter mask destination bit offset overflow".into())
+        })?;
+        let required_dest_words = end_bit.div_ceil(64);
+        if out_mask.len() < required_dest_words {
+            return Err(crate::QueryError::Invalid(format!(
+                "filter mask destination buffer too small: need {required_dest_words} words, got {}",
+                out_mask.len()
+            )));
+        }
         let words = row_len.div_ceil(64);
         scratch.clear();
         scratch.resize(words, 0);
         if !self.fill_filter_mask_into_buf(filter, row_range, scratch, 0, words)? {
             return Ok(false);
         }
+        let tail_bits = row_len & 63;
+        let last_word_mask = if tail_bits == 0 {
+            !0_u64
+        } else {
+            (1_u64 << tail_bits) - 1
+        };
         let word_off = dest_bit_offset >> 6;
         let shift = dest_bit_offset & 63;
         if shift == 0 {
-            for (i, &w) in scratch[..words].iter().enumerate() {
+            for (i, &raw_w) in scratch[..words].iter().enumerate() {
+                let w = if i + 1 == words {
+                    raw_w & last_word_mask
+                } else {
+                    raw_w
+                };
                 out_mask[word_off + i] |= w;
             }
         } else {
             let rshift = 64 - shift;
-            for (i, &w) in scratch[..words].iter().enumerate() {
+            for (i, &raw_w) in scratch[..words].iter().enumerate() {
+                let w = if i + 1 == words {
+                    raw_w & last_word_mask
+                } else {
+                    raw_w
+                };
                 out_mask[word_off + i] |= w << shift;
                 let hi = w >> rshift;
-                if hi != 0 && word_off + i + 1 < out_mask.len() {
+                if hi != 0 {
                     out_mask[word_off + i + 1] |= hi;
                 }
             }

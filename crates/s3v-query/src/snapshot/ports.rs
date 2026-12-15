@@ -330,6 +330,44 @@ impl<'a> CandidateFrame<'a> {
         }
     }
 
+    pub(crate) fn frame_len(&self, dimension: usize) -> Result<usize> {
+        match self.inner {
+            CandidateFrameInner::Decoded(page) => {
+                if page.dimension() != dimension {
+                    return Err(corrupt("invalid compact candidate page format"));
+                }
+                Ok(page.len())
+            }
+            CandidateFrameInner::Plaintext { payload, encoding } => Ok(
+                s3v_index::compact_candidates::payload_row_count(payload, encoding, dimension)?,
+            ),
+        }
+    }
+
+    pub(crate) fn count_unmasked_unchanged_up_to<F>(
+        &self,
+        dimension: usize,
+        eligible_mask: &[u64],
+        cap: usize,
+        is_changed: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        match self.inner {
+            CandidateFrameInner::Decoded(page) => {
+                if page.dimension() != dimension {
+                    return Err(corrupt("invalid compact candidate page format"));
+                }
+                Ok(page.count_unmasked_unchanged_up_to(eligible_mask, cap, is_changed)?)
+            }
+            CandidateFrameInner::Plaintext { payload, encoding } => {
+                let page = s3v_index::compact_candidates::decode(payload, encoding, dimension)?;
+                Ok(page.count_unmasked_unchanged_up_to(eligible_mask, cap, is_changed)?)
+            }
+        }
+    }
+
     #[inline]
     #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer<F, V>(

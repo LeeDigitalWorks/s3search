@@ -1375,6 +1375,13 @@ impl Engine {
             filter,
         )
     }
+
+    #[doc(hidden)]
+    pub fn backdate_eventual_snapshot_timestamps(&self, age: Duration) {
+        for (ts, _) in self.eventual_snapshot_cache.write().entries.values_mut() {
+            *ts = ts.checked_sub(age).unwrap_or(*ts);
+        }
+    }
 }
 
 struct PrewarmTarget<'a> {
