@@ -2499,6 +2499,238 @@ async fn io_context_individual_helpers_preserve_unrelated_ambient_fields() {
     assert_eq!(after_all, outer);
 }
 
+#[tokio::test]
+async fn io_context_partial_scope_dynamically_inherits_changing_ambient_across_polls_and_drop() {
+    use std::future::poll_fn;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    struct MultiPollCapture {
+        remaining_pending: usize,
+        poll_captures: Arc<Mutex<Vec<IoContext>>>,
+        drop_capture: Arc<Mutex<Option<IoContext>>>,
+    }
+
+    impl Future for MultiPollCapture {
+        type Output = IoContext;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let captured = IoContext::capture();
+            self.poll_captures
+                .lock()
+                .expect("poll lock")
+                .push(captured.clone());
+            if self.remaining_pending > 0 {
+                self.remaining_pending -= 1;
+                Poll::Pending
+            } else {
+                Poll::Ready(captured)
+            }
+        }
+    }
+
+    impl Drop for MultiPollCapture {
+        fn drop(&mut self) {
+            *self.drop_capture.lock().expect("drop lock") = Some(IoContext::capture());
+        }
+    }
+
+    let ckpt_a = ambient_outer_io_context(true);
+    let mut ckpt_b = ambient_outer_io_context(false);
+    ckpt_b.checkpoint_build = Some((synthetic_io_index("ckpt-B"), 99));
+    let mut ckpt_c = ambient_outer_io_context(false);
+    ckpt_c.checkpoint_build = Some((synthetic_io_index("ckpt-C"), 333));
+
+    for use_helper in [false, true] {
+        let poll_captures = Arc::new(Mutex::new(Vec::new()));
+        let drop_capture = Arc::new(Mutex::new(None));
+        let inner = MultiPollCapture {
+            remaining_pending: 3,
+            poll_captures: Arc::clone(&poll_captures),
+            drop_capture: Arc::clone(&drop_capture),
+        };
+        let mut scoped: Pin<Box<dyn Future<Output = IoContext> + Send>> = if use_helper {
+            Box::pin(with_io_owner(IoOwner::HotQuery, inner))
+        } else {
+            Box::pin(
+                IoContext {
+                    owner: Some(IoOwner::HotQuery),
+                    ..Default::default()
+                }
+                .scope(inner),
+            )
+        };
+
+        // Poll #1 under ckpt_a
+        let poll1 = ckpt_a
+            .clone()
+            .scope(poll_fn(|cx| {
+                Poll::Ready(scoped.as_mut().poll(cx).is_pending())
+            }))
+            .await;
+        assert!(poll1);
+        assert_eq!(IoContext::capture(), IoContext::default());
+
+        // Poll #2 under ckpt_b (different checkpoint_build + unfenced)
+        let poll2 = ckpt_b
+            .clone()
+            .scope(poll_fn(|cx| {
+                Poll::Ready(scoped.as_mut().poll(cx).is_pending())
+            }))
+            .await;
+        assert!(poll2);
+
+        // Poll #3 under empty ambient (no checkpoint_build)
+        assert!(poll_fn(|cx| Poll::Ready(scoped.as_mut().poll(cx).is_pending())).await);
+
+        // Cancel while still Pending under ckpt_c: destructor must observe HotQuery + ckpt_c
+        let after_drop = ckpt_c
+            .clone()
+            .scope(async move {
+                drop(scoped);
+                IoContext::capture()
+            })
+            .await;
+        assert_eq!(after_drop, ckpt_c);
+
+        let polls = poll_captures.lock().expect("poll lock");
+        assert_eq!(polls.len(), 3);
+        assert_eq!(
+            polls[0],
+            IoContext {
+                owner: Some(IoOwner::HotQuery),
+                ..ckpt_a.clone()
+            }
+        );
+        assert_eq!(
+            polls[1],
+            IoContext {
+                owner: Some(IoOwner::HotQuery),
+                ..ckpt_b.clone()
+            }
+        );
+        assert_eq!(
+            polls[2],
+            IoContext {
+                owner: Some(IoOwner::HotQuery),
+                ..Default::default()
+            }
+        );
+        let dropped = drop_capture
+            .lock()
+            .expect("drop lock")
+            .take()
+            .expect("cancelled inner future must drop");
+        assert_eq!(
+            dropped,
+            IoContext {
+                owner: Some(IoOwner::HotQuery),
+                ..ckpt_c.clone()
+            }
+        );
+    }
+
+    // Normal Ready completion under changing ambient + drop visibility
+    let ready_polls = Arc::new(Mutex::new(Vec::new()));
+    let ready_drop = Arc::new(Mutex::new(None));
+    let mut ready_fut = Box::pin(
+        IoContext {
+            owner: Some(IoOwner::HotQuery),
+            ..Default::default()
+        }
+        .scope(MultiPollCapture {
+            remaining_pending: 1,
+            poll_captures: Arc::clone(&ready_polls),
+            drop_capture: Arc::clone(&ready_drop),
+        }),
+    );
+    assert!(
+        ckpt_a
+            .clone()
+            .scope(poll_fn(|cx| Poll::Ready(
+                ready_fut.as_mut().poll(cx).is_pending()
+            )))
+            .await
+    );
+    let ready_out = ckpt_b
+        .clone()
+        .scope(poll_fn(|cx| match ready_fut.as_mut().poll(cx) {
+            Poll::Ready(out) => Poll::Ready(out),
+            Poll::Pending => panic!("expected Ready on second poll"),
+        }))
+        .await;
+    drop(ready_fut);
+    assert_eq!(
+        ready_out,
+        IoContext {
+            owner: Some(IoOwner::HotQuery),
+            ..ckpt_b.clone()
+        }
+    );
+    assert_eq!(
+        ready_drop.lock().expect("drop lock").take(),
+        Some(IoContext {
+            owner: Some(IoOwner::HotQuery),
+            ..ckpt_b.clone()
+        })
+    );
+    assert_eq!(IoContext::capture(), IoContext::default());
+
+    // Panic inside poll unwinds cleanly without leaving stale TLS overrides behind.
+    struct PanicOnPoll;
+    impl Future for PanicOnPoll {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            panic!("synthetic poll panic");
+        }
+    }
+    let panic_drop = Arc::new(Mutex::new(None));
+    struct RecordAmbientOnDrop(Arc<Mutex<Option<IoContext>>>);
+    impl Drop for RecordAmbientOnDrop {
+        fn drop(&mut self) {
+            *self.0.lock().expect("drop lock") = Some(IoContext::capture());
+        }
+    }
+    let mut panic_fut = Box::pin(
+        IoContext {
+            owner: Some(IoOwner::HotQuery),
+            ..Default::default()
+        }
+        .scope(async {
+            let _rec = RecordAmbientOnDrop(Arc::clone(&panic_drop));
+            PanicOnPoll.await;
+        }),
+    );
+    let unwind_result = ckpt_a
+        .clone()
+        .scope(async {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let _ = panic_fut.as_mut().poll(&mut cx);
+            }));
+            (res.is_err(), IoContext::capture())
+        })
+        .await;
+    assert!(unwind_result.0);
+    assert_eq!(unwind_result.1, ckpt_a);
+    // Unwinding through scope_io_context drops the inner future right before returning from poll(),
+    // so `_rec`'s destructor runs under the active poll context (`HotQuery` + `ckpt_a`) and
+    // unwinds `tls.current` cleanly back to `ckpt_a` before `ckpt_a.scope` exits.
+    assert_eq!(
+        panic_drop.lock().expect("drop lock").take(),
+        Some(IoContext {
+            owner: Some(IoOwner::HotQuery),
+            ..ckpt_a.clone()
+        })
+    );
+    assert_eq!(IoContext::capture(), IoContext::default());
+    drop(panic_fut);
+    assert_eq!(IoContext::capture(), IoContext::default());
+}
+
 #[ignore = "release microbenchmark"]
 #[tokio::test]
 async fn io_context_scope_zero_alloc_microbench() {

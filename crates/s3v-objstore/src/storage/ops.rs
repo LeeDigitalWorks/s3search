@@ -1,13 +1,12 @@
 use super::{
-    BlobStore, ENVELOPE_HEADER_BYTES, Error, IO_CONTEXT, IoOwner, MAX_OBJECT_BYTES,
-    ORPHAN_GRACE_MS, ObjectCipher, ObjectStoreBlob, OrphanKind, PreparedBlob, Result,
-    VerifiedOrphanProof,
+    BlobStore, ENVELOPE_HEADER_BYTES, Error, IoOwner, MAX_OBJECT_BYTES, ORPHAN_GRACE_MS,
+    ObjectCipher, ObjectStoreBlob, OrphanKind, PreparedBlob, Result, VerifiedOrphanProof,
     admission_trace::Tracked,
     budget::{PendingLane, PendingPermit, current_pending_lane, try_lane_pending},
     checked_path, checksum, ciphertext_cache, current_io_owner, current_snapshot_pending_wait,
     decode_envelope, deletion_path, dependency, encode_envelope, encryption_context,
     hedge::{HedgeOutcome, SLOWDOWN_COOLDOWN, is_slowdown_error},
-    validate_orphan_key,
+    validate_orphan_key, with_active_io_context,
 };
 use crate::provider_timing::{ProviderCall, ProviderTimer, immutable_write_lock};
 use async_trait::async_trait;
@@ -1021,38 +1020,36 @@ impl ObjectStoreBlob {
         if self.checkpoint_waiter.is_none() && !self.admission_trace.is_enabled() {
             return None;
         }
-        IO_CONTEXT
-            .try_with(|ctx| {
-                if !write
-                    && let Some((id, _)) = &ctx.wal_retirement
-                    && let Some(rel) =
-                        key.strip_prefix(&format!("v1/tenants/{}/indexes/{}/", id.tenant, id.index))
-                    && let Some((family, _)) = rel.split_once('/')
-                {
-                    match family {
-                        "slot-roots" => return Some("retirement_root_get"),
-                        "slot-cuts" => return Some("retirement_cut_get"),
-                        _ => {}
-                    }
+        with_active_io_context(|ctx| {
+            if !write
+                && let Some((id, _)) = &ctx.wal_retirement
+                && let Some(rel) =
+                    key.strip_prefix(&format!("v1/tenants/{}/indexes/{}/", id.tenant, id.index))
+                && let Some((family, _)) = rel.split_once('/')
+            {
+                match family {
+                    "slot-roots" => return Some("retirement_root_get"),
+                    "slot-cuts" => return Some("retirement_cut_get"),
+                    _ => {}
                 }
-                let (id, _) = ctx.checkpoint_build.as_ref()?;
-                if !write && s3v_format::layout::slot_ordinal(id, key).is_ok() {
-                    Some("wal_get")
-                } else if key.starts_with(&format!(
-                    "v1/tenants/{}/indexes/{}/checkpoints/",
-                    id.tenant, id.index
-                )) {
-                    Some(if write {
-                        "checkpoint_put"
-                    } else {
-                        "checkpoint_get"
-                    })
+            }
+            let (id, _) = ctx.checkpoint_build.as_ref()?;
+            if !write && s3v_format::layout::slot_ordinal(id, key).is_ok() {
+                Some("wal_get")
+            } else if key.starts_with(&format!(
+                "v1/tenants/{}/indexes/{}/checkpoints/",
+                id.tenant, id.index
+            )) {
+                Some(if write {
+                    "checkpoint_put"
                 } else {
-                    None
-                }
-            })
-            .ok()
-            .flatten()
+                    "checkpoint_get"
+                })
+            } else {
+                None
+            }
+        })
+        .flatten()
     }
 
     async fn wait_checkpoint<T>(
@@ -1065,11 +1062,10 @@ impl ObjectStoreBlob {
             self.admission_trace
                 .checkpoint_pressure(operation, outcome, || self.used_io())
         };
-        let bounded = IO_CONTEXT
-            .try_with(|ctx| ctx.wal_retirement.as_ref().map(|(_, bounded)| *bounded))
-            .ok()
-            .flatten()
-            .unwrap_or(true);
+        let bounded =
+            with_active_io_context(|ctx| ctx.wal_retirement.as_ref().map(|(_, bounded)| *bounded))
+                .flatten()
+                .unwrap_or(true);
         let Some(slot) = self.checkpoint_waiter.as_ref().filter(|_| bounded) else {
             observe("refused_immediately");
             return Err(self.pending_capacity_error());
@@ -1282,13 +1278,12 @@ impl ObjectStoreBlob {
             })
             .await?;
         if let Some(reserved) = &self.checkpoint_pending
-            && IO_CONTEXT
-                .try_with(|ctx| {
-                    ctx.checkpoint_build
-                        .as_ref()
-                        .is_some_and(|(id, _)| s3v_format::layout::slot_ordinal(id, key).is_ok())
-                })
-                .unwrap_or(false)
+            && with_active_io_context(|ctx| {
+                ctx.checkpoint_build
+                    .as_ref()
+                    .is_some_and(|(id, _)| s3v_format::layout::slot_ordinal(id, key).is_ok())
+            })
+            .unwrap_or(false)
             && let Ok(permit) = reserved.permit.clone().try_acquire_owned()
         {
             use std::sync::atomic::Ordering::Relaxed;

@@ -4121,3 +4121,132 @@ async fn native_http_sha256_hashed_bearer_authenticates_and_enforces_scope() {
 
     server.shutdown().await.unwrap();
 }
+
+#[test]
+fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
+    let handle = std::thread::Builder::new()
+        .name("native-query-batch-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (api, verifier) = setup_api("stack-2mib-tenant").await;
+                let server =
+                    NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+                        .await
+                        .unwrap();
+                let addr = server.local_addr();
+                let client = reqwest::Client::new();
+                let creds = static_creds("s3search");
+
+                let create_body = serde_json::to_vec(&json!({
+                    "vector": { "dimension": 4, "metric": "cosine" }
+                }))
+                .unwrap();
+                let (status, err, _) = send_signed(
+                    &client,
+                    addr,
+                    creds,
+                    "PUT",
+                    "/v1/namespaces/stack-batch-ns",
+                    Some(&create_body),
+                    None,
+                )
+                .await;
+                assert_eq!(status, 201, "create namespace: {err:?}");
+
+                let upsert_body = serde_json::to_vec(&json!({
+                    "documents": [
+                        { "key": "k1", "vector": [1.0, 0.0, 0.0, 0.0] },
+                        { "key": "k2", "vector": [0.0, 1.0, 0.0, 0.0] }
+                    ]
+                }))
+                .unwrap();
+                let (status, err, _) = send_signed(
+                    &client,
+                    addr,
+                    creds,
+                    "POST",
+                    "/v1/namespaces/stack-batch-ns/documents",
+                    Some(&upsert_body),
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "upsert docs: {err:?}");
+
+                let batch_body = serde_json::to_vec(&json!({
+                    "consistency": "strong",
+                    "queries": [
+                        { "mode": "vector", "vector": [1.0, 0.0, 0.0, 0.0], "top_k": 1 },
+                        { "mode": "vector", "vector": [0.0, 1.0, 0.0, 0.0], "top_k": 1 }
+                    ]
+                }))
+                .unwrap();
+
+                // 1. Complete a full HTTP query batch on the 2 MiB stack.
+                let (status, err, resp) = send_signed(
+                    &client,
+                    addr,
+                    creds,
+                    "POST",
+                    "/v1/namespaces/stack-batch-ns/queries",
+                    Some(&batch_body),
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "query batch: {err:?} {resp}");
+                let results = resp["results"].as_array().unwrap();
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0]["hits"][0]["key"], "k1");
+                assert_eq!(results[1]["hits"][0]["key"], "k2");
+
+                // 2. Poll an in-flight HTTP query batch wrapped in IoContext and cancel mid-flight.
+                let mut cancel_fut = Box::pin(
+                    s3v_objstore::IoContext {
+                        owner: Some(s3v_objstore::IoOwner::HotQuery),
+                        ..Default::default()
+                    }
+                    .scope(send_signed(
+                        &client,
+                        addr,
+                        creds,
+                        "POST",
+                        "/v1/namespaces/stack-batch-ns/queries",
+                        Some(&batch_body),
+                        None,
+                    )),
+                );
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {}
+                    _ = tokio::task::yield_now() => {
+                        drop(cancel_fut);
+                    }
+                }
+
+                // 3. Follow-up request still completes cleanly on the 2 MiB thread.
+                let (status, err, resp) = send_signed(
+                    &client,
+                    addr,
+                    creds,
+                    "POST",
+                    "/v1/namespaces/stack-batch-ns/queries",
+                    Some(&batch_body),
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "post-cancel query batch: {err:?} {resp}");
+                assert_eq!(resp["results"][0]["hits"][0]["key"], "k1");
+
+                server.shutdown().await.unwrap();
+            });
+        })
+        .unwrap();
+
+    handle
+        .join()
+        .expect("native query batch and cancellation overflowed or panicked on 2 MiB stack");
+}

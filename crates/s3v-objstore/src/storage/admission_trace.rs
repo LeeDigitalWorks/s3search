@@ -26,25 +26,36 @@ pub async fn with_read_io_scope<T>(future: impl Future<Output = T>) -> (T, u64) 
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     (
-        super::scope_io_context_with(|ctx| ctx.read_scope = Some(id), future).await,
+        super::scope_io_context(
+            super::IoContext {
+                read_scope: Some(id),
+                ..Default::default()
+            },
+            future,
+        )
+        .await,
         id,
     )
 }
 
 pub async fn with_io_owner<T>(owner: IoOwner, future: impl Future<Output = T>) -> T {
-    super::scope_io_context_with(|ctx| ctx.owner = Some(owner), future).await
+    super::scope_io_context(
+        super::IoContext {
+            owner: Some(owner),
+            ..Default::default()
+        },
+        future,
+    )
+    .await
 }
 
 /// Returns the explicit ambient [`IoOwner`] set via [`with_io_owner`], if any.
 pub fn current_io_owner() -> Option<IoOwner> {
-    super::IO_CONTEXT.try_with(|ctx| ctx.owner).ok().flatten()
+    super::with_active_io_context(|ctx| ctx.owner).flatten()
 }
 
 fn current_read_io_scope() -> Option<u64> {
-    super::IO_CONTEXT
-        .try_with(|ctx| ctx.read_scope)
-        .ok()
-        .flatten()
+    super::with_active_io_context(|ctx| ctx.read_scope).flatten()
 }
 
 pub fn cpu_owner_label() -> &'static str {
@@ -70,15 +81,14 @@ fn owner() -> IoOwner {
         Some("compaction_selection" | "compaction_claim_release") => IoOwner::CompactionSelection,
         Some("cleanup") => IoOwner::Cleanup,
         _ if context.publication_scope_id.is_some() => IoOwner::Publication,
-        _ => super::IO_CONTEXT
-            .try_with(|ctx| {
-                if ctx.checkpoint_build.is_some() {
-                    IoOwner::CheckpointBuild
-                } else {
-                    ctx.owner.unwrap_or(IoOwner::Unclassified)
-                }
-            })
-            .unwrap_or(IoOwner::Unclassified),
+        _ => super::with_active_io_context(|ctx| {
+            if ctx.checkpoint_build.is_some() {
+                IoOwner::CheckpointBuild
+            } else {
+                ctx.owner.unwrap_or(IoOwner::Unclassified)
+            }
+        })
+        .unwrap_or(IoOwner::Unclassified),
     }
 }
 
@@ -175,10 +185,9 @@ impl AdmissionTrace {
 
     pub(super) fn checkpoint_waiter(&self, operation: &'static str) -> Option<WaiterMarker> {
         let state = self.0.as_ref()?;
-        let scope = super::IO_CONTEXT
-            .try_with(|ctx| ctx.checkpoint_build.as_ref().map(|(_, s)| *s))
-            .ok()
-            .flatten();
+        let scope =
+            super::with_active_io_context(|ctx| ctx.checkpoint_build.as_ref().map(|(_, s)| *s))
+                .flatten();
         state.lock().unwrap().checkpoint_waiter = Some((operation, scope));
         Some(WaiterMarker(state.clone()))
     }
@@ -196,20 +205,20 @@ impl AdmissionTrace {
                 return;
             }
             let (pending_used, active_used) = used();
-            let (tenant, build_scope) = super::IO_CONTEXT
-                .try_with(|ctx| {
+            let (tenant, build_scope) =
+                super::with_active_io_context(|ctx| {
                     let tenant = ctx
-                        .wal_retirement
-                        .as_ref()
-                        .map(|(id, _)| id.tenant.clone())
-                        .or_else(|| ctx.checkpoint_build.as_ref().map(|(id, _)| id.tenant.clone()))
-                        .expect(
-                            "checkpoint pressure requires wal_retirement or checkpoint_build context",
-                        );
+                    .wal_retirement
+                    .as_ref()
+                    .map(|(id, _)| id.tenant.clone())
+                    .or_else(|| ctx.checkpoint_build.as_ref().map(|(id, _)| id.tenant.clone()))
+                    .expect(
+                        "checkpoint pressure requires wal_retirement or checkpoint_build context",
+                    );
                     let build_scope = ctx.checkpoint_build.as_ref().map(|(_, s)| *s);
                     (tenant, build_scope)
                 })
-                .expect("checkpoint pressure requires active IO_CONTEXT");
+                .expect("checkpoint pressure requires active ACTIVE_IO_CONTEXT");
             let holders = state.held.clone();
             let waiter = state.checkpoint_waiter;
             state.checkpoint.push(CheckpointAdmissionSample {

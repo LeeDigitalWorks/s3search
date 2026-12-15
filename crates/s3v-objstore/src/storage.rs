@@ -6,7 +6,7 @@ use bytes::Bytes;
 use object_store::{ObjectMeta, PutOptions};
 use object_store::{ObjectStore, ObjectStoreExt, local::LocalFileSystem, path::Path};
 use s3v_proto::{IndexId, IndexSchema, ObjectRef};
-use std::{sync::Arc, time::Duration};
+use std::{cell::RefCell, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 mod admission_trace;
@@ -34,24 +34,112 @@ pub use s3::S3Config;
 #[cfg(test)]
 use s3::s3_endpoint;
 
-tokio::task_local! {
-    static IO_CONTEXT: IoContext;
+#[derive(Default)]
+struct IoContextTls {
+    current: IoContext,
+    /// LIFO stack of `(swapped_mask, previous_values)` pushed by `DropEnterGuard` right before
+    /// an inner future drops and popped by `DropRestoreGuard` right after it drops.
+    drop_saved: Vec<(u8, IoContext)>,
 }
 
-async fn scope_io_context_with<T>(
-    mutate: impl FnOnce(&mut IoContext),
-    future: impl Future<Output = T>,
+thread_local! {
+    static ACTIVE_IO_CONTEXT: RefCell<IoContextTls> = RefCell::new(IoContextTls::default());
+}
+
+pub(super) fn with_active_io_context<R>(f: impl FnOnce(&IoContext) -> R) -> Option<R> {
+    ACTIVE_IO_CONTEXT
+        .try_with(|tls| f(&tls.borrow().current))
+        .ok()
+}
+
+struct PollScopeGuard<'a> {
+    overrides: &'a mut IoContext,
+    mask: u8,
+}
+
+impl<'a> PollScopeGuard<'a> {
+    fn enter(overrides: &'a mut IoContext) -> Self {
+        let mask = ACTIVE_IO_CONTEXT
+            .try_with(|tls| overrides.swap_overrides_into(&mut tls.borrow_mut().current))
+            .unwrap_or(0);
+        Self { overrides, mask }
+    }
+}
+
+impl Drop for PollScopeGuard<'_> {
+    fn drop(&mut self) {
+        if self.mask != 0 {
+            let _ = ACTIVE_IO_CONTEXT.try_with(|tls| {
+                IoContext::restore_swapped_fields(
+                    &mut tls.borrow_mut().current,
+                    self.overrides,
+                    self.mask,
+                );
+            });
+        }
+    }
+}
+
+struct DropEnterGuard {
+    overrides: IoContext,
+    active: bool,
+}
+
+impl Drop for DropEnterGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = ACTIVE_IO_CONTEXT.try_with(|tls| {
+                let mut tls = tls.borrow_mut();
+                let mask = self.overrides.swap_overrides_into(&mut tls.current);
+                let saved = std::mem::take(&mut self.overrides);
+                tls.drop_saved.push((mask, saved));
+            });
+        }
+    }
+}
+
+struct DropRestoreGuard {
+    active: bool,
+}
+
+impl Drop for DropRestoreGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = ACTIVE_IO_CONTEXT.try_with(|tls| {
+                let mut tls = tls.borrow_mut();
+                if let Some((mask, mut saved)) = tls.drop_saved.pop()
+                    && mask != 0
+                {
+                    IoContext::restore_swapped_fields(&mut tls.current, &mut saved, mask);
+                }
+            });
+        }
+    }
+}
+
+pub(super) async fn scope_io_context<T, F: Future<Output = T>>(
+    overrides: IoContext,
+    future: F,
 ) -> T {
-    let mut ctx = IoContext::capture();
-    mutate(&mut ctx);
-    IO_CONTEXT.scope(ctx, future).await
+    if overrides.is_empty() {
+        return future.await;
+    }
+    let needs_drop = std::mem::needs_drop::<F>();
+    let _restore_guard = DropRestoreGuard { active: needs_drop };
+    let mut future = std::pin::pin!(future);
+    let mut enter_guard = DropEnterGuard {
+        overrides,
+        active: needs_drop,
+    };
+    std::future::poll_fn(|cx| {
+        let _poll_guard = PollScopeGuard::enter(&mut enter_guard.overrides);
+        future.as_mut().poll(cx)
+    })
+    .await
 }
 
 fn current_snapshot_pending_wait() -> Option<Duration> {
-    IO_CONTEXT
-        .try_with(|ctx| ctx.snapshot_pending_wait)
-        .ok()
-        .flatten()
+    with_active_io_context(|ctx| ctx.snapshot_pending_wait).flatten()
 }
 
 /// Allow snapshot selection to wait briefly per immutable GET for shared pending
@@ -60,7 +148,14 @@ pub async fn with_snapshot_pending_wait<T>(wait: Duration, future: impl Future<O
     if wait.is_zero() {
         future.await
     } else {
-        scope_io_context_with(|ctx| ctx.snapshot_pending_wait = Some(wait), future).await
+        scope_io_context(
+            IoContext {
+                snapshot_pending_wait: Some(wait),
+                ..Default::default()
+            },
+            future,
+        )
+        .await
     }
 }
 
@@ -69,8 +164,11 @@ pub async fn with_checkpoint_build_index<T>(id: &IndexId, build: impl Future<Out
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
     let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
-    scope_io_context_with(
-        |ctx| ctx.checkpoint_build = Some((id.clone(), scope)),
+    scope_io_context(
+        IoContext {
+            checkpoint_build: Some((id.clone(), scope)),
+            ..Default::default()
+        },
         build,
     )
     .await
@@ -78,13 +176,12 @@ pub async fn with_checkpoint_build_index<T>(id: &IndexId, build: impl Future<Out
 
 /// True only inside the currently executing build of this exact index.
 pub fn building_checkpoint_for(id: &IndexId) -> bool {
-    IO_CONTEXT
-        .try_with(|ctx| {
-            ctx.checkpoint_build
-                .as_ref()
-                .is_some_and(|(builder, _)| builder == id)
-        })
-        .unwrap_or(false)
+    with_active_io_context(|ctx| {
+        ctx.checkpoint_build
+            .as_ref()
+            .is_some_and(|(builder, _)| builder == id)
+    })
+    .unwrap_or(false)
 }
 
 /// Correlate scheduled retirement reads and optionally share the checkpoint admission waiter.
@@ -93,7 +190,14 @@ pub async fn with_wal_retirement_index<T>(
     bounded: bool,
     run: impl Future<Output = T>,
 ) -> T {
-    scope_io_context_with(|ctx| ctx.wal_retirement = Some((id.clone(), bounded)), run).await
+    scope_io_context(
+        IoContext {
+            wal_retirement: Some((id.clone(), bounded)),
+            ..Default::default()
+        },
+        run,
+    )
+    .await
 }
 
 /// One process-local identity for all Root operations polled by a traced retirement visit.
@@ -101,41 +205,49 @@ pub async fn trace_retirement_visit<T>(run: impl Future<Output = T>) -> T {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_VISIT: AtomicU64 = AtomicU64::new(1);
     let visit = NEXT_VISIT.fetch_add(1, Ordering::Relaxed);
-    scope_io_context_with(|ctx| ctx.retirement_visit_id = Some(visit), run).await
+    scope_io_context(
+        IoContext {
+            retirement_visit_id: Some(visit),
+            ..Default::default()
+        },
+        run,
+    )
+    .await
 }
 
 pub fn retirement_visit_id() -> Option<u64> {
-    IO_CONTEXT
-        .try_with(|ctx| ctx.retirement_visit_id)
-        .ok()
-        .flatten()
+    with_active_io_context(|ctx| ctx.retirement_visit_id).flatten()
 }
 
 pub fn bounded_wal_retirement(id: &IndexId) -> bool {
-    IO_CONTEXT
-        .try_with(|ctx| {
-            ctx.wal_retirement
-                .as_ref()
-                .is_some_and(|(index, bounded)| index == id && *bounded)
-        })
-        .unwrap_or(false)
+    with_active_io_context(|ctx| {
+        ctx.wal_retirement
+            .as_ref()
+            .is_some_and(|(index, bounded)| index == id && *bounded)
+    })
+    .unwrap_or(false)
 }
 
 /// Try fresh conditional updates after a lost scheduled-retirement release race.
 pub async fn with_fenced_retirement_release<T>(run: impl Future<Output = T>) -> T {
-    scope_io_context_with(|ctx| ctx.fenced_retirement_release = true, run).await
+    scope_io_context(
+        IoContext {
+            fenced_retirement_release: true,
+            ..Default::default()
+        },
+        run,
+    )
+    .await
 }
 
 pub fn fenced_retirement_release() -> bool {
-    IO_CONTEXT
-        .try_with(|ctx| ctx.fenced_retirement_release)
-        .unwrap_or(false)
+    with_active_io_context(|ctx| ctx.fenced_retirement_release).unwrap_or(false)
 }
 
 /// Explicit captured storage I/O context for safe propagation across spawned tasks.
 ///
-/// Prevents silent drops of ambient `tokio::task_local!` deadlines, owner tags, or
-/// checkpoint/retirement admission hints when work crosses `tokio::spawn` boundaries.
+/// Prevents silent drops of ambient storage deadlines, owner tags, or checkpoint and
+/// retirement admission hints when work crosses `tokio::spawn` boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IoContext {
     pub owner: Option<IoOwner>,
@@ -158,35 +270,95 @@ impl IoContext {
             && !self.fenced_retirement_release
     }
 
-    fn merged_over(self, base: IoContext) -> IoContext {
-        IoContext {
-            owner: self.owner.or(base.owner),
-            read_scope: self.read_scope.or(base.read_scope),
-            snapshot_pending_wait: self.snapshot_pending_wait.or(base.snapshot_pending_wait),
-            checkpoint_build: self.checkpoint_build.or(base.checkpoint_build),
-            wal_retirement: self.wal_retirement.or(base.wal_retirement),
-            retirement_visit_id: self.retirement_visit_id.or(base.retirement_visit_id),
-            fenced_retirement_release: self.fenced_retirement_release
-                || base.fenced_retirement_release,
+    fn swap_overrides_into(&mut self, target: &mut IoContext) -> u8 {
+        let mut mask = 0u8;
+        if self.owner.is_some() {
+            std::mem::swap(&mut target.owner, &mut self.owner);
+            mask |= 1 << 0;
+        }
+        if self.read_scope.is_some() {
+            std::mem::swap(&mut target.read_scope, &mut self.read_scope);
+            mask |= 1 << 1;
+        }
+        if self.snapshot_pending_wait.is_some() {
+            std::mem::swap(
+                &mut target.snapshot_pending_wait,
+                &mut self.snapshot_pending_wait,
+            );
+            mask |= 1 << 2;
+        }
+        if self.checkpoint_build.is_some() {
+            std::mem::swap(&mut target.checkpoint_build, &mut self.checkpoint_build);
+            mask |= 1 << 3;
+        }
+        if self.wal_retirement.is_some() {
+            std::mem::swap(&mut target.wal_retirement, &mut self.wal_retirement);
+            mask |= 1 << 4;
+        }
+        if self.retirement_visit_id.is_some() {
+            std::mem::swap(
+                &mut target.retirement_visit_id,
+                &mut self.retirement_visit_id,
+            );
+            mask |= 1 << 5;
+        }
+        if self.fenced_retirement_release {
+            std::mem::swap(
+                &mut target.fenced_retirement_release,
+                &mut self.fenced_retirement_release,
+            );
+            mask |= 1 << 6;
+        }
+        mask
+    }
+
+    fn restore_swapped_fields(target: &mut IoContext, saved: &mut IoContext, mask: u8) {
+        if mask & (1 << 0) != 0 {
+            std::mem::swap(&mut target.owner, &mut saved.owner);
+        }
+        if mask & (1 << 1) != 0 {
+            std::mem::swap(&mut target.read_scope, &mut saved.read_scope);
+        }
+        if mask & (1 << 2) != 0 {
+            std::mem::swap(
+                &mut target.snapshot_pending_wait,
+                &mut saved.snapshot_pending_wait,
+            );
+        }
+        if mask & (1 << 3) != 0 {
+            std::mem::swap(&mut target.checkpoint_build, &mut saved.checkpoint_build);
+        }
+        if mask & (1 << 4) != 0 {
+            std::mem::swap(&mut target.wal_retirement, &mut saved.wal_retirement);
+        }
+        if mask & (1 << 5) != 0 {
+            std::mem::swap(
+                &mut target.retirement_visit_id,
+                &mut saved.retirement_visit_id,
+            );
+        }
+        if mask & (1 << 6) != 0 {
+            std::mem::swap(
+                &mut target.fenced_retirement_release,
+                &mut saved.fenced_retirement_release,
+            );
         }
     }
 
-    /// Captures the active storage I/O task-local context from the current task.
+    /// Captures the active storage I/O context from the current polling thread.
     pub fn capture() -> Self {
-        IO_CONTEXT.try_with(Clone::clone).unwrap_or_default()
+        with_active_io_context(Clone::clone).unwrap_or_default()
     }
 
     /// Executes `future` with all populated fields of this [`IoContext`] explicitly scoped.
     ///
-    /// Uses a single consolidated `IO_CONTEXT` task-local inside an `async fn` so entering is
-    /// lazy on first poll and wrapping large futures adds only one task-local frame rather than
-    /// seven nested `Either` layers.
-    pub async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
-        if self.is_empty() {
-            return future.await;
-        }
-        let merged = self.merged_over(Self::capture());
-        IO_CONTEXT.scope(merged, future).await
+    /// Unspecified fields are never frozen on first poll: they continue to inherit the current
+    /// polling task's ambient context across subsequent polls and cancellation destructors.
+    pub fn scope<T>(
+        self,
+        future: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        scope_io_context(self, future)
     }
 }
 
