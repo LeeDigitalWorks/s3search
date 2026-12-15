@@ -1189,7 +1189,7 @@ struct FleetCluster {
     servers: Vec<Option<NativeApiServer>>,
     specs: Vec<ReaderNodeSpec>,
     active_pool: Arc<RwLock<Arc<ReaderPool>>>,
-    retired_pool_metrics: ReaderAffinityMetrics,
+    retired_pools: Vec<Arc<ReaderPool>>,
 }
 
 impl FleetCluster {
@@ -1228,7 +1228,7 @@ impl FleetCluster {
             servers,
             specs,
             active_pool: Arc::new(RwLock::new(pool)),
-            retired_pool_metrics: ReaderAffinityMetrics::default(),
+            retired_pools: Vec::new(),
         }
     }
 
@@ -1245,7 +1245,10 @@ impl FleetCluster {
     }
 
     fn combined_pool_metrics(&self) -> ReaderAffinityMetrics {
-        let mut total = self.retired_pool_metrics;
+        let mut total = ReaderAffinityMetrics::default();
+        for pool in &self.retired_pools {
+            accumulate_pool_metrics(&mut total, pool.metrics_snapshot());
+        }
         accumulate_pool_metrics(&mut total, self.pool_snapshot().metrics_snapshot());
         total
     }
@@ -1280,14 +1283,17 @@ impl FleetCluster {
             let mut guard = self.active_pool.write();
             let prev = Arc::clone(&guard);
             *guard = new_pool;
+            drop(guard);
             prev
         };
         old_pool.set_node_health(idx, false).unwrap();
-        Self::wait_inflight_zero(&old_pool, idx).await;
+        for node_idx in 0..old_pool.snapshot().len() {
+            Self::wait_inflight_zero(&old_pool, node_idx).await;
+        }
         if let Some(old_srv) = self.servers[idx].take() {
             old_srv.shutdown().await.unwrap();
         }
-        accumulate_pool_metrics(&mut self.retired_pool_metrics, old_pool.metrics_snapshot());
+        self.retired_pools.push(old_pool);
         self.engines[idx] = Some(new_engine);
         self.servers[idx] = Some(new_srv);
         event_at
@@ -1412,8 +1418,10 @@ async fn execute_fleet_scenario(
                     }
                 }
                 let ns = &namespaces[seq[i]];
-                let pool = Arc::clone(&active_pool.read());
-                let dec = pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap();
+                let dec = {
+                    let pool = active_pool.read();
+                    pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap()
+                };
                 let is_post_event = event_ready.load(Ordering::Acquire);
                 total_counts[dec.reader_index].fetch_add(1, Ordering::Relaxed);
                 if is_post_event {
@@ -1885,6 +1893,253 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         "Fast Deterministic Fleet Cache & Failover Scenarios (4 readers x 4MiB, 4 namespaces)",
         &[rr_skewed, aff_skewed, hot_burst, cold_replace, reader_loss],
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics() {
+    let store = Arc::new(CalibratedSpacesStore::new(
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(4),
+    ));
+    let obj_store: Arc<dyn object_store::ObjectStore> = store.clone();
+    let ns_count = 4usize;
+    let namespaces: Vec<String> = (0..ns_count).map(|i| format!("ns-swap-{i}")).collect();
+    let (cred_fleet, tok_fleet) = make_bearer("key-swap-fleet", "tenant-fleet");
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![cred_fleet])
+            .unwrap(),
+    );
+
+    let (_, _, seed_api) = build_server_components(obj_store.clone(), 8 * 1024 * 1024, None, None);
+    let seed_srv = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        seed_api,
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let seed_ep = format!("http://{}", seed_srv.local_addr());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(32)
+        .build()
+        .unwrap();
+    for (idx, ns) in namespaces.iter().enumerate() {
+        create_namespace_http(&client, &seed_ep, &tok_fleet, ns, 32).await;
+        upsert_docs_http(
+            &client,
+            &seed_ep,
+            &tok_fleet,
+            ns,
+            &format!("s{idx}"),
+            64,
+            32,
+        )
+        .await;
+    }
+    seed_srv.shutdown().await.unwrap();
+
+    let query_body = Bytes::from(
+        json!({
+            "vector": make_unit_vec(32, 7),
+            "top_k": 5,
+            "consistency": "eventual",
+        })
+        .to_string(),
+    );
+    let reader_count = 4usize;
+    let cache_bytes = 4 * 1024 * 1024;
+    let affinity_cfg = ReaderAffinityConfig {
+        mode: ReaderRoutingMode::SoftNamespaceAffinity,
+        max_primary_inflight: 6,
+    };
+    let mut cluster =
+        FleetCluster::start(obj_store, verifier, reader_count, cache_bytes, affinity_cfg).await;
+
+    let active_pool = Arc::clone(&cluster.active_pool);
+    let old_pool = cluster.pool_snapshot();
+    let held_dec = {
+        let pool = active_pool.read();
+        pool.route(&AffinityKey::new("tenant-fleet", &namespaces[0]))
+            .unwrap()
+    };
+    let target_idx = held_dec.reader_index;
+    let (held_status, held_hits, _) = post_query_http(
+        &client,
+        &held_dec.endpoint,
+        &tok_fleet,
+        &namespaces[0],
+        query_body.clone(),
+    )
+    .await;
+    assert_eq!(held_status, 200);
+    assert_eq!(held_hits.len(), 5);
+
+    let race_workers = 4usize;
+    let race_queries_per_worker = 8usize;
+    let mid_workers = 8usize;
+    let mid_queries_per_worker = 10usize;
+
+    let race_barrier = Arc::new(tokio::sync::Barrier::new(race_workers + 1));
+    let mid_swap_barrier = Arc::new(tokio::sync::Barrier::new(mid_workers + 1));
+    let mid_started_barrier = Arc::new(tokio::sync::Barrier::new(mid_workers + 1));
+
+    let namespaces = Arc::new(namespaces);
+    let mut handles = Vec::with_capacity(race_workers + mid_workers);
+
+    for w in 0..race_workers {
+        let active_pool = Arc::clone(&active_pool);
+        let client = client.clone();
+        let token = tok_fleet.clone();
+        let namespaces = Arc::clone(&namespaces);
+        let body = query_body.clone();
+        let race_barrier = Arc::clone(&race_barrier);
+        handles.push(tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), race_barrier.wait())
+                .await
+                .expect("race_barrier worker timed out");
+            let mut ok = 0usize;
+            let mut errs = 0usize;
+            for q in 0..race_queries_per_worker {
+                let ns = &namespaces[(w + q) % namespaces.len()];
+                let dec = {
+                    let pool = active_pool.read();
+                    pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap()
+                };
+                let (st, hits, _) =
+                    post_query_http(&client, &dec.endpoint, &token, ns, body.clone()).await;
+                drop(dec);
+                if st == 200 && hits.len() == 5 {
+                    ok += 1;
+                } else {
+                    errs += 1;
+                }
+            }
+            (ok, errs)
+        }));
+    }
+
+    for w in 0..mid_workers {
+        let active_pool = Arc::clone(&active_pool);
+        let client = client.clone();
+        let token = tok_fleet.clone();
+        let namespaces = Arc::clone(&namespaces);
+        let body = query_body.clone();
+        let mid_swap_barrier = Arc::clone(&mid_swap_barrier);
+        let mid_started_barrier = Arc::clone(&mid_started_barrier);
+        handles.push(tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), mid_swap_barrier.wait())
+                .await
+                .expect("mid_swap_barrier worker timed out");
+            let mut ok = 0usize;
+            let mut errs = 0usize;
+            for q in 0..mid_queries_per_worker {
+                let ns = &namespaces[(w + q) % namespaces.len()];
+                let dec = {
+                    let pool = active_pool.read();
+                    pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap()
+                };
+                let (st, hits, _) =
+                    post_query_http(&client, &dec.endpoint, &token, ns, body.clone()).await;
+                drop(dec);
+                if st == 200 && hits.len() == 5 {
+                    ok += 1;
+                } else {
+                    errs += 1;
+                }
+                if q == 0 {
+                    tokio::time::timeout(Duration::from_secs(10), mid_started_barrier.wait())
+                        .await
+                        .expect("mid_started_barrier worker timed out");
+                }
+            }
+            (ok, errs)
+        }));
+    }
+
+    let driver_fut = async {
+        tokio::time::timeout(Duration::from_secs(10), race_barrier.wait())
+            .await
+            .expect("race_barrier driver timed out");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let swapped = !Arc::ptr_eq(&*active_pool.read(), &old_pool);
+            let marked_unhealthy = !old_pool.snapshot()[target_idx].healthy;
+            if swapped && marked_unhealthy {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for replace_with_cold_reader to swap active_pool"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            old_pool.snapshot()[target_idx].inflight >= 1,
+            "held RoutingDecision must keep old_pool inflight >= 1 across swap"
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), mid_swap_barrier.wait())
+            .await
+            .expect("mid_swap_barrier driver timed out");
+        tokio::time::timeout(Duration::from_secs(10), mid_started_barrier.wait())
+            .await
+            .expect("mid_started_barrier driver timed out");
+
+        // Release the held in-flight lease so replace_with_cold_reader can finish draining old_pool.
+        drop(held_dec);
+
+        let mut ok = 1usize;
+        let mut errs = 0usize;
+        for h in handles {
+            let (w_ok, w_errs) = h.await.unwrap();
+            ok += w_ok;
+            errs += w_errs;
+        }
+        (ok, errs)
+    };
+
+    let (_, (total_ok, total_errs)) =
+        tokio::join!(cluster.replace_with_cold_reader(target_idx), driver_fut);
+
+    let total_requests =
+        1 + race_workers * race_queries_per_worker + mid_workers * mid_queries_per_worker;
+    assert_eq!(total_ok, total_requests);
+    assert_eq!(total_errs, 0);
+    assert_eq!(cluster.retired_pools.len(), 1);
+    assert!(Arc::ptr_eq(&cluster.retired_pools[0], &old_pool));
+    assert!(
+        old_pool.snapshot().iter().all(|s| s.inflight == 0),
+        "all old_pool nodes must drain to zero inflight"
+    );
+
+    let combined = cluster.combined_pool_metrics();
+    let total_dispatched =
+        combined.primary_hits + combined.load_fallbacks + combined.unhealthy_fallbacks;
+    assert_eq!(
+        total_dispatched, total_requests as u64,
+        "combined_pool_metrics must match exact total executed requests with zero lost counts"
+    );
+    assert_eq!(combined.no_eligible, 0);
+
+    let new_snap = cluster.pool_snapshot().metrics_snapshot();
+    let new_dispatched =
+        new_snap.primary_hits + new_snap.load_fallbacks + new_snap.unhealthy_fallbacks;
+    assert!(
+        new_dispatched >= (mid_workers * mid_queries_per_worker) as u64,
+        "expected new pool to serve all post-swap queries (got {new_dispatched})"
+    );
+    let old_snap = old_pool.metrics_snapshot();
+    let old_dispatched =
+        old_snap.primary_hits + old_snap.load_fallbacks + old_snap.unhealthy_fallbacks;
+    assert!(
+        old_dispatched >= 1,
+        "expected retired pool to retain at least the held pre-swap dispatch"
+    );
+
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

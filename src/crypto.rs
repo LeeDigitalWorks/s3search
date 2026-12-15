@@ -6838,13 +6838,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(keys.unwrap_epoch(), 1);
-        assert_eq!(
-            keys.export_secret_key_bytes("hybrid-v1")
-                .await
-                .unwrap()
-                .as_deref()
-                .map(|s| s.as_slice()),
-            Some(k1_sk.as_slice())
+        let k1_exported = keys
+            .export_secret_key_bytes("hybrid-v1")
+            .await
+            .unwrap()
+            .expect("exported hybrid secret key");
+        assert!(
+            aws_lc_rs::constant_time::verify_slices_are_equal(
+                k1_exported.as_slice(),
+                k1_sk.as_slice(),
+            )
+            .is_ok(),
+            "exported hybrid-v1 secret key bytes mismatch"
         );
         assert!(
             keys.export_secret_key_bytes("legacy-v1")

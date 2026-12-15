@@ -58,14 +58,16 @@ use s3search::{
     },
     engine::{Engine, EngineLimits, FilteredQueryRoute, Principal, ReadConsistency},
     metadata::object::ObjectMetadata,
-    metrics::{FilteredQueryReport, Metrics, MetricsServer},
+    metrics::{
+        FilteredQueryReport, FilteredQueryRoute as ExecutedFilterRoute, Metrics, MetricsServer,
+    },
     model::{IndexId, IndexSchema, Metric},
     storage::{ImmutableIoBudget, ObjectStoreBlob},
 };
 use s3v_format::{ShardRouting, VectorStoragePrecision, layout::encryption_context};
 use s3v_index::{FlatCentersF32, HierarchicalTrainingOptions};
 use s3v_objstore::ConditionalOperationBudget;
-use s3v_query::snapshot::SnapshotCache;
+use s3v_query::snapshot::{QueryRouteDecision, SnapshotCache};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore, SpacesTelemetry};
@@ -553,6 +555,8 @@ async fn measure_ab_variant(
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "Release E2E HTTP CPU profile; run under perf record"]
 async fn e2e_serving_cpu_profile() {
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let profile_secs = std::env::var("S3SEARCH_E2E_PROFILE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -732,6 +736,8 @@ async fn e2e_serving_cpu_profile() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "Calibrated DigitalOcean Spaces RTT & bucket scaling simulation; run in --release"]
 async fn e2e_serving_spaces_scale_simulation() {
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let seed_opts = SeedOptions::release_benchmark().with_colocated_max_bytes(None);
     let t_seed = Instant::now();
     let corpus = seed_encrypted_16_shard_corpus(&seed_opts).await;
@@ -1791,15 +1797,44 @@ fn parse_prometheus_cache_bytes(text: &str, label: &str) -> Result<usize, String
         .lines()
         .find_map(|line| line.strip_prefix(&prefix))
         .ok_or_else(|| format!("missing Prometheus series for cache={label:?}"))?;
-    let val = raw.trim().parse::<f64>().map_err(|err| {
+    raw.trim().parse::<usize>().map_err(|err| {
         format!("failed to parse Prometheus value for cache={label:?} ({raw:?}): {err}")
-    })?;
-    if !val.is_finite() || val < 0.0 || val > usize::MAX as f64 {
-        return Err(format!(
-            "invalid Prometheus cache bytes value for cache={label:?}: {val}"
-        ));
+    })
+}
+
+#[test]
+fn prometheus_cache_bytes_parser_rejects_fractional_overflow_and_missing() {
+    assert_eq!(
+        parse_prometheus_cache_bytes(
+            "s3search_snapshot_cache_bytes{cache=\"total\"} 0\n",
+            "total"
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        parse_prometheus_cache_bytes(
+            "s3search_snapshot_cache_bytes{cache=\"total\"} 123456789\n",
+            "total"
+        )
+        .unwrap(),
+        123_456_789
+    );
+    for bad in ["1.5", "-1", "18446744073709551616", "NaN"] {
+        let text = format!("s3search_snapshot_cache_bytes{{cache=\"total\"}} {bad}\n");
+        assert!(
+            parse_prometheus_cache_bytes(&text, "total").is_err(),
+            "expected parse_prometheus_cache_bytes to reject {bad:?}"
+        );
     }
-    Ok(val as usize)
+    assert!(
+        parse_prometheus_cache_bytes(
+            "s3search_snapshot_cache_bytes{cache=\"budget\"} 10\n",
+            "total"
+        )
+        .is_err(),
+        "expected parse_prometheus_cache_bytes to reject missing series"
+    );
 }
 
 struct BenchCluster {
@@ -2254,6 +2289,8 @@ async fn run_http1_bench_queries(
 #[ignore = "Sharded filtered recall and multi-batch GlobalApproxCutoff GET/latency benchmark"]
 async fn e2e_serving_filtered_and_multi_batch_profile() {
     let t_total = Instant::now();
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let eventual = ReadConsistency::Eventual {
         max_staleness_ms: 30_000,
     };
@@ -3791,6 +3828,8 @@ fn summarize_planner_reports(reports: &[FilteredQueryReport]) -> PlannerReportSu
 #[ignore = "Step 2 isolated replay benchmarks for adaptive query planner and adaptive physical range reads"]
 async fn e2e_planner_and_physical_read_replay() {
     let t_total = Instant::now();
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let eventual = ReadConsistency::Eventual {
         max_staleness_ms: 30_000,
     };
@@ -5153,6 +5192,57 @@ fn oracle_matches_filter(filter: &s3v_filter::Filter, metadata: &Value) -> bool 
     s3v_filter::matches(filter, &map)
 }
 
+fn assert_filtered_query_reports_match_route(
+    phase: &str,
+    filter_label: &str,
+    mode_label: &str,
+    route: FilteredQueryRoute,
+    min_reports: usize,
+    reports: &[FilteredQueryReport],
+) {
+    assert!(
+        reports.len() >= min_reports,
+        "{filter_label} {mode_label} {phase} expected >= {min_reports} FilteredQueryReport entries, got {}",
+        reports.len()
+    );
+    for rep in reports {
+        match route {
+            FilteredQueryRoute::Exact => {
+                assert_eq!(
+                    rep.route,
+                    ExecutedFilterRoute::PackedExact,
+                    "{filter_label} {mode_label} {phase} expected PackedExact report route: {rep:?}"
+                );
+            }
+            FilteredQueryRoute::Ann => {
+                assert_eq!(
+                    rep.route,
+                    ExecutedFilterRoute::FixedAnn,
+                    "{filter_label} {mode_label} {phase} expected FixedAnn report route: {rep:?}"
+                );
+            }
+            FilteredQueryRoute::Planner => {
+                assert!(
+                    rep.decision.is_some() && rep.reason.is_some(),
+                    "{filter_label} {mode_label} {phase} planner report missing decision/reason: {rep:?}"
+                );
+                let expected_exec = match rep.decision.expect("checked is_some") {
+                    QueryRouteDecision::PackedExact => ExecutedFilterRoute::PackedExact,
+                    QueryRouteDecision::FilteredAnn => ExecutedFilterRoute::FixedAnn,
+                    other => panic!(
+                        "{filter_label} {mode_label} {phase} unexpected planner decision {other:?}: {rep:?}"
+                    ),
+                };
+                assert_eq!(
+                    rep.route, expected_exec,
+                    "{filter_label} {mode_label} {phase} planner executed route mismatch: {rep:?}"
+                );
+            }
+            FilteredQueryRoute::AnnFirst => {}
+        }
+    }
+}
+
 /// Fast deterministic non-ignored E2E parity check for:
 /// 1) Clustered-few-pages vs scattered-many-pages filters (comparable eligible row counts)
 ///    under forced `Exact`, forced `Ann`, and automatic `Planner`, and
@@ -5161,6 +5251,8 @@ fn oracle_matches_filter(filter: &s3v_filter::Filter, metadata: &Value) -> bool 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
     let t_total = Instant::now();
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let eventual = ReadConsistency::Eventual {
         max_staleness_ms: 30_000,
     };
@@ -5271,10 +5363,8 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                 let mut g = reports.lock().unwrap();
                 std::mem::take(&mut *g)
             };
-            assert!(
-                !taken.is_empty(),
-                "{} {mode_label} must emit FilteredQueryReport",
-                fset.label
+            assert_filtered_query_reports_match_route(
+                "Eventual", fset.label, mode_label, *route, n, &taken,
             );
             let summary = summarize_planner_reports(&taken);
             if *route == FilteredQueryRoute::Exact {
@@ -5301,11 +5391,6 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                     res.mean_recall_at_10
                 );
                 for rep in &taken {
-                    assert!(
-                        rep.decision.is_some() && rep.reason.is_some(),
-                        "{} planner report missing decision/reason: {rep:?}",
-                        fset.label
-                    );
                     assert!(
                         rep.packed_estimate.is_some() || rep.ann_estimate.is_some(),
                         "{} planner report missing route estimates: {rep:?}",
@@ -5545,10 +5630,8 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                 let mut g = reports.lock().unwrap();
                 std::mem::take(&mut *g)
             };
-            assert!(
-                !taken.is_empty(),
-                "{} {mode_label} strong must emit FilteredQueryReport",
-                fset.label
+            assert_filtered_query_reports_match_route(
+                "Strong", fset.label, mode_label, *route, n, &taken,
             );
 
             let mut oracle_recall_sum = 0.0_f64;
@@ -5578,6 +5661,29 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                     "{} {mode_label} Strong q{q_idx} returned duplicate normalized keys: {norm_got:?}",
                     fset.label
                 );
+                assert!(
+                    norm_got.len() <= 10 && norm_got.len() == oracle_top10.len(),
+                    "{} {mode_label} Strong q{q_idx} cardinality mismatch: got={} expected={}",
+                    fset.label,
+                    norm_got.len(),
+                    oracle_top10.len()
+                );
+                for del in &delete_keys_vec {
+                    assert!(
+                        !got.contains(del),
+                        "{mode_label} Strong returned deleted key {del} on {} q{q_idx}",
+                        fset.label
+                    );
+                }
+                assert!(
+                    norm_got.iter().all(|k| {
+                        oracle_map
+                            .get(k)
+                            .is_some_and(|(_, meta)| oracle_matches_filter(&parsed_filter, meta))
+                    }),
+                    "{} {mode_label} Strong q{q_idx} returned non-live or filter-ineligible key: {norm_got:?}",
+                    fset.label
+                );
 
                 let q_recall = recall_at_k(&norm_got, oracle_top10);
                 oracle_recall_sum += q_recall;
@@ -5586,14 +5692,6 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                     route,
                     FilteredQueryRoute::Exact | FilteredQueryRoute::Planner
                 ) {
-                    assert_eq!(
-                        norm_got.len(),
-                        oracle_top10.len(),
-                        "{} {mode_label} Strong q{q_idx} cardinality mismatch: got={} expected={}",
-                        fset.label,
-                        norm_got.len(),
-                        oracle_top10.len()
-                    );
                     if oracle_top10.len() < 10 {
                         let got_set: BTreeSet<&str> = norm_got.iter().map(String::as_str).collect();
                         let exp_set: BTreeSet<&str> =
@@ -5609,13 +5707,6 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                         "{} {mode_label} Strong q{q_idx} oracle recall {q_recall:.3} != 1.000 (got={norm_got:?}, oracle={oracle_top10:?})",
                         fset.label
                     );
-                    for del in &delete_keys_vec {
-                        assert!(
-                            !got.contains(del),
-                            "{mode_label} Strong returned deleted key {del} on {} q{q_idx}",
-                            fset.label
-                        );
-                    }
                 }
             }
             let oracle_recall = oracle_recall_sum / n.max(1) as f64;
