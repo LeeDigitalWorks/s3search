@@ -76,7 +76,7 @@ use std::{
     net::SocketAddr,
     ops::Range,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -1256,12 +1256,20 @@ struct FilteredQuerySet {
     matching_docs: usize,
 }
 
+#[derive(Clone, Debug)]
+struct BenchSyntheticDoc {
+    key: String,
+    vector: Vec<f32>,
+    metadata: Value,
+}
+
 struct BenchCorpus {
     master_store: Arc<InMemory>,
     codec: Arc<EnvelopeCodec>,
     record: IndexRecord,
     unfiltered_queries: Vec<QueryCase>,
     filtered_sets: Vec<FilteredQuerySet>,
+    synthetic_docs: Vec<BenchSyntheticDoc>,
 }
 
 struct BenchDoc {
@@ -1283,6 +1291,7 @@ fn generate_clustered_bench_docs(
     dimension: usize,
     total_vectors: usize,
     seed: u64,
+    binary_sparse_buckets: bool,
 ) -> Vec<BenchDoc> {
     let mut rng = XorShift64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let topic_count = 8usize.min(shard_count.max(1));
@@ -1317,16 +1326,29 @@ fn generate_clustered_bench_docs(
         normalize_l2(&mut vec);
         let local = i / shard_count;
         let shard_ord = i % shard_count;
-        let bucket_100_clustered =
-            usize::from(!(shard_ord.is_multiple_of(topic_count) && local.is_multiple_of(12)));
+        let matching_shards = shard_count.div_ceil(topic_count).max(1);
+        let clustered_per_shard = (total_vectors / 100 / matching_shards).max(12);
+        let bucket_100_clustered = if binary_sparse_buckets {
+            usize::from(!(shard_ord.is_multiple_of(topic_count) && local < clustered_per_shard))
+        } else {
+            usize::from(!(shard_ord.is_multiple_of(topic_count) && local.is_multiple_of(12)))
+        };
+        let (bucket_100, bucket_1000) = if binary_sparse_buckets {
+            (
+                usize::from(!local.is_multiple_of(100)),
+                usize::from(!i.is_multiple_of(997)),
+            )
+        } else {
+            (local % 100, i % 997)
+        };
         let bucket_10000 = usize::from(i % 6000 != 0);
         docs.push(BenchDoc {
             key: format!("doc-{i:06}"),
             vector: vec,
             bucket_10: local % 10,
-            bucket_100: local % 100,
+            bucket_100,
             bucket_100_clustered,
-            bucket_1000: i % 997,
+            bucket_1000,
             bucket_10000,
         });
     }
@@ -1422,6 +1444,15 @@ async fn seed_bench_corpus(
     cfg: &BenchSeedConfig,
     include_metadata: bool,
     num_queries: usize,
+) -> BenchCorpus {
+    seed_bench_corpus_with_bucket_mode(cfg, include_metadata, num_queries, false).await
+}
+
+async fn seed_bench_corpus_with_bucket_mode(
+    cfg: &BenchSeedConfig,
+    include_metadata: bool,
+    num_queries: usize,
+    binary_sparse_buckets: bool,
 ) -> BenchCorpus {
     let master_store = Arc::new(InMemory::new());
     let codec = make_test_codec(false);
@@ -1521,6 +1552,7 @@ async fn seed_bench_corpus(
 
     let mut filtered_sets = Vec::new();
     let mut unfiltered_queries = Vec::new();
+    let mut synthetic_docs = Vec::new();
     let mut rng = XorShift64(cfg.seed ^ 0x2026_1214);
 
     if include_metadata {
@@ -1529,24 +1561,32 @@ async fn seed_bench_corpus(
             cfg.dimension,
             cfg.total_vectors,
             cfg.seed,
+            binary_sparse_buckets,
         );
+        synthetic_docs.reserve(docs.len());
         let jsonl_file = tempfile::NamedTempFile::new().unwrap();
         {
             let mut writer = std::io::BufWriter::new(jsonl_file.as_file());
             for doc in &docs {
+                let metadata = json!({
+                    "bucket_10": doc.bucket_10,
+                    "bucket_100": doc.bucket_100,
+                    "bucket_100_clustered": doc.bucket_100_clustered,
+                    "bucket_1000": doc.bucket_1000,
+                    "bucket_10000": doc.bucket_10000,
+                });
                 let row = json!({
                     "key": doc.key,
                     "vector": doc.vector,
-                    "metadata": {
-                        "bucket_10": doc.bucket_10,
-                        "bucket_100": doc.bucket_100,
-                        "bucket_100_clustered": doc.bucket_100_clustered,
-                        "bucket_1000": doc.bucket_1000,
-                        "bucket_10000": doc.bucket_10000,
-                    }
+                    "metadata": &metadata,
                 });
                 serde_json::to_writer(&mut writer, &row).unwrap();
                 writer.write_all(b"\n").unwrap();
+                synthetic_docs.push(BenchSyntheticDoc {
+                    key: doc.key.clone(),
+                    vector: doc.vector.clone(),
+                    metadata,
+                });
             }
             writer.flush().unwrap();
         }
@@ -1716,6 +1756,7 @@ async fn seed_bench_corpus(
         record,
         unfiltered_queries,
         filtered_sets,
+        synthetic_docs,
     }
 }
 
@@ -1744,13 +1785,21 @@ impl SnapshotCacheStatsSnapshot {
     }
 }
 
-fn parse_prometheus_cache_bytes(text: &str, label: &str) -> usize {
+fn parse_prometheus_cache_bytes(text: &str, label: &str) -> Result<usize, String> {
     let prefix = format!("s3search_snapshot_cache_bytes{{cache=\"{label}\"}} ");
-    text.lines()
+    let raw = text
+        .lines()
         .find_map(|line| line.strip_prefix(&prefix))
-        .and_then(|val| val.trim().parse::<f64>().ok())
-        .map(|val| val.max(0.0) as usize)
-        .unwrap_or(0)
+        .ok_or_else(|| format!("missing Prometheus series for cache={label:?}"))?;
+    let val = raw.trim().parse::<f64>().map_err(|err| {
+        format!("failed to parse Prometheus value for cache={label:?} ({raw:?}): {err}")
+    })?;
+    if !val.is_finite() || val < 0.0 || val > usize::MAX as f64 {
+        return Err(format!(
+            "invalid Prometheus cache bytes value for cache={label:?}: {val}"
+        ));
+    }
+    Ok(val as usize)
 }
 
 struct BenchCluster {
@@ -1969,27 +2018,34 @@ impl BenchCluster {
             MetricsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&self.metrics))
                 .await
                 .unwrap();
-        let text = build_http1_client(1)
+        let resp = build_http1_client(1)
             .get(format!("http://{}/metrics", exporter.local_addr()))
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
             .unwrap();
+        if !resp.status().is_success() {
+            let status = resp.status();
+            exporter.shutdown().await.unwrap();
+            panic!("metrics scrape failed with HTTP {status}");
+        }
+        assert!(resp.status().is_success());
+        let text = resp.text().await.unwrap();
         exporter.shutdown().await.unwrap();
         SnapshotCacheStatsSnapshot {
-            budget_bytes: parse_prometheus_cache_bytes(&text, "budget"),
-            total_bytes: parse_prometheus_cache_bytes(&text, "total"),
-            compact_candidates_bytes: parse_prometheus_cache_bytes(&text, "compact_candidates"),
-            compact_rerank_bytes: parse_prometheus_cache_bytes(&text, "compact_rerank"),
-            hierarchical_l1_bytes: parse_prometheus_cache_bytes(&text, "hierarchical_l1"),
-            centroid_directories_bytes: parse_prometheus_cache_bytes(&text, "centroid_directories"),
-            packed_manifests_bytes: parse_prometheus_cache_bytes(&text, "packed_manifests"),
-            filtered_pages_bytes: parse_prometheus_cache_bytes(&text, "filtered_pages"),
-            columnar_rerank_bytes: parse_prometheus_cache_bytes(&text, "columnar_rerank"),
-            delta_overlays_bytes: parse_prometheus_cache_bytes(&text, "delta_overlays"),
-            other_bytes: parse_prometheus_cache_bytes(&text, "other"),
+            budget_bytes: parse_prometheus_cache_bytes(&text, "budget").unwrap(),
+            total_bytes: parse_prometheus_cache_bytes(&text, "total").unwrap(),
+            compact_candidates_bytes: parse_prometheus_cache_bytes(&text, "compact_candidates")
+                .unwrap(),
+            compact_rerank_bytes: parse_prometheus_cache_bytes(&text, "compact_rerank").unwrap(),
+            hierarchical_l1_bytes: parse_prometheus_cache_bytes(&text, "hierarchical_l1").unwrap(),
+            centroid_directories_bytes: parse_prometheus_cache_bytes(&text, "centroid_directories")
+                .unwrap(),
+            packed_manifests_bytes: parse_prometheus_cache_bytes(&text, "packed_manifests")
+                .unwrap(),
+            filtered_pages_bytes: parse_prometheus_cache_bytes(&text, "filtered_pages").unwrap(),
+            columnar_rerank_bytes: parse_prometheus_cache_bytes(&text, "columnar_rerank").unwrap(),
+            delta_overlays_bytes: parse_prometheus_cache_bytes(&text, "delta_overlays").unwrap(),
+            other_bytes: parse_prometheus_cache_bytes(&text, "other").unwrap(),
         }
     }
 
@@ -2678,14 +2734,23 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
     );
 }
 
-struct DerivedColumnsResetGuard {
+static E2E_GLOBAL_CACHE_BENCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+async fn lock_global_cache_bench() -> tokio::sync::MutexGuard<'static, ()> {
+    E2E_GLOBAL_CACHE_BENCH_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+struct GlobalMaskConfigGuard {
     derived: bool,
     prescore: bool,
 }
 
 type AdaptivePredicate = Box<dyn Fn(usize, &str, usize, bool) -> bool>;
 
-impl DerivedColumnsResetGuard {
+impl GlobalMaskConfigGuard {
     fn capture() -> Self {
         Self {
             derived: SnapshotCache::default_derived_filter_columns(),
@@ -2694,7 +2759,7 @@ impl DerivedColumnsResetGuard {
     }
 }
 
-impl Drop for DerivedColumnsResetGuard {
+impl Drop for GlobalMaskConfigGuard {
     fn drop(&mut self) {
         SnapshotCache::set_default_derived_filter_columns(self.derived);
         SnapshotCache::set_default_prescore_filter_masks(self.prescore);
@@ -2836,7 +2901,8 @@ async fn seed_adaptive_e2e_corpus(
         .unwrap();
 
     let mut rng = XorShift64(2026_0909);
-    let raw_docs = generate_clustered_bench_docs(shard_count, dimension, total_vectors, 2026_0909);
+    let raw_docs =
+        generate_clustered_bench_docs(shard_count, dimension, total_vectors, 2026_0909, false);
     let tiers = ["gold", "silver", "bronze", "free"];
     let jsonl_file = tempfile::NamedTempFile::new().unwrap();
     let mut doc_meta_rows = Vec::with_capacity(raw_docs.len());
@@ -3020,6 +3086,7 @@ async fn seed_adaptive_e2e_corpus(
             record,
             unfiltered_queries: all_unfiltered,
             filtered_sets: Vec::new(),
+            synthetic_docs: Vec::new(),
         },
         work_sets,
     )
@@ -3032,7 +3099,8 @@ async fn seed_adaptive_e2e_corpus(
 #[ignore = "Paired Path A vs Path B vs Path C metadata encoding microbenchmark and E2E query comparison"]
 async fn e2e_adaptive_metadata_comparison() {
     let t_total = Instant::now();
-    let _reset_guard = DerivedColumnsResetGuard::capture();
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _reset_guard = GlobalMaskConfigGuard::capture();
 
     // Part 1: Controlled CachedRerankPage microbenchmark across filter types & row budgets.
     let pages = build_adaptive_bench_pages(16, 256, 128);
@@ -3406,6 +3474,8 @@ async fn e2e_adaptive_metadata_comparison() {
 #[ignore = "768d 32-shard filtered selectivity recall and 0% latency benchmark"]
 async fn e2e_filtered_768d_profile() {
     let t_total = Instant::now();
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let eventual = ReadConsistency::Eventual {
         max_staleness_ms: 30_000,
     };
@@ -3665,7 +3735,7 @@ async fn e2e_filtered_768d_profile() {
     );
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PlannerReportSummary {
     decisions: BTreeMap<String, usize>,
     reasons: BTreeMap<String, usize>,
@@ -4627,6 +4697,8 @@ async fn e2e_routing_cost_across_512_boundary() {
 #[ignore = "Post-burst warm recovery and 0%-match planner caching replay"]
 async fn e2e_post_burst_warm_recovery_profile() {
     let t_total = Instant::now();
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
     let eventual = ReadConsistency::Eventual {
         max_staleness_ms: 30_000,
     };
@@ -4964,11 +5036,128 @@ async fn query_raw_top_k_hits(
     (result, hit_lists)
 }
 
+fn parse_test_s3v_filter(input: &Value) -> s3v_filter::Filter {
+    fn parse_scalar_list(val: &Value) -> Vec<Value> {
+        val.as_array().expect("filter list must be array").clone()
+    }
+    fn parse_num(val: &Value) -> serde_json::Number {
+        val.as_number()
+            .expect("numeric filter requires number")
+            .clone()
+    }
+    let obj = input
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .expect("filter must be nonempty object");
+    let mut filters = Vec::new();
+    for (field, value) in obj {
+        if matches!(field.as_str(), "$and" | "$or") {
+            let arr = value
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .expect("logical filter requires nonempty array");
+            let nested: Vec<_> = arr.iter().map(parse_test_s3v_filter).collect();
+            filters.push(if field == "$and" {
+                s3v_filter::Filter::And { filters: nested }
+            } else {
+                s3v_filter::Filter::Or { filters: nested }
+            });
+        } else if let Some(ops) = value.as_object() {
+            assert!(!ops.is_empty(), "operator object must be nonempty");
+            for (op, op_val) in ops {
+                let parsed = match op.as_str() {
+                    "$eq" => {
+                        if let Value::Number(num) = op_val {
+                            s3v_filter::Filter::NumericEq {
+                                field: field.clone(),
+                                value: num.clone(),
+                            }
+                        } else {
+                            s3v_filter::Filter::Eq {
+                                field: field.clone(),
+                                value: op_val.clone(),
+                            }
+                        }
+                    }
+                    "$ne" => {
+                        if let Value::Number(num) = op_val {
+                            s3v_filter::Filter::NumericNe {
+                                field: field.clone(),
+                                value: num.clone(),
+                            }
+                        } else {
+                            s3v_filter::Filter::Ne {
+                                field: field.clone(),
+                                value: op_val.clone(),
+                            }
+                        }
+                    }
+                    "$gt" => s3v_filter::Filter::Gt {
+                        field: field.clone(),
+                        value: parse_num(op_val),
+                    },
+                    "$gte" => s3v_filter::Filter::Gte {
+                        field: field.clone(),
+                        value: parse_num(op_val),
+                    },
+                    "$lt" => s3v_filter::Filter::Lt {
+                        field: field.clone(),
+                        value: parse_num(op_val),
+                    },
+                    "$lte" => s3v_filter::Filter::Lte {
+                        field: field.clone(),
+                        value: parse_num(op_val),
+                    },
+                    "$in" => s3v_filter::Filter::In {
+                        field: field.clone(),
+                        values: parse_scalar_list(op_val),
+                    },
+                    "$nin" => s3v_filter::Filter::Nin {
+                        field: field.clone(),
+                        values: parse_scalar_list(op_val),
+                    },
+                    "$exists" => s3v_filter::Filter::Exists {
+                        field: field.clone(),
+                        exists: op_val.as_bool().expect("$exists requires boolean"),
+                    },
+                    other => panic!("unsupported test filter operator {other}"),
+                };
+                filters.push(parsed);
+            }
+        } else if let Value::Number(num) = value {
+            filters.push(s3v_filter::Filter::NumericEq {
+                field: field.clone(),
+                value: num.clone(),
+            });
+        } else {
+            filters.push(s3v_filter::Filter::Eq {
+                field: field.clone(),
+                value: value.clone(),
+            });
+        }
+    }
+    let filter = if filters.len() == 1 {
+        filters.remove(0)
+    } else {
+        s3v_filter::Filter::And { filters }
+    };
+    s3v_filter::validate_filter(&filter).expect("valid test filter");
+    filter
+}
+
+fn oracle_matches_filter(filter: &s3v_filter::Filter, metadata: &Value) -> bool {
+    let map: BTreeMap<String, Value> = metadata
+        .as_object()
+        .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    s3v_filter::matches(filter, &map)
+}
+
 /// Fast deterministic non-ignored E2E parity check for:
 /// 1) Clustered-few-pages vs scattered-many-pages filters (comparable eligible row counts)
 ///    under forced `Exact`, forced `Ann`, and automatic `Planner`, and
 /// 2) Live un-compacted WAL upserts + deletes under `ReadConsistency::Strong` verifying
-///    1.000 top-10 freshness parity between `Planner` and `Exact`.
+///    1.000 top-10 freshness parity against an independent brute-force oracle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
     let t_total = Instant::now();
@@ -4978,30 +5167,30 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
     let strong = ReadConsistency::Strong;
 
     let cfg = BenchSeedConfig {
-        shard_count: 8,
-        dimension: 64,
-        total_vectors: 2_400,
-        l0_clusters: 2,
-        l1_per_l0: 2,
-        target_posting_bytes: 4_096,
+        shard_count: 2,
+        dimension: 512,
+        total_vectors: 3_000,
+        l0_clusters: 3,
+        l1_per_l0: 1,
+        target_posting_bytes: 262_144,
         samples_per_centroid: 16,
-        global_tree_groups: 8,
-        global_tree_multi_assign: 4,
-        shard_concurrency: 8,
+        global_tree_groups: 2,
+        global_tree_multi_assign: 2,
+        shard_concurrency: 2,
         encoding: BulkEncoding::ExRaBitQ4,
         columnar_rerank: Some(VectorStoragePrecision::F16),
         colocated_max_bytes: None,
         seed: 2026_0999,
     };
-    let corpus = seed_bench_corpus(&cfg, true, 8).await;
+    let corpus = seed_bench_corpus_with_bucket_mode(&cfg, true, 8, true).await;
 
     let opts = ServingOptions {
         cache_bytes: 64 * 1024 * 1024,
         cache_packed_pages: false,
         global_tree_probes: cfg.shard_count,
-        centroid_probes: 4,
-        l0_probes: 2,
-        compact_rerank: Some(16),
+        centroid_probes: 3,
+        l0_probes: 3,
+        compact_rerank: Some(2_048),
         protected_ann_reads: 64,
         cpu_tasks: 8,
         dek_cache: true,
@@ -5031,7 +5220,7 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
         )
         .await;
         cluster
-            .warm_directory_and_tree(&corpus.filtered_sets[0].queries[..1], eventual)
+            .warm_directory_and_tree(&corpus.filtered_sets[0].queries, eventual)
             .await;
         reports.lock().unwrap().clear();
         clusters.push((label, route, cluster, reports));
@@ -5059,6 +5248,8 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
     println!("{}", "-".repeat(120));
 
     let mut pre_wal_top_hits: BTreeMap<&'static str, Vec<Vec<String>>> = BTreeMap::new();
+    let mut exact_summaries: BTreeMap<&'static str, PlannerReportSummary> = BTreeMap::new();
+    let mut planner_summaries: BTreeMap<&'static str, PlannerReportSummary> = BTreeMap::new();
     for fset in [clustered_set, scattered_set] {
         let n = fset.queries.len();
         for (mode_label, route, cluster, reports) in &clusters {
@@ -5085,6 +5276,7 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                 "{} {mode_label} must emit FilteredQueryReport",
                 fset.label
             );
+            let summary = summarize_planner_reports(&taken);
             if *route == FilteredQueryRoute::Exact {
                 assert!(
                     (res.mean_recall_at_10 - 1.0).abs() < 1e-6,
@@ -5093,6 +5285,14 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                     res.mean_recall_at_10
                 );
                 pre_wal_top_hits.insert(fset.label, hits);
+                exact_summaries.insert(fset.label, summary.clone());
+            } else if *route == FilteredQueryRoute::Ann {
+                assert!(
+                    res.mean_recall_at_10 >= 0.75,
+                    "{} forced Ann Eventual recall {:.3} < 0.75",
+                    fset.label,
+                    res.mean_recall_at_10
+                );
             } else if *route == FilteredQueryRoute::Planner {
                 assert!(
                     res.mean_recall_at_10 >= 0.96,
@@ -5119,8 +5319,8 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                     "{} planner actual counts must reflect query work",
                     fset.label
                 );
+                planner_summaries.insert(fset.label, summary.clone());
             }
-            let summary = summarize_planner_reports(&taken);
             println!(
                 "{:<14} | {:<10} | {:>9.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:>5.1}/{:<6.1} | {:?} {:?}",
                 fset.label,
@@ -5136,6 +5336,50 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
             );
         }
     }
+
+    let clustered_exact_summary = &exact_summaries["1% clustered"];
+    let scattered_exact_summary = &exact_summaries["1% scattered"];
+    assert!(
+        clustered_exact_summary.actual_pages_sum < scattered_exact_summary.actual_pages_sum,
+        "expected 1% clustered Exact actual_pages ({}) < 1% scattered Exact actual_pages ({})",
+        clustered_exact_summary.actual_pages_sum,
+        scattered_exact_summary.actual_pages_sum
+    );
+
+    let clustered_summary = &planner_summaries["1% clustered"];
+    let scattered_summary = &planner_summaries["1% scattered"];
+    let clustered_packed_exact = *clustered_summary
+        .decisions
+        .get("packed_exact")
+        .unwrap_or(&0);
+    let clustered_filtered_ann = *clustered_summary
+        .decisions
+        .get("filtered_ann")
+        .unwrap_or(&0);
+    let scattered_packed_exact = *scattered_summary
+        .decisions
+        .get("packed_exact")
+        .unwrap_or(&0);
+    let scattered_filtered_ann = *scattered_summary
+        .decisions
+        .get("filtered_ann")
+        .unwrap_or(&0);
+    assert!(
+        scattered_filtered_ann > 0 && scattered_packed_exact == 0,
+        "expected Planner on multi-page 1% scattered to choose filtered_ann > 0 and packed_exact == 0, got {:?}",
+        scattered_summary.decisions
+    );
+    assert!(
+        clustered_packed_exact > 0 && clustered_filtered_ann == 0,
+        "expected Planner on 1% clustered to choose packed_exact > 0 and filtered_ann == 0, got {:?}",
+        clustered_summary.decisions
+    );
+    assert!(
+        clustered_summary.packed_est_pages_sum < scattered_summary.packed_est_pages_sum,
+        "expected 1% clustered packed_est_pages ({}) < 1% scattered packed_est_pages ({})",
+        clustered_summary.packed_est_pages_sum,
+        scattered_summary.packed_est_pages_sum
+    );
 
     // Append un-compacted live WAL deletes + upserts to all 3 live clusters WITHOUT compaction.
     let mut delete_keys = BTreeSet::new();
@@ -5206,6 +5450,37 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
         ("1% scattered", 1usize, "s1__wal-upsert-scat-1"),
     ];
 
+    // Independent in-memory brute-force oracle tracking exact post-WAL corpus state.
+    let mut oracle_map: BTreeMap<String, (Vec<f32>, Value)> = corpus
+        .synthetic_docs
+        .iter()
+        .map(|doc| {
+            (
+                normalize_doc_key(&doc.key).to_owned(),
+                (doc.vector.clone(), doc.metadata.clone()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        oracle_map.len(),
+        cfg.total_vectors,
+        "oracle corpus must contain all seeded synthetic docs"
+    );
+    for del_key in &delete_keys_vec {
+        let removed = oracle_map.remove(normalize_doc_key(del_key));
+        assert!(
+            removed.is_some(),
+            "deleted key {del_key} missing from independent oracle map"
+        );
+    }
+    for upsert in &wal_upserts {
+        let raw_key = upsert["key"].as_str().expect("upsert key");
+        let vec: Vec<f32> =
+            serde_json::from_value(upsert["vector"].clone()).expect("upsert vector");
+        let meta = upsert["metadata"].clone();
+        oracle_map.insert(normalize_doc_key(raw_key).to_owned(), (vec, meta));
+    }
+
     for (_, _, cluster, _) in &clusters {
         post_native_json(
             &client,
@@ -5235,7 +5510,18 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
 
     for fset in [clustered_set, scattered_set] {
         let n = fset.queries.len();
-        let mut exact_strong_hits: Option<Vec<Vec<String>>> = None;
+        let parsed_filter = parse_test_s3v_filter(&fset.filter);
+        let oracle_matching: Vec<(String, Vec<f32>)> = oracle_map
+            .iter()
+            .filter(|(_, (_, meta))| oracle_matches_filter(&parsed_filter, meta))
+            .map(|(key, (vec, _))| (key.clone(), vec.clone()))
+            .collect();
+        let oracle_top10_per_query: Vec<Vec<String>> = fset
+            .queries
+            .iter()
+            .map(|q| brute_force_top_k(&oracle_matching, &q.vector, 10))
+            .collect();
+
         for (mode_label, route, cluster, reports) in &clusters {
             reports.lock().unwrap().clear();
             let (res, hits) = query_raw_top_k_hits(
@@ -5265,87 +5551,109 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
                 fset.label
             );
 
-            if *route == FilteredQueryRoute::Exact {
-                for (q_idx, q_hits) in hits.iter().enumerate() {
+            let mut oracle_recall_sum = 0.0_f64;
+            for (q_idx, (got, oracle_top10)) in
+                hits.iter().zip(oracle_top10_per_query.iter()).enumerate()
+            {
+                assert!(
+                    !oracle_top10.is_empty(),
+                    "{} q{q_idx} oracle top-10 must be non-empty",
+                    fset.label
+                );
+                let unique_raw: BTreeSet<&str> = got.iter().map(String::as_str).collect();
+                assert_eq!(
+                    unique_raw.len(),
+                    got.len(),
+                    "{} {mode_label} Strong q{q_idx} returned duplicate raw keys: {got:?}",
+                    fset.label
+                );
+                let norm_got: Vec<String> = got
+                    .iter()
+                    .map(|k| normalize_doc_key(k).to_owned())
+                    .collect();
+                let unique_norm: BTreeSet<&str> = norm_got.iter().map(String::as_str).collect();
+                assert_eq!(
+                    unique_norm.len(),
+                    norm_got.len(),
+                    "{} {mode_label} Strong q{q_idx} returned duplicate normalized keys: {norm_got:?}",
+                    fset.label
+                );
+
+                let q_recall = recall_at_k(&norm_got, oracle_top10);
+                oracle_recall_sum += q_recall;
+
+                if matches!(
+                    route,
+                    FilteredQueryRoute::Exact | FilteredQueryRoute::Planner
+                ) {
+                    assert_eq!(
+                        norm_got.len(),
+                        oracle_top10.len(),
+                        "{} {mode_label} Strong q{q_idx} cardinality mismatch: got={} expected={}",
+                        fset.label,
+                        norm_got.len(),
+                        oracle_top10.len()
+                    );
+                    if oracle_top10.len() < 10 {
+                        let got_set: BTreeSet<&str> = norm_got.iter().map(String::as_str).collect();
+                        let exp_set: BTreeSet<&str> =
+                            oracle_top10.iter().map(String::as_str).collect();
+                        assert_eq!(
+                            got_set, exp_set,
+                            "{} {mode_label} Strong q{q_idx} exact set mismatch",
+                            fset.label
+                        );
+                    }
+                    assert!(
+                        (q_recall - 1.0).abs() < 1e-9,
+                        "{} {mode_label} Strong q{q_idx} oracle recall {q_recall:.3} != 1.000 (got={norm_got:?}, oracle={oracle_top10:?})",
+                        fset.label
+                    );
                     for del in &delete_keys_vec {
                         assert!(
-                            !q_hits.contains(del),
-                            "exact Strong still returned deleted key {del} on {} q{q_idx}",
+                            !got.contains(del),
+                            "{mode_label} Strong returned deleted key {del} on {} q{q_idx}",
                             fset.label
                         );
                     }
                 }
+            }
+            let oracle_recall = oracle_recall_sum / n.max(1) as f64;
+
+            if matches!(
+                route,
+                FilteredQueryRoute::Exact | FilteredQueryRoute::Planner
+            ) {
                 for &(lbl, q_idx, expected_key) in &expected_upserts {
                     if lbl == fset.label {
                         assert_eq!(
                             hits[q_idx].first().map(String::as_str),
                             Some(expected_key),
-                            "exact Strong must rank live WAL upsert {expected_key} first on {lbl} q{q_idx}"
+                            "{mode_label} Strong must rank live WAL upsert {expected_key} first on {lbl} q{q_idx}"
                         );
                     }
                 }
-                exact_strong_hits = Some(hits);
-                let summary = summarize_planner_reports(&taken);
-                println!(
-                    "{:<14} | {:<10} | {:>10.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:?} {:?}",
+            } else if *route == FilteredQueryRoute::Ann {
+                assert!(
+                    oracle_recall >= 0.75,
+                    "{} forced Ann Strong oracle recall {:.3} < 0.75",
                     fset.label,
-                    mode_label,
-                    1.000,
-                    res.latency.p50_ms,
-                    res.latency.p95_ms,
-                    res.gets_per_query(),
-                    summary.decisions,
-                    summary.reasons,
-                );
-            } else {
-                let ref_hits = exact_strong_hits
-                    .as_ref()
-                    .expect("Exact runs before Ann and Planner");
-                let parity_sum: f64 = hits
-                    .iter()
-                    .zip(ref_hits.iter())
-                    .map(|(got, expected)| recall_at_k(got, expected))
-                    .sum();
-                let parity = parity_sum / n.max(1) as f64;
-                if *route == FilteredQueryRoute::Planner {
-                    assert!(
-                        (parity - 1.0).abs() < 1e-9,
-                        "{} planner Strong WAL freshness parity {:.3} != 1.000",
-                        fset.label,
-                        parity
-                    );
-                    for (q_idx, q_hits) in hits.iter().enumerate() {
-                        for del in &delete_keys_vec {
-                            assert!(
-                                !q_hits.contains(del),
-                                "planner Strong returned deleted key {del} on {} q{q_idx}",
-                                fset.label
-                            );
-                        }
-                    }
-                    for &(lbl, q_idx, expected_key) in &expected_upserts {
-                        if lbl == fset.label {
-                            assert_eq!(
-                                hits[q_idx].first().map(String::as_str),
-                                Some(expected_key),
-                                "planner Strong must rank live WAL upsert {expected_key} first on {lbl} q{q_idx}"
-                            );
-                        }
-                    }
-                }
-                let summary = summarize_planner_reports(&taken);
-                println!(
-                    "{:<14} | {:<10} | {:>10.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:?} {:?}",
-                    fset.label,
-                    mode_label,
-                    parity,
-                    res.latency.p50_ms,
-                    res.latency.p95_ms,
-                    res.gets_per_query(),
-                    summary.decisions,
-                    summary.reasons,
+                    oracle_recall
                 );
             }
+
+            let summary = summarize_planner_reports(&taken);
+            println!(
+                "{:<14} | {:<10} | {:>10.3} | {:>6.2}ms | {:>6.2}ms | {:>8.1} | {:?} {:?}",
+                fset.label,
+                mode_label,
+                oracle_recall,
+                res.latency.p50_ms,
+                res.latency.p95_ms,
+                res.gets_per_query(),
+                summary.decisions,
+                summary.reasons,
+            );
         }
     }
 
