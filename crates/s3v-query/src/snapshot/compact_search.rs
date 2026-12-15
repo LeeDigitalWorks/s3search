@@ -40,6 +40,9 @@ static DERIVED_FILTER_COLUMNS_DEFAULT: std::sync::atomic::AtomicBool =
 static PRESCORE_FILTER_MASKS_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
+pub(super) static PRESCORE_FILTER_MASKS_APPLIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Scope whether compact rerank filtering uses lazy in-RAM derived columns (`Path B`/`Path C`)
 /// or baseline slab JSON evaluation (`Path A`) on the current task.
 pub(super) async fn with_derived_filter_columns<F>(enabled: bool, future: F) -> F::Output
@@ -1894,6 +1897,7 @@ fn try_build_target_filter_mask(
         eligible_mask_words.extend_from_slice(&mask_scratch[..words]);
         let end_word = start_word + words;
         let ones = count_mask_ones(&eligible_mask_words[start_word..end_word], posting_len);
+        PRESCORE_FILTER_MASKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(Some((start_word..end_word, posting_len, ones)));
     }
     if cluster.posting_row_offsets.is_empty() || cluster.columnar_rerank_meta.is_empty() {
@@ -1982,6 +1986,7 @@ fn try_build_target_filter_mask(
         }
     }
     let ones = count_mask_ones(&eligible_mask_words[start_word..end_word], posting_len);
+    PRESCORE_FILTER_MASKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Some((start_word..end_word, posting_len, ones)))
 }
 

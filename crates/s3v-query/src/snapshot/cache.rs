@@ -1942,6 +1942,12 @@ impl SnapshotCache {
         compact_search::with_prescore_filter_masks(enabled, future).await
     }
 
+    /// Process-wide count of Path C pre-scoring eligible row masks built and applied
+    /// across compact posting targets.
+    pub fn prescore_filter_masks_applied_total() -> u64 {
+        compact_search::PRESCORE_FILTER_MASKS_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Benchmark Path A (slab JSON `matches_filter_at`) vs Path B (lazy derived columns)
     /// vs Path C (pre-scoring cached bitmask via `fill_filter_mask_with_derived`) on
     /// identical `CachedRerankPage` sets and fixed row selections, returning JSON metrics.

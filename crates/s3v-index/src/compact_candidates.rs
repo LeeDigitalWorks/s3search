@@ -1953,6 +1953,9 @@ impl Page<'_> {
             })
     }
 
+    /// Scores one borrowed `OneBit` candidate row, clamping via
+    /// `checked_non_negative_distance` (`>= 0.0`) before comparing against any caller cutoff
+    /// so negative cutoffs are uniformly skipped, matching unmasked `score_one_bit_with_prepared`.
     #[inline(always)]
     fn score_one_bit_row(
         mut code: &[u8],
@@ -2507,6 +2510,10 @@ impl OwnedPage {
         Ok(eligible)
     }
 
+    /// Scores one owned `OneBit` candidate row, clamping via
+    /// `checked_non_negative_distance` (`>= 0.0`) before comparing against `cutoff` in
+    /// `emit_row` or `score_masked_rows` so negative cutoffs are uniformly skipped, matching
+    /// unmasked `score_one_bit_with_prepared`.
     #[inline(always)]
     fn score_one_bit_owned_row(
         &self,
@@ -7069,5 +7076,186 @@ mod tests {
             wrong_dim_scorer.count_unmasked_unchanged_up_to(&owned, &mask, 1, |_| false),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn one_bit_negative_cutoff_clamping_parity() {
+        let dim = 2usize;
+        let center = vec![0.0_f64; dim];
+        let metric = Metric::Euclidean;
+        let docs = [VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "k-0000".to_owned(),
+                vector: vec![3.0_f32, 1.0_f32],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }];
+        let payload = encode_with_metric(
+            Encoding::OneBit,
+            metric,
+            &center,
+            dim,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        let owned = decode_owned(&payload, Encoding::OneBit, dim).unwrap();
+        let borrowed = decode(&payload, Encoding::OneBit, dim).unwrap();
+        let query = vec![2.0_f32, 2.0_f32];
+        let mask = [1_u64];
+
+        let mut page_unmasked = Vec::new();
+        borrowed
+            .score_with_metric_rows(&center, metric, &query, |row, ord, seq, key, dist| {
+                page_unmasked.push((row, ord, seq, key.to_owned(), dist));
+            })
+            .unwrap();
+        let mut page_masked = Vec::new();
+        borrowed
+            .score_with_metric_rows_masked(
+                &center,
+                metric,
+                &query,
+                Some(&mask),
+                |row, ord, seq, key, dist| {
+                    page_masked.push((row, ord, seq, key.to_owned(), dist));
+                },
+            )
+            .unwrap();
+        assert_eq!(page_unmasked.len(), 1);
+        assert_eq!(page_masked, page_unmasked);
+        assert_eq!(page_unmasked[0].4, 0.0);
+
+        let mut scratch = ClusterScoringScratch::<4>::with_capacity(Encoding::OneBit, dim);
+
+        // At cutoff = -1.0, both unmasked and masked OwnedPage scoring skip the clamped 0.0 distance.
+        let mut cutoff_neg_u = -1.0_f64;
+        let mut hits_neg_u = Vec::new();
+        let mut scorer_neg_u = scratch
+            .prepare(
+                Encoding::OneBit,
+                dim,
+                Some(&center),
+                metric,
+                &query,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            scorer_neg_u
+                .score_page_with_rows(
+                    &owned,
+                    &mut cutoff_neg_u,
+                    false,
+                    |_| false,
+                    |r, o, s, k, d, _| {
+                        hits_neg_u.push((r, o, s, k.to_owned(), d));
+                    }
+                )
+                .unwrap()
+        );
+        assert!(hits_neg_u.is_empty());
+
+        let mut cutoff_neg_m = -1.0_f64;
+        let mut hits_neg_m = Vec::new();
+        let mut scorer_neg_m = scratch
+            .prepare(
+                Encoding::OneBit,
+                dim,
+                Some(&center),
+                metric,
+                &query,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            scorer_neg_m
+                .score_page_with_rows_masked(
+                    &owned,
+                    &mut cutoff_neg_m,
+                    false,
+                    |_| false,
+                    Some(&mask),
+                    |r, o, s, k, d, _| {
+                        hits_neg_m.push((r, o, s, k.to_owned(), d));
+                    },
+                )
+                .unwrap()
+        );
+        assert!(hits_neg_m.is_empty());
+
+        // At cutoff = 0.0, both unmasked and masked OwnedPage scoring emit distance 0.0.
+        let mut cutoff_zero_u = 0.0_f64;
+        let mut hits_zero_u = Vec::new();
+        let mut scorer_zero_u = scratch
+            .prepare(
+                Encoding::OneBit,
+                dim,
+                Some(&center),
+                metric,
+                &query,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            scorer_zero_u
+                .score_page_with_rows(
+                    &owned,
+                    &mut cutoff_zero_u,
+                    false,
+                    |_| false,
+                    |r, o, s, k, d, _| {
+                        hits_zero_u.push((r, o, s, k.to_owned(), d));
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(hits_zero_u.len(), 1);
+        assert_eq!(hits_zero_u[0].4, 0.0);
+
+        let mut cutoff_zero_m = 0.0_f64;
+        let mut hits_zero_m = Vec::new();
+        let mut scorer_zero_m = scratch
+            .prepare(
+                Encoding::OneBit,
+                dim,
+                Some(&center),
+                metric,
+                &query,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            scorer_zero_m
+                .score_page_with_rows_masked(
+                    &owned,
+                    &mut cutoff_zero_m,
+                    false,
+                    |_| false,
+                    Some(&mask),
+                    |r, o, s, k, d, _| {
+                        hits_zero_m.push((r, o, s, k.to_owned(), d));
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(hits_zero_m, hits_zero_u);
     }
 }

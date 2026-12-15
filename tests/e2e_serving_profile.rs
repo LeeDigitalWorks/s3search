@@ -3165,7 +3165,7 @@ async fn e2e_adaptive_metadata_comparison() {
         "\n=== Part 2: E2E Paired Alternating Rounds (Path A vs Path B vs Path C, 32 shards, 128d ExRaBitQ4+F16, warm CachedRerankPages, 0-RTT store) ==="
     );
     println!(
-        "{:<28} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9}",
+        "{:<28} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9} | {:>9}",
         "Workload",
         "A p50(ms)",
         "B p50(ms)",
@@ -3178,9 +3178,10 @@ async fn e2e_adaptive_metadata_comparison() {
         "C/B d%",
         "AB rec10",
         "C rec10",
+        "MasksC",
         "rerankGET"
     );
-    println!("{}", "-".repeat(156));
+    println!("{}", "-".repeat(168));
 
     let paired_rounds = 3usize;
     let reqs_per_round = 64usize;
@@ -3194,6 +3195,9 @@ async fn e2e_adaptive_metadata_comparison() {
         let mut a_rec = 0.0_f64;
         let mut b_rec = 0.0_f64;
         let mut c_rec = 0.0_f64;
+        let mut a_masks = 0u64;
+        let mut b_masks = 0u64;
+        let mut c_masks = 0u64;
         let mut rerank_gets = 0u64;
 
         for round in 0..paired_rounds {
@@ -3210,6 +3214,7 @@ async fn e2e_adaptive_metadata_comparison() {
                 };
                 SnapshotCache::set_default_derived_filter_columns(use_derived);
                 SnapshotCache::set_default_prescore_filter_masks(use_prescore);
+                let masks_before = SnapshotCache::prescore_filter_masks_applied_total();
                 let (res, _) = run_http1_bench_queries(
                     &cluster,
                     queries,
@@ -3220,26 +3225,47 @@ async fn e2e_adaptive_metadata_comparison() {
                     true,
                 )
                 .await;
+                let masks_delta = SnapshotCache::prescore_filter_masks_applied_total()
+                    .saturating_sub(masks_before);
                 assert_eq!(res.ok_count, reqs_per_round);
                 rerank_gets += res.telemetry.rerank_get_calls;
                 match path_idx {
                     0 => {
+                        assert_eq!(
+                            masks_delta, 0,
+                            "{label}: Path A unexpectedly built/applied {masks_delta} prescore masks"
+                        );
+                        a_masks += masks_delta;
                         a_p50s.push(res.latency.p50_ms);
                         a_qps.push(res.qps);
                         a_rec += res.mean_recall_at_10;
                     }
                     1 => {
+                        assert_eq!(
+                            masks_delta, 0,
+                            "{label}: Path B unexpectedly built/applied {masks_delta} prescore masks"
+                        );
+                        b_masks += masks_delta;
                         b_p50s.push(res.latency.p50_ms);
                         b_qps.push(res.qps);
                         b_rec += res.mean_recall_at_10;
                     }
                     _ => {
+                        c_masks += masks_delta;
                         c_p50s.push(res.latency.p50_ms);
                         c_qps.push(res.qps);
                         c_rec += res.mean_recall_at_10;
                     }
                 }
             }
+        }
+        assert_eq!(a_masks, 0);
+        assert_eq!(b_masks, 0);
+        if !label.starts_with("high_card") {
+            assert!(
+                c_masks > 0,
+                "{label}: expected Path C to build & apply pre-scoring masks, got 0"
+            );
         }
         let mean_a_p50 = a_p50s.iter().sum::<f64>() / paired_rounds as f64;
         let mean_b_p50 = b_p50s.iter().sum::<f64>() / paired_rounds as f64;
@@ -3262,7 +3288,7 @@ async fn e2e_adaptive_metadata_comparison() {
         let c_vs_a_pct = ((mean_c_qps - mean_a_qps) / mean_a_qps.max(1e-9)) * 100.0;
         let c_vs_b_pct = ((mean_c_qps - mean_b_qps) / mean_b_qps.max(1e-9)) * 100.0;
         println!(
-            "{:<28} | {:>9.3} | {:>9.3} | {:>9.3} | {:>8.1} | {:>8.1} | {:>8.1} | {:>+7.1}% | {:>+7.1}% | {:>+7.1}% | {:>8.3} | {:>8.3} | {:>9}",
+            "{:<28} | {:>9.3} | {:>9.3} | {:>9.3} | {:>8.1} | {:>8.1} | {:>8.1} | {:>+7.1}% | {:>+7.1}% | {:>+7.1}% | {:>8.3} | {:>8.3} | {:>9} | {:>9}",
             label,
             mean_a_p50,
             mean_b_p50,
@@ -3275,6 +3301,7 @@ async fn e2e_adaptive_metadata_comparison() {
             c_vs_b_pct,
             mean_b_rec,
             mean_c_rec,
+            c_masks,
             rerank_gets,
         );
     }

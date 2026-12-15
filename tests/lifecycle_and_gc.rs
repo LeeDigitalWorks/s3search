@@ -19,7 +19,8 @@ mod resource_metadata;
 
 mod wave33_wave34_retention_and_coexistence {
     use bytes::Bytes;
-    use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+    use futures::TryStreamExt;
+    use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
     use s3search::{
         Error, Result,
         api::{Api, ApiConfig},
@@ -39,6 +40,7 @@ mod wave33_wave34_retention_and_coexistence {
     };
     use serde_json::{Value, json};
     use std::{
+        collections::BTreeSet,
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
@@ -270,6 +272,13 @@ mod wave33_wave34_retention_and_coexistence {
             .await
             .unwrap();
 
+        let keys_before_cap: BTreeSet<String> = backend
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+
         let direct_cap_err = engine
             .checkpoint(&principal, &id, &writer, MAX_MANIFEST_GENERATIONS)
             .await
@@ -286,6 +295,43 @@ mod wave33_wave34_retention_and_coexistence {
             matches!(worker_cap_err, Error::Capacity(ref msg) if msg == "retained manifest generations"),
             "expected retained-generation capacity error on worker_cycle at cap 256, got {worker_cap_err:?}"
         );
+
+        let keys_after_cap: BTreeSet<String> = backend
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        let cp_prefix = format!("v1/tenants/{}/indexes/{}/checkpoints/", id.tenant, id.index);
+        let abandoned_cap_keys: Vec<String> = keys_after_cap
+            .difference(&keys_before_cap)
+            .filter(|key| key.starts_with(&cp_prefix))
+            .cloned()
+            .collect();
+        assert!(
+            !abandoned_cap_keys.is_empty(),
+            "expected cap-rejected generation-257 attempts to leave abandoned checkpoint artifacts"
+        );
+        let mut sweep_now_ms = aged_now_ms;
+        for key in &abandoned_cap_keys {
+            let meta = backend.head(&Path::from(key.as_str())).await.unwrap();
+            let candidate_ms = u64::try_from(meta.last_modified.timestamp_millis())
+                .unwrap()
+                .saturating_add(ORPHAN_GRACE_MS + 60_000);
+            sweep_now_ms = sweep_now_ms.max(candidate_ms);
+        }
+        assert!(matches!(
+            scanner.scan_index(&id, sweep_now_ms).await,
+            Err(Error::RecoveryProtected)
+        ));
+        assert!(blobs.get(&orphan_wal_ref).await.is_ok());
+        assert!(blobs.get(&orphan_cp_ref).await.is_ok());
+        for key in &abandoned_cap_keys {
+            assert!(
+                backend.get(&Path::from(key.as_str())).await.is_ok(),
+                "abandoned cap artifact {key} must remain protected while recovery hold is active"
+            );
+        }
 
         let at_cap_view = metadata.lifecycle_view(&id).await.unwrap();
         assert_eq!(
@@ -376,16 +422,46 @@ mod wave33_wave34_retention_and_coexistence {
                 .indexed_through
         );
 
-        let sweep = scanner.scan_index(&id, aged_now_ms).await.unwrap();
+        let sweep = scanner.scan_index(&id, sweep_now_ms).await.unwrap();
         assert!(!sweep.truncated);
         assert!(
-            sweep.deleted >= 2,
-            "expected staged orphans and cap-abandoned checkpoint artifacts to be swept, deleted={}",
+            sweep.deleted >= 2 + abandoned_cap_keys.len(),
+            "expected staged orphans and {} cap-abandoned checkpoint artifacts to be swept, deleted={}",
+            abandoned_cap_keys.len(),
             sweep.deleted
         );
+        assert!(matches!(
+            backend.get(&Path::from(orphan_wal_key.as_str())).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(matches!(
+            backend.get(&Path::from(orphan_cp_key.as_str())).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
         assert!(blobs.get(&orphan_wal_ref).await.is_err());
         assert!(blobs.get(&orphan_cp_ref).await.is_err());
-        let resweep = scanner.scan_index(&id, aged_now_ms).await.unwrap();
+        let keys_after_sweep: BTreeSet<String> = backend
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!keys_after_sweep.contains(&orphan_wal_key));
+        assert!(!keys_after_sweep.contains(&orphan_cp_key));
+        for key in &abandoned_cap_keys {
+            assert!(
+                matches!(
+                    backend.get(&Path::from(key.as_str())).await,
+                    Err(object_store::Error::NotFound { .. })
+                ),
+                "abandoned cap artifact {key} should return NotFound after sweep"
+            );
+            assert!(
+                !keys_after_sweep.contains(key),
+                "abandoned cap artifact {key} should be absent from store listing after sweep"
+            );
+        }
+        let resweep = scanner.scan_index(&id, sweep_now_ms).await.unwrap();
         assert!(!resweep.truncated);
         assert_eq!(resweep.deleted, 0);
 
@@ -465,6 +541,59 @@ mod wave33_wave34_retention_and_coexistence {
             region: "us-west-2".into(),
             account_id: "123456789012".into(),
             writer_owner: "mixed_shard_writer".into(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assert_1024_key_payload(
+        engine: &Engine,
+        principal: &Principal,
+        record: &s3search::catalog::IndexRecord,
+        vectors: &[Value],
+        ord: usize,
+        key: &str,
+        expected_vec: &[f32],
+        expected_phase: &str,
+    ) {
+        let entry = vectors
+            .iter()
+            .find(|v| v["key"].as_str() == Some(key))
+            .unwrap_or_else(|| panic!("missing key {key} in GetVectors response"));
+        assert_eq!(
+            entry["metadata"],
+            json!({ "ord": ord as i64, "phase": expected_phase })
+        );
+        let vec_vals: Vec<f32> = entry["data"]["float32"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(vec_vals, expected_vec);
+
+        let shard_snap = engine
+            .read(principal, &record.effective_shards()[ord])
+            .await
+            .unwrap();
+        let doc_record = shard_snap
+            .records
+            .get(key)
+            .unwrap_or_else(|| panic!("missing key {key} on physical shard {ord}"));
+        assert_eq!(
+            doc_record.document.metadata.get("ord"),
+            Some(&json!(ord as i64))
+        );
+        assert_eq!(
+            doc_record.document.metadata.get("phase"),
+            Some(&json!(expected_phase))
+        );
+        assert_eq!(doc_record.document.vector, expected_vec);
+        if ord > 0 {
+            let prev_snap = engine
+                .read(principal, &record.effective_shards()[ord - 1])
+                .await
+                .unwrap();
+            assert!(!prev_snap.records.contains_key(key));
         }
     }
 
@@ -767,12 +896,157 @@ mod wave33_wave34_retention_and_coexistence {
             .get_index(principal.tenant(), bucket, idx16_ht)
             .await
             .unwrap();
+        let rec1024_after = reopened_cat
+            .get_index(principal.tenant(), bucket, idx1024)
+            .await
+            .unwrap();
         assert_eq!(rec16_kh_after.shard_ids, rec16_kh_before.shard_ids);
         assert_eq!(rec16_kh_after.shard_count(), 16);
         assert_eq!(rec16_kh_after.shard_routing, ShardRouting::KeyHash);
         assert_eq!(rec16_ht_after.shard_ids, rec16_ht_before.shard_ids);
         assert_eq!(rec16_ht_after.shard_count(), 16);
         assert_eq!(rec16_ht_after.shard_routing, ShardRouting::HashTag);
+        assert_eq!(rec1024_after.shard_count(), MAX_LOGICAL_SHARDS);
+        assert_eq!(rec1024_after.shard_routing, ShardRouting::HashTag);
+        assert_eq!(rec1024_after.effective_shards(), rec1024.effective_shards());
+        assert_eq!(rec1024_after.shard_ids, rec1024.shard_ids);
+
+        // Verify post-reopen GetVectors and physical per-shard payloads for idx_1024.
+        let got_1024_after = dispatch_ok(
+            &reopened_api,
+            &principal,
+            "GetVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx1024,
+                "keys": all_1024_keys,
+                "returnData": true,
+                "returnMetadata": true,
+            }),
+        )
+        .await;
+        assert_eq!(got_1024_after, got_1024);
+        let got_1024_vectors = got_1024_after["vectors"].as_array().unwrap();
+        assert_eq!(got_1024_vectors.len(), 5);
+        for (ord, key) in &boundary_keys {
+            let expected_vec = [0.75, 0.25, (*ord as f32) / 1024.0, 0.5];
+            assert_1024_key_payload(
+                &reopened_engine,
+                &principal,
+                &rec1024_after,
+                got_1024_vectors,
+                *ord,
+                key,
+                &expected_vec,
+                "updated",
+            )
+            .await;
+        }
+        let tagged_expected_vec = [0.9, 0.1, 0.0, 0.2];
+        assert_1024_key_payload(
+            &reopened_engine,
+            &principal,
+            &rec1024_after,
+            got_1024_vectors,
+            tagged_1024_ord,
+            &tagged_1024_key,
+            &tagged_expected_vec,
+            "seed",
+        )
+        .await;
+
+        // Perform a fresh post-reopen PutVectors update and insert across boundary ordinals on idx_1024.
+        let mut post_insert_keys = Vec::new();
+        let mut post_vecs_1024 = Vec::new();
+        for (ord, existing_key) in &boundary_keys {
+            let updated_vec = [0.5, 0.5, (*ord as f32) / 1024.0, 0.75];
+            post_vecs_1024.push(json!({
+                "key": existing_key,
+                "data": { "float32": updated_vec },
+                "metadata": { "ord": *ord as i64, "phase": "post_reopen_updated" }
+            }));
+            let insert_key = format!("s{ord}__post-reopen-insert");
+            assert_eq!(
+                shard_for_key_with_routing(&insert_key, MAX_LOGICAL_SHARDS, ShardRouting::HashTag),
+                *ord
+            );
+            let insert_vec = [0.25, 0.75, (*ord as f32) / 1024.0, 0.25];
+            post_vecs_1024.push(json!({
+                "key": insert_key,
+                "data": { "float32": insert_vec },
+                "metadata": { "ord": *ord as i64, "phase": "post_reopen_inserted" }
+            }));
+            post_insert_keys.push((*ord, insert_key, insert_vec));
+        }
+        dispatch_ok(
+            &reopened_api,
+            &principal,
+            "PutVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx1024,
+                "vectors": post_vecs_1024,
+            }),
+        )
+        .await;
+
+        let mut post_all_1024_keys = all_1024_keys.clone();
+        for (_, insert_key, _) in &post_insert_keys {
+            post_all_1024_keys.push(insert_key.clone());
+        }
+        let post_got_1024 = dispatch_ok(
+            &reopened_api,
+            &principal,
+            "GetVectors",
+            json!({
+                "vectorBucketName": bucket,
+                "indexName": idx1024,
+                "keys": post_all_1024_keys,
+                "returnData": true,
+                "returnMetadata": true,
+            }),
+        )
+        .await;
+        let post_got_1024_vectors = post_got_1024["vectors"].as_array().unwrap();
+        assert_eq!(post_got_1024_vectors.len(), 9);
+        for (ord, key) in &boundary_keys {
+            let expected_vec = [0.5, 0.5, (*ord as f32) / 1024.0, 0.75];
+            assert_1024_key_payload(
+                &reopened_engine,
+                &principal,
+                &rec1024_after,
+                post_got_1024_vectors,
+                *ord,
+                key,
+                &expected_vec,
+                "post_reopen_updated",
+            )
+            .await;
+        }
+        for (ord, insert_key, insert_vec) in &post_insert_keys {
+            assert_1024_key_payload(
+                &reopened_engine,
+                &principal,
+                &rec1024_after,
+                post_got_1024_vectors,
+                *ord,
+                insert_key,
+                insert_vec,
+                "post_reopen_inserted",
+            )
+            .await;
+        }
+        assert_1024_key_payload(
+            &reopened_engine,
+            &principal,
+            &rec1024_after,
+            post_got_1024_vectors,
+            tagged_1024_ord,
+            &tagged_1024_key,
+            &tagged_expected_vec,
+            "seed",
+        )
+        .await;
 
         let kh_get_after = dispatch_ok(
             &reopened_api,
