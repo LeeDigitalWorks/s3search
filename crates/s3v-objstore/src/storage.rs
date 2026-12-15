@@ -185,10 +185,10 @@ impl IoContext {
     }
 
     /// Executes `future` with all populated fields of this [`IoContext`] explicitly scoped.
-    pub fn scope<T>(
-        self,
-        future: impl Future<Output = T> + Send,
-    ) -> impl Future<Output = T> + Send {
+    ///
+    /// Kept `async fn` so Tokio `LocalKey` scopes are entered lazily on the first poll rather than
+    /// eagerly upon construction, matching ambient destructor behavior when cancelled before poll.
+    pub async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
         let future = maybe_scope_io_owner(self.owner, future);
         let future = maybe_scope_read_io_id(self.read_scope, future);
         let future = maybe_scope_local(&SNAPSHOT_PENDING_WAIT, self.snapshot_pending_wait, future);
@@ -200,6 +200,7 @@ impl IoContext {
             self.fenced_retirement_release.then_some(()),
             future,
         )
+        .await
     }
 }
 
