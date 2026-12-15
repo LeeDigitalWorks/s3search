@@ -1996,7 +1996,7 @@ async fn io_context_captures_and_restores_across_tokio_spawn() {
                     (
                         current_io_owner(),
                         building_checkpoint_for(&check_idx),
-                        SNAPSHOT_PENDING_WAIT.try_with(|d| *d).ok(),
+                        current_snapshot_pending_wait(),
                     )
                 }))
                 .await
@@ -2067,6 +2067,24 @@ async fn io_context_scope_is_send_and_bounded_size() {
         "IoContext::scope future frame exceeded expected stack budget: empty={empty_size}, full={full_size}"
     );
     assert_eq!(empty_size, full_size);
+
+    let big = [7u8; 4096];
+    let raw_big = async move { std::hint::black_box(big[0]) };
+    let raw_big_size = std::mem::size_of_val(&raw_big);
+    assert!(
+        raw_big_size >= 4096,
+        "expected >=4KiB captured future, got {raw_big_size}"
+    );
+    let scoped_big = full_ctx.clone().scope(raw_big);
+    let scoped_big_size = std::mem::size_of_val(&scoped_big);
+    eprintln!(
+        "IoContext::scope(4KiB future) size_of_val: raw={raw_big_size}B, scoped={scoped_big_size}B"
+    );
+    let max_scoped_size = raw_big_size * 2 + 1024;
+    assert!(
+        scoped_big_size <= max_scoped_size,
+        "IoContext::scope added excessive frame overhead for 4KiB future: raw={raw_big_size}, scoped={scoped_big_size}, max={max_scoped_size}"
+    );
 
     let local_value = 42u64;
     let borrowed = full_ctx
@@ -2372,6 +2390,113 @@ async fn io_context_scope_cancellation_destructor_observes_expected_context_and_
         .await;
     assert_eq!(post_poll_drop_ctx, inner);
     assert_eq!(post_poll_after, outer);
+}
+
+#[tokio::test]
+async fn io_context_individual_helpers_preserve_unrelated_ambient_fields() {
+    let outer = ambient_outer_io_context(false);
+    let ckpt_idx = synthetic_io_index("helper-ckpt");
+    let wal_idx = synthetic_io_index("helper-wal");
+
+    let (
+        inside_owner,
+        (inside_read, read_id),
+        inside_zero_wait,
+        inside_wait,
+        inside_ckpt,
+        inside_wal,
+        inside_visit,
+        inside_fenced,
+        after_all,
+    ) = outer
+        .clone()
+        .scope(async {
+            let inside_owner =
+                with_io_owner(IoOwner::Publication, async { IoContext::capture() }).await;
+            let (inside_read, read_id) = with_read_io_scope(async { IoContext::capture() }).await;
+            let inside_zero_wait =
+                with_snapshot_pending_wait(Duration::ZERO, async { IoContext::capture() }).await;
+            let inside_wait = with_snapshot_pending_wait(Duration::from_millis(90), async {
+                IoContext::capture()
+            })
+            .await;
+            let inside_ckpt =
+                with_checkpoint_build_index(&ckpt_idx, async { IoContext::capture() }).await;
+            let inside_wal =
+                with_wal_retirement_index(&wal_idx, false, async { IoContext::capture() }).await;
+            let inside_visit = trace_retirement_visit(async { IoContext::capture() }).await;
+            let inside_fenced =
+                with_fenced_retirement_release(async { IoContext::capture() }).await;
+            (
+                inside_owner,
+                (inside_read, read_id),
+                inside_zero_wait,
+                inside_wait,
+                inside_ckpt,
+                inside_wal,
+                inside_visit,
+                inside_fenced,
+                IoContext::capture(),
+            )
+        })
+        .await;
+
+    assert_eq!(
+        inside_owner,
+        IoContext {
+            owner: Some(IoOwner::Publication),
+            ..outer.clone()
+        }
+    );
+    assert_eq!(
+        inside_read,
+        IoContext {
+            read_scope: Some(read_id),
+            ..outer.clone()
+        }
+    );
+    assert_eq!(inside_zero_wait, outer);
+    assert_eq!(
+        inside_wait,
+        IoContext {
+            snapshot_pending_wait: Some(Duration::from_millis(90)),
+            ..outer.clone()
+        }
+    );
+    assert_eq!(
+        inside_ckpt.checkpoint_build.as_ref().map(|(id, _)| id),
+        Some(&ckpt_idx)
+    );
+    assert_eq!(
+        IoContext {
+            checkpoint_build: outer.checkpoint_build.clone(),
+            ..inside_ckpt
+        },
+        outer
+    );
+    assert_eq!(
+        inside_wal,
+        IoContext {
+            wal_retirement: Some((wal_idx, false)),
+            ..outer.clone()
+        }
+    );
+    assert!(inside_visit.retirement_visit_id.is_some());
+    assert_eq!(
+        IoContext {
+            retirement_visit_id: outer.retirement_visit_id,
+            ..inside_visit
+        },
+        outer
+    );
+    assert_eq!(
+        inside_fenced,
+        IoContext {
+            fenced_retirement_release: true,
+            ..outer.clone()
+        }
+    );
+    assert_eq!(after_all, outer);
 }
 
 #[ignore = "release microbenchmark"]

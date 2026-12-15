@@ -35,12 +35,23 @@ pub use s3::S3Config;
 use s3::s3_endpoint;
 
 tokio::task_local! {
-    static SNAPSHOT_PENDING_WAIT: Duration;
-    static CHECKPOINT_BUILD_INDEX: IndexId;
-    static CHECKPOINT_BUILD_SCOPE: u64;
-    static WAL_RETIREMENT: (IndexId, bool);
-    static RETIREMENT_VISIT_ID: u64;
-    static FENCED_RETIREMENT_RELEASE: ();
+    static IO_CONTEXT: IoContext;
+}
+
+async fn scope_io_context_with<T>(
+    mutate: impl FnOnce(&mut IoContext),
+    future: impl Future<Output = T>,
+) -> T {
+    let mut ctx = IoContext::capture();
+    mutate(&mut ctx);
+    IO_CONTEXT.scope(ctx, future).await
+}
+
+fn current_snapshot_pending_wait() -> Option<Duration> {
+    IO_CONTEXT
+        .try_with(|ctx| ctx.snapshot_pending_wait)
+        .ok()
+        .flatten()
 }
 
 /// Allow snapshot selection to wait briefly per immutable GET for shared pending
@@ -49,7 +60,7 @@ pub async fn with_snapshot_pending_wait<T>(wait: Duration, future: impl Future<O
     if wait.is_zero() {
         future.await
     } else {
-        SNAPSHOT_PENDING_WAIT.scope(wait, future).await
+        scope_io_context_with(|ctx| ctx.snapshot_pending_wait = Some(wait), future).await
     }
 }
 
@@ -58,15 +69,21 @@ pub async fn with_checkpoint_build_index<T>(id: &IndexId, build: impl Future<Out
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
     let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
-    CHECKPOINT_BUILD_SCOPE
-        .scope(scope, CHECKPOINT_BUILD_INDEX.scope(id.clone(), build))
-        .await
+    scope_io_context_with(
+        |ctx| ctx.checkpoint_build = Some((id.clone(), scope)),
+        build,
+    )
+    .await
 }
 
 /// True only inside the currently executing build of this exact index.
 pub fn building_checkpoint_for(id: &IndexId) -> bool {
-    CHECKPOINT_BUILD_INDEX
-        .try_with(|builder| builder == id)
+    IO_CONTEXT
+        .try_with(|ctx| {
+            ctx.checkpoint_build
+                .as_ref()
+                .is_some_and(|(builder, _)| builder == id)
+        })
         .unwrap_or(false)
 }
 
@@ -76,35 +93,43 @@ pub async fn with_wal_retirement_index<T>(
     bounded: bool,
     run: impl Future<Output = T>,
 ) -> T {
-    WAL_RETIREMENT.scope((id.clone(), bounded), run).await
+    scope_io_context_with(|ctx| ctx.wal_retirement = Some((id.clone(), bounded)), run).await
 }
 
 /// One process-local identity for all Root operations polled by a traced retirement visit.
 pub async fn trace_retirement_visit<T>(run: impl Future<Output = T>) -> T {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_VISIT: AtomicU64 = AtomicU64::new(1);
-    RETIREMENT_VISIT_ID
-        .scope(NEXT_VISIT.fetch_add(1, Ordering::Relaxed), run)
-        .await
+    let visit = NEXT_VISIT.fetch_add(1, Ordering::Relaxed);
+    scope_io_context_with(|ctx| ctx.retirement_visit_id = Some(visit), run).await
 }
 
 pub fn retirement_visit_id() -> Option<u64> {
-    RETIREMENT_VISIT_ID.try_with(|id| *id).ok()
+    IO_CONTEXT
+        .try_with(|ctx| ctx.retirement_visit_id)
+        .ok()
+        .flatten()
 }
 
 pub fn bounded_wal_retirement(id: &IndexId) -> bool {
-    WAL_RETIREMENT
-        .try_with(|(index, bounded)| index == id && *bounded)
+    IO_CONTEXT
+        .try_with(|ctx| {
+            ctx.wal_retirement
+                .as_ref()
+                .is_some_and(|(index, bounded)| index == id && *bounded)
+        })
         .unwrap_or(false)
 }
 
 /// Try fresh conditional updates after a lost scheduled-retirement release race.
 pub async fn with_fenced_retirement_release<T>(run: impl Future<Output = T>) -> T {
-    FENCED_RETIREMENT_RELEASE.scope((), run).await
+    scope_io_context_with(|ctx| ctx.fenced_retirement_release = true, run).await
 }
 
 pub fn fenced_retirement_release() -> bool {
-    FENCED_RETIREMENT_RELEASE.try_with(|_| ()).is_ok()
+    IO_CONTEXT
+        .try_with(|ctx| ctx.fenced_retirement_release)
+        .unwrap_or(false)
 }
 
 /// Explicit captured storage I/O context for safe propagation across spawned tasks.
@@ -122,85 +147,46 @@ pub struct IoContext {
     pub fenced_retirement_release: bool,
 }
 
-fn maybe_scope_local<V: 'static, T, F: Future<Output = T>>(
-    key: &'static tokio::task::LocalKey<V>,
-    value: Option<V>,
-    future: F,
-) -> futures::future::Either<impl Future<Output = T>, F> {
-    match value {
-        Some(value) => futures::future::Either::Left(key.scope(value, future)),
-        None => futures::future::Either::Right(future),
-    }
-}
-
-fn maybe_scope_io_owner<T, F: Future<Output = T>>(
-    owner: Option<IoOwner>,
-    future: F,
-) -> futures::future::Either<impl Future<Output = T>, F> {
-    match owner {
-        Some(owner) => futures::future::Either::Left(with_io_owner(owner, future)),
-        None => futures::future::Either::Right(future),
-    }
-}
-
-fn maybe_scope_read_io_id<T, F: Future<Output = T>>(
-    read_scope: Option<u64>,
-    future: F,
-) -> futures::future::Either<impl Future<Output = T>, F> {
-    match read_scope {
-        Some(read_scope) => {
-            futures::future::Either::Left(admission_trace::scope_read_io_id(read_scope, future))
-        }
-        None => futures::future::Either::Right(future),
-    }
-}
-
-fn maybe_scope_checkpoint_build<T, F: Future<Output = T>>(
-    checkpoint_build: Option<(IndexId, u64)>,
-    future: F,
-) -> futures::future::Either<impl Future<Output = T>, F> {
-    match checkpoint_build {
-        Some((index, scope)) => futures::future::Either::Left(
-            CHECKPOINT_BUILD_SCOPE.scope(scope, CHECKPOINT_BUILD_INDEX.scope(index, future)),
-        ),
-        None => futures::future::Either::Right(future),
-    }
-}
-
 impl IoContext {
+    fn is_empty(&self) -> bool {
+        self.owner.is_none()
+            && self.read_scope.is_none()
+            && self.snapshot_pending_wait.is_none()
+            && self.checkpoint_build.is_none()
+            && self.wal_retirement.is_none()
+            && self.retirement_visit_id.is_none()
+            && !self.fenced_retirement_release
+    }
+
+    fn merged_over(self, base: IoContext) -> IoContext {
+        IoContext {
+            owner: self.owner.or(base.owner),
+            read_scope: self.read_scope.or(base.read_scope),
+            snapshot_pending_wait: self.snapshot_pending_wait.or(base.snapshot_pending_wait),
+            checkpoint_build: self.checkpoint_build.or(base.checkpoint_build),
+            wal_retirement: self.wal_retirement.or(base.wal_retirement),
+            retirement_visit_id: self.retirement_visit_id.or(base.retirement_visit_id),
+            fenced_retirement_release: self.fenced_retirement_release
+                || base.fenced_retirement_release,
+        }
+    }
+
     /// Captures the active storage I/O task-local context from the current task.
     pub fn capture() -> Self {
-        Self {
-            owner: admission_trace::current_io_owner(),
-            read_scope: admission_trace::current_read_io_scope(),
-            snapshot_pending_wait: SNAPSHOT_PENDING_WAIT.try_with(|wait| *wait).ok(),
-            checkpoint_build: CHECKPOINT_BUILD_INDEX
-                .try_with(|id| id.clone())
-                .ok()
-                .zip(CHECKPOINT_BUILD_SCOPE.try_with(|scope| *scope).ok()),
-            wal_retirement: WAL_RETIREMENT.try_with(|pair| pair.clone()).ok(),
-            retirement_visit_id: RETIREMENT_VISIT_ID.try_with(|id| *id).ok(),
-            fenced_retirement_release: fenced_retirement_release(),
-        }
+        IO_CONTEXT.try_with(Clone::clone).unwrap_or_default()
     }
 
     /// Executes `future` with all populated fields of this [`IoContext`] explicitly scoped.
     ///
-    /// Kept `async fn` so Tokio `LocalKey` scopes are entered lazily on the first poll rather than
-    /// eagerly upon construction, matching ambient destructor behavior when cancelled before poll.
+    /// Uses a single consolidated `IO_CONTEXT` task-local inside an `async fn` so entering is
+    /// lazy on first poll and wrapping large futures adds only one task-local frame rather than
+    /// seven nested `Either` layers.
     pub async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
-        let future = maybe_scope_io_owner(self.owner, future);
-        let future = maybe_scope_read_io_id(self.read_scope, future);
-        let future = maybe_scope_local(&SNAPSHOT_PENDING_WAIT, self.snapshot_pending_wait, future);
-        let future = maybe_scope_checkpoint_build(self.checkpoint_build, future);
-        let future = maybe_scope_local(&WAL_RETIREMENT, self.wal_retirement, future);
-        let future = maybe_scope_local(&RETIREMENT_VISIT_ID, self.retirement_visit_id, future);
-        maybe_scope_local(
-            &FENCED_RETIREMENT_RELEASE,
-            self.fenced_retirement_release.then_some(()),
-            future,
-        )
-        .await
+        if self.is_empty() {
+            return future.await;
+        }
+        let merged = self.merged_over(Self::capture());
+        IO_CONTEXT.scope(merged, future).await
     }
 }
 

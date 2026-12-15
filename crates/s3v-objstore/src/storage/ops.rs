@@ -1,11 +1,11 @@
 use super::{
-    BlobStore, CHECKPOINT_BUILD_INDEX, ENVELOPE_HEADER_BYTES, Error, IoOwner, MAX_OBJECT_BYTES,
+    BlobStore, ENVELOPE_HEADER_BYTES, Error, IO_CONTEXT, IoOwner, MAX_OBJECT_BYTES,
     ORPHAN_GRACE_MS, ObjectCipher, ObjectStoreBlob, OrphanKind, PreparedBlob, Result,
-    SNAPSHOT_PENDING_WAIT, VerifiedOrphanProof, WAL_RETIREMENT,
+    VerifiedOrphanProof,
     admission_trace::Tracked,
     budget::{PendingLane, PendingPermit, current_pending_lane, try_lane_pending},
-    checked_path, checksum, ciphertext_cache, current_io_owner, decode_envelope, deletion_path,
-    dependency, encode_envelope, encryption_context,
+    checked_path, checksum, ciphertext_cache, current_io_owner, current_snapshot_pending_wait,
+    decode_envelope, deletion_path, dependency, encode_envelope, encryption_context,
     hedge::{HedgeOutcome, SLOWDOWN_COOLDOWN, is_slowdown_error},
     validate_orphan_key,
 };
@@ -1021,21 +1021,21 @@ impl ObjectStoreBlob {
         if self.checkpoint_waiter.is_none() && !self.admission_trace.is_enabled() {
             return None;
         }
-        if !write
-            && let Ok(Some(operation)) = WAL_RETIREMENT.try_with(|(id, _)| {
-                let prefix = format!("v1/tenants/{}/indexes/{}/", id.tenant, id.index);
-                let (family, _) = key.strip_prefix(&prefix)?.split_once('/')?;
-                match family {
-                    "slot-roots" => Some("retirement_root_get"),
-                    "slot-cuts" => Some("retirement_cut_get"),
-                    _ => None,
+        IO_CONTEXT
+            .try_with(|ctx| {
+                if !write
+                    && let Some((id, _)) = &ctx.wal_retirement
+                    && let Some(rel) =
+                        key.strip_prefix(&format!("v1/tenants/{}/indexes/{}/", id.tenant, id.index))
+                    && let Some((family, _)) = rel.split_once('/')
+                {
+                    match family {
+                        "slot-roots" => return Some("retirement_root_get"),
+                        "slot-cuts" => return Some("retirement_cut_get"),
+                        _ => {}
+                    }
                 }
-            })
-        {
-            return Some(operation);
-        }
-        CHECKPOINT_BUILD_INDEX
-            .try_with(|id| {
+                let (id, _) = ctx.checkpoint_build.as_ref()?;
                 if !write && s3v_format::layout::slot_ordinal(id, key).is_ok() {
                     Some("wal_get")
                 } else if key.starts_with(&format!(
@@ -1065,8 +1065,10 @@ impl ObjectStoreBlob {
             self.admission_trace
                 .checkpoint_pressure(operation, outcome, || self.used_io())
         };
-        let bounded = WAL_RETIREMENT
-            .try_with(|(_, bounded)| *bounded)
+        let bounded = IO_CONTEXT
+            .try_with(|ctx| ctx.wal_retirement.as_ref().map(|(_, bounded)| *bounded))
+            .ok()
+            .flatten()
             .unwrap_or(true);
         let Some(slot) = self.checkpoint_waiter.as_ref().filter(|_| bounded) else {
             observe("refused_immediately");
@@ -1207,9 +1209,7 @@ impl ObjectStoreBlob {
         deadline: tokio::time::Instant,
         key: &str,
     ) -> Result<Tracked<PendingPermit>> {
-        let query_wait_until = SNAPSHOT_PENDING_WAIT
-            .try_with(|w| *w)
-            .ok()
+        let query_wait_until = current_snapshot_pending_wait()
             .filter(|w| !w.is_zero())
             .map(|w| deadline.min(tokio::time::Instant::now() + w));
         let lane = self
@@ -1272,7 +1272,7 @@ impl ObjectStoreBlob {
         key: &str,
     ) -> Result<Tracked<PendingPermit>> {
         let capacity = || self.pending_capacity_error();
-        let query_wait = SNAPSHOT_PENDING_WAIT.try_with(|w| *w).ok();
+        let query_wait = current_snapshot_pending_wait();
         let query_wait_until = query_wait
             .filter(|w| !w.is_zero())
             .map(|w| deadline.min(tokio::time::Instant::now() + w));
@@ -1282,8 +1282,12 @@ impl ObjectStoreBlob {
             })
             .await?;
         if let Some(reserved) = &self.checkpoint_pending
-            && CHECKPOINT_BUILD_INDEX
-                .try_with(|id| s3v_format::layout::slot_ordinal(id, key).is_ok())
+            && IO_CONTEXT
+                .try_with(|ctx| {
+                    ctx.checkpoint_build
+                        .as_ref()
+                        .is_some_and(|(id, _)| s3v_format::layout::slot_ordinal(id, key).is_ok())
+                })
                 .unwrap_or(false)
             && let Ok(permit) = reserved.permit.clone().try_acquire_owned()
         {
