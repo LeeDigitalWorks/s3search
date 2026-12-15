@@ -50,7 +50,10 @@ impl DirectoryKeys {
         Self::with_continuity_budgets(root, KeyContinuityBudgets::default())
     }
 
-    fn with_continuity_budgets(root: &Path, budgets: KeyContinuityBudgets) -> Result<Self> {
+    pub(crate) fn with_continuity_budgets(
+        root: &Path,
+        budgets: KeyContinuityBudgets,
+    ) -> Result<Self> {
         Ok(Self {
             root: ProjectedSecretRoot::open(root)?,
             cached: Mutex::new(BTreeMap::new()),
@@ -75,31 +78,42 @@ impl DirectoryKeys {
         cached: &mut BTreeMap<String, CachedProfile>,
         stale: &mut BTreeMap<String, [u8; 32]>,
         now: Instant,
-    ) {
+    ) -> Vec<String> {
         let expired: Vec<String> = cached
             .iter()
             .filter(|(_, profile)| profile.expires <= now)
             .map(|(tenant, _)| tenant.clone())
             .collect();
+        let mut evicted_stale = Vec::new();
         for tenant in expired {
             if let Some(profile) = cached.remove(&tenant) {
                 while stale.len() >= MAX_STALE_FINGERPRINTS {
-                    let _ = stale.pop_first();
+                    if let Some((evicted_tenant, _)) = stale.pop_first() {
+                        evicted_stale.push(evicted_tenant);
+                    }
                 }
                 stale.insert(tenant, profile.fingerprint);
             }
         }
+        evicted_stale
     }
 
     fn cached(&self, tenant: &str) -> Result<Option<Arc<dyn KeyManager>>> {
         let now = Instant::now();
-        let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
-        let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
-        Self::retain_active_profiles(&mut cached, &mut stale, now);
-        Ok(cached.get_mut(tenant).map(|profile| {
-            profile.last_used = now;
-            profile.keys.clone()
-        }))
+        let (result, evicted_stale) = {
+            let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
+            let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
+            let evicted_stale = Self::retain_active_profiles(&mut cached, &mut stale, now);
+            let result = cached.get_mut(tenant).map(|profile| {
+                profile.last_used = now;
+                profile.keys.clone()
+            });
+            (result, evicted_stale)
+        };
+        for victim in evicted_stale {
+            self.notify_tenant_change(&victim);
+        }
+        Ok(result)
     }
 
     fn take_stale_fingerprint(&self, tenant: &str) -> Option<[u8; 32]> {
@@ -166,17 +180,21 @@ impl DirectoryKeys {
         let expires = loaded_at + PROFILE_TTL;
         let now = Instant::now();
         let mut evicted = Vec::new();
+        let evicted_stale;
         let prev_fingerprint;
         {
             let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
             let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
             let mut continuity = self.continuity.lock().map_err(|_| cache_failed())?;
-            Self::retain_active_profiles(&mut cached, &mut stale, now);
+            evicted_stale = Self::retain_active_profiles(&mut cached, &mut stale, now);
             if let Err(err) = continuity.apply_tenant(tenant, snapshot) {
                 let expired_evict = stale.remove(tenant).is_some();
                 drop(continuity);
                 drop(stale);
                 drop(cached);
+                for victim in evicted_stale {
+                    self.notify_tenant_change(&victim);
+                }
                 if expired_evict {
                     self.notify_tenant_change(tenant);
                 }
@@ -211,6 +229,9 @@ impl DirectoryKeys {
                     fingerprint,
                 },
             );
+        }
+        for victim in evicted_stale {
+            self.notify_tenant_change(&victim);
         }
         if prev_fingerprint.is_some_and(|prev| prev != fingerprint) {
             self.notify_tenant_change(tenant);
@@ -1082,7 +1103,7 @@ mod tests {
         mgr_tenants.manager("tenant-b").await.unwrap();
         assert!(matches!(
             mgr_tenants.manager("tenant-c").await,
-            Err(Error::Invalid(_))
+            Err(Error::Capacity(_))
         ));
 
         // Prior continuity for tenant-a remains intact after TTL expiry.
@@ -1162,7 +1183,7 @@ mod tests {
         );
         assert!(matches!(
             mgr_keys.manager("tenant-a").await,
-            Err(Error::Invalid(_))
+            Err(Error::Capacity(_))
         ));
         // Preserved continuity still blocks mutating retired v1.
         write(
@@ -1218,7 +1239,7 @@ mod tests {
         );
         assert!(matches!(
             mgr_bytes.manager("tenant-b").await,
-            Err(Error::Invalid(_))
+            Err(Error::Capacity(_))
         ));
         tokio::time::advance(PROFILE_TTL).await;
         write(
@@ -1246,5 +1267,87 @@ mod tests {
             ),
         );
         mgr_bytes.manager("tenant-a").await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_notifies_eviction_hook_when_stale_fingerprint_is_churn_evicted() {
+        use crate::crypto::HybridMlKemKeyManager;
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_v1 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&events);
+        concrete.set_eviction_hook(Arc::new(move |tenant| {
+            recorded.lock().unwrap().push(tenant.to_owned());
+        }));
+
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+        concrete.manager("tenant-a").await.unwrap();
+        assert!(events.lock().unwrap().is_empty());
+
+        // Advance past PROFILE_TTL without capacity-evicting tenant-a first.
+        tokio::time::advance(PROFILE_TTL).await;
+
+        // Load and expire 130 lexicographically later tenants (tenant-b000 .. tenant-b129)
+        // one per TTL window so tenant-a moves into stale_fingerprints and is then popped
+        // from stale_fingerprints without ever being capacity-evicted from `cached`.
+        for n in 0..(MAX_STALE_FINGERPRINTS + 2) {
+            let tenant = format!("tenant-b{n:03}");
+            write(
+                root.path(),
+                &tenant,
+                serialize_single_tenant(
+                    "self_managed",
+                    &tenant,
+                    "v1",
+                    vec![classical_version("v1", 0x22)],
+                ),
+            );
+            concrete.manager(&tenant).await.unwrap();
+            if n == 0 {
+                // Moving tenant-a into stale_fingerprints does not notify immediately.
+                assert!(events.lock().unwrap().is_empty());
+            }
+            tokio::time::advance(PROFILE_TTL).await;
+        }
+        assert!(!concrete.cached.lock().unwrap().contains_key("tenant-a"));
+        assert!(
+            !concrete
+                .stale_fingerprints
+                .lock()
+                .unwrap()
+                .contains_key("tenant-a")
+        );
+
+        // Replace tenant-a with an invalid classical -> hybrid mutation of v1.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![hybrid_version("v1", 0x11, &sk_v1)],
+            ),
+        );
+        assert!(matches!(
+            concrete.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(
+            events.lock().unwrap().iter().any(|t| t == "tenant-a"),
+            "expected eviction hook notification for tenant-a, got {:?}",
+            *events.lock().unwrap()
+        );
     }
 }

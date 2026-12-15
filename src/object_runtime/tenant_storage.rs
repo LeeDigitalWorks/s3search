@@ -707,7 +707,10 @@ impl TenantContextFactory for ContextFactory {
         self.keys
             .manager(&a.tenant)
             .await
-            .map_err(|_| LookupError::Unavailable)?;
+            .map_err(|err| match err {
+                Error::Capacity(_) => LookupError::Capacity,
+                _ => LookupError::Unavailable,
+            })?;
         self.storage.load(a).await?;
         Ok(Some(Arc::new(TenantContext::new(
             a.tenant.clone(),
@@ -1670,5 +1673,114 @@ mod tests {
             }
         }
         assert_eq!(non_empty, 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn context_factory_maps_continuity_budget_exhaustion_to_lookup_capacity_and_preserves_prior_state()
+     {
+        use crate::{
+            api::{Api, ApiConfig},
+            catalog::MemoryCatalog,
+            config::keys::{DirectoryKeys, KeyContinuityBudgets},
+            crypto::TenantKeyProvider,
+            engine::Engine,
+            metadata::memory::MemoryMetadata,
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let write_profile = |tenant: &str, key_id: &str, fill: u8| {
+            let tmp = root.path().join(format!("{tenant}.tmp"));
+            let hex_key: String = std::iter::repeat_n(format!("{fill:02x}"), 32).collect();
+            let payload = serde_json::json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": tenant,
+                    "current_key_id": key_id,
+                    "keys": [{
+                        "key_id": key_id,
+                        "key_hex": hex_key,
+                    }],
+                }],
+            })
+            .to_string();
+            std::fs::write(&tmp, payload.as_bytes()).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, root.path().join(format!("{tenant}.json"))).unwrap();
+        };
+
+        write_profile("tenant-a", "v1", 0x11);
+        write_profile("tenant-b", "v1", 0x22);
+
+        let keys: Arc<dyn TenantKeyProvider> = Arc::new(
+            DirectoryKeys::with_continuity_budgets(
+                root.path(),
+                KeyContinuityBudgets {
+                    max_tenants: 1,
+                    max_keys_per_tenant: 64,
+                    max_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap(),
+        );
+
+        let control = Arc::new(InMemory::new());
+        let opener = Arc::new(StaticCredentialsOpener::from_fn(|_bucket| {
+            Ok(ObjectStoreBlob::new(Arc::new(InMemory::new())))
+        }));
+        let storage = Arc::new(router(control).with_bucket_opener(opener));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metadata = Arc::new(MemoryMetadata::new());
+        let engine = Arc::new(Engine::new(metadata.clone(), blobs));
+        let catalog = Arc::new(MemoryCatalog::new(metadata));
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let factory = ContextFactory {
+            keys: keys.clone(),
+            storage,
+            api,
+        };
+
+        let ctx_a = factory
+            .serving_context(&assignment("tenant-a", "bucket-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx_a.tenant(), "tenant-a");
+
+        // Second tenant exhausts max_tenants=1 and must return LookupError::Capacity,
+        // not LookupError::Unavailable.
+        let err = match factory
+            .serving_context(&assignment("tenant-b", "bucket-b"))
+            .await
+        {
+            Ok(_) => {
+                panic!("expected continuity budget exhaustion to return LookupError::Capacity")
+            }
+            Err(err) => err,
+        };
+        assert_eq!(err, LookupError::Capacity);
+
+        // Prior continuity state for tenant-a remains intact.
+        let ctx_a_again = factory
+            .serving_context(&assignment("tenant-a", "bucket-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx_a_again.tenant(), "tenant-a");
     }
 }

@@ -108,6 +108,9 @@ impl Drop for Version {
 }
 const MAX_CONTINUITY_TENANTS: usize = 4_096;
 const MAX_CONTINUITY_KEYS_PER_TENANT: usize = 64;
+/// Logical payload byte cap for `KeyContinuityRegistry`, accounting for
+/// `tenant.len() + active_key_id.len() + sum(key_id.len() + size_of::<RecordedKeyVersion>())`
+/// across retained tenants and excluding heap or `BTreeMap` allocator overhead.
 const MAX_CONTINUITY_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
 const KEY_CONTINUITY_FINGERPRINT_DOMAIN: &[u8] = b"s3search-key-continuity-v1";
 
@@ -141,10 +144,10 @@ struct TenantContinuityState {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct KeyContinuityBudgets {
-    max_tenants: usize,
-    max_keys_per_tenant: usize,
-    max_bytes: usize,
+pub(crate) struct KeyContinuityBudgets {
+    pub(crate) max_tenants: usize,
+    pub(crate) max_keys_per_tenant: usize,
+    pub(crate) max_bytes: usize,
 }
 
 impl Default for KeyContinuityBudgets {
@@ -274,20 +277,21 @@ impl KeyContinuityRegistry {
     ) -> Result<()> {
         let mut staged: BTreeMap<String, TenantContinuityState> = BTreeMap::new();
         let mut staged_tenant_count = self.tenants.len();
-        let mut staged_total_bytes = self.total_bytes;
+        let mut sum_added: u128 = 0;
+        let mut sum_removed: u128 = 0;
 
         for (tenant, next) in snapshots {
             let prev = staged.get(tenant).or_else(|| self.tenants.get(tenant));
             let old_bytes = prev
                 .map(|state| tenant_continuity_bytes(tenant, state))
-                .unwrap_or(0);
+                .unwrap_or(0) as u128;
 
             let candidate = if let Some(prev) = prev {
                 validate_tenant_continuity(tenant, prev, next)?;
                 let mut merged_keys = prev.keys.clone();
                 merged_keys.extend(next.keys.iter().map(|(id, rec)| (id.clone(), *rec)));
                 if merged_keys.len() > self.budgets.max_keys_per_tenant {
-                    return Err(Error::Invalid(format!(
+                    return Err(Error::Capacity(format!(
                         "key continuity registry exceeded maximum keys for tenant '{tenant}'"
                     )));
                 }
@@ -304,12 +308,12 @@ impl KeyContinuityRegistry {
                 }
             } else {
                 if staged_tenant_count >= self.budgets.max_tenants {
-                    return Err(Error::Invalid(
+                    return Err(Error::Capacity(
                         "key continuity registry tenant budget exceeded".into(),
                     ));
                 }
                 if next.keys.len() > self.budgets.max_keys_per_tenant {
-                    return Err(Error::Invalid(format!(
+                    return Err(Error::Capacity(format!(
                         "key continuity registry exceeded maximum keys for tenant '{tenant}'"
                     )));
                 }
@@ -327,25 +331,34 @@ impl KeyContinuityRegistry {
                 }
             };
 
-            let new_bytes = tenant_continuity_bytes(tenant, &candidate);
-            staged_total_bytes = staged_total_bytes
-                .saturating_sub(old_bytes)
-                .checked_add(new_bytes)
-                .ok_or_else(|| {
-                    Error::Invalid("key continuity registry byte budget exceeded".into())
-                })?;
-            if staged_total_bytes > self.budgets.max_bytes {
-                return Err(Error::Invalid(
-                    "key continuity registry byte budget exceeded".into(),
-                ));
-            }
+            let new_bytes = tenant_continuity_bytes(tenant, &candidate) as u128;
+            sum_removed = sum_removed.checked_add(old_bytes).ok_or_else(|| {
+                Error::Capacity("key continuity registry byte budget exceeded".into())
+            })?;
+            sum_added = sum_added.checked_add(new_bytes).ok_or_else(|| {
+                Error::Capacity("key continuity registry byte budget exceeded".into())
+            })?;
             staged.insert(tenant.clone(), candidate);
         }
+
+        let final_total_u128 = (self.total_bytes as u128)
+            .checked_add(sum_added)
+            .and_then(|total| total.checked_sub(sum_removed))
+            .ok_or_else(|| {
+                Error::Capacity("key continuity registry byte budget exceeded".into())
+            })?;
+        if final_total_u128 > self.budgets.max_bytes as u128 {
+            return Err(Error::Capacity(
+                "key continuity registry byte budget exceeded".into(),
+            ));
+        }
+        let final_total = usize::try_from(final_total_u128)
+            .map_err(|_| Error::Capacity("key continuity registry byte budget exceeded".into()))?;
 
         for (tenant, state) in staged {
             self.tenants.insert(tenant, state);
         }
-        self.total_bytes = staged_total_bytes;
+        self.total_bytes = final_total;
         Ok(())
     }
 }
@@ -1947,7 +1960,7 @@ mod tests {
         });
         assert!(matches!(
             profile.reload_from_json(&three_tenants).await,
-            Err(Error::Invalid(_))
+            Err(Error::Capacity(_))
         ));
         assert_eq!(profile.keys().unwrap_epoch(), 0);
         assert_eq!(
@@ -2008,7 +2021,7 @@ mod tests {
         });
         assert!(matches!(
             multi_tenant_profile.reload_from_json(&batch_overflow).await,
-            Err(Error::Invalid(_))
+            Err(Error::Capacity(_))
         ));
         assert_eq!(multi_tenant_profile.keys().unwrap_epoch(), 0);
         assert_eq!(
@@ -2074,7 +2087,7 @@ mod tests {
         );
         assert!(matches!(
             byte_bounded.reload_from_json(&rotate_v2).await,
-            Err(Error::Invalid(_))
+            Err(Error::Capacity(_))
         ));
         assert_eq!(byte_bounded.keys().unwrap_epoch(), 0);
         assert_eq!(
@@ -2097,5 +2110,240 @@ mod tests {
             byte_bounded.reload_from_json(&mutated_v1).await,
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn continuity_byte_budget_allows_offsetting_swaps_in_both_orders_and_fails_one_byte_over()
+    {
+        let ctx_a = context("tenant-a");
+        let ctx_b = context("tenant-b");
+
+        let exact_swap_bytes = ("tenant-a".len()
+            + "x".len()
+            + ("x".len() + std::mem::size_of::<RecordedKeyVersion>())
+            + ("long".len() + std::mem::size_of::<RecordedKeyVersion>()))
+            + ("tenant-b".len()
+                + "long".len()
+                + ("x".len() + std::mem::size_of::<RecordedKeyVersion>())
+                + ("long".len() + std::mem::size_of::<RecordedKeyVersion>()));
+        assert_eq!(exact_swap_bytes, 163);
+
+        let a_x_b_long = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "x",
+                    keys: vec![
+                        classical_version("x", 0x10),
+                        classical_version("long", 0x11),
+                    ],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "long",
+                    keys: vec![
+                        classical_version("x", 0x20),
+                        classical_version("long", 0x21),
+                    ],
+                },
+            ],
+        });
+        let a_long_b_x = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "long",
+                    keys: vec![
+                        classical_version("x", 0x10),
+                        classical_version("long", 0x11),
+                    ],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "x",
+                    keys: vec![
+                        classical_version("x", 0x20),
+                        classical_version("long", 0x21),
+                    ],
+                },
+            ],
+        });
+
+        let profile = KeyProfile::from_json_with_continuity_budgets(
+            &a_x_b_long,
+            KeyContinuityBudgets {
+                max_tenants: 16,
+                max_keys_per_tenant: 64,
+                max_bytes: exact_swap_bytes,
+            },
+        )
+        .await
+        .unwrap();
+        let ct_a0 = profile.codec.encrypt(&ctx_a, b"a0").await.unwrap();
+        let ct_b0 = profile.codec.encrypt(&ctx_b, b"b0").await.unwrap();
+
+        // Order 1: tenant-a expands ("x" -> "long") before tenant-b shrinks ("long" -> "x").
+        profile.reload_from_json(&a_long_b_x).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 1);
+        assert_eq!(
+            profile
+                .codec
+                .decrypt(&ctx_a, &ct_a0)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"a0"
+        );
+        assert_eq!(
+            profile
+                .codec
+                .decrypt(&ctx_b, &ct_b0)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"b0"
+        );
+
+        // Order 2: tenant-a shrinks ("long" -> "x") before tenant-b expands ("x" -> "long").
+        profile.reload_from_json(&a_x_b_long).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 2);
+
+        // Exceeding exact limit by 1 byte fails closed with Error::Capacity and leaves epoch & state intact.
+        let one_byte_budget = ("tenant-a".len()
+            + "x".len()
+            + ("x".len() + std::mem::size_of::<RecordedKeyVersion>())
+            + ("long".len() + std::mem::size_of::<RecordedKeyVersion>())
+            + ("long2".len() + std::mem::size_of::<RecordedKeyVersion>()))
+            + ("tenant-b".len()
+                + "long".len()
+                + ("x".len() + std::mem::size_of::<RecordedKeyVersion>())
+                + ("long".len() + std::mem::size_of::<RecordedKeyVersion>()));
+        let bounded = KeyProfile::from_json_with_continuity_budgets(
+            &serialize_profile(&TestProfile {
+                provider: "self_managed",
+                format_version: 1,
+                allow_development_keys: None,
+                tenants: vec![
+                    TestTenant {
+                        tenant: "tenant-a",
+                        current_key_id: "x",
+                        keys: vec![
+                            classical_version("x", 0x10),
+                            classical_version("long", 0x11),
+                            classical_version("long2", 0x12),
+                        ],
+                    },
+                    TestTenant {
+                        tenant: "tenant-b",
+                        current_key_id: "long",
+                        keys: vec![
+                            classical_version("x", 0x20),
+                            classical_version("long", 0x21),
+                        ],
+                    },
+                ],
+            }),
+            KeyContinuityBudgets {
+                max_tenants: 16,
+                max_keys_per_tenant: 64,
+                max_bytes: one_byte_budget,
+            },
+        )
+        .await
+        .unwrap();
+        let ct_before = bounded.codec.encrypt(&ctx_a, b"before-over").await.unwrap();
+        let ct_b_before = bounded
+            .codec
+            .encrypt(&ctx_b, b"b-before-over")
+            .await
+            .unwrap();
+
+        // Both swap directions succeed at the exact budget.
+        let bounded_swapped = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "long",
+                    keys: vec![
+                        classical_version("x", 0x10),
+                        classical_version("long", 0x11),
+                        classical_version("long2", 0x12),
+                    ],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "x",
+                    keys: vec![
+                        classical_version("x", 0x20),
+                        classical_version("long", 0x21),
+                    ],
+                },
+            ],
+        });
+        bounded.reload_from_json(&bounded_swapped).await.unwrap();
+        assert_eq!(bounded.keys().unwrap_epoch(), 1);
+
+        // Setting tenant-a to "long2" (5 bytes) while tenant-b is "long" (4 bytes)
+        // exceeds `one_byte_budget` by exactly 1 byte and must fail closed.
+        let over_by_one = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "long2",
+                    keys: vec![
+                        classical_version("x", 0x10),
+                        classical_version("long", 0x11),
+                        classical_version("long2", 0x12),
+                    ],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "long",
+                    keys: vec![
+                        classical_version("x", 0x20),
+                        classical_version("long", 0x21),
+                    ],
+                },
+            ],
+        });
+        assert!(matches!(
+            bounded.reload_from_json(&over_by_one).await,
+            Err(Error::Capacity(_))
+        ));
+        assert_eq!(bounded.keys().unwrap_epoch(), 1);
+        assert_eq!(
+            bounded
+                .codec
+                .decrypt(&ctx_a, &ct_before)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"before-over"
+        );
+        assert_eq!(
+            bounded
+                .codec
+                .decrypt(&ctx_b, &ct_b_before)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"b-before-over"
+        );
+        let ct_active = bounded.codec.encrypt(&ctx_a, b"still-long").await.unwrap();
+        assert_eq!(inspect_envelope(&ct_active).unwrap().key_id, "long");
+        let ct_b_active = bounded.codec.encrypt(&ctx_b, b"still-x").await.unwrap();
+        assert_eq!(inspect_envelope(&ct_b_active).unwrap().key_id, "x");
     }
 }

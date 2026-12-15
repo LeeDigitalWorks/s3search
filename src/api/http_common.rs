@@ -359,6 +359,15 @@ pub(in crate::api) fn cold_overload(request_id: &str) -> Response<Body> {
     )
 }
 
+pub(in crate::api) fn resolver_capacity_exhausted(request_id: &str) -> Response<Body> {
+    failure_with_id(
+        429,
+        "TooManyRequestsException",
+        "tenant continuity capacity exhausted",
+        request_id,
+    )
+}
+
 pub(in crate::api) fn resolver_unavailable(
     operation: &str,
     stage: &'static str,
@@ -606,6 +615,7 @@ pub(in crate::api) async fn resolve_credential(
         LocalLookup::NeedsDirectory => resolver.credential(access_key).await.map_err(|err| {
             Box::new(match err {
                 LookupError::Denied(status) => lookup_denied_response(status, request_id),
+                LookupError::Capacity => resolver_capacity_exhausted(request_id),
                 LookupError::Busy | LookupError::Unavailable => {
                     resolver_unavailable(operation, "resolve_credential", request_id)
                 }
@@ -639,6 +649,7 @@ pub(in crate::api) async fn resolve_serving_context(
         Err(LookupError::Denied(status)) => {
             Err(Box::new(lookup_denied_response(status, request_id)))
         }
+        Err(LookupError::Capacity) => Err(Box::new(resolver_capacity_exhausted(request_id))),
         Err(LookupError::Busy | LookupError::Unavailable) => Err(Box::new(resolver_unavailable(
             operation,
             "resolve_tenant",
@@ -1060,6 +1071,235 @@ mod tests {
                 "ServiceUnavailableException"
             );
         }
+
+        let cap_resolver = StatusResolver {
+            credential_err: Some(LookupError::Capacity),
+            context_err: Some(LookupError::Capacity),
+        };
+        let mut cold = admission.cold();
+        let Err(cred_cap) =
+            resolve_credential(&cap_resolver, &mut cold, "ak-1", "Op", "req-cap-1").await
+        else {
+            panic!("expected 429 credential error");
+        };
+        assert_eq!(cred_cap.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            cred_cap.headers().get("x-amzn-errortype").unwrap(),
+            "TooManyRequestsException"
+        );
+        assert_eq!(
+            read_body_json(*cred_cap).await["message"],
+            "tenant continuity capacity exhausted"
+        );
+
+        let Err(ctx_cap) =
+            resolve_serving_context(&cap_resolver, &mut cold, "tenant-a", "Op", "req-cap-2").await
+        else {
+            panic!("expected 429 serving context error");
+        };
+        assert_eq!(ctx_cap.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            ctx_cap.headers().get("x-amzn-errortype").unwrap(),
+            "TooManyRequestsException"
+        );
+        assert_eq!(
+            read_body_json(*ctx_cap).await["message"],
+            "tenant continuity capacity exhausted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn directory_continuity_capacity_exhaustion_returns_429_and_records_capacity_metric() {
+        use crate::{
+            api::directory::{
+                DirectorySource, MountedSigningSecrets, ProductionTenantResolver, TenantAssignment,
+                TenantContextFactory,
+            },
+            config::keys::{DirectoryKeys, KeyContinuityBudgets},
+            crypto::TenantKeyProvider,
+            metrics::Metrics,
+        };
+        use object_store::{ObjectStoreExt, memory::InMemory, path::Path as ObjectPath};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct DirectoryKeysFactory {
+            keys: Arc<DirectoryKeys>,
+            api: Arc<Api>,
+        }
+
+        #[async_trait]
+        impl TenantContextFactory for DirectoryKeysFactory {
+            async fn serving_context(
+                &self,
+                assignment: &TenantAssignment,
+            ) -> LookupResult<Option<Arc<TenantContext>>> {
+                self.keys
+                    .manager(&assignment.tenant)
+                    .await
+                    .map_err(|err| match err {
+                        Error::Capacity(_) => LookupError::Capacity,
+                        _ => LookupError::Unavailable,
+                    })?;
+                Ok(Some(Arc::new(TenantContext::new(
+                    assignment.tenant.clone(),
+                    self.api.clone(),
+                ))))
+            }
+        }
+
+        let keys_dir = tempfile::tempdir().unwrap();
+        let signing_dir = tempfile::tempdir().unwrap();
+        let write_profile = |tenant: &str, key_id: &str, fill: u8| {
+            let tmp = keys_dir.path().join(format!("{tenant}.tmp"));
+            let hex_key: String = std::iter::repeat_n(format!("{fill:02x}"), 32).collect();
+            let payload = serde_json::json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": tenant,
+                    "current_key_id": key_id,
+                    "keys": [{
+                        "key_id": key_id,
+                        "key_hex": hex_key,
+                    }],
+                }],
+            })
+            .to_string();
+            std::fs::write(&tmp, payload.as_bytes()).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, keys_dir.path().join(format!("{tenant}.json"))).unwrap();
+        };
+        write_profile("tenant-a", "v1", 0x11);
+        write_profile("tenant-b", "v1", 0x22);
+
+        let directory_store = Arc::new(InMemory::new());
+        for (tenant, bucket) in [("tenant-a", "bucket-a"), ("tenant-b", "bucket-b")] {
+            directory_store
+                .put(
+                    &ObjectPath::from(format!("dir/tenants/{tenant}.json")),
+                    serde_json::json!({
+                        "format_version": 1,
+                        "tenant": tenant,
+                        "bucket": bucket,
+                        "namespace": "serving",
+                        "revision": 1,
+                        "enabled": true,
+                    })
+                    .to_string()
+                    .into(),
+                )
+                .await
+                .unwrap();
+        }
+        let directory = Arc::new(DirectorySource::new(directory_store, "dir").unwrap());
+        let signing = MountedSigningSecrets::new(signing_dir.path().to_path_buf()).unwrap();
+        let keys = Arc::new(
+            DirectoryKeys::with_continuity_budgets(
+                keys_dir.path(),
+                KeyContinuityBudgets {
+                    max_tenants: 1,
+                    max_keys_per_tenant: 64,
+                    max_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap(),
+        );
+        let factory = Arc::new(DirectoryKeysFactory {
+            keys: Arc::clone(&keys),
+            api: dummy_api(),
+        });
+        let resolver = CachedTenantResolver::new(
+            Arc::new(ProductionTenantResolver::new(directory, signing, factory)),
+            2,
+            2,
+            1024 * 1024,
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let admission = HttpAdmission::new(HttpLimits::default());
+        let metrics = Metrics::default();
+
+        // Warm tenant-a: succeeds with 200 OK.
+        let ok_response = observe_traced_dispatch(&metrics, None, "req-ok", async {
+            let mut cold = admission.cold();
+            match resolve_serving_context(
+                &resolver,
+                &mut cold,
+                "tenant-a",
+                "QueryVectors",
+                "req-ok",
+            )
+            .await
+            {
+                Ok(ctx) => {
+                    assert_eq!(ctx.tenant(), "tenant-a");
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+                Err(resp) => *resp,
+            }
+        })
+        .await;
+        assert_eq!(ok_response.status(), StatusCode::OK);
+
+        // Request tenant-b: DirectoryKeys continuity budget (max_tenants=1) is exhausted.
+        // Must surface HTTP 429 TooManyRequestsException and increment outcome="capacity" (not 503).
+        let cap_response = observe_traced_dispatch(&metrics, None, "req-cap", async {
+            let mut cold = admission.cold();
+            match resolve_serving_context(
+                &resolver,
+                &mut cold,
+                "tenant-b",
+                "QueryVectors",
+                "req-cap",
+            )
+            .await
+            {
+                Ok(_) => panic!("expected continuity capacity exhaustion"),
+                Err(resp) => *resp,
+            }
+        })
+        .await;
+        assert_eq!(cap_response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            cap_response.headers().get("x-amzn-errortype").unwrap(),
+            "TooManyRequestsException"
+        );
+        assert_eq!(
+            read_body_json(cap_response).await["message"],
+            "tenant continuity capacity exhausted"
+        );
+
+        let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            rendered.contains("s3search_api_requests_total{outcome=\"capacity\"} 1\n"),
+            "missing capacity metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("s3search_api_requests_total{outcome=\"dependency\"} 0\n"),
+            "unexpected dependency (503) metric in:\n{rendered}"
+        );
+
+        // Continuity state for tenant-a remains intact after tenant-b rollback:
+        // mutating tenant-a's v1 key material fails closed after TTL expiry, while restoring
+        // original v1 succeeds.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        write_profile("tenant-a", "v1", 0x99);
+        assert!(matches!(
+            keys.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+        write_profile("tenant-a", "v1", 0x11);
+        assert!(
+            TenantKeyProvider::manager(keys.as_ref(), "tenant-a")
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

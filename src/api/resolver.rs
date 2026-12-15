@@ -17,6 +17,7 @@ use tokio::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookupError {
     Busy,
+    Capacity,
     Unavailable,
     Denied(crate::policy::TenantStatus),
 }
@@ -614,7 +615,7 @@ impl Inner {
                         evict.insert(tenant);
                     }
                 }
-                Err(LookupError::Busy | LookupError::Unavailable) => {
+                Err(LookupError::Busy | LookupError::Capacity | LookupError::Unavailable) => {
                     if let Some(tenant) = state.expired_tenants.remove(&key) {
                         evict.insert(tenant);
                     }
