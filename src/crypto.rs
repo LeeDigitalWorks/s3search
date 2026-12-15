@@ -112,11 +112,27 @@ pub trait KeyManager: Send + Sync {
     ) -> Result<SecretKey>;
 
     /// Envelope algorithm identifier stamped into new `S3SE` headers.
+    ///
+    /// Callers generating new envelopes must use [`Self::generate_data_key_for_envelope`]
+    /// rather than pairing this method with [`Self::generate_data_key`] separately. Any
+    /// [`KeyManager`] implementation whose active algorithm can change dynamically (e.g.,
+    /// hot reload, key rotation, or multi-tenant lookup) MUST override
+    /// [`Self::generate_data_key_for_envelope`] atomically under a consistent snapshot of
+    /// `(alg_id, data_key)` rather than relying on the default two-step trait
+    /// implementation.
     fn envelope_algorithm(&self) -> EnvelopeAlgorithm {
         EnvelopeAlgorithm::Aes256GcmV1
     }
 
     /// Generate a data key paired with the envelope algorithm that wrapped it.
+    ///
+    /// The default two-step trait implementation calls [`Self::generate_data_key`]
+    /// followed by [`Self::envelope_algorithm`], which is only safe when the active
+    /// algorithm is static for the lifetime of `self`. Any [`KeyManager`] implementation
+    /// whose active algorithm can change dynamically (e.g., hot reload, key rotation, or
+    /// multi-tenant lookup) MUST override this method atomically under a consistent
+    /// snapshot of `(alg_id, data_key)` rather than relying on the default two-step
+    /// trait implementation.
     async fn generate_data_key_for_envelope(
         &self,
         context: &KeyContext,
@@ -7182,5 +7198,242 @@ mod tests {
             hybrid.unwrap_data_key(&ctx, &valid_unknown_hybrid).await,
             Err(Error::Dependency(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn atomic_generate_data_key_for_envelope_prevents_algorithm_mismatch_across_reload() {
+        use std::sync::RwLock;
+        use tokio::sync::Barrier;
+
+        struct DynamicReloadableKeyManager {
+            inner: RwLock<Arc<dyn KeyManager>>,
+        }
+
+        impl DynamicReloadableKeyManager {
+            fn new(initial: Arc<dyn KeyManager>) -> Self {
+                Self {
+                    inner: RwLock::new(initial),
+                }
+            }
+
+            fn snapshot(&self) -> Arc<dyn KeyManager> {
+                self.inner
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            }
+
+            fn swap(&self, next: Arc<dyn KeyManager>) {
+                *self
+                    .inner
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+            }
+        }
+
+        #[async_trait]
+        impl KeyManager for DynamicReloadableKeyManager {
+            fn envelope_algorithm(&self) -> EnvelopeAlgorithm {
+                self.snapshot().envelope_algorithm()
+            }
+
+            async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+                self.snapshot().generate_data_key(context).await
+            }
+
+            async fn generate_data_key_for_envelope(
+                &self,
+                context: &KeyContext,
+            ) -> Result<(DataKey, EnvelopeAlgorithm)> {
+                self.snapshot()
+                    .generate_data_key_for_envelope(context)
+                    .await
+            }
+
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.snapshot().unwrap_data_key(context, wrapped).await
+            }
+
+            async fn unwrap_data_key_for_algorithm(
+                &self,
+                context: &KeyContext,
+                algorithm: EnvelopeAlgorithm,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.snapshot()
+                    .unwrap_data_key_for_algorithm(context, algorithm, wrapped)
+                    .await
+            }
+        }
+
+        struct GatedV1Manager {
+            inner: Arc<LocalKeyManager>,
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        #[async_trait]
+        impl KeyManager for GatedV1Manager {
+            fn envelope_algorithm(&self) -> EnvelopeAlgorithm {
+                self.inner.envelope_algorithm()
+            }
+
+            async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+                self.inner.generate_data_key(context).await
+            }
+
+            async fn generate_data_key_for_envelope(
+                &self,
+                context: &KeyContext,
+            ) -> Result<(DataKey, EnvelopeAlgorithm)> {
+                let pair = self.inner.generate_data_key_for_envelope(context).await?;
+                self.entered.wait().await;
+                self.release.wait().await;
+                Ok(pair)
+            }
+
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.inner.unwrap_data_key(context, wrapped).await
+            }
+
+            async fn unwrap_data_key_for_algorithm(
+                &self,
+                context: &KeyContext,
+                algorithm: EnvelopeAlgorithm,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.inner
+                    .unwrap_data_key_for_algorithm(context, algorithm, wrapped)
+                    .await
+            }
+        }
+
+        let ctx = range_test_context();
+        let v1_mgr = Arc::new(
+            LocalKeyManager::new("tenant".into(), "v1".into(), SecretKey::new([0x11; 32])).unwrap(),
+        );
+        let v2_mgr = Arc::new(
+            HybridMlKemKeyManager::generate(
+                "tenant".into(),
+                "v2".into(),
+                SecretKey::new([0x22; 32]),
+            )
+            .unwrap(),
+        );
+        v2_mgr
+            .register_legacy_aes256_gcm_key("v1".into(), SecretKey::new([0x11; 32]))
+            .await
+            .unwrap();
+
+        let dynamic = Arc::new(DynamicReloadableKeyManager::new(v1_mgr.clone()));
+
+        // 1. Two-step unsynchronized call (envelope_algorithm then generate_data_key)
+        // splits old alg_id=1 with new alg_id=2 wrapped key across a concurrent reload.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let writer_dyn = Arc::clone(&dynamic);
+        let writer_v2 = Arc::clone(&v2_mgr);
+        let writer_entered = Arc::clone(&entered);
+        let writer_release = Arc::clone(&release);
+        let writer = tokio::spawn(async move {
+            writer_entered.wait().await;
+            writer_dyn.swap(writer_v2);
+            writer_release.wait().await;
+        });
+
+        let old_alg = dynamic.envelope_algorithm();
+        assert_eq!(old_alg, EnvelopeAlgorithm::Aes256GcmV1);
+        entered.wait().await;
+        release.wait().await;
+        writer.await.unwrap();
+
+        let new_dk = dynamic.generate_data_key(&ctx).await.unwrap();
+        assert_eq!(new_dk.wrapped.key_id, "v2");
+        assert!(matches!(
+            dynamic
+                .unwrap_data_key_for_algorithm(&ctx, old_alg, &new_dk.wrapped)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 2. Reverse two-step unsynchronized call (the default trait impl order:
+        // generate_data_key then envelope_algorithm) splits old alg_id=1 key with new alg_id=2.
+        dynamic.swap(v1_mgr.clone());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let writer_dyn = Arc::clone(&dynamic);
+        let writer_v2 = Arc::clone(&v2_mgr);
+        let writer_entered = Arc::clone(&entered);
+        let writer_release = Arc::clone(&release);
+        let writer = tokio::spawn(async move {
+            writer_entered.wait().await;
+            writer_dyn.swap(writer_v2);
+            writer_release.wait().await;
+        });
+
+        let old_dk = dynamic.generate_data_key(&ctx).await.unwrap();
+        assert_eq!(old_dk.wrapped.key_id, "v1");
+        entered.wait().await;
+        release.wait().await;
+        writer.await.unwrap();
+
+        let new_alg = dynamic.envelope_algorithm();
+        assert_eq!(new_alg, EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1);
+        assert!(matches!(
+            dynamic
+                .unwrap_data_key_for_algorithm(&ctx, new_alg, &old_dk.wrapped)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 3. Atomic generate_data_key_for_envelope takes one snapshot, so even when a
+        // reload flips alg_id=1 -> 2 mid-call, (DataKey, EnvelopeAlgorithm) remain paired.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let gated_v1 = Arc::new(GatedV1Manager {
+            inner: v1_mgr,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        dynamic.swap(gated_v1);
+
+        let writer_dyn = Arc::clone(&dynamic);
+        let writer_v2 = Arc::clone(&v2_mgr);
+        let writer = tokio::spawn(async move {
+            entered.wait().await;
+            writer_dyn.swap(writer_v2);
+            release.wait().await;
+        });
+
+        let (in_flight_dk, in_flight_alg) =
+            dynamic.generate_data_key_for_envelope(&ctx).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(in_flight_alg, EnvelopeAlgorithm::Aes256GcmV1);
+        assert_eq!(in_flight_dk.wrapped.key_id, "v1");
+        let unwrapped_in_flight = dynamic
+            .unwrap_data_key_for_algorithm(&ctx, in_flight_alg, &in_flight_dk.wrapped)
+            .await
+            .unwrap();
+        assert_eq!(
+            unwrapped_in_flight.as_bytes(),
+            in_flight_dk.plaintext.as_bytes()
+        );
+
+        let (post_dk, post_alg) = dynamic.generate_data_key_for_envelope(&ctx).await.unwrap();
+        assert_eq!(post_alg, EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1);
+        assert_eq!(post_dk.wrapped.key_id, "v2");
+        let unwrapped_post = dynamic
+            .unwrap_data_key_for_algorithm(&ctx, post_alg, &post_dk.wrapped)
+            .await
+            .unwrap();
+        assert_eq!(unwrapped_post.as_bytes(), post_dk.plaintext.as_bytes());
     }
 }

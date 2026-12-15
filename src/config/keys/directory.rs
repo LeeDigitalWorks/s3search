@@ -130,15 +130,19 @@ impl DirectoryKeys {
         };
         let profile_bytes = bytes.len();
         let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
+        // Zeroization boundary: `bytes` is `Zeroizing<Vec<u8>>` and dropped immediately
+        // after `from_key_file`; `serde_json` transient buffers are scoped inside it.
         let mut scoped = match KeyProfile::from_key_file(&bytes, Some(tenant)).await {
             Ok(scoped) => scoped,
             Err(err) => {
+                drop(bytes);
                 if self.take_stale_fingerprint(tenant).is_some() {
                     self.notify_tenant_change(tenant);
                 }
                 return Err(err);
             }
         };
+        drop(bytes);
         let Some(manager) = scoped.tenants.remove(tenant) else {
             if self.take_stale_fingerprint(tenant).is_some() {
                 self.notify_tenant_change(tenant);
@@ -268,8 +272,11 @@ mod tests {
     use crate::model::IndexId;
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
+    use zeroize::Zeroizing;
 
-    fn profile(provider: &str, tenant: &str, current: &str) -> Vec<u8> {
+    fn profile(provider: &str, tenant: &str, current: &str) -> Zeroizing<Vec<u8>> {
+        let key1_hex = Zeroizing::new("12".repeat(32));
+        let key2_hex = Zeroizing::new("34".repeat(32));
         let mut profile = json!({
             "provider": provider,
             "format_version": 1,
@@ -277,20 +284,20 @@ mod tests {
                 "tenant": tenant,
                 "current_key_id": current,
                 "keys": [
-                    {"key_id": "key1", "key_hex": "12".repeat(32)},
-                    {"key_id": "key2", "key_hex": "34".repeat(32)},
+                    {"key_id": "key1", "key_hex": key1_hex.as_str()},
+                    {"key_id": "key2", "key_hex": key2_hex.as_str()},
                 ],
             }],
         });
         if provider == "development" {
             profile["allow_development_keys"] = json!(true);
         }
-        serde_json::to_vec(&profile).unwrap()
+        Zeroizing::new(serde_json::to_vec(&profile).unwrap())
     }
 
-    fn write(root: &Path, tenant: &str, bytes: Vec<u8>) {
+    fn write(root: &Path, tenant: &str, bytes: impl AsRef<[u8]>) {
         let temporary = root.join("new-profile");
-        fs::write(&temporary, bytes).unwrap();
+        fs::write(&temporary, bytes.as_ref()).unwrap();
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
         fs::rename(temporary, root.join(format!("{tenant}.json"))).unwrap();
     }
@@ -508,7 +515,6 @@ mod tests {
     async fn directory_keys_supports_mixed_classical_and_hybrid_tenants_and_rolling_upgrade() {
         use crate::crypto::{HybridMlKemKeyManager, inspect_envelope};
         use std::fmt::Write as _;
-        use zeroize::Zeroizing;
 
         fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
             let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
@@ -521,37 +527,44 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let sk_b = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
         let sk_a_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let hex_11 = Zeroizing::new("11".repeat(32));
+        let hex_22 = Zeroizing::new("22".repeat(32));
+        let hex_33 = Zeroizing::new("33".repeat(32));
 
-        let tenant_a_v1 = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [{
-                "tenant": "tenant-a",
-                "current_key_id": "v1",
-                "keys": [{
-                    "key_id": "v1",
-                    "key_hex": "11".repeat(32),
+        let tenant_a_v1 = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v1",
+                    "keys": [{
+                        "key_id": "v1",
+                        "key_hex": hex_11.as_str(),
+                    }],
                 }],
-            }],
-        }))
-        .unwrap();
-        let tenant_b_hybrid = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [{
-                "tenant": "tenant-b",
-                "current_key_id": "hb1",
-                "keys": [{
-                    "key_id": "hb1",
-                    "key_hex": "22".repeat(32),
-                    "ml_kem_1024_secret_key_hex": encode_hex(&sk_b).as_str(),
+            }))
+            .unwrap(),
+        );
+        let tenant_b_hybrid = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-b",
+                    "current_key_id": "hb1",
+                    "keys": [{
+                        "key_id": "hb1",
+                        "key_hex": hex_22.as_str(),
+                        "ml_kem_1024_secret_key_hex": encode_hex(&sk_b).as_str(),
+                    }],
                 }],
-            }],
-        }))
-        .unwrap();
+            }))
+            .unwrap(),
+        );
 
-        write(root.path(), "tenant-a", tenant_a_v1);
-        write(root.path(), "tenant-b", tenant_b_hybrid);
+        write(root.path(), "tenant-a", &tenant_a_v1);
+        write(root.path(), "tenant-b", &tenant_b_hybrid);
 
         let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
         let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -595,27 +608,29 @@ mod tests {
         assert!(codec.decrypt(&ctx_a, &ct_b_v1).await.is_err());
 
         // Rolling upgrade of tenant-a from alg_id = 1 to alg_id = 2 across profile expiry.
-        let tenant_a_v2 = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [{
-                "tenant": "tenant-a",
-                "current_key_id": "v2",
-                "keys": [
-                    {
-                        "key_id": "v1",
-                        "key_hex": "11".repeat(32),
-                    },
-                    {
-                        "key_id": "v2",
-                        "key_hex": "33".repeat(32),
-                        "ml_kem_1024_secret_key_hex": encode_hex(&sk_a_v2).as_str(),
-                    },
-                ],
-            }],
-        }))
-        .unwrap();
-        write(root.path(), "tenant-a", tenant_a_v2);
+        let tenant_a_v2 = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v2",
+                    "keys": [
+                        {
+                            "key_id": "v1",
+                            "key_hex": hex_11.as_str(),
+                        },
+                        {
+                            "key_id": "v2",
+                            "key_hex": hex_33.as_str(),
+                            "ml_kem_1024_secret_key_hex": encode_hex(&sk_a_v2).as_str(),
+                        },
+                    ],
+                }],
+            }))
+            .unwrap(),
+        );
+        write(root.path(), "tenant-a", &tenant_a_v2);
         tokio::time::advance(PROFILE_TTL).await;
 
         let ct_a_v2 = codec.encrypt(&ctx_a, b"dir-hybrid-tenant-a").await.unwrap();

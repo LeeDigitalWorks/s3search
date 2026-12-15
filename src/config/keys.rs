@@ -19,6 +19,9 @@ use zeroize::{Zeroize, Zeroizing};
 mod directory;
 pub use directory::DirectoryKeys;
 
+// Note: serde_json may allocate transient unzeroized scratch buffers (for example
+// while unescaping strings or constructing parse errors) before `Zeroizing` takes
+// ownership of the deserialized `String`.
 fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Zeroizing<String>, D::Error> {
@@ -261,7 +264,18 @@ impl KeyProfile {
         if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o7777 != 0o600 {
             return Err(invalid());
         }
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        if metadata.len() > MAX_PRIVATE_PROFILE_BYTES as u64 {
+            return Err(Error::Invalid(
+                "encryption configuration exceeds limit".into(),
+            ));
+        }
+        // Preallocate from metadata.len() (+1 clamped to MAX_PRIVATE_PROFILE_BYTES) so
+        // read_to_end avoids repeated reallocations leaving unzeroized heap copies.
+        let prealloc = usize::try_from(metadata.len())
+            .unwrap_or(MAX_PRIVATE_PROFILE_BYTES)
+            .saturating_add(1)
+            .min(MAX_PRIVATE_PROFILE_BYTES);
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(prealloc));
         file.take(MAX_PRIVATE_PROFILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Invalid("cannot read encryption configuration".into()))?;
@@ -417,6 +431,9 @@ impl KeyProfile {
                 "encryption configuration exceeds limit".into(),
             ));
         }
+        // Zeroization boundary: `bytes` is caller-owned (Zeroizing<Vec<u8>> from read_file /
+        // ProjectedSecretRoot::read), and deserialized secret fields land in `Zeroizing<String>`,
+        // while `serde_json` itself may allocate transient unzeroized scratch buffers during parse.
         let file: File = serde_json::from_slice(bytes)
             .map_err(|_| Error::Invalid("invalid encryption configuration".into()))?;
         let (format_version, configured) = match file {
@@ -613,23 +630,25 @@ mod tests {
     #[tokio::test]
     async fn mixed_tenant_profile_routes_classical_and_hybrid_through_one_codec() {
         let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
-        let profile_json = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [
-                {
-                    "tenant": "tenant-v1",
-                    "current_key_id": "v1",
-                    "keys": [classical_version("v1", 0x11)],
-                },
-                {
-                    "tenant": "tenant-v2",
-                    "current_key_id": "v2",
-                    "keys": [hybrid_version("v2", 0x22, &sk_v2)],
-                },
-            ],
-        }))
-        .unwrap();
+        let profile_json = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [
+                    {
+                        "tenant": "tenant-v1",
+                        "current_key_id": "v1",
+                        "keys": [classical_version("v1", 0x11)],
+                    },
+                    {
+                        "tenant": "tenant-v2",
+                        "current_key_id": "v2",
+                        "keys": [hybrid_version("v2", 0x22, &sk_v2)],
+                    },
+                ],
+            }))
+            .unwrap(),
+        );
 
         let profile = KeyProfile::from_json(&profile_json).await.unwrap();
         let ctx_v1 = context("tenant-v1");
@@ -710,16 +729,18 @@ mod tests {
     async fn rolling_upgrade_from_classical_to_hybrid_via_reload_preserves_legacy_and_bumps_epoch()
     {
         let ctx = context("tenant-a");
-        let initial_json = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [{
-                "tenant": "tenant-a",
-                "current_key_id": "v1",
-                "keys": [classical_version("v1", 0x10)],
-            }],
-        }))
-        .unwrap();
+        let initial_json = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v1",
+                    "keys": [classical_version("v1", 0x10)],
+                }],
+            }))
+            .unwrap(),
+        );
 
         let profile = KeyProfile::from_json(&initial_json).await.unwrap();
         assert_eq!(profile.keys().unwrap_epoch(), 0);
@@ -742,19 +763,21 @@ mod tests {
         );
 
         let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
-        let upgraded_json = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [{
-                "tenant": "tenant-a",
-                "current_key_id": "v2",
-                "keys": [
-                    classical_version("v1", 0x10),
-                    hybrid_version("v2", 0x20, &sk_v2),
-                ],
-            }],
-        }))
-        .unwrap();
+        let upgraded_json = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v2",
+                    "keys": [
+                        classical_version("v1", 0x10),
+                        hybrid_version("v2", 0x20, &sk_v2),
+                    ],
+                }],
+            }))
+            .unwrap(),
+        );
         profile.reload_from_json(&upgraded_json).await.unwrap();
         assert_eq!(profile.keys().unwrap_epoch(), 1);
 
@@ -790,19 +813,21 @@ mod tests {
         // Rotate again to hybrid v3, keeping historical hybrid v2 and retiring legacy v1.
         // Without calling cached_codec.clear_dek_cache(), the epoch bump invalidates cached v1 DEK.
         let sk_v3 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
-        let rotated_json = serde_json::to_vec(&json!({
-            "provider": "self_managed",
-            "format_version": 1,
-            "tenants": [{
-                "tenant": "tenant-a",
-                "current_key_id": "v3",
-                "keys": [
-                    hybrid_version("v2", 0x20, &sk_v2),
-                    hybrid_version("v3", 0x30, &sk_v3),
-                ],
-            }],
-        }))
-        .unwrap();
+        let rotated_json = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v3",
+                    "keys": [
+                        hybrid_version("v2", 0x20, &sk_v2),
+                        hybrid_version("v3", 0x30, &sk_v3),
+                    ],
+                }],
+            }))
+            .unwrap(),
+        );
         profile.reload_from_json(&rotated_json).await.unwrap();
         assert_eq!(profile.keys().unwrap_epoch(), 2);
 
@@ -832,29 +857,31 @@ mod tests {
         let valid_hex = encode_hex(&valid_sk);
 
         let make_single = |keys: serde_json::Value, current: &str| {
-            serde_json::to_vec(&json!({
-                "provider": "self_managed",
-                "format_version": 1,
-                "tenants": [{
-                    "tenant": "tenant-a",
-                    "current_key_id": current,
-                    "keys": keys,
-                }],
-            }))
-            .unwrap()
+            Zeroizing::new(
+                serde_json::to_vec(&json!({
+                    "provider": "self_managed",
+                    "format_version": 1,
+                    "tenants": [{
+                        "tenant": "tenant-a",
+                        "current_key_id": current,
+                        "keys": keys,
+                    }],
+                }))
+                .unwrap(),
+            )
         };
 
         // 1. Bad hex lengths: short, odd, and too-long.
         for bad_hex in [
-            "ab".repeat(32),
-            format!("{}a", "ab".repeat(ML_KEM_1024_SECRET_KEY_LEN)),
-            "ab".repeat(ML_KEM_1024_SECRET_KEY_LEN + 1),
+            Zeroizing::new("ab".repeat(32)),
+            Zeroizing::new(format!("{}a", "ab".repeat(ML_KEM_1024_SECRET_KEY_LEN))),
+            Zeroizing::new("ab".repeat(ML_KEM_1024_SECRET_KEY_LEN + 1)),
         ] {
             let bytes = make_single(
                 json!([{
                     "key_id": "v1",
                     "key_hex": encode_hex(&[0x11; 32]).as_str(),
-                    "ml_kem_1024_secret_key_hex": bad_hex,
+                    "ml_kem_1024_secret_key_hex": bad_hex.as_str(),
                 }]),
                 "v1",
             );
@@ -865,13 +892,13 @@ mod tests {
         }
 
         // 2. Non-hex ASCII characters and non-ASCII characters.
-        let mut non_hex = valid_hex.as_str().to_owned();
+        let mut non_hex = Zeroizing::new(valid_hex.as_str().to_owned());
         non_hex.replace_range(0..1, "z");
         let bytes_non_hex = make_single(
             json!([{
                 "key_id": "v1",
                 "key_hex": encode_hex(&[0x11; 32]).as_str(),
-                "ml_kem_1024_secret_key_hex": non_hex,
+                "ml_kem_1024_secret_key_hex": non_hex.as_str(),
             }]),
             "v1",
         );
@@ -917,16 +944,18 @@ mod tests {
             bytes_non_hex,
             bytes_corrupt,
             bytes_downgrade,
-            serde_json::to_vec(&json!({
-                "provider": "self_managed",
-                "format_version": 1,
-                "tenants": [{
-                    "tenant": "other-tenant",
-                    "current_key_id": "v1",
-                    "keys": [hybrid_version("v1", 0x11, &valid_sk)],
-                }],
-            }))
-            .unwrap(),
+            Zeroizing::new(
+                serde_json::to_vec(&json!({
+                    "provider": "self_managed",
+                    "format_version": 1,
+                    "tenants": [{
+                        "tenant": "other-tenant",
+                        "current_key_id": "v1",
+                        "keys": [hybrid_version("v1", 0x11, &valid_sk)],
+                    }],
+                }))
+                .unwrap(),
+            ),
         ] {
             assert!(profile.reload_from_json(&bad_reload).await.is_err());
         }
@@ -952,5 +981,99 @@ mod tests {
             EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
         );
         assert_eq!(info_after.key_id, "v1");
+    }
+
+    #[tokio::test]
+    async fn reloadable_key_manager_keeps_envelope_algorithm_and_key_atomic_across_reload() {
+        use tokio::sync::Barrier;
+
+        let ctx = context("tenant-a");
+        let initial_json = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v1",
+                    "keys": [classical_version("v1", 0x10)],
+                }],
+            }))
+            .unwrap(),
+        );
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let upgraded_json = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "provider": "self_managed",
+                "format_version": 1,
+                "tenants": [{
+                    "tenant": "tenant-a",
+                    "current_key_id": "v2",
+                    "keys": [
+                        classical_version("v1", 0x10),
+                        hybrid_version("v2", 0x20, &sk_v2),
+                    ],
+                }],
+            }))
+            .unwrap(),
+        );
+
+        let profile = KeyProfile::from_json(&initial_json).await.unwrap();
+        let keys = profile.keys();
+
+        // Reload concurrently from alg_id=1 -> alg_id=2 while generating envelope keys.
+        let start = Arc::new(Barrier::new(3));
+        let reload_start = Arc::clone(&start);
+        let reload_keys = Arc::clone(&keys);
+        let reload_task = tokio::spawn(async move {
+            reload_start.wait().await;
+            reload_keys.reload_from_json(&upgraded_json).await.unwrap();
+        });
+
+        let gen_start = Arc::clone(&start);
+        let gen_keys = Arc::clone(&keys);
+        let gen_ctx = ctx.clone();
+        let gen_task = tokio::spawn(async move {
+            gen_start.wait().await;
+            let mut pairs = Vec::with_capacity(16);
+            for _ in 0..16 {
+                pairs.push(
+                    gen_keys
+                        .generate_data_key_for_envelope(&gen_ctx)
+                        .await
+                        .unwrap(),
+                );
+                tokio::task::yield_now().await;
+            }
+            pairs
+        });
+
+        start.wait().await;
+        reload_task.await.unwrap();
+        let pairs = gen_task.await.unwrap();
+
+        for (dk, alg) in pairs {
+            match dk.wrapped.key_id.as_str() {
+                "v1" => assert_eq!(alg, EnvelopeAlgorithm::Aes256GcmV1),
+                "v2" => assert_eq!(alg, EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1),
+                other => panic!("unexpected key_id {other}"),
+            }
+            let unwrapped = keys
+                .unwrap_data_key_for_algorithm(&ctx, alg, &dk.wrapped)
+                .await
+                .unwrap();
+            assert!(verify_slices_are_equal(unwrapped.as_bytes(), dk.plaintext.as_bytes()).is_ok());
+        }
+
+        // After reload, ReloadableKeyManager::envelope_algorithm() falls back to the trait default
+        // (Aes256GcmV1), so pairing it with generate_data_key() produces a mismatched hybrid key.
+        let uncoordinated_alg = keys.envelope_algorithm();
+        let post_reload_dk = keys.generate_data_key(&ctx).await.unwrap();
+        assert_eq!(uncoordinated_alg, EnvelopeAlgorithm::Aes256GcmV1);
+        assert_eq!(post_reload_dk.wrapped.key_id, "v2");
+        assert!(matches!(
+            keys.unwrap_data_key_for_algorithm(&ctx, uncoordinated_alg, &post_reload_dk.wrapped)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
     }
 }
