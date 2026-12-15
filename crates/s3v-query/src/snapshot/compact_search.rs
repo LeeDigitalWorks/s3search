@@ -2940,6 +2940,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 let misses: Vec<(ObjectRef, usize)> = scratch.misses.drain(..).collect();
                 (hits, misses)
             };
+            let next_ready_cap = fetch_window.min(misses_owned.len());
             let mut fetched = futures::stream::iter(misses_owned)
                 .map(move |(reference, batch_idx)| {
                     load_or_fetch_candidate_batch(
@@ -2955,7 +2956,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 })
                 .buffer_unordered(fetch_window);
             let mut next_ready: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
-                Vec::with_capacity(fetch_window);
+                Vec::with_capacity(next_ready_cap);
             let mut fetched_done = false;
             let mut is_first_microbatch = true;
             let mut scored_any_microbatch = false;
@@ -6848,12 +6849,14 @@ mod colocated_rerank_tests {
         for (top_k, rerank_limit, expected_truncated) in
             [(2usize, 3usize, true), (20usize, 30usize, false)]
         {
-            let warm_cache = SnapshotCache::new(
+            let warm_observer = Arc::new(CountingCandidateObserver::new());
+            let mut warm_cache = SnapshotCache::new(
                 8 * 1024 * 1024,
                 Arc::new(DummyFactory),
-                Arc::new(UnitObserver),
+                warm_observer.clone(),
             )
             .with_centroid_read_window(4);
+            warm_cache.share_checkpoint_loads(true);
             for cluster in &clusters {
                 let obj = &cluster.pages[0];
                 warm_cache.compact_candidates.remember(
@@ -6892,6 +6895,7 @@ mod colocated_rerank_tests {
                 )
                 .await
                 .unwrap();
+            assert_eq!(warm_observer.candidate_reads(), 0);
             assert_eq!(non_pipe_truncated, expected_truncated);
 
             let pipe_cache = SnapshotCache::new(
