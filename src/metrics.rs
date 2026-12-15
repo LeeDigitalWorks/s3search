@@ -2064,6 +2064,7 @@ mod inner_unit_tests {
             rss_anon_bytes: 900,
             rss_file_bytes: 300,
             cgroup_current_bytes: 1_500,
+            cgroup_current_known: true,
             cgroup_limit_bytes: 2_000,
             cgroup_anon_bytes: 1_100,
             cgroup_file_bytes: 400,
@@ -2095,6 +2096,7 @@ mod inner_unit_tests {
         metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
             rss_bytes: 800,
             cgroup_current_bytes: 1_500,
+            cgroup_current_known: true,
             cgroup_limit_bytes: 0,
             ..Default::default()
         })));
@@ -2104,10 +2106,24 @@ mod inner_unit_tests {
             unlimited.contains("s3search_process_memory_bytes{kind=\"unaccounted_rss\"} 300\n")
         );
 
+        // Unknown cgroup current usage with valid limit -> cgroup_headroom == 0.
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            rss_bytes: 800,
+            cgroup_current_bytes: 0,
+            cgroup_current_known: false,
+            cgroup_limit_bytes: 2_000,
+            ..Default::default()
+        })));
+        let unknown_current = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            unknown_current.contains("s3search_process_memory_bytes{kind=\"cgroup_headroom\"} 0\n")
+        );
+
         // Over-limit cgroup (current > limit) and pool_charged > rss clamp to 0.
         metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
             rss_bytes: 400,
             cgroup_current_bytes: 2_500,
+            cgroup_current_known: true,
             cgroup_limit_bytes: 2_000,
             ..Default::default()
         })));
