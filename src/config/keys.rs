@@ -2292,8 +2292,9 @@ mod tests {
         bounded.reload_from_json(&bounded_swapped).await.unwrap();
         assert_eq!(bounded.keys().unwrap_epoch(), 1);
 
-        // Setting tenant-a to "long2" (5 bytes) while tenant-b is "long" (4 bytes)
-        // exceeds `one_byte_budget` by exactly 1 byte and must fail closed.
+        // Swapping tenant-b back to "x" (1 byte) while advancing tenant-a from
+        // "long" (4 bytes) to "long2" (5 bytes) increases total bytes by exactly 1
+        // over `one_byte_budget` and must fail closed.
         let over_by_one = serialize_profile(&TestProfile {
             provider: "self_managed",
             format_version: 1,
@@ -2310,7 +2311,7 @@ mod tests {
                 },
                 TestTenant {
                     tenant: "tenant-b",
-                    current_key_id: "long",
+                    current_key_id: "x",
                     keys: vec![
                         classical_version("x", 0x20),
                         classical_version("long", 0x21),
