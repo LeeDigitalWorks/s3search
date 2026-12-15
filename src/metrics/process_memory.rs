@@ -161,14 +161,13 @@ enum CgroupRelPath<'a> {
 /// bytes, and non-rooted paths while preserving significant whitespace.
 #[cfg(any(target_os = "linux", test))]
 fn parse_cgroup_rel_path(raw: &str) -> Option<CgroupRelPath<'_>> {
-    let line = raw.trim_end_matches(['\r', '\n']);
-    if line == "/" {
+    if raw == "/" {
         return Some(CgroupRelPath::Root);
     }
-    if line.contains('\0') {
+    if raw.contains('\0') {
         return None;
     }
-    let rest = line.strip_prefix('/')?;
+    let rest = raw.strip_prefix('/')?;
     if rest.is_empty() {
         return None;
     }
@@ -249,7 +248,7 @@ where
     let mut exact_match: Option<String> = None;
     let mut canonical_match: Option<String> = None;
 
-    for line in proc_mountinfo.lines() {
+    for line in proc_mountinfo.split_terminator('\n') {
         let Some((pre, post)) = line.split_once(" - ") else {
             continue;
         };
@@ -344,7 +343,7 @@ where
             .any(|file| matches!(path_exists(&dir.join(file)), Ok(true)))
     };
 
-    for line in cgroup_text.lines() {
+    for line in cgroup_text.split_terminator('\n') {
         let mut parts = line.splitn(3, ':');
         let (Some(id), Some(controllers), Some(raw_rel)) =
             (parts.next(), parts.next(), parts.next())
@@ -1593,6 +1592,86 @@ inactive_file 102400
             assert!(sample.cgroup_current_known);
             assert_eq!(sample.cgroup_current_bytes, 5_242_880);
             assert_eq!(sample.cgroup_limit_bytes, 10_485_760);
+            assert_eq!(sample.cgroup_headroom_bytes(), 5_242_880);
+        }
+    }
+
+    #[test]
+    fn cgroup_rel_path_preserves_trailing_carriage_return() {
+        // Case 1: missing `child\r` with populated `child` decoy must fail closed.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(
+                &proc_root.join("self/cgroup"),
+                "0::/kubepods/pod1/child\r\n",
+            );
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo("/kubepods/pod1"),
+            );
+            write_test_file(&cgroup_root.join("child/memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("child/memory.max"), "16000000000\n");
+
+            assert_eq!(
+                resolve_cgroup_v2_dir(
+                    &cgroup_root,
+                    Some("0::/kubepods/pod1/child\r\n"),
+                    Some(&cgroup_v2_mountinfo("/kubepods/pod1")),
+                ),
+                None
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status should still yield RSS sample");
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 2: existing `child\r` resolves directly rather than `child` decoy.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(
+                &proc_root.join("self/cgroup"),
+                "0::/kubepods/pod1/child\r\n",
+            );
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo("/kubepods/pod1"),
+            );
+            write_test_file(&cgroup_root.join("child/memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("child/memory.max"), "16000000000\n");
+            let cr_child = cgroup_root.join("child\r");
+            write_test_file(&cr_child.join("memory.current"), "3145728\n");
+            write_test_file(&cr_child.join("memory.max"), "8388608\n");
+
+            assert_eq!(
+                resolve_cgroup_v2_dir(
+                    &cgroup_root,
+                    Some("0::/kubepods/pod1/child\r\n"),
+                    Some(&cgroup_v2_mountinfo("/kubepods/pod1")),
+                ),
+                Some(cr_child)
+            );
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("matching trailing CR cgroup should sample");
+            assert!(sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 3_145_728);
+            assert_eq!(sample.cgroup_limit_bytes, 8_388_608);
             assert_eq!(sample.cgroup_headroom_bytes(), 5_242_880);
         }
     }
