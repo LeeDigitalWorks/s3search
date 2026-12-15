@@ -253,7 +253,7 @@ where
         let Some((pre, post)) = line.split_once(" - ") else {
             continue;
         };
-        let mut pre_fields = pre.split_whitespace();
+        let mut pre_fields = pre.split(' ').filter(|field| !field.is_empty());
         let (
             Some(_mount_id),
             Some(_parent_id),
@@ -271,7 +271,7 @@ where
             continue;
         };
 
-        let mut post_fields = post.split_whitespace();
+        let mut post_fields = post.split(' ').filter(|field| !field.is_empty());
         let (Some(fs_type), Some(_mount_source)) = (post_fields.next(), post_fields.next()) else {
             continue;
         };
@@ -1537,6 +1537,63 @@ inactive_file 102400
             assert_eq!(sample.cgroup_current_bytes, 0);
             assert_eq!(sample.cgroup_limit_bytes, 0);
             assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn mountinfo_preserves_unicode_whitespace_in_mount_root() {
+        // Case 1: mount root ending in U+00A0 with membership lacking U+00A0 must not
+        // strip U+00A0 and falsely match root decoy metrics.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(&proc_root.join("self/cgroup"), "0::/pod\n");
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo("/pod\u{00a0}"),
+            );
+            write_test_file(&cgroup_root.join("memory.current"), "9000000000\n");
+            write_test_file(&cgroup_root.join("memory.max"), "16000000000\n");
+
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("proc status should still yield RSS sample");
+            assert_eq!(sample.rss_bytes, 2048 * 1024);
+            assert!(!sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 0);
+            assert_eq!(sample.cgroup_limit_bytes, 0);
+            assert_eq!(sample.cgroup_headroom_bytes(), 0);
+        }
+
+        // Case 2: matching mount root and membership containing U+00A0 resolves cleanly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            let cgroup_root = dir.path().join("sys/fs/cgroup");
+
+            write_test_file(
+                &proc_root.join("self/status"),
+                "VmRSS:\t 2048 kB\nRssAnon:\t 1536 kB\nRssFile:\t 512 kB\n",
+            );
+            write_test_file(&proc_root.join("self/cgroup"), "0::/pod\u{00a0}\n");
+            write_test_file(
+                &proc_root.join("self/mountinfo"),
+                &cgroup_v2_mountinfo("/pod\u{00a0}"),
+            );
+            write_test_file(&cgroup_root.join("memory.current"), "5242880\n");
+            write_test_file(&cgroup_root.join("memory.max"), "10485760\n");
+
+            let sample = sample_os_process_memory_from(&proc_root, &cgroup_root)
+                .expect("matching U+00A0 mount root and membership should sample");
+            assert!(sample.cgroup_current_known);
+            assert_eq!(sample.cgroup_current_bytes, 5_242_880);
+            assert_eq!(sample.cgroup_limit_bytes, 10_485_760);
+            assert_eq!(sample.cgroup_headroom_bytes(), 5_242_880);
         }
     }
 
