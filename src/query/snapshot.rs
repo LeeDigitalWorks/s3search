@@ -383,6 +383,10 @@ impl SnapshotCache {
         self.inner.stats_reporter()
     }
 
+    pub(crate) fn resident_inventory(&self) -> Vec<snapshot::ResidentCacheEntry> {
+        self.inner.resident_inventory()
+    }
+
     pub(crate) fn cached_shard_filter_definitely_empty_compiled(
         &self,
         index: &IndexId,

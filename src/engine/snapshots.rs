@@ -814,6 +814,20 @@ impl Engine {
             .map(|cache| cache.protected_ann_read_permits())
     }
 
+    pub fn snapshot_cache_resident_inventory(
+        &self,
+    ) -> Vec<s3v_query::snapshot::ResidentCacheEntry> {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or_else(Vec::new, |cache| cache.resident_inventory())
+    }
+
+    pub fn snapshot_cache_stats(&self) -> Option<s3v_query::snapshot::SnapshotCacheStats> {
+        self.checkpoint_cache
+            .as_ref()
+            .map(|cache| (cache.stats_reporter())())
+    }
+
     /// Enable centroid reads with a bounded read window and no retained checkpoint cache.
     pub fn with_uncached_centroid_reads(self, probes: usize, read_window: usize) -> Self {
         self.with_uncached_reader(probes, read_window, 0)

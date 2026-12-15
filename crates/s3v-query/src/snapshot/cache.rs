@@ -12,6 +12,7 @@ use super::{
     replay_cache, same_cut_replay,
 };
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
     time::Duration,
@@ -93,6 +94,194 @@ pub struct SnapshotCacheStats {
     pub columnar_rerank_bytes: usize,
     pub delta_overlays_bytes: usize,
     pub other_bytes: usize,
+}
+
+/// One resident cache entry sampled from a single reader's [`SnapshotCache`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResidentCacheEntry {
+    pub tier: &'static str,
+    pub tenant: String,
+    pub object_key: String,
+    pub object_sha256: String,
+    pub byte_interval: (u64, u64),
+    pub representation: &'static str,
+    pub bytes: usize,
+}
+
+/// Fleet-wide duplication breakdown for one cache tier or aggregate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FleetTierDuplication {
+    pub unique_resident_bytes: u64,
+    pub summed_resident_bytes: u64,
+    pub duplicate_fraction: f64,
+    pub unique_entries: usize,
+    pub total_entries: usize,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FleetDedupKey<'a> {
+    tenant: &'a str,
+    object_key: &'a str,
+    object_sha256: &'a str,
+    byte_interval: (u64, u64),
+    representation: &'a str,
+}
+
+fn finalize_fleet_duplication(
+    unique_resident_bytes: u64,
+    summed_resident_bytes: u64,
+    unique_entries: usize,
+    total_entries: usize,
+) -> FleetTierDuplication {
+    let duplicate_fraction = if summed_resident_bytes == 0 {
+        0.0
+    } else {
+        1.0 - (unique_resident_bytes as f64 / summed_resident_bytes as f64)
+    };
+    FleetTierDuplication {
+        unique_resident_bytes,
+        summed_resident_bytes,
+        duplicate_fraction,
+        unique_entries,
+        total_entries,
+    }
+}
+
+/// Compute per-tier fleet cache duplication from resident inventories of multiple readers.
+pub fn compute_fleet_duplicate_stats(
+    readers: &[Vec<ResidentCacheEntry>],
+) -> BTreeMap<&'static str, FleetTierDuplication> {
+    let mut by_tier: BTreeMap<&'static str, BTreeMap<FleetDedupKey<'_>, (u64, u64, usize)>> =
+        BTreeMap::new();
+    for reader in readers {
+        for entry in reader {
+            let tier_map = by_tier.entry(entry.tier).or_default();
+            let key = FleetDedupKey {
+                tenant: entry.tenant.as_str(),
+                object_key: entry.object_key.as_str(),
+                object_sha256: entry.object_sha256.as_str(),
+                byte_interval: entry.byte_interval,
+                representation: entry.representation,
+            };
+            let bytes = entry.bytes as u64;
+            tier_map
+                .entry(key)
+                .and_modify(|(max_bytes, sum_bytes, count)| {
+                    *max_bytes = (*max_bytes).max(bytes);
+                    *sum_bytes = sum_bytes.saturating_add(bytes);
+                    *count += 1;
+                })
+                .or_insert((bytes, bytes, 1));
+        }
+    }
+    by_tier
+        .into_iter()
+        .map(|(tier, keys)| {
+            let mut unique_bytes = 0u64;
+            let mut summed_bytes = 0u64;
+            let mut total_entries = 0usize;
+            for (max_b, sum_b, count) in keys.values() {
+                unique_bytes = unique_bytes.saturating_add(*max_b);
+                summed_bytes = summed_bytes.saturating_add(*sum_b);
+                total_entries += *count;
+            }
+            (
+                tier,
+                finalize_fleet_duplication(unique_bytes, summed_bytes, keys.len(), total_entries),
+            )
+        })
+        .collect()
+}
+
+/// Aggregate fleet-wide cache duplication across all resident cache tiers.
+pub fn compute_fleet_duplicate_aggregate(
+    readers: &[Vec<ResidentCacheEntry>],
+) -> FleetTierDuplication {
+    let per_tier = compute_fleet_duplicate_stats(readers);
+    let mut unique_bytes = 0u64;
+    let mut summed_bytes = 0u64;
+    let mut unique_entries = 0usize;
+    let mut total_entries = 0usize;
+    for stats in per_tier.values() {
+        unique_bytes = unique_bytes.saturating_add(stats.unique_resident_bytes);
+        summed_bytes = summed_bytes.saturating_add(stats.summed_resident_bytes);
+        unique_entries += stats.unique_entries;
+        total_entries += stats.total_entries;
+    }
+    finalize_fleet_duplication(unique_bytes, summed_bytes, unique_entries, total_entries)
+}
+
+fn push_object_entry(
+    out: &mut Vec<ResidentCacheEntry>,
+    tier: &'static str,
+    tenant: &str,
+    object: &ObjectRef,
+    representation: &'static str,
+    bytes: usize,
+) {
+    out.push(ResidentCacheEntry {
+        tier,
+        tenant: tenant.to_owned(),
+        object_key: object.key.clone(),
+        object_sha256: object.sha256.clone(),
+        byte_interval: (0, object.bytes),
+        representation,
+        bytes,
+    });
+}
+
+fn collect_checkpoint_tier<V>(
+    out: &mut Vec<ResidentCacheEntry>,
+    cache: &ReadCache<CheckpointKey, V>,
+    tier: &'static str,
+    representation: &'static str,
+) {
+    cache.for_each_resident(|key, bytes| {
+        push_object_entry(
+            out,
+            tier,
+            &key.index.tenant,
+            &key.manifest.object,
+            representation,
+            bytes,
+        );
+    });
+}
+
+fn collect_checkpoint_page_tier<V>(
+    out: &mut Vec<ResidentCacheEntry>,
+    cache: &ReadCache<CheckpointPageKey, V>,
+    tier: &'static str,
+    representation: &'static str,
+) {
+    cache.for_each_resident(|key, bytes| {
+        push_object_entry(
+            out,
+            tier,
+            &key.checkpoint.index.tenant,
+            &key.object,
+            representation,
+            bytes,
+        );
+    });
+}
+
+fn collect_wal_tier<V>(
+    out: &mut Vec<ResidentCacheEntry>,
+    cache: &ReadCache<WalKey, V>,
+    tier: &'static str,
+    representation: &'static str,
+) {
+    cache.for_each_resident(|key, bytes| {
+        push_object_entry(
+            out,
+            tier,
+            &key.index.tenant,
+            &key.reference.object,
+            representation,
+            bytes,
+        );
+    });
 }
 
 /// Bounded instance-owned LRU cache of parsed columnar rerank page directories keyed by SHA-256.
@@ -289,6 +478,16 @@ impl ColumnarRerankIndexCache {
             }
         }
         evicted
+    }
+
+    pub(super) fn for_each_resident<F: FnMut(&str, &CachedColumnarRerankIndex, usize)>(
+        &self,
+        mut f: F,
+    ) {
+        let guard = self.inner.lock();
+        for (sha256, (entry, charge)) in guard.entries.iter() {
+            f(sha256.as_str(), entry.as_ref(), *charge);
+        }
     }
 }
 
@@ -495,6 +694,125 @@ impl SnapshotCache {
                 acc.saturating_add(handle.load(Acquire))
             }),
         })
+    }
+
+    /// Snapshot every resident object-backed cache entry across all sub-caches.
+    pub fn resident_inventory(&self) -> Vec<ResidentCacheEntry> {
+        let mut out = Vec::new();
+        collect_checkpoint_page_tier(
+            &mut out,
+            &self.compact_candidates,
+            "compact_candidates",
+            "compact_candidates",
+        );
+        collect_checkpoint_page_tier(
+            &mut out,
+            &self.compact_rerank_pages,
+            "compact_rerank_pages",
+            "compact_rerank_page",
+        );
+        collect_checkpoint_tier(
+            &mut out,
+            &self.centroid_directories,
+            "centroid_directories",
+            "centroid_directory",
+        );
+        collect_checkpoint_tier(
+            &mut out,
+            &self.packed_manifests,
+            "packed_manifests",
+            "packed_manifest",
+        );
+        collect_checkpoint_page_tier(&mut out, &self.packed_pages, "packed_pages", "packed_page");
+        self.packed_point_records.for_each_resident(|key, bytes| {
+            out.push(ResidentCacheEntry {
+                tier: "packed_point_records",
+                tenant: key.checkpoint.index.tenant.clone(),
+                object_key: format!("{}#point:{}", key.object.key, key.key),
+                object_sha256: key.object.sha256.clone(),
+                byte_interval: (0, key.object.bytes),
+                representation: "point_record",
+                bytes,
+            });
+        });
+        collect_checkpoint_page_tier(
+            &mut out,
+            &self.centroid_pages,
+            "centroid_pages",
+            "centroid_page",
+        );
+        collect_checkpoint_tier(&mut out, &self.centroids, "centroids", "centroids");
+        self.hierarchical_l1_partitions
+            .for_each_resident(|key, bytes| {
+                out.push(ResidentCacheEntry {
+                    tier: "hierarchical_l1_partitions",
+                    tenant: key.checkpoint.index.tenant.clone(),
+                    object_key: format!("{}#l1:{}", key.checkpoint.manifest.object.key, key.l0),
+                    object_sha256: key.checkpoint.manifest.object.sha256.clone(),
+                    byte_interval: (0, key.checkpoint.manifest.object.bytes),
+                    representation: "hierarchical_l1_partition",
+                    bytes,
+                });
+            });
+        self.filtered_pages.for_each_resident(|key, bytes| {
+            out.push(ResidentCacheEntry {
+                tier: "filtered_pages",
+                tenant: key.index.tenant.clone(),
+                object_key: format!("{}#filter:{}", key.object.key, key.filter),
+                object_sha256: key.object.sha256.clone(),
+                byte_interval: (0, key.object.bytes),
+                representation: "filtered_page",
+                bytes,
+            });
+        });
+        collect_wal_tier(&mut out, &self.wal, "wal", "wal_batch");
+        if let Some(summaries) = &self.wal_key_summaries {
+            collect_wal_tier(&mut out, summaries, "wal_key_summaries", "wal_key_summary");
+        }
+        collect_checkpoint_tier(
+            &mut out,
+            &self.delta_overlays,
+            "delta_overlays",
+            "delta_overlay",
+        );
+        collect_checkpoint_tier(
+            &mut out,
+            &self.checkpoints,
+            "checkpoints",
+            "checkpoint_records",
+        );
+        if let Some(replayed) = &self.replayed {
+            replayed.for_each_resident(|key, bytes| {
+                out.push(ResidentCacheEntry {
+                    tier: "replayed",
+                    tenant: key.checkpoint.index.tenant.clone(),
+                    object_key: format!(
+                        "{}#replay:slot={}:cursor={}:wal={}",
+                        key.checkpoint.manifest.object.key,
+                        key.cut.terminal_slot,
+                        key.cursor,
+                        key.wal.len()
+                    ),
+                    object_sha256: key.checkpoint.manifest.object.sha256.clone(),
+                    byte_interval: (0, key.checkpoint.manifest.object.bytes),
+                    representation: "replay_overlay",
+                    bytes,
+                });
+            });
+        }
+        self.columnar_rerank_indexes
+            .for_each_resident(|sha256, entry, bytes| {
+                out.push(ResidentCacheEntry {
+                    tier: "columnar_rerank_indexes",
+                    tenant: entry.header.index.tenant.clone(),
+                    object_key: format!("sha256:{sha256}"),
+                    object_sha256: sha256.to_owned(),
+                    byte_interval: (0, entry.header.total_bytes),
+                    representation: "columnar_rerank_index",
+                    bytes,
+                });
+            });
+        out
     }
 
     pub fn new(
@@ -3291,5 +3609,145 @@ mod slice2_cache_tests {
                 .get("s-b1")
                 .is_some()
         );
+    }
+
+    fn make_entry(
+        tier: &'static str,
+        tenant: &str,
+        object_key: &str,
+        object_sha256: &str,
+        byte_interval: (u64, u64),
+        representation: &'static str,
+        bytes: usize,
+    ) -> ResidentCacheEntry {
+        ResidentCacheEntry {
+            tier,
+            tenant: tenant.to_owned(),
+            object_key: object_key.to_owned(),
+            object_sha256: object_sha256.to_owned(),
+            byte_interval,
+            representation,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn fleet_duplicate_stats_empty_single_and_identical_readers() {
+        let empty = compute_fleet_duplicate_aggregate(&[]);
+        assert_eq!(empty.duplicate_fraction, 0.0);
+        assert_eq!(empty.unique_resident_bytes, 0);
+        assert_eq!(empty.summed_resident_bytes, 0);
+
+        let empty_readers = compute_fleet_duplicate_aggregate(&[Vec::new(), Vec::new()]);
+        assert_eq!(empty_readers.duplicate_fraction, 0.0);
+
+        let r0 = vec![
+            make_entry("wal", "t1", "wal/1", "sha1", (0, 100), "wal_batch", 1024),
+            make_entry(
+                "compact_candidates",
+                "t1",
+                "page/1",
+                "sha2",
+                (0, 200),
+                "compact_candidates",
+                2048,
+            ),
+        ];
+        let single = compute_fleet_duplicate_aggregate(std::slice::from_ref(&r0));
+        assert_eq!(single.duplicate_fraction, 0.0);
+        assert_eq!(single.unique_resident_bytes, 3072);
+        assert_eq!(single.summed_resident_bytes, 3072);
+        assert_eq!(single.unique_entries, 2);
+        assert_eq!(single.total_entries, 2);
+
+        let four_identical =
+            compute_fleet_duplicate_aggregate(&[r0.clone(), r0.clone(), r0.clone(), r0]);
+        assert!((four_identical.duplicate_fraction - 0.75).abs() < 1e-12);
+        assert_eq!(four_identical.unique_resident_bytes, 3072);
+        assert_eq!(four_identical.summed_resident_bytes, 3072 * 4);
+        assert_eq!(four_identical.unique_entries, 2);
+        assert_eq!(four_identical.total_entries, 8);
+    }
+
+    #[test]
+    fn fleet_duplicate_stats_respects_representation_and_byte_interval_boundaries() {
+        let same_object_diff_repr = vec![
+            make_entry(
+                "compact_candidates",
+                "t1",
+                "obj/a",
+                "shaa",
+                (0, 4096),
+                "compact_candidates",
+                4096,
+            ),
+            make_entry(
+                "compact_candidates",
+                "t1",
+                "obj/a",
+                "shaa",
+                (0, 4096),
+                "compact_rerank_page",
+                8192,
+            ),
+        ];
+        let repr_stats = compute_fleet_duplicate_stats(&[same_object_diff_repr]);
+        let tier_stats = repr_stats["compact_candidates"];
+        assert_eq!(tier_stats.unique_entries, 2);
+        assert_eq!(tier_stats.total_entries, 2);
+        assert_eq!(tier_stats.unique_resident_bytes, 12_288);
+        assert_eq!(tier_stats.summed_resident_bytes, 12_288);
+        assert_eq!(tier_stats.duplicate_fraction, 0.0);
+
+        let same_object_diff_intervals = vec![
+            make_entry(
+                "packed_pages",
+                "t1",
+                "obj/b",
+                "shab",
+                (0, 1024),
+                "packed_page",
+                1024,
+            ),
+            make_entry(
+                "packed_pages",
+                "t1",
+                "obj/b",
+                "shab",
+                (1024, 2048),
+                "packed_page",
+                1024,
+            ),
+        ];
+        let interval_agg = compute_fleet_duplicate_aggregate(&[same_object_diff_intervals]);
+        assert_eq!(interval_agg.unique_entries, 2);
+        assert_eq!(interval_agg.unique_resident_bytes, 2048);
+        assert_eq!(interval_agg.summed_resident_bytes, 2048);
+        assert_eq!(interval_agg.duplicate_fraction, 0.0);
+
+        // Varying entry sizes across readers still preserve unique <= summed.
+        let r_a = vec![make_entry(
+            "wal",
+            "t1",
+            "wal/2",
+            "sha2",
+            (0, 500),
+            "wal_batch",
+            1200,
+        )];
+        let r_b = vec![make_entry(
+            "wal",
+            "t1",
+            "wal/2",
+            "sha2",
+            (0, 500),
+            "wal_batch",
+            1500,
+        )];
+        let agg = compute_fleet_duplicate_aggregate(&[r_a, r_b]);
+        assert_eq!(agg.unique_resident_bytes, 1500);
+        assert_eq!(agg.summed_resident_bytes, 2700);
+        assert!(agg.unique_resident_bytes <= agg.summed_resident_bytes);
+        assert!(agg.duplicate_fraction > 0.0 && agg.duplicate_fraction < 1.0);
     }
 }

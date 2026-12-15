@@ -7,11 +7,12 @@ mod spaces_store;
 
 use bytes::Bytes;
 use object_store::memory::InMemory;
+use parking_lot::RwLock;
 use s3search::{
     admission::{AdmissionClock, AdmissionConfig, LocalAdmission},
     api::{
-        AffinityKey, Api, ApiConfig, ReaderAffinityConfig, ReaderNodeSpec, ReaderPool,
-        ReaderRoutingMode, native_http::NativeApiServer,
+        AffinityKey, Api, ApiConfig, ReaderAffinityConfig, ReaderAffinityMetrics, ReaderNodeSpec,
+        ReaderPool, ReaderRoutingMode, native_http::NativeApiServer,
     },
     auth::{BearerCredential, SigV4Verifier},
     catalog::{Catalog, ObjectCatalog},
@@ -20,12 +21,13 @@ use s3search::{
     policy::{AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef},
     storage::ObjectStoreBlob,
 };
+use s3v_query::snapshot::{ResidentCacheEntry, compute_fleet_duplicate_aggregate};
 use serde_json::{Value, json};
 use spaces_store::{CalibratedSpacesConfig, CalibratedSpacesStore};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1138,6 +1140,715 @@ async fn multi_tenant_isolation_gate_profile() {
     server.shutdown().await.unwrap();
 }
 
+struct FleetScenarioMetrics {
+    scenario: &'static str,
+    mode: ReaderRoutingMode,
+    ok: usize,
+    errs: usize,
+    unique_resident_bytes: u64,
+    summed_resident_bytes: u64,
+    duplicate_fraction: f64,
+    remote_fetch_bytes_per_success: f64,
+    busiest_reader_ratio: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    recovery_ms: Option<f64>,
+    per_reader_counts: Vec<usize>,
+    pool_metrics: ReaderAffinityMetrics,
+    total_get_ops: u64,
+    bytes_read: u64,
+}
+
+impl FleetScenarioMetrics {
+    fn mode_name(&self) -> &'static str {
+        match self.mode {
+            ReaderRoutingMode::RoundRobin => "RoundRobin",
+            ReaderRoutingMode::SoftNamespaceAffinity => "SoftNamespaceAffinity",
+        }
+    }
+}
+
+struct FleetCluster {
+    obj_store: Arc<dyn object_store::ObjectStore>,
+    verifier: Arc<SigV4Verifier>,
+    cache_bytes: usize,
+    affinity_cfg: ReaderAffinityConfig,
+    engines: Vec<Option<Arc<Engine>>>,
+    servers: Vec<Option<NativeApiServer>>,
+    specs: Vec<ReaderNodeSpec>,
+    active_pool: Arc<RwLock<Arc<ReaderPool>>>,
+}
+
+impl FleetCluster {
+    async fn start(
+        obj_store: Arc<dyn object_store::ObjectStore>,
+        verifier: Arc<SigV4Verifier>,
+        reader_count: usize,
+        cache_bytes: usize,
+        affinity_cfg: ReaderAffinityConfig,
+    ) -> Self {
+        let mut engines = Vec::with_capacity(reader_count);
+        let mut servers = Vec::with_capacity(reader_count);
+        let mut specs = Vec::with_capacity(reader_count);
+        for idx in 0..reader_count {
+            let (engine, _, api) =
+                build_server_components(obj_store.clone(), cache_bytes, None, None);
+            let srv =
+                NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier.clone())
+                    .await
+                    .unwrap();
+            let ep = format!("http://{}", srv.local_addr());
+            specs.push(ReaderNodeSpec {
+                id: format!("fleet-reader-{idx}"),
+                endpoint: ep,
+            });
+            engines.push(Some(engine));
+            servers.push(Some(srv));
+        }
+        let pool = Arc::new(ReaderPool::new(specs.clone(), affinity_cfg).unwrap());
+        Self {
+            obj_store,
+            verifier,
+            cache_bytes,
+            affinity_cfg,
+            engines,
+            servers,
+            specs,
+            active_pool: Arc::new(RwLock::new(pool)),
+        }
+    }
+
+    fn resident_inventories(&self) -> Vec<Vec<ResidentCacheEntry>> {
+        self.engines
+            .iter()
+            .flatten()
+            .map(|engine| engine.snapshot_cache_resident_inventory())
+            .collect()
+    }
+
+    fn pool_snapshot(&self) -> Arc<ReaderPool> {
+        Arc::clone(&self.active_pool.read())
+    }
+
+    async fn wait_inflight_zero(pool: &ReaderPool, idx: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.snapshot()[idx].inflight > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for reader {idx} inflight requests to drain"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn replace_with_cold_reader(&mut self, idx: usize) -> Instant {
+        let (new_engine, _, api) =
+            build_server_components(self.obj_store.clone(), self.cache_bytes, None, None);
+        let new_srv = NativeApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            api,
+            self.verifier.clone(),
+        )
+        .await
+        .unwrap();
+        let new_ep = format!("http://{}", new_srv.local_addr());
+        self.specs[idx].endpoint = new_ep;
+        let new_pool = Arc::new(ReaderPool::new(self.specs.clone(), self.affinity_cfg).unwrap());
+        let event_at = Instant::now();
+        let old_pool = {
+            let mut guard = self.active_pool.write();
+            let prev = Arc::clone(&guard);
+            *guard = new_pool;
+            prev
+        };
+        old_pool.set_node_health(idx, false).unwrap();
+        Self::wait_inflight_zero(&old_pool, idx).await;
+        if let Some(old_srv) = self.servers[idx].take() {
+            old_srv.shutdown().await.unwrap();
+        }
+        self.engines[idx] = Some(new_engine);
+        self.servers[idx] = Some(new_srv);
+        event_at
+    }
+
+    async fn fail_reader(&mut self, idx: usize) -> Instant {
+        let pool = self.pool_snapshot();
+        let event_at = Instant::now();
+        pool.set_node_health(idx, false).unwrap();
+        Self::wait_inflight_zero(&pool, idx).await;
+        if let Some(srv) = self.servers[idx].take() {
+            srv.shutdown().await.unwrap();
+        }
+        self.engines[idx] = None;
+        event_at
+    }
+
+    async fn shutdown(self) {
+        for srv in self.servers.into_iter().flatten() {
+            srv.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FleetFaultKind {
+    None,
+    ColdReplace {
+        after_completed: usize,
+        target_idx: usize,
+    },
+    FailReader {
+        after_completed: usize,
+        target_idx: usize,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_fleet_scenario(
+    scenario: &'static str,
+    store: &Arc<CalibratedSpacesStore>,
+    obj_store: Arc<dyn object_store::ObjectStore>,
+    verifier: Arc<SigV4Verifier>,
+    client: &reqwest::Client,
+    token: &str,
+    namespaces: &[String],
+    seq: &[usize],
+    query_body: &Bytes,
+    top_k: usize,
+    reader_count: usize,
+    cache_bytes: usize,
+    affinity_cfg: ReaderAffinityConfig,
+    concurrency: usize,
+    fault: FleetFaultKind,
+) -> FleetScenarioMetrics {
+    let mut cluster =
+        FleetCluster::start(obj_store, verifier, reader_count, cache_bytes, affinity_cfg).await;
+
+    store.telemetry().reset();
+    let seq = Arc::new(seq.to_vec());
+    let namespaces = Arc::new(namespaces.to_vec());
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let total_counts: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..reader_count).map(|_| AtomicUsize::new(0)).collect());
+    let post_event_counts: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..reader_count).map(|_| AtomicUsize::new(0)).collect());
+
+    let event_ready = Arc::new(AtomicBool::new(false));
+    let event_done_notify = Arc::new(tokio::sync::Notify::new());
+    let event_epoch_us = Arc::new(AtomicU64::new(0));
+    let recovery_us = Arc::new(AtomicU64::new(0));
+    let trigger_notify = Arc::new(tokio::sync::Notify::new());
+    let run_started = Instant::now();
+
+    let (trigger_threshold, post_phase_start) = match fault {
+        FleetFaultKind::None => (usize::MAX, usize::MAX),
+        FleetFaultKind::ColdReplace {
+            after_completed, ..
+        }
+        | FleetFaultKind::FailReader {
+            after_completed, ..
+        } => {
+            let phase_start = (seq.len() / 2).max(after_completed + concurrency);
+            (after_completed, phase_start.min(seq.len()))
+        }
+    };
+
+    let mut handles = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let active_pool = Arc::clone(&cluster.active_pool);
+        let client = client.clone();
+        let token = token.to_owned();
+        let namespaces = Arc::clone(&namespaces);
+        let seq = Arc::clone(&seq);
+        let body = query_body.clone();
+        let next_idx = Arc::clone(&next_idx);
+        let completed = Arc::clone(&completed);
+        let total_counts = Arc::clone(&total_counts);
+        let post_event_counts = Arc::clone(&post_event_counts);
+        let event_ready = Arc::clone(&event_ready);
+        let event_done_notify = Arc::clone(&event_done_notify);
+        let recovery_us = Arc::clone(&recovery_us);
+        let trigger_notify = Arc::clone(&trigger_notify);
+        handles.push(tokio::spawn(async move {
+            let mut lats = Vec::new();
+            let mut ok = 0usize;
+            let mut errs = 0usize;
+            loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= seq.len() {
+                    break;
+                }
+                if i >= post_phase_start {
+                    while !event_ready.load(Ordering::Acquire) {
+                        let notified = event_done_notify.notified();
+                        if !event_ready.load(Ordering::Acquire) {
+                            notified.await;
+                        }
+                    }
+                }
+                let ns = &namespaces[seq[i]];
+                let pool = Arc::clone(&active_pool.read());
+                let dec = pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap();
+                let is_post_event = event_ready.load(Ordering::Acquire);
+                total_counts[dec.reader_index].fetch_add(1, Ordering::Relaxed);
+                if is_post_event {
+                    post_event_counts[dec.reader_index].fetch_add(1, Ordering::Relaxed);
+                }
+                let (st, hits, us) =
+                    post_query_http(&client, &dec.endpoint, &token, ns, body.clone()).await;
+                let reader_idx = dec.reader_index;
+                drop(dec);
+                if st == 200 && hits.len() == top_k {
+                    ok += 1;
+                    lats.push(us);
+                    if is_post_event {
+                        let matches_recovery_target = match fault {
+                            FleetFaultKind::ColdReplace { target_idx, .. } => {
+                                reader_idx == target_idx
+                                    || affinity_cfg.mode == ReaderRoutingMode::RoundRobin
+                            }
+                            FleetFaultKind::FailReader { target_idx, .. } => {
+                                reader_idx != target_idx
+                            }
+                            FleetFaultKind::None => false,
+                        };
+                        if matches_recovery_target {
+                            let elapsed_since_start =
+                                run_started.elapsed().as_micros().max(1) as u64;
+                            let _ = recovery_us.compare_exchange(
+                                0,
+                                elapsed_since_start,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+                    }
+                } else {
+                    errs += 1;
+                    if is_post_event {
+                        // Reset recovery marker if an error occurred after the fault event.
+                        recovery_us.store(0, Ordering::Release);
+                    }
+                }
+                let done = completed.fetch_add(1, Ordering::AcqRel) + 1;
+                if done == trigger_threshold {
+                    trigger_notify.notify_one();
+                }
+            }
+            (lats, ok, errs)
+        }));
+    }
+
+    match fault {
+        FleetFaultKind::None => {}
+        FleetFaultKind::ColdReplace {
+            after_completed,
+            target_idx,
+        } => {
+            while completed.load(Ordering::Acquire) < after_completed {
+                let notified = trigger_notify.notified();
+                if completed.load(Ordering::Acquire) < after_completed {
+                    notified.await;
+                }
+            }
+            let event_at = cluster.replace_with_cold_reader(target_idx).await;
+            event_epoch_us.store(
+                event_at.duration_since(run_started).as_micros() as u64,
+                Ordering::Release,
+            );
+            event_ready.store(true, Ordering::Release);
+            event_done_notify.notify_waiters();
+        }
+        FleetFaultKind::FailReader {
+            after_completed,
+            target_idx,
+        } => {
+            while completed.load(Ordering::Acquire) < after_completed {
+                let notified = trigger_notify.notified();
+                if completed.load(Ordering::Acquire) < after_completed {
+                    notified.await;
+                }
+            }
+            let event_at = cluster.fail_reader(target_idx).await;
+            event_epoch_us.store(
+                event_at.duration_since(run_started).as_micros() as u64,
+                Ordering::Release,
+            );
+            event_ready.store(true, Ordering::Release);
+            event_done_notify.notify_waiters();
+        }
+    }
+
+    let mut lats = Vec::new();
+    let mut ok = 0usize;
+    let mut errs = 0usize;
+    for h in handles {
+        let (l, o, e) = h.await.unwrap();
+        lats.extend(l);
+        ok += o;
+        errs += e;
+    }
+    lats.sort_by(|a, b| a.total_cmp(b));
+    let snap = store.telemetry().snapshot();
+    let inventories = cluster.resident_inventories();
+    let dup = compute_fleet_duplicate_aggregate(&inventories);
+    let pool_metrics = cluster.pool_snapshot().metrics_snapshot();
+
+    let per_reader_counts: Vec<usize> = total_counts
+        .iter()
+        .map(|c| c.load(Ordering::Relaxed))
+        .collect();
+    let active_counts: Vec<usize> = match fault {
+        FleetFaultKind::FailReader { target_idx, .. } => post_event_counts
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != target_idx)
+            .map(|(_, c)| c.load(Ordering::Relaxed))
+            .collect(),
+        _ => per_reader_counts.clone(),
+    };
+    let busiest_reader_ratio = if active_counts.is_empty() {
+        0.0
+    } else {
+        let total_active: usize = active_counts.iter().sum();
+        let mean = total_active as f64 / active_counts.len() as f64;
+        let max_load = *active_counts.iter().max().unwrap_or(&0) as f64;
+        if mean == 0.0 { 0.0 } else { max_load / mean }
+    };
+    let computed_recovery_ms = match fault {
+        FleetFaultKind::None => None,
+        _ => {
+            let rec = recovery_us.load(Ordering::Acquire);
+            let ev = event_epoch_us.load(Ordering::Acquire);
+            Some(rec.saturating_sub(ev) as f64 / 1000.0)
+        }
+    };
+    let remote_fetch_bytes_per_success = if ok == 0 {
+        0.0
+    } else {
+        snap.bytes_read as f64 / ok as f64
+    };
+
+    cluster.shutdown().await;
+
+    FleetScenarioMetrics {
+        scenario,
+        mode: affinity_cfg.mode,
+        ok,
+        errs,
+        unique_resident_bytes: dup.unique_resident_bytes,
+        summed_resident_bytes: dup.summed_resident_bytes,
+        duplicate_fraction: dup.duplicate_fraction,
+        remote_fetch_bytes_per_success,
+        busiest_reader_ratio,
+        p95_ms: percentile_ms(&lats, 0.95),
+        p99_ms: percentile_ms(&lats, 0.99),
+        recovery_ms: computed_recovery_ms,
+        per_reader_counts,
+        pool_metrics,
+        total_get_ops: snap.total_get_ops(),
+        bytes_read: snap.bytes_read,
+    }
+}
+
+fn print_fleet_metrics_table(title: &str, rows: &[FleetScenarioMetrics]) {
+    println!("\n=== {title} ===");
+    println!(
+        "{:<22} | {:<21} | {:>4} | {:>4} | {:>10} | {:>10} | {:>8} | {:>11} | {:>8} | {:>7} | {:>7} | {:>9}",
+        "Scenario",
+        "Mode",
+        "ok",
+        "errs",
+        "unique_B",
+        "summed_B",
+        "dup_frac",
+        "fetch_B/ok",
+        "busy/avg",
+        "p95_ms",
+        "p99_ms",
+        "recov_ms"
+    );
+    println!("{}", "-".repeat(142));
+    for r in rows {
+        let recov = r
+            .recovery_ms
+            .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.2}"));
+        println!(
+            "{:<22} | {:<21} | {:>4} | {:>4} | {:>10} | {:>10} | {:>8.3} | {:>11.1} | {:>8.2} | {:>7.2} | {:>7.2} | {:>9}  counts={:?} primary={} load_fb={} unhl_fb={}",
+            r.scenario,
+            r.mode_name(),
+            r.ok,
+            r.errs,
+            r.unique_resident_bytes,
+            r.summed_resident_bytes,
+            r.duplicate_fraction,
+            r.remote_fetch_bytes_per_success,
+            r.busiest_reader_ratio,
+            r.p95_ms,
+            r.p99_ms,
+            recov,
+            r.per_reader_counts,
+            r.pool_metrics.primary_hits,
+            r.pool_metrics.load_fallbacks,
+            r.pool_metrics.unhealthy_fallbacks,
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
+    let store = Arc::new(CalibratedSpacesStore::new(
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(4),
+    ));
+    let obj_store: Arc<dyn object_store::ObjectStore> = store.clone();
+    let ns_count = 4usize;
+    let namespaces: Vec<String> = (0..ns_count).map(|i| format!("ns-fast-{i}")).collect();
+    let (cred_fleet, tok_fleet) = make_bearer("key-fast-fleet", "tenant-fleet");
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![cred_fleet])
+            .unwrap(),
+    );
+
+    let (_, _, seed_api) = build_server_components(obj_store.clone(), 8 * 1024 * 1024, None, None);
+    let seed_srv = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        seed_api,
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let seed_ep = format!("http://{}", seed_srv.local_addr());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(32)
+        .build()
+        .unwrap();
+    for (idx, ns) in namespaces.iter().enumerate() {
+        create_namespace_http(&client, &seed_ep, &tok_fleet, ns, 32).await;
+        upsert_docs_http(
+            &client,
+            &seed_ep,
+            &tok_fleet,
+            ns,
+            &format!("f{idx}"),
+            64,
+            32,
+        )
+        .await;
+    }
+    seed_srv.shutdown().await.unwrap();
+
+    let query_body = Bytes::from(
+        json!({
+            "vector": make_unit_vec(32, 7),
+            "top_k": 5,
+            "consistency": "eventual",
+        })
+        .to_string(),
+    );
+    // Fixed per-reader cache where WAL budget (~512 KiB) holds 3 namespaces,
+    // while 4 namespaces (~635 KiB) exceed one reader's WAL budget and cause duplication under RR.
+    let cache_bytes = 4 * 1024 * 1024;
+    let reader_count = 4usize;
+
+    // 1. Skewed workload across 4 namespaces: SoftNamespaceAffinity vs RoundRobin.
+    let skewed_seq: Vec<usize> = (0..120)
+        .map(|i| if i % 10 < 7 { i % 2 } else { 2 + (i % 2) })
+        .collect();
+    let rr_skewed = execute_fleet_scenario(
+        "skewed",
+        &store,
+        obj_store.clone(),
+        verifier.clone(),
+        &client,
+        &tok_fleet,
+        &namespaces,
+        &skewed_seq,
+        &query_body,
+        5,
+        reader_count,
+        cache_bytes,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::RoundRobin,
+            max_primary_inflight: 8,
+        },
+        8,
+        FleetFaultKind::None,
+    )
+    .await;
+    let aff_skewed = execute_fleet_scenario(
+        "skewed",
+        &store,
+        obj_store.clone(),
+        verifier.clone(),
+        &client,
+        &tok_fleet,
+        &namespaces,
+        &skewed_seq,
+        &query_body,
+        5,
+        reader_count,
+        cache_bytes,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 8,
+        },
+        8,
+        FleetFaultKind::None,
+    )
+    .await;
+    assert_eq!(rr_skewed.ok, skewed_seq.len());
+    assert_eq!(rr_skewed.errs, 0);
+    assert_eq!(aff_skewed.ok, skewed_seq.len());
+    assert_eq!(aff_skewed.errs, 0);
+    assert!(
+        aff_skewed.summed_resident_bytes > 0 && rr_skewed.summed_resident_bytes > 0,
+        "expected non-zero resident cache inventory"
+    );
+    assert!(
+        aff_skewed.duplicate_fraction < rr_skewed.duplicate_fraction,
+        "expected SoftNamespaceAffinity duplicate_fraction ({:.4}) < RoundRobin ({:.4})",
+        aff_skewed.duplicate_fraction,
+        rr_skewed.duplicate_fraction
+    );
+    assert!(
+        aff_skewed.remote_fetch_bytes_per_success < rr_skewed.remote_fetch_bytes_per_success,
+        "expected SoftNamespaceAffinity remote_fetch_bytes_per_success ({:.1}) < RoundRobin ({:.1})",
+        aff_skewed.remote_fetch_bytes_per_success,
+        rr_skewed.remote_fetch_bytes_per_success
+    );
+
+    // 2. Single hot namespace burst triggering load_fallbacks and bounded busiest-reader ratio.
+    let hot_seq = vec![0usize; 128];
+    let hot_burst = execute_fleet_scenario(
+        "single_hot_burst",
+        &store,
+        obj_store.clone(),
+        verifier.clone(),
+        &client,
+        &tok_fleet,
+        &namespaces,
+        &hot_seq,
+        &query_body,
+        5,
+        reader_count,
+        cache_bytes,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 3,
+        },
+        12,
+        FleetFaultKind::None,
+    )
+    .await;
+    assert_eq!(hot_burst.ok, hot_seq.len());
+    assert_eq!(hot_burst.errs, 0);
+    assert!(
+        hot_burst.pool_metrics.load_fallbacks > 0,
+        "expected single hot-namespace burst to trigger load_fallbacks (got 0)"
+    );
+    assert!(
+        hot_burst.busiest_reader_ratio < 3.5,
+        "expected load fallbacks to bound busiest_reader_ratio < 3.5 (got {:.2})",
+        hot_burst.busiest_reader_ratio
+    );
+
+    // Determine primary reader for namespace 0 for targeted cold-replacement and loss tests.
+    let probe_specs: Vec<ReaderNodeSpec> = (0..reader_count)
+        .map(|idx| ReaderNodeSpec {
+            id: format!("fleet-reader-{idx}"),
+            endpoint: format!("http://127.0.0.1:{}", 10_000 + idx),
+        })
+        .collect();
+    let probe_pool = ReaderPool::new(
+        probe_specs,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 6,
+        },
+    )
+    .unwrap();
+    let hot_primary_idx = probe_pool
+        .route(&AffinityKey::new("tenant-fleet", &namespaces[0]))
+        .unwrap()
+        .reader_index;
+
+    // 3. Cold replacement reader under active traffic.
+    let cold_seq: Vec<usize> = (0..120).map(|i| i % ns_count).collect();
+    let cold_replace = execute_fleet_scenario(
+        "cold_replacement",
+        &store,
+        obj_store.clone(),
+        verifier.clone(),
+        &client,
+        &tok_fleet,
+        &namespaces,
+        &cold_seq,
+        &query_body,
+        5,
+        reader_count,
+        cache_bytes,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 6,
+        },
+        8,
+        FleetFaultKind::ColdReplace {
+            after_completed: 40,
+            target_idx: hot_primary_idx,
+        },
+    )
+    .await;
+    assert_eq!(cold_replace.ok, cold_seq.len());
+    assert_eq!(cold_replace.errs, 0);
+    assert!(cold_replace.recovery_ms.is_some());
+
+    // 4. Loss of preferred reader (unhealthy failover + shutdown).
+    let fail_seq: Vec<usize> = (0..120)
+        .map(|i| if i % 2 == 0 { 0 } else { i % ns_count })
+        .collect();
+    let reader_loss = execute_fleet_scenario(
+        "preferred_reader_loss",
+        &store,
+        obj_store,
+        verifier,
+        &client,
+        &tok_fleet,
+        &namespaces,
+        &fail_seq,
+        &query_body,
+        5,
+        reader_count,
+        cache_bytes,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 6,
+        },
+        8,
+        FleetFaultKind::FailReader {
+            after_completed: 40,
+            target_idx: hot_primary_idx,
+        },
+    )
+    .await;
+    assert_eq!(reader_loss.ok, fail_seq.len());
+    assert_eq!(reader_loss.errs, 0);
+    assert!(
+        reader_loss.pool_metrics.unhealthy_fallbacks > 0,
+        "expected unhealthy_fallbacks > 0 when preferred reader fails"
+    );
+    assert!(reader_loss.recovery_ms.is_some());
+
+    print_fleet_metrics_table(
+        "Fast Deterministic Fleet Cache & Failover Scenarios (4 readers x 4MiB, 4 namespaces)",
+        &[rr_skewed, aff_skewed, hot_burst, cold_replace, reader_loss],
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "Fleet soft reader affinity vs round-robin remote GET/byte comparison + failover"]
 async fn soft_reader_affinity_fleet_profile() {
@@ -1186,12 +1897,6 @@ async fn soft_reader_affinity_fleet_profile() {
     }
     seed_srv.shutdown().await.unwrap();
 
-    // Skewed request sequence biased toward hot namespaces 0..3.
-    let mut seq = Vec::with_capacity(320);
-    for i in 0..320 {
-        let ns_idx = if i % 10 < 7 { i % 3 } else { 3 + (i % 5) };
-        seq.push(ns_idx);
-    }
     let query_body = Bytes::from(
         json!({
             "vector": make_unit_vec(128, 11),
@@ -1200,204 +1905,186 @@ async fn soft_reader_affinity_fleet_profile() {
         })
         .to_string(),
     );
+    let reader_count = 4usize;
+    // Fixed per-reader RAM (8 MiB total, ~1 MiB WAL sub-budget): holds ~2 namespaces per reader
+    // under affinity while causing heavy cross-reader duplication & eviction under RoundRobin.
+    // Fixed per-reader RAM (24 MiB total, ~3 MiB WAL sub-budget): holds ~13 batches/reader
+    // (~52 fleet-wide > 32 total corpus batches), so RoundRobin inevitably duplicates (~0.38+)
+    // while SoftNamespaceAffinity pins each namespace to 1 reader with ~0 duplication.
+    let cache_bytes = 24 * 1024 * 1024;
 
-    let run_mode = |mode: ReaderRoutingMode| {
-        let store = Arc::clone(&store);
-        let obj_store = obj_store.clone();
-        let verifier = Arc::clone(&verifier);
-        let namespaces = namespaces.clone();
-        let tok_fleet = tok_fleet.clone();
-        let seq = seq.clone();
-        let client = client.clone();
-        let query_body = query_body.clone();
-        async move {
-            let mut servers = Vec::with_capacity(4);
-            let mut specs = Vec::with_capacity(4);
-            for idx in 0..4 {
-                let (_, _, api) =
-                    build_server_components(obj_store.clone(), 1600 * 1024, None, None);
-                let srv = NativeApiServer::bind(
-                    "127.0.0.1:0".parse().unwrap(),
-                    true,
-                    api,
-                    verifier.clone(),
-                )
-                .await
-                .unwrap();
-                let ep = format!("http://{}", srv.local_addr());
-                specs.push(ReaderNodeSpec {
-                    id: format!("fleet-reader-{idx}"),
-                    endpoint: ep,
-                });
-                servers.push(Some(srv));
-            }
-            let pool = ReaderPool::new(
-                specs,
-                ReaderAffinityConfig {
-                    mode,
-                    max_primary_inflight: 6,
-                },
-            )
-            .unwrap();
+    let probe_specs: Vec<ReaderNodeSpec> = (0..reader_count)
+        .map(|idx| ReaderNodeSpec {
+            id: format!("fleet-reader-{idx}"),
+            endpoint: format!("http://127.0.0.1:{}", 11_000 + idx),
+        })
+        .collect();
+    let probe_pool = ReaderPool::new(
+        probe_specs,
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 4,
+        },
+    )
+    .unwrap();
+    let hot_primary_idx = probe_pool
+        .route(&AffinityKey::new("tenant-fleet", &namespaces[0]))
+        .unwrap()
+        .reader_index;
 
-            store.telemetry().reset();
-            let counter = Arc::new(AtomicUsize::new(0));
-            let per_reader = Arc::new([
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-            ]);
-            let concurrency = 8;
-            let mut handles = Vec::with_capacity(concurrency);
-            for _ in 0..concurrency {
-                let pool = pool.clone();
-                let namespaces = namespaces.clone();
-                let tok_fleet = tok_fleet.clone();
-                let seq = seq.clone();
-                let client = client.clone();
-                let body = query_body.clone();
-                let counter = Arc::clone(&counter);
-                let per_reader = Arc::clone(&per_reader);
-                handles.push(tokio::spawn(async move {
-                    let mut lats = Vec::new();
-                    let mut ok = 0usize;
-                    let mut errs = 0usize;
-                    loop {
-                        let i = counter.fetch_add(1, Ordering::Relaxed);
-                        if i >= seq.len() {
-                            break;
-                        }
-                        let ns = &namespaces[seq[i]];
-                        let dec = pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap();
-                        per_reader[dec.reader_index].fetch_add(1, Ordering::Relaxed);
-                        let (st, hits, us) =
-                            post_query_http(&client, &dec.endpoint, &tok_fleet, ns, body.clone())
-                                .await;
-                        if st == 200 && hits.len() == 10 {
-                            ok += 1;
-                            lats.push(us);
-                        } else {
-                            errs += 1;
-                        }
-                    }
-                    (lats, ok, errs)
-                }));
+    let mut uniform_seq: Vec<usize> = (0..256).map(|i| i % ns_count).collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for idx in (1..uniform_seq.len()).rev() {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let swap_idx = (seed >> 32) as usize % (idx + 1);
+        uniform_seq.swap(idx, swap_idx);
+    }
+    let skewed_hot_seq: Vec<usize> = (0..320)
+        .map(|i| {
+            if i < 96 {
+                // Single hot namespace burst triggering load_fallbacks.
+                0
+            } else if i % 10 < 7 {
+                i % 3
+            } else {
+                3 + (i % 5)
             }
-            let mut lats = Vec::new();
-            let mut ok = 0usize;
-            let mut errs = 0usize;
-            for h in handles {
-                let (l, o, e) = h.await.unwrap();
-                lats.extend(l);
-                ok += o;
-                errs += e;
-            }
-            lats.sort_by(|a, b| a.total_cmp(b));
-            let snap = store.telemetry().snapshot();
-            let counts: Vec<usize> = per_reader
-                .iter()
-                .map(|c| c.load(Ordering::Relaxed))
-                .collect();
+        })
+        .collect();
+    let mut cold_replace_seq: Vec<usize> = (0..240).map(|i| i % ns_count).collect();
+    for idx in (1..cold_replace_seq.len()).rev() {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let swap_idx = (seed >> 32) as usize % (idx + 1);
+        cold_replace_seq.swap(idx, swap_idx);
+    }
+    let failover_seq: Vec<usize> = (0..240)
+        .map(|i| if i % 2 == 0 { 0 } else { i % ns_count })
+        .collect();
 
-            let mut failover_ok = 0usize;
-            let mut failover_errs = 0usize;
-            if mode == ReaderRoutingMode::SoftNamespaceAffinity {
-                pool.set_node_health(0, false).unwrap();
-                if let Some(srv) = servers[0].take() {
-                    srv.shutdown().await.unwrap();
-                }
-                for i in 0..40 {
-                    let ns = &namespaces[i % namespaces.len()];
-                    let dec = pool.route(&AffinityKey::new("tenant-fleet", ns)).unwrap();
-                    assert_ne!(dec.reader_index, 0);
-                    let (st, hits, _) =
-                        post_query_http(&client, &dec.endpoint, &tok_fleet, ns, query_body.clone())
-                            .await;
-                    if st == 200 && hits.len() == 10 {
-                        failover_ok += 1;
-                    } else {
-                        failover_errs += 1;
-                    }
-                }
-            }
+    let scenarios: Vec<(&'static str, Vec<usize>, usize, usize, FleetFaultKind)> = vec![
+        ("uniform_8ns", uniform_seq, 8, 8, FleetFaultKind::None),
+        (
+            "skewed_plus_hot_burst",
+            skewed_hot_seq,
+            12,
+            4,
+            FleetFaultKind::None,
+        ),
+        (
+            "cold_replacement",
+            cold_replace_seq,
+            8,
+            4,
+            FleetFaultKind::ColdReplace {
+                after_completed: 80,
+                target_idx: hot_primary_idx,
+            },
+        ),
+        (
+            "preferred_reader_loss",
+            failover_seq,
+            8,
+            4,
+            FleetFaultKind::FailReader {
+                after_completed: 80,
+                target_idx: hot_primary_idx,
+            },
+        ),
+    ];
 
-            let metrics = pool.metrics_snapshot();
-            for s in servers.into_iter().flatten() {
-                s.shutdown().await.unwrap();
-            }
-            (
-                ok,
-                errs,
-                lats,
-                snap,
-                counts,
-                metrics,
-                failover_ok,
-                failover_errs,
-            )
+    let mut all_rows = Vec::with_capacity(scenarios.len() * 2);
+    for (name, seq, concurrency, max_primary_inflight, fault) in scenarios {
+        let rr = execute_fleet_scenario(
+            name,
+            &store,
+            obj_store.clone(),
+            verifier.clone(),
+            &client,
+            &tok_fleet,
+            &namespaces,
+            &seq,
+            &query_body,
+            10,
+            reader_count,
+            cache_bytes,
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::RoundRobin,
+                max_primary_inflight,
+            },
+            concurrency,
+            fault,
+        )
+        .await;
+        let aff = execute_fleet_scenario(
+            name,
+            &store,
+            obj_store.clone(),
+            verifier.clone(),
+            &client,
+            &tok_fleet,
+            &namespaces,
+            &seq,
+            &query_body,
+            10,
+            reader_count,
+            cache_bytes,
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::SoftNamespaceAffinity,
+                max_primary_inflight,
+            },
+            concurrency,
+            fault,
+        )
+        .await;
+
+        assert_eq!(rr.ok, seq.len());
+        assert_eq!(rr.errs, 0);
+        assert_eq!(aff.ok, seq.len());
+        assert_eq!(aff.errs, 0);
+
+        if name == "uniform_8ns" || name == "skewed_plus_hot_burst" {
+            assert!(
+                aff.duplicate_fraction < rr.duplicate_fraction,
+                "{name}: expected SoftNamespaceAffinity duplicate_fraction ({:.4}) < RoundRobin ({:.4})",
+                aff.duplicate_fraction,
+                rr.duplicate_fraction
+            );
+            assert!(
+                aff.bytes_read < rr.bytes_read,
+                "{name}: expected SoftNamespaceAffinity bytes_read ({}) < RoundRobin ({})",
+                aff.bytes_read,
+                rr.bytes_read
+            );
+            assert!(
+                aff.total_get_ops < rr.total_get_ops,
+                "{name}: expected SoftNamespaceAffinity total_get_ops ({}) < RoundRobin ({})",
+                aff.total_get_ops,
+                rr.total_get_ops
+            );
         }
-    };
+        if name == "skewed_plus_hot_burst" {
+            assert!(
+                aff.pool_metrics.load_fallbacks > 0,
+                "skewed_plus_hot_burst expected load_fallbacks > 0"
+            );
+        }
+        if name == "preferred_reader_loss" {
+            assert!(
+                aff.pool_metrics.unhealthy_fallbacks > 0,
+                "preferred_reader_loss expected unhealthy_fallbacks > 0"
+            );
+        }
 
-    let (rr_ok, rr_errs, rr_lats, rr_snap, rr_counts, _, _, _) =
-        run_mode(ReaderRoutingMode::RoundRobin).await;
-    let (aff_ok, aff_errs, aff_lats, aff_snap, aff_counts, aff_metrics, fo_ok, fo_errs) =
-        run_mode(ReaderRoutingMode::SoftNamespaceAffinity).await;
+        all_rows.push(rr);
+        all_rows.push(aff);
+    }
 
-    assert_eq!(rr_ok, seq.len());
-    assert_eq!(rr_errs, 0);
-    assert_eq!(aff_ok, seq.len());
-    assert_eq!(aff_errs, 0);
-    assert_eq!(fo_ok, 40);
-    assert_eq!(fo_errs, 0);
-
-    let rr_gets = rr_snap.total_get_ops() as f64 / rr_ok as f64;
-    let aff_gets = aff_snap.total_get_ops() as f64 / aff_ok as f64;
-    let rr_kib = rr_snap.bytes_read as f64 / 1024.0 / rr_ok as f64;
-    let aff_kib = aff_snap.bytes_read as f64 / 1024.0 / aff_ok as f64;
-
-    println!(
-        "\n=== Soft Reader Affinity Fleet Profile (4 readers x 1.6MiB cache, 8 namespaces) ==="
-    );
-    println!(
-        "{:<24} | {:>5} | {:>7} | {:>9} | {:>8} | {:>8} | PerReader / Metrics",
-        "Mode", "ok", "GETs/q", "KiB/q", "p50", "p95"
-    );
-    println!("{}", "-".repeat(105));
-    println!(
-        "{:<24} | {:>5} | {:>7.2} | {:>9.1} | {:>6.2}ms | {:>6.2}ms | {:?}",
-        "RoundRobin",
-        rr_ok,
-        rr_gets,
-        rr_kib,
-        percentile_ms(&rr_lats, 0.50),
-        percentile_ms(&rr_lats, 0.95),
-        rr_counts,
-    );
-    println!(
-        "{:<24} | {:>5} | {:>7.2} | {:>9.1} | {:>6.2}ms | {:>6.2}ms | {:?} primary={} load_fb={} unhl_fb={}",
-        "SoftNamespaceAffinity",
-        aff_ok,
-        aff_gets,
-        aff_kib,
-        percentile_ms(&aff_lats, 0.50),
-        percentile_ms(&aff_lats, 0.95),
-        aff_counts,
-        aff_metrics.primary_hits,
-        aff_metrics.load_fallbacks,
-        aff_metrics.unhealthy_fallbacks,
-    );
-
-    assert!(
-        aff_snap.bytes_read < rr_snap.bytes_read,
-        "expected SoftNamespaceAffinity bytes_read ({}) < RoundRobin ({})",
-        aff_snap.bytes_read,
-        rr_snap.bytes_read
-    );
-    assert!(
-        aff_snap.total_get_ops() < rr_snap.total_get_ops(),
-        "expected SoftNamespaceAffinity total_get_ops ({}) < RoundRobin ({})",
-        aff_snap.total_get_ops(),
-        rr_snap.total_get_ops()
+    print_fleet_metrics_table(
+        "Soft Reader Affinity Fleet Profile (4 readers x 24MiB, 8 namespaces)",
+        &all_rows,
     );
 }

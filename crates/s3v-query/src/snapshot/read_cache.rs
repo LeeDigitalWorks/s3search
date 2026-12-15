@@ -3351,6 +3351,15 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             .sum()
     }
 
+    pub(super) fn for_each_resident<F: FnMut(&K, usize)>(&self, mut f: F) {
+        for stripe_lock in self.stripes.iter() {
+            let stripe = stripe_lock.read();
+            for slot in stripe.entries.slots.iter().flatten() {
+                f(slot.entry.key.as_ref(), slot.entry.charge);
+            }
+        }
+    }
+
     pub(super) fn peek(&self, key: &K) -> bool {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
