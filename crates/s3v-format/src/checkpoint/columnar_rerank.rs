@@ -1143,12 +1143,15 @@ pub fn decode_colocated_cluster_block(payload: &[u8]) -> Result<(Range<usize>, R
     ))
 }
 
-/// Decodes a single vector row slice fetched via `ColumnarRerankHeader::vector_row_range`.
-pub fn decode_columnar_vector_slice(
+/// Decodes a single vector row slice fetched via `ColumnarRerankHeader::vector_row_range`
+/// into `out`, clearing `out` upfront and clearing `out` on any decode error.
+pub fn decode_columnar_vector_into(
     slice: &[u8],
     dimension: usize,
     precision: VectorStoragePrecision,
-) -> Result<Vec<f32>> {
+    out: &mut Vec<f32>,
+) -> Result<()> {
+    out.clear();
     if !(1..=MAX_DIMENSION).contains(&dimension) {
         return Err(corrupt("invalid columnar vector dimension"));
     }
@@ -1158,32 +1161,126 @@ pub fn decode_columnar_vector_slice(
     if slice.len() != expected {
         return Err(corrupt("columnar vector slice length mismatch"));
     }
-    let mut out = Vec::with_capacity(dimension);
+    out.reserve(dimension);
     match precision {
-        VectorStoragePrecision::F32 => {
-            for chunk in slice.chunks_exact(4) {
-                let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if !value.is_finite() {
-                    return Err(corrupt(
-                        "non-finite f32 coordinate in columnar vector slice",
-                    ));
-                }
-                out.push(value);
-            }
+        VectorStoragePrecision::F32 => decode_f32_slice_into(slice, out),
+        VectorStoragePrecision::F16 => decode_f16_slice_into(slice, out),
+    }
+}
+
+#[inline]
+fn decode_f32_slice_into(slice: &[u8], out: &mut Vec<f32>) -> Result<()> {
+    let (chunks, rem) = slice.as_chunks::<32>();
+    for chunk in chunks {
+        let words = [
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+            u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+            u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]),
+            u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]),
+            u32::from_le_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]),
+            u32::from_le_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]),
+        ];
+        let mut non_finite = 0_u32;
+        for &bits in &words {
+            non_finite |= u32::from((bits & 0x7f80_0000) == 0x7f80_0000);
         }
-        VectorStoragePrecision::F16 => {
-            for chunk in slice.chunks_exact(2) {
-                let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if non_finite != 0 {
+            out.clear();
+            return Err(corrupt(
+                "non-finite f32 coordinate in columnar vector slice",
+            ));
+        }
+        let vals = words.map(f32::from_bits);
+        out.extend_from_slice(&vals);
+    }
+
+    let (rem_words, tail) = rem.as_chunks::<4>();
+    debug_assert!(tail.is_empty());
+    for word in rem_words {
+        let bits = u32::from_le_bytes(*word);
+        if (bits & 0x7f80_0000) == 0x7f80_0000 {
+            out.clear();
+            return Err(corrupt(
+                "non-finite f32 coordinate in columnar vector slice",
+            ));
+        }
+        out.push(f32::from_bits(bits));
+    }
+    Ok(())
+}
+
+#[inline]
+fn decode_f16_slice_into(slice: &[u8], out: &mut Vec<f32>) -> Result<()> {
+    let (chunks, rem) = slice.as_chunks::<16>();
+    for chunk in chunks {
+        let lanes = [
+            u16::from_le_bytes([chunk[0], chunk[1]]),
+            u16::from_le_bytes([chunk[2], chunk[3]]),
+            u16::from_le_bytes([chunk[4], chunk[5]]),
+            u16::from_le_bytes([chunk[6], chunk[7]]),
+            u16::from_le_bytes([chunk[8], chunk[9]]),
+            u16::from_le_bytes([chunk[10], chunk[11]]),
+            u16::from_le_bytes([chunk[12], chunk[13]]),
+            u16::from_le_bytes([chunk[14], chunk[15]]),
+        ];
+        let mut special = 0_u16;
+        for &raw in &lanes {
+            // True iff binary16 exponent is 0 (zero/subnormal) or 31 (Inf/NaN).
+            special |= u16::from((raw & 0x7c00).wrapping_sub(0x0400) >= 0x7800);
+        }
+        if special == 0 {
+            let vals = lanes.map(|raw| {
+                f32::from_bits(
+                    (u32::from(raw & 0x8000) << 16)
+                        | ((u32::from(raw & 0x7fff) + (112 << 10)) << 13),
+                )
+            });
+            out.extend_from_slice(&vals);
+        } else {
+            let mut vals = [0.0_f32; 8];
+            for (dst, &raw) in vals.iter_mut().zip(&lanes) {
                 let value = f16_to_f32(raw);
                 if !value.is_finite() {
+                    out.clear();
                     return Err(corrupt(
                         "non-finite f16 coordinate in columnar vector slice",
                     ));
                 }
-                out.push(value);
+                *dst = value;
             }
+            out.extend_from_slice(&vals);
         }
     }
+
+    let (rem_words, tail) = rem.as_chunks::<2>();
+    debug_assert!(tail.is_empty());
+    for word in rem_words {
+        let raw = u16::from_le_bytes(*word);
+        let value = f16_to_f32(raw);
+        if !value.is_finite() {
+            out.clear();
+            return Err(corrupt(
+                "non-finite f16 coordinate in columnar vector slice",
+            ));
+        }
+        out.push(value);
+    }
+    Ok(())
+}
+
+/// Decodes a single vector row slice fetched via `ColumnarRerankHeader::vector_row_range`.
+pub fn decode_columnar_vector_slice(
+    slice: &[u8],
+    dimension: usize,
+    precision: VectorStoragePrecision,
+) -> Result<Vec<f32>> {
+    if !(1..=MAX_DIMENSION).contains(&dimension) {
+        return Err(corrupt("invalid columnar vector dimension"));
+    }
+    let mut out = Vec::with_capacity(dimension);
+    decode_columnar_vector_into(slice, dimension, precision, &mut out)?;
     Ok(out)
 }
 
@@ -2243,5 +2340,560 @@ mod tests {
         assert!(multi.len() >= 2);
         assert_eq!(multi[0].2.precision, VectorStoragePrecision::F32);
         assert_eq!(multi[1].2.precision, VectorStoragePrecision::F16);
+    }
+
+    #[test]
+    fn decode_columnar_vector_f16_exhaustive_u16_parity_and_rejection() {
+        let mut finite_raw = Vec::with_capacity(63_488);
+        let mut normal_raw = Vec::with_capacity(61_440);
+        let mut non_finite_raw = Vec::with_capacity(2_048);
+
+        for raw in 0_u16..=u16::MAX {
+            let expected = f16_to_f32(raw);
+            if expected.is_finite() {
+                finite_raw.push(raw);
+                if (raw & 0x7c00) != 0 {
+                    normal_raw.push(raw);
+                }
+            } else {
+                non_finite_raw.push(raw);
+            }
+        }
+        assert_eq!(finite_raw.len(), 63_488);
+        assert_eq!(normal_raw.len(), 61_440);
+        assert_eq!(non_finite_raw.len(), 2_048);
+
+        // 1. Verify all 61,440 normal F16 values in pure-normal 8-lane chunks (fast path).
+        let mut out = Vec::new();
+        for group in normal_raw.chunks_exact(8) {
+            let mut bytes = [0_u8; 16];
+            for (idx, &raw) in group.iter().enumerate() {
+                bytes[idx * 2..idx * 2 + 2].copy_from_slice(&raw.to_le_bytes());
+            }
+            decode_columnar_vector_into(&bytes, 8, VectorStoragePrecision::F16, &mut out).unwrap();
+            assert_eq!(out.len(), 8);
+            for (idx, &raw) in group.iter().enumerate() {
+                assert_eq!(
+                    out[idx].to_bits(),
+                    f16_to_f32(raw).to_bits(),
+                    "fast-path bit mismatch raw={raw:#06x}"
+                );
+            }
+            let alloc_decoded =
+                decode_columnar_vector_slice(&bytes, 8, VectorStoragePrecision::F16).unwrap();
+            assert_eq!(
+                alloc_decoded
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Verify every finite u16 (zeros, subnormals, normals) across chunk lanes 0..8 and tail.
+        let mut chunk_bytes = [0_u8; 16];
+        let mut tail_bytes = [0_u8; 18]; // dim = 9: 8-lane chunk + 1 tail lane
+        for (idx, &raw) in finite_raw.iter().enumerate() {
+            let expected_bits = f16_to_f32(raw).to_bits();
+            let lane = idx % 8;
+
+            for lane_i in 0..8 {
+                let v = if lane_i == lane { raw } else { 0x3c00_u16 };
+                chunk_bytes[lane_i * 2..lane_i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&[999.0_f32; 3]);
+            decode_columnar_vector_into(&chunk_bytes, 8, VectorStoragePrecision::F16, &mut out)
+                .unwrap();
+            assert_eq!(out.len(), 8);
+            assert_eq!(
+                out[lane].to_bits(),
+                expected_bits,
+                "chunk lane={lane} mismatch raw={raw:#06x}"
+            );
+
+            // Tail position (index 8 of dim = 9) preceded by a normal 8-lane chunk.
+            for lane_i in 0..8 {
+                tail_bytes[lane_i * 2..lane_i * 2 + 2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            }
+            tail_bytes[16..18].copy_from_slice(&raw.to_le_bytes());
+            decode_columnar_vector_into(&tail_bytes, 9, VectorStoragePrecision::F16, &mut out)
+                .unwrap();
+            assert_eq!(out.len(), 9);
+            assert_eq!(
+                out[8].to_bits(),
+                expected_bits,
+                "tail mismatch raw={raw:#06x}"
+            );
+        }
+
+        // 3. Explicit boundary IEEE-754 binary16 bit patterns across every lane 0..8 and tail.
+        let boundary_cases: &[(&str, u16, u32)] = &[
+            ("pos_zero", 0x0000, 0x0000_0000),
+            ("neg_zero", 0x8000, 0x8000_0000),
+            ("min_pos_subnormal", 0x0001, 2.0_f32.powi(-24).to_bits()),
+            (
+                "max_pos_subnormal",
+                0x03ff,
+                (1023.0_f32 * 2.0_f32.powi(-24)).to_bits(),
+            ),
+            ("min_neg_subnormal", 0x8001, (-2.0_f32.powi(-24)).to_bits()),
+            (
+                "max_neg_subnormal",
+                0x83ff,
+                (-1023.0_f32 * 2.0_f32.powi(-24)).to_bits(),
+            ),
+            ("min_pos_normal", 0x0400, 2.0_f32.powi(-14).to_bits()),
+            ("max_pos_normal", 0x7bff, 65504.0_f32.to_bits()),
+            ("min_neg_normal", 0x8400, (-2.0_f32.powi(-14)).to_bits()),
+            ("max_neg_normal", 0xfbff, (-65504.0_f32).to_bits()),
+        ];
+        for &(name, raw, expected_bits) in boundary_cases {
+            assert_eq!(f16_to_f32(raw).to_bits(), expected_bits, "case={name}");
+            for pos in 0..9 {
+                let mut bytes = [0_u8; 18];
+                for lane_i in 0..9 {
+                    let v = if lane_i == pos { raw } else { 0x3c00_u16 };
+                    bytes[lane_i * 2..lane_i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                decode_columnar_vector_into(&bytes, 9, VectorStoragePrecision::F16, &mut out)
+                    .unwrap();
+                assert_eq!(out[pos].to_bits(), expected_bits, "case={name} pos={pos}");
+                let slice_vec =
+                    decode_columnar_vector_slice(&bytes, 9, VectorStoragePrecision::F16).unwrap();
+                assert_eq!(
+                    slice_vec[pos].to_bits(),
+                    expected_bits,
+                    "slice case={name} pos={pos}"
+                );
+            }
+        }
+
+        // 4. Reject every non-finite u16 (Inf, -Inf, quiet/signaling NaN) at every lane 0..8 and tail.
+        for &bad_raw in &non_finite_raw {
+            for pos in 0..9 {
+                // Include a valid first chunk (dim = 17) when testing later chunk/tail to verify
+                // partial decoded prefix is cleared on error.
+                let mut bytes = [0_u8; 34];
+                for lane_i in 0..17 {
+                    let v = if lane_i == pos + 8 {
+                        bad_raw
+                    } else {
+                        0x3c00_u16
+                    };
+                    bytes[lane_i * 2..lane_i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                out.clear();
+                out.extend_from_slice(&[42.0_f32; 5]);
+                let err =
+                    decode_columnar_vector_into(&bytes, 17, VectorStoragePrecision::F16, &mut out)
+                        .unwrap_err();
+                assert!(
+                    matches!(err, FormatError::Corrupt(ref msg) if msg == "checkpoint non-finite f16 coordinate in columnar vector slice"),
+                    "unexpected error for bad_raw={bad_raw:#06x} pos={pos}: {err:?}"
+                );
+                assert!(
+                    out.is_empty(),
+                    "out must be cleared on F16 error bad_raw={bad_raw:#06x} pos={pos}"
+                );
+                assert!(matches!(
+                    decode_columnar_vector_slice(&bytes, 17, VectorStoragePrecision::F16),
+                    Err(FormatError::Corrupt(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn decode_columnar_vector_table_driven_f32_and_f16_contracts() {
+        let dims = [1_usize, 7, 8, 9, 13, 128, 768, 1536, 4096];
+        let mut reused_out = vec![123.456_f32; 33];
+
+        for &dim in &dims {
+            // F32: normal + negative zero + positive zero + F32 subnormal.
+            let f32_vals: Vec<f32> = (0..dim)
+                .map(|i| match i % 11 {
+                    0 => 0.0_f32,
+                    1 => -0.0_f32,
+                    2 => f32::from_bits(0x0000_0001), // min positive subnormal
+                    3 => f32::from_bits(0x807f_ffff), // max negative subnormal
+                    _ => ((i as f32) - (dim as f32) * 0.5) * 0.03125,
+                })
+                .collect();
+            let mut f32_bytes = Vec::with_capacity(dim * 4);
+            for &v in &f32_vals {
+                f32_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+
+            decode_columnar_vector_into(
+                &f32_bytes,
+                dim,
+                VectorStoragePrecision::F32,
+                &mut reused_out,
+            )
+            .unwrap();
+            assert_eq!(reused_out.len(), dim, "f32 len dim={dim}");
+            for (i, (&got, &want)) in reused_out.iter().zip(&f32_vals).enumerate() {
+                assert_eq!(got.to_bits(), want.to_bits(), "f32 dim={dim} idx={i}");
+            }
+            let f32_alloc =
+                decode_columnar_vector_slice(&f32_bytes, dim, VectorStoragePrecision::F32).unwrap();
+            assert_eq!(
+                f32_alloc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                f32_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // F16: normal + zeros + F16 subnormals.
+            let f16_raw: Vec<u16> = (0..dim)
+                .map(|i| match i % 13 {
+                    0 => 0x0000,
+                    1 => 0x8000,
+                    2 => 0x0001,
+                    3 => 0x83ff,
+                    4 => 0x0400,
+                    5 => 0xfbff,
+                    _ => {
+                        let v = ((i % 200) as f32 - 100.0) * 0.0625;
+                        f32_to_f16(v)
+                    }
+                })
+                .collect();
+            let mut f16_bytes = Vec::with_capacity(dim * 2);
+            for &raw in &f16_raw {
+                f16_bytes.extend_from_slice(&raw.to_le_bytes());
+            }
+
+            decode_columnar_vector_into(
+                &f16_bytes,
+                dim,
+                VectorStoragePrecision::F16,
+                &mut reused_out,
+            )
+            .unwrap();
+            assert_eq!(reused_out.len(), dim, "f16 len dim={dim}");
+            for (i, (&got, &raw)) in reused_out.iter().zip(&f16_raw).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    f16_to_f32(raw).to_bits(),
+                    "f16 dim={dim} idx={i}"
+                );
+            }
+            let f16_alloc =
+                decode_columnar_vector_slice(&f16_bytes, dim, VectorStoragePrecision::F16).unwrap();
+            assert_eq!(
+                f16_alloc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                f16_raw
+                    .iter()
+                    .map(|&r| f16_to_f32(r).to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Pre-populated buffer shrinks cleanly when decoding smaller vector.
+        let one_f32 = 3.25_f32.to_le_bytes();
+        decode_columnar_vector_into(&one_f32, 1, VectorStoragePrecision::F32, &mut reused_out)
+            .unwrap();
+        assert_eq!(reused_out.len(), 1);
+        assert_eq!(reused_out[0].to_bits(), 3.25_f32.to_bits());
+
+        // Table-driven invalid dimension and slice length mismatch cases.
+        let error_cases: &[(&str, &[u8], usize, VectorStoragePrecision)] = &[
+            ("zero_dim_f32", &[], 0, VectorStoragePrecision::F32),
+            ("zero_dim_f16", &[], 0, VectorStoragePrecision::F16),
+            (
+                "oversized_dim",
+                &one_f32,
+                MAX_DIMENSION + 1,
+                VectorStoragePrecision::F32,
+            ),
+            (
+                "usize_max_dim_overflow",
+                &one_f32,
+                usize::MAX,
+                VectorStoragePrecision::F32,
+            ),
+            (
+                "short_slice_f32",
+                &one_f32[..3],
+                1,
+                VectorStoragePrecision::F32,
+            ),
+            ("long_slice_f32", &[0_u8; 8], 1, VectorStoragePrecision::F32),
+            (
+                "short_slice_f16",
+                &[0_u8; 1],
+                1,
+                VectorStoragePrecision::F16,
+            ),
+            ("long_slice_f16", &[0_u8; 4], 1, VectorStoragePrecision::F16),
+        ];
+        for &(name, slice, dim, precision) in error_cases {
+            reused_out.clear();
+            reused_out.extend_from_slice(&[77.0_f32; 4]);
+            assert!(
+                matches!(
+                    decode_columnar_vector_into(slice, dim, precision, &mut reused_out),
+                    Err(FormatError::Corrupt(_))
+                ),
+                "expected Corrupt for into case={name}"
+            );
+            assert!(
+                reused_out.is_empty(),
+                "expected cleared out for case={name}"
+            );
+            assert!(
+                matches!(
+                    decode_columnar_vector_slice(slice, dim, precision),
+                    Err(FormatError::Corrupt(_))
+                ),
+                "expected Corrupt for slice case={name}"
+            );
+        }
+
+        // Non-finite F32 at every chunk lane 0..8 (after a valid 8-lane prefix) and tail positions.
+        let non_finite_f32_bits: &[(&str, u32)] = &[
+            ("pos_inf", f32::INFINITY.to_bits()),
+            ("neg_inf", f32::NEG_INFINITY.to_bits()),
+            ("quiet_nan", f32::NAN.to_bits()),
+            ("signaling_nan", 0x7f80_0001),
+            ("neg_payload_nan", 0xffff_ffff),
+        ];
+        for &(kind, bad_bits) in non_finite_f32_bits {
+            // dim = 19: chunk0 (0..8 valid), chunk1 (8..16), tail (16..19)
+            for pos in 8..19 {
+                let mut bytes = [0_u8; 19 * 4];
+                for i in 0..19 {
+                    let bits = if i == pos {
+                        bad_bits
+                    } else {
+                        (1.0_f32 + i as f32).to_bits()
+                    };
+                    bytes[i * 4..i * 4 + 4].copy_from_slice(&bits.to_le_bytes());
+                }
+                reused_out.clear();
+                reused_out.extend_from_slice(&[5.0_f32; 3]);
+                let err = decode_columnar_vector_into(
+                    &bytes,
+                    19,
+                    VectorStoragePrecision::F32,
+                    &mut reused_out,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, FormatError::Corrupt(ref msg) if msg == "checkpoint non-finite f32 coordinate in columnar vector slice"),
+                    "unexpected error kind={kind} pos={pos}: {err:?}"
+                );
+                assert!(
+                    reused_out.is_empty(),
+                    "out not cleared kind={kind} pos={pos}"
+                );
+                assert!(matches!(
+                    decode_columnar_vector_slice(&bytes, 19, VectorStoragePrecision::F32),
+                    Err(FormatError::Corrupt(_))
+                ));
+            }
+        }
+    }
+
+    fn baseline_scalar_decode_into(
+        slice: &[u8],
+        dimension: usize,
+        precision: VectorStoragePrecision,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        out.clear();
+        if !(1..=MAX_DIMENSION).contains(&dimension) {
+            return Err(corrupt("invalid columnar vector dimension"));
+        }
+        let expected = dimension
+            .checked_mul(precision.bytes_per_element())
+            .ok_or_else(|| corrupt("columnar vector slice size overflow"))?;
+        if slice.len() != expected {
+            return Err(corrupt("columnar vector slice length mismatch"));
+        }
+        out.reserve(dimension);
+        match precision {
+            VectorStoragePrecision::F32 => {
+                for chunk in slice.chunks_exact(4) {
+                    let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if !value.is_finite() {
+                        out.clear();
+                        return Err(corrupt(
+                            "non-finite f32 coordinate in columnar vector slice",
+                        ));
+                    }
+                    out.push(value);
+                }
+            }
+            VectorStoragePrecision::F16 => {
+                for chunk in slice.chunks_exact(2) {
+                    let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let value = f16_to_f32(raw);
+                    if !value.is_finite() {
+                        out.clear();
+                        return Err(corrupt(
+                            "non-finite f16 coordinate in columnar vector slice",
+                        ));
+                    }
+                    out.push(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn baseline_scalar_decode_slice(
+        slice: &[u8],
+        dimension: usize,
+        precision: VectorStoragePrecision,
+    ) -> Result<Vec<f32>> {
+        let mut out = Vec::with_capacity(dimension);
+        baseline_scalar_decode_into(slice, dimension, precision, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark comparing scalar vs chunked columnar vector decode"]
+    fn columnar_vector_decode_microbench() {
+        use std::{hint::black_box, time::Instant};
+
+        let dims = [128_usize, 768, 1536, 4096];
+        let patterns = [("all_normal", false), ("mixed_zero_subnormal", true)];
+
+        println!(
+            "{:<6} {:<20} {:>5} {:>10} {:>12} {:>12} {:>12} {:>12} {:>8} {:>8}",
+            "prec",
+            "pattern",
+            "dim",
+            "iters",
+            "base_slice",
+            "opt_slice",
+            "base_into",
+            "opt_into",
+            "sp_slc",
+            "sp_into"
+        );
+
+        for &precision in &[VectorStoragePrecision::F16, VectorStoragePrecision::F32] {
+            for &(pattern_name, mixed) in &patterns {
+                for &dim in &dims {
+                    let mut raw_bytes = Vec::with_capacity(dim * precision.bytes_per_element());
+                    for i in 0..dim {
+                        let v = if mixed && i % 16 == 0 {
+                            0.0_f32
+                        } else if mixed && i % 16 == 5 {
+                            if precision == VectorStoragePrecision::F16 {
+                                f16_to_f32(0x0003)
+                            } else {
+                                f32::from_bits(0x0000_0003)
+                            }
+                        } else {
+                            let val = (((i * 29 + 7) % 100) as f32 + 1.0) * 0.03125;
+                            if i % 2 == 0 { val } else { -val }
+                        };
+                        match precision {
+                            VectorStoragePrecision::F32 => {
+                                raw_bytes.extend_from_slice(&v.to_le_bytes())
+                            }
+                            VectorStoragePrecision::F16 => {
+                                raw_bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes())
+                            }
+                        }
+                    }
+
+                    // Parity check before timing.
+                    let mut buf_base = Vec::with_capacity(dim);
+                    let mut buf_opt = Vec::with_capacity(dim);
+                    baseline_scalar_decode_into(&raw_bytes, dim, precision, &mut buf_base).unwrap();
+                    decode_columnar_vector_into(&raw_bytes, dim, precision, &mut buf_opt).unwrap();
+                    assert_eq!(
+                        buf_base.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        buf_opt.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+
+                    let iters: usize = match dim {
+                        128 => 500_000,
+                        768 => 100_000,
+                        1536 => 50_000,
+                        _ => 20_000,
+                    };
+
+                    // Warmup.
+                    for _ in 0..1000 {
+                        baseline_scalar_decode_into(
+                            black_box(&raw_bytes),
+                            dim,
+                            precision,
+                            &mut buf_base,
+                        )
+                        .unwrap();
+                        black_box(&buf_base);
+                        decode_columnar_vector_into(
+                            black_box(&raw_bytes),
+                            dim,
+                            precision,
+                            &mut buf_opt,
+                        )
+                        .unwrap();
+                        black_box(&buf_opt);
+                    }
+
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        let v = baseline_scalar_decode_slice(black_box(&raw_bytes), dim, precision)
+                            .unwrap();
+                        black_box(v);
+                    }
+                    let base_slice_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        let v = decode_columnar_vector_slice(black_box(&raw_bytes), dim, precision)
+                            .unwrap();
+                        black_box(v);
+                    }
+                    let opt_slice_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+
+                    let t2 = Instant::now();
+                    for _ in 0..iters {
+                        baseline_scalar_decode_into(
+                            black_box(&raw_bytes),
+                            dim,
+                            precision,
+                            &mut buf_base,
+                        )
+                        .unwrap();
+                        black_box(&buf_base);
+                    }
+                    let base_into_ns = t2.elapsed().as_nanos() as f64 / iters as f64;
+
+                    let t3 = Instant::now();
+                    for _ in 0..iters {
+                        decode_columnar_vector_into(
+                            black_box(&raw_bytes),
+                            dim,
+                            precision,
+                            &mut buf_opt,
+                        )
+                        .unwrap();
+                        black_box(&buf_opt);
+                    }
+                    let opt_into_ns = t3.elapsed().as_nanos() as f64 / iters as f64;
+
+                    println!(
+                        "{:<6} {:<20} {:>5} {:>10} {:>9.1} ns {:>9.1} ns {:>9.1} ns {:>9.1} ns {:>7.2}x {:>7.2}x",
+                        format!("{precision:?}"),
+                        pattern_name,
+                        dim,
+                        iters,
+                        base_slice_ns,
+                        opt_slice_ns,
+                        base_into_ns,
+                        opt_into_ns,
+                        base_slice_ns / opt_slice_ns,
+                        base_into_ns / opt_into_ns,
+                    );
+                }
+            }
+        }
     }
 }
