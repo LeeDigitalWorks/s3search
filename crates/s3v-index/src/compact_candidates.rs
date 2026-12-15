@@ -8302,104 +8302,160 @@ mod tests {
             sorted_dists.sort_by(f64::total_cmp);
             let tight_cutoff = std::hint::black_box(sorted_dists[sorted_dists.len() / 5]);
 
-            let run_direct = |init_c: f64, use_batch4: bool| -> (f64, std::time::Duration) {
+            #[derive(Clone, Copy)]
+            enum BenchPath {
+                BaseScalar,
+                DirectBatch4,
+                ProdDispatch,
+            }
+
+            let run_direct = |init_c: f64, path: BenchPath| -> (f64, std::time::Duration) {
                 let t0 = std::time::Instant::now();
                 let mut acc = 0.0_f64;
                 for _ in 0..queries {
                     for _ in 0..pages {
                         let mut cutoff = init_c;
-                        match encoding.exrabitq_bits() {
-                            None => {
-                                if use_batch4 {
-                                    owned
-                                        .score_rabitq_with_prepared_masked(
-                                            q_norm_sq,
-                                            &tables,
-                                            &mut cutoff,
-                                            false,
-                                            |_| false,
-                                            &mask,
-                                            required_words,
-                                            |_, _, _, _, d, _| acc += d,
-                                        )
-                                        .unwrap();
-                                } else {
-                                    let (stride, _) = owned.validate_rabitq_layout(count).unwrap();
-                                    let words = bp.words();
-                                    let abs_q = q_norm_sq.abs();
-                                    owned
-                                        .score_masked_rows(
-                                            count,
-                                            &mut cutoff,
-                                            false,
-                                            |_| false,
-                                            &mask,
-                                            required_words,
-                                            |_, _, _, _, d, _| acc += d,
-                                            |i, active_cutoff| {
-                                                let code_row = &owned.codes_u64
-                                                    [i * stride..i * stride + words];
-                                                OwnedPage::score_rabitq_bitplane_row(
-                                                    &bp,
-                                                    code_row,
-                                                    owned.row_popcnt[i],
-                                                    owned.row_norm_sq[i],
-                                                    owned.row_neg_two_scale[i],
-                                                    q_norm_sq,
-                                                    abs_q,
-                                                    active_cutoff,
-                                                )
-                                            },
-                                        )
-                                        .unwrap();
-                                }
+                        match (encoding.exrabitq_bits(), path) {
+                            (None, BenchPath::ProdDispatch) => {
+                                owned
+                                    .score_rabitq_with_prepared_masked(
+                                        q_norm_sq,
+                                        &tables,
+                                        &mut cutoff,
+                                        false,
+                                        |_| false,
+                                        &mask,
+                                        required_words,
+                                        |_, _, _, _, d, _| acc += d,
+                                    )
+                                    .unwrap();
                             }
-                            Some(ex_bits) => {
-                                if use_batch4 {
-                                    owned
-                                        .score_exrabitq_with_prepared_masked(
-                                            ex_bits,
-                                            q_norm_sq,
-                                            &tables,
-                                            &mut cutoff,
-                                            false,
-                                            |_| false,
-                                            &mask,
-                                            required_words,
-                                            |_, _, _, _, d, _| acc += d,
-                                        )
-                                        .unwrap();
-                                } else {
-                                    let (_, stride, _, _) =
-                                        owned.validate_exrabitq_layout(count, ex_bits).unwrap();
-                                    owned
-                                        .score_masked_rows(
+                            (None, BenchPath::DirectBatch4) => {
+                                let (stride, _) = owned.validate_rabitq_layout(count).unwrap();
+                                owned
+                                    .score_rabitq_bitplane_masked(
+                                        count,
+                                        stride,
+                                        q_norm_sq,
+                                        &bp,
+                                        &mut cutoff,
+                                        false,
+                                        |_| false,
+                                        &mask,
+                                        required_words,
+                                        |_, _, _, _, d, _| acc += d,
+                                    )
+                                    .unwrap();
+                            }
+                            (None, BenchPath::BaseScalar) => {
+                                let (stride, _) = owned.validate_rabitq_layout(count).unwrap();
+                                let words = bp.words();
+                                let abs_q = q_norm_sq.abs();
+                                owned
+                                    .score_masked_rows(
+                                        count,
+                                        &mut cutoff,
+                                        false,
+                                        |_| false,
+                                        &mask,
+                                        required_words,
+                                        |_, _, _, _, d, _| acc += d,
+                                        |i, active_cutoff| {
+                                            let code_row =
+                                                &owned.codes_u64[i * stride..i * stride + words];
+                                            OwnedPage::score_rabitq_bitplane_row(
+                                                &bp,
+                                                code_row,
+                                                owned.row_popcnt[i],
+                                                owned.row_norm_sq[i],
+                                                owned.row_neg_two_scale[i],
+                                                q_norm_sq,
+                                                abs_q,
+                                                active_cutoff,
+                                            )
+                                        },
+                                    )
+                                    .unwrap();
+                            }
+                            (Some(ex_bits), BenchPath::ProdDispatch) => {
+                                owned
+                                    .score_exrabitq_with_prepared_masked(
+                                        ex_bits,
+                                        q_norm_sq,
+                                        &tables,
+                                        &mut cutoff,
+                                        false,
+                                        |_| false,
+                                        &mask,
+                                        required_words,
+                                        |_, _, _, _, d, _| acc += d,
+                                    )
+                                    .unwrap();
+                            }
+                            (Some(ex_bits), BenchPath::DirectBatch4) => {
+                                let (_, stride, _, _) =
+                                    owned.validate_exrabitq_layout(count, ex_bits).unwrap();
+                                match ex_bits {
+                                    exrabitq::ExRaBitQBits::TwoBit => owned
+                                        .score_exrabitq_bitplane_rows_masked::<RABITQ_BITS, 2, _, _>(
                                             count,
+                                            stride,
+                                            q_norm_sq,
+                                            &bp,
                                             &mut cutoff,
                                             false,
                                             |_| false,
                                             &mask,
                                             required_words,
                                             |_, _, _, _, d, _| acc += d,
-                                            |i, _| {
-                                                let row_words =
-                                                    &owned.codes_u64[i * stride..(i + 1) * stride];
-                                                match ex_bits {
-                                                    exrabitq::ExRaBitQBits::TwoBit => owned
-                                                        .score_exrabitq_bitplane_row::<RABITQ_BITS, 2>(
-                                                            i, row_words, q_norm_sq, &bp,
-                                                        )
-                                                        .map(Some),
-                                                    exrabitq::ExRaBitQBits::FourBit => owned
-                                                        .score_exrabitq_bitplane_row::<RABITQ_BITS, 4>(
-                                                            i, row_words, q_norm_sq, &bp,
-                                                        )
-                                                        .map(Some),
-                                                }
-                                            },
                                         )
-                                        .unwrap();
-                                }
+                                        .unwrap(),
+                                    exrabitq::ExRaBitQBits::FourBit => owned
+                                        .score_exrabitq_bitplane_rows_masked::<RABITQ_BITS, 4, _, _>(
+                                            count,
+                                            stride,
+                                            q_norm_sq,
+                                            &bp,
+                                            &mut cutoff,
+                                            false,
+                                            |_| false,
+                                            &mask,
+                                            required_words,
+                                            |_, _, _, _, d, _| acc += d,
+                                        )
+                                        .unwrap(),
+                                };
+                            }
+                            (Some(ex_bits), BenchPath::BaseScalar) => {
+                                let (_, stride, _, _) =
+                                    owned.validate_exrabitq_layout(count, ex_bits).unwrap();
+                                owned
+                                    .score_masked_rows(
+                                        count,
+                                        &mut cutoff,
+                                        false,
+                                        |_| false,
+                                        &mask,
+                                        required_words,
+                                        |_, _, _, _, d, _| acc += d,
+                                        |i, _| {
+                                            let row_words =
+                                                &owned.codes_u64[i * stride..(i + 1) * stride];
+                                            match ex_bits {
+                                                exrabitq::ExRaBitQBits::TwoBit => owned
+                                                    .score_exrabitq_bitplane_row::<RABITQ_BITS, 2>(
+                                                        i, row_words, q_norm_sq, &bp,
+                                                    )
+                                                    .map(Some),
+                                                exrabitq::ExRaBitQBits::FourBit => owned
+                                                    .score_exrabitq_bitplane_row::<RABITQ_BITS, 4>(
+                                                        i, row_words, q_norm_sq, &bp,
+                                                    )
+                                                    .map(Some),
+                                            }
+                                        },
+                                    )
+                                    .unwrap();
                             }
                         }
                     }
@@ -8407,32 +8463,52 @@ mod tests {
                 (acc, t0.elapsed())
             };
 
-            let (base_acc, base_dt) = run_direct(init_cutoff, false);
-            let (batch_acc, batch_dt) = run_direct(init_cutoff, true);
-            assert_eq!(batch_acc.to_bits(), base_acc.to_bits(), "{label} {pattern}");
-            std::hint::black_box((base_acc, batch_acc));
+            let (base_acc, base_dt) = run_direct(init_cutoff, BenchPath::BaseScalar);
+            let (dir_acc, dir_dt) = run_direct(init_cutoff, BenchPath::DirectBatch4);
+            let (disp_acc, disp_dt) = run_direct(init_cutoff, BenchPath::ProdDispatch);
+            assert_eq!(
+                dir_acc.to_bits(),
+                base_acc.to_bits(),
+                "{label} {pattern} direct"
+            );
+            assert_eq!(
+                disp_acc.to_bits(),
+                base_acc.to_bits(),
+                "{label} {pattern} dispatch"
+            );
+            std::hint::black_box((base_acc, dir_acc, disp_acc));
 
             let base_ns = base_dt.as_nanos() as f64 / masked_vecs;
-            let batch_ns = batch_dt.as_nanos() as f64 / masked_vecs;
-            let speedup = base_dt.as_secs_f64() / batch_dt.as_secs_f64();
+            let dir_ns = dir_dt.as_nanos() as f64 / masked_vecs;
+            let disp_ns = disp_dt.as_nanos() as f64 / masked_vecs;
+            let dir_speedup = base_dt.as_secs_f64() / dir_dt.as_secs_f64();
+            let disp_speedup = base_dt.as_secs_f64() / disp_dt.as_secs_f64();
             println!(
-                "masked_batch4_microbench | {pattern:<9} | {label:<10} | {dim:>4}d | ~{density_pct:>2}% | base={base_ns:>6.2} ns/vec | batch4={batch_ns:>6.2} ns/vec | speedup={speedup:.2}x"
+                "masked_batch4_microbench | {pattern:<9} | {label:<10} | {dim:>4}d | ~{density_pct:>2}% | base={base_ns:>6.2} | direct_batch4={dir_ns:>6.2} ({dir_speedup:.2}x) | prod_dispatch={disp_ns:>6.2} ({disp_speedup:.2}x)"
             );
 
             if encoding.exrabitq_bits().is_none() {
-                let (base_p_acc, base_p_dt) = run_direct(tight_cutoff, false);
-                let (batch_p_acc, batch_p_dt) = run_direct(tight_cutoff, true);
+                let (base_p_acc, base_p_dt) = run_direct(tight_cutoff, BenchPath::BaseScalar);
+                let (dir_p_acc, dir_p_dt) = run_direct(tight_cutoff, BenchPath::DirectBatch4);
+                let (disp_p_acc, disp_p_dt) = run_direct(tight_cutoff, BenchPath::ProdDispatch);
                 assert_eq!(
-                    batch_p_acc.to_bits(),
+                    dir_p_acc.to_bits(),
                     base_p_acc.to_bits(),
-                    "{label} {pattern} pruned"
+                    "{label} {pattern} direct pruned"
                 );
-                std::hint::black_box((base_p_acc, batch_p_acc));
+                assert_eq!(
+                    disp_p_acc.to_bits(),
+                    base_p_acc.to_bits(),
+                    "{label} {pattern} dispatch pruned"
+                );
+                std::hint::black_box((base_p_acc, dir_p_acc, disp_p_acc));
                 let base_p_ns = base_p_dt.as_nanos() as f64 / masked_vecs;
-                let batch_p_ns = batch_p_dt.as_nanos() as f64 / masked_vecs;
-                let speedup_p = base_p_dt.as_secs_f64() / batch_p_dt.as_secs_f64();
+                let dir_p_ns = dir_p_dt.as_nanos() as f64 / masked_vecs;
+                let disp_p_ns = disp_p_dt.as_nanos() as f64 / masked_vecs;
+                let dir_speedup_p = base_p_dt.as_secs_f64() / dir_p_dt.as_secs_f64();
+                let disp_speedup_p = base_p_dt.as_secs_f64() / disp_p_dt.as_secs_f64();
                 println!(
-                    "masked_batch4_pruned     | {pattern:<9} | {label:<10} | {dim:>4}d | ~{density_pct:>2}% | base={base_p_ns:>6.2} ns/vec | batch4={batch_p_ns:>6.2} ns/vec | speedup={speedup_p:.2}x"
+                    "masked_batch4_pruned     | {pattern:<9} | {label:<10} | {dim:>4}d | ~{density_pct:>2}% | base={base_p_ns:>6.2} | direct_batch4={dir_p_ns:>6.2} ({dir_speedup_p:.2}x) | prod_dispatch={disp_p_ns:>6.2} ({disp_speedup_p:.2}x)"
                 );
             }
         }
