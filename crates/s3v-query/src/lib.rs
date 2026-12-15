@@ -678,6 +678,17 @@ fn squared_distance_f32_4x8(q: &[f32], c0: &[f32], c1: &[f32], c2: &[f32], c3: &
     ]
 }
 
+#[inline]
+fn euclidean_squared_row_or_f64(sum: f32, a: &[f32], b: &[f32]) -> f64 {
+    if sum.is_finite() && (1e-5..=1e30).contains(&sum) {
+        return f64::from(sum);
+    }
+    if sum == 0.0 && a == b {
+        return 0.0;
+    }
+    euclidean_squared_f64(a, b)
+}
+
 fn euclidean_squared_4_unrolled(
     q: &[f32],
     c0: &[f32],
@@ -696,14 +707,7 @@ fn euclidean_squared_4_unrolled(
     }
     let sums = squared_distance_f32_4x8(q, c0, c1, c2, c3);
     let rows = [c0, c1, c2, c3];
-    core::array::from_fn(|i| {
-        let sum = sums[i];
-        if sum.is_finite() && (sum == 0.0 || (1e-5..=1e30).contains(&sum)) {
-            f64::from(sum)
-        } else {
-            euclidean_squared_f64(q, rows[i])
-        }
-    })
+    core::array::from_fn(|i| euclidean_squared_row_or_f64(sums[i], q, rows[i]))
 }
 
 fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
@@ -711,11 +715,8 @@ fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
         let d = va - vb;
         d.mul_add(d, rem)
     });
-    if sum_f32.is_finite() && (sum_f32 == 0.0 || (1e-5..=1e30).contains(&sum_f32)) {
-        return f64::from(sum_f32);
-    }
     let n = a.len().min(b.len());
-    euclidean_squared_f64(&a[..n], &b[..n])
+    euclidean_squared_row_or_f64(sum_f32, &a[..n], &b[..n])
 }
 
 fn euclidean_squared_f64(a: &[f32], b: &[f32]) -> f64 {
@@ -2594,6 +2595,24 @@ mod original_wal_association_tests {
                     vec![0.0_f32; 13],
                 ],
             },
+            FallbackCase {
+                name: "tiny-diff f32 underflow-to-zero falls back to f64",
+                q: vec![0.0_f32; 13],
+                rows: [
+                    {
+                        let mut v = vec![0.0_f32; 13];
+                        v[0] = 1e-23; // (1e-23)^2 underflows to 0.0 in f32
+                        v
+                    },
+                    {
+                        let mut v = vec![0.0_f32; 13];
+                        v[12] = 1e-23; // remainder lane underflow
+                        v
+                    },
+                    vec![0.0_f32; 13],  // exact match
+                    vec![-0.0_f32; 13], // signed-zero exact match
+                ],
+            },
         ];
         for case in &cases {
             let got = euclidean_squared_4_unrolled(
@@ -2635,6 +2654,131 @@ mod original_wal_association_tests {
                 euclidean_squared_f64(&short_q, row).to_bits(),
                 "mismatch row={idx}"
             );
+        }
+    }
+
+    #[test]
+    fn euclidean_underflow_falls_back_to_f64_and_preserves_top_k_ordering() {
+        // Explicit check that sub-1e-19 differences underflowing in f32 still produce positive f64 distances.
+        let q13 = vec![0.0_f32; 13];
+        let u0 = {
+            let mut v = vec![0.0_f32; 13];
+            v[0] = 1e-23;
+            v
+        };
+        let u_rem = {
+            let mut v = vec![0.0_f32; 13];
+            v[12] = 1e-23;
+            v
+        };
+        let z = vec![0.0_f32; 13];
+        let nz = vec![-0.0_f32; 13];
+        let sq4 = euclidean_squared_4_unrolled(&q13, &u0, &u_rem, &z, &nz);
+        assert!(sq4[0] > 0.0 && sq4[1] > 0.0);
+        assert_eq!(sq4[2], 0.0);
+        assert_eq!(sq4[3], 0.0);
+        assert_eq!(sq4[0].to_bits(), euclidean_squared_f64(&q13, &u0).to_bits());
+        assert_eq!(
+            sq4[1].to_bits(),
+            euclidean_squared_f64(&q13, &u_rem).to_bits()
+        );
+        assert_eq!(
+            euclidean_squared_unrolled(&q13, &u0).to_bits(),
+            sq4[0].to_bits()
+        );
+
+        let make_vec_doc = |key: &str, seq: u64, vector: Vec<f32>| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector,
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+
+        for dim in [1_usize, 13_usize] {
+            let schema = IndexSchema {
+                version: 1,
+                dimension: dim,
+                metric: Metric::Euclidean,
+            };
+            let query = vec![0.0_f32; dim];
+            let underflow_lane0 = {
+                let mut v = vec![0.0_f32; dim];
+                v[0] = 1e-23;
+                v
+            };
+            let underflow_last = {
+                let mut v = vec![0.0_f32; dim];
+                v[dim - 1] = 2e-23;
+                v
+            };
+            let exact = vec![0.0_f32; dim];
+
+            // Compare both remainder-only (2 docs) and full 4-batch + remainder (5 docs) layouts.
+            // Lexicographically earlier key "a-underflow" must NOT tie or beat "z-exact".
+            for records in [
+                vec![
+                    make_vec_doc("a-underflow", 1, underflow_lane0.clone()),
+                    make_vec_doc("z-exact", 2, exact.clone()),
+                ],
+                vec![
+                    make_vec_doc("a-underflow", 1, underflow_lane0.clone()),
+                    make_vec_doc("b-underflow", 2, underflow_last.clone()),
+                    make_vec_doc("c-underflow", 3, underflow_last.clone()),
+                    make_vec_doc("d-underflow", 4, underflow_lane0.clone()),
+                    make_vec_doc("z-exact", 5, exact.clone()),
+                ],
+            ] {
+                let (_, page_top1) = rank_prevalidated_centroid_page(
+                    &schema,
+                    &records,
+                    None,
+                    &BTreeSet::new(),
+                    &query,
+                    1,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(page_top1.len(), 1);
+                assert_eq!(page_top1[0].0.document.key, "z-exact");
+                assert_eq!(page_top1[0].1, 0.0);
+
+                let (_, page_top2) = rank_prevalidated_centroid_page(
+                    &schema,
+                    &records,
+                    None,
+                    &BTreeSet::new(),
+                    &query,
+                    2,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(page_top2[0].0.document.key, "z-exact");
+                assert_eq!(page_top2[1].0.document.key, "a-underflow");
+                assert!(page_top2[1].1 > 0.0);
+
+                let borrowed_top1 = score_prevalidated_borrowed_and_overlay_records(
+                    &schema,
+                    records.iter().map(|r| {
+                        Ok(PrevalidatedBorrowedRecord {
+                            key: r.document.key.as_str(),
+                            sequence: r.sequence,
+                            vector: &r.document.vector,
+                            inv_norm: None,
+                        })
+                    }),
+                    std::iter::empty(),
+                    &query,
+                    1,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(borrowed_top1.len(), 1);
+                assert_eq!(borrowed_top1[0].key, "z-exact");
+                assert_eq!(borrowed_top1[0].distance, 0.0);
+            }
         }
     }
 

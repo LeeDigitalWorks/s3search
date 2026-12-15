@@ -4317,13 +4317,17 @@ fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
                         .await
                 }));
 
-                let cancelled = tokio::select! {
-                    biased;
-                    _ = held.wait_for(1) => true,
-                    res = &mut batch_fut => {
-                        panic!("query_batch completed instead of blocking on held read: {res:?}");
+                let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        _ = held.wait_for(1) => true,
+                        res = &mut batch_fut => {
+                            panic!("query_batch completed instead of blocking on held read: {res:?}");
+                        }
                     }
-                };
+                })
+                .await
+                .expect("timed out waiting for query_batch to reach held object read");
                 assert!(cancelled);
                 drop(batch_fut);
                 assert_eq!(
