@@ -5744,6 +5744,9 @@ mod colocated_rerank_tests {
             clusters_list: Vec<Cluster>,
             batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
             docs: Vec<VersionedDocument>,
+            slow_key: &'static str,
+            fast_ready_target: usize,
+            all_fast_fetched: Arc<Notify>,
             slow_started: Arc<Notify>,
             slow_notify: Arc<Notify>,
             gate_seen: Arc<AtomicUsize>,
@@ -5861,18 +5864,21 @@ mod colocated_rerank_tests {
                 reference: &ObjectRef,
                 _: Encoding,
             ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
-                if reference.key == "cand-k5" {
+                if reference.key == self.slow_key {
                     // Slowest page waits for explicit test notification so callers verify CPU
                     // permits drop across slow I/O before waking this miss.
                     self.slow_started.notify_one();
                     self.slow_notify.notified().await;
-                    if self.fail_key.as_deref() == Some("cand-k5") {
+                    if self.fail_key.as_deref() == Some(self.slow_key) {
                         return Err(Error::Corrupt("late posting batch corrupt".into()));
                     }
                 } else {
                     tokio::task::yield_now().await;
+                    let seen = self.gate_seen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seen == self.fast_ready_target {
+                        self.all_fast_fetched.notify_one();
+                    }
                 }
-                self.gate_seen.fetch_add(1, Ordering::SeqCst);
                 Ok(Arc::clone(&self.batches[&reference.key]))
             }
         }
@@ -5992,6 +5998,7 @@ mod colocated_rerank_tests {
             SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
                 .unwrap();
         let cpu = Arc::new(Semaphore::new(1));
+        let all_fast_fetched = Arc::new(Notify::new());
         let slow_started = Arc::new(Notify::new());
         let slow_notify = Arc::new(Notify::new());
         let gate_seen = Arc::new(AtomicUsize::new(0));
@@ -5999,6 +6006,9 @@ mod colocated_rerank_tests {
             clusters_list: clusters.clone(),
             batches: batches.clone(),
             docs: docs.clone(),
+            slow_key: "cand-k5",
+            fast_ready_target: 4,
+            all_fast_fetched: Arc::clone(&all_fast_fetched),
             slow_started: Arc::clone(&slow_started),
             slow_notify: Arc::clone(&slow_notify),
             gate_seen: Arc::clone(&gate_seen),
@@ -6021,6 +6031,7 @@ mod colocated_rerank_tests {
         let c_clone = cache.clone();
         let cpu_clone = Arc::clone(&cpu);
         let key_clone = key.clone();
+        let ws_task = gated_ws.clone();
         let task = tokio::spawn(async move {
             let refs: Vec<&Cluster> = v_clone.clusters_list.iter().collect();
             let ch = BTreeSet::new();
@@ -6028,7 +6039,7 @@ mod colocated_rerank_tests {
                 &DummyStore,
                 &c_clone,
                 cpu_clone,
-                &gated_ws,
+                &ws_task,
                 &key_clone,
                 v_clone.as_ref(),
                 Encoding::Int8,
@@ -6040,24 +6051,40 @@ mod colocated_rerank_tests {
             )
             .await
         });
+        drop(gated_ws);
 
-        // Release slow_notify only after all 5 fast pages (cand-k0..k4) have scored AND the
-        // worker has returned its CPU permit (`WorkerReturned` is non-blocking, so do not
-        // enqueue a stray `control.release` token for it).
+        // Snapshot `last_scored_pages` while the worker is blocked at `Scored(_)` (before sending
+        // `control.release`) so a queued `WorkerReturned` never reads a later worker's counter.
+        // Wait for all 4 fast misses (cand-k1..k4) to finish fetching during batch #1 so batch #2
+        // scores all 4 together cleanly before we release `slow_notify` for cand-k5.
         let cpu_ev1 = Arc::clone(&cpu);
         let scored_pages_case1 = Arc::clone(&scored_pages);
         let ev1 = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Handle::current();
             let mut scored_batches = 0usize;
+            let mut last_scored_pages = 0usize;
+            let mut waited_fast = false;
             let mut released_slow = false;
             while let Ok(ev) = control.events.recv_timeout(Duration::from_secs(2)) {
                 match ev {
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
                         scored_batches += 1;
+                        last_scored_pages = scored_pages_case1.load(Ordering::SeqCst);
+                        if !waited_fast && last_scored_pages == 1 {
+                            waited_fast = true;
+                            rt.block_on(async {
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    all_fast_fetched.notified(),
+                                )
+                                .await
+                                .expect("all 4 fast misses must fetch before releasing batch 1");
+                            });
+                        }
                         let _ = control.release.send(());
                     }
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
-                        if !released_slow && scored_pages_case1.load(Ordering::SeqCst) == 5 {
+                        if !released_slow && last_scored_pages == 5 {
                             released_slow = true;
                             let _notify_guard = NotifyOnDrop(Arc::clone(&slow_notify));
                             rt.block_on(async {
@@ -6104,19 +6131,24 @@ mod colocated_rerank_tests {
         assert_eq!(hits[0].key, "k0");
         assert_eq!(hits[1].key, "k1");
 
-        // Case 2: Late corruption on cand-k5 MUST fail closed even after cand-k0..k4 fill heap!
+        // Case 2: Late corruption on cand-k4 MUST fail closed even after 4 cold fast misses
+        // (cand-k0..k3 == COMPACT_PIPELINE_MIN_BATCH) fill the candidate heap!
         scored_pages.store(0, Ordering::SeqCst);
         let cold_cache = SnapshotCache::new(0, Arc::new(DummyFactory), Arc::new(UnitObserver));
+        let all_fast_fetched2 = Arc::new(Notify::new());
         let slow_started2 = Arc::new(Notify::new());
         let slow_notify2 = Arc::new(Notify::new());
         let view_err = Arc::new(PipelinedView {
-            clusters_list: clusters,
+            clusters_list: clusters[..5].to_vec(),
             batches,
             docs,
+            slow_key: "cand-k4",
+            fast_ready_target: 4,
+            all_fast_fetched: Arc::clone(&all_fast_fetched2),
             slow_started: Arc::clone(&slow_started2),
             slow_notify: Arc::clone(&slow_notify2),
             gate_seen: Arc::new(AtomicUsize::new(0)),
-            fail_key: Some("cand-k5".into()),
+            fail_key: Some("cand-k4".into()),
         });
         let (gate2, control2) = crate::snapshot::compact_workspace::CompactWorkspaceGate::channel();
         let mut gated_ws2 =
@@ -6127,14 +6159,16 @@ mod colocated_rerank_tests {
         let cpu_check = Arc::clone(&cpu);
         let notify_err = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Handle::current();
+            let mut last_scored_pages = 0usize;
             let mut released_slow = false;
             while let Ok(ev) = control2.events.recv_timeout(Duration::from_secs(2)) {
                 match ev {
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::Scored(_) => {
+                        last_scored_pages = scored_pages_case2.load(Ordering::SeqCst);
                         let _ = control2.release.send(());
                     }
                     crate::snapshot::compact_workspace::CompactWorkspaceEvent::WorkerReturned => {
-                        if !released_slow && scored_pages_case2.load(Ordering::SeqCst) == 5 {
+                        if !released_slow && last_scored_pages == 4 {
                             released_slow = true;
                             let _notify_guard = NotifyOnDrop(Arc::clone(&slow_notify2));
                             rt.block_on(async {
@@ -6143,7 +6177,7 @@ mod colocated_rerank_tests {
                                     slow_started2.notified(),
                                 )
                                 .await
-                                .expect("cand-k5 fetch must start before release");
+                                .expect("cand-k4 fetch must start before release");
                                 // Confirm worker CPU permit actually dropped before releasing slow miss.
                                 let _p = tokio::time::timeout(
                                     Duration::from_secs(2),
@@ -6163,12 +6197,12 @@ mod colocated_rerank_tests {
             }
             assert!(
                 released_slow,
-                "expected all 5 fast pages to score and return CPU permit in Case 2"
+                "expected all 4 cold fast misses to score and return CPU permit in Case 2"
             );
         });
-        let refs_err: Vec<&Cluster> = view_err.clusters_list.iter().collect();
-        let err = tokio::time::timeout(
-            Duration::from_secs(5),
+        let req_err = crate::CentroidQuery { probes: 5, ..req };
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            let refs_err: Vec<&Cluster> = view_err.clusters_list.iter().collect();
             search_compact_pages(
                 &DummyStore,
                 &cold_cache,
@@ -6178,15 +6212,17 @@ mod colocated_rerank_tests {
                 view_err.as_ref(),
                 Encoding::Int8,
                 &refs_err,
-                req,
+                req_err,
                 Some(2),
                 Records::new(),
                 &changed,
-            ),
-        )
+            )
+            .await
+        })
         .await
         .expect("late-error pipelined search timed out")
         .unwrap_err();
+        drop(gated_ws2);
         tokio::time::timeout(Duration::from_secs(5), notify_err)
             .await
             .expect("notify_err timed out")
