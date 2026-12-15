@@ -565,6 +565,25 @@ fn hsum_f32_8(acc0: [f32; 8], acc1: [f32; 8], rem: f32) -> f32 {
 }
 
 #[inline]
+fn accum_tile_f32_8x2(
+    acc0: &mut [f32; 8],
+    acc1: &mut [f32; 8],
+    a_tile: &[[f32; 8]],
+    b_tile: &[[f32; 8]],
+    accum8: impl Fn(&mut [f32; 8], &[f32; 8], &[f32; 8]),
+) {
+    let (a_pairs, a_tail) = a_tile.as_chunks::<2>();
+    let (b_pairs, b_tail) = b_tile.as_chunks::<2>();
+    for ([a0, a1], [b0, b1]) in a_pairs.iter().zip(b_pairs) {
+        accum8(acc0, a0, b0);
+        accum8(acc1, a1, b1);
+    }
+    for (x, y) in a_tail.iter().zip(b_tail) {
+        accum8(acc0, x, y);
+    }
+}
+
+#[inline]
 fn reduce_f32_2x8(
     a: &[f32],
     b: &[f32],
@@ -574,22 +593,117 @@ fn reduce_f32_2x8(
     let n = a.len().min(b.len());
     let (ac, a_rem) = a[..n].as_chunks::<8>();
     let (bc, b_rem) = b[..n].as_chunks::<8>();
-    let (ac_pairs, ac_tail) = ac.as_chunks::<2>();
-    let (bc_pairs, bc_tail) = bc.as_chunks::<2>();
     let mut acc0 = [0.0_f32; 8];
     let mut acc1 = [0.0_f32; 8];
-    for ([a0, a1], [b0, b1]) in ac_pairs.iter().zip(bc_pairs) {
-        accum8(&mut acc0, a0, b0);
-        accum8(&mut acc1, a1, b1);
-    }
-    for (x, y) in ac_tail.iter().zip(bc_tail) {
-        accum8(&mut acc0, x, y);
-    }
+    accum_tile_f32_8x2(&mut acc0, &mut acc1, ac, bc, accum8);
     let mut rem = 0.0_f32;
     for (&va, &vb) in a_rem.iter().zip(b_rem) {
         rem = accum1(va, vb, rem);
     }
     hsum_f32_8(acc0, acc1, rem)
+}
+
+#[inline]
+fn squared_distance_f32_4x8(q: &[f32], c0: &[f32], c1: &[f32], c2: &[f32], c3: &[f32]) -> [f32; 4] {
+    let n = q
+        .len()
+        .min(c0.len())
+        .min(c1.len())
+        .min(c2.len())
+        .min(c3.len());
+    let (qc, q_rem) = q[..n].as_chunks::<8>();
+    let (c0c, c0_rem) = c0[..n].as_chunks::<8>();
+    let (c1c, c1_rem) = c1[..n].as_chunks::<8>();
+    let (c2c, c2_rem) = c2[..n].as_chunks::<8>();
+    let (c3c, c3_rem) = c3[..n].as_chunks::<8>();
+    // Tile across rows sequentially per L1-resident block of `q` with dual accumulators
+    // per row so LLVM emits two independent SIMD FMA chains per row.
+    const TILE_CHUNKS: usize = 64; // 512 floats = 2 KiB of `q` pinned in L1d
+    let (mut a00, mut a01) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let (mut a10, mut a11) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let (mut a20, mut a21) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let (mut a30, mut a31) = ([0.0_f32; 8], [0.0_f32; 8]);
+    let mut start = 0usize;
+    while start < qc.len() {
+        let end = (start + TILE_CHUNKS).min(qc.len());
+        let qt = &qc[start..end];
+        accum_tile_f32_8x2(
+            &mut a00,
+            &mut a01,
+            qt,
+            &c0c[start..end],
+            accum_sq_diff_f32_8,
+        );
+        accum_tile_f32_8x2(
+            &mut a10,
+            &mut a11,
+            qt,
+            &c1c[start..end],
+            accum_sq_diff_f32_8,
+        );
+        accum_tile_f32_8x2(
+            &mut a20,
+            &mut a21,
+            qt,
+            &c2c[start..end],
+            accum_sq_diff_f32_8,
+        );
+        accum_tile_f32_8x2(
+            &mut a30,
+            &mut a31,
+            qt,
+            &c3c[start..end],
+            accum_sq_diff_f32_8,
+        );
+        start = end;
+    }
+    let (mut r0, mut r1, mut r2, mut r3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for ((((&qv, &v0), &v1), &v2), &v3) in
+        q_rem.iter().zip(c0_rem).zip(c1_rem).zip(c2_rem).zip(c3_rem)
+    {
+        let d0 = qv - v0;
+        let d1 = qv - v1;
+        let d2 = qv - v2;
+        let d3 = qv - v3;
+        r0 = d0.mul_add(d0, r0);
+        r1 = d1.mul_add(d1, r1);
+        r2 = d2.mul_add(d2, r2);
+        r3 = d3.mul_add(d3, r3);
+    }
+    [
+        hsum_f32_8(a00, a01, r0),
+        hsum_f32_8(a10, a11, r1),
+        hsum_f32_8(a20, a21, r2),
+        hsum_f32_8(a30, a31, r3),
+    ]
+}
+
+fn euclidean_squared_4_unrolled(
+    q: &[f32],
+    c0: &[f32],
+    c1: &[f32],
+    c2: &[f32],
+    c3: &[f32],
+) -> [f64; 4] {
+    let n = q.len();
+    if c0.len() != n || c1.len() != n || c2.len() != n || c3.len() != n {
+        return [
+            euclidean_squared_f64(q, c0),
+            euclidean_squared_f64(q, c1),
+            euclidean_squared_f64(q, c2),
+            euclidean_squared_f64(q, c3),
+        ];
+    }
+    let sums = squared_distance_f32_4x8(q, c0, c1, c2, c3);
+    let rows = [c0, c1, c2, c3];
+    core::array::from_fn(|i| {
+        let sum = sums[i];
+        if sum.is_finite() && (sum == 0.0 || (1e-5..=1e30).contains(&sum)) {
+            f64::from(sum)
+        } else {
+            euclidean_squared_f64(q, rows[i])
+        }
+    })
 }
 
 fn euclidean_squared_unrolled(a: &[f32], b: &[f32]) -> f64 {
@@ -883,19 +997,19 @@ struct CosineQueryCtx<'a> {
     top_k: usize,
 }
 
-struct CosineBatchSlot<'a, T> {
+struct BatchSlot<'a, T, M> {
     key: &'a str,
     vector: &'a [f32],
     item: T,
-    norm_value: f64,
+    meta: M,
 }
 
-struct CosineBatch4<'a, T> {
-    slots: [Option<CosineBatchSlot<'a, T>>; 4],
+struct Batch4Buffer<'a, T, M> {
+    slots: [Option<BatchSlot<'a, T, M>>; 4],
     len: usize,
 }
 
-impl<'a, T> CosineBatch4<'a, T> {
+impl<'a, T, M> Batch4Buffer<'a, T, M> {
     #[inline]
     fn new() -> Self {
         Self {
@@ -905,20 +1019,18 @@ impl<'a, T> CosineBatch4<'a, T> {
     }
 
     #[inline]
-    fn push(
+    fn push_and_maybe_take4(
         &mut self,
         key: &'a str,
-        cand_vector: &'a [f32],
+        vector: &'a [f32],
         item: T,
-        norm_value: f64,
-        ctx: CosineQueryCtx<'_>,
-        hits: &mut Vec<HitCandidate<'a, T>>,
-    ) {
-        self.slots[self.len] = Some(CosineBatchSlot {
+        meta: M,
+    ) -> Option<[BatchSlot<'a, T, M>; 4]> {
+        self.slots[self.len] = Some(BatchSlot {
             key,
-            vector: cand_vector,
+            vector,
             item,
-            norm_value,
+            meta,
         });
         self.len += 1;
         if self.len == 4 {
@@ -931,13 +1043,56 @@ impl<'a, T> CosineBatch4<'a, T> {
                 unreachable!();
             };
             self.len = 0;
+            Some([s0, s1, s2, s3])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn flush_with(
+        &mut self,
+        mut score_one: impl FnMut(&BatchSlot<'a, T, M>) -> f64,
+        top_k: usize,
+        hits: &mut Vec<HitCandidate<'a, T>>,
+    ) {
+        for slot in &mut self.slots[..self.len] {
+            let Some(row) = slot.take() else {
+                unreachable!();
+            };
+            let score = score_one(&row);
+            push_top_k_hit(hits, top_k, row.key, row.item, score);
+        }
+        self.len = 0;
+    }
+}
+
+struct CosineBatch4<'a, T>(Batch4Buffer<'a, T, f64>);
+
+impl<'a, T> CosineBatch4<'a, T> {
+    #[inline]
+    fn new() -> Self {
+        Self(Batch4Buffer::new())
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        key: &'a str,
+        cand_vector: &'a [f32],
+        item: T,
+        norm_value: f64,
+        ctx: CosineQueryCtx<'_>,
+        hits: &mut Vec<HitCandidate<'a, T>>,
+    ) {
+        if let Some([s0, s1, s2, s3]) =
+            self.0
+                .push_and_maybe_take4(key, cand_vector, item, norm_value)
+        {
             let dots =
                 cosine_dot_4_unrolled(ctx.vector, s0.vector, s1.vector, s2.vector, s3.vector);
-            let rows = [s0, s1, s2, s3];
-            for (idx, row) in rows.into_iter().enumerate() {
-                let score = ctx
-                    .scale
-                    .score(dots[idx], ctx.inv_query_norm, row.norm_value);
+            for (idx, row) in [s0, s1, s2, s3].into_iter().enumerate() {
+                let score = ctx.scale.score(dots[idx], ctx.inv_query_norm, row.meta);
                 push_top_k_hit(hits, ctx.top_k, row.key, row.item, score);
             }
         }
@@ -945,15 +1100,51 @@ impl<'a, T> CosineBatch4<'a, T> {
 
     #[inline]
     fn flush(&mut self, ctx: CosineQueryCtx<'_>, hits: &mut Vec<HitCandidate<'a, T>>) {
-        for slot in &mut self.slots[..self.len] {
-            let Some(row) = slot.take() else {
-                unreachable!();
-            };
-            let dot = cosine_dot_unrolled(ctx.vector, row.vector);
-            let score = ctx.scale.score(dot, ctx.inv_query_norm, row.norm_value);
-            push_top_k_hit(hits, ctx.top_k, row.key, row.item, score);
+        self.0.flush_with(
+            |row| {
+                let dot = cosine_dot_unrolled(ctx.vector, row.vector);
+                ctx.scale.score(dot, ctx.inv_query_norm, row.meta)
+            },
+            ctx.top_k,
+            hits,
+        );
+    }
+}
+
+struct EuclideanBatch4<'a, T>(Batch4Buffer<'a, T, ()>);
+
+impl<'a, T> EuclideanBatch4<'a, T> {
+    #[inline]
+    fn new() -> Self {
+        Self(Batch4Buffer::new())
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        key: &'a str,
+        cand_vector: &'a [f32],
+        item: T,
+        query: &[f32],
+        top_k: usize,
+        hits: &mut Vec<HitCandidate<'a, T>>,
+    ) {
+        if let Some([s0, s1, s2, s3]) = self.0.push_and_maybe_take4(key, cand_vector, item, ()) {
+            let dists_sq =
+                euclidean_squared_4_unrolled(query, s0.vector, s1.vector, s2.vector, s3.vector);
+            for (idx, row) in [s0, s1, s2, s3].into_iter().enumerate() {
+                push_top_k_hit(hits, top_k, row.key, row.item, dists_sq[idx]);
+            }
         }
-        self.len = 0;
+    }
+
+    #[inline]
+    fn flush(&mut self, query: &[f32], top_k: usize, hits: &mut Vec<HitCandidate<'a, T>>) {
+        self.0.flush_with(
+            |row| euclidean_squared_unrolled(query, row.vector),
+            top_k,
+            hits,
+        );
     }
 }
 
@@ -977,43 +1168,48 @@ fn score_prevalidated_and_overlay_core<'a>(
 ) -> Result<Vec<SearchHit>> {
     let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
     let mut hits: Vec<HitCandidate<'a, u64>> = Vec::with_capacity(top_k);
-    if schema.metric == Metric::Cosine {
-        let ctx = CosineQueryCtx {
-            vector,
-            inv_query_norm,
-            scale: CosineNormScale::InvNorm,
-            top_k,
-        };
-        let mut cosine_batch = CosineBatch4::new();
-        for item in prevalidated {
-            let cand = item?;
-            if let Some(inv_norm) = cand.inv_norm {
-                cosine_batch.push(
+    match schema.metric {
+        Metric::Cosine => {
+            let ctx = CosineQueryCtx {
+                vector,
+                inv_query_norm,
+                scale: CosineNormScale::InvNorm,
+                top_k,
+            };
+            let mut cosine_batch = CosineBatch4::new();
+            for item in prevalidated {
+                let cand = item?;
+                if let Some(inv_norm) = cand.inv_norm {
+                    cosine_batch.push(
+                        cand.key,
+                        cand.vector,
+                        cand.sequence,
+                        inv_norm,
+                        ctx,
+                        &mut hits,
+                    );
+                } else {
+                    let score =
+                        score_candidate(Metric::Cosine, vector, inv_query_norm, cand.vector, None);
+                    push_top_k_hit(&mut hits, top_k, cand.key, cand.sequence, score);
+                }
+            }
+            cosine_batch.flush(ctx, &mut hits);
+        }
+        Metric::Euclidean => {
+            let mut euclidean_batch = EuclideanBatch4::new();
+            for item in prevalidated {
+                let cand = item?;
+                euclidean_batch.push(
                     cand.key,
                     cand.vector,
                     cand.sequence,
-                    inv_norm,
-                    ctx,
+                    vector,
+                    top_k,
                     &mut hits,
                 );
-            } else {
-                let score =
-                    score_candidate(Metric::Cosine, vector, inv_query_norm, cand.vector, None);
-                push_top_k_hit(&mut hits, top_k, cand.key, cand.sequence, score);
             }
-        }
-        cosine_batch.flush(ctx, &mut hits);
-    } else {
-        for item in prevalidated {
-            let cand = item?;
-            let score = score_candidate(
-                schema.metric,
-                vector,
-                inv_query_norm,
-                cand.vector,
-                cand.inv_norm,
-            );
-            push_top_k_hit(&mut hits, top_k, cand.key, cand.sequence, score);
+            euclidean_batch.flush(vector, top_k, &mut hits);
         }
     }
     for (key, record) in unvalidated {
@@ -1241,6 +1437,40 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
             );
         }
         cosine_batch.flush(ctx, &mut hits);
+        return Ok((
+            eligible,
+            hits.into_iter().map(|hit| (hit.item, hit.score)).collect(),
+        ));
+    }
+    if schema.metric == Metric::Euclidean {
+        let mut euclidean_batch = EuclideanBatch4::new();
+        for record in records {
+            let key = &record.document.key;
+            if !skip_empty && skip_keys.contains(key) {
+                continue;
+            }
+            if prevalidated.is_none() {
+                // Fail closed even when a corrupt record would be excluded by the filter.
+                validate_document(schema, &record.document)
+                    .map_err(|_| corrupt("invalid query record"))?;
+            }
+            if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
+                continue;
+            }
+            eligible += 1;
+            euclidean_batch.push(
+                key.as_str(),
+                &record.document.vector,
+                record,
+                vector,
+                top_k,
+                &mut hits,
+            );
+        }
+        euclidean_batch.flush(vector, top_k, &mut hits);
+        for hit in &mut hits {
+            hit.score = hit.score.sqrt();
+        }
         return Ok((
             eligible,
             hits.into_iter().map(|hit| (hit.item, hit.score)).collect(),
@@ -2281,5 +2511,341 @@ mod original_wal_association_tests {
                 hit("tie", 0.25, 44),
             ]
         );
+    }
+
+    #[test]
+    fn euclidean_squared_4_unrolled_matches_scalar_and_fallbacks() {
+        for dim in [1_usize, 7, 8, 13, 128, 768, 1536, 4096] {
+            let query: Vec<f32> = (0..dim)
+                .map(|i| (((i * 7) % 13) as f32 - 6.0) * 0.35 + 0.1)
+                .collect();
+            let rows: [Vec<f32>; 4] = core::array::from_fn(|r| {
+                if r == 3 {
+                    // Identical vector must produce exact 0.0.
+                    query.clone()
+                } else {
+                    (0..dim)
+                        .map(|i| (((i * (r + 3) + r * 5) % 17) as f32 - 8.0) * 0.25 + 0.05)
+                        .collect()
+                }
+            });
+            let got = euclidean_squared_4_unrolled(&query, &rows[0], &rows[1], &rows[2], &rows[3]);
+            for (idx, row) in rows.iter().enumerate() {
+                let single = euclidean_squared_unrolled(&query, row);
+                let f64_ref = euclidean_squared_f64(&query, row);
+                assert_eq!(
+                    got[idx].to_bits(),
+                    single.to_bits(),
+                    "dim={dim} row={idx}: exact parity mismatch {} vs {single}",
+                    got[idx]
+                );
+                assert!(
+                    (got[idx] - f64_ref).abs() <= f64_ref.abs().max(1.0) * 1e-5,
+                    "dim={dim} row={idx}: got {} vs f64_ref {f64_ref}",
+                    got[idx]
+                );
+            }
+            assert_eq!(got[3], 0.0);
+        }
+
+        struct FallbackCase {
+            name: &'static str,
+            q: Vec<f32>,
+            rows: [Vec<f32>; 4],
+        }
+        let cases = [
+            FallbackCase {
+                name: "tiny-diff < 1e-5 cancellation fallback",
+                q: vec![1.0_f32; 13],
+                rows: [
+                    {
+                        let mut v = vec![1.0_f32; 13];
+                        v[0] += 1e-4; // diff^2 = 1e-8 < 1e-5 -> f64 fallback
+                        v
+                    },
+                    {
+                        let mut v = vec![1.0_f32; 13];
+                        v[12] -= 5e-4; // remainder lane diff^2 = 2.5e-7 < 1e-5 -> f64 fallback
+                        v
+                    },
+                    vec![1.0_f32; 13], // exact 0.0
+                    vec![2.0_f32; 13], // normal path
+                ],
+            },
+            FallbackCase {
+                name: "huge > 1e30 near-overflow and non-finite f32 sum fallback",
+                q: vec![0.0_f32; 13],
+                rows: [
+                    {
+                        let mut v = vec![0.0_f32; 13];
+                        v[0] = 1e16; // squared = 1e32 > 1e30 -> f64 fallback
+                        v
+                    },
+                    {
+                        let mut v = vec![0.0_f32; 13];
+                        v[12] = 1e20; // squared = 1e40 -> inf in f32 -> f64 fallback
+                        v
+                    },
+                    {
+                        let mut v = vec![0.0_f32; 13];
+                        v[0] = 1e10; // squared = 1e20 -> normal path
+                        v
+                    },
+                    vec![0.0_f32; 13],
+                ],
+            },
+        ];
+        for case in &cases {
+            let got = euclidean_squared_4_unrolled(
+                &case.q,
+                &case.rows[0],
+                &case.rows[1],
+                &case.rows[2],
+                &case.rows[3],
+            );
+            for (idx, row) in case.rows.iter().enumerate() {
+                let single = euclidean_squared_unrolled(&case.q, row);
+                let f64_ref = euclidean_squared_f64(&case.q, row);
+                assert_eq!(
+                    got[idx].to_bits(),
+                    single.to_bits(),
+                    "{} row={idx}: {} vs {single}",
+                    case.name,
+                    got[idx]
+                );
+                assert!(
+                    (got[idx] - f64_ref).abs() <= f64_ref.abs().max(1.0) * 1e-6,
+                    "{} row={idx}: {} vs f64_ref {f64_ref}",
+                    case.name,
+                    got[idx]
+                );
+            }
+        }
+
+        // Mismatched slice lengths fall back safely to per-row f64 without panicking.
+        let short_q = vec![1.0_f32; 13];
+        let mismatched = vec![2.5_f32; 5];
+        let r1 = vec![2.0_f32; 13];
+        let r2 = vec![3.0_f32; 20];
+        let r3 = vec![4.0_f32; 13];
+        let got_mismatch = euclidean_squared_4_unrolled(&short_q, &mismatched, &r1, &r2, &r3);
+        for (idx, row) in [&mismatched, &r1, &r2, &r3].into_iter().enumerate() {
+            assert_eq!(
+                got_mismatch[idx].to_bits(),
+                euclidean_squared_f64(&short_q, row).to_bits(),
+                "mismatch row={idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_euclidean_scoring_matches_scalar_reference_across_counts_and_ties() {
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("keep".into()),
+        };
+        let make_doc = |key: &str, seq: u64, vector: Vec<f32>, tag: &str| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector,
+                metadata: BTreeMap::from([("tag".into(), serde_json::Value::String(tag.into()))]),
+                text: None,
+            },
+        };
+
+        for dim in [13_usize, 768_usize] {
+            let schema = IndexSchema {
+                version: 1,
+                dimension: dim,
+                metric: Metric::Euclidean,
+            };
+            let query: Vec<f32> = (0..dim).map(|i| ((i % 7) as f32) * 0.25 + 0.5).collect();
+            let tied_vec: Vec<f32> = (0..dim).map(|i| ((i % 5) as f32) * 0.3 + 1.0).collect();
+
+            for count in 1..=9_usize {
+                let mut records = Vec::with_capacity(count + 2);
+                for idx in 0..count {
+                    // First two live records tie on distance with reversed key order ("tie-b", "tie-a").
+                    let (key, vec) = if idx == 0 {
+                        ("tie-b".to_string(), tied_vec.clone())
+                    } else if idx == 1 {
+                        ("tie-a".to_string(), tied_vec.clone())
+                    } else {
+                        let mut v: Vec<f32> = (0..dim)
+                            .map(|j| (((j + idx * 3) % 11) as f32) * 0.2 + 0.4)
+                            .collect();
+                        if idx == 5 {
+                            // Exercise f32->f64 overflow fallback inside a full 4-batch.
+                            v.fill(1e16_f32);
+                        }
+                        (format!("rec-{idx:02}"), v)
+                    };
+                    records.push(make_doc(&key, (idx as u64) + 1, vec, "keep"));
+                }
+                records.push(make_doc("skip-me", 100, query.clone(), "keep"));
+                records.push(make_doc("drop-me", 101, query.clone(), "drop"));
+
+                let skip = BTreeSet::from(["skip-me".to_string()]);
+                let top_k = 5;
+                let mut expected: Vec<(&VersionedDocument, f64)> = records
+                    .iter()
+                    .filter(|r| !skip.contains(&r.document.key))
+                    .filter(|r| matches(&filter, &r.document.metadata))
+                    .map(|r| (r, euclidean_squared_f64(&query, &r.document.vector).sqrt()))
+                    .collect();
+                let expected_eligible = expected.len();
+                expected.sort_by(|a, b| {
+                    a.1.total_cmp(&b.1)
+                        .then_with(|| a.0.document.key.cmp(&b.0.document.key))
+                });
+                expected.truncate(top_k);
+
+                for prevalidated_arg in [Some(None), None] {
+                    let (actual_eligible, actual_page) = rank_prevalidated_centroid_page(
+                        &schema,
+                        &records,
+                        prevalidated_arg,
+                        &skip,
+                        &query,
+                        top_k,
+                        Some(&filter),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual_eligible, expected_eligible,
+                        "dim={dim} count={count}"
+                    );
+                    assert_eq!(actual_page.len(), expected.len(), "dim={dim} count={count}");
+                    for ((a_doc, a_dist), (e_doc, e_dist)) in actual_page.iter().zip(&expected) {
+                        assert_eq!(
+                            a_doc.document.key, e_doc.document.key,
+                            "dim={dim} count={count}"
+                        );
+                        assert!(
+                            (*a_dist - *e_dist).abs() <= e_dist.abs().max(1.0) * 1e-6,
+                            "dim={dim} count={count} key={}: {a_dist} vs {e_dist}",
+                            a_doc.document.key
+                        );
+                    }
+                }
+
+                let borrowed_hits = score_prevalidated_borrowed_and_overlay_records(
+                    &schema,
+                    records
+                        .iter()
+                        .filter(|r| !skip.contains(&r.document.key))
+                        .filter(|r| matches(&filter, &r.document.metadata))
+                        .map(|r| {
+                            Ok(PrevalidatedBorrowedRecord {
+                                key: r.document.key.as_str(),
+                                sequence: r.sequence,
+                                vector: &r.document.vector,
+                                inv_norm: None,
+                            })
+                        }),
+                    std::iter::empty(),
+                    &query,
+                    top_k,
+                    Some(&filter),
+                )
+                .unwrap();
+                assert_eq!(
+                    borrowed_hits.len(),
+                    expected.len(),
+                    "dim={dim} count={count}"
+                );
+                for (a, (e_doc, e_dist)) in borrowed_hits.iter().zip(&expected) {
+                    assert_eq!(a.key, e_doc.document.key, "dim={dim} count={count}");
+                    assert!(
+                        (a.distance - *e_dist).abs() <= e_dist.abs().max(1.0) * 1e-6,
+                        "dim={dim} count={count} borrowed key={}: {} vs {e_dist}",
+                        a.key,
+                        a.distance
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Batch 11 Track 2 release microbenchmark: run with `cargo test --locked --release -p s3v-query euclidean_batch4_rerank_microbench -- --ignored --nocapture`"]
+    fn euclidean_batch4_rerank_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let n_candidates = 96_usize;
+        for dim in [128_usize, 768, 1536, 4096] {
+            let query: Vec<f32> = (0..dim)
+                .map(|i| (((i * 7) % 19) as f32 - 9.0) * 0.125 + 0.05)
+                .collect();
+            let candidates: Vec<Vec<f32>> = (0..n_candidates)
+                .map(|r| {
+                    (0..dim)
+                        .map(|i| (((i * (r + 3) + r * 11) % 23) as f32 - 11.0) * 0.1 + 0.2)
+                        .collect()
+                })
+                .collect();
+
+            let iters = match dim {
+                128 => 50_000,
+                768 => 10_000,
+                1536 => 5_000,
+                _ => 2_000,
+            };
+
+            // Warmup
+            for _ in 0..200 {
+                let mut acc = 0.0_f64;
+                for c in &candidates {
+                    acc += euclidean_squared_unrolled(&query, c);
+                }
+                black_box(acc);
+                let mut acc4 = 0.0_f64;
+                for chunk in candidates.chunks_exact(4) {
+                    let d = euclidean_squared_4_unrolled(
+                        &query, &chunk[0], &chunk[1], &chunk[2], &chunk[3],
+                    );
+                    acc4 += d[0] + d[1] + d[2] + d[3];
+                }
+                black_box(acc4);
+            }
+
+            let t1 = Instant::now();
+            let mut sum1 = 0.0_f64;
+            for _ in 0..iters {
+                let q = black_box(query.as_slice());
+                let cs = black_box(candidates.as_slice());
+                for c in cs {
+                    sum1 += euclidean_squared_unrolled(q, c);
+                }
+            }
+            let d1 = t1.elapsed();
+            black_box(sum1);
+
+            let t4 = Instant::now();
+            let mut sum4 = 0.0_f64;
+            for _ in 0..iters {
+                let q = black_box(query.as_slice());
+                let cs = black_box(candidates.as_slice());
+                for chunk in cs.chunks_exact(4) {
+                    let d =
+                        euclidean_squared_4_unrolled(q, &chunk[0], &chunk[1], &chunk[2], &chunk[3]);
+                    sum4 += d[0] + d[1] + d[2] + d[3];
+                }
+            }
+            let d4 = t4.elapsed();
+            black_box(sum4);
+
+            let total_vecs = (iters * n_candidates) as f64;
+            let ns_1 = d1.as_nanos() as f64 / total_vecs;
+            let ns_4 = d4.as_nanos() as f64 / total_vecs;
+            let batch_us_1 = d1.as_secs_f64() * 1e6 / iters as f64;
+            let batch_us_4 = d4.as_secs_f64() * 1e6 / iters as f64;
+            let speedup = ns_1 / ns_4;
+            println!(
+                "euclidean_batch4_rerank_microbench | {dim:>4}d | 96-cand batch | 1-row={ns_1:>6.2} ns/vec ({batch_us_1:>6.2} us/batch) | 4-row={ns_4:>6.2} ns/vec ({batch_us_4:>6.2} us/batch) | speedup={speedup:.2}x"
+            );
+        }
     }
 }
