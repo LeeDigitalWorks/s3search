@@ -3884,10 +3884,18 @@ impl OwnedPage {
                 if words > stride {
                     return Err(corrupt("invalid RaBitQ table word stride"));
                 }
-                // On ARM64, `ip_range_4` outperforms single-row `ip_range` only on short vectors
-                // (`words < 8`, i.e., padded_dim < 512) with `RABITQ_BITS >= 5` where single-row
-                // `ip_range` falls back to `ip_range_generic`; verify `x86_64` empirically.
-                if cfg!(target_arch = "x86_64") || (words < 8 && RABITQ_BITS >= 5) {
+                // On ARM64, `ip_range_4` outperforms single-row `ip_range`:
+                // - on short vectors (`words < 8`, padded_dim < 512) with `RABITQ_BITS >= 5` where
+                //   single-row `ip_range` falls back to `ip_range_generic` (at `words < 8` with
+                //   `RABITQ_BITS <= 4`, single-row `ip_range_fused` avoids batch gather overhead);
+                // - on long vectors (`words >= 8`) with `RABITQ_BITS <= 4` when `cutoff` is finite
+                //   (pruning path), where `DirectBatch4` beats `BaseScalar` by 1.09x-1.38x on 768d
+                //   (`unpruned` `cutoff = inf` stays on single-row, and `RABITQ_BITS >= 5` stays
+                //   gated to `words < 8` because pruned 768d regresses 0.87x-0.93x).
+                if cfg!(target_arch = "x86_64")
+                    || (words < 8 && RABITQ_BITS >= 5)
+                    || (words >= 8 && RABITQ_BITS <= 4 && cutoff.is_finite())
+                {
                     self.score_rabitq_bitplane_masked(
                         count,
                         stride,
@@ -3999,50 +4007,32 @@ impl OwnedPage {
             &mut state,
             |state, rows| {
                 let [i0, i1, i2, i3] = rows;
-                if i3 - i0 == 3 {
-                    let wpop4 = [
-                        self.row_weighted_popcnt[i0],
-                        self.row_weighted_popcnt[i1],
-                        self.row_weighted_popcnt[i2],
-                        self.row_weighted_popcnt[i3],
-                    ];
-                    let dot_v = tables.exrabitq_dot_4::<EX_BITS>(
-                        &self.codes_u64[i0 * stride..i0 * stride + 4 * stride],
-                        stride,
-                        wpop4,
+                let wpop4 = [
+                    self.row_weighted_popcnt[i0],
+                    self.row_weighted_popcnt[i1],
+                    self.row_weighted_popcnt[i2],
+                    self.row_weighted_popcnt[i3],
+                ];
+                let r0 = &self.codes_u64[i0 * stride..(i0 + 1) * stride];
+                let r1 = &self.codes_u64[i1 * stride..(i1 + 1) * stride];
+                let r2 = &self.codes_u64[i2 * stride..(i2 + 1) * stride];
+                let r3 = &self.codes_u64[i3 * stride..(i3 + 1) * stride];
+                let dot_v = tables.exrabitq_dot_4_rows::<EX_BITS>([r0, r1, r2, r3], wpop4);
+                for (lane, &row_idx) in rows.iter().enumerate() {
+                    let distance = checked_non_negative_distance(
+                        self.row_norm_sq[row_idx]
+                            + q_norm_sq
+                            + self.row_neg_two_scale[row_idx] * dot_v[lane],
+                    )?;
+                    self.emit_row(
+                        row_idx,
+                        distance,
+                        state.cutoff,
+                        &mut state.eligible,
+                        has_changed,
+                        &mut state.is_changed,
+                        &mut state.visit,
                     );
-                    for (lane, &row_idx) in rows.iter().enumerate() {
-                        let distance = checked_non_negative_distance(
-                            self.row_norm_sq[row_idx]
-                                + q_norm_sq
-                                + self.row_neg_two_scale[row_idx] * dot_v[lane],
-                        )?;
-                        self.emit_row(
-                            row_idx,
-                            distance,
-                            state.cutoff,
-                            &mut state.eligible,
-                            has_changed,
-                            &mut state.is_changed,
-                            &mut state.visit,
-                        );
-                    }
-                } else {
-                    for &row_idx in &rows {
-                        let row_words = &self.codes_u64[row_idx * stride..(row_idx + 1) * stride];
-                        let distance = self.score_exrabitq_bitplane_row::<RABITQ_BITS, EX_BITS>(
-                            row_idx, row_words, q_norm_sq, tables,
-                        )?;
-                        self.emit_row(
-                            row_idx,
-                            distance,
-                            state.cutoff,
-                            &mut state.eligible,
-                            has_changed,
-                            &mut state.is_changed,
-                            &mut state.visit,
-                        );
-                    }
                 }
                 Ok(())
             },
@@ -4102,72 +4092,36 @@ impl OwnedPage {
                 if self.row_weighted_popcnt.len() < count {
                     return Err(corrupt("invalid compact candidate ExRaBitQ layout"));
                 }
-                // `exrabitq_dot_4` avoids gather copies on contiguous 4-row runs; gate ARM64 to
-                // `plane_words < 8` where 4-row beats 1-row, and benchmark `x86_64` empirically.
-                if cfg!(target_arch = "x86_64") || plane_words < 8 {
-                    match bits {
-                        exrabitq::ExRaBitQBits::TwoBit => self
-                            .score_exrabitq_bitplane_rows_masked::<RABITQ_BITS, 2, _, _>(
-                                count,
-                                stride,
-                                q_norm_sq,
-                                tables,
-                                cutoff,
-                                has_changed,
-                                is_changed,
-                                mask,
-                                required_words,
-                                visit,
-                            ),
-                        exrabitq::ExRaBitQBits::FourBit => self
-                            .score_exrabitq_bitplane_rows_masked::<RABITQ_BITS, 4, _, _>(
-                                count,
-                                stride,
-                                q_norm_sq,
-                                tables,
-                                cutoff,
-                                has_changed,
-                                is_changed,
-                                mask,
-                                required_words,
-                                visit,
-                            ),
-                    }
-                } else {
-                    match bits {
-                        exrabitq::ExRaBitQBits::TwoBit => self.score_masked_rows(
+                // `exrabitq_dot_4_rows` beats single-row `exrabitq_dot_1` across both short (`128d`)
+                // and long (`768d+`) vectors for both clustered and scattered masks (1.14x-2.54x on
+                // ARM64), so always dispatch masked ExRaBitQ BitPlane scoring through batch-4.
+                match bits {
+                    exrabitq::ExRaBitQBits::TwoBit => self
+                        .score_exrabitq_bitplane_rows_masked::<RABITQ_BITS, 2, _, _>(
                             count,
+                            stride,
+                            q_norm_sq,
+                            tables,
                             cutoff,
                             has_changed,
                             is_changed,
                             mask,
                             required_words,
                             visit,
-                            |i, _| {
-                                let row_words = &self.codes_u64[i * stride..(i + 1) * stride];
-                                self.score_exrabitq_bitplane_row::<RABITQ_BITS, 2>(
-                                    i, row_words, q_norm_sq, tables,
-                                )
-                                .map(Some)
-                            },
                         ),
-                        exrabitq::ExRaBitQBits::FourBit => self.score_masked_rows(
+                    exrabitq::ExRaBitQBits::FourBit => self
+                        .score_exrabitq_bitplane_rows_masked::<RABITQ_BITS, 4, _, _>(
                             count,
+                            stride,
+                            q_norm_sq,
+                            tables,
                             cutoff,
                             has_changed,
                             is_changed,
                             mask,
                             required_words,
                             visit,
-                            |i, _| {
-                                let row_words = &self.codes_u64[i * stride..(i + 1) * stride];
-                                self.score_exrabitq_bitplane_row::<RABITQ_BITS, 4>(
-                                    i, row_words, q_norm_sq, tables,
-                                )
-                                .map(Some)
-                            },
                         ),
-                    }
                 }
             }
             PreparedRaBitQTables::NibbleF32(tables) => self.score_masked_rows(
@@ -8065,11 +8019,11 @@ mod tests {
             .unwrap();
         full_dists.sort_by(f64::total_cmp);
 
-        // Table of masks covering 0, 1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, and 100% set bits,
-        // both clustered and scattered.
+        // Table of masks covering 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 63, 64, 65, and 100% set
+        // bits, both clustered and scattered, plus explicit stride-gap masks with tail rows 1..=3.
         let mut mask_cases: Vec<(&str, Vec<usize>)> = Vec::new();
         mask_cases.push(("bits_0", Vec::new()));
-        for k in [1usize, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65] {
+        for k in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 63, 64, 65] {
             let clustered_start = if k <= 65 { 3 } else { 0 };
             let clustered: Vec<usize> = (clustered_start..clustered_start + k).collect();
             mask_cases.push((
@@ -8079,9 +8033,12 @@ mod tests {
                     3 => "clustered_3",
                     4 => "clustered_4",
                     5 => "clustered_5",
+                    6 => "clustered_6",
                     7 => "clustered_7",
                     8 => "clustered_8",
                     9 => "clustered_9",
+                    10 => "clustered_10",
+                    11 => "clustered_11",
                     63 => "clustered_63",
                     64 => "clustered_64",
                     _ => "clustered_65",
@@ -8106,15 +8063,27 @@ mod tests {
                     3 => "scattered_3",
                     4 => "scattered_4",
                     5 => "scattered_5",
+                    6 => "scattered_6",
                     7 => "scattered_7",
                     8 => "scattered_8",
                     9 => "scattered_9",
+                    10 => "scattered_10",
+                    11 => "scattered_11",
                     63 => "scattered_63",
                     64 => "scattered_64",
                     _ => "scattered_65",
                 },
                 scattered,
             ));
+        }
+        for (name, stride_gap, take_n) in [
+            ("stride3_tail1", 3usize, 5usize),
+            ("stride5_tail2", 5, 6),
+            ("stride11_tail3", 11, 7),
+        ] {
+            let indices: Vec<usize> = (1..count).step_by(stride_gap).take(take_n).collect();
+            assert_eq!(indices.len(), take_n);
+            mask_cases.push((name, indices));
         }
         mask_cases.push(("all_100pct", (0..count).collect()));
 
@@ -8193,12 +8162,14 @@ mod tests {
 
     #[test]
     fn compact_candidates_masked_batch4_bitplane_parity() {
-        for dim in [128usize, 256, 768, 4096] {
+        for dim in [96usize, 128, 256, 768, 4096] {
             for metric in [Metric::Euclidean, Metric::Cosine] {
                 run_masked_batch4_bitplane_parity_for_codec::<4>(Encoding::RaBitQ, metric, dim);
                 run_masked_batch4_bitplane_parity_for_codec::<5>(Encoding::RaBitQ, metric, dim);
                 run_masked_batch4_bitplane_parity_for_codec::<4>(Encoding::ExRaBitQ2, metric, dim);
+                run_masked_batch4_bitplane_parity_for_codec::<5>(Encoding::ExRaBitQ2, metric, dim);
                 run_masked_batch4_bitplane_parity_for_codec::<4>(Encoding::ExRaBitQ4, metric, dim);
+                run_masked_batch4_bitplane_parity_for_codec::<5>(Encoding::ExRaBitQ4, metric, dim);
             }
         }
     }
@@ -8515,7 +8486,7 @@ mod tests {
 
         for clustered in [false, true] {
             for dim in [128usize, 768] {
-                for (density_pct, stride_mod) in [(10usize, 10usize), (25, 4), (50, 2)] {
+                for (density_pct, stride_mod) in [(1usize, 100usize), (10, 10), (25, 4), (50, 2)] {
                     run_case::<4>(
                         "RaBitQ(4b)",
                         Encoding::RaBitQ,

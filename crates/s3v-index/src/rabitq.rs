@@ -771,7 +771,9 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         let planes = &self.planes[start_plane..end_plane];
         match planes.len() {
             0 => [0; 4],
+            1 => ip_range_4_fused::<1>(c0, c1, c2, c3, planes, start_plane),
             2 => ip_range_4_fused::<2>(c0, c1, c2, c3, planes, start_plane),
+            3 => ip_range_4_fused::<3>(c0, c1, c2, c3, planes, start_plane),
             4 => ip_range_4_fused::<4>(c0, c1, c2, c3, planes, start_plane),
             _ => ip_range_4_generic(c0, c1, c2, c3, planes, start_plane),
         }
@@ -802,6 +804,50 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
         ]
     }
 
+    /// Computes fused weighted ExRaBitQ sign dot products across 4 arbitrary (possibly
+    /// non-contiguous) row slices simultaneously, loading each query bit-plane once across all
+    /// `EX_BITS` row bit-planes.
+    #[inline(always)]
+    pub fn exrabitq_dot_4_rows<const EX_BITS: usize>(
+        &self,
+        rows: [&[u64]; 4],
+        wpop: [u32; 4],
+    ) -> [f64; 4] {
+        const {
+            assert!(EX_BITS == 2 || EX_BITS == 4, "EX_BITS must be 2 or 4");
+        }
+        let words = self.words.min(MAX_WORDS);
+        let row_words = EX_BITS * words;
+        for row in &rows {
+            assert!(row.len() >= row_words);
+        }
+        let r0 = &rows[0][..row_words];
+        let r1 = &rows[1][..row_words];
+        let r2 = &rows[2][..row_words];
+        let r3 = &rows[3][..row_words];
+        let mut ips = [0_u32; 4];
+        for b in 0..EX_BITS {
+            let off = b * words;
+            let b_ips = self.ip_range_4(
+                &r0[off..off + words],
+                &r1[off..off + words],
+                &r2[off..off + words],
+                &r3[off..off + words],
+                0,
+                BITS,
+            );
+            let shift = EX_BITS - 1 - b;
+            for (ip, b_ip) in ips.iter_mut().zip(b_ips) {
+                *ip += b_ip << shift;
+            }
+        }
+        let plane_scale = f64::from((1_u32 << EX_BITS) - 1);
+        let base_c0 = self.c0 * plane_scale;
+        [0, 1, 2, 3].map(|r| {
+            base_c0 + self.two_v_min * f64::from(wpop[r]) + self.two_delta * f64::from(ips[r])
+        })
+    }
+
     /// Computes fused weighted ExRaBitQ sign dot products across 4 rows simultaneously,
     /// loading each query bit-plane once across all `EX_BITS` row bit-planes.
     #[inline(always)]
@@ -828,28 +874,7 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
             &batch_codes[2 * row_stride..2 * row_stride + row_words],
             &batch_codes[3 * row_stride..3 * row_stride + row_words],
         ];
-        let mut ips = [0_u32; 4];
-        for (p, plane) in self.planes[..BITS].iter().enumerate() {
-            let plane = &plane[..words];
-            for (row_idx, row_codes) in rows.iter().enumerate() {
-                let mut row_weighted_s = 0_u32;
-                for b in 0..EX_BITS {
-                    let off = b * words;
-                    let code = &row_codes[off..off + words];
-                    let mut s = 0_u32;
-                    for (&w, &pw) in code.iter().zip(plane) {
-                        s += (w & pw).count_ones();
-                    }
-                    row_weighted_s += s << (EX_BITS - 1 - b);
-                }
-                ips[row_idx] += row_weighted_s << p;
-            }
-        }
-        let plane_scale = f64::from((1_u32 << EX_BITS) - 1);
-        let base_c0 = self.c0 * plane_scale;
-        [0, 1, 2, 3].map(|r| {
-            base_c0 + self.two_v_min * f64::from(wpop[r]) + self.two_delta * f64::from(ips[r])
-        })
+        self.exrabitq_dot_4_rows::<EX_BITS>(rows, wpop)
     }
 
     /// Computes fused weighted ExRaBitQ sign dot product for a single row (`< 4` tail path).
@@ -906,6 +931,27 @@ fn accum_popcnt_4x8(
 #[inline(always)]
 fn hsum_u64_8(acc: [u64; 8]) -> u64 {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
+#[inline(always)]
+fn accum_popcnt_u64_2(acc: &mut [u64; 2], w: &[u64; 2], pw: &[u64; 2]) {
+    acc[0] += u64::from((w[0] & pw[0]).count_ones());
+    acc[1] += u64::from((w[1] & pw[1]).count_ones());
+}
+
+#[inline(always)]
+fn accum_popcnt_4x2(
+    acc: &mut [[u64; 2]; 4],
+    w0: &[u64; 2],
+    w1: &[u64; 2],
+    w2: &[u64; 2],
+    w3: &[u64; 2],
+    pw: &[u64; 2],
+) {
+    accum_popcnt_u64_2(&mut acc[0], w0, pw);
+    accum_popcnt_u64_2(&mut acc[1], w1, pw);
+    accum_popcnt_u64_2(&mut acc[2], w2, pw);
+    accum_popcnt_u64_2(&mut acc[3], w3, pw);
 }
 
 #[inline(always)]
@@ -983,6 +1029,77 @@ fn ip_range_generic(code_words: &[u64], planes: &[[u64; MAX_WORDS]], start_plane
 }
 
 #[inline(always)]
+fn ip_range_4_fused_chunk2<const P: usize>(
+    c0: &[u64],
+    c1: &[u64],
+    c2: &[u64],
+    c3: &[u64],
+    planes: &[[u64; MAX_WORDS]],
+    start_plane: usize,
+) -> [u32; 4] {
+    let words = c0.len();
+    let (c0_chunks, c0_rem) = c0.as_chunks::<2>();
+    let (c1_chunks, c1_rem) = c1.as_chunks::<2>();
+    let (c2_chunks, c2_rem) = c2.as_chunks::<2>();
+    let (c3_chunks, c3_rem) = c3.as_chunks::<2>();
+    let n_chunks = c0_chunks.len();
+    let rem_len = c0_rem.len();
+
+    let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
+    let p_chunks: [&[[u64; 2]]; P] =
+        core::array::from_fn(|k| &p_slices[k].as_chunks::<2>().0[..n_chunks]);
+
+    let mut acc = [[[0_u64; 2]; 4]; P];
+    for (idx, (((w0, w1), w2), w3)) in c0_chunks
+        .iter()
+        .zip(c1_chunks)
+        .zip(c2_chunks)
+        .zip(c3_chunks)
+        .enumerate()
+    {
+        for (plane_acc, plane_chunks) in acc.iter_mut().zip(&p_chunks) {
+            accum_popcnt_4x2(plane_acc, w0, w1, w2, w3, &plane_chunks[idx]);
+        }
+    }
+
+    let mut totals = [[0_u64; 4]; P];
+    for (plane_totals, plane_acc) in totals.iter_mut().zip(&acc) {
+        for (total, row_acc) in plane_totals.iter_mut().zip(plane_acc) {
+            *total = row_acc[0] + row_acc[1];
+        }
+    }
+
+    if rem_len != 0 {
+        let base = n_chunks * 2;
+        let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k][base..]);
+        for (idx, (((&w0, &w1), &w2), &w3)) in c0_rem
+            .iter()
+            .zip(c1_rem)
+            .zip(c2_rem)
+            .zip(c3_rem)
+            .enumerate()
+        {
+            for (plane_totals, plane_rem) in totals.iter_mut().zip(&p_rem) {
+                let pw = plane_rem[idx];
+                plane_totals[0] += u64::from((w0 & pw).count_ones());
+                plane_totals[1] += u64::from((w1 & pw).count_ones());
+                plane_totals[2] += u64::from((w2 & pw).count_ones());
+                plane_totals[3] += u64::from((w3 & pw).count_ones());
+            }
+        }
+    }
+
+    let mut ips = [0_u32; 4];
+    for (k, plane_totals) in totals.iter().enumerate() {
+        let shift = start_plane + k;
+        for (ip, &total) in ips.iter_mut().zip(plane_totals) {
+            *ip += (total as u32) << shift;
+        }
+    }
+    ips
+}
+
+#[inline(always)]
 fn ip_range_4_fused<const P: usize>(
     c0: &[u64],
     c1: &[u64],
@@ -1011,6 +1128,13 @@ fn ip_range_4_fused<const P: usize>(
             }
         }
         return ips;
+    }
+
+    if !cfg!(target_arch = "x86_64") {
+        // ARM64 NEON has 32 128-bit V registers; `[[[u64; 8]; 4]; 4]` requires 64 registers and
+        // spills. Using 2-word (`[u64; 2]` = 1 NEON V reg) chunks keeps `[[[u64; 2]; 4]; P]`
+        // within 16 V registers for `P=4` while keeping all `P` planes fused per row load.
+        return ip_range_4_fused_chunk2::<P>(c0, c1, c2, c3, planes, start_plane);
     }
 
     let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
@@ -1083,39 +1207,27 @@ fn ip_range_4_generic(
     planes: &[[u64; MAX_WORDS]],
     start_plane: usize,
 ) -> [u32; 4] {
-    let words = c0.len();
-    let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
-    let (c1_chunks, c1_rem) = c1.as_chunks::<8>();
-    let (c2_chunks, c2_rem) = c2.as_chunks::<8>();
-    let (c3_chunks, c3_rem) = c3.as_chunks::<8>();
     let mut ips = [0_u32; 4];
-    for (p, plane) in planes.iter().enumerate() {
-        let plane = &plane[..words];
-        let (p_chunks, p_rem) = plane.as_chunks::<8>();
-        let mut acc = [[0_u64; 8]; 4];
-        for ((((w0, w1), w2), w3), pw) in c0_chunks
-            .iter()
-            .zip(c1_chunks)
-            .zip(c2_chunks)
-            .zip(c3_chunks)
-            .zip(p_chunks)
-        {
-            accum_popcnt_4x8(&mut acc, w0, w1, w2, w3, pw);
+    let mut offset = 0_usize;
+    let mut rem = planes;
+    while rem.len() >= 4 {
+        let (chunk, rest) = rem.split_at(4);
+        let sub = ip_range_4_fused::<4>(c0, c1, c2, c3, chunk, start_plane + offset);
+        for (ip, s) in ips.iter_mut().zip(sub) {
+            *ip += s;
         }
-        let s: [u64; 4] = core::array::from_fn(|r| hsum_u64_8(acc[r]));
-        let mut rem_s = s;
-        for ((((&w0, &w1), &w2), &w3), &pw) in
-            c0_rem.iter().zip(c1_rem).zip(c2_rem).zip(c3_rem).zip(p_rem)
-        {
-            rem_s[0] += u64::from((w0 & pw).count_ones());
-            rem_s[1] += u64::from((w1 & pw).count_ones());
-            rem_s[2] += u64::from((w2 & pw).count_ones());
-            rem_s[3] += u64::from((w3 & pw).count_ones());
-        }
-        let shift = start_plane + p;
-        for (ip, &row_sum) in ips.iter_mut().zip(&rem_s) {
-            *ip += (row_sum as u32) << shift;
-        }
+        offset += 4;
+        rem = rest;
+    }
+    let tail = match rem.len() {
+        0 => [0; 4],
+        1 => ip_range_4_fused::<1>(c0, c1, c2, c3, rem, start_plane + offset),
+        2 => ip_range_4_fused::<2>(c0, c1, c2, c3, rem, start_plane + offset),
+        3 => ip_range_4_fused::<3>(c0, c1, c2, c3, rem, start_plane + offset),
+        _ => unreachable!(),
+    };
+    for (ip, s) in ips.iter_mut().zip(tail) {
+        *ip += s;
     }
     ips
 }
@@ -3824,8 +3936,26 @@ mod tests {
                     batch[r * stride..r * stride + row_words].copy_from_slice(&row_codes[r]);
                 }
                 let got4 = bp.exrabitq_dot_4::<EX_BITS>(&batch, stride, wpops);
+                let gapped_buffers: [Vec<u64>; 4] = core::array::from_fn(|r| {
+                    let prefix_gap = r * 7 + extra_stride + 1;
+                    let suffix_gap = (3 - r) * 5 + 3;
+                    let mut buf = vec![0xCAFE_BABE_DEAD_BEEF_u64; prefix_gap];
+                    buf.extend_from_slice(&row_codes[r]);
+                    buf.extend(std::iter::repeat_n(0xBAD0_F00D_1234_5678_u64, suffix_gap));
+                    buf
+                });
+                let gapped_rows: [&[u64]; 4] = core::array::from_fn(|r| {
+                    let prefix_gap = r * 7 + extra_stride + 1;
+                    &gapped_buffers[r][prefix_gap..]
+                });
+                let got4_rows = bp.exrabitq_dot_4_rows::<EX_BITS>(gapped_rows, wpops);
                 for r in 0..4 {
                     let got1 = bp.exrabitq_dot_1::<EX_BITS>(&row_codes[r], wpops[r]);
+                    assert_eq!(
+                        got4_rows[r].to_bits(),
+                        got4[r].to_bits(),
+                        "exrabitq_dot_4_rows vs dot_4 bit mismatch BITS={BITS} EX={EX_BITS} dim={dim} row={r}"
+                    );
                     assert_eq!(
                         got4[r].to_bits(),
                         got1.to_bits(),
@@ -3861,6 +3991,18 @@ mod tests {
             let tie4 = bp.exrabitq_dot_4::<EX_BITS>(&tie_batch, row_words, tie_wpops);
             assert_eq!(tie4[0].to_bits(), tie4[1].to_bits());
             assert_eq!(tie4[2].to_bits(), tie4[3].to_bits());
+
+            // Zero-norm / flat query: constant zero query yields v_min == 0, delta == 0.
+            let zero_vals = vec![0.0_f32; dim];
+            let mut zero_bp = BitPlaneTables::<BITS>::empty();
+            assert!(zero_bp.fill_f32_slice_with_range(&zero_vals, 0.0, 0.0));
+            let zero_rows: [&[u64]; 4] = core::array::from_fn(|r| row_codes[r].as_slice());
+            let zero4 = zero_bp.exrabitq_dot_4_rows::<EX_BITS>(zero_rows, wpops);
+            for (r, &dot) in zero4.iter().enumerate() {
+                let zero1 = zero_bp.exrabitq_dot_1::<EX_BITS>(&row_codes[r], wpops[r]);
+                assert_eq!(dot.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(dot.to_bits(), zero1.to_bits());
+            }
 
             if dim.is_multiple_of(4) {
                 let flat_vals: Vec<f32> = (0..dim).map(|i| ((i % 2) as f32) * 0.5).collect();
@@ -3902,7 +4044,7 @@ mod tests {
     #[test]
     fn exrabitq_dot_4_parity_across_standard_and_tail_dimensions() {
         const DIMS: &[usize] = &[
-            64, 65, 128, 130, 256, 300, 500, 512, 700, 768, 1024, 1536, 4096,
+            64, 65, 96, 128, 130, 256, 300, 500, 512, 700, 768, 1024, 1536, 4096,
         ];
         check_exrabitq_dot_4_oracle_for_bits::<2, 2>(DIMS);
         check_exrabitq_dot_4_oracle_for_bits::<2, 4>(DIMS);
@@ -3912,6 +4054,17 @@ mod tests {
         check_exrabitq_dot_4_oracle_for_bits::<5, 4>(DIMS);
         check_exrabitq_dot_4_oracle_for_bits::<6, 2>(DIMS);
         check_exrabitq_dot_4_oracle_for_bits::<6, 4>(DIMS);
+    }
+
+    #[test]
+    #[should_panic]
+    fn exrabitq_dot_4_rows_panics_on_short_row_slice() {
+        let values = vec![0.25_f32; 128];
+        let mut bp4 = BitPlaneTables::<4>::empty();
+        assert!(bp4.fill_f32_slice_with_range(&values, -0.5, 0.5));
+        let full = vec![0_u64; 2 * bp4.words()];
+        let short = vec![0_u64; 2 * bp4.words() - 1];
+        let _ = bp4.exrabitq_dot_4_rows::<2>([&full, &full, &short, &full], [0; 4]);
     }
 
     #[test]
