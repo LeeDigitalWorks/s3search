@@ -3,8 +3,8 @@
 //! Migrating a tenant between classical (`alg_id = 1`) and hybrid (`alg_id = 2`)
 //! envelopes MUST introduce a fresh `key_id` as `current_key_id` while retaining
 //! the historical `key_id` with its original algorithm. Directory-backed reloads
-//! reject in-place algorithm changes for any previously seen `key_id`.
-use super::{KeyProfile, KeyVersionAlgorithm, validate_tenant_key_algorithm_continuity};
+//! enforce active-key, algorithm, and key-material continuity across reloads.
+use super::{KeyContinuityBudgets, KeyContinuityRegistry, KeyProfile};
 use crate::{
     Error, Result,
     config::ProjectedSecretRoot,
@@ -36,27 +36,26 @@ struct CachedProfile {
     fingerprint: [u8; 32],
 }
 
-struct SeenTenantAlgorithms {
-    last_used: Instant,
-    key_algorithms: BTreeMap<String, KeyVersionAlgorithm>,
-}
-
 pub struct DirectoryKeys {
     root: ProjectedSecretRoot,
     cached: Mutex<BTreeMap<String, CachedProfile>>,
     stale_fingerprints: Mutex<BTreeMap<String, [u8; 32]>>,
-    seen_key_algorithms: Mutex<BTreeMap<String, SeenTenantAlgorithms>>,
+    continuity: Mutex<KeyContinuityRegistry>,
     loading: Arc<Semaphore>,
     on_tenant_change: OnceLock<TenantChangeHook>,
 }
 
 impl DirectoryKeys {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::with_continuity_budgets(root, KeyContinuityBudgets::default())
+    }
+
+    fn with_continuity_budgets(root: &Path, budgets: KeyContinuityBudgets) -> Result<Self> {
         Ok(Self {
             root: ProjectedSecretRoot::open(root)?,
             cached: Mutex::new(BTreeMap::new()),
             stale_fingerprints: Mutex::new(BTreeMap::new()),
-            seen_key_algorithms: Mutex::new(BTreeMap::new()),
+            continuity: Mutex::new(KeyContinuityRegistry::with_budgets(budgets)),
             loading: Arc::new(Semaphore::new(1)),
             on_tenant_change: OnceLock::new(),
         })
@@ -155,13 +154,15 @@ impl DirectoryKeys {
             }
         };
         drop(bytes);
-        let Some(manager) = scoped.tenants.remove(tenant) else {
+        let (Some(manager), Some(snapshot)) = (
+            scoped.tenants.remove(tenant),
+            scoped.continuity_snapshots.remove(tenant),
+        ) else {
             if self.take_stale_fingerprint(tenant).is_some() {
                 self.notify_tenant_change(tenant);
             }
             return Err(Error::Unauthorized);
         };
-        let new_algorithms = scoped.key_algorithms.remove(tenant).unwrap_or_default();
         let expires = loaded_at + PROFILE_TTL;
         let now = Instant::now();
         let mut evicted = Vec::new();
@@ -169,45 +170,17 @@ impl DirectoryKeys {
         {
             let mut cached = self.cached.lock().map_err(|_| cache_failed())?;
             let mut stale = self.stale_fingerprints.lock().map_err(|_| cache_failed())?;
-            let mut seen = self
-                .seen_key_algorithms
-                .lock()
-                .map_err(|_| cache_failed())?;
+            let mut continuity = self.continuity.lock().map_err(|_| cache_failed())?;
             Self::retain_active_profiles(&mut cached, &mut stale, now);
-            if let Some(previous) = seen.get(tenant)
-                && let Err(err) = validate_tenant_key_algorithm_continuity(
-                    tenant,
-                    &previous.key_algorithms,
-                    &new_algorithms,
-                )
-            {
+            if let Err(err) = continuity.apply_tenant(tenant, snapshot) {
                 let expired_evict = stale.remove(tenant).is_some();
-                drop(seen);
+                drop(continuity);
                 drop(stale);
                 drop(cached);
                 if expired_evict {
                     self.notify_tenant_change(tenant);
                 }
                 return Err(err);
-            }
-            let seen_entry =
-                seen.entry(tenant.to_owned())
-                    .or_insert_with(|| SeenTenantAlgorithms {
-                        last_used: now,
-                        key_algorithms: BTreeMap::new(),
-                    });
-            seen_entry.last_used = now;
-            seen_entry.key_algorithms.extend(new_algorithms);
-            while seen.len() > MAX_STALE_FINGERPRINTS {
-                let Some(victim) = seen
-                    .iter()
-                    .filter(|(name, _)| *name != tenant && !cached.contains_key(*name))
-                    .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(name, _)| name.clone())
-                else {
-                    break;
-                };
-                seen.remove(&victim);
             }
             prev_fingerprint = stale
                 .remove(tenant)
@@ -757,5 +730,521 @@ mod tests {
             concrete.manager("tenant-a").await,
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_rejects_classical_to_hybrid_omitting_active_v1_and_restores_legacy() {
+        use crate::crypto::{HybridMlKemKeyManager, inspect_envelope};
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&evicted);
+        concrete.set_eviction_hook(Arc::new(move |tenant| {
+            recorded.lock().unwrap().push(tenant.to_owned());
+        }));
+        let codec = KeyProfile::codec_for_provider(
+            concrete.clone(),
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+
+        let ctx_a = context("tenant-a");
+        let ct_v1 = codec
+            .encrypt(&ctx_a, b"dir-legacy-v1-payload")
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v1).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+
+        // Omit active classical v1 when migrating to hybrid v2 -> must fail closed.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v2",
+                vec![hybrid_version("v2", 0x22, &sk_v2)],
+            ),
+        );
+        tokio::time::advance(PROFILE_TTL).await;
+        assert!(matches!(
+            concrete.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(*evicted.lock().unwrap(), vec!["tenant-a".to_string()]);
+
+        // Restoring valid v1 + v2 decrypts historical v1 and encrypts new objects with v2.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v2",
+                vec![
+                    classical_version("v1", 0x11),
+                    hybrid_version("v2", 0x22, &sk_v2),
+                ],
+            ),
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_v1).await.unwrap().as_ref(),
+            b"dir-legacy-v1-payload"
+        );
+        let ct_v2 = codec.encrypt(&ctx_a, b"dir-new-v2-payload").await.unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v2).unwrap().algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_rejects_hybrid_to_fresh_classical_downgrade() {
+        use crate::crypto::HybridMlKemKeyManager;
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let valid_v2 = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![hybrid_version("v2", 0x22, &sk_v2)],
+        );
+        write(root.path(), "tenant-a", &valid_v2);
+
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let codec = KeyProfile::codec_for_provider(
+            concrete.clone(),
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+        let ctx_a = context("tenant-a");
+        let ct_v2 = codec.encrypt(&ctx_a, b"dir-hybrid-v2").await.unwrap();
+
+        // Attempt downgrade using fresh classical v3 and omitting all hybrid history.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v3",
+                vec![classical_version("v3", 0x33)],
+            ),
+        );
+        tokio::time::advance(PROFILE_TTL).await;
+        assert!(matches!(
+            concrete.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+
+        // Restoring valid hybrid v2 keeps decrypting v2 ciphertext.
+        write(root.path(), "tenant-a", &valid_v2);
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_v2).await.unwrap().as_ref(),
+            b"dir-hybrid-v2"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_rejects_kek_mutation_under_retained_key_id() {
+        use crate::crypto::{HybridMlKemKeyManager, inspect_envelope};
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let codec = KeyProfile::codec_for_provider(
+            concrete.clone(),
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+        let ctx_a = context("tenant-a");
+        let ct_v1 = codec.encrypt(&ctx_a, b"dir-v1-kek-pinned").await.unwrap();
+
+        // Retain v1 key_id while silently swapping its KEK bytes during migration.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v2",
+                vec![
+                    classical_version("v1", 0x99),
+                    hybrid_version("v2", 0x22, &sk_v2),
+                ],
+            ),
+        );
+        tokio::time::advance(PROFILE_TTL).await;
+        assert!(matches!(
+            concrete.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+
+        // Restore original v1 KEK bytes + valid v2 -> historical v1 decrypts cleanly.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v2",
+                vec![
+                    classical_version("v1", 0x11),
+                    hybrid_version("v2", 0x22, &sk_v2),
+                ],
+            ),
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_v1).await.unwrap().as_ref(),
+            b"dir-v1-kek-pinned"
+        );
+        let ct_v2 = codec
+            .encrypt(&ctx_a, b"dir-v2-after-restore")
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v2).unwrap().algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_preserves_continuity_across_cache_and_stale_fingerprint_evictions() {
+        use crate::crypto::HybridMlKemKeyManager;
+
+        let root = tempfile::tempdir().unwrap();
+        let sk_v1 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+
+        let concrete = Arc::new(DirectoryKeys::open(root.path()).unwrap());
+        let codec = KeyProfile::codec_for_provider(
+            concrete.clone(),
+            None,
+            Duration::ZERO,
+            crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+        );
+        let ctx_a = context("tenant-a");
+        let ct_a_v1 = codec
+            .encrypt(&ctx_a, b"survives-130-tenants")
+            .await
+            .unwrap();
+
+        // Churn 33 active tenants to cross MAX_CACHED_PROFILES (32), then expire and churn
+        // 130 distinct tenants to cross MAX_STALE_FINGERPRINTS (128). Using "z-*" names
+        // ensures "tenant-a" is also evicted by stale_fingerprints' pop_first() trim.
+        for n in 0..=MAX_CACHED_PROFILES {
+            let tenant = format!("z-lru-{n:03}");
+            write(
+                root.path(),
+                &tenant,
+                serialize_single_tenant(
+                    "self_managed",
+                    &tenant,
+                    "v1",
+                    vec![classical_version("v1", 0x20)],
+                ),
+            );
+            concrete.manager(&tenant).await.unwrap();
+        }
+        assert_eq!(concrete.cached.lock().unwrap().len(), MAX_CACHED_PROFILES);
+        assert!(!concrete.cached.lock().unwrap().contains_key("tenant-a"));
+
+        for n in 0..(MAX_STALE_FINGERPRINTS + 2) {
+            tokio::time::advance(PROFILE_TTL).await;
+            let tenant = format!("z-churn-{n:03}");
+            write(
+                root.path(),
+                &tenant,
+                serialize_single_tenant(
+                    "self_managed",
+                    &tenant,
+                    "v1",
+                    vec![classical_version("v1", 0x21)],
+                ),
+            );
+            concrete.manager(&tenant).await.unwrap();
+        }
+        assert!(!concrete.cached.lock().unwrap().contains_key("tenant-a"));
+        assert!(
+            !concrete
+                .stale_fingerprints
+                .lock()
+                .unwrap()
+                .contains_key("tenant-a")
+        );
+
+        // Reusing tenant-a's original v1 ID with hybrid algorithm must still be rejected.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![hybrid_version("v1", 0x11, &sk_v1)],
+            ),
+        );
+        assert!(matches!(
+            concrete.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+
+        // Proper migration preserving classical v1 + introducing hybrid v2 succeeds and decrypts v1.
+        write(
+            root.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v2",
+                vec![
+                    classical_version("v1", 0x11),
+                    hybrid_version("v2", 0x22, &sk_v2),
+                ],
+            ),
+        );
+        assert_eq!(
+            codec.decrypt(&ctx_a, &ct_a_v1).await.unwrap().as_ref(),
+            b"survives-130-tenants"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_keys_continuity_budgets_fail_closed_and_preserve_prior_state() {
+        use super::super::{KeyContinuityBudgets, RecordedKeyVersion};
+
+        // 1. Tenant count budget exhaustion fails closed and preserves existing tenant continuity.
+        let root_tenants = tempfile::tempdir().unwrap();
+        for tenant in ["tenant-a", "tenant-b", "tenant-c"] {
+            write(
+                root_tenants.path(),
+                tenant,
+                serialize_single_tenant(
+                    "self_managed",
+                    tenant,
+                    "v1",
+                    vec![classical_version("v1", 0x11)],
+                ),
+            );
+        }
+        let mgr_tenants = DirectoryKeys::with_continuity_budgets(
+            root_tenants.path(),
+            KeyContinuityBudgets {
+                max_tenants: 2,
+                max_keys_per_tenant: 64,
+                max_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        mgr_tenants.manager("tenant-a").await.unwrap();
+        mgr_tenants.manager("tenant-b").await.unwrap();
+        assert!(matches!(
+            mgr_tenants.manager("tenant-c").await,
+            Err(Error::Invalid(_))
+        ));
+
+        // Prior continuity for tenant-a remains intact after TTL expiry.
+        tokio::time::advance(PROFILE_TTL).await;
+        write(
+            root_tenants.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x99)],
+            ),
+        );
+        assert!(matches!(
+            mgr_tenants.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+        write(
+            root_tenants.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+        mgr_tenants.manager("tenant-a").await.unwrap();
+
+        // 2. Per-tenant key budget exhaustion fails closed across historical rotations.
+        let root_keys = tempfile::tempdir().unwrap();
+        let mgr_keys = DirectoryKeys::with_continuity_budgets(
+            root_keys.path(),
+            KeyContinuityBudgets {
+                max_tenants: 16,
+                max_keys_per_tenant: 2,
+                max_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        write(
+            root_keys.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+        mgr_keys.manager("tenant-a").await.unwrap();
+
+        tokio::time::advance(PROFILE_TTL).await;
+        write(
+            root_keys.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v2",
+                vec![classical_version("v2", 0x22)],
+            ),
+        );
+        mgr_keys.manager("tenant-a").await.unwrap();
+
+        tokio::time::advance(PROFILE_TTL).await;
+        write(
+            root_keys.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v3",
+                vec![classical_version("v3", 0x33)],
+            ),
+        );
+        assert!(matches!(
+            mgr_keys.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+        // Preserved continuity still blocks mutating retired v1.
+        write(
+            root_keys.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x99)],
+            ),
+        );
+        assert!(matches!(
+            mgr_keys.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+
+        // 3. Registry byte budget exhaustion fails closed and preserves prior state.
+        let root_bytes = tempfile::tempdir().unwrap();
+        let exact_bytes = "tenant-a".len()
+            + "v1".len()
+            + ("v1".len() + std::mem::size_of::<RecordedKeyVersion>());
+        let mgr_bytes = DirectoryKeys::with_continuity_budgets(
+            root_bytes.path(),
+            KeyContinuityBudgets {
+                max_tenants: 16,
+                max_keys_per_tenant: 64,
+                max_bytes: exact_bytes,
+            },
+        )
+        .unwrap();
+        write(
+            root_bytes.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+        mgr_bytes.manager("tenant-a").await.unwrap();
+
+        write(
+            root_bytes.path(),
+            "tenant-b",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-b",
+                "v1",
+                vec![classical_version("v1", 0x22)],
+            ),
+        );
+        assert!(matches!(
+            mgr_bytes.manager("tenant-b").await,
+            Err(Error::Invalid(_))
+        ));
+        tokio::time::advance(PROFILE_TTL).await;
+        write(
+            root_bytes.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x99)],
+            ),
+        );
+        assert!(matches!(
+            mgr_bytes.manager("tenant-a").await,
+            Err(Error::Invalid(_))
+        ));
+        write(
+            root_bytes.path(),
+            "tenant-a",
+            serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x11)],
+            ),
+        );
+        mgr_bytes.manager("tenant-a").await.unwrap();
     }
 }

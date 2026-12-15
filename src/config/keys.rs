@@ -9,6 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -105,6 +106,11 @@ impl Drop for Version {
         }
     }
 }
+const MAX_CONTINUITY_TENANTS: usize = 4_096;
+const MAX_CONTINUITY_KEYS_PER_TENANT: usize = 64;
+const MAX_CONTINUITY_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
+const KEY_CONTINUITY_FINGERPRINT_DOMAIN: &[u8] = b"s3search-key-continuity-v1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyVersionAlgorithm {
     Classical,
@@ -113,60 +119,245 @@ enum KeyVersionAlgorithm {
     Kms,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordedKeyVersion {
+    algorithm: KeyVersionAlgorithm,
+    material_fingerprint: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+struct TenantContinuitySnapshot {
+    active_key_id: String,
+    active_algorithm: KeyVersionAlgorithm,
+    keys: BTreeMap<String, RecordedKeyVersion>,
+}
+
+#[derive(Clone, Debug)]
+struct TenantContinuityState {
+    active_key_id: String,
+    active_algorithm: KeyVersionAlgorithm,
+    ever_hybrid: bool,
+    keys: BTreeMap<String, RecordedKeyVersion>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyContinuityBudgets {
+    max_tenants: usize,
+    max_keys_per_tenant: usize,
+    max_bytes: usize,
+}
+
+impl Default for KeyContinuityBudgets {
+    fn default() -> Self {
+        Self {
+            max_tenants: MAX_CONTINUITY_TENANTS,
+            max_keys_per_tenant: MAX_CONTINUITY_KEYS_PER_TENANT,
+            max_bytes: MAX_CONTINUITY_REGISTRY_BYTES,
+        }
+    }
+}
+
+fn fingerprint_key_material(kek: &[u8; 32], ml_kem_sk: Option<&[u8]>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(KEY_CONTINUITY_FINGERPRINT_DOMAIN);
+    match ml_kem_sk {
+        Some(sk) => {
+            hasher.update(b"\0hybrid\0");
+            hasher.update((kek.len() as u64).to_le_bytes());
+            hasher.update(kek);
+            hasher.update((sk.len() as u64).to_le_bytes());
+            hasher.update(sk);
+        }
+        None => {
+            hasher.update(b"\0classical\0");
+            hasher.update((kek.len() as u64).to_le_bytes());
+            hasher.update(kek);
+        }
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(feature = "kms")]
+fn fingerprint_kms_key(arn: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(KEY_CONTINUITY_FINGERPRINT_DOMAIN);
+    hasher.update(b"\0kms\0");
+    hasher.update((arn.len() as u64).to_le_bytes());
+    hasher.update(arn.as_bytes());
+    hasher.finalize().into()
+}
+
+fn tenant_continuity_bytes(tenant: &str, state: &TenantContinuityState) -> usize {
+    let keys_bytes = state.keys.keys().fold(0usize, |acc, key_id| {
+        acc.saturating_add(key_id.len())
+            .saturating_add(std::mem::size_of::<RecordedKeyVersion>())
+    });
+    tenant
+        .len()
+        .saturating_add(state.active_key_id.len())
+        .saturating_add(keys_bytes)
+}
+
+/// Validate continuity rules for a single tenant before mutating registry state.
+fn validate_tenant_continuity(
+    tenant: &str,
+    prev: &TenantContinuityState,
+    next: &TenantContinuitySnapshot,
+) -> Result<()> {
+    for (key_id, next_rec) in &next.keys {
+        if let Some(prev_rec) = prev.keys.get(key_id) {
+            if prev_rec.algorithm != next_rec.algorithm {
+                return Err(Error::Invalid(format!(
+                    "cannot change algorithm for existing key_id '{key_id}' in tenant '{tenant}'; \
+                     migrating between classical and hybrid algorithms requires a fresh key_id \
+                     while retaining the historical key_id"
+                )));
+            }
+            if prev_rec.material_fingerprint != next_rec.material_fingerprint {
+                return Err(Error::Invalid(format!(
+                    "cannot change key material for existing key_id '{key_id}' in tenant '{tenant}'"
+                )));
+            }
+        }
+    }
+
+    if prev.ever_hybrid && next.active_algorithm == KeyVersionAlgorithm::Classical {
+        return Err(Error::Invalid(format!(
+            "cannot downgrade tenant '{tenant}' from hybrid to classical encryption"
+        )));
+    }
+
+    if prev.active_algorithm != next.active_algorithm {
+        let prev_active_rec = prev.keys.get(&prev.active_key_id);
+        match (next.keys.get(&prev.active_key_id), prev_active_rec) {
+            (Some(next_rec), Some(prev_rec))
+                if next_rec.algorithm == prev.active_algorithm
+                    && next_rec.material_fingerprint == prev_rec.material_fingerprint => {}
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "migrating tenant '{tenant}' between key algorithms requires retaining \
+                     previous active key_id '{}' with unchanged material",
+                    prev.active_key_id
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Bounded, non-evicting continuity registry shared by reloadable and directory key providers.
+struct KeyContinuityRegistry {
+    budgets: KeyContinuityBudgets,
+    tenants: BTreeMap<String, TenantContinuityState>,
+    total_bytes: usize,
+}
+
+impl KeyContinuityRegistry {
+    fn with_budgets(budgets: KeyContinuityBudgets) -> Self {
+        Self {
+            budgets,
+            tenants: BTreeMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn apply_tenant(&mut self, tenant: &str, snapshot: TenantContinuitySnapshot) -> Result<()> {
+        let mut batch = BTreeMap::new();
+        batch.insert(tenant.to_owned(), snapshot);
+        self.apply_snapshots(&batch)
+    }
+
+    fn apply_snapshots(
+        &mut self,
+        snapshots: &BTreeMap<String, TenantContinuitySnapshot>,
+    ) -> Result<()> {
+        let mut staged: BTreeMap<String, TenantContinuityState> = BTreeMap::new();
+        let mut staged_tenant_count = self.tenants.len();
+        let mut staged_total_bytes = self.total_bytes;
+
+        for (tenant, next) in snapshots {
+            let prev = staged.get(tenant).or_else(|| self.tenants.get(tenant));
+            let old_bytes = prev
+                .map(|state| tenant_continuity_bytes(tenant, state))
+                .unwrap_or(0);
+
+            let candidate = if let Some(prev) = prev {
+                validate_tenant_continuity(tenant, prev, next)?;
+                let mut merged_keys = prev.keys.clone();
+                merged_keys.extend(next.keys.iter().map(|(id, rec)| (id.clone(), *rec)));
+                if merged_keys.len() > self.budgets.max_keys_per_tenant {
+                    return Err(Error::Invalid(format!(
+                        "key continuity registry exceeded maximum keys for tenant '{tenant}'"
+                    )));
+                }
+                let ever_hybrid = prev.ever_hybrid
+                    || next.active_algorithm == KeyVersionAlgorithm::Hybrid
+                    || merged_keys
+                        .values()
+                        .any(|rec| rec.algorithm == KeyVersionAlgorithm::Hybrid);
+                TenantContinuityState {
+                    active_key_id: next.active_key_id.clone(),
+                    active_algorithm: next.active_algorithm,
+                    ever_hybrid,
+                    keys: merged_keys,
+                }
+            } else {
+                if staged_tenant_count >= self.budgets.max_tenants {
+                    return Err(Error::Invalid(
+                        "key continuity registry tenant budget exceeded".into(),
+                    ));
+                }
+                if next.keys.len() > self.budgets.max_keys_per_tenant {
+                    return Err(Error::Invalid(format!(
+                        "key continuity registry exceeded maximum keys for tenant '{tenant}'"
+                    )));
+                }
+                staged_tenant_count += 1;
+                let ever_hybrid = next.active_algorithm == KeyVersionAlgorithm::Hybrid
+                    || next
+                        .keys
+                        .values()
+                        .any(|rec| rec.algorithm == KeyVersionAlgorithm::Hybrid);
+                TenantContinuityState {
+                    active_key_id: next.active_key_id.clone(),
+                    active_algorithm: next.active_algorithm,
+                    ever_hybrid,
+                    keys: next.keys.clone(),
+                }
+            };
+
+            let new_bytes = tenant_continuity_bytes(tenant, &candidate);
+            staged_total_bytes = staged_total_bytes
+                .saturating_sub(old_bytes)
+                .checked_add(new_bytes)
+                .ok_or_else(|| {
+                    Error::Invalid("key continuity registry byte budget exceeded".into())
+                })?;
+            if staged_total_bytes > self.budgets.max_bytes {
+                return Err(Error::Invalid(
+                    "key continuity registry byte budget exceeded".into(),
+                ));
+            }
+            staged.insert(tenant.clone(), candidate);
+        }
+
+        for (tenant, state) in staged {
+            self.tenants.insert(tenant, state);
+        }
+        self.total_bytes = staged_total_bytes;
+        Ok(())
+    }
+}
+
 struct ScopedKeys {
     tenants: BTreeMap<String, Arc<dyn KeyManager>>,
-    key_algorithms: BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>>,
-}
-
-/// Validate that no previously known `key_id` for `tenant` changes algorithm
-/// (for example, classical `alg_id = 1` <-> hybrid `alg_id = 2`).
-///
-/// Migrating a tenant from classical to hybrid envelopes MUST introduce a fresh
-/// `key_id` as `current_key_id` while retaining the historical `key_id` with
-/// its original algorithm so historical `alg_id = 1` objects continue to decrypt.
-fn validate_tenant_key_algorithm_continuity(
-    tenant: &str,
-    previous: &BTreeMap<String, KeyVersionAlgorithm>,
-    next: &BTreeMap<String, KeyVersionAlgorithm>,
-) -> Result<()> {
-    for (key_id, &next_alg) in next {
-        if let Some(&prev_alg) = previous.get(key_id)
-            && prev_alg != next_alg
-        {
-            return Err(Error::Invalid(format!(
-                "cannot change algorithm for existing key_id '{key_id}' in tenant '{tenant}'; \
-                 migrating between classical and hybrid algorithms requires a fresh key_id \
-                 while retaining the historical key_id"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_key_algorithm_continuity(
-    previous: &BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>>,
-    next: &BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>>,
-) -> Result<()> {
-    for (tenant, next_keys) in next {
-        if let Some(prev_keys) = previous.get(tenant) {
-            validate_tenant_key_algorithm_continuity(tenant, prev_keys, next_keys)?;
-        }
-    }
-    Ok(())
-}
-
-fn merge_key_algorithms(
-    accumulated: &mut BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>>,
-    next: BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>>,
-) {
-    for (tenant, next_keys) in next {
-        accumulated.entry(tenant).or_default().extend(next_keys);
-    }
+    continuity_snapshots: BTreeMap<String, TenantContinuitySnapshot>,
 }
 
 struct ReloadableState {
     manager: Arc<dyn KeyManager>,
-    key_algorithms: BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>>,
+    continuity: KeyContinuityRegistry,
 }
 
 #[cfg(test)]
@@ -235,18 +426,28 @@ pub struct ReloadableKeyManager {
 }
 
 impl ReloadableKeyManager {
-    fn new(mut initial: ScopedKeys, required_tenants: BTreeSet<String>) -> Self {
-        let key_algorithms = std::mem::take(&mut initial.key_algorithms);
-        Self {
+    fn new(initial: ScopedKeys, required_tenants: BTreeSet<String>) -> Result<Self> {
+        Self::with_continuity_budgets(initial, required_tenants, KeyContinuityBudgets::default())
+    }
+
+    fn with_continuity_budgets(
+        mut initial: ScopedKeys,
+        required_tenants: BTreeSet<String>,
+        budgets: KeyContinuityBudgets,
+    ) -> Result<Self> {
+        let initial_snapshots = std::mem::take(&mut initial.continuity_snapshots);
+        let mut continuity = KeyContinuityRegistry::with_budgets(budgets);
+        continuity.apply_snapshots(&initial_snapshots)?;
+        Ok(Self {
             inner: Arc::new(std::sync::RwLock::new(ReloadableState {
                 manager: Arc::new(initial),
-                key_algorithms,
+                continuity,
             })),
             required_tenants,
             epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             envelope_gen_gate: std::sync::Mutex::new(None),
-        }
+        })
     }
 
     fn snapshot(&self) -> Arc<dyn KeyManager> {
@@ -271,8 +472,8 @@ impl ReloadableKeyManager {
     }
 
     /// Parse and validate `bytes`, build the replacement per-tenant keys, and
-    /// atomically swap them in only after all required active tenants match and
-    /// no previously seen `key_id` changes algorithm (classical <-> hybrid).
+    /// atomically swap them in only after all required active tenants match,
+    /// continuity invariants hold, and registry budgets are respected.
     pub async fn reload_from_json(&self, bytes: &[u8]) -> Result<()> {
         let mut keys = KeyProfile::from_key_file(bytes, None).await?;
         let actual: BTreeSet<String> = keys.tenants.keys().cloned().collect();
@@ -281,14 +482,13 @@ impl ReloadableKeyManager {
                 "encryption tenant configuration mismatch".into(),
             ));
         }
-        let new_algorithms = std::mem::take(&mut keys.key_algorithms);
+        let next_snapshots = std::mem::take(&mut keys.continuity_snapshots);
         let updated: Arc<dyn KeyManager> = Arc::new(keys);
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        validate_key_algorithm_continuity(&guard.key_algorithms, &new_algorithms)?;
-        merge_key_algorithms(&mut guard.key_algorithms, new_algorithms);
+        guard.continuity.apply_snapshots(&next_snapshots)?;
         guard.manager = updated;
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
@@ -461,7 +661,7 @@ impl KeyProfile {
                 credentials.session_token.take(),
             )?);
             let mut tenants: BTreeMap<String, Arc<dyn KeyManager>> = BTreeMap::new();
-            let mut key_algorithms: BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>> =
+            let mut continuity_snapshots: BTreeMap<String, TenantContinuitySnapshot> =
                 BTreeMap::new();
             for tenant in configured {
                 crate::query::validate_id(&crate::model::IndexId {
@@ -476,23 +676,39 @@ impl KeyProfile {
                 {
                     return Err(Error::Invalid("invalid encryption key scope".into()));
                 }
-                let tenant_algorithms = tenant
+                let tenant_records = tenant
                     .permitted_key_arns
                     .iter()
-                    .map(|arn| (arn.clone(), KeyVersionAlgorithm::Kms))
+                    .map(|arn| {
+                        (
+                            arn.clone(),
+                            RecordedKeyVersion {
+                                algorithm: KeyVersionAlgorithm::Kms,
+                                material_fingerprint: fingerprint_kms_key(arn),
+                            },
+                        )
+                    })
                     .collect();
+                let active_key_id = tenant.active_key_arn.clone();
                 let manager = crate::kms::KmsKeyManager::new(
                     tenant.tenant.clone(),
                     tenant.active_key_arn,
                     tenant.permitted_key_arns,
                     client.clone(),
                 )?;
-                key_algorithms.insert(tenant.tenant.clone(), tenant_algorithms);
+                continuity_snapshots.insert(
+                    tenant.tenant.clone(),
+                    TenantContinuitySnapshot {
+                        active_key_id,
+                        active_algorithm: KeyVersionAlgorithm::Kms,
+                        keys: tenant_records,
+                    },
+                );
                 tenants.insert(tenant.tenant, Arc::new(manager));
             }
             Ok(ScopedKeys {
                 tenants,
-                key_algorithms,
+                continuity_snapshots,
             })
         }
     }
@@ -514,9 +730,33 @@ impl KeyProfile {
     ) -> Result<Self> {
         let initial = Self::from_key_file(bytes, None).await?;
         let tenants: BTreeSet<String> = initial.tenants.keys().cloned().collect();
-        let keys = Arc::new(ReloadableKeyManager::new(initial, tenants.clone()));
+        let keys = Arc::new(ReloadableKeyManager::new(initial, tenants.clone())?);
         Ok(Self {
             codec: Self::codec_for_cpu(keys.clone(), cpu, encryption_cpu_wait, operations),
+            keys,
+            tenants,
+        })
+    }
+
+    #[cfg(test)]
+    async fn from_json_with_continuity_budgets(
+        bytes: &[u8],
+        budgets: KeyContinuityBudgets,
+    ) -> Result<Self> {
+        let initial = Self::from_key_file(bytes, None).await?;
+        let tenants: BTreeSet<String> = initial.tenants.keys().cloned().collect();
+        let keys = Arc::new(ReloadableKeyManager::with_continuity_budgets(
+            initial,
+            tenants.clone(),
+            budgets,
+        )?);
+        Ok(Self {
+            codec: Self::codec_for_cpu(
+                keys.clone(),
+                None,
+                Duration::ZERO,
+                crate::crypto::DEFAULT_ENVELOPE_OPERATIONS,
+            ),
             keys,
             tenants,
         })
@@ -578,8 +818,7 @@ impl KeyProfile {
             configured.iter().map(|tenant| tenant.tenant.as_str()),
         )?;
         let mut tenants: BTreeMap<String, Arc<dyn KeyManager>> = BTreeMap::new();
-        let mut key_algorithms: BTreeMap<String, BTreeMap<String, KeyVersionAlgorithm>> =
-            BTreeMap::new();
+        let mut continuity_snapshots: BTreeMap<String, TenantContinuitySnapshot> = BTreeMap::new();
         for tenant in configured {
             crate::query::validate_id(&crate::model::IndexId {
                 tenant: tenant.tenant.clone(),
@@ -593,7 +832,7 @@ impl KeyProfile {
             }
             type ParsedTenantKeyVersion = (SecretKey, Option<Zeroizing<Vec<u8>>>);
             let mut keys: BTreeMap<String, ParsedTenantKeyVersion> = BTreeMap::new();
-            let mut tenant_algorithms: BTreeMap<String, KeyVersionAlgorithm> = BTreeMap::new();
+            let mut tenant_records: BTreeMap<String, RecordedKeyVersion> = BTreeMap::new();
             for version in tenant.keys {
                 if keys.contains_key(&version.key_id)
                     || version.key_hex.len() != 64
@@ -616,12 +855,26 @@ impl KeyProfile {
                 } else {
                     KeyVersionAlgorithm::Classical
                 };
-                tenant_algorithms.insert(version.key_id.clone(), algorithm);
+                let material_fingerprint =
+                    fingerprint_key_material(&secret, ml_kem_sk.as_deref().map(Vec::as_slice));
+                tenant_records.insert(
+                    version.key_id.clone(),
+                    RecordedKeyVersion {
+                        algorithm,
+                        material_fingerprint,
+                    },
+                );
                 keys.insert(version.key_id.clone(), (SecretKey::new(*secret), ml_kem_sk));
             }
             let (current_kek, current_sk) = keys
                 .remove(&tenant.current_key_id)
                 .ok_or_else(|| Error::Invalid("current encryption key is missing".into()))?;
+            let active_key_id = tenant.current_key_id.clone();
+            let active_algorithm = if current_sk.is_some() {
+                KeyVersionAlgorithm::Hybrid
+            } else {
+                KeyVersionAlgorithm::Classical
+            };
             let manager: Arc<dyn KeyManager> = match current_sk {
                 Some(current_sk) => {
                     let manager = HybridMlKemKeyManager::from_keypair_bytes(
@@ -667,12 +920,19 @@ impl KeyProfile {
                     Arc::new(manager)
                 }
             };
-            key_algorithms.insert(tenant.tenant.clone(), tenant_algorithms);
+            continuity_snapshots.insert(
+                tenant.tenant.clone(),
+                TenantContinuitySnapshot {
+                    active_key_id,
+                    active_algorithm,
+                    keys: tenant_records,
+                },
+            );
             tenants.insert(tenant.tenant, manager);
         }
         Ok(ScopedKeys {
             tenants,
-            key_algorithms,
+            continuity_snapshots,
         })
     }
 
@@ -1446,5 +1706,396 @@ mod tests {
             verify_slices_are_equal(unwrapped_post.as_bytes(), post_dk.plaintext.as_bytes())
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_classical_to_hybrid_migration_when_active_v1_omitted() {
+        let ctx = context("tenant-a");
+        let initial_json = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v1",
+            vec![classical_version("v1", 0x10)],
+        );
+        let profile = KeyProfile::from_json(&initial_json).await.unwrap();
+        let ct_v1 = profile
+            .codec
+            .encrypt(&ctx, b"classical-v1-before-bad-upgrade")
+            .await
+            .unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let omitted_v1_upgrade = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![hybrid_version("v2", 0x20, &sk_v2)],
+        );
+        assert!(matches!(
+            profile.reload_from_json(&omitted_v1_upgrade).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"classical-v1-before-bad-upgrade"
+        );
+        let still_v1 = profile.codec.encrypt(&ctx, b"still-v1").await.unwrap();
+        assert_eq!(
+            inspect_envelope(&still_v1).unwrap().algorithm,
+            EnvelopeAlgorithm::Aes256GcmV1
+        );
+
+        let valid_upgrade = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![
+                classical_version("v1", 0x10),
+                hybrid_version("v2", 0x20, &sk_v2),
+            ],
+        );
+        profile.reload_from_json(&valid_upgrade).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 1);
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"classical-v1-before-bad-upgrade"
+        );
+        let ct_v2 = profile.codec.encrypt(&ctx, b"upgraded-v2").await.unwrap();
+        assert_eq!(
+            inspect_envelope(&ct_v2).unwrap().algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_hybrid_to_fresh_classical_downgrade_with_omitted_history() {
+        let ctx = context("tenant-a");
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let initial_json = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![hybrid_version("v2", 0x20, &sk_v2)],
+        );
+        let profile = KeyProfile::from_json(&initial_json).await.unwrap();
+        let ct_v2 = profile
+            .codec
+            .encrypt(&ctx, b"hybrid-v2-payload")
+            .await
+            .unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+
+        let downgrade_v3 = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v3",
+            vec![classical_version("v3", 0x30)],
+        );
+        assert!(matches!(
+            profile.reload_from_json(&downgrade_v3).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v2).await.unwrap().as_ref(),
+            b"hybrid-v2-payload"
+        );
+        let still_v2 = profile.codec.encrypt(&ctx, b"still-v2").await.unwrap();
+        assert_eq!(
+            inspect_envelope(&still_v2).unwrap().algorithm,
+            EnvelopeAlgorithm::HybridMlKem1024Aes256GcmV1
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_mutating_key_material_under_retained_key_id() {
+        let ctx = context("tenant-a");
+        let initial_json = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v1",
+            vec![classical_version("v1", 0x10)],
+        );
+        let profile = KeyProfile::from_json(&initial_json).await.unwrap();
+        let ct_v1 = profile
+            .codec
+            .encrypt(&ctx, b"historical-v1-data")
+            .await
+            .unwrap();
+
+        let sk_v2 = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let mutated_v1_kek = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![
+                classical_version("v1", 0x99),
+                hybrid_version("v2", 0x20, &sk_v2),
+            ],
+        );
+        assert!(matches!(
+            profile.reload_from_json(&mutated_v1_kek).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"historical-v1-data"
+        );
+
+        let valid_upgrade = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![
+                classical_version("v1", 0x10),
+                hybrid_version("v2", 0x20, &sk_v2),
+            ],
+        );
+        profile.reload_from_json(&valid_upgrade).await.unwrap();
+        assert_eq!(profile.keys().unwrap_epoch(), 1);
+        let ct_v2 = profile
+            .codec
+            .encrypt(&ctx, b"hybrid-v2-data")
+            .await
+            .unwrap();
+
+        // Mutating ML-KEM secret key material under existing hybrid key_id v2 is also rejected.
+        let sk_v2_alt = HybridMlKemKeyManager::generate_mlkem1024_secret_key().unwrap();
+        let mutated_v2_sk = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![
+                classical_version("v1", 0x10),
+                hybrid_version("v2", 0x20, &sk_v2_alt),
+            ],
+        );
+        assert!(matches!(
+            profile.reload_from_json(&mutated_v2_sk).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(profile.keys().unwrap_epoch(), 1);
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v1).await.unwrap().as_ref(),
+            b"historical-v1-data"
+        );
+        assert_eq!(
+            profile.codec.decrypt(&ctx, &ct_v2).await.unwrap().as_ref(),
+            b"hybrid-v2-data"
+        );
+    }
+
+    #[tokio::test]
+    async fn continuity_budget_exhaustion_fails_closed_and_preserves_state() {
+        let ctx_a = context("tenant-a");
+        let ctx_b = context("tenant-b");
+
+        // 1. Tenant budget exhaustion preserves existing continuity and active keys/epoch.
+        let two_tenants = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "v1",
+                    keys: vec![classical_version("v1", 0x10)],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "b1",
+                    keys: vec![classical_version("b1", 0x20)],
+                },
+            ],
+        });
+        let profile = KeyProfile::from_json_with_continuity_budgets(
+            &two_tenants,
+            KeyContinuityBudgets {
+                max_tenants: 2,
+                max_keys_per_tenant: 64,
+                max_bytes: MAX_CONTINUITY_REGISTRY_BYTES,
+            },
+        )
+        .await
+        .unwrap();
+        let ct_a = profile.codec.encrypt(&ctx_a, b"a-v1").await.unwrap();
+
+        let three_tenants = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "v1",
+                    keys: vec![classical_version("v1", 0x10)],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "b1",
+                    keys: vec![classical_version("b1", 0x20)],
+                },
+                TestTenant {
+                    tenant: "tenant-c",
+                    current_key_id: "c1",
+                    keys: vec![classical_version("c1", 0x30)],
+                },
+            ],
+        });
+        assert!(matches!(
+            profile.reload_from_json(&three_tenants).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(profile.keys().unwrap_epoch(), 0);
+        assert_eq!(
+            profile.codec.decrypt(&ctx_a, &ct_a).await.unwrap().as_ref(),
+            b"a-v1"
+        );
+
+        // 2. Per-tenant key budget exhaustion (including multi-tenant transactional rollback).
+        let multi_tenant_profile = KeyProfile::from_json_with_continuity_budgets(
+            &serialize_profile(&TestProfile {
+                provider: "self_managed",
+                format_version: 1,
+                allow_development_keys: None,
+                tenants: vec![
+                    TestTenant {
+                        tenant: "tenant-a",
+                        current_key_id: "v1",
+                        keys: vec![classical_version("v1", 0x10)],
+                    },
+                    TestTenant {
+                        tenant: "tenant-b",
+                        current_key_id: "b2",
+                        keys: vec![classical_version("b1", 0x20), classical_version("b2", 0x21)],
+                    },
+                ],
+            }),
+            KeyContinuityBudgets {
+                max_tenants: 16,
+                max_keys_per_tenant: 2,
+                max_bytes: MAX_CONTINUITY_REGISTRY_BYTES,
+            },
+        )
+        .await
+        .unwrap();
+        let ct_b = multi_tenant_profile
+            .codec
+            .encrypt(&ctx_b, b"b-b2")
+            .await
+            .unwrap();
+
+        // tenant-a validly adds v2, while tenant-b pushes union {b1, b2, b3} over max_keys=2.
+        let batch_overflow = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "v2",
+                    keys: vec![classical_version("v2", 0x11)],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "b3",
+                    keys: vec![classical_version("b3", 0x22)],
+                },
+            ],
+        });
+        assert!(matches!(
+            multi_tenant_profile.reload_from_json(&batch_overflow).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(multi_tenant_profile.keys().unwrap_epoch(), 0);
+        assert_eq!(
+            multi_tenant_profile
+                .codec
+                .decrypt(&ctx_b, &ct_b)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"b-b2"
+        );
+        // Because the batch failed atomically, tenant-a's continuity did NOT record v2 (0x11),
+        // so tenant-a can still introduce v2 with a different key material (0x12).
+        let valid_after_rollback = serialize_profile(&TestProfile {
+            provider: "self_managed",
+            format_version: 1,
+            allow_development_keys: None,
+            tenants: vec![
+                TestTenant {
+                    tenant: "tenant-a",
+                    current_key_id: "v2",
+                    keys: vec![classical_version("v2", 0x12)],
+                },
+                TestTenant {
+                    tenant: "tenant-b",
+                    current_key_id: "b2",
+                    keys: vec![classical_version("b2", 0x21)],
+                },
+            ],
+        });
+        multi_tenant_profile
+            .reload_from_json(&valid_after_rollback)
+            .await
+            .unwrap();
+        assert_eq!(multi_tenant_profile.keys().unwrap_epoch(), 1);
+
+        // 3. Registry byte budget exhaustion fails closed and preserves active manager + continuity.
+        let exact_bytes = "tenant-a".len()
+            + "v1".len()
+            + ("v1".len() + std::mem::size_of::<RecordedKeyVersion>());
+        let byte_bounded = KeyProfile::from_json_with_continuity_budgets(
+            &serialize_single_tenant(
+                "self_managed",
+                "tenant-a",
+                "v1",
+                vec![classical_version("v1", 0x10)],
+            ),
+            KeyContinuityBudgets {
+                max_tenants: 16,
+                max_keys_per_tenant: 64,
+                max_bytes: exact_bytes,
+            },
+        )
+        .await
+        .unwrap();
+        let ct_exact = byte_bounded.codec.encrypt(&ctx_a, b"exact").await.unwrap();
+
+        let rotate_v2 = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v2",
+            vec![classical_version("v2", 0x20)],
+        );
+        assert!(matches!(
+            byte_bounded.reload_from_json(&rotate_v2).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(byte_bounded.keys().unwrap_epoch(), 0);
+        assert_eq!(
+            byte_bounded
+                .codec
+                .decrypt(&ctx_a, &ct_exact)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"exact"
+        );
+        // Prior continuity for v1 is still enforced (mutating v1 key material is rejected).
+        let mutated_v1 = serialize_single_tenant(
+            "self_managed",
+            "tenant-a",
+            "v1",
+            vec![classical_version("v1", 0x99)],
+        );
+        assert!(matches!(
+            byte_bounded.reload_from_json(&mutated_v1).await,
+            Err(Error::Invalid(_))
+        ));
     }
 }
