@@ -1922,8 +1922,29 @@ impl SnapshotCache {
         compact_search::with_derived_filter_columns(enabled, future).await
     }
 
+    /// Configure the process-wide default for Path C pre-scoring eligible row masks on
+    /// cached rerank pages when no `with_prescore_filter_masks` task-local is active.
+    pub fn set_default_prescore_filter_masks(enabled: bool) {
+        compact_search::set_default_prescore_filter_masks(enabled);
+    }
+
+    /// Return the current default setting for Path C pre-scoring eligible row masks.
+    pub fn default_prescore_filter_masks() -> bool {
+        compact_search::default_prescore_filter_masks()
+    }
+
+    /// Scope whether compact posting scoring uses Path C pre-scoring eligible row masks
+    /// over already-resident `CachedRerankPage` entries on the current task.
+    pub async fn with_prescore_filter_masks<F>(enabled: bool, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        compact_search::with_prescore_filter_masks(enabled, future).await
+    }
+
     /// Benchmark Path A (slab JSON `matches_filter_at`) vs Path B (lazy derived columns)
-    /// on identical `CachedRerankPage` sets and fixed row selections, returning JSON metrics.
+    /// vs Path C (pre-scoring cached bitmask via `fill_filter_mask_with_derived`) on
+    /// identical `CachedRerankPage` sets and fixed row selections, returning JSON metrics.
     pub fn benchmark_cached_rerank_filter_case(
         page_docs: &[Vec<VersionedDocument>],
         metric: s3v_proto::Metric,
@@ -1935,8 +1956,10 @@ impl SnapshotCache {
     ) -> Result<serde_json::Value> {
         let pool_a = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
         let pool_b = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
+        let pool_c = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
         let mut pages_a = Vec::with_capacity(page_docs.len());
         let mut pages_b = Vec::with_capacity(page_docs.len());
+        let mut pages_c = Vec::with_capacity(page_docs.len());
         let mut base_page_bytes = 0usize;
         for docs in page_docs {
             let mut pa = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
@@ -1957,6 +1980,15 @@ impl SnapshotCache {
             pb.attach_derived_pool(Arc::clone(&pool_b), None);
             base_page_bytes += charge_b;
             pages_b.push(pb);
+
+            let mut pc = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+            let charge_c = pc.resident_bytes_estimate();
+            assert!(
+                pool_c.try_reserve(super::read_cache::PoolEvictionTier::Rerank, charge_c),
+                "pool_c reserve base page"
+            );
+            pc.attach_derived_pool(Arc::clone(&pool_c), None);
+            pages_c.push(pc);
         }
 
         let row_lists: Vec<Vec<usize>> = pages_a
@@ -1994,6 +2026,29 @@ impl SnapshotCache {
         let cold_b_us = t_cold_b.elapsed().as_secs_f64() * 1_000_000.0;
         assert_eq!(matches_a, matches_b, "Path A vs Path B match parity");
 
+        let mut mask_buf = Vec::new();
+        let t_cold_c = std::time::Instant::now();
+        let mut matches_c = 0usize;
+        let mut path_c_supported_pages = 0usize;
+        for (page, rows) in pages_c.iter().zip(&row_lists) {
+            if page.fill_filter_mask_with_derived(filter, &mut mask_buf)? {
+                path_c_supported_pages += 1;
+                for &row in rows {
+                    if ((mask_buf[row >> 6] >> (row & 63)) & 1) != 0 {
+                        matches_c += 1;
+                    }
+                }
+            } else {
+                for &row in rows {
+                    if page.matches_filter_at_with_derived(row, filter, true)? {
+                        matches_c += 1;
+                    }
+                }
+            }
+        }
+        let cold_c_us = t_cold_c.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(matches_a, matches_c, "Path A vs Path C match parity");
+
         let retained_bytes: usize = pages_b
             .iter()
             .map(super::CachedRerankPage::derived_reserved_bytes)
@@ -2002,6 +2057,15 @@ impl SnapshotCache {
             pool_b.used_bytes().saturating_sub(base_page_bytes),
             retained_bytes,
             "pool_b accounted derived bytes must equal page reserved sum"
+        );
+        let retained_bytes_c: usize = pages_c
+            .iter()
+            .map(super::CachedRerankPage::derived_reserved_bytes)
+            .sum();
+        assert_eq!(
+            pool_c.used_bytes().saturating_sub(base_page_bytes),
+            retained_bytes_c,
+            "pool_c accounted derived bytes must equal page reserved sum"
         );
         let fallback_pages = fallback_probe_field.map_or(0usize, |field| {
             pages_b
@@ -2013,59 +2077,82 @@ impl SnapshotCache {
         let rounds = warm_rounds.max(1);
         let mut warm_a_ns = 0.0_f64;
         let mut warm_b_ns = 0.0_f64;
+        let mut warm_c_ns = 0.0_f64;
         let mut sink_a = 0usize;
         let mut sink_b = 0usize;
+        let mut sink_c = 0usize;
         for round in 0..rounds {
-            if round % 2 == 0 {
+            let order = round % 3;
+            let run_a = |sink: &mut usize| -> Result<f64> {
                 let ta = std::time::Instant::now();
                 for (page, rows) in pages_a.iter().zip(&row_lists) {
                     for &row in rows {
                         if page.matches_filter_at_with_derived(row, filter, false)? {
-                            sink_a += 1;
+                            *sink += 1;
                         }
                     }
                 }
-                warm_a_ns += ta.elapsed().as_nanos() as f64;
-
+                Ok(ta.elapsed().as_nanos() as f64)
+            };
+            let run_b = |sink: &mut usize| -> Result<f64> {
                 let tb = std::time::Instant::now();
                 for (page, rows) in pages_b.iter().zip(&row_lists) {
                     for &row in rows {
                         if page.matches_filter_at_with_derived(row, filter, true)? {
-                            sink_b += 1;
+                            *sink += 1;
                         }
                     }
                 }
-                warm_b_ns += tb.elapsed().as_nanos() as f64;
-            } else {
-                let tb = std::time::Instant::now();
-                for (page, rows) in pages_b.iter().zip(&row_lists) {
-                    for &row in rows {
-                        if page.matches_filter_at_with_derived(row, filter, true)? {
-                            sink_b += 1;
+                Ok(tb.elapsed().as_nanos() as f64)
+            };
+            let mut run_c = |sink: &mut usize| -> Result<f64> {
+                let tc = std::time::Instant::now();
+                for (page, rows) in pages_c.iter().zip(&row_lists) {
+                    if page.fill_filter_mask_with_derived(filter, &mut mask_buf)? {
+                        for &row in rows {
+                            if ((mask_buf[row >> 6] >> (row & 63)) & 1) != 0 {
+                                *sink += 1;
+                            }
+                        }
+                    } else {
+                        for &row in rows {
+                            if page.matches_filter_at_with_derived(row, filter, true)? {
+                                *sink += 1;
+                            }
                         }
                     }
                 }
-                warm_b_ns += tb.elapsed().as_nanos() as f64;
-
-                let ta = std::time::Instant::now();
-                for (page, rows) in pages_a.iter().zip(&row_lists) {
-                    for &row in rows {
-                        if page.matches_filter_at_with_derived(row, filter, false)? {
-                            sink_a += 1;
-                        }
-                    }
+                Ok(tc.elapsed().as_nanos() as f64)
+            };
+            match order {
+                0 => {
+                    warm_a_ns += run_a(&mut sink_a)?;
+                    warm_b_ns += run_b(&mut sink_b)?;
+                    warm_c_ns += run_c(&mut sink_c)?;
                 }
-                warm_a_ns += ta.elapsed().as_nanos() as f64;
+                1 => {
+                    warm_b_ns += run_b(&mut sink_b)?;
+                    warm_c_ns += run_c(&mut sink_c)?;
+                    warm_a_ns += run_a(&mut sink_a)?;
+                }
+                _ => {
+                    warm_c_ns += run_c(&mut sink_c)?;
+                    warm_a_ns += run_a(&mut sink_a)?;
+                    warm_b_ns += run_b(&mut sink_b)?;
+                }
             }
         }
         assert_eq!(sink_a, matches_a * rounds);
         assert_eq!(sink_b, matches_b * rounds);
+        assert_eq!(sink_c, matches_c * rounds);
 
         let num_pages = pages_b.len().max(1) as f64;
         let warm_a_us_per_page = (warm_a_ns / 1_000.0) / (rounds as f64 * num_pages);
         let warm_b_us_per_page = (warm_b_ns / 1_000.0) / (rounds as f64 * num_pages);
+        let warm_c_us_per_page = (warm_c_ns / 1_000.0) / (rounds as f64 * num_pages);
         let warm_a_ns_per_row = warm_a_ns / (rounds as f64 * total_eval_rows.max(1) as f64);
         let warm_b_ns_per_row = warm_b_ns / (rounds as f64 * total_eval_rows.max(1) as f64);
+        let warm_c_ns_per_row = warm_c_ns / (rounds as f64 * total_eval_rows.max(1) as f64);
         let cold_b_us_per_page = cold_b_us / num_pages;
         let break_even_reads = if warm_b_us_per_page >= warm_a_us_per_page {
             f64::INFINITY
@@ -2077,10 +2164,16 @@ impl SnapshotCache {
 
         drop(pages_a);
         drop(pages_b);
+        drop(pages_c);
         assert_eq!(
             pool_b.used_bytes(),
             base_page_bytes,
             "dropping CachedRerankPages must release all derived column pool bytes"
+        );
+        assert_eq!(
+            pool_c.used_bytes(),
+            base_page_bytes,
+            "dropping Path C CachedRerankPages must release all derived column pool bytes"
         );
 
         Ok(serde_json::json!({
@@ -2090,20 +2183,30 @@ impl SnapshotCache {
             "base_page_bytes": base_page_bytes,
             "cold_path_a_us": cold_a_us,
             "cold_build_us": cold_b_us,
+            "cold_path_c_us": cold_c_us,
             "cold_build_us_per_page": cold_b_us_per_page,
             "retained_bytes": retained_bytes,
+            "retained_bytes_c": retained_bytes_c,
             "retained_pct_of_pages": if base_page_bytes > 0 {
                 (retained_bytes as f64 * 100.0) / base_page_bytes as f64
             } else {
                 0.0
             },
             "fallback_pages": fallback_pages,
+            "path_c_supported_pages": path_c_supported_pages,
             "warm_path_a_us_per_page": warm_a_us_per_page,
             "warm_path_b_us_per_page": warm_b_us_per_page,
+            "warm_path_c_us_per_page": warm_c_us_per_page,
             "warm_path_a_ns_per_row": warm_a_ns_per_row,
             "warm_path_b_ns_per_row": warm_b_ns_per_row,
+            "warm_path_c_ns_per_row": warm_c_ns_per_row,
             "speedup": if warm_b_us_per_page > 0.0 {
                 warm_a_us_per_page / warm_b_us_per_page
+            } else {
+                0.0
+            },
+            "speedup_c_vs_a": if warm_c_us_per_page > 0.0 {
+                warm_a_us_per_page / warm_c_us_per_page
             } else {
                 0.0
             },
@@ -2112,6 +2215,249 @@ impl SnapshotCache {
             } else {
                 serde_json::Value::Null
             },
+        }))
+    }
+
+    /// Benchmark Path A (slab JSON at rerank) vs Path B (derived columns at rerank) vs
+    /// Path C (pre-scoring cached bitmask before approximate posting scoring) across
+    /// compact posting pages + cached rerank pages, reporting rows scored and latency.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_compact_prescore_path_abc(
+        page_docs: &[Vec<VersionedDocument>],
+        encoding: s3v_index::Encoding,
+        metric: s3v_proto::Metric,
+        query: &[f32],
+        filter: Option<&s3v_filter::Filter>,
+        top_k: usize,
+        rerank: usize,
+        warm_rounds: usize,
+        pool_budget: usize,
+    ) -> Result<serde_json::Value> {
+        let dim = query.len();
+        let center = vec![0.0_f64; dim];
+        let mut owned_postings = Vec::with_capacity(page_docs.len());
+        let pool_a = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
+        let pool_b = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
+        let pool_c = super::read_cache::SharedSnapshotBytePool::new(pool_budget);
+        let mut pages_a = Vec::with_capacity(page_docs.len());
+        let mut pages_b = Vec::with_capacity(page_docs.len());
+        let mut pages_c = Vec::with_capacity(page_docs.len());
+        for docs in page_docs {
+            let encoded = s3v_index::compact_candidates::encode_with_metric(
+                encoding,
+                metric,
+                &center,
+                dim,
+                docs.iter().map(|doc| (0_u32, doc)),
+            )?;
+            let owned = s3v_index::compact_candidates::decode_owned(&encoded, encoding, dim)?;
+            owned_postings.push(owned);
+
+            let mut pa = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+            assert!(pool_a.try_reserve(
+                super::read_cache::PoolEvictionTier::Rerank,
+                pa.resident_bytes_estimate(),
+            ));
+            pa.attach_derived_pool(Arc::clone(&pool_a), None);
+            pages_a.push(pa);
+
+            let mut pb = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+            assert!(pool_b.try_reserve(
+                super::read_cache::PoolEvictionTier::Rerank,
+                pb.resident_bytes_estimate(),
+            ));
+            pb.attach_derived_pool(Arc::clone(&pool_b), None);
+            pages_b.push(pb);
+
+            let mut pc = super::CachedRerankPage::from_validated_sorted_vec(docs.clone(), metric);
+            assert!(pool_c.try_reserve(
+                super::read_cache::PoolEvictionTier::Rerank,
+                pc.resident_bytes_estimate(),
+            ));
+            pc.attach_derived_pool(Arc::clone(&pool_c), None);
+            pages_c.push(pc);
+        }
+
+        let schema = s3v_proto::IndexSchema {
+            version: s3v_proto::model::FORMAT_VERSION,
+            dimension: dim,
+            metric,
+        };
+        let mut scratch =
+            s3v_index::compact_candidates::ClusterScoringScratch::<4>::with_capacity(encoding, dim);
+        let q_rot = matches!(
+            encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        )
+        .then(|| s3v_index::rabitq::rotate(dim, &center).ok())
+        .flatten();
+        let query_coords = s3v_index::coordinates(metric, query);
+        let q_rot_vec = if matches!(
+            encoding,
+            s3v_index::Encoding::RaBitQ
+                | s3v_index::Encoding::ExRaBitQ2
+                | s3v_index::Encoding::ExRaBitQ4
+        ) {
+            s3v_index::rabitq::rotate(dim, &query_coords).ok()
+        } else {
+            None
+        };
+        let total_rows: usize = page_docs.iter().map(Vec::len).sum();
+        let mut mask_buf = Vec::new();
+
+        let mut run_pass = |rerank_pages: &[super::CachedRerankPage],
+                            use_derived: bool,
+                            use_prescore_mask: bool,
+                            mask_buf: &mut Vec<u64>|
+         -> Result<(Vec<String>, usize, usize)> {
+            let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+            let mut approx_rows_scored = 0usize;
+            for (page_idx, (owned, rpage)) in owned_postings.iter().zip(rerank_pages).enumerate() {
+                let mask_ready = if use_prescore_mask && let Some(f) = filter {
+                    rpage.fill_filter_mask_with_derived(f, mask_buf)?
+                } else {
+                    false
+                };
+                if mask_ready {
+                    approx_rows_scored += mask_buf
+                        .iter()
+                        .map(|w| w.count_ones() as usize)
+                        .sum::<usize>()
+                        .min(owned.len());
+                } else {
+                    approx_rows_scored += owned.len();
+                }
+                let mut scorer = scratch.prepare(
+                    encoding,
+                    dim,
+                    Some(&center),
+                    metric,
+                    query,
+                    None,
+                    q_rot_vec.as_deref(),
+                    q_rot.as_deref(),
+                    None,
+                    None,
+                )?;
+                let mut cutoff = f64::INFINITY;
+                scorer.score_page_with_rows_masked(
+                    owned,
+                    &mut cutoff,
+                    false,
+                    |_| false,
+                    mask_ready.then_some(mask_buf.as_slice()),
+                    |row_in_page, _, _, _, distance, _| {
+                        candidates.push((distance, page_idx, row_in_page as usize));
+                    },
+                )?;
+            }
+            candidates.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+            });
+            candidates.truncate(rerank);
+            let mut exact_rows_scored = 0usize;
+            let prevalidated = candidates.iter().filter_map(|&(_, page_idx, row)| {
+                let page = &rerank_pages[page_idx];
+                if let Some(f) = filter {
+                    match page.matches_filter_at_with_derived(row, f, use_derived) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                exact_rows_scored += 1;
+                Some(Ok(crate::PrevalidatedBorrowedRecord {
+                    key: page.key_at(row),
+                    sequence: page.sequence_at(row),
+                    vector: page.vector_at(row),
+                    inv_norm: page.inv_norm_at(row),
+                }))
+            });
+            let hits = crate::score_prevalidated_borrowed_and_overlay_records(
+                &schema,
+                prevalidated,
+                std::iter::empty(),
+                query,
+                top_k,
+                filter,
+            )?;
+            let keys = hits.into_iter().map(|h| h.key).collect();
+            Ok((keys, approx_rows_scored, exact_rows_scored))
+        };
+
+        // Warm once (also builds derived columns for B/C) & verify 0 mismatches across A/B/C and JSON.
+        let (keys_a, approx_a, exact_a) = run_pass(&pages_a, false, false, &mut mask_buf)?;
+        let (keys_b, approx_b, exact_b) = run_pass(&pages_b, true, false, &mut mask_buf)?;
+        let (keys_c, approx_c, exact_c) = run_pass(&pages_c, true, true, &mut mask_buf)?;
+        assert_eq!(keys_a, keys_b, "Path A vs Path B compact hits mismatch");
+        if let Some(f) = filter {
+            let mut json_eligible = 0usize;
+            for docs in page_docs {
+                for doc in docs {
+                    if s3v_filter::matches(f, &doc.document.metadata) {
+                        json_eligible += 1;
+                    }
+                }
+            }
+            if json_eligible <= rerank && approx_c == json_eligible {
+                assert_eq!(exact_c, json_eligible);
+            }
+        } else {
+            assert_eq!(keys_a, keys_c, "Unfiltered Path A vs Path C mismatch");
+        }
+
+        let rounds = warm_rounds.max(1);
+        let mut ns_a = 0.0_f64;
+        let mut ns_b = 0.0_f64;
+        let mut ns_c = 0.0_f64;
+        for round in 0..rounds {
+            let mut measure = |rp: &[super::CachedRerankPage], d: bool, m: bool| -> Result<f64> {
+                let t = std::time::Instant::now();
+                let _ = run_pass(rp, d, m, &mut mask_buf)?;
+                Ok(t.elapsed().as_nanos() as f64)
+            };
+            match round % 3 {
+                0 => {
+                    ns_a += measure(&pages_a, false, false)?;
+                    ns_b += measure(&pages_b, true, false)?;
+                    ns_c += measure(&pages_c, true, true)?;
+                }
+                1 => {
+                    ns_b += measure(&pages_b, true, false)?;
+                    ns_c += measure(&pages_c, true, true)?;
+                    ns_a += measure(&pages_a, false, false)?;
+                }
+                _ => {
+                    ns_c += measure(&pages_c, true, true)?;
+                    ns_a += measure(&pages_a, false, false)?;
+                    ns_b += measure(&pages_b, true, false)?;
+                }
+            }
+        }
+        let us_a = (ns_a / 1_000.0) / rounds as f64;
+        let us_b = (ns_b / 1_000.0) / rounds as f64;
+        let us_c = (ns_c / 1_000.0) / rounds as f64;
+
+        Ok(serde_json::json!({
+            "pages": page_docs.len(),
+            "total_rows": total_rows,
+            "hits_a": keys_a.len(),
+            "hits_b": keys_b.len(),
+            "hits_c": keys_c.len(),
+            "approx_rows_scored_a": approx_a,
+            "approx_rows_scored_b": approx_b,
+            "approx_rows_scored_c": approx_c,
+            "exact_rows_scored_a": exact_a,
+            "exact_rows_scored_b": exact_b,
+            "exact_rows_scored_c": exact_c,
+            "warm_us_a": us_a,
+            "warm_us_b": us_b,
+            "warm_us_c": us_c,
+            "speedup_c_vs_a": if us_c > 0.0 { us_a / us_c } else { 0.0 },
+            "speedup_c_vs_b": if us_c > 0.0 { us_b / us_c } else { 0.0 },
         }))
     }
 }

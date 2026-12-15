@@ -331,7 +331,7 @@ impl<'a> CandidateFrame<'a> {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer<F, V>(
         &self,
         scorer: &mut s3v_index::compact_candidates::PreparedClusterScorer<'_, 4>,
@@ -349,8 +349,43 @@ impl<'a> CandidateFrame<'a> {
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
+        self.score_threshold_with_cluster_scorer_masked(
+            scorer,
+            center,
+            metric,
+            vector,
+            page_count,
+            cursor,
+            cutoff,
+            has_changed,
+            is_changed,
+            None,
+            visit,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_threshold_with_cluster_scorer_masked<F, V>(
+        &self,
+        scorer: &mut s3v_index::compact_candidates::PreparedClusterScorer<'_, 4>,
+        center: Option<&[f64]>,
+        metric: Metric,
+        vector: &[f32],
+        page_count: usize,
+        cursor: u64,
+        cutoff: &mut f64,
+        has_changed: bool,
+        is_changed: F,
+        eligible_mask: Option<&[u64]>,
+        visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
         match self.inner {
-            CandidateFrameInner::Plaintext { payload, encoding } => score_plaintext_frame(
+            CandidateFrameInner::Plaintext { payload, encoding } => score_plaintext_frame_masked(
                 payload,
                 encoding,
                 center,
@@ -361,6 +396,7 @@ impl<'a> CandidateFrame<'a> {
                 cutoff,
                 has_changed,
                 is_changed,
+                eligible_mask,
                 visit,
             ),
             CandidateFrameInner::Decoded(page) => {
@@ -370,7 +406,14 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                Ok(scorer.score_page_with_rows(page, cutoff, has_changed, is_changed, visit)?)
+                Ok(scorer.score_page_with_rows_masked(
+                    page,
+                    cutoff,
+                    has_changed,
+                    is_changed,
+                    eligible_mask,
+                    visit,
+                )?)
             }
         }
     }
@@ -378,7 +421,7 @@ impl<'a> CandidateFrame<'a> {
 
 #[cold]
 #[allow(clippy::too_many_arguments)]
-fn score_plaintext_frame<F, V>(
+fn score_plaintext_frame_masked<F, V>(
     payload: &[u8],
     encoding: Encoding,
     center: Option<&[f64]>,
@@ -389,6 +432,7 @@ fn score_plaintext_frame<F, V>(
     cutoff: &mut f64,
     has_changed: bool,
     mut is_changed: F,
+    eligible_mask: Option<&[u64]>,
     mut visit: V,
 ) -> Result<bool>
 where
@@ -403,10 +447,11 @@ where
         return Err(corrupt("invalid compact candidate address"));
     }
     let mut eligible = false;
-    page.score_with_metric_rows(
+    page.score_with_metric_rows_masked(
         center,
         metric,
         vector,
+        eligible_mask,
         |row_in_page, ordinal, sequence, key, distance| {
             if distance <= *cutoff {
                 if has_changed && is_changed(key) {
@@ -419,6 +464,13 @@ where
             }
         },
     )?;
+    if eligible_mask.is_some() && !eligible {
+        if !has_changed {
+            eligible = !page.is_empty();
+        } else {
+            eligible = page.rows().any(|(_, _, key)| !is_changed(key));
+        }
+    }
     Ok(eligible)
 }
 

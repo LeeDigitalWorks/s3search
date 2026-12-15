@@ -30,10 +30,17 @@ tokio::task_local! {
     static DERIVED_FILTER_COLUMNS: bool;
 }
 
+tokio::task_local! {
+    static PRESCORE_FILTER_MASKS: bool;
+}
+
 static DERIVED_FILTER_COLUMNS_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// Scope whether compact rerank filtering uses lazy in-RAM derived columns (`Path B`)
+static PRESCORE_FILTER_MASKS_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Scope whether compact rerank filtering uses lazy in-RAM derived columns (`Path B`/`Path C`)
 /// or baseline slab JSON evaluation (`Path A`) on the current task.
 pub(super) async fn with_derived_filter_columns<F>(enabled: bool, future: F) -> F::Output
 where
@@ -55,6 +62,30 @@ pub(super) fn derived_filter_columns_enabled() -> bool {
     DERIVED_FILTER_COLUMNS
         .try_with(|v| *v)
         .unwrap_or_else(|_| default_derived_filter_columns())
+}
+
+/// Scope whether compact posting scoring uses pre-scoring exact eligible row masks (`Path C`)
+/// over already-resident `CachedRerankPage` entries on the current task.
+pub(super) async fn with_prescore_filter_masks<F>(enabled: bool, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    PRESCORE_FILTER_MASKS.scope(enabled, future).await
+}
+
+pub(super) fn set_default_prescore_filter_masks(enabled: bool) {
+    PRESCORE_FILTER_MASKS_DEFAULT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn default_prescore_filter_masks() -> bool {
+    PRESCORE_FILTER_MASKS_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn prescore_filter_masks_enabled() -> bool {
+    PRESCORE_FILTER_MASKS
+        .try_with(|v| *v)
+        .unwrap_or_else(|_| default_prescore_filter_masks())
 }
 
 enum GlobalSlotState {
@@ -1356,6 +1387,9 @@ struct SelectedClusterTarget {
     local: bool,
     page_count: usize,
     page_row_offset: Option<u32>,
+    eligible_mask: Option<std::ops::Range<usize>>,
+    eligible_mask_rows: usize,
+    eligible_mask_ones: usize,
 }
 
 struct ScoredBatchItem {
@@ -1415,6 +1449,8 @@ pub(super) struct CompactWaveScratch {
     batch_items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)>,
     misses: Vec<(ObjectRef, usize)>,
     nonempty: Vec<bool>,
+    eligible_mask_words: Vec<u64>,
+    eligible_mask_scratch: Vec<u64>,
     cluster_scratch_untouched: bool,
 }
 
@@ -1452,6 +1488,8 @@ impl CompactWaveScratch {
             batch_items: Vec::new(),
             misses: Vec::new(),
             nonempty: Vec::new(),
+            eligible_mask_words: Vec::new(),
+            eligible_mask_scratch: Vec::new(),
             cluster_scratch_untouched: uses_tables,
         }
     }
@@ -1481,6 +1519,8 @@ impl CompactWaveScratch {
         self.batch_items.clear();
         self.misses.clear();
         self.nonempty.clear();
+        self.eligible_mask_words.clear();
+        self.eligible_mask_scratch.clear();
         if !Self::uses_tables(encoding, enable_tables) && self.cluster_scratch_untouched {
             self.cluster_scratch =
                 s3v_index::compact_candidates::ClusterScoringScratch::with_capacity(
@@ -1506,6 +1546,8 @@ impl CompactWaveScratch {
         self.batch_items.clear();
         self.misses.clear();
         self.nonempty.clear();
+        self.eligible_mask_words.clear();
+        self.eligible_mask_scratch.clear();
         self.scoring.f32_buf.capacity() <= max_f32_cap
             && self.targets.capacity() <= max_targets_cap
             && self.scored_batches.capacity() <= max_targets_cap
@@ -1516,6 +1558,8 @@ impl CompactWaveScratch {
             && self.misses.capacity() <= max_targets_cap
             && self.ranked.capacity() <= max_ranked_cap
             && self.nonempty.capacity() <= max_ranked_cap
+            && self.eligible_mask_words.capacity() <= max_ranked_cap
+            && self.eligible_mask_scratch.capacity() <= max_f32_cap
     }
 
     #[cfg(test)]
@@ -1646,6 +1690,9 @@ impl CompactWaveScratch {
             local: false,
             page_count: 1,
             page_row_offset: None,
+            eligible_mask: None,
+            eligible_mask_rows: 0,
+            eligible_mask_ones: 0,
         });
     }
 
@@ -1778,6 +1825,166 @@ impl SnapshotRead for ColocatedRerankStore<'_> {
 }
 
 #[inline]
+fn count_mask_ones(words: &[u64], bit_len: usize) -> usize {
+    if bit_len == 0 {
+        return 0;
+    }
+    let required_words = bit_len.div_ceil(64);
+    let tail_bits = bit_len & 63;
+    let mut ones = 0usize;
+    for (idx, &raw_word) in words[..required_words].iter().enumerate() {
+        let w = if idx + 1 == required_words && tail_bits != 0 {
+            raw_word & ((1_u64 << tail_bits) - 1)
+        } else {
+            raw_word
+        };
+        ones += w.count_ones() as usize;
+    }
+    ones
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_target_filter_mask(
+    cache: &SnapshotCache,
+    checkpoint_key: &CheckpointKey,
+    cluster: &s3v_index::centroid_blocks::Cluster,
+    page_idx: usize,
+    filter: Option<&s3v_filter::Filter>,
+    use_prescore_masks: bool,
+    eligible_mask_words: &mut Vec<u64>,
+    mask_scratch: &mut Vec<u64>,
+) -> Result<Option<(std::ops::Range<usize>, usize, usize)>> {
+    if !use_prescore_masks || !cache.cache_packed_pages || cache.compact_rerank_pages.budget == 0 {
+        return Ok(None);
+    }
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+    if cluster.rerank_pages.is_empty() {
+        return Ok(None);
+    }
+    if cluster.pages.len() == 1 && cluster.rerank_pages.len() == 1 {
+        if page_idx != 0
+            || (!cluster.posting_row_offsets.is_empty() && cluster.posting_row_offsets != [0])
+            || (!cluster.columnar_rerank_meta.is_empty()
+                && (cluster.columnar_rerank_meta.len() != 1
+                    || cluster.columnar_rerank_meta[0].first_cluster_row != 0))
+        {
+            return Ok(None);
+        }
+        let Some(rerank_page) = cache.compact_rerank_pages.peek_ref(&CheckpointPageKeyRef {
+            checkpoint: checkpoint_key,
+            object: &cluster.rerank_pages[0],
+        }) else {
+            return Ok(None);
+        };
+        let posting_len = rerank_page.len();
+        if !cluster.columnar_rerank_meta.is_empty()
+            && cluster.columnar_rerank_meta[0].row_count as usize != posting_len
+        {
+            return Ok(None);
+        }
+        if !rerank_page.fill_filter_mask_with_derived(filter, mask_scratch)? {
+            return Ok(None);
+        }
+        let words = posting_len.div_ceil(64);
+        let start_word = eligible_mask_words.len();
+        eligible_mask_words.extend_from_slice(&mask_scratch[..words]);
+        let end_word = start_word + words;
+        let ones = count_mask_ones(&eligible_mask_words[start_word..end_word], posting_len);
+        return Ok(Some((start_word..end_word, posting_len, ones)));
+    }
+    if cluster.posting_row_offsets.is_empty() || cluster.columnar_rerank_meta.is_empty() {
+        return Ok(None);
+    }
+    if cluster.posting_row_offsets.len() != cluster.pages.len()
+        || cluster.columnar_rerank_meta.len() != cluster.rerank_pages.len()
+        || page_idx >= cluster.posting_row_offsets.len()
+        || cluster.posting_row_offsets[0] != 0
+        || cluster.posting_row_offsets.windows(2).any(|w| w[0] > w[1])
+    {
+        return Ok(None);
+    }
+    let mut expected_row = 0usize;
+    for meta in &cluster.columnar_rerank_meta {
+        if meta.first_cluster_row as usize != expected_row {
+            return Ok(None);
+        }
+        expected_row = expected_row.saturating_add(meta.row_count as usize);
+    }
+    let total_cluster_rows = expected_row;
+    let posting_start = cluster.posting_row_offsets[page_idx] as usize;
+    let posting_end = if page_idx + 1 < cluster.posting_row_offsets.len() {
+        cluster.posting_row_offsets[page_idx + 1] as usize
+    } else {
+        total_cluster_rows
+    };
+    if posting_start >= posting_end || posting_end > total_cluster_rows {
+        return Ok(None);
+    }
+    let posting_len = posting_end - posting_start;
+    let first_r = cluster.columnar_rerank_meta.partition_point(|m| {
+        (m.first_cluster_row as usize).saturating_add(m.row_count as usize) <= posting_start
+    });
+    let mut end_r = first_r;
+    while end_r < cluster.columnar_rerank_meta.len()
+        && (cluster.columnar_rerank_meta[end_r].first_cluster_row as usize) < posting_end
+    {
+        end_r += 1;
+    }
+    if first_r >= end_r {
+        return Ok(None);
+    }
+    let mut resident_pages: Vec<(usize, Arc<super::CachedRerankPage>)> =
+        Vec::with_capacity(end_r - first_r);
+    for r in first_r..end_r {
+        let Some(rerank_page) = cache.compact_rerank_pages.peek_ref(&CheckpointPageKeyRef {
+            checkpoint: checkpoint_key,
+            object: &cluster.rerank_pages[r],
+        }) else {
+            return Ok(None);
+        };
+        if rerank_page.len() != cluster.columnar_rerank_meta[r].row_count as usize {
+            return Ok(None);
+        }
+        resident_pages.push((r, rerank_page));
+    }
+    let words = posting_len.div_ceil(64);
+    let start_word = eligible_mask_words.len();
+    eligible_mask_words.resize(start_word + words, 0);
+    let end_word = start_word + words;
+    for (r, rerank_page) in resident_pages {
+        let meta = &cluster.columnar_rerank_meta[r];
+        let meta_start = meta.first_cluster_row as usize;
+        let meta_end = meta_start + meta.row_count as usize;
+        let ov_start = posting_start.max(meta_start);
+        let ov_end = posting_end.min(meta_end);
+        let local_range = (ov_start - meta_start)..(ov_end - meta_start);
+        let dest_bit_offset = ov_start - posting_start;
+        match rerank_page.fill_filter_mask_range_with_derived(
+            filter,
+            local_range,
+            dest_bit_offset,
+            &mut eligible_mask_words[start_word..end_word],
+            mask_scratch,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                eligible_mask_words.truncate(start_word);
+                return Ok(None);
+            }
+            Err(err) => {
+                eligible_mask_words.truncate(start_word);
+                return Err(err);
+            }
+        }
+    }
+    let ones = count_mask_ones(&eligible_mask_words[start_word..end_word], posting_len);
+    Ok(Some((start_word..end_word, posting_len, ones)))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn score_compact_frame(
     ctx: &CompactScoreContext<'_>,
     target: &SelectedClusterTarget,
@@ -1786,6 +1993,7 @@ fn score_compact_frame(
     cutoff: &mut f64,
     candidates_in: &mut compact_workspace::CompactCandidates,
     candidates_truncated: &mut bool,
+    eligible_mask_words: &[u64],
 ) -> Result<bool> {
     if target.page_count > usize::from(u16::MAX) + 1 {
         return Err(Error::Corrupt(
@@ -1796,7 +2004,20 @@ fn score_compact_frame(
     let was_full_before = candidates_in.values.len() >= ctx.limit;
     let prev_len = candidates_in.values.len();
     let mut visited_overflow = false;
-    let eligible = frame.score_threshold_with_cluster_scorer(
+    let mask_info = target.eligible_mask.as_ref().and_then(|range| {
+        if frame
+            .decoded_len()
+            .is_some_and(|len| len != target.eligible_mask_rows)
+        {
+            return None;
+        }
+        Some((
+            &eligible_mask_words[range.clone()],
+            target.eligible_mask_ones,
+        ))
+    });
+    let eligible_mask = mask_info.map(|(words, _)| words);
+    let eligible = frame.score_threshold_with_cluster_scorer_masked(
         scorer,
         target.center.as_deref(),
         ctx.metric,
@@ -1806,6 +2027,7 @@ fn score_compact_frame(
         cutoff,
         ctx.has_changed,
         |key| ctx.changed.contains(key),
+        eligible_mask,
         |row_in_page, ordinal, sequence, key, distance, cutoff_ref| {
             let cluster_row = CompactCandidate::from_cluster_row(
                 target
@@ -1854,11 +2076,14 @@ fn score_compact_frame(
                 .expect("non-empty heap");
         },
     )?;
+    let mask_count = mask_info.map(|(_, ones)| ones);
+    let frame_candidate_count = mask_count.or_else(|| frame.decoded_len());
+    let any_masked_candidate = mask_count.is_none_or(|ones| ones > 0);
     if visited_overflow
-        || (was_full_before && eligible)
+        || (was_full_before && eligible && any_masked_candidate)
         || (prev_len < ctx.limit
             && candidates_in.values.len() == ctx.limit
-            && frame.decoded_len().is_none_or(|n| n > ctx.limit - prev_len))
+            && frame_candidate_count.is_none_or(|n| n > ctx.limit - prev_len))
     {
         *candidates_truncated = true;
     }
@@ -1878,13 +2103,18 @@ fn prepare_compact_scoring_batch(
     schema_dim: usize,
     checkpoint_page_count: usize,
     colocated_reranks: &mut BTreeMap<(usize, usize), bytes::Bytes>,
-) {
+    cache: &SnapshotCache,
+    checkpoint_key: &CheckpointKey,
+    filter: Option<&s3v_filter::Filter>,
+    use_prescore_masks: bool,
+) -> Result<()> {
     scoring_scratch.targets.clear();
     scoring_scratch
         .targets
         .reserve(scoring_scratch.cluster_batch_pairs.len());
     scoring_scratch.scored_batches.clear();
     scoring_scratch.scored_batches.reserve(ready_batches.len());
+    scoring_scratch.eligible_mask_words.clear();
     for (batch_idx, batch) in ready_batches.drain(..) {
         let can_omit_center = can_omit_center_base && batch.supports_prepared_rabitq();
         let colocated_slice = batch.colocated_rerank_slice();
@@ -1916,6 +2146,20 @@ fn prepare_compact_scoring_batch(
             } else {
                 None
             };
+            let (eligible_mask, eligible_mask_rows, eligible_mask_ones) =
+                match try_build_target_filter_mask(
+                    cache,
+                    checkpoint_key,
+                    cluster,
+                    page_idx,
+                    filter,
+                    use_prescore_masks,
+                    &mut scoring_scratch.eligible_mask_words,
+                    &mut scoring_scratch.eligible_mask_scratch,
+                )? {
+                    Some((range, rows, ones)) => (Some(range), rows, ones),
+                    None => (None, 0, 0),
+                };
             if let Some(ref slice) = colocated_slice
                 && local
             {
@@ -1954,6 +2198,9 @@ fn prepare_compact_scoring_batch(
                 local,
                 page_count,
                 page_row_offset,
+                eligible_mask,
+                eligible_mask_rows,
+                eligible_mask_ones,
             });
         }
         let end = scoring_scratch.targets.len();
@@ -1962,6 +2209,7 @@ fn prepare_compact_scoring_batch(
             batch,
         });
     }
+    Ok(())
 }
 
 type CompactScoringWorkerOutput = Result<(
@@ -2003,6 +2251,7 @@ fn spawn_compact_scoring_worker(
                 wave_nonempty,
                 targets,
                 scored_batches,
+                eligible_mask_words,
                 cluster_scratch_untouched,
                 ..
             } = &mut worker_scratch;
@@ -2069,6 +2318,7 @@ fn spawn_compact_scoring_worker(
                         &mut cutoff,
                         &mut candidates_in,
                         &mut batch_truncated,
+                        eligible_mask_words,
                     )? {
                         wave_nonempty.push(target.index);
                     }
@@ -2108,6 +2358,7 @@ fn spawn_compact_scoring_worker(
                             &mut cutoff,
                             &mut candidates_in,
                             &mut batch_truncated,
+                            eligible_mask_words,
                         )? {
                             wave_nonempty.push(target.index);
                         }
@@ -2317,6 +2568,8 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             vector.len(),
         )),
     };
+    let use_derived_columns = derived_filter_columns_enabled();
+    let use_prescore_masks = use_derived_columns && prescore_filter_masks_enabled();
     let partial_probes = request.filter.is_none().then_some(request.probes);
     let (total_ranked, mut sorted_prefix) = {
         let ranked = &mut scoring_scratch_guard
@@ -2558,7 +2811,11 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         key.schema.dimension,
                         checkpoint_page_count,
                         &mut colocated_reranks,
-                    );
+                        cache,
+                        key,
+                        request.filter,
+                        use_prescore_masks,
+                    )?;
                     if !has_misses
                         && scoring_scratch.batch_items.capacity() < ready_batches.capacity()
                     {
@@ -2720,7 +2977,11 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         key.schema.dimension,
                         checkpoint_page_count,
                         &mut colocated_reranks,
-                    );
+                        cache,
+                        key,
+                        request.filter,
+                        use_prescore_masks,
+                    )?;
                     scoring_scratch_guard
                         .scratch
                         .take()
@@ -3248,7 +3509,6 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         }
     }
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
-    let use_derived_columns = derived_filter_columns_enabled();
     let prevalidated_iter = cached_hits.iter().filter_map(|(page, row, inv_norm, _)| {
         if let Some(f) = request.filter {
             match page.matches_filter_at_with_derived(*row, f, use_derived_columns) {
@@ -4307,6 +4567,9 @@ mod global_rerank_tests {
             local: true,
             page_count: 1,
             page_row_offset: Some(0),
+            eligible_mask: None,
+            eligible_mask_rows: 0,
+            eligible_mask_ones: 0,
         };
         let target1 = SelectedClusterTarget {
             index: 1,
@@ -4317,6 +4580,9 @@ mod global_rerank_tests {
             local: true,
             page_count: 1,
             page_row_offset: Some(0),
+            eligible_mask: None,
+            eligible_mask_rows: 0,
+            eligible_mask_ones: 0,
         };
         let mut cluster_scratch = s3v_index::compact_candidates::ClusterScoringScratch::default();
         let workspace = SharedCompactWorkspaceBudget::with_capacity(
@@ -4349,6 +4615,7 @@ mod global_rerank_tests {
             &mut cutoff,
             &mut candidates,
             &mut truncated,
+            &[],
         )
         .unwrap();
         assert!(e0);
@@ -4378,6 +4645,7 @@ mod global_rerank_tests {
             &mut cutoff,
             &mut candidates,
             &mut truncated,
+            &[],
         )
         .unwrap();
         assert!(e1);

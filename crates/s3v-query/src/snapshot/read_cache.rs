@@ -1528,6 +1528,31 @@ struct DerivedColumn {
     reserved_bytes: usize,
 }
 
+#[inline]
+fn set_bit_range(dst: &mut [u64], bit_start: usize, bit_end: usize) {
+    if bit_start >= bit_end {
+        return;
+    }
+    let first_word = bit_start >> 6;
+    let last_word = (bit_end - 1) >> 6;
+    let start_mask = !0_u64 << (bit_start & 63);
+    let end_bits = bit_end & 63;
+    let end_mask = if end_bits == 0 {
+        !0_u64
+    } else {
+        (1_u64 << end_bits) - 1
+    };
+    if first_word == last_word {
+        dst[first_word] |= start_mask & end_mask;
+    } else {
+        dst[first_word] |= start_mask;
+        for w in &mut dst[first_word + 1..last_word] {
+            *w = !0_u64;
+        }
+        dst[last_word] |= end_mask;
+    }
+}
+
 impl DerivedColumn {
     #[inline]
     fn number_at(&self, row: usize) -> Option<DerivedNumber> {
@@ -1884,6 +1909,127 @@ impl DerivedColumn {
             }
             s3v_filter::Filter::And { .. } | s3v_filter::Filter::Or { .. } => {
                 unreachable!("compound filter handled at outer level")
+            }
+        }
+    }
+
+    fn fill_mask_range(
+        &self,
+        filter: &s3v_filter::Filter,
+        row_range: std::ops::Range<usize>,
+        dst: &mut [u64],
+    ) {
+        let row_len = row_range.len();
+        if row_len == 0 {
+            return;
+        }
+        if let Some(summary) = self.page_summary_eval(filter) {
+            if summary {
+                set_bit_range(dst, 0, row_len);
+            }
+            return;
+        }
+        let start = row_range.start;
+        match filter {
+            s3v_filter::Filter::Eq { value, .. } => {
+                if self.all_missing {
+                    return;
+                }
+                match value {
+                    serde_json::Value::Null => {
+                        for (bit_idx, &tag) in self.tags[row_range].iter().enumerate() {
+                            if tag == DerivedCellTag::Null {
+                                dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                            }
+                        }
+                    }
+                    serde_json::Value::Bool(b) => {
+                        let expected = if *b {
+                            DerivedCellTag::BoolTrue
+                        } else {
+                            DerivedCellTag::BoolFalse
+                        };
+                        for (bit_idx, &tag) in self.tags[row_range].iter().enumerate() {
+                            if tag == expected {
+                                dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                            }
+                        }
+                    }
+                    serde_json::Value::String(s) => {
+                        let Ok(target_id) = self
+                            .dict_values
+                            .binary_search_by(|d| d.as_ref().cmp(s.as_str()))
+                        else {
+                            return;
+                        };
+                        let target_id = target_id as u16;
+                        for (bit_idx, row) in row_range.enumerate() {
+                            if self.tags[row] == DerivedCellTag::String
+                                && self.string_ids[row] == target_id
+                            {
+                                dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                            }
+                        }
+                    }
+                    serde_json::Value::Number(_) => {
+                        for (bit_idx, row) in row_range.enumerate() {
+                            if self.eval_eq_row(row, value) {
+                                dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                            }
+                        }
+                    }
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_) => {}
+                }
+            }
+            s3v_filter::Filter::Ne { value, .. } => {
+                if self.all_missing {
+                    set_bit_range(dst, 0, row_len);
+                    return;
+                }
+                if let serde_json::Value::String(s) = value {
+                    let Ok(target_id) = self
+                        .dict_values
+                        .binary_search_by(|d| d.as_ref().cmp(s.as_str()))
+                    else {
+                        set_bit_range(dst, 0, row_len);
+                        return;
+                    };
+                    let target_id = target_id as u16;
+                    for (bit_idx, row) in row_range.enumerate() {
+                        if self.tags[row] != DerivedCellTag::String
+                            || self.string_ids[row] != target_id
+                        {
+                            dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                        }
+                    }
+                } else {
+                    for (bit_idx, row) in row_range.enumerate() {
+                        if !self.eval_eq_row(row, value) {
+                            dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                        }
+                    }
+                }
+            }
+            s3v_filter::Filter::Exists { exists, .. } => {
+                if self.all_missing {
+                    if !*exists {
+                        set_bit_range(dst, 0, row_len);
+                    }
+                    return;
+                }
+                for (bit_idx, &tag) in self.tags[row_range].iter().enumerate() {
+                    if (tag != DerivedCellTag::Missing) == *exists {
+                        dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                    }
+                }
+            }
+            _ => {
+                for row in row_range {
+                    if self.eval_at(row, filter) {
+                        let bit_idx = row - start;
+                        dst[bit_idx >> 6] |= 1_u64 << (bit_idx & 63);
+                    }
+                }
             }
         }
     }
@@ -2598,42 +2744,33 @@ impl CachedRerankPage {
         Ok(crate::matches(filter, &metadata))
     }
 
-    fn eval_derived_leaf_at(
+    fn eval_with_derived_column<T>(
         &self,
-        row: usize,
         field: &str,
-        filter: &s3v_filter::Filter,
-    ) -> crate::Result<bool> {
-        if filter_leaf_requires_json_fallback(filter) {
-            return self.matches_filter_json_at(row, filter);
-        }
+        eval: impl FnOnce(&DerivedColumn) -> T,
+    ) -> crate::Result<Option<T>> {
         let cache = self.derived_cache();
         let mut retry_needed_bytes = None;
         {
             let slots = cache.slots.read();
             if let Some((_, entry)) = slots.iter().find(|(name, _)| name.as_ref() == field) {
                 match entry {
-                    DerivedColumnEntry::Column(col) => return Ok(col.eval_at(row, filter)),
-                    DerivedColumnEntry::FallbackJson => {
-                        drop(slots);
-                        return self.matches_filter_json_at(row, filter);
-                    }
+                    DerivedColumnEntry::Column(col) => return Ok(Some(eval(col))),
+                    DerivedColumnEntry::FallbackJson => return Ok(None),
                     DerivedColumnEntry::PoolDenied { needed_bytes } => {
                         let has_room = cache
                             .byte_pool
                             .as_ref()
                             .is_none_or(|pool| pool.has_room(*needed_bytes));
                         if !has_room {
-                            drop(slots);
-                            return self.matches_filter_json_at(row, filter);
+                            return Ok(None);
                         }
                         retry_needed_bytes = Some(*needed_bytes);
                     }
                 }
             }
             if retry_needed_bytes.is_none() && slots.len() >= MAX_DERIVED_FILTER_COLUMNS_PER_PAGE {
-                drop(slots);
-                return self.matches_filter_json_at(row, filter);
+                return Ok(None);
             }
         }
 
@@ -2642,28 +2779,20 @@ impl CachedRerankPage {
             let slots = cache.slots.read();
             if let Some((_, entry)) = slots.iter().find(|(name, _)| name.as_ref() == field) {
                 match entry {
-                    DerivedColumnEntry::Column(col) => return Ok(col.eval_at(row, filter)),
-                    DerivedColumnEntry::FallbackJson => {
-                        drop(slots);
-                        drop(_build_guard);
-                        return self.matches_filter_json_at(row, filter);
-                    }
+                    DerivedColumnEntry::Column(col) => return Ok(Some(eval(col))),
+                    DerivedColumnEntry::FallbackJson => return Ok(None),
                     DerivedColumnEntry::PoolDenied { needed_bytes } => {
                         let has_room = cache
                             .byte_pool
                             .as_ref()
                             .is_none_or(|pool| pool.has_room(*needed_bytes));
                         if !has_room {
-                            drop(slots);
-                            drop(_build_guard);
-                            return self.matches_filter_json_at(row, filter);
+                            return Ok(None);
                         }
                     }
                 }
             } else if slots.len() >= MAX_DERIVED_FILTER_COLUMNS_PER_PAGE {
-                drop(slots);
-                drop(_build_guard);
-                return self.matches_filter_json_at(row, filter);
+                return Ok(None);
             }
         }
 
@@ -2673,8 +2802,7 @@ impl CachedRerankPage {
             .as_ref()
             .is_some_and(|pool| !pool.has_room(min_reserve))
         {
-            drop(_build_guard);
-            return self.matches_filter_json_at(row, filter);
+            return Ok(None);
         }
 
         let built = self.build_derived_column(field)?;
@@ -2699,9 +2827,7 @@ impl CachedRerankPage {
                                 },
                             ));
                         }
-                        drop(slots);
-                        drop(_build_guard);
-                        return self.matches_filter_json_at(row, filter);
+                        return Ok(None);
                     }
                     col.reserved_bytes = charge;
                     cache.total_reserved_bytes.fetch_add(charge, Release);
@@ -2714,7 +2840,7 @@ impl CachedRerankPage {
         };
 
         let result = match &entry {
-            DerivedColumnEntry::Column(col) => Some(col.eval_at(row, filter)),
+            DerivedColumnEntry::Column(col) => Some(eval(col)),
             DerivedColumnEntry::FallbackJson | DerivedColumnEntry::PoolDenied { .. } => None,
         };
         {
@@ -2726,10 +2852,199 @@ impl CachedRerankPage {
             }
         }
         drop(_build_guard);
-        match result {
+        Ok(result)
+    }
+
+    fn eval_derived_leaf_at(
+        &self,
+        row: usize,
+        field: &str,
+        filter: &s3v_filter::Filter,
+    ) -> crate::Result<bool> {
+        if filter_leaf_requires_json_fallback(filter) {
+            return self.matches_filter_json_at(row, filter);
+        }
+        match self.eval_with_derived_column(field, |col| col.eval_at(row, filter))? {
             Some(matched) => Ok(matched),
             None => self.matches_filter_json_at(row, filter),
         }
+    }
+
+    fn fill_filter_mask_into_buf(
+        &self,
+        filter: &s3v_filter::Filter,
+        row_range: std::ops::Range<usize>,
+        buf: &mut Vec<u64>,
+        out_offset: usize,
+        words: usize,
+    ) -> crate::Result<bool> {
+        let row_len = row_range.len();
+        if row_len == 0 {
+            return Ok(true);
+        }
+        if self.metadata_ends.is_empty() {
+            if crate::matches(filter, &EMPTY_METADATA) {
+                set_bit_range(&mut buf[out_offset..out_offset + words], 0, row_len);
+            }
+            return Ok(true);
+        }
+        match filter {
+            s3v_filter::Filter::And { filters } => {
+                if filters.is_empty() {
+                    return Ok(false);
+                }
+                if !self.fill_filter_mask_into_buf(
+                    &filters[0],
+                    row_range.clone(),
+                    buf,
+                    out_offset,
+                    words,
+                )? {
+                    return Ok(false);
+                }
+                let child_offset = out_offset + words;
+                for sub in &filters[1..] {
+                    if buf.len() < child_offset + words {
+                        buf.resize(child_offset + words, 0);
+                    } else {
+                        buf[child_offset..child_offset + words].fill(0);
+                    }
+                    if !self.fill_filter_mask_into_buf(
+                        sub,
+                        row_range.clone(),
+                        buf,
+                        child_offset,
+                        words,
+                    )? {
+                        return Ok(false);
+                    }
+                    let (dst_part, src_part) = buf.split_at_mut(child_offset);
+                    for (dst, &src) in dst_part[out_offset..].iter_mut().zip(&src_part[..words]) {
+                        *dst &= src;
+                    }
+                }
+                Ok(true)
+            }
+            s3v_filter::Filter::Or { filters } => {
+                if filters.is_empty() {
+                    return Ok(false);
+                }
+                if !self.fill_filter_mask_into_buf(
+                    &filters[0],
+                    row_range.clone(),
+                    buf,
+                    out_offset,
+                    words,
+                )? {
+                    return Ok(false);
+                }
+                let child_offset = out_offset + words;
+                for sub in &filters[1..] {
+                    if buf.len() < child_offset + words {
+                        buf.resize(child_offset + words, 0);
+                    } else {
+                        buf[child_offset..child_offset + words].fill(0);
+                    }
+                    if !self.fill_filter_mask_into_buf(
+                        sub,
+                        row_range.clone(),
+                        buf,
+                        child_offset,
+                        words,
+                    )? {
+                        return Ok(false);
+                    }
+                    let (dst_part, src_part) = buf.split_at_mut(child_offset);
+                    for (dst, &src) in dst_part[out_offset..].iter_mut().zip(&src_part[..words]) {
+                        *dst |= src;
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                if filter_leaf_requires_json_fallback(filter) {
+                    return Ok(false);
+                }
+                let field = filter_leaf_field(filter).expect("non-compound filter has field");
+                let Some(()) = self.eval_with_derived_column(field, |col| {
+                    col.fill_mask_range(
+                        filter,
+                        row_range,
+                        &mut buf[out_offset..out_offset + words],
+                    );
+                })?
+                else {
+                    return Ok(false);
+                };
+                Ok(true)
+            }
+        }
+    }
+
+    /// Computes an exact bitmask over all `0..self.len` rows using `DerivedFilterCache`
+    /// and a reusable `out_mask` buffer. Returns `Ok(true)` if the entire predicate was
+    /// evaluated via derived columns, `Ok(false)` to fall back to Path A/B, or `Err` on
+    /// corrupt metadata.
+    pub(super) fn fill_filter_mask_with_derived(
+        &self,
+        filter: &s3v_filter::Filter,
+        out_mask: &mut Vec<u64>,
+    ) -> crate::Result<bool> {
+        let words = self.len.div_ceil(64);
+        out_mask.clear();
+        out_mask.resize(words, 0);
+        if self.len == 0 {
+            return Ok(true);
+        }
+        let supported = self.fill_filter_mask_into_buf(filter, 0..self.len, out_mask, 0, words)?;
+        if supported {
+            out_mask.truncate(words);
+        } else {
+            out_mask.clear();
+        }
+        Ok(supported)
+    }
+
+    /// Evaluates `filter` over `row_range` into `out_mask` starting at `dest_bit_offset`.
+    /// Caller must ensure `out_mask` is pre-zeroed for `[dest_bit_offset .. dest_bit_offset + row_range.len())`.
+    pub(super) fn fill_filter_mask_range_with_derived(
+        &self,
+        filter: &s3v_filter::Filter,
+        row_range: std::ops::Range<usize>,
+        dest_bit_offset: usize,
+        out_mask: &mut [u64],
+        scratch: &mut Vec<u64>,
+    ) -> crate::Result<bool> {
+        if row_range.start > row_range.end || row_range.end > self.len {
+            return Ok(false);
+        }
+        let row_len = row_range.len();
+        if row_len == 0 {
+            return Ok(true);
+        }
+        let words = row_len.div_ceil(64);
+        scratch.clear();
+        scratch.resize(words, 0);
+        if !self.fill_filter_mask_into_buf(filter, row_range, scratch, 0, words)? {
+            return Ok(false);
+        }
+        let word_off = dest_bit_offset >> 6;
+        let shift = dest_bit_offset & 63;
+        if shift == 0 {
+            for (i, &w) in scratch[..words].iter().enumerate() {
+                out_mask[word_off + i] |= w;
+            }
+        } else {
+            let rshift = 64 - shift;
+            for (i, &w) in scratch[..words].iter().enumerate() {
+                out_mask[word_off + i] |= w << shift;
+                let hi = w >> rshift;
+                if hi != 0 && word_off + i + 1 < out_mask.len() {
+                    out_mask[word_off + i + 1] |= hi;
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn matches_filter_derived_at(
@@ -3179,6 +3494,15 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
 
     pub(super) fn get_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<Arc<V>> {
         self.get_charged_ref(key).map(|(value, _)| value)
+    }
+
+    /// Read-only cache residency check without modifying LRU frequency or access order.
+    pub(super) fn peek_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<Arc<V>> {
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        let stripe = self.stripes[idx].read();
+        let slot = stripe.entries.peek_slot_hashed(hash, key)?;
+        Some(Arc::clone(&slot.entry.value))
     }
 
     pub(super) fn get_charged(&self, key: &K) -> Option<(Arc<V>, usize)> {

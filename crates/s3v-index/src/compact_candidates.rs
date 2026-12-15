@@ -1159,6 +1159,94 @@ impl<'a, const RABITQ_BITS: usize> PreparedClusterScorer<'a, RABITQ_BITS> {
             }
         }
     }
+
+    /// Scores only rows whose bit is set in `eligible_mask` (when `Some`), skipping vector
+    /// distance computation for masked-out rows while preserving `is_changed` WAL overlay checks
+    /// and `eligible` cluster probe-accounting semantics.
+    pub fn score_page_with_rows_masked<F, V>(
+        &mut self,
+        page: &OwnedPage,
+        cutoff: &mut f64,
+        has_changed: bool,
+        is_changed: F,
+        eligible_mask: Option<&[u64]>,
+        visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
+        let Some(mask) = eligible_mask else {
+            return self.score_page_with_rows(page, cutoff, has_changed, is_changed, visit);
+        };
+        if page.encoding != self.encoding || page.dimension != self.dimension {
+            return Err(Error::Invalid(
+                "compact candidate page encoding or dimension mismatch".into(),
+            ));
+        }
+        let required_words = validate_eligible_mask(mask, page.pages.len())?;
+        match self.state {
+            PreparedClusterState::Int8 { query_rel_norm_sq } => page
+                .score_int8_with_prepared_masked(
+                    self.dimension,
+                    query_rel_norm_sq,
+                    self.scratch.get_mut(),
+                    cutoff,
+                    has_changed,
+                    is_changed,
+                    mask,
+                    required_words,
+                    visit,
+                ),
+            PreparedClusterState::OneBit { query_norm_sq } => page
+                .score_one_bit_with_prepared_masked(
+                    query_norm_sq,
+                    &self.scratch.get().one_bit_tables,
+                    cutoff,
+                    has_changed,
+                    is_changed,
+                    mask,
+                    required_words,
+                    visit,
+                ),
+            PreparedClusterState::RaBitQ {
+                q_norm_sq,
+                borrowed_tables,
+            } => {
+                let tables =
+                    match borrowed_tables {
+                        Some(tables) => tables,
+                        None => self.scratch.get().rabitq_tables.as_deref().ok_or_else(|| {
+                            Error::Invalid("missing RaBitQ scoring tables".into())
+                        })?,
+                    };
+                if let Some(bits) = self.encoding.exrabitq_bits() {
+                    page.score_exrabitq_with_prepared_masked(
+                        bits,
+                        q_norm_sq,
+                        tables,
+                        cutoff,
+                        has_changed,
+                        is_changed,
+                        mask,
+                        required_words,
+                        visit,
+                    )
+                } else {
+                    page.score_rabitq_with_prepared_masked(
+                        q_norm_sq,
+                        tables,
+                        cutoff,
+                        has_changed,
+                        is_changed,
+                        mask,
+                        required_words,
+                        visit,
+                    )
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1710,6 +1798,14 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
 }
 
 impl Page<'_> {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Per-row encoded vector operands consumed by scoring, including one-bit row coefficients.
     pub fn scored_code_bytes(&self) -> usize {
         self.rows.len() * self.encoding.code_bytes(self.dimension)
@@ -1740,6 +1836,186 @@ impl Page<'_> {
         self.score_with_metric_rows(center, metric, query, |_, page, sequence, key, distance| {
             visit(page, sequence, key, distance);
         })
+    }
+
+    fn prepare_metric_relative(
+        &self,
+        center: &[f64],
+        metric: Metric,
+        query: &[f32],
+    ) -> Result<Vec<f64>> {
+        if !self.encoding.supported(&IndexSchema {
+            version: 1,
+            dimension: self.dimension,
+            metric,
+        }) {
+            return Err(Error::Invalid(
+                "unsupported compact candidate metric".into(),
+            ));
+        }
+        validate_center(center, self.dimension)?;
+        if query.len() != self.dimension || query.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Invalid(
+                "invalid compact candidate query vector".into(),
+            ));
+        }
+        let query_norm = if metric == Metric::Cosine {
+            let norm = l2_norm(query);
+            if !norm.is_finite() || norm <= 0.0 {
+                return Err(Error::Invalid(
+                    "invalid compact candidate query vector".into(),
+                ));
+            }
+            Some(norm)
+        } else {
+            None
+        };
+        Ok(residual_with_norm(query, center, query_norm).collect())
+    }
+
+    /// Scores only rows whose bit is set in `eligible_mask` (when `Some`), skipping vector
+    /// distance computation for masked-out rows while preserving exact score semantics.
+    pub fn score_with_metric_rows_masked(
+        &self,
+        center: &[f64],
+        metric: Metric,
+        query: &[f32],
+        eligible_mask: Option<&[u64]>,
+        mut visit: impl FnMut(u32, u32, u64, &str, f64),
+    ) -> Result<()> {
+        let Some(mask) = eligible_mask else {
+            return self.score_with_metric_rows(center, metric, query, visit);
+        };
+        let mut relative = self.prepare_metric_relative(center, metric, query)?;
+        let required_words = validate_eligible_mask(mask, self.rows.len())?;
+        if !mask_has_any_bit(mask, self.rows.len(), required_words) {
+            return Ok(());
+        }
+        match self.encoding {
+            Encoding::Int8 => {
+                let fast_inputs = self
+                    .scales_f32
+                    .as_deref()
+                    .zip(to_f32_slice(&relative))
+                    .and_then(|(scales_f32, rel_f32)| {
+                        let mut scaled_query = Vec::with_capacity(scales_f32.len());
+                        let mut query_rel_norm_sq = 0.0_f32;
+                        for (&s, &r) in scales_f32.iter().zip(&rel_f32) {
+                            let sq = s * r;
+                            if !sq.is_finite() {
+                                return None;
+                            }
+                            scaled_query.push(sq);
+                            query_rel_norm_sq = r.mul_add(r, query_rel_norm_sq);
+                        }
+                        query_rel_norm_sq
+                            .is_finite()
+                            .then_some((scaled_query, query_rel_norm_sq))
+                    });
+                match fast_inputs {
+                    Some((scaled_query, query_rel_norm_sq)) => {
+                        for_each_masked_row(mask, self.rows.len(), required_words, |row_idx| {
+                            let row = &self.rows[row_idx];
+                            let sum_norm_sq = row.row_norm_sq + query_rel_norm_sq;
+                            let dot = dot_int8_f32(row.code, &scaled_query);
+                            let approx = sum_norm_sq - 2.0_f32 * dot;
+                            let distance = if approx.is_finite()
+                                && sum_norm_sq.is_finite()
+                                && approx >= sum_norm_sq * 1e-3
+                            {
+                                f64::from(approx)
+                            } else {
+                                score_int8_f64_row(row.code, &self.scales, &relative)
+                            };
+                            visit(row_idx as u32, row.page, row.sequence, row.key, distance);
+                            Ok(())
+                        })?;
+                    }
+                    None => {
+                        for_each_masked_row(mask, self.rows.len(), required_words, |row_idx| {
+                            let row = &self.rows[row_idx];
+                            let distance = score_int8_f64_row(row.code, &self.scales, &relative);
+                            visit(row_idx as u32, row.page, row.sequence, row.key, distance);
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            Encoding::OneBit => {
+                rotate_blocks(&mut relative);
+                let query_norm: f64 = relative.iter().map(|v| v * v).sum();
+                let nibble_tables = build_one_bit_nibble_tables(&relative);
+                for_each_masked_row(mask, self.rows.len(), required_words, |row_idx| {
+                    let row = &self.rows[row_idx];
+                    let mut code = row.code;
+                    let norm_squared = code.get_f64_le();
+                    let correction = code.get_f64_le();
+                    let mut s0 = 0.0_f64;
+                    let mut s1 = 0.0_f64;
+                    let mut s2 = 0.0_f64;
+                    let mut s3 = 0.0_f64;
+                    let mut code_chunks = code.chunks_exact(4);
+                    let mut table_chunks = nibble_tables.chunks_exact(4);
+                    for (c, t) in (&mut code_chunks).zip(&mut table_chunks) {
+                        s0 += t[0].0[usize::from(c[0] & 0x0f)] + t[0].1[usize::from(c[0] >> 4)];
+                        s1 += t[1].0[usize::from(c[1] & 0x0f)] + t[1].1[usize::from(c[1] >> 4)];
+                        s2 += t[2].0[usize::from(c[2] & 0x0f)] + t[2].1[usize::from(c[2] >> 4)];
+                        s3 += t[3].0[usize::from(c[3] & 0x0f)] + t[3].1[usize::from(c[3] >> 4)];
+                    }
+                    let mut dot = (s0 + s1) + (s2 + s3);
+                    for (&bits, (lo, hi)) in
+                        code_chunks.remainder().iter().zip(table_chunks.remainder())
+                    {
+                        dot += lo[usize::from(bits & 0x0f)] + hi[usize::from(bits >> 4)];
+                    }
+                    let distance = norm_squared + query_norm - 2.0 * correction * dot;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    visit(
+                        row_idx as u32,
+                        row.page,
+                        row.sequence,
+                        row.key,
+                        distance.max(0.0),
+                    );
+                    Ok(())
+                })?;
+            }
+            Encoding::RaBitQ => {
+                let q_rot = rabitq::rotate(self.dimension, &relative)?;
+                let q_norm_sq: f64 = relative.iter().map(|v| v * v).sum();
+                let nibble_tables = rabitq::NibbleTables::from_rotated(&q_rot)?;
+                for_each_masked_row(mask, self.rows.len(), required_words, |row_idx| {
+                    let row = &self.rows[row_idx];
+                    let mut code = row.code;
+                    let norm = code.get_f32_le();
+                    let inner_corr = code.get_f32_le();
+                    let distance = nibble_tables
+                        .estimate_squared_distance(q_norm_sq, code, norm, inner_corr)?;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    visit(row_idx as u32, row.page, row.sequence, row.key, distance);
+                    Ok(())
+                })?;
+            }
+            Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4 => {
+                let prepared =
+                    exrabitq::PreparedExRaBitQQuery::from_residual(self.dimension, &relative)?;
+                for_each_masked_row(mask, self.rows.len(), required_words, |row_idx| {
+                    let row = &self.rows[row_idx];
+                    let parts = exrabitq::decode_exrabitq_code_parts(self.dimension, row.code)?;
+                    let distance = prepared.estimate_squared_distance_parts(&parts)?;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    visit(row_idx as u32, row.page, row.sequence, row.key, distance);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Scores all rows on this borrowed page against `(center, metric, query)`, passing
@@ -2088,6 +2364,37 @@ impl OwnedPage {
             precomputed_tables,
         )?;
         scorer.score_page_with_rows(self, cutoff, has_changed, is_changed, visit)
+    }
+
+    #[inline]
+    fn any_unmasked_unchanged<F>(
+        &self,
+        mask: &[u64],
+        count: usize,
+        required_words: usize,
+        is_changed: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let tail_bits = count & 63;
+        for (word_idx, &raw_word) in mask[..required_words].iter().enumerate() {
+            let valid = if word_idx + 1 == required_words && tail_bits != 0 {
+                (1_u64 << tail_bits) - 1
+            } else {
+                !0_u64
+            };
+            let mut w = (!raw_word) & valid;
+            let base = word_idx * 64;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                if !is_changed(self.row_key(base + bit)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline(always)]
@@ -2931,6 +3238,560 @@ impl OwnedPage {
                     i += 1;
                 }
             }
+        }
+        Ok(eligible)
+    }
+}
+
+#[inline]
+fn validate_eligible_mask(mask: &[u64], count: usize) -> Result<usize> {
+    let required_words = count.div_ceil(64);
+    if mask.len() < required_words {
+        return Err(Error::Invalid(
+            "eligible row mask shorter than compact candidate page".into(),
+        ));
+    }
+    Ok(required_words)
+}
+
+#[inline]
+fn mask_has_any_bit(mask: &[u64], count: usize, required_words: usize) -> bool {
+    let tail_bits = count & 63;
+    for (word_idx, &raw_word) in mask[..required_words].iter().enumerate() {
+        let w = if word_idx + 1 == required_words && tail_bits != 0 {
+            raw_word & ((1_u64 << tail_bits) - 1)
+        } else {
+            raw_word
+        };
+        if w != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn for_each_masked_row(
+    mask: &[u64],
+    count: usize,
+    required_words: usize,
+    mut f: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let tail_bits = count & 63;
+    for (word_idx, &raw_word) in mask[..required_words].iter().enumerate() {
+        let mut w = if word_idx + 1 == required_words && tail_bits != 0 {
+            raw_word & ((1_u64 << tail_bits) - 1)
+        } else {
+            raw_word
+        };
+        let base = word_idx * 64;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            f(base + bit)?;
+        }
+    }
+    Ok(())
+}
+
+impl OwnedPage {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn score_int8_with_prepared_masked<const RABITQ_BITS: usize, F, V>(
+        &self,
+        dimension: usize,
+        query_rel_norm_sq: Option<f32>,
+        scratch: &mut ClusterScoringScratch<RABITQ_BITS>,
+        cutoff: &mut f64,
+        has_changed: bool,
+        mut is_changed: F,
+        mask: &[u64],
+        required_words: usize,
+        mut visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
+        let count = self.pages.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let mut eligible = !has_changed;
+        let fast_q_norm_sq = match (self.scales_f32.as_deref(), query_rel_norm_sq) {
+            (Some(scales_f32), Some(q_norm_sq)) if scales_f32.len() == dimension => {
+                scratch.scaled_query.clear();
+                let mut all_finite = true;
+                for (&s, &r) in scales_f32.iter().zip(&scratch.relative_f32) {
+                    let sq = s * r;
+                    if !sq.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    scratch.scaled_query.push(sq);
+                }
+                all_finite.then_some(q_norm_sq)
+            }
+            _ => None,
+        };
+        match fast_q_norm_sq {
+            Some(query_rel_norm_sq) => {
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let code = &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+                    let row_norm = self.int8_row_norm_sq[i];
+                    let sum_norm_sq = row_norm + query_rel_norm_sq;
+                    let dot = dot_int8_f32(code, &scratch.scaled_query);
+                    let approx = sum_norm_sq - 2.0_f32 * dot;
+                    let distance = if approx.is_finite()
+                        && sum_norm_sq.is_finite()
+                        && approx >= sum_norm_sq * 1e-3
+                    {
+                        f64::from(approx)
+                    } else {
+                        score_int8_f64_row(code, &self.scales, &scratch.relative)
+                    };
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance,
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            None => {
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let code = &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+                    let distance = score_int8_f64_row(code, &self.scales, &scratch.relative);
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance,
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        if has_changed && !eligible {
+            eligible = self.any_unmasked_unchanged(mask, count, required_words, &mut is_changed);
+        }
+        Ok(eligible)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn score_one_bit_with_prepared_masked<F, V>(
+        &self,
+        query_norm_sq: f64,
+        nibble_tables: &[([f64; 16], [f64; 16])],
+        cutoff: &mut f64,
+        has_changed: bool,
+        mut is_changed: F,
+        mask: &[u64],
+        required_words: usize,
+        mut visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
+        let count = self.pages.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let mut eligible = !has_changed;
+        for_each_masked_row(mask, count, required_words, |i| {
+            let key = self.row_key(i);
+            if has_changed {
+                if is_changed(key) {
+                    return Ok(());
+                }
+                eligible = true;
+            }
+            let code = &self.codes_buf[i * self.code_stride..(i + 1) * self.code_stride];
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut code_chunks = code.chunks_exact(4);
+            let mut table_chunks = nibble_tables.chunks_exact(4);
+            for (c, t) in (&mut code_chunks).zip(&mut table_chunks) {
+                s0 += t[0].0[usize::from(c[0] & 0x0f)] + t[0].1[usize::from(c[0] >> 4)];
+                s1 += t[1].0[usize::from(c[1] & 0x0f)] + t[1].1[usize::from(c[1] >> 4)];
+                s2 += t[2].0[usize::from(c[2] & 0x0f)] + t[2].1[usize::from(c[2] >> 4)];
+                s3 += t[3].0[usize::from(c[3] & 0x0f)] + t[3].1[usize::from(c[3] >> 4)];
+            }
+            let mut dot = (s0 + s1) + (s2 + s3);
+            for (&bits, (lo, hi)) in code_chunks.remainder().iter().zip(table_chunks.remainder()) {
+                dot += lo[usize::from(bits & 0x0f)] + hi[usize::from(bits >> 4)];
+            }
+            let distance = self.row_norm_sq[i] + query_norm_sq + self.row_neg_two_scale[i] * dot;
+            if !distance.is_finite() {
+                return Err(corrupt("invalid compact candidate score"));
+            }
+            if distance <= *cutoff {
+                visit(
+                    i as u32,
+                    self.pages[i],
+                    self.sequences[i],
+                    key,
+                    distance.max(0.0),
+                    cutoff,
+                );
+            }
+            Ok(())
+        })?;
+        if has_changed && !eligible {
+            eligible = self.any_unmasked_unchanged(mask, count, required_words, &mut is_changed);
+        }
+        Ok(eligible)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn score_rabitq_with_prepared_masked<const RABITQ_BITS: usize, F, V>(
+        &self,
+        q_norm_sq: f64,
+        kernel: &PreparedRaBitQTables<RABITQ_BITS>,
+        cutoff: &mut f64,
+        has_changed: bool,
+        mut is_changed: F,
+        mask: &[u64],
+        required_words: usize,
+        mut visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
+        let count = self.pages.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let stride = self.word_stride;
+        let expected_words = count
+            .checked_mul(stride)
+            .ok_or_else(|| corrupt("compact candidate word buffer overflow"))?;
+        if stride == 0
+            || stride > rabitq::MAX_WORDS
+            || self.codes_u64.len() < expected_words
+            || self.row_popcnt.len() < count
+            || self.row_norm_sq.len() < count
+            || self.row_neg_two_scale.len() < count
+            || self.pages.len() < count
+            || self.sequences.len() < count
+        {
+            return Err(corrupt("invalid compact candidate RaBitQ layout"));
+        }
+        let mut eligible = !has_changed;
+        match kernel {
+            PreparedRaBitQTables::BitPlane(tables) => {
+                let words = tables.words();
+                if words > stride {
+                    return Err(corrupt("invalid RaBitQ table word stride"));
+                }
+                let split = RABITQ_BITS / 2;
+                let abs_q_norm_sq = q_norm_sq.abs();
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let code_row = &self.codes_u64[i * stride..i * stride + words];
+                    let pop = self.row_popcnt[i];
+                    let norm_sq = self.row_norm_sq[i];
+                    let nts = self.row_neg_two_scale[i];
+                    let active_cutoff = *cutoff;
+                    let base_dist = norm_sq + q_norm_sq;
+                    let dot = if split > 0 && active_cutoff.is_finite() {
+                        let top_ip = tables.ip_range(code_row, split, RABITQ_BITS);
+                        let bound_ip = if nts <= 0.0 {
+                            top_ip + tables.max_low_ip_for_row(split, pop)
+                        } else {
+                            top_ip
+                        };
+                        let dot_bound = tables.dot_from_ip(pop, bound_ip);
+                        let scaled_dot = nts * dot_bound;
+                        let dist_lb = base_dist + scaled_dot;
+                        let ulp_slack =
+                            (norm_sq.abs() + abs_q_norm_sq + scaled_dot.abs()) * 1e-12 + 1e-12;
+                        if dist_lb.is_finite() && dist_lb.max(0.0) - ulp_slack > active_cutoff {
+                            return Ok(());
+                        }
+                        let low_ip = tables.ip_range(code_row, 0, split);
+                        tables.dot_from_ip(pop, top_ip + low_ip)
+                    } else {
+                        tables.sign_dot(code_row, pop)
+                    };
+                    let distance = base_dist + nts * dot;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance.max(0.0),
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            PreparedRaBitQTables::NibbleF32(tables) => {
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let code_words = &self.codes_u64[i * stride..(i + 1) * stride];
+                    let dot = tables.sign_dot_u64(code_words);
+                    let distance = self.row_norm_sq[i]
+                        + q_norm_sq
+                        + self.row_neg_two_scale[i] * f64::from(dot);
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance.max(0.0),
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            PreparedRaBitQTables::FallbackF64(tables_f64) => {
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let code_words = &self.codes_u64[i * stride..(i + 1) * stride];
+                    let dot = tables_f64.sign_dot_u64(code_words)?;
+                    let distance =
+                        self.row_norm_sq[i] + q_norm_sq + self.row_neg_two_scale[i] * dot;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance.max(0.0),
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        if has_changed && !eligible {
+            eligible = self.any_unmasked_unchanged(mask, count, required_words, &mut is_changed);
+        }
+        Ok(eligible)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn score_exrabitq_with_prepared_masked<const RABITQ_BITS: usize, F, V>(
+        &self,
+        bits: exrabitq::ExRaBitQBits,
+        q_norm_sq: f64,
+        kernel: &PreparedRaBitQTables<RABITQ_BITS>,
+        cutoff: &mut f64,
+        has_changed: bool,
+        mut is_changed: F,
+        mask: &[u64],
+        required_words: usize,
+        mut visit: V,
+    ) -> Result<bool>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
+        let count = self.pages.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let total_bits = bits.total_bits();
+        let stride = self.word_stride;
+        if stride == 0 || !stride.is_multiple_of(total_bits) {
+            return Err(corrupt("invalid compact candidate ExRaBitQ layout"));
+        }
+        let plane_words = stride / total_bits;
+        let expected_words = count
+            .checked_mul(stride)
+            .ok_or_else(|| corrupt("compact candidate ExRaBitQ word overflow"))?;
+        let expected_popcnt = count
+            .checked_mul(total_bits)
+            .ok_or_else(|| corrupt("compact candidate ExRaBitQ popcnt overflow"))?;
+        if plane_words > rabitq::MAX_WORDS
+            || self.codes_u64.len() < expected_words
+            || self.row_popcnt.len() < expected_popcnt
+            || self.row_norm_sq.len() < count
+            || self.row_neg_two_scale.len() < count
+        {
+            return Err(corrupt("invalid compact candidate ExRaBitQ layout"));
+        }
+        let mut eligible = !has_changed;
+        match kernel {
+            PreparedRaBitQTables::BitPlane(tables) => {
+                if tables.words() != plane_words {
+                    return Err(corrupt("invalid ExRaBitQ BitPlane word stride"));
+                }
+                if self.row_weighted_popcnt.len() < count {
+                    return Err(corrupt("invalid compact candidate ExRaBitQ layout"));
+                }
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let row_words = &self.codes_u64[i * stride..(i + 1) * stride];
+                    let wpop = self.row_weighted_popcnt[i];
+                    let dot_v = match bits {
+                        exrabitq::ExRaBitQBits::TwoBit => {
+                            tables.exrabitq_dot_1::<2>(row_words, wpop)
+                        }
+                        exrabitq::ExRaBitQBits::FourBit => {
+                            tables.exrabitq_dot_1::<4>(row_words, wpop)
+                        }
+                    };
+                    let distance =
+                        self.row_norm_sq[i] + q_norm_sq + self.row_neg_two_scale[i] * dot_v;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance.max(0.0),
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            PreparedRaBitQTables::NibbleF32(tables) => {
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let row_words = &self.codes_u64[i * stride..(i + 1) * stride];
+                    let mut dot_v = 0.0_f64;
+                    for b in 0..total_bits {
+                        let p_off = b * plane_words;
+                        let plane = &row_words[p_off..p_off + plane_words];
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v += weight * f64::from(tables.sign_dot_u64(plane));
+                    }
+                    let distance =
+                        self.row_norm_sq[i] + q_norm_sq + self.row_neg_two_scale[i] * dot_v;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance.max(0.0),
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            PreparedRaBitQTables::FallbackF64(tables_f64) => {
+                for_each_masked_row(mask, count, required_words, |i| {
+                    let key = self.row_key(i);
+                    if has_changed {
+                        if is_changed(key) {
+                            return Ok(());
+                        }
+                        eligible = true;
+                    }
+                    let row_words = &self.codes_u64[i * stride..(i + 1) * stride];
+                    let mut dot_v = 0.0_f64;
+                    for b in 0..total_bits {
+                        let p_off = b * plane_words;
+                        let plane = &row_words[p_off..p_off + plane_words];
+                        let weight = f64::from(1_u32 << (total_bits - 1 - b));
+                        dot_v += weight * tables_f64.sign_dot_u64(plane)?;
+                    }
+                    let distance =
+                        self.row_norm_sq[i] + q_norm_sq + self.row_neg_two_scale[i] * dot_v;
+                    if !distance.is_finite() {
+                        return Err(corrupt("invalid compact candidate score"));
+                    }
+                    if distance <= *cutoff {
+                        visit(
+                            i as u32,
+                            self.pages[i],
+                            self.sequences[i],
+                            key,
+                            distance.max(0.0),
+                            cutoff,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        if has_changed && !eligible {
+            eligible = self.any_unmasked_unchanged(mask, count, required_words, &mut is_changed);
         }
         Ok(eligible)
     }
@@ -5782,6 +6643,289 @@ mod tests {
                         assert!(matches!(err, Err(Error::Corrupt(_))));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_candidates_masked_scoring_matches_unmasked_and_preserves_eligible_across_encodings()
+    {
+        for encoding in [
+            Encoding::Int8,
+            Encoding::OneBit,
+            Encoding::RaBitQ,
+            Encoding::ExRaBitQ2,
+            Encoding::ExRaBitQ4,
+        ] {
+            for metric in [Metric::Euclidean, Metric::Cosine] {
+                if !encoding.supported(&IndexSchema {
+                    version: 1,
+                    dimension: 32,
+                    metric,
+                }) {
+                    continue;
+                }
+                let dim = 32usize;
+                let count = 70usize; // Crosses 64-bit word boundary with 6 tail bits.
+                let center: Vec<f64> = (0..dim).map(|d| (d as f64) * 0.01 + 0.5).collect();
+                let query: Vec<f32> = (0..dim).map(|d| ((d % 7) as f32) * 0.1 + 0.2).collect();
+                let docs: Vec<VersionedDocument> = (0..count)
+                    .map(|i| VersionedDocument {
+                        sequence: (i + 1) as u64,
+                        document: Document {
+                            key: format!("k-{i:04}"),
+                            vector: (0..dim)
+                                .map(|d| ((i + d) % 11) as f32 * 0.08 + 0.3)
+                                .collect(),
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    })
+                    .collect();
+                let payload = encode_with_metric(
+                    encoding,
+                    metric,
+                    &center,
+                    dim,
+                    docs.iter().enumerate().map(|(i, d)| ((i % 4) as u32, d)),
+                )
+                .unwrap();
+                let owned = decode_owned(&payload, encoding, dim).unwrap();
+                let borrowed = decode(&payload, encoding, dim).unwrap();
+
+                let mut scratch = ClusterScoringScratch::<4>::with_capacity(encoding, dim);
+                let c_rot = matches!(
+                    encoding,
+                    Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4
+                )
+                .then(|| rabitq::rotate(dim, &center).unwrap());
+                let q_coords = crate::coordinates(metric, &query);
+                let q_rot = matches!(
+                    encoding,
+                    Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4
+                )
+                .then(|| rabitq::rotate(dim, &q_coords).unwrap());
+
+                // Build a mask covering word 0 and word 1, WITH dirty bits >= count in word 1.
+                let mut mask = vec![0_u64; 2];
+                for i in [0usize, 3, 17, 63, 64, 69] {
+                    mask[i >> 6] |= 1_u64 << (i & 63);
+                }
+                mask[1] |= 1_u64 << 10; // out-of-range bit 74 >= 70 must be ignored safely
+
+                let is_masked_in = |idx: usize| matches!(idx, 0 | 3 | 17 | 63 | 64 | 69);
+
+                for has_changed in [false, true] {
+                    let changed_set =
+                        |key: &str| has_changed && (key == "k-0003" || key == "k-0069");
+
+                    let mut unmasked_rows = Vec::new();
+                    let mut unmasked_cutoff = f64::INFINITY;
+                    let mut scorer = scratch
+                        .prepare(
+                            encoding,
+                            dim,
+                            Some(&center),
+                            metric,
+                            &query,
+                            None,
+                            q_rot.as_deref(),
+                            c_rot.as_deref(),
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let unmasked_eligible = scorer
+                        .score_page_with_rows(
+                            &owned,
+                            &mut unmasked_cutoff,
+                            has_changed,
+                            changed_set,
+                            |row, ord, seq, key, dist, _| {
+                                if is_masked_in(row as usize) {
+                                    unmasked_rows.push((row, ord, seq, key.to_owned(), dist));
+                                }
+                            },
+                        )
+                        .unwrap();
+
+                    let mut masked_rows = Vec::new();
+                    let mut masked_cutoff = f64::INFINITY;
+                    let mut scorer_m = scratch
+                        .prepare(
+                            encoding,
+                            dim,
+                            Some(&center),
+                            metric,
+                            &query,
+                            None,
+                            q_rot.as_deref(),
+                            c_rot.as_deref(),
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let masked_eligible = scorer_m
+                        .score_page_with_rows_masked(
+                            &owned,
+                            &mut masked_cutoff,
+                            has_changed,
+                            changed_set,
+                            Some(&mask),
+                            |row, ord, seq, key, dist, _| {
+                                masked_rows.push((row, ord, seq, key.to_owned(), dist));
+                            },
+                        )
+                        .unwrap();
+
+                    assert_eq!(masked_eligible, unmasked_eligible);
+                    assert_eq!(masked_rows.len(), unmasked_rows.len());
+                    for (m, u) in masked_rows.iter().zip(&unmasked_rows) {
+                        assert_eq!((m.0, m.1, m.2, &m.3), (u.0, u.1, u.2, &u.3));
+                        let tol = if matches!(
+                            encoding,
+                            Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4
+                        ) {
+                            u.4.abs().max(1.0) * 1e-5
+                        } else {
+                            1e-11
+                        };
+                        assert!(
+                            (m.4 - u.4).abs() <= tol,
+                            "{encoding:?} {metric:?} has_changed={has_changed} row={}: masked={} unmasked={}",
+                            m.0,
+                            m.4,
+                            u.4
+                        );
+                    }
+                }
+
+                // Plaintext Page::score_with_metric_rows_masked parity
+                let mut unmasked_plain = Vec::new();
+                borrowed
+                    .score_with_metric_rows(&center, metric, &query, |row, ord, seq, key, dist| {
+                        if is_masked_in(row as usize) {
+                            unmasked_plain.push((row, ord, seq, key.to_owned(), dist));
+                        }
+                    })
+                    .unwrap();
+                let mut masked_plain = Vec::new();
+                borrowed
+                    .score_with_metric_rows_masked(
+                        &center,
+                        metric,
+                        &query,
+                        Some(&mask),
+                        |row, ord, seq, key, dist| {
+                            masked_plain.push((row, ord, seq, key.to_owned(), dist));
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(masked_plain.len(), unmasked_plain.len());
+                for (m, u) in masked_plain.iter().zip(&unmasked_plain) {
+                    assert_eq!((m.0, m.1, m.2, &m.3), (u.0, u.1, u.2, &u.3));
+                    let tol = if matches!(
+                        encoding,
+                        Encoding::RaBitQ | Encoding::ExRaBitQ2 | Encoding::ExRaBitQ4
+                    ) {
+                        u.4.abs().max(1.0) * 1e-5
+                    } else {
+                        1e-11
+                    };
+                    assert!(
+                        (m.4 - u.4).abs() <= tol,
+                        "plain {encoding:?} {metric:?} row={}: masked={} unmasked={}",
+                        m.0,
+                        m.4,
+                        u.4
+                    );
+                }
+
+                // Entirely masked-out populated page still returns eligible=true unless all rows are WAL-changed.
+                let empty_mask = vec![0_u64; 2];
+                let mut scorer_empty = scratch
+                    .prepare(
+                        encoding,
+                        dim,
+                        Some(&center),
+                        metric,
+                        &query,
+                        None,
+                        q_rot.as_deref(),
+                        c_rot.as_deref(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let mut c0 = f64::INFINITY;
+                let mut visited_any = false;
+                assert!(
+                    scorer_empty
+                        .score_page_with_rows_masked(
+                            &owned,
+                            &mut c0,
+                            false,
+                            |_| false,
+                            Some(&empty_mask),
+                            |_, _, _, _, _, _| visited_any = true,
+                        )
+                        .unwrap()
+                );
+                assert!(!visited_any);
+
+                // When masked-in rows are WAL-changed, unmasked non-changed row still makes eligible=true.
+                let only_row_0 = vec![1_u64, 0];
+                assert!(
+                    scorer_empty
+                        .score_page_with_rows_masked(
+                            &owned,
+                            &mut c0,
+                            true,
+                            |key| key == "k-0000",
+                            Some(&only_row_0),
+                            |_, _, _, _, _, _| visited_any = true,
+                        )
+                        .unwrap()
+                );
+                assert!(!visited_any);
+
+                // When ALL rows in the page are WAL-changed, eligible=false.
+                assert!(
+                    !scorer_empty
+                        .score_page_with_rows_masked(
+                            &owned,
+                            &mut c0,
+                            true,
+                            |_| true,
+                            Some(&only_row_0),
+                            |_, _, _, _, _, _| visited_any = true,
+                        )
+                        .unwrap()
+                );
+                assert!(!visited_any);
+
+                // Short mask fails closed with Error::Invalid (no panic).
+                assert!(matches!(
+                    scorer_empty.score_page_with_rows_masked(
+                        &owned,
+                        &mut c0,
+                        false,
+                        |_| false,
+                        Some(&[0_u64]),
+                        |_, _, _, _, _, _| {},
+                    ),
+                    Err(Error::Invalid(_))
+                ));
+                assert!(matches!(
+                    borrowed.score_with_metric_rows_masked(
+                        &center,
+                        metric,
+                        &query,
+                        Some(&[0_u64]),
+                        |_, _, _, _, _| {},
+                    ),
+                    Err(Error::Invalid(_))
+                ));
             }
         }
     }

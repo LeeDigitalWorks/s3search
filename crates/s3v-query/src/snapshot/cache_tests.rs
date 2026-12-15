@@ -6226,3 +6226,1201 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
         budget / 4
     );
 }
+
+#[test]
+fn derived_filter_mask_path_c_matches_canonical_json_across_all_operators_and_fallbacks() {
+    use serde_json::{Number, json};
+
+    let make_doc = |idx: usize, metadata: BTreeMap<String, serde_json::Value>| VersionedDocument {
+        sequence: idx as u64 + 1,
+        document: Document {
+            key: format!("doc-{idx:04}"),
+            vector: vec![1.0, 0.0],
+            metadata,
+            text: None,
+        },
+    };
+
+    let two_pow_53 = Number::from(9_007_199_254_740_992_u64);
+    let two_pow_53_plus_1 = Number::from(9_007_199_254_740_993_u64);
+    let neg_zero = Number::from_f64(-0.0).unwrap();
+
+    // 135 rows (> 2 x 64-bit words) exercising missing, null, bool, int/float, 2^53, i64/u64 extremes.
+    let docs: Vec<VersionedDocument> = (0..135)
+        .map(|i| {
+            let mut meta = BTreeMap::new();
+            match i % 9 {
+                0 => {} // missing all fields
+                1 => {
+                    meta.insert("tier".into(), json!("gold"));
+                    meta.insert("num".into(), json!(1));
+                    meta.insert("opt".into(), serde_json::Value::Null);
+                    meta.insert("flag".into(), json!(true));
+                }
+                2 => {
+                    meta.insert("tier".into(), json!("silver"));
+                    meta.insert(
+                        "num".into(),
+                        serde_json::Value::Number(Number::from_f64(1.0).unwrap()),
+                    );
+                    meta.insert("opt".into(), json!("present"));
+                    meta.insert("flag".into(), json!(false));
+                }
+                3 => {
+                    meta.insert("tier".into(), json!("gold"));
+                    meta.insert("num".into(), serde_json::Value::Number(two_pow_53.clone()));
+                }
+                4 => {
+                    meta.insert("tier".into(), json!("bronze"));
+                    meta.insert(
+                        "num".into(),
+                        serde_json::Value::Number(two_pow_53_plus_1.clone()),
+                    );
+                    meta.insert("opt".into(), json!(0));
+                }
+                5 => {
+                    meta.insert("num".into(), json!(i64::MAX));
+                    meta.insert("tier".into(), serde_json::Value::Null);
+                }
+                6 => {
+                    meta.insert("num".into(), json!(u64::MAX));
+                    meta.insert("tier".into(), json!("gold"));
+                }
+                7 => {
+                    meta.insert("num".into(), json!(i64::MIN));
+                    meta.insert("opt".into(), serde_json::Value::Number(neg_zero.clone()));
+                }
+                _ => {
+                    meta.insert("num".into(), json!(-1.5));
+                    meta.insert("tier".into(), json!("silver"));
+                }
+            }
+            meta.insert("unique_id".into(), json!(format!("u-{i:04}")));
+            if i == 70 {
+                meta.insert("nested".into(), json!([1, 2]));
+            }
+            make_doc(i, meta)
+        })
+        .collect();
+
+    let pool = super::read_cache::SharedSnapshotBytePool::new(4 * 1024 * 1024);
+    let derived_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut page = CachedRerankPage::from_validated_sorted_vec(docs.clone(), Metric::Cosine);
+    let base_charge = page.resident_bytes_estimate();
+    assert!(pool.try_reserve(super::read_cache::PoolEvictionTier::Rerank, base_charge));
+    page.attach_derived_pool(Arc::clone(&pool), Some(Arc::clone(&derived_counter)));
+
+    let filters = vec![
+        s3v_filter::Filter::Eq {
+            field: "opt".into(),
+            value: serde_json::Value::Null,
+        },
+        s3v_filter::Filter::Ne {
+            field: "opt".into(),
+            value: serde_json::Value::Null,
+        },
+        s3v_filter::Filter::Eq {
+            field: "tier".into(),
+            value: json!("gold"),
+        },
+        s3v_filter::Filter::Ne {
+            field: "tier".into(),
+            value: json!("gold"),
+        },
+        s3v_filter::Filter::Eq {
+            field: "num".into(),
+            value: json!(1),
+        },
+        s3v_filter::Filter::Eq {
+            field: "num".into(),
+            value: json!(1.0),
+        },
+        s3v_filter::Filter::NumericEq {
+            field: "num".into(),
+            value: Number::from_f64(1.0).unwrap(),
+        },
+        s3v_filter::Filter::NumericNe {
+            field: "num".into(),
+            value: Number::from(1),
+        },
+        s3v_filter::Filter::Gt {
+            field: "num".into(),
+            value: two_pow_53.clone(),
+        },
+        s3v_filter::Filter::Lte {
+            field: "num".into(),
+            value: Number::from(i64::MAX),
+        },
+        s3v_filter::Filter::In {
+            field: "num".into(),
+            values: vec![json!(1.0), json!(i64::MAX), serde_json::Value::Null],
+        },
+        s3v_filter::Filter::Nin {
+            field: "opt".into(),
+            values: vec![serde_json::Value::Null, json!(0)],
+        },
+        s3v_filter::Filter::Exists {
+            field: "opt".into(),
+            exists: true,
+        },
+        s3v_filter::Filter::Exists {
+            field: "opt".into(),
+            exists: false,
+        },
+        s3v_filter::Filter::Exists {
+            field: "absent_field".into(),
+            exists: false,
+        },
+        s3v_filter::Filter::And {
+            filters: vec![
+                s3v_filter::Filter::Or {
+                    filters: vec![
+                        s3v_filter::Filter::Eq {
+                            field: "tier".into(),
+                            value: json!("gold"),
+                        },
+                        s3v_filter::Filter::Lt {
+                            field: "num".into(),
+                            value: Number::from(0),
+                        },
+                    ],
+                },
+                s3v_filter::Filter::Ne {
+                    field: "opt".into(),
+                    value: serde_json::Value::Null,
+                },
+            ],
+        },
+    ];
+
+    let mut mask = Vec::new();
+    for pass in 0..2 {
+        for (f_idx, filter) in filters.iter().enumerate() {
+            assert!(
+                page.fill_filter_mask_with_derived(filter, &mut mask)
+                    .unwrap(),
+                "pass={pass} filter={f_idx} should be supported"
+            );
+            assert_eq!(mask.len(), docs.len().div_ceil(64));
+            for (row, doc) in docs.iter().enumerate() {
+                let got = ((mask[row >> 6] >> (row & 63)) & 1) != 0;
+                let expected = s3v_filter::matches(filter, &doc.document.metadata);
+                assert_eq!(
+                    got, expected,
+                    "pass={pass} filter={f_idx} row={row} mask mismatch"
+                );
+            }
+        }
+    }
+
+    // Subrange + unaligned dest_bit_offset parity
+    let mut range_mask = vec![0_u64; (135usize).div_ceil(64)];
+    let mut scratch = Vec::new();
+    let compound = filters.last().unwrap();
+    assert!(
+        page.fill_filter_mask_range_with_derived(
+            compound,
+            10..75,
+            5,
+            &mut range_mask,
+            &mut scratch
+        )
+        .unwrap()
+    );
+    for (row, doc) in docs.iter().enumerate().take(75).skip(10) {
+        let bit = 5 + (row - 10);
+        let got = ((range_mask[bit >> 6] >> (bit & 63)) & 1) != 0;
+        let expected = s3v_filter::matches(compound, &doc.document.metadata);
+        assert_eq!(got, expected, "range_mask mismatch at row={row}");
+    }
+
+    // All-missing metadata page (metadata_ends.is_empty()) works for any filter
+    let empty_docs: Vec<VersionedDocument> =
+        (0..70).map(|i| make_doc(i, BTreeMap::new())).collect();
+    let empty_page = CachedRerankPage::from_validated_sorted_vec(empty_docs, Metric::Cosine);
+    assert!(
+        empty_page
+            .fill_filter_mask_with_derived(
+                &s3v_filter::Filter::Ne {
+                    field: "tier".into(),
+                    value: json!("gold"),
+                },
+                &mut mask,
+            )
+            .unwrap()
+    );
+    assert_eq!(mask[0], !0_u64);
+    assert_eq!(mask[1] & 0b11_1111, 0b11_1111);
+
+    // Unsupported Array/Object and high-cardinality fallback cleanly to Ok(false)
+    assert!(
+        !page
+            .fill_filter_mask_with_derived(
+                &s3v_filter::Filter::Eq {
+                    field: "nested".into(),
+                    value: json!([1, 2]),
+                },
+                &mut mask,
+            )
+            .unwrap()
+    );
+    assert!(
+        !page
+            .fill_filter_mask_with_derived(
+                &s3v_filter::Filter::Eq {
+                    field: "unique_id".into(),
+                    value: json!("u-0010"),
+                },
+                &mut mask,
+            )
+            .unwrap()
+    );
+
+    // Pool accounting & reclamation on drop
+    let reserved = page.derived_reserved_bytes();
+    assert!(reserved > 0);
+    assert_eq!(
+        derived_counter.load(std::sync::atomic::Ordering::Acquire),
+        reserved
+    );
+    assert_eq!(pool.used_bytes(), base_charge + reserved);
+    drop(page);
+    pool.release(super::read_cache::PoolEvictionTier::Rerank, base_charge);
+    assert_eq!(
+        derived_counter.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert_eq!(pool.used_bytes(), 0);
+
+    // Corrupt JSON fails closed on fill_filter_mask_with_derived
+    let mut corrupt_page =
+        CachedRerankPage::from_validated_sorted_vec(docs[..4].to_vec(), Metric::Cosine);
+    corrupt_page.corrupt_metadata_json_for_test(b"{corrupt");
+    assert!(matches!(
+        corrupt_page.fill_filter_mask_with_derived(&filters[2], &mut mask),
+        Err(crate::QueryError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn compact_search_path_c_prescore_masks_match_path_a_and_b_across_encodings_and_wal() {
+    use s3v_index::{Encoding, centroid_blocks::Cluster, compact_candidates};
+    use s3v_proto::model::FORMAT_VERSION;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DummyStore;
+    #[async_trait::async_trait]
+    impl super::SnapshotRead for DummyStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            unreachable!()
+        }
+    }
+
+    struct PathCTestBatch {
+        payload: bytes::Bytes,
+        encoding: Encoding,
+        dimension: usize,
+        decoded: std::sync::OnceLock<s3v_index::compact_candidates::OwnedPage>,
+        decode_plaintext: bool,
+    }
+
+    impl ProtectedCandidateBatch for PathCTestBatch {
+        fn frames(
+            &self,
+            single_member: usize,
+        ) -> Result<Vec<(usize, super::ports::CandidateFrame<'_>)>> {
+            if !self.decode_plaintext {
+                let owned = self.decoded.get_or_init(|| {
+                    compact_candidates::decode_owned(&self.payload, self.encoding, self.dimension)
+                        .unwrap()
+                });
+                Ok(vec![(
+                    single_member,
+                    super::ports::CandidateFrame::from_decoded(owned),
+                )])
+            } else {
+                Ok(vec![(
+                    single_member,
+                    super::ports::CandidateFrame::from_plaintext(&self.payload, self.encoding),
+                )])
+            }
+        }
+    }
+
+    struct PathCTestView {
+        clusters: Vec<Cluster>,
+        batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        rerank_pages: HashMap<String, Vec<VersionedDocument>>,
+        rerank_reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for PathCTestView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            0
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            Some(&self.clusters)
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            self.clusters.first().and_then(|c| c.encoding)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            self.rerank_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.rerank_pages.get(&reference.key).cloned().unwrap())
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            self.rerank_reads.fetch_add(1, Ordering::SeqCst);
+            let docs = self.rerank_pages.get(&reference.key).cloned().unwrap();
+            let reservation = workspace
+                .select_records_with_payload(docs.len(), 32, true, false)
+                .unwrap();
+            let map: Records = docs
+                .into_iter()
+                .map(|d| (d.document.key.clone(), d))
+                .collect();
+            Ok(CompactPageRecords::new(map, reservation))
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            _: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            Ok(Arc::clone(&self.batches[&reference.key]))
+        }
+    }
+
+    let obj = |key: &str| ObjectRef {
+        key: key.to_owned(),
+        sha256: format!(
+            "{:064x}",
+            key.bytes()
+                .fold(1u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64))
+        ),
+        bytes: 256,
+    };
+
+    let dim = 32usize;
+    let id = IndexId {
+        tenant: "t-pathc".into(),
+        index: "i-pathc".into(),
+    };
+    let make_schema = |metric| IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: dim,
+        metric,
+    };
+    let manifest = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 1000,
+        object: obj("manifest"),
+    };
+
+    // 1. Cross-encoding parity (decoded & plaintext) + multi-page posting_row_offsets/columnar_rerank_meta
+    //    + WAL updates (non-matching->matching & matching->non-matching) + WAL tombstone.
+    for encoding in [
+        Encoding::Int8,
+        Encoding::OneBit,
+        Encoding::RaBitQ,
+        Encoding::ExRaBitQ2,
+        Encoding::ExRaBitQ4,
+    ] {
+        for decode_plaintext in [false, true] {
+            let metric = Metric::Euclidean;
+            let schema = make_schema(metric);
+            let ckpt_key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+            let center = vec![0.0_f64; dim];
+            let docs: Vec<VersionedDocument> = (0..24)
+                .map(|i| VersionedDocument {
+                    sequence: (i + 1) as u64,
+                    document: Document {
+                        key: format!("doc-{i:04}"),
+                        vector: vec![(i as f32 + 1.0) * 0.1; dim],
+                        metadata: BTreeMap::from([
+                            (
+                                "tier".into(),
+                                json!(if i % 4 == 0 { "gold" } else { "silver" }),
+                            ),
+                            ("rank".into(), json!(i as i64)),
+                            ("unique_id".into(), json!(format!("u-{i:04}"))),
+                            (
+                                "nested".into(),
+                                if i == 0 { json!([1, 2]) } else { json!(1) },
+                            ),
+                        ]),
+                        text: None,
+                    },
+                })
+                .collect();
+            // Split 24 docs into 2 posting pages (0..12, 12..24) and 2 rerank pages (0..10, 10..24)
+            // so posting page 0 overlaps BOTH rerank pages!
+            let p0 = compact_candidates::encode_with_metric(
+                encoding,
+                metric,
+                &center,
+                dim,
+                docs[..12]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (if i < 10 { 0u32 } else { 1u32 }, d)),
+            )
+            .unwrap();
+            let p1 = compact_candidates::encode_with_metric(
+                encoding,
+                metric,
+                &center,
+                dim,
+                docs[12..].iter().map(|d| (1u32, d)),
+            )
+            .unwrap();
+            let meta0 = s3v_format::ColumnarRerankPageMeta {
+                row_count: 10,
+                first_cluster_row: 0,
+                precision: s3v_format::VectorStoragePrecision::F32,
+                sequences_offset: 0,
+                vectors_offset: 0,
+                metadata_offsets_offset: 0,
+                metadata_blob_offset: 0,
+                metadata_blob_len: 0,
+                total_plaintext_bytes: 256,
+            };
+            let meta1 = s3v_format::ColumnarRerankPageMeta {
+                row_count: 14,
+                first_cluster_row: 10,
+                ..meta0.clone()
+            };
+            let cluster = Cluster {
+                center: center.clone(),
+                pages: vec![obj("cand-0"), obj("cand-1")],
+                encoding: Some(encoding),
+                rerank_pages: vec![obj("rerank-0"), obj("rerank-1")],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: vec![meta0, meta1],
+                posting_row_offsets: vec![0, 12],
+            };
+            let view = PathCTestView {
+                clusters: vec![cluster.clone()],
+                batches: HashMap::from([
+                    (
+                        "cand-0".into(),
+                        Arc::new(PathCTestBatch {
+                            payload: p0,
+                            encoding,
+                            dimension: dim,
+                            decoded: std::sync::OnceLock::new(),
+                            decode_plaintext,
+                        }) as Arc<dyn ProtectedCandidateBatch>,
+                    ),
+                    (
+                        "cand-1".into(),
+                        Arc::new(PathCTestBatch {
+                            payload: p1,
+                            encoding,
+                            dimension: dim,
+                            decoded: std::sync::OnceLock::new(),
+                            decode_plaintext,
+                        }) as Arc<dyn ProtectedCandidateBatch>,
+                    ),
+                ]),
+                rerank_pages: HashMap::from([
+                    ("rerank-0".into(), docs[..10].to_vec()),
+                    ("rerank-1".into(), docs[10..].to_vec()),
+                ]),
+                rerank_reads: AtomicUsize::new(0),
+            };
+            let mut cache = SnapshotCache::new(
+                16 * 1024 * 1024,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            cache.cache_packed_pages = true;
+            let workspace = SharedCompactWorkspaceBudget::with_capacity(
+                8 * 1024 * 1024,
+                Arc::new(UnitObserver),
+            )
+            .unwrap();
+            let cpu = Arc::new(Semaphore::new(2));
+            let query_vec = vec![0.0_f32; dim];
+            let filter = s3v_filter::Filter::And {
+                filters: vec![
+                    s3v_filter::Filter::Eq {
+                        field: "tier".into(),
+                        value: json!("gold"),
+                    },
+                    s3v_filter::Filter::Gte {
+                        field: "rank".into(),
+                        value: serde_json::Number::from(8),
+                    },
+                ],
+            };
+            let request = crate::CentroidQuery {
+                vector: &query_vec,
+                top_k: 4,
+                probes: 1,
+                filter: Some(&filter),
+            };
+
+            // WAL overlay:
+            // - doc-0001 (silver in checkpoint) -> updated to gold, rank=9 (must appear!)
+            // - doc-0008 (gold, rank=8 in checkpoint) -> updated to silver (must disappear!)
+            // - doc-0012 (gold, rank=12 in checkpoint) -> deleted tombstone (must disappear!)
+            let mut overlay_records = Records::new();
+            overlay_records.insert(
+                "doc-0001".into(),
+                VersionedDocument {
+                    sequence: 901,
+                    document: Document {
+                        key: "doc-0001".into(),
+                        vector: vec![0.01; dim],
+                        metadata: BTreeMap::from([
+                            ("tier".into(), json!("gold")),
+                            ("rank".into(), json!(9)),
+                        ]),
+                        text: None,
+                    },
+                },
+            );
+            overlay_records.insert(
+                "doc-0008".into(),
+                VersionedDocument {
+                    sequence: 902,
+                    document: Document {
+                        key: "doc-0008".into(),
+                        vector: vec![0.02; dim],
+                        metadata: BTreeMap::from([
+                            ("tier".into(), json!("silver")),
+                            ("rank".into(), json!(8)),
+                        ]),
+                        text: None,
+                    },
+                },
+            );
+            let changed = BTreeSet::from(["doc-0001", "doc-0008", "doc-0012"]);
+            let clusters = [&cluster];
+
+            // Cold run (rerank pages not cached): Path C must do 0 extra rerank GETs beyond normal rerank.
+            let (hits_cold, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                SnapshotCache::with_prescore_filter_masks(true, async {
+                    super::compact_search::search_compact_pages(
+                        &DummyStore,
+                        &cache,
+                        cpu.clone(),
+                        &workspace,
+                        &ckpt_key,
+                        &view,
+                        encoding,
+                        &clusters,
+                        request,
+                        Some(24),
+                        overlay_records.clone(),
+                        &changed,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            let reads_after_cold = view.rerank_reads.load(Ordering::SeqCst);
+            assert!(reads_after_cold <= 2);
+
+            // Warm runs on resident CachedRerankPages: Path A vs Path B vs Path C exact parity.
+            let (hits_a, _) = SnapshotCache::with_derived_filter_columns(false, async {
+                SnapshotCache::with_prescore_filter_masks(false, async {
+                    super::compact_search::search_compact_pages(
+                        &DummyStore,
+                        &cache,
+                        cpu.clone(),
+                        &workspace,
+                        &ckpt_key,
+                        &view,
+                        encoding,
+                        &clusters,
+                        request,
+                        Some(24),
+                        overlay_records.clone(),
+                        &changed,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            let (hits_b, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                SnapshotCache::with_prescore_filter_masks(false, async {
+                    super::compact_search::search_compact_pages(
+                        &DummyStore,
+                        &cache,
+                        cpu.clone(),
+                        &workspace,
+                        &ckpt_key,
+                        &view,
+                        encoding,
+                        &clusters,
+                        request,
+                        Some(24),
+                        overlay_records.clone(),
+                        &changed,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            let (hits_c, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                SnapshotCache::with_prescore_filter_masks(true, async {
+                    super::compact_search::search_compact_pages(
+                        &DummyStore,
+                        &cache,
+                        cpu.clone(),
+                        &workspace,
+                        &ckpt_key,
+                        &view,
+                        encoding,
+                        &clusters,
+                        request,
+                        Some(24),
+                        overlay_records.clone(),
+                        &changed,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(view.rerank_reads.load(Ordering::SeqCst), reads_after_cold);
+            assert_eq!(hits_c, hits_cold);
+            assert_eq!(hits_a, hits_b);
+            assert_eq!(hits_b, hits_c);
+            let got_keys: Vec<&str> = hits_c.iter().map(|h| h.key.as_str()).collect();
+            assert_eq!(got_keys, vec!["doc-0001", "doc-0016", "doc-0020"]);
+
+            // Unsupported column fallback (high-cardinality string & nested Array in metadata)
+            // falls back cleanly on warm Path C with exact parity.
+            for (unsup_filter, expected_keys) in [
+                (
+                    s3v_filter::Filter::Eq {
+                        field: "unique_id".into(),
+                        value: json!("u-0016"),
+                    },
+                    vec!["doc-0016"],
+                ),
+                (
+                    s3v_filter::Filter::And {
+                        filters: vec![
+                            s3v_filter::Filter::Eq {
+                                field: "tier".into(),
+                                value: json!("gold"),
+                            },
+                            s3v_filter::Filter::Eq {
+                                field: "nested".into(),
+                                value: json!(1),
+                            },
+                        ],
+                    },
+                    vec!["doc-0004", "doc-0016", "doc-0020"],
+                ),
+            ] {
+                let req_unsup = crate::CentroidQuery {
+                    vector: &query_vec,
+                    top_k: 4,
+                    probes: 1,
+                    filter: Some(&unsup_filter),
+                };
+                let (unsup_hits_b, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                    SnapshotCache::with_prescore_filter_masks(false, async {
+                        super::compact_search::search_compact_pages(
+                            &DummyStore,
+                            &cache,
+                            cpu.clone(),
+                            &workspace,
+                            &ckpt_key,
+                            &view,
+                            encoding,
+                            &clusters,
+                            req_unsup,
+                            Some(24),
+                            overlay_records.clone(),
+                            &changed,
+                        )
+                        .await
+                    })
+                    .await
+                })
+                .await
+                .unwrap();
+                let (unsup_hits_c, _) = SnapshotCache::with_derived_filter_columns(true, async {
+                    SnapshotCache::with_prescore_filter_masks(true, async {
+                        super::compact_search::search_compact_pages(
+                            &DummyStore,
+                            &cache,
+                            cpu.clone(),
+                            &workspace,
+                            &ckpt_key,
+                            &view,
+                            encoding,
+                            &clusters,
+                            req_unsup,
+                            Some(24),
+                            overlay_records.clone(),
+                            &changed,
+                        )
+                        .await
+                    })
+                    .await
+                })
+                .await
+                .unwrap();
+                assert_eq!(unsup_hits_c, unsup_hits_b);
+                let got_unsup: Vec<&str> = unsup_hits_c.iter().map(|h| h.key.as_str()).collect();
+                assert_eq!(got_unsup, expected_keys);
+            }
+        }
+    }
+
+    // 2. Uncached zero-extra-GET fallback: when rerank page is NOT resident in RAM and no candidates
+    //    survive (or rerank cache is empty), Path C never triggers a remote rerank GET for masking.
+    //    Plus Probe-Budget Invariance & Corrupt Metadata fail-closed parity.
+    {
+        let encoding = Encoding::Int8;
+        let metric = Metric::Euclidean;
+        let schema = make_schema(metric);
+        let ckpt_key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+        let center0 = vec![0.0_f64; dim];
+        let center1 = vec![1.0_f64; dim];
+        let center2 = vec![5.0_f64; dim];
+
+        // Cluster 0: 4 rows, NONE match filter (all "silver")
+        let docs0: Vec<VersionedDocument> = (0..4)
+            .map(|i| VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: Document {
+                    key: format!("c0-{i:02}"),
+                    vector: vec![0.1; dim],
+                    metadata: BTreeMap::from([("tier".into(), json!("silver"))]),
+                    text: None,
+                },
+            })
+            .collect();
+        // Cluster 1: 4 rows, ALL match filter ("gold")
+        let docs1: Vec<VersionedDocument> = (0..4)
+            .map(|i| VersionedDocument {
+                sequence: (i + 10) as u64,
+                document: Document {
+                    key: format!("c1-{i:02}"),
+                    vector: vec![1.0 + i as f32 * 0.01; dim],
+                    metadata: BTreeMap::from([("tier".into(), json!("gold"))]),
+                    text: None,
+                },
+            })
+            .collect();
+        // Cluster 2: 4 rows, ALL match filter ("gold"), closer to 0 if visited, but beyond probes=2!
+        let docs2: Vec<VersionedDocument> = (0..4)
+            .map(|i| VersionedDocument {
+                sequence: (i + 20) as u64,
+                document: Document {
+                    key: format!("c2-{i:02}"),
+                    vector: vec![0.05; dim],
+                    metadata: BTreeMap::from([("tier".into(), json!("gold"))]),
+                    text: None,
+                },
+            })
+            .collect();
+
+        let make_cluster = |name: &str, c: &[f64], _docs: &[VersionedDocument]| Cluster {
+            center: c.to_vec(),
+            pages: vec![obj(&format!("cand-{name}"))],
+            encoding: Some(encoding),
+            rerank_pages: vec![obj(&format!("rerank-{name}"))],
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+        };
+        let c0 = make_cluster("0", &center0, &docs0);
+        let c1 = make_cluster("1", &center1, &docs1);
+        let c2 = make_cluster("2", &center2, &docs2);
+        let encode_batch = |c: &[f64], docs: &[VersionedDocument]| {
+            let payload = compact_candidates::encode_with_metric(
+                encoding,
+                metric,
+                c,
+                dim,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            Arc::new(PathCTestBatch {
+                payload,
+                encoding,
+                dimension: dim,
+                decoded: std::sync::OnceLock::new(),
+                decode_plaintext: false,
+            }) as Arc<dyn ProtectedCandidateBatch>
+        };
+        let view = PathCTestView {
+            clusters: vec![c0.clone(), c1.clone(), c2.clone()],
+            batches: HashMap::from([
+                ("cand-0".into(), encode_batch(&center0, &docs0)),
+                ("cand-1".into(), encode_batch(&center1, &docs1)),
+                ("cand-2".into(), encode_batch(&center2, &docs2)),
+            ]),
+            rerank_pages: HashMap::from([
+                ("rerank-0".into(), docs0.clone()),
+                ("rerank-1".into(), docs1.clone()),
+                ("rerank-2".into(), docs2.clone()),
+            ]),
+            rerank_reads: AtomicUsize::new(0),
+        };
+        let mut cache = SnapshotCache::new(
+            16 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.cache_packed_pages = true;
+        // Pre-populate ONLY rerank-0 and rerank-1 in RAM; leave rerank-2 uncached!
+        for (rref, rdocs) in [
+            (&c0.rerank_pages[0], docs0.clone()),
+            (&c1.rerank_pages[0], docs1.clone()),
+        ] {
+            let mut rpage = CachedRerankPage::from_validated_sorted_vec(rdocs, metric);
+            let charge = rpage.resident_bytes_estimate();
+            rpage.attach_derived_pool(
+                Arc::clone(&cache.byte_pool),
+                Some(Arc::clone(&cache.derived_filter_bytes)),
+            );
+            cache.compact_rerank_pages.remember(
+                CheckpointPageKey {
+                    checkpoint: ckpt_key.clone(),
+                    object: rref.clone(),
+                },
+                rpage,
+                charge,
+            );
+        }
+
+        let workspace =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let query_vec = vec![0.0_f32; dim];
+        let filter = s3v_filter::Filter::Eq {
+            field: "tier".into(),
+            value: json!("gold"),
+        };
+        let request = crate::CentroidQuery {
+            vector: &query_vec,
+            top_k: 2,
+            probes: 2,
+            filter: Some(&filter),
+        };
+        let clusters = [&c0, &c1, &c2];
+        let empty_changed = BTreeSet::new();
+
+        // With probes=2 and top_k=2, c0 (all masked out, populated) + c1 (4 matches) consume
+        // both probes, so c2 is NEVER visited and rerank_reads remains 0!
+        let (hits_b, _) = SnapshotCache::with_derived_filter_columns(true, async {
+            SnapshotCache::with_prescore_filter_masks(false, async {
+                super::compact_search::search_compact_pages(
+                    &DummyStore,
+                    &cache,
+                    cpu.clone(),
+                    &workspace,
+                    &ckpt_key,
+                    &view,
+                    encoding,
+                    &clusters,
+                    request,
+                    Some(8),
+                    Records::new(),
+                    &empty_changed,
+                )
+                .await
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        let (hits_c, _) = SnapshotCache::with_derived_filter_columns(true, async {
+            SnapshotCache::with_prescore_filter_masks(true, async {
+                super::compact_search::search_compact_pages(
+                    &DummyStore,
+                    &cache,
+                    cpu.clone(),
+                    &workspace,
+                    &ckpt_key,
+                    &view,
+                    encoding,
+                    &clusters,
+                    request,
+                    Some(8),
+                    Records::new(),
+                    &empty_changed,
+                )
+                .await
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits_b, hits_c);
+        assert_eq!(hits_c.len(), 2);
+        assert!(hits_c.iter().all(|h| h.key.starts_with("c1-")));
+        assert_eq!(view.rerank_reads.load(Ordering::SeqCst), 0);
+
+        // When ALL rows of c0 are WAL-tombstoned (actually unpopulated), Path C expands to c2,
+        // and because rerank-2 is uncached, Path C falls back without crashing (reads rerank-2 once).
+        let all_c0_tombstoned = BTreeSet::from(["c0-00", "c0-01", "c0-02", "c0-03"]);
+        let (hits_tomb_c, _) = SnapshotCache::with_derived_filter_columns(true, async {
+            SnapshotCache::with_prescore_filter_masks(true, async {
+                super::compact_search::search_compact_pages(
+                    &DummyStore,
+                    &cache,
+                    cpu.clone(),
+                    &workspace,
+                    &ckpt_key,
+                    &view,
+                    encoding,
+                    &clusters,
+                    request,
+                    Some(8),
+                    Records::new(),
+                    &all_c0_tombstoned,
+                )
+                .await
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        assert!(hits_tomb_c.iter().all(|h| h.key.starts_with("c2-")));
+        assert_eq!(view.rerank_reads.load(Ordering::SeqCst), 1);
+
+        // Corrupt metadata JSON on resident CachedRerankPage fails closed on Path C.
+        let mut corrupt_page = CachedRerankPage::from_validated_sorted_vec(docs0, metric);
+        corrupt_page.corrupt_metadata_json_for_test(b"{corrupt");
+        let corrupt_ref = obj("rerank-corrupt");
+        let mut corrupt_c0 = c0.clone();
+        corrupt_c0.rerank_pages = vec![corrupt_ref.clone()];
+        let corrupt_charge = corrupt_page.resident_bytes_estimate();
+        cache.compact_rerank_pages.remember(
+            CheckpointPageKey {
+                checkpoint: ckpt_key.clone(),
+                object: corrupt_ref,
+            },
+            corrupt_page,
+            corrupt_charge,
+        );
+        let err = SnapshotCache::with_derived_filter_columns(true, async {
+            SnapshotCache::with_prescore_filter_masks(true, async {
+                super::compact_search::search_compact_pages(
+                    &DummyStore,
+                    &cache,
+                    cpu.clone(),
+                    &workspace,
+                    &ckpt_key,
+                    &view,
+                    encoding,
+                    &[&corrupt_c0],
+                    request,
+                    Some(8),
+                    Records::new(),
+                    &empty_changed,
+                )
+                .await
+            })
+            .await
+        })
+        .await;
+        assert!(matches!(err, Err(crate::QueryError::Corrupt(_))));
+    }
+}
+
+#[test]
+#[ignore = "Wave 33 Path A vs Path B vs Path C pre-scoring mask selectivity benchmark"]
+fn derived_filter_path_a_b_c_selectivity_benchmark() {
+    use serde_json::json;
+
+    let pages_count = 16usize;
+    let rows_per_page = 512usize;
+    let total_rows = pages_count * rows_per_page;
+    let dim = 128usize;
+
+    let make_pages = |clustered: bool| -> Vec<Vec<VersionedDocument>> {
+        (0..pages_count)
+            .map(|p| {
+                (0..rows_per_page)
+                    .map(|r| {
+                        let global = p * rows_per_page + r;
+                        // Assign buckets for exact 10%, 1%, 0.1%, 0.01% (1 row), 0% selectivity
+                        let bucket = if clustered {
+                            // Clustered: matching rows sit in early pages
+                            global
+                        } else {
+                            // Scattered: strided across all pages
+                            (global * 997) % total_rows
+                        };
+                        let mut meta = BTreeMap::new();
+                        meta.insert("sel_10".into(), json!(bucket < total_rows / 10));
+                        meta.insert("sel_1".into(), json!(bucket < total_rows / 100));
+                        meta.insert("sel_0_1".into(), json!(bucket < (total_rows / 1000).max(1)));
+                        meta.insert("sel_0_01".into(), json!(bucket == 0));
+                        meta.insert("sel_0".into(), json!(false));
+                        VersionedDocument {
+                            sequence: (global + 1) as u64,
+                            document: Document {
+                                key: format!("bench-{global:06}"),
+                                vector: (0..dim)
+                                    .map(|d| (((global + d) % 37) as f32) * 0.03 + 0.1)
+                                    .collect(),
+                                metadata: meta,
+                                text: None,
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let query: Vec<f32> = (0..dim).map(|d| ((d % 13) as f32) * 0.05 + 0.1).collect();
+    let cases: [(&str, Option<s3v_filter::Filter>); 6] = [
+        ("unfiltered", None),
+        (
+            "10%",
+            Some(s3v_filter::Filter::Eq {
+                field: "sel_10".into(),
+                value: json!(true),
+            }),
+        ),
+        (
+            "1%",
+            Some(s3v_filter::Filter::Eq {
+                field: "sel_1".into(),
+                value: json!(true),
+            }),
+        ),
+        (
+            "0.1%",
+            Some(s3v_filter::Filter::Eq {
+                field: "sel_0_1".into(),
+                value: json!(true),
+            }),
+        ),
+        (
+            "0.01%",
+            Some(s3v_filter::Filter::Eq {
+                field: "sel_0_01".into(),
+                value: json!(true),
+            }),
+        ),
+        (
+            "0%",
+            Some(s3v_filter::Filter::Eq {
+                field: "sel_0".into(),
+                value: json!(true),
+            }),
+        ),
+    ];
+
+    println!(
+        "\n=== Wave 33 Path A vs Path B vs Path C Compact Benchmark ({pages_count} pages x {rows_per_page} rows, dim={dim}) ==="
+    );
+    println!(
+        "{:<10} | {:<10} | {:>7} | {:>7} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7}",
+        "Layout",
+        "Select",
+        "RowsA/B",
+        "RowsC",
+        "PathA us",
+        "PathB us",
+        "PathC us",
+        "C vs A",
+        "C vs B"
+    );
+    for (layout, clustered) in [("clustered", true), ("scattered", false)] {
+        let pages = make_pages(clustered);
+        for (label, filter) in &cases {
+            if *label == "unfiltered" && !clustered {
+                continue;
+            }
+            let report = SnapshotCache::benchmark_compact_prescore_path_abc(
+                &pages,
+                s3v_index::Encoding::RaBitQ,
+                Metric::Cosine,
+                &query,
+                filter.as_ref(),
+                10,
+                128,
+                30,
+                64 * 1024 * 1024,
+            )
+            .unwrap();
+            println!(
+                "{:<10} | {:<10} | {:>7} | {:>7} | {:>8.1} | {:>8.1} | {:>8.1} | {:>6.2}x | {:>6.2}x",
+                layout,
+                label,
+                report["approx_rows_scored_a"].as_u64().unwrap(),
+                report["approx_rows_scored_c"].as_u64().unwrap(),
+                report["warm_us_a"].as_f64().unwrap(),
+                report["warm_us_b"].as_f64().unwrap(),
+                report["warm_us_c"].as_f64().unwrap(),
+                report["speedup_c_vs_a"].as_f64().unwrap(),
+                report["speedup_c_vs_b"].as_f64().unwrap(),
+            );
+        }
+    }
+}
