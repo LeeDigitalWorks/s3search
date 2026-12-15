@@ -8803,19 +8803,47 @@ fn read_cache_borrowed_peek_methods_preserve_clock_and_eviction_order() {
     let other_stripe = stripe_of(&other_stripe_key);
 
     // Budget = 200 (fits two 100-byte entries) across 64 stripes.
-    let cache = ReadCache::<CheckpointPageKey, usize>::with_capacity(200, 64);
+    let cache = std::sync::Arc::new(ReadCache::<CheckpointPageKey, usize>::with_capacity(
+        200, 64,
+    ));
 
     // Empty-stripe lock-free fast path: holding an exclusive write lock on an empty stripe
-    // must not block `peek_exists_ref`, `peek_with_ref`, or `peek_ref`.
+    // must not block `peek_exists_ref`, `peek_with_ref`, or `peek_ref`. Run the peek calls
+    // on a worker thread with a bounded channel timeout and drop the write guard before
+    // joining so a regression fails fast instead of deadlocking.
     {
         assert!(cache.stripes[other_stripe].is_empty_hint());
-        let _write_guard = cache.stripes[other_stripe]
+        let write_guard = cache.stripes[other_stripe]
             .try_write()
             .expect("empty stripe write lock");
-        let empty_ref = as_parts_ref(&other_stripe_key);
-        assert!(!cache.peek_exists_ref(&empty_ref));
-        assert!(cache.peek_with_ref(&empty_ref, |v| *v).is_none());
-        assert!(cache.peek_ref(&empty_ref).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cache = std::sync::Arc::clone(&cache);
+        let worker_key = other_stripe_key.clone();
+        let handle = std::thread::spawn(move || {
+            let empty_ref = CheckpointPagePartsRef {
+                checkpoint: CheckpointKeyRef {
+                    index: &worker_key.checkpoint.index,
+                    schema: &worker_key.checkpoint.schema,
+                    manifest: &worker_key.checkpoint.manifest,
+                },
+                object: &worker_key.object,
+            };
+            let res = (
+                worker_cache.peek_exists_ref(&empty_ref),
+                worker_cache.peek_with_ref(&empty_ref, |v| *v),
+                worker_cache.peek_ref(&empty_ref).map(|v| *v),
+            );
+            let _ = tx.send(res);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(write_guard);
+        handle.join().expect("empty-stripe peek worker join");
+        assert_eq!(
+            result.expect(
+                "empty-stripe borrowed peeks must not block while stripe write lock is held"
+            ),
+            (false, None, None)
+        );
     }
 
     cache.remember(k0.clone(), 100, 100);
