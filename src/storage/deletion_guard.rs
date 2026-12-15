@@ -32,6 +32,10 @@ impl BlobStore for DeleteGuard {
         self.inner.get_plaintext_ranges(reference, ranges).await
     }
 
+    fn max_concurrent_range_batches(&self) -> usize {
+        self.inner.max_concurrent_range_batches()
+    }
+
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
         self.inner.prepare_put(key, payload).await
     }

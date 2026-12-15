@@ -8,7 +8,7 @@ mod error;
 pub mod provider_timing;
 mod storage;
 
-pub use cipher::{CipherIdentity, ObjectCipher};
+pub use cipher::{CipherIdentity, ObjectCipher, RangeDecryptError};
 pub use conditional::{
     ConditionalAdmissionRejection, ConditionalOperation, ConditionalOperationBudget,
     ConditionalOperationObserver, ConditionalState, Versioned,

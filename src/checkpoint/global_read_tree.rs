@@ -424,7 +424,7 @@ fn encode_shard_reps_f32(
     let mut encoded = Vec::new();
     for reps in shard_reps {
         let cap = per_shard_cache_cap.min(remaining);
-        let selected = bounded_evenly(reps.clone(), cap);
+        let selected = select_evenly_spaced(reps, cap);
         remaining = remaining.saturating_sub(selected.len());
         counts.push(
             u32::try_from(selected.len())
@@ -656,16 +656,131 @@ fn narrow_f64_centers(centers: &[Vec<f64>]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn bounded_evenly(mut items: Vec<Vec<f32>>, limit: usize) -> Vec<Vec<f32>> {
-    if items.len() <= limit || limit == 0 {
-        return items;
+/// Deterministically selects up to `limit` evenly spaced indices from `0..len`
+/// without directional prefix bias.
+///
+/// - Returns `Vec::new()` when `limit == 0 || len == 0`.
+/// - Returns `0..len` when `len <= limit`.
+/// - Returns `[len / 2]` when `limit == 1 && len > 1`.
+/// - When `limit >= 2 && len > limit`, returns strictly increasing indices
+///   spanning `[0, len - 1]` with exact outer mirror symmetry
+///   (`out[i] + out[limit - 1 - i] == len - 1`) and deterministic
+///   lower-midpoint center (`(len - 1) / 2`) when `limit` is odd.
+fn select_evenly_spaced_indices(len: usize, limit: usize) -> Vec<usize> {
+    if limit == 0 || len == 0 {
+        return Vec::new();
     }
-    let step = (items.len() / limit).max(1);
-    let mut out = Vec::with_capacity(limit);
-    for (idx, item) in items.drain(..).enumerate() {
-        if idx % step == 0 && out.len() < limit {
-            out.push(item);
+    if len <= limit {
+        return (0..len).collect();
+    }
+    if limit == 1 {
+        return vec![len / 2];
+    }
+    let span = (len - 1) as u128;
+    let denom = (limit - 1) as u128;
+    let half = limit / 2;
+    let mut indices = vec![0usize; limit];
+    for i in 0..half {
+        let left = ((i as u128 * span + denom / 2) / denom) as usize;
+        indices[i] = left;
+        indices[limit - 1 - i] = (len - 1) - left;
+    }
+    if limit % 2 == 1 {
+        indices[half] = (len - 1) / 2;
+    }
+    indices
+}
+
+fn select_evenly_spaced(items: &[Vec<f32>], limit: usize) -> Vec<Vec<f32>> {
+    select_evenly_spaced_indices(items.len(), limit)
+        .into_iter()
+        .map(|idx| items[idx].clone())
+        .collect()
+}
+
+fn select_record_page_ordinals(page_count: usize, limit: usize) -> Vec<usize> {
+    select_evenly_spaced_indices(page_count, limit)
+}
+
+/// Samples up to `limit` training representatives across shards without dropping tail shards.
+///
+/// - Skips empty shards and returns `Vec::new()` when `limit == 0` or all shards are empty.
+/// - Canonicalizes by `shard_idx` so output is invariant across reversed/rotated shard lists.
+/// - When `nonempty_shards <= limit`, allocates an equal water-filled quota per shard (clamped by
+///   shard size, redistributing leftover capacity fairly without prefix bias) and picks evenly
+///   spaced representatives across each shard's full range.
+/// - When `nonempty_shards > limit`, evenly samples `limit` nonempty shards across the full range.
+fn sample_global_training_representatives(
+    shard_reps: &[(usize, Vec<Vec<f32>>)],
+    limit: usize,
+) -> Vec<Vec<f32>> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut nonempty: Vec<(usize, &[Vec<f32>])> = shard_reps
+        .iter()
+        .filter(|(_, reps)| !reps.is_empty())
+        .map(|(shard_idx, reps)| (*shard_idx, reps.as_slice()))
+        .collect();
+    if nonempty.is_empty() {
+        return Vec::new();
+    }
+    nonempty.sort_by_key(|(shard_idx, _)| *shard_idx);
+
+    let total_reps: usize = nonempty.iter().map(|(_, reps)| reps.len()).sum();
+    if total_reps <= limit {
+        let mut out = Vec::with_capacity(total_reps);
+        for (_, reps) in nonempty {
+            out.extend(reps.iter().cloned());
         }
+        return out;
+    }
+
+    let m = nonempty.len();
+    if m > limit {
+        return select_evenly_spaced_indices(m, limit)
+            .into_iter()
+            .map(|shard_pos| {
+                let reps = nonempty[shard_pos].1;
+                reps[reps.len() / 2].clone()
+            })
+            .collect();
+    }
+
+    let mut by_len: Vec<usize> = (0..m).collect();
+    by_len.sort_by_key(|&i| (nonempty[i].1.len(), i));
+
+    let mut takes = vec![0usize; m];
+    let mut remaining_budget = limit;
+    let mut cutoff = m;
+    for (k, &idx) in by_len.iter().enumerate() {
+        let rem_shards = m - k;
+        let share = remaining_budget / rem_shards;
+        if nonempty[idx].1.len() <= share {
+            takes[idx] = nonempty[idx].1.len();
+            remaining_budget -= takes[idx];
+        } else {
+            cutoff = k;
+            break;
+        }
+    }
+
+    if cutoff < m {
+        let eligible: Vec<usize> = (0..m).filter(|&i| takes[i] == 0).collect();
+        let rem_shards = eligible.len();
+        let share = remaining_budget / rem_shards;
+        let rem = remaining_budget % rem_shards;
+        for &idx in &eligible {
+            takes[idx] = share;
+        }
+        for pos in select_evenly_spaced_indices(rem_shards, rem) {
+            takes[eligible[pos]] += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(limit);
+    for ((_, reps), &take) in nonempty.iter().zip(&takes) {
+        out.extend(select_evenly_spaced(reps, take));
     }
     out
 }
@@ -699,9 +814,8 @@ async fn sample_shard_representatives_from_snapshot(
         }
         if !checkpoint.records_pages.is_empty() {
             let page_count = checkpoint.records_pages.len();
-            let stride = (page_count / MAX_SAMPLES_PER_SHARD).max(1);
             let mut vectors = Vec::new();
-            for ordinal in (0..page_count).step_by(stride).take(MAX_SAMPLES_PER_SHARD) {
+            for ordinal in select_record_page_ordinals(page_count, MAX_SAMPLES_PER_SHARD) {
                 let (records, _) = read_record_pages(
                     blobs,
                     shard_id,
@@ -716,7 +830,7 @@ async fn sample_shard_representatives_from_snapshot(
                 }
             }
             if !vectors.is_empty() {
-                return Ok(bounded_evenly(vectors, MAX_SAMPLES_PER_SHARD));
+                return Ok(select_evenly_spaced(&vectors, MAX_SAMPLES_PER_SHARD));
             }
         }
     }
@@ -751,10 +865,8 @@ async fn sample_shard_representatives_from_snapshot(
             }
         }
     }
-    Ok(bounded_evenly(
-        live.into_values().collect(),
-        MAX_SAMPLES_PER_SHARD,
-    ))
+    let live_vecs: Vec<Vec<f32>> = live.into_values().collect();
+    Ok(select_evenly_spaced(&live_vecs, MAX_SAMPLES_PER_SHARD))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1323,21 +1435,14 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
         return Err(Error::GenerationConflict);
     }
 
-    let mut shard_reps: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(shard_ids.len());
-    let mut all_samples = Vec::new();
-    for (idx, reps) in per_shard_reps.into_iter().enumerate() {
-        for vec in &reps {
-            all_samples.push(vec.clone());
-        }
-        shard_reps.push((idx, reps));
-    }
-    if all_samples.is_empty() {
+    let shard_reps: Vec<(usize, Vec<Vec<f32>>)> = per_shard_reps.into_iter().enumerate().collect();
+    let train_samples =
+        sample_global_training_representatives(&shard_reps, MAX_GLOBAL_TRAIN_SAMPLES);
+    if train_samples.is_empty() {
         return Err(Error::Invalid(
             "global read tree requires at least one live vector or centroid".into(),
         ));
     }
-
-    let train_samples = bounded_evenly(all_samples, MAX_GLOBAL_TRAIN_SAMPLES);
     let eff_l0 = l0_clusters
         .clamp(1, MAX_GLOBAL_READ_TREE_L0_CLUSTERS)
         .min(train_samples.len());
@@ -4652,5 +4757,305 @@ mod tests {
                 "{shard_count:<8} | {bitset_kind:<8} | {ns_100:>12.1} | {ns_10:>12.1} | {ns_1:>12.1} | {ns_0:>12.1}"
             );
         }
+    }
+
+    #[test]
+    fn select_evenly_spaced_indices_is_symmetric_and_spans_full_range() {
+        assert!(select_evenly_spaced_indices(0, 10).is_empty());
+        assert!(select_evenly_spaced_indices(10, 0).is_empty());
+        assert_eq!(select_evenly_spaced_indices(5, 8), vec![0, 1, 2, 3, 4]);
+        assert_eq!(select_evenly_spaced_indices(5, 5), vec![0, 1, 2, 3, 4]);
+        assert_eq!(select_evenly_spaced_indices(7, 1), vec![3]);
+        assert_eq!(select_evenly_spaced_indices(8, 1), vec![4]);
+
+        let indices = select_evenly_spaced_indices(64, 32);
+        assert_eq!(indices.len(), 32);
+        assert_eq!(indices.first().copied(), Some(0));
+        assert_eq!(indices.last().copied(), Some(63));
+        assert!(indices.windows(2).all(|w| w[0] < w[1]));
+        for j in 0..16 {
+            assert_eq!(indices[j] + indices[31 - j], 63);
+        }
+        let sum: usize = indices.iter().sum();
+        assert_eq!(sum, 32 * 63 / 2); // 1008 -> mean 31.5, zero directional bias.
+
+        let ordinals = select_record_page_ordinals(127, MAX_SAMPLES_PER_SHARD);
+        assert_eq!(ordinals.len(), MAX_SAMPLES_PER_SHARD);
+        assert_eq!(ordinals.first().copied(), Some(0));
+        assert_eq!(ordinals.last().copied(), Some(126));
+        assert!(ordinals.windows(2).all(|w| w[0] < w[1]));
+
+        let idx_64_43 = select_evenly_spaced_indices(64, 43);
+        assert_eq!(idx_64_43.len(), 43);
+        assert!(idx_64_43.windows(2).all(|w| w[0] < w[1]));
+        for i in 0..21 {
+            assert_eq!(idx_64_43[i] + idx_64_43[42 - i], 63);
+        }
+        assert_eq!(idx_64_43[21], 31);
+        let mean_64_43 = idx_64_43.iter().sum::<usize>() as f64 / 43.0;
+        assert!(
+            (mean_64_43 - 31.5).abs() <= 0.02,
+            "mean={mean_64_43} deviates from 31.5"
+        );
+    }
+
+    #[test]
+    fn select_evenly_spaced_indices_exhaustive_monotonicity_and_mirror_symmetry() {
+        fn assert_invariants(len: usize, limit: usize) {
+            let idx = select_evenly_spaced_indices(len, limit);
+            assert_eq!(idx.len(), limit, "len={len}, limit={limit}");
+            assert_eq!(idx[0], 0, "len={len}, limit={limit}");
+            assert_eq!(idx[limit - 1], len - 1, "len={len}, limit={limit}");
+            assert!(
+                idx.windows(2).all(|w| w[0] < w[1]),
+                "non-monotonic for len={len}, limit={limit}: {idx:?}"
+            );
+            for i in 0..(limit / 2) {
+                assert_eq!(
+                    idx[i] + idx[limit - 1 - i],
+                    len - 1,
+                    "mirror symmetry broken at i={i} for len={len}, limit={limit}: {idx:?}"
+                );
+            }
+            if limit % 2 == 1 {
+                assert_eq!(
+                    idx[limit / 2],
+                    (len - 1) / 2,
+                    "center mismatch for len={len}, limit={limit}"
+                );
+            }
+            let mean = idx.iter().sum::<usize>() as f64 / limit as f64;
+            let target = (len - 1) as f64 / 2.0;
+            assert!(
+                (mean - target).abs() <= 0.5 / limit as f64 + 1e-12,
+                "mean bias too large for len={len}, limit={limit}: mean={mean}, target={target}"
+            );
+        }
+
+        for len in 2..=128 {
+            for limit in 2..len {
+                assert_invariants(len, limit);
+            }
+        }
+        for len in [256usize, 512, 768, 1024] {
+            for limit in [
+                2,
+                3,
+                15,
+                16,
+                43,
+                64,
+                127,
+                128,
+                len / 3,
+                len / 2,
+                len / 2 + 1,
+                len - 2,
+                len - 1,
+            ] {
+                assert_invariants(len, limit);
+            }
+        }
+    }
+
+    #[test]
+    fn sample_global_training_representatives_stratifies_512_through_1024_shards() {
+        let reps_per_shard = 64usize;
+        let mut first_shard_extra_count = 0usize;
+        let mut last_shard_extra_count = 0usize;
+        for shard_count in 512usize..=1_024 {
+            let shard_reps: Vec<(usize, Vec<Vec<f32>>)> = (0..shard_count)
+                .map(|s| {
+                    let reps = (0..reps_per_shard)
+                        .map(|r| vec![s as f32, r as f32])
+                        .collect();
+                    (s, reps)
+                })
+                .collect();
+
+            let sampled =
+                sample_global_training_representatives(&shard_reps, MAX_GLOBAL_TRAIN_SAMPLES);
+            assert_eq!(
+                sampled.len(),
+                MAX_GLOBAL_TRAIN_SAMPLES,
+                "shard_count={shard_count} must hit limit exactly"
+            );
+
+            let mut per_shard_counts = vec![0usize; shard_count];
+            let mut per_shard_max_rep = vec![0usize; shard_count];
+            for v in &sampled {
+                let s = v[0] as usize;
+                let r = v[1] as usize;
+                per_shard_counts[s] += 1;
+                per_shard_max_rep[s] = per_shard_max_rep[s].max(r);
+            }
+
+            let min_expected = MAX_GLOBAL_TRAIN_SAMPLES / shard_count;
+            let max_expected =
+                min_expected + usize::from(!MAX_GLOBAL_TRAIN_SAMPLES.is_multiple_of(shard_count));
+            let min_observed = *per_shard_counts.iter().min().unwrap();
+            let max_observed = *per_shard_counts.iter().max().unwrap();
+            assert!(
+                max_observed - min_observed <= 1,
+                "shard_count={shard_count} spread {}..={} exceeds 1",
+                min_observed,
+                max_observed
+            );
+            if per_shard_counts[0] > min_expected {
+                first_shard_extra_count += 1;
+            }
+            if per_shard_counts[shard_count - 1] > min_expected {
+                last_shard_extra_count += 1;
+            }
+            assert_eq!(
+                per_shard_counts[0],
+                per_shard_counts[shard_count - 1],
+                "shard_count={shard_count} first shard ({}) != last shard ({})",
+                per_shard_counts[0],
+                per_shard_counts[shard_count - 1]
+            );
+            for s in 0..shard_count {
+                assert!(
+                    (min_expected..=max_expected).contains(&per_shard_counts[s]),
+                    "shard_count={shard_count} shard {s} got {} samples (expected {min_expected}..={max_expected})",
+                    per_shard_counts[s]
+                );
+                assert!(
+                    per_shard_max_rep[s] >= 48,
+                    "shard_count={shard_count} shard {s} should sample full rep range, max rep={}",
+                    per_shard_max_rep[s]
+                );
+            }
+        }
+        assert_eq!(
+            first_shard_extra_count, last_shard_extra_count,
+            "first_shard_extra_count ({first_shard_extra_count}) != last_shard_extra_count ({last_shard_extra_count})"
+        );
+        assert!(first_shard_extra_count > 0);
+    }
+
+    #[test]
+    fn sample_global_training_representatives_handles_empty_under_limit_skew_and_gt_limit() {
+        // limit == 0 and all-empty inputs return empty.
+        let basic = vec![(0usize, vec![vec![0.0, 0.0]])];
+        assert!(sample_global_training_representatives(&basic, 0).is_empty());
+        let all_empty: Vec<(usize, Vec<Vec<f32>>)> = vec![(0, vec![]), (1, vec![])];
+        assert!(sample_global_training_representatives(&all_empty, 16).is_empty());
+
+        // Mixed empty & nonempty with total <= limit keeps all reps without dropping any.
+        let under_limit = vec![
+            (0usize, vec![]),
+            (1, vec![vec![1.0, 0.0], vec![1.0, 1.0]]),
+            (2, vec![]),
+            (3, vec![vec![3.0, 0.0]]),
+        ];
+        let got_under = sample_global_training_representatives(&under_limit, 10);
+        assert_eq!(got_under.len(), 3);
+        assert_eq!(
+            got_under,
+            vec![vec![1.0, 0.0], vec![1.0, 1.0], vec![3.0, 0.0]]
+        );
+
+        // Skewed sizes with empty shards: leftover capacity from tiny shards redistributes fairly.
+        let skewed = vec![
+            (0usize, vec![]),
+            (1, (0..2).map(|r| vec![1.0, r as f32]).collect()),
+            (2, vec![]),
+            (3, (0..100).map(|r| vec![3.0, r as f32]).collect()),
+            (4, (0..3).map(|r| vec![4.0, r as f32]).collect()),
+            (5, (0..100).map(|r| vec![5.0, r as f32]).collect()),
+            (6, (0..100).map(|r| vec![6.0, r as f32]).collect()),
+        ];
+        let got_skewed = sample_global_training_representatives(&skewed, 100);
+        assert_eq!(got_skewed.len(), 100);
+        let mut counts = BTreeMap::new();
+        for v in &got_skewed {
+            *counts.entry(v[0] as usize).or_insert(0usize) += 1;
+        }
+        assert_eq!(counts.get(&1), Some(&2));
+        assert_eq!(counts.get(&4), Some(&3));
+        assert_eq!(counts.get(&3), Some(&32));
+        assert_eq!(counts.get(&5), Some(&31));
+        assert_eq!(counts.get(&6), Some(&32));
+        assert!(!counts.contains_key(&0) && !counts.contains_key(&2));
+
+        // nonempty_shards > limit: evenly samples `limit` nonempty shards across the full range.
+        let many_shards: Vec<(usize, Vec<Vec<f32>>)> = (0..250)
+            .map(|s| {
+                if s % 5 == 0 {
+                    (s, Vec::new())
+                } else {
+                    (
+                        s,
+                        vec![
+                            vec![s as f32, 0.0],
+                            vec![s as f32, 1.0],
+                            vec![s as f32, 2.0],
+                        ],
+                    )
+                }
+            })
+            .collect();
+        let got_many = sample_global_training_representatives(&many_shards, 20);
+        assert_eq!(got_many.len(), 20);
+        let picked_shards: Vec<usize> = got_many.iter().map(|v| v[0] as usize).collect();
+        let unique: BTreeSet<usize> = picked_shards.iter().copied().collect();
+        assert_eq!(unique.len(), 20);
+        assert_eq!(picked_shards.first().copied(), Some(1));
+        assert!(
+            *picked_shards.last().unwrap() >= 230,
+            "expected tail shard coverage, got last={}",
+            picked_shards.last().unwrap()
+        );
+    }
+
+    #[test]
+    fn sample_global_training_representatives_is_invariant_to_shard_order() {
+        let base_513: Vec<(usize, Vec<Vec<f32>>)> = (0..513)
+            .map(|s| {
+                let len = if s % 17 == 0 { 5 } else { 64 };
+                let reps = (0..len).map(|r| vec![s as f32, r as f32]).collect();
+                (s, reps)
+            })
+            .collect();
+        let mut reversed_513 = base_513.clone();
+        reversed_513.reverse();
+        let mut rotated_513 = base_513.clone();
+        rotated_513.rotate_left(197);
+
+        let expected_513 =
+            sample_global_training_representatives(&base_513, MAX_GLOBAL_TRAIN_SAMPLES);
+        assert_eq!(
+            sample_global_training_representatives(&reversed_513, MAX_GLOBAL_TRAIN_SAMPLES),
+            expected_513
+        );
+        assert_eq!(
+            sample_global_training_representatives(&rotated_513, MAX_GLOBAL_TRAIN_SAMPLES),
+            expected_513
+        );
+
+        let many: Vec<(usize, Vec<Vec<f32>>)> = (0..300)
+            .map(|s| {
+                if s % 7 == 0 {
+                    (s, Vec::new())
+                } else {
+                    (s, vec![vec![s as f32, 0.0], vec![s as f32, 1.0]])
+                }
+            })
+            .collect();
+        let mut rev_many = many.clone();
+        rev_many.reverse();
+        let mut rot_many = many.clone();
+        rot_many.rotate_left(113);
+
+        let expected_many = sample_global_training_representatives(&many, 32);
+        assert_eq!(
+            sample_global_training_representatives(&rev_many, 32),
+            expected_many
+        );
+        assert_eq!(
+            sample_global_training_representatives(&rot_many, 32),
+            expected_many
+        );
     }
 }

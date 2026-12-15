@@ -11,6 +11,28 @@ pub struct CipherIdentity {
     pub object_key: String,
 }
 
+/// Classifies range-decryption failures across the `ObjectCipher` boundary so local
+/// ciphertext disk caches only evict and fall back on confirmed ciphertext corruption,
+/// never on caller bounds errors, key-unwrap/KEK mismatches, or KMS/dependency failures.
+#[derive(Debug)]
+pub enum RangeDecryptError {
+    /// Ciphertext header, digest, or chunk bytes read from `store` failed framing or
+    /// authentication checks; evict a cached local resident and fall back to remote storage.
+    CiphertextCorrupt(crate::Error),
+    /// Request validation/bounds, key-unwrapping/KEK authentication, authorization,
+    /// capacity, dependency, or transport failure not attributable to local ciphertext
+    /// corruption; propagate directly without evicting a healthy resident.
+    Other(crate::Error),
+}
+
+impl RangeDecryptError {
+    pub fn into_error(self) -> crate::Error {
+        match self {
+            Self::CiphertextCorrupt(err) | Self::Other(err) => err,
+        }
+    }
+}
+
 /// Encryption consumer boundary; the concrete provider remains in the composing application.
 #[async_trait]
 pub trait ObjectCipher: Send + Sync {
@@ -25,9 +47,27 @@ pub trait ObjectCipher: Send + Sync {
         _store: &dyn object_store::ObjectStore,
         _path: &object_store::path::Path,
         _expected_bytes: u64,
+        _expected_header_sha256: Option<[u8; 32]>,
         _ranges: &[std::ops::Range<u64>],
-    ) -> Result<Option<Vec<Bytes>>> {
+    ) -> std::result::Result<Option<Vec<Bytes>>, RangeDecryptError> {
         Ok(None)
+    }
+
+    /// Compute an authenticated header digest from verified immutable ciphertext bytes
+    /// before inserting into the local ciphertext disk cache.
+    fn verified_header_sha256(&self, _encoded: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Whether sparse range reads from the local ciphertext disk cache require
+    /// a persisted verified header digest before invoking `decrypt_ranges`.
+    fn requires_verified_header_for_disk_ranges(&self) -> bool {
+        false
+    }
+
+    /// Maximum concurrent operations safely admitted by this cipher.
+    fn max_concurrent_operations(&self) -> usize {
+        usize::MAX
     }
 
     /// Evict any cached unwrapped key material scoped to `tenant`.

@@ -198,6 +198,11 @@ pub trait SnapshotRead: Send + Sync {
         s3v_format::layout::slice_plaintext_ranges(&plaintext, ranges).map_err(map_layout)
     }
 
+    /// Maximum concurrent `get_plaintext_ranges` batches safe for a single caller.
+    fn max_concurrent_range_batches(&self) -> usize {
+        4
+    }
+
     /// Optional work observation owned by the current protected query.
     fn route_work(&self) -> Option<&super::QueryRouteWork> {
         None

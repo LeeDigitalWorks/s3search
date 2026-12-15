@@ -113,6 +113,10 @@ impl BlobStore for DeadlineQueryStore<'_> {
         Ok(slices)
     }
 
+    fn max_concurrent_range_batches(&self) -> usize {
+        self.store.max_concurrent_range_batches()
+    }
+
     async fn read_global_tree_head(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
         check_query_deadline(self.deadline)?;
         let result = timeout_at(self.deadline, self.store.read_global_tree_head(key))
@@ -187,6 +191,10 @@ impl SnapshotRead for RootQueryStore<'_> {
         Ok(slices)
     }
 
+    fn max_concurrent_range_batches(&self) -> usize {
+        self.store.max_concurrent_range_batches()
+    }
+
     fn route_work(&self) -> Option<&QueryRouteWork> {
         self.work
     }
@@ -222,6 +230,10 @@ impl BlobStore for QueryStore<'_> {
             .get_plaintext_ranges(reference, ranges)
             .await
             .map_err(Error::from)
+    }
+
+    fn max_concurrent_range_batches(&self) -> usize {
+        self.0.max_concurrent_range_batches()
     }
 
     async fn delete(&self, _: &crate::model::IndexId, _: &ObjectRef) -> Result<()> {

@@ -49,6 +49,7 @@ pub struct KmsKeyManager {
     permitted: Vec<String>,
     client: Arc<dyn KmsClient>,
     admission: Arc<Semaphore>,
+    admission_limit: usize,
 }
 fn valid_arn(value: &str) -> bool {
     if value.len() > 128 || !value.is_ascii() {
@@ -133,11 +134,14 @@ impl KmsKeyManager {
             permitted,
             client,
             admission: Arc::new(Semaphore::new(DEFAULT_KMS_ADMISSION)),
+            admission_limit: DEFAULT_KMS_ADMISSION,
         })
     }
 
     pub fn with_admission_limit(mut self, limit: usize) -> Self {
-        self.admission = Arc::new(Semaphore::new(limit.clamp(1, MAX_KMS_ADMISSION)));
+        let limit = limit.clamp(1, MAX_KMS_ADMISSION);
+        self.admission_limit = limit;
+        self.admission = Arc::new(Semaphore::new(limit));
         self
     }
     fn validate(&self, context: &KeyContext) -> Result<()> {
@@ -150,6 +154,11 @@ impl KmsKeyManager {
 }
 #[async_trait]
 impl KeyManager for KmsKeyManager {
+    fn max_concurrent_operations(&self) -> usize {
+        self.admission_limit
+            .min(self.admission.available_permits().max(1))
+    }
+
     async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
         self.validate(context)?;
         let _permit = self

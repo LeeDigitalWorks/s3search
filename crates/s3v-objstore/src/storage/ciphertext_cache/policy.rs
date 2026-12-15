@@ -46,19 +46,33 @@ pub(super) struct ManifestEntry {
     pub(super) digest: String,
     pub(super) charge: u64,
     pub(super) generation: u64,
+    pub(super) stored_bytes: Option<u64>,
+    pub(super) header_sha256: Option<[u8; 32]>,
 }
 
 pub(super) struct Resident {
     pub(super) file: CachedFile,
+    pub(super) stored_bytes: Option<u64>,
+    pub(super) header_sha256: Option<[u8; 32]>,
+    pub(super) digest_verified: bool,
     pub(super) charge: u64,
     pub(super) generation: u64,
     hits: u8,
 }
 
 impl Resident {
-    pub(super) fn new(file: CachedFile, charge: u64, generation: u64) -> Self {
+    pub(super) fn new(
+        file: CachedFile,
+        stored_bytes: u64,
+        header_sha256: Option<[u8; 32]>,
+        charge: u64,
+        generation: u64,
+    ) -> Self {
         Self {
             file,
+            stored_bytes: Some(stored_bytes),
+            header_sha256,
+            digest_verified: true,
             charge,
             generation,
             hits: 0,
@@ -82,6 +96,13 @@ impl Entries {
             .small
             .peek(digest)
             .or_else(|| self.0.main.peek(digest))
+    }
+
+    pub(super) fn peek_mut(&mut self, digest: &str) -> Option<&mut Resident> {
+        self.0
+            .small
+            .peek_mut(digest)
+            .or_else(|| self.0.main.peek_mut(digest))
     }
 
     pub(super) fn get(&mut self, digest: &str) -> Option<&Resident> {
@@ -111,6 +132,8 @@ impl Entries {
                 digest: digest.clone(),
                 charge: resident.charge,
                 generation: resident.generation,
+                stored_bytes: resident.stored_bytes,
+                header_sha256: resident.header_sha256,
             })
             .chain(
                 self.0
@@ -123,14 +146,24 @@ impl Entries {
                         digest: digest.clone(),
                         charge: resident.charge,
                         generation: resident.generation,
+                        stored_bytes: resident.stored_bytes,
+                        header_sha256: resident.header_sha256,
                     }),
             )
             .collect()
     }
 
-    pub(super) fn restore_manifest(&mut self, entry: ManifestEntry, file: CachedFile) {
+    pub(super) fn restore_manifest(
+        &mut self,
+        entry: ManifestEntry,
+        file: CachedFile,
+        digest_verified: bool,
+    ) {
         let resident = Resident {
             file,
+            stored_bytes: entry.stored_bytes,
+            header_sha256: None,
+            digest_verified,
             charge: entry.charge,
             generation: entry.generation,
             hits: entry.hits.min(3),

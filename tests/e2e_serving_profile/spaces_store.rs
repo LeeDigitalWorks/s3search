@@ -26,9 +26,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 /// Latency and per-bucket throttling configuration for [`CalibratedSpacesStore`].
 #[derive(Clone, Debug)]
@@ -96,6 +99,8 @@ pub struct SpacesTelemetrySnapshot {
     pub get_range_calls: u64,
     pub get_ranges_calls: u64,
     pub get_ranges_segments: u64,
+    /// Counts admitted provider RTT operations across calls (distinct from concurrent wall-clock depth).
+    pub admitted_rtt_ops: u64,
     pub head_calls: u64,
     pub put_calls: u64,
     pub list_calls: u64,
@@ -113,9 +118,18 @@ pub struct SpacesTelemetrySnapshot {
 }
 
 impl SpacesTelemetrySnapshot {
-    /// Total read operations (`get_calls + get_ranges_calls`).
+    /// Total logical read operations (`get_calls + get_ranges_calls`).
     pub fn total_get_ops(&self) -> u64 {
         self.get_calls.saturating_add(self.get_ranges_calls)
+    }
+
+    /// Total physical HTTP GET operations (`get_calls + get_ranges_segments`).
+    ///
+    /// Note: `get_opts` increments `get_calls` for both full GETs and single-range
+    /// `get_range` calls (`get_range_calls` is a subset counter), while `get_ranges`
+    /// issues one physical HTTP GET per byte-range segment (`get_ranges_segments`).
+    pub fn physical_get_ops(&self) -> u64 {
+        self.get_calls.saturating_add(self.get_ranges_segments)
     }
 
     /// Returns `(min_calls, max_calls)` across all configured buckets.
@@ -132,6 +146,8 @@ pub struct SpacesTelemetry {
     pub get_range_calls: AtomicU64,
     pub get_ranges_calls: AtomicU64,
     pub get_ranges_segments: AtomicU64,
+    /// Counts admitted provider RTT operations across calls (distinct from concurrent wall-clock depth).
+    pub admitted_rtt_ops: AtomicU64,
     pub head_calls: AtomicU64,
     pub put_calls: AtomicU64,
     pub list_calls: AtomicU64,
@@ -171,6 +187,7 @@ impl SpacesTelemetry {
             get_range_calls: AtomicU64::new(0),
             get_ranges_calls: AtomicU64::new(0),
             get_ranges_segments: AtomicU64::new(0),
+            admitted_rtt_ops: AtomicU64::new(0),
             head_calls: AtomicU64::new(0),
             put_calls: AtomicU64::new(0),
             list_calls: AtomicU64::new(0),
@@ -194,6 +211,7 @@ impl SpacesTelemetry {
         self.get_range_calls.store(0, Ordering::SeqCst);
         self.get_ranges_calls.store(0, Ordering::SeqCst);
         self.get_ranges_segments.store(0, Ordering::SeqCst);
+        self.admitted_rtt_ops.store(0, Ordering::SeqCst);
         self.head_calls.store(0, Ordering::SeqCst);
         self.put_calls.store(0, Ordering::SeqCst);
         self.list_calls.store(0, Ordering::SeqCst);
@@ -221,6 +239,7 @@ impl SpacesTelemetry {
             get_range_calls: self.get_range_calls.load(Ordering::SeqCst),
             get_ranges_calls: self.get_ranges_calls.load(Ordering::SeqCst),
             get_ranges_segments: self.get_ranges_segments.load(Ordering::SeqCst),
+            admitted_rtt_ops: self.admitted_rtt_ops.load(Ordering::SeqCst),
             head_calls: self.head_calls.load(Ordering::SeqCst),
             put_calls: self.put_calls.load(Ordering::SeqCst),
             list_calls: self.list_calls.load(Ordering::SeqCst),
@@ -608,6 +627,9 @@ impl ObjectStore for CalibratedSpacesStore {
         let bucket = self.bucket_for(location);
         let _guard = self.admit_bucket(bucket, "PUT")?;
         self.telemetry.put_calls.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .admitted_rtt_ops
+            .fetch_add(1, Ordering::Relaxed);
         let written = payload.content_length() as u64;
         Self::apply_rtt(self.config.put_rtt).await;
         let res = self.inner.put_opts(location, payload, opts).await?;
@@ -625,6 +647,9 @@ impl ObjectStore for CalibratedSpacesStore {
         let bucket = self.bucket_for(location);
         let _guard = self.admit_bucket(bucket, "PUT_MULTIPART")?;
         self.telemetry.put_calls.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .admitted_rtt_ops
+            .fetch_add(1, Ordering::Relaxed);
         Self::apply_rtt(self.config.put_rtt).await;
         self.inner.put_multipart_opts(location, opts).await
     }
@@ -647,6 +672,9 @@ impl ObjectStore for CalibratedSpacesStore {
         let _guard = self.admit_bucket(bucket, op)?;
         if is_head {
             self.telemetry.head_calls.fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .admitted_rtt_ops
+                .fetch_add(1, Ordering::Relaxed);
             Self::apply_rtt(self.config.head_rtt).await;
             return self.inner.get_opts(location, options).await;
         }
@@ -657,6 +685,9 @@ impl ObjectStore for CalibratedSpacesStore {
                 .get_range_calls
                 .fetch_add(1, Ordering::Relaxed);
         }
+        self.telemetry
+            .admitted_rtt_ops
+            .fetch_add(1, Ordering::Relaxed);
         self.telemetry.record_read_path_class(location);
         Self::apply_rtt(self.config.get_rtt).await;
         let res = self.inner.get_opts(location, options).await?;
@@ -680,6 +711,10 @@ impl ObjectStore for CalibratedSpacesStore {
         self.telemetry
             .get_ranges_segments
             .fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        // Each `get_ranges` call is executed as one concurrent RTT batch (`1 * get_rtt`).
+        self.telemetry
+            .admitted_rtt_ops
+            .fetch_add(1, Ordering::Relaxed);
         self.telemetry.record_read_path_class(location);
         Self::apply_rtt(self.config.get_rtt).await;
         let chunks = self.inner.get_ranges(location, ranges).await?;
@@ -702,6 +737,9 @@ impl ObjectStore for CalibratedSpacesStore {
                     let bucket = this.bucket_for(&location);
                     let _guard = this.admit_bucket(bucket, "DELETE")?;
                     this.telemetry.delete_calls.fetch_add(1, Ordering::Relaxed);
+                    this.telemetry
+                        .admitted_rtt_ops
+                        .fetch_add(1, Ordering::Relaxed);
                     Self::apply_rtt(this.config.delete_rtt).await;
                     this.inner.delete(&location).await?;
                     Ok(location)
@@ -717,6 +755,9 @@ impl ObjectStore for CalibratedSpacesStore {
         stream::once(async move {
             let _guard = this.admit_bucket(bucket, "LIST")?;
             this.telemetry.list_calls.fetch_add(1, Ordering::Relaxed);
+            this.telemetry
+                .admitted_rtt_ops
+                .fetch_add(1, Ordering::Relaxed);
             Self::apply_rtt(this.config.list_rtt).await;
             Ok::<_, object_store::Error>(this.inner.list(owned_prefix.as_ref()))
         })
@@ -736,6 +777,9 @@ impl ObjectStore for CalibratedSpacesStore {
         stream::once(async move {
             let _guard = this.admit_bucket(bucket, "LIST_OFFSET")?;
             this.telemetry.list_calls.fetch_add(1, Ordering::Relaxed);
+            this.telemetry
+                .admitted_rtt_ops
+                .fetch_add(1, Ordering::Relaxed);
             Self::apply_rtt(this.config.list_rtt).await;
             Ok::<_, object_store::Error>(
                 this.inner
@@ -750,6 +794,9 @@ impl ObjectStore for CalibratedSpacesStore {
         let bucket = self.bucket_for_optional(prefix);
         let _guard = self.admit_bucket(bucket, "LIST_DELIM")?;
         self.telemetry.list_calls.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .admitted_rtt_ops
+            .fetch_add(1, Ordering::Relaxed);
         Self::apply_rtt(self.config.list_rtt).await;
         self.inner.list_with_delimiter(prefix).await
     }
@@ -763,7 +810,85 @@ impl ObjectStore for CalibratedSpacesStore {
         let bucket = self.bucket_for(to);
         let _guard = self.admit_bucket(bucket, "COPY")?;
         self.telemetry.put_calls.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .admitted_rtt_ops
+            .fetch_add(1, Ordering::Relaxed);
         Self::apply_rtt(self.config.put_rtt).await;
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_ranges_records_physical_segments_and_admitted_rtt_ops() {
+        let store = CalibratedSpacesStore::new(CalibratedSpacesConfig::zero_rtt_cpu_profile(4));
+        let path = Path::from("v1/tenants/t1/indexes/11111111-2222-4333-8444-000000000001/obj.bin");
+        let payload = Bytes::from(vec![0x5Au8; 1024]);
+        store
+            .put(&path, PutPayload::from_bytes(payload))
+            .await
+            .unwrap();
+        store.telemetry().reset();
+
+        let slices = store
+            .get_ranges(&path, &[0..64, 128..192, 256..320, 512..640])
+            .await
+            .unwrap();
+        assert_eq!(slices.len(), 4);
+
+        let snap = store.telemetry().snapshot();
+        assert_eq!(snap.get_calls, 0);
+        assert_eq!(snap.get_range_calls, 0);
+        assert_eq!(snap.get_ranges_calls, 1);
+        assert_eq!(snap.get_ranges_segments, 4);
+        assert!(snap.admitted_rtt_ops >= 1);
+        assert_eq!(snap.admitted_rtt_ops, 1);
+        assert_eq!(snap.total_get_ops(), 1);
+        assert_eq!(snap.physical_get_ops(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parallel_vs_serial_get_ranges_distinguish_admitted_rtt_ops_from_wall_clock() {
+        let mut cfg = CalibratedSpacesConfig::zero_rtt_cpu_profile(4);
+        cfg.get_rtt = Duration::from_millis(25);
+        cfg.max_rps_per_bucket = Some(10_000.0);
+        cfg.rps_burst_per_bucket = Some(1_000.0);
+        let store = CalibratedSpacesStore::new(cfg);
+        let path = Path::from("v1/tenants/t1/indexes/11111111-2222-4333-8444-000000000001/obj.bin");
+        let payload = Bytes::from(vec![0x5Au8; 1024]);
+        store
+            .put(&path, PutPayload::from_bytes(payload))
+            .await
+            .unwrap();
+        let ranges = [0..64, 128..192, 256..320, 512..640];
+
+        store.telemetry().reset();
+        let par_start = tokio::time::Instant::now();
+        let par_results =
+            futures::future::join_all((0..4).map(|_| store.get_ranges(&path, &ranges))).await;
+        let par_elapsed = par_start.elapsed();
+        for res in par_results {
+            assert_eq!(res.unwrap().len(), 4);
+        }
+        let par_snap = store.telemetry().snapshot();
+        assert_eq!(par_snap.admitted_rtt_ops, 4);
+        assert_eq!(par_snap.physical_get_ops(), 16);
+        assert_eq!(par_snap.peak_in_flight, 4);
+        assert_eq!(par_elapsed, Duration::from_millis(25));
+
+        store.telemetry().reset();
+        let ser_start = tokio::time::Instant::now();
+        for _ in 0..4 {
+            assert_eq!(store.get_ranges(&path, &ranges).await.unwrap().len(), 4);
+        }
+        let ser_elapsed = ser_start.elapsed();
+        let ser_snap = store.telemetry().snapshot();
+        assert_eq!(ser_snap.admitted_rtt_ops, 4);
+        assert_eq!(ser_snap.physical_get_ops(), 16);
+        assert_eq!(ser_snap.peak_in_flight, 1);
+        assert_eq!(ser_elapsed, Duration::from_millis(100));
     }
 }

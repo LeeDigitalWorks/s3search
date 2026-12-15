@@ -41,6 +41,14 @@ pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef>;
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
     /// Read validated plaintext slices for the requested byte `ranges` within `reference`.
+    ///
+    /// Whole-object [`BlobStore::get`] verifies full ciphertext `reference.sha256`.
+    /// `get_plaintext_ranges` verifies local NVMe residents against their recorded
+    /// `stored_bytes` and `header_sha256` (or full-blob checksum on legacy fallback); on
+    /// cold remote sparse reads, it authenticates `(tenant, index, reference.key,
+    /// reference.bytes)` via `S3SE` wrapped-key AAD, encoded size validation, and
+    /// per-chunk AES-256-GCM MACs without downloading the full object to recompute
+    /// `reference.sha256`.
     async fn get_plaintext_ranges(
         &self,
         reference: &ObjectRef,
@@ -49,6 +57,11 @@ pub trait BlobStore: Send + Sync {
         s3v_format::layout::validate_plaintext_ranges(ranges)?;
         let plaintext = self.get(reference).await?;
         s3v_format::layout::slice_plaintext_ranges(&plaintext, ranges).map_err(Error::from)
+    }
+    /// Maximum concurrent `get_plaintext_ranges` batches safe for a single caller to
+    /// run in parallel without self-exhausting configured I/O or cipher admission limits.
+    fn max_concurrent_range_batches(&self) -> usize {
+        4
     }
     /// Prepare one exact immutable representation before reserving physical bytes.
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
@@ -355,6 +368,10 @@ impl BlobStore for ObjectStoreBlob {
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<Bytes>> {
         Ok(s3v_objstore::BlobStore::get_plaintext_ranges(&self.inner, reference, ranges).await?)
+    }
+
+    fn max_concurrent_range_batches(&self) -> usize {
+        s3v_objstore::BlobStore::max_concurrent_range_batches(&self.inner)
     }
 
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {

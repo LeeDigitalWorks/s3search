@@ -423,7 +423,9 @@ async fn slow_insert_io_does_not_block_concurrent_cache_reads_or_parameterized_p
         .gate_writes_for_test(entered_tx, release_rx);
 
     let (slow_ref, slow_bytes) = fixture(b"S3SE-slow-writer");
-    let slow_task = cache.start_insert(&slow_ref, slow_bytes.clone()).unwrap();
+    let slow_task = cache
+        .start_insert(&slow_ref, slow_bytes.clone(), None)
+        .unwrap();
     entered_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("slow insert must reach post-write gate with lock released");
@@ -926,6 +928,8 @@ fn parse_manifest_zero_copy_checksum_accepts_valid_and_rejects_corrupt() {
             digest: "a".repeat(64),
             charge: MIN_ENTRY_CHARGE,
             generation: 7,
+            stored_bytes: Some(MIN_ENTRY_CHARGE - 17),
+            header_sha256: Some([0x11; 32]),
         },
         ManifestEntry {
             queue: policy::ManifestQueue::S3Small,
@@ -933,6 +937,8 @@ fn parse_manifest_zero_copy_checksum_accepts_valid_and_rejects_corrupt() {
             digest: "b".repeat(64),
             charge: MIN_ENTRY_CHARGE * 2,
             generation: 8,
+            stored_bytes: Some(MIN_ENTRY_CHARGE + 123),
+            header_sha256: None,
         },
     ];
     let encoded_valid = persistence::encode_manifest(42, &entries);
@@ -941,8 +947,12 @@ fn parse_manifest_zero_copy_checksum_accepts_valid_and_rejects_corrupt() {
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed[0].digest, entries[0].digest);
     assert_eq!(parsed[0].queue, policy::ManifestQueue::S3Main);
+    assert_eq!(parsed[0].stored_bytes, Some(MIN_ENTRY_CHARGE - 17));
+    assert_eq!(parsed[0].header_sha256, Some([0x11; 32]));
     assert_eq!(parsed[1].digest, entries[1].digest);
     assert_eq!(parsed[1].queue, policy::ManifestQueue::S3Small);
+    assert_eq!(parsed[1].stored_bytes, Some(MIN_ENTRY_CHARGE + 123));
+    assert_eq!(parsed[1].header_sha256, None);
 
     let encoded_empty = persistence::encode_manifest(0, &[]);
     let (empty_seq, empty_parsed) =
@@ -997,4 +1007,801 @@ fn s3_fifo_remember_duplicate_non_lru_digest_does_not_evict_unrelated_ghost_entr
     assert_eq!(fifo.ghost_charge(&digest_b), Some(20_480));
     assert_eq!(fifo.ghost_len(), 2);
     assert_eq!(fifo.ghost_bytes(), 36_864);
+}
+
+#[tokio::test]
+async fn persistent_reload_rejects_offline_truncated_or_extended_blobs_and_supports_legacy_entries()
+{
+    let limits = CheckpointDiskCacheLimits {
+        capacity_bytes: MIN_ENTRY_CHARGE * 32,
+        minimum_available_bytes: 0,
+    };
+    let (seed_ref, seed_bytes) = sized_ciphertext_fixture(4999, 0x10);
+    let (trunc_ref, trunc_bytes) = sized_ciphertext_fixture(5000, 0x21);
+    let (ext_ref, ext_bytes) = sized_ciphertext_fixture(5001, 0x32);
+    let (healthy_ref, healthy_bytes) = sized_ciphertext_fixture(5002, 0x43);
+    let header_sha = Some([0xAB; 32]);
+
+    // 1. WAL-only reload: seed manifest.v1 with an independent healthy object first so that
+    //    both damage fixtures (truncated and extended) actually live in manifest.wal before reload.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join(PERSISTENT_SUBDIR);
+        let manifest_path = cache_dir.join(MANIFEST_FILE);
+        let wal_path = cache_dir.join(MANIFEST_WAL_FILE);
+
+        {
+            let seed_cache =
+                CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+            let task = seed_cache
+                .start_insert(&seed_ref, seed_bytes.clone(), header_sha)
+                .unwrap();
+            assert_eq!(task.await.unwrap(), CacheWriteOutcome::Stored);
+        }
+        assert!(manifest_path.is_file());
+
+        let cache = CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+        assert!(!wal_path.exists());
+        for (reference, bytes) in [
+            (&trunc_ref, &trunc_bytes),
+            (&ext_ref, &ext_bytes),
+            (&healthy_ref, &healthy_bytes),
+        ] {
+            let task = cache
+                .start_insert(reference, bytes.clone(), header_sha)
+                .unwrap();
+            assert_eq!(task.await.unwrap(), CacheWriteOutcome::Stored);
+        }
+        let wal_text = std::fs::read_to_string(&wal_path).unwrap();
+        assert!(wal_text.contains(&trunc_ref.sha256));
+        assert!(wal_text.contains(&ext_ref.sha256));
+        assert!(wal_text.contains(&healthy_ref.sha256));
+
+        let trunc_path = cache.cached_file(&trunc_ref).unwrap();
+        let ext_path = cache.cached_file(&ext_ref).unwrap();
+        drop(cache);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&trunc_path)
+            .unwrap()
+            .set_len(trunc_ref.bytes - 17)
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut ext_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&ext_path)
+                .unwrap();
+            ext_file.write_all(b"EXTRA-BYTES").unwrap();
+        }
+
+        let obs = Arc::new(Observations::default());
+        let reopened =
+            CiphertextCache::new_with_options(root.path(), limits, Some(obs.clone()), 4, true)
+                .unwrap();
+        assert!(!reopened.contains(&trunc_ref));
+        assert!(!reopened.contains(&ext_ref));
+        assert!(reopened.contains(&seed_ref));
+        assert!(reopened.contains(&healthy_ref));
+        assert!(!trunc_path.exists());
+        assert!(!ext_path.exists());
+        assert_eq!(obs.gauges.lock().unwrap().get("entries"), Some(&2));
+        assert_eq!(
+            obs.gauges.lock().unwrap().get("charged_bytes"),
+            Some(&(MIN_ENTRY_CHARGE * 4))
+        );
+        assert!(matches!(
+            reopened.open_for_range_reads(&trunc_ref, true).await,
+            super::OpenRangeReadOutcome::Miss(None)
+        ));
+        assert!(matches!(
+            reopened.open_for_range_reads(&ext_ref, true).await,
+            super::OpenRangeReadOutcome::Miss(None)
+        ));
+        let healthy_id = reopened.resident_id(&healthy_ref).unwrap();
+        assert!(matches!(
+            reopened.open_for_range_reads(&healthy_ref, true).await,
+            super::OpenRangeReadOutcome::LegacyFallback(Some(id)) if id == healthy_id
+        ));
+        assert_eq!(
+            reopened.get(&healthy_ref).await,
+            CacheReadOutcome::Hit(healthy_bytes.clone())
+        );
+        reopened.mark_digest_verified(
+            &healthy_ref.sha256,
+            healthy_id,
+            healthy_ref.bytes,
+            header_sha,
+        );
+        assert!(matches!(
+            reopened.open_for_range_reads(&healthy_ref, true).await,
+            super::OpenRangeReadOutcome::Hit(_)
+        ));
+    }
+
+    // 2. Compacted manifest.v1 reload: offline truncation & extension also reject damaged blobs
+    //    (cannot adopt truncated/extended `meta.len()` as authoritative).
+    {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let cache =
+                CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+            for (reference, bytes) in [
+                (&trunc_ref, &trunc_bytes),
+                (&ext_ref, &ext_bytes),
+                (&healthy_ref, &healthy_bytes),
+            ] {
+                let task = cache
+                    .start_insert(reference, bytes.clone(), header_sha)
+                    .unwrap();
+                assert_eq!(task.await.unwrap(), CacheWriteOutcome::Stored);
+            }
+        }
+        // First restart compacts manifest.wal -> manifest.v1.
+        let (trunc_path, ext_path) = {
+            let compacted =
+                CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+            (
+                compacted.cached_file(&trunc_ref).unwrap(),
+                compacted.cached_file(&ext_ref).unwrap(),
+            )
+        };
+        assert!(
+            root.path()
+                .join(PERSISTENT_SUBDIR)
+                .join(MANIFEST_FILE)
+                .is_file()
+        );
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&trunc_path)
+            .unwrap()
+            .set_len(trunc_ref.bytes - 17)
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut ext_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&ext_path)
+                .unwrap();
+            ext_file.write_all(b"EXTRA-BYTES").unwrap();
+        }
+
+        let obs = Arc::new(Observations::default());
+        let reopened =
+            CiphertextCache::new_with_options(root.path(), limits, Some(obs.clone()), 4, true)
+                .unwrap();
+        assert!(!reopened.contains(&trunc_ref));
+        assert!(!reopened.contains(&ext_ref));
+        assert!(reopened.contains(&healthy_ref));
+        assert!(!trunc_path.exists());
+        assert!(!ext_path.exists());
+        assert_eq!(obs.gauges.lock().unwrap().get("entries"), Some(&1));
+        assert_eq!(
+            obs.gauges.lock().unwrap().get("charged_bytes"),
+            Some(&(MIN_ENTRY_CHARGE * 2))
+        );
+    }
+
+    // 3. Legacy 5-column manifest.v1 and 6-field WAL `Insert` entries:
+    //    - Intact legacy entries pass bounded reload digest check, serve authenticated `get()`,
+    //      and fail closed with `Miss` on `open_for_range_reads` without evicting.
+    //    - Offline-damaged legacy entries (0-byte truncated, length-truncated, over-charge extended,
+    //      and same-length bit-flipped) in BOTH manifest & WAL are rejected at reload, unlinked,
+    //      and never consume cache accounting.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join(PERSISTENT_SUBDIR);
+        let entries_dir = cache_dir.join(ENTRIES_SUBDIR);
+        std::fs::create_dir_all(&entries_dir).unwrap();
+
+        let (legacy_m_ref, legacy_m_bytes) = sized_ciphertext_fixture(4500, 0x55);
+        let (legacy_m_zero_ref, _) = sized_ciphertext_fixture(4510, 0x56);
+        let (legacy_m_ext_ref, legacy_m_ext_bytes) = sized_ciphertext_fixture(4520, 0x57);
+        let (legacy_w_ref, legacy_w_bytes) = sized_ciphertext_fixture(4600, 0x66);
+        let (legacy_w_trunc_ref, legacy_w_trunc_bytes) = sized_ciphertext_fixture(4610, 0x67);
+        let (legacy_w_ext_ref, legacy_w_ext_bytes) = sized_ciphertext_fixture(4620, 0x68);
+        let (legacy_w_flip_ref, legacy_w_flip_bytes) = sized_ciphertext_fixture(4630, 0x69);
+
+        let m_path = entry_blob_path(&entries_dir, &legacy_m_ref.sha256, 1);
+        let m_zero_path = entry_blob_path(&entries_dir, &legacy_m_zero_ref.sha256, 2);
+        let m_ext_path = entry_blob_path(&entries_dir, &legacy_m_ext_ref.sha256, 3);
+        let w_path = entry_blob_path(&entries_dir, &legacy_w_ref.sha256, 4);
+        let w_trunc_path = entry_blob_path(&entries_dir, &legacy_w_trunc_ref.sha256, 5);
+        let w_ext_path = entry_blob_path(&entries_dir, &legacy_w_ext_ref.sha256, 6);
+        let w_flip_path = entry_blob_path(&entries_dir, &legacy_w_flip_ref.sha256, 7);
+
+        std::fs::write(&m_path, &legacy_m_bytes).unwrap();
+        std::fs::write(&m_zero_path, b"").unwrap();
+        let mut m_ext_payload = legacy_m_ext_bytes.to_vec();
+        m_ext_payload.resize((MIN_ENTRY_CHARGE * 2) as usize + 5, 0xEE);
+        std::fs::write(&m_ext_path, m_ext_payload).unwrap();
+
+        std::fs::write(&w_path, &legacy_w_bytes).unwrap();
+        std::fs::write(&w_trunc_path, &legacy_w_trunc_bytes[..4100]).unwrap();
+        let mut w_ext_payload = legacy_w_ext_bytes.to_vec();
+        w_ext_payload.resize((MIN_ENTRY_CHARGE * 2) as usize + 9, 0xDD);
+        std::fs::write(&w_ext_path, w_ext_payload).unwrap();
+        let mut w_flip_payload = legacy_w_flip_bytes.to_vec();
+        w_flip_payload[128] ^= 0xff;
+        std::fs::write(&w_flip_path, w_flip_payload).unwrap();
+
+        let legacy_charge = MIN_ENTRY_CHARGE * 2;
+        let mut legacy_manifest = format!(
+            "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t3\n\
+             S\t1\t{}\t{}\t1\n\
+             S\t0\t{}\t{}\t2\n\
+             S\t0\t{}\t{}\t3\n",
+            legacy_m_ref.sha256,
+            legacy_charge,
+            legacy_m_zero_ref.sha256,
+            legacy_charge,
+            legacy_m_ext_ref.sha256,
+            legacy_charge,
+        );
+        let manifest_digest = checksum(legacy_manifest.as_bytes());
+        legacy_manifest.push_str(&format!("SHA256\t{manifest_digest}\n"));
+        std::fs::write(cache_dir.join(MANIFEST_FILE), legacy_manifest).unwrap();
+
+        let mut wal_payload = String::new();
+        for (op_seq, sha, generation) in [
+            (4u64, &legacy_w_ref.sha256, 4u64),
+            (5u64, &legacy_w_trunc_ref.sha256, 5u64),
+            (6u64, &legacy_w_ext_ref.sha256, 6u64),
+            (7u64, &legacy_w_flip_ref.sha256, 7u64),
+        ] {
+            let wal_body = format!("+\t{op_seq}\tS\t0\t{sha}\t{legacy_charge}\t{generation}");
+            let wal_tag = &checksum(wal_body.as_bytes())[..16];
+            wal_payload.push_str(&format!("{wal_body}\t{wal_tag}\n"));
+        }
+        std::fs::write(cache_dir.join(MANIFEST_WAL_FILE), wal_payload).unwrap();
+
+        let obs = Arc::new(Observations::default());
+        let reloaded =
+            CiphertextCache::new_with_options(root.path(), limits, Some(obs.clone()), 4, true)
+                .unwrap();
+
+        assert_eq!(obs.gauges.lock().unwrap().get("entries"), Some(&2));
+        assert_eq!(
+            obs.gauges.lock().unwrap().get("charged_bytes"),
+            Some(&(legacy_charge * 2))
+        );
+        for broken_path in [
+            &m_zero_path,
+            &m_ext_path,
+            &w_trunc_path,
+            &w_ext_path,
+            &w_flip_path,
+        ] {
+            assert!(
+                !broken_path.exists(),
+                "damaged legacy blob {} must be unlinked during reload",
+                broken_path.display()
+            );
+        }
+        for broken_ref in [
+            &legacy_m_zero_ref,
+            &legacy_m_ext_ref,
+            &legacy_w_trunc_ref,
+            &legacy_w_ext_ref,
+            &legacy_w_flip_ref,
+        ] {
+            assert!(!reloaded.contains(broken_ref));
+        }
+
+        for (reference, bytes) in [
+            (&legacy_m_ref, &legacy_m_bytes),
+            (&legacy_w_ref, &legacy_w_bytes),
+        ] {
+            assert!(reloaded.contains(reference));
+            assert!(matches!(
+                reloaded.open_for_range_reads(reference, false).await,
+                super::OpenRangeReadOutcome::Hit(_)
+            ));
+            assert!(matches!(
+                reloaded.open_for_range_reads(reference, true).await,
+                super::OpenRangeReadOutcome::LegacyFallback(_)
+            ));
+            let mismatched = ObjectRef {
+                key: reference.key.clone(),
+                bytes: reference.bytes - 1,
+                sha256: reference.sha256.clone(),
+            };
+            assert!(matches!(
+                reloaded.open_for_range_reads(&mismatched, false).await,
+                super::OpenRangeReadOutcome::LengthMismatch
+            ));
+            assert!(matches!(
+                reloaded.open_for_range_reads(&mismatched, true).await,
+                super::OpenRangeReadOutcome::LengthMismatch
+            ));
+            assert!(reloaded.contains(reference));
+            assert_eq!(
+                reloaded.get(reference).await,
+                CacheReadOutcome::Hit(bytes.clone())
+            );
+        }
+    }
+
+    // 4. Overflow/bound guards on stored_bytes in BOTH manifest and WAL parsing:
+    //    `MAX_OBJECT_BYTES` with exact rounded charge succeeds as a boundary control, while
+    //    `MAX_OBJECT_BYTES + 1` with its properly rounded charge, `u64::MAX`, and `0` fail cleanly
+    //    without panic/wrap.
+    {
+        let max_object = super::MAX_OBJECT_BYTES as u64;
+        let max_object_charge = max_object.next_multiple_of(MIN_ENTRY_CHARGE);
+        let overflow_max_object = max_object + 1;
+        let overflow_max_object_charge = overflow_max_object.next_multiple_of(MIN_ENTRY_CHARGE);
+
+        let mut manifest_body = String::from("S3SEARCH_DISK_CACHE_MANIFEST\tv1\t10\n");
+        let valid_digest = "c".repeat(64);
+        manifest_body.push_str(&format!(
+            "S\t0\t{valid_digest}\t{max_object_charge}\t1\t{max_object}\t-\n"
+        ));
+        for (bad_stored, bad_charge) in [
+            (overflow_max_object, overflow_max_object_charge),
+            (u64::MAX, MIN_ENTRY_CHARGE),
+            (0, MIN_ENTRY_CHARGE),
+        ] {
+            let bad_digest = "d".repeat(64);
+            manifest_body.push_str(&format!(
+                "S\t0\t{bad_digest}\t{bad_charge}\t2\t{bad_stored}\t-\n"
+            ));
+        }
+        // Mixed legacy `stored_bytes = -` with a populated `header_sha256` must be rejected (H13.1).
+        let mixed_digest = "a".repeat(64);
+        let mixed_hdr = "11".repeat(32);
+        manifest_body.push_str(&format!(
+            "S\t0\t{mixed_digest}\t{max_object_charge}\t2\t-\t{mixed_hdr}\n"
+        ));
+        let manifest_sha = checksum(manifest_body.as_bytes());
+        manifest_body.push_str(&format!("SHA256\t{manifest_sha}\n"));
+        let (_, parsed_manifest) = persistence::parse_manifest(manifest_body.as_bytes())
+            .expect("manifest checksum valid; malformed rows skipped");
+        assert_eq!(parsed_manifest.len(), 1);
+        assert_eq!(parsed_manifest[0].digest, valid_digest);
+        assert_eq!(parsed_manifest[0].stored_bytes, Some(max_object));
+
+        let ok_wal_digest = "f".repeat(64);
+        let ok_wal_body =
+            format!("+\t1\tS\t0\t{ok_wal_digest}\t{max_object_charge}\t1\t{max_object}\t-");
+        let ok_wal_tag = &checksum(ok_wal_body.as_bytes())[..16];
+        let (ok_ops, ok_truncated) =
+            persistence::parse_wal_lines(format!("{ok_wal_body}\t{ok_wal_tag}\n").as_bytes());
+        assert!(!ok_truncated);
+        assert_eq!(ok_ops.len(), 1);
+
+        for (bad_stored, bad_charge) in [
+            (overflow_max_object, overflow_max_object_charge),
+            (u64::MAX, MIN_ENTRY_CHARGE),
+            (0, MIN_ENTRY_CHARGE),
+        ] {
+            let digest = "e".repeat(64);
+            let wal_body = format!("+\t1\tS\t0\t{digest}\t{bad_charge}\t1\t{bad_stored}\t-");
+            let wal_tag = &checksum(wal_body.as_bytes())[..16];
+            let wal_line = format!("{wal_body}\t{wal_tag}\n");
+            let (ops, truncated) = persistence::parse_wal_lines(wal_line.as_bytes());
+            assert!(ops.is_empty());
+            assert!(truncated);
+        }
+        let mixed_wal_digest = "b".repeat(64);
+        let mixed_wal_hdr = "22".repeat(32);
+        let mixed_wal_body =
+            format!("+\t1\tS\t0\t{mixed_wal_digest}\t{max_object_charge}\t1\t-\t{mixed_wal_hdr}");
+        let mixed_wal_tag = &checksum(mixed_wal_body.as_bytes())[..16];
+        let (ops, truncated) =
+            persistence::parse_wal_lines(format!("{mixed_wal_body}\t{mixed_wal_tag}\n").as_bytes());
+        assert!(ops.is_empty());
+        assert!(truncated);
+    }
+}
+
+#[tokio::test]
+async fn retained_digest_bindings_survive_eviction_and_clear_on_modern_reinsert() {
+    let min_bytes = 5120usize;
+    let payload_for = |tag: u8| -> Bytes {
+        let mut raw = Vec::with_capacity(min_bytes);
+        raw.extend_from_slice(b"S3SE");
+        raw.resize(min_bytes, tag);
+        Bytes::from(raw)
+    };
+    let ref_for = |key: &str, bytes: &Bytes| -> ObjectRef {
+        ObjectRef {
+            key: key.to_string(),
+            bytes: bytes.len() as u64,
+            sha256: checksum(bytes),
+        }
+    };
+
+    // 1. Modern residents evicted via corruption invalidation and capacity eviction retain
+    //    their `(stored_bytes, Some(header_sha256))` bindings.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let limits = CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 2,
+            minimum_available_bytes: 0,
+        };
+        let cache = CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+
+        let bytes_corrupt = payload_for(0x11);
+        let ref_corrupt = ref_for("k/corrupt", &bytes_corrupt);
+        let hdr_corrupt = [0xAAu8; 32];
+        assert_eq!(
+            cache
+                .start_insert(&ref_corrupt, bytes_corrupt, Some(hdr_corrupt))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+        let resident_id = cache.resident_id(&ref_corrupt).unwrap();
+        cache
+            .invalidate_corrupt_resident(&ref_corrupt.sha256, resident_id)
+            .await;
+        assert!(!cache.contains(&ref_corrupt));
+
+        assert!(matches!(
+            cache.open_for_range_reads(&ref_corrupt, true).await,
+            super::OpenRangeReadOutcome::Miss(Some(sha)) if sha == hdr_corrupt
+        ));
+        let bad_len_corrupt = ObjectRef {
+            bytes: ref_corrupt.bytes - 1,
+            ..ref_corrupt.clone()
+        };
+        assert!(matches!(
+            cache.open_for_range_reads(&bad_len_corrupt, true).await,
+            super::OpenRangeReadOutcome::LengthMismatch
+        ));
+
+        let bytes_cap = payload_for(0x22);
+        let ref_cap = ref_for("k/cap", &bytes_cap);
+        let hdr_cap = [0xBBu8; 32];
+        assert_eq!(
+            cache
+                .start_insert(&ref_cap, bytes_cap, Some(hdr_cap))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+        let bytes_filler = payload_for(0x33);
+        let ref_filler = ref_for("k/filler", &bytes_filler);
+        assert_eq!(
+            cache
+                .start_insert(&ref_filler, bytes_filler, Some([0xCCu8; 32]))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+        assert!(!cache.contains(&ref_cap));
+        assert!(matches!(
+            cache.open_for_range_reads(&ref_cap, true).await,
+            super::OpenRangeReadOutcome::Miss(Some(sha)) if sha == hdr_cap
+        ));
+        let bad_len_cap = ObjectRef {
+            bytes: ref_cap.bytes + 1,
+            ..ref_cap.clone()
+        };
+        assert!(matches!(
+            cache.open_for_range_reads(&bad_len_cap, true).await,
+            super::OpenRangeReadOutcome::LengthMismatch
+        ));
+    }
+
+    // 2. Evicted legacy resident (stored_bytes: Some, header_sha256: None) fails closed with
+    //    `RequireVerifiedWholeRead` when `require_header_sha256 = true`, returns `Miss(None)` for
+    //    `false`, returns `LengthMismatch` for wrong length, and modern reinsert clears the
+    //    legacy binding so subsequent eviction retains the modern header digest.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join(persistence::PERSISTENT_SUBDIR);
+        let entries_dir = cache_dir.join(persistence::ENTRIES_SUBDIR);
+        std::fs::create_dir_all(&entries_dir).unwrap();
+
+        let legacy_bytes = payload_for(0x44);
+        let legacy_ref = ref_for("k/legacy", &legacy_bytes);
+        let legacy_blob = persistence::entry_blob_path(&entries_dir, &legacy_ref.sha256, 1);
+        std::fs::write(&legacy_blob, &legacy_bytes).unwrap();
+        let charge = legacy_ref.bytes.next_multiple_of(MIN_ENTRY_CHARGE);
+        let mut legacy_manifest = format!(
+            "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t1\nS\t1\t{}\t{charge}\t1\n",
+            legacy_ref.sha256
+        );
+        let digest = checksum(legacy_manifest.as_bytes());
+        legacy_manifest.push_str(&format!("SHA256\t{digest}\n"));
+        std::fs::write(cache_dir.join(MANIFEST_FILE), legacy_manifest).unwrap();
+
+        let limits = CheckpointDiskCacheLimits {
+            capacity_bytes: charge,
+            minimum_available_bytes: 0,
+        };
+        let cache = CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+        assert!(cache.contains(&legacy_ref));
+
+        // Capacity eviction moves legacy entry into retained_bindings with header_sha256: None.
+        let other_bytes = payload_for(0x55);
+        let other_ref = ref_for("k/other", &other_bytes);
+        assert_eq!(
+            cache
+                .start_insert(&other_ref, other_bytes, Some([0xDDu8; 32]))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+        assert!(!cache.contains(&legacy_ref));
+        assert!(matches!(
+            cache.open_for_range_reads(&legacy_ref, true).await,
+            super::OpenRangeReadOutcome::RequireVerifiedWholeRead
+        ));
+        assert!(matches!(
+            cache.open_for_range_reads(&legacy_ref, false).await,
+            super::OpenRangeReadOutcome::Miss(None)
+        ));
+        let bad_legacy_len = ObjectRef {
+            bytes: legacy_ref.bytes - 1,
+            ..legacy_ref.clone()
+        };
+        assert!(matches!(
+            cache.open_for_range_reads(&bad_legacy_len, true).await,
+            super::OpenRangeReadOutcome::LengthMismatch
+        ));
+
+        // Re-inserting with a modern header digest clears the stale legacy binding.
+        let modern_hdr = [0xEEu8; 32];
+        assert_eq!(
+            cache
+                .start_insert(&legacy_ref, legacy_bytes, Some(modern_hdr))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+        assert!(!cache.contains(&other_ref));
+        assert_eq!(
+            cache
+                .start_insert(&other_ref, payload_for(0x66), Some([0xFFu8; 32]))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+        assert!(!cache.contains(&legacy_ref));
+        assert!(matches!(
+            cache.open_for_range_reads(&legacy_ref, true).await,
+            super::OpenRangeReadOutcome::Miss(Some(sha)) if sha == modern_hdr
+        ));
+    }
+}
+
+#[test]
+fn restore_manifest_unconditionally_clears_persisted_header_digest() {
+    let mut entries = policy::Entries::new(MIN_ENTRY_CHARGE * 8);
+    let root = tempfile::tempdir().unwrap();
+    let digest = "a".repeat(64);
+    entries.restore_manifest(
+        policy::ManifestEntry {
+            queue: policy::ManifestQueue::S3Small,
+            hits: 1,
+            digest: digest.clone(),
+            charge: MIN_ENTRY_CHARGE * 2,
+            generation: 1,
+            stored_bytes: Some(5120),
+            header_sha256: Some([0x77; 32]),
+        },
+        policy::CachedFile::Persistent(root.path().join("blob")),
+        true,
+    );
+    assert!(entries.peek(&digest).unwrap().header_sha256.is_none());
+}
+
+#[tokio::test]
+async fn whole_object_promotion_fences_against_concurrent_resident_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = CheckpointDiskCacheLimits {
+        capacity_bytes: MIN_ENTRY_CHARGE * 8,
+        minimum_available_bytes: 0,
+    };
+    let mut raw = Vec::with_capacity(5120);
+    raw.extend_from_slice(b"S3SE");
+    raw.resize(5120, 0x4C);
+    let blob_bytes = Bytes::from(raw);
+    let reference = ObjectRef {
+        key: "k/fence-l131".into(),
+        bytes: blob_bytes.len() as u64,
+        sha256: checksum(&blob_bytes),
+    };
+
+    {
+        let initial =
+            CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+        assert_eq!(
+            initial
+                .start_insert(&reference, blob_bytes.clone(), Some([0x11; 32]))
+                .unwrap()
+                .await
+                .unwrap(),
+            CacheWriteOutcome::Stored
+        );
+    }
+
+    let reopened = CiphertextCache::new_with_options(root.path(), limits, None, 4, true).unwrap();
+    let r1 = reopened.resident_id(&reference).unwrap();
+    assert!(matches!(
+        reopened.open_for_range_reads(&reference, true).await,
+        super::OpenRangeReadOutcome::LegacyFallback(Some(id)) if id == r1
+    ));
+
+    // Whole-object read completes and returns resident_id == r1.
+    let verified = reopened.get_verified(&reference).await;
+    assert!(matches!(
+        verified,
+        super::VerifiedCacheRead::Hit { ref bytes, resident_id }
+            if resident_id == r1 && bytes == &blob_bytes
+    ));
+
+    // Concurrent replacement installs r2 with distinct verified header digest before stale r1
+    // promotion runs.
+    let modern_hdr_2 = [0x22; 32];
+    assert_eq!(
+        reopened
+            .start_insert(&reference, blob_bytes, Some(modern_hdr_2))
+            .unwrap()
+            .await
+            .unwrap(),
+        CacheWriteOutcome::Stored
+    );
+    let r2 = reopened.resident_id(&reference).unwrap();
+    assert_ne!(r2, r1);
+
+    // Stale r1 promotion must be ignored and never overwrite r2's verified metadata.
+    reopened.mark_digest_verified(&reference.sha256, r1, reference.bytes, Some([0x11; 32]));
+    let super::OpenRangeReadOutcome::Hit(backend) =
+        reopened.open_for_range_reads(&reference, true).await
+    else {
+        panic!("expected sparse hit on healthy r2");
+    };
+    assert_eq!(backend.resident_id(), r2);
+    assert_eq!(backend.header_sha256(), Some(modern_hdr_2));
+}
+
+#[test]
+fn legacy_reload_deduplicates_and_bounds_physical_verification_across_manifest_wal_and_capacity() {
+    let fixture = |tag: u8| -> (ObjectRef, Bytes) {
+        let mut raw = Vec::with_capacity(5120);
+        raw.extend_from_slice(b"S3SE");
+        raw.resize(5120, tag);
+        let bytes = Bytes::from(raw);
+        let reference = ObjectRef {
+            key: format!("k/m141-{tag}"),
+            bytes: bytes.len() as u64,
+            sha256: checksum(&bytes),
+        };
+        (reference, bytes)
+    };
+
+    // 1. Repeated manifest rows, repeated WAL inserts, WAL-removed legacy entry, and bit-flipped
+    //    WAL legacy entry: physical verification runs at most once per surviving digest.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join(persistence::PERSISTENT_SUBDIR);
+        let entries_dir = cache_dir.join(persistence::ENTRIES_SUBDIR);
+        std::fs::create_dir_all(&entries_dir).unwrap();
+
+        let (valid_ref, valid_bytes) = fixture(0x11);
+        let (removed_ref, removed_bytes) = fixture(0x22);
+        let (flipped_ref, flipped_bytes) = fixture(0x33);
+
+        let valid_path = persistence::entry_blob_path(&entries_dir, &valid_ref.sha256, 1);
+        let removed_path = persistence::entry_blob_path(&entries_dir, &removed_ref.sha256, 2);
+        let flipped_path = persistence::entry_blob_path(&entries_dir, &flipped_ref.sha256, 3);
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+        std::fs::write(&removed_path, &removed_bytes).unwrap();
+        let mut bad_bytes = flipped_bytes.to_vec();
+        bad_bytes[128] ^= 0xFF;
+        std::fs::write(&flipped_path, bad_bytes).unwrap();
+
+        let charge = valid_ref.bytes.next_multiple_of(MIN_ENTRY_CHARGE);
+        let mut manifest = String::from("S3SEARCH_DISK_CACHE_MANIFEST\tv1\t1\n");
+        for _ in 0..500 {
+            manifest.push_str(&format!("S\t0\t{}\t{charge}\t1\n", valid_ref.sha256));
+        }
+        for _ in 0..200 {
+            manifest.push_str(&format!("S\t0\t{}\t{charge}\t2\n", removed_ref.sha256));
+        }
+        let manifest_digest = checksum(manifest.as_bytes());
+        manifest.push_str(&format!("SHA256\t{manifest_digest}\n"));
+        let manifest_path = cache_dir.join(MANIFEST_FILE);
+        std::fs::write(&manifest_path, manifest).unwrap();
+
+        let mut wal = String::new();
+        let mut op_seq = 2u64;
+        for _ in 0..200 {
+            let body = format!("+\t{op_seq}\tS\t0\t{}\t{charge}\t1", valid_ref.sha256);
+            let tag = &checksum(body.as_bytes())[..16];
+            wal.push_str(&format!("{body}\t{tag}\n"));
+            op_seq += 1;
+        }
+        let rm_body = format!("-\t{op_seq}\t{}\t2", removed_ref.sha256);
+        let rm_tag = &checksum(rm_body.as_bytes())[..16];
+        wal.push_str(&format!("{rm_body}\t{rm_tag}\n"));
+        op_seq += 1;
+        for _ in 0..200 {
+            let body = format!("+\t{op_seq}\tS\t0\t{}\t{charge}\t3", flipped_ref.sha256);
+            let tag = &checksum(body.as_bytes())[..16];
+            wal.push_str(&format!("{body}\t{tag}\n"));
+            op_seq += 1;
+        }
+        let wal_path = cache_dir.join(MANIFEST_WAL_FILE);
+        std::fs::write(&wal_path, wal).unwrap();
+
+        let (state, _, verify_calls) = persistence::load_persistent_state_counting(
+            &cache_dir,
+            &entries_dir,
+            &manifest_path,
+            &wal_path,
+            MIN_ENTRY_CHARGE * 64,
+            1024,
+        )
+        .unwrap();
+
+        assert_eq!(verify_calls, 2);
+        let surviving = state.entries.peek(&valid_ref.sha256).unwrap();
+        assert!(surviving.digest_verified);
+        assert_eq!(surviving.stored_bytes, Some(valid_ref.bytes));
+        assert!(state.entries.peek(&removed_ref.sha256).is_none());
+        assert!(state.entries.peek(&flipped_ref.sha256).is_none());
+        assert!(valid_path.exists());
+        assert!(!removed_path.exists());
+        assert!(!flipped_path.exists());
+    }
+
+    // 2. Capacity eviction during reload happens before legacy full-blob verification so evicted
+    //    legacy entries are never opened or hashed.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join(persistence::PERSISTENT_SUBDIR);
+        let entries_dir = cache_dir.join(persistence::ENTRIES_SUBDIR);
+        std::fs::create_dir_all(&entries_dir).unwrap();
+
+        let (evicted_ref, evicted_bytes) = fixture(0x44);
+        let (survivor_ref, survivor_bytes) = fixture(0x55);
+        let evicted_path = persistence::entry_blob_path(&entries_dir, &evicted_ref.sha256, 1);
+        let survivor_path = persistence::entry_blob_path(&entries_dir, &survivor_ref.sha256, 2);
+        std::fs::write(&evicted_path, &evicted_bytes).unwrap();
+        std::fs::write(&survivor_path, &survivor_bytes).unwrap();
+
+        let charge = evicted_ref.bytes.next_multiple_of(MIN_ENTRY_CHARGE);
+        let mut manifest = format!(
+            "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t2\n\
+             S\t0\t{}\t{charge}\t1\n\
+             S\t0\t{}\t{charge}\t2\n",
+            evicted_ref.sha256, survivor_ref.sha256
+        );
+        let manifest_digest = checksum(manifest.as_bytes());
+        manifest.push_str(&format!("SHA256\t{manifest_digest}\n"));
+        let manifest_path = cache_dir.join(MANIFEST_FILE);
+        let wal_path = cache_dir.join(MANIFEST_WAL_FILE);
+        std::fs::write(&manifest_path, manifest).unwrap();
+
+        let (state, _, verify_calls) = persistence::load_persistent_state_counting(
+            &cache_dir,
+            &entries_dir,
+            &manifest_path,
+            &wal_path,
+            charge,
+            1024,
+        )
+        .unwrap();
+
+        assert_eq!(verify_calls, 1);
+        assert!(state.entries.peek(&evicted_ref.sha256).is_none());
+        let survivor = state.entries.peek(&survivor_ref.sha256).unwrap();
+        assert!(survivor.digest_verified);
+        assert!(!evicted_path.exists());
+        assert!(survivor_path.exists());
+    }
 }

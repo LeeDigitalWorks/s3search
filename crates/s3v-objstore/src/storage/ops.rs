@@ -11,10 +11,151 @@ use super::{
 use crate::provider_timing::{ProviderCall, ProviderTimer, immutable_write_lock};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::TryStreamExt;
-use object_store::{ObjectMeta, ObjectStoreExt, PutMode, PutOptions, path::Path};
+use ciphertext_cache::{LocalDiskFailure, OpenRangeReadOutcome, VerifiedCacheRead};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions, path::Path,
+};
 use s3v_proto::{IndexId, MAX_BATCH_BYTES, ObjectRef, RequestDecision};
-use std::{sync::Arc, time::Duration};
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+#[derive(Debug)]
+struct CountingReadStore {
+    inner: Arc<dyn ObjectStore>,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl CountingReadStore {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            bytes_read: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Display for CountingReadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingReadStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for CountingReadStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let is_head = options.head;
+        let mut res = self.inner.get_opts(location, options).await?;
+        if !is_head {
+            match res.payload {
+                GetResultPayload::Stream(body) => {
+                    let bytes_read = Arc::clone(&self.bytes_read);
+                    res.payload = GetResultPayload::Stream(
+                        body.map(move |chunk| {
+                            if let Ok(bytes) = &chunk {
+                                bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            chunk
+                        })
+                        .boxed(),
+                    );
+                }
+                GetResultPayload::File(_, _) => {
+                    self.bytes_read.fetch_add(
+                        res.range.end.saturating_sub(res.range.start),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        let chunks = self.inner.get_ranges(location, ranges).await?;
+        let total: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        self.bytes_read.fetch_add(total, Ordering::Relaxed);
+        Ok(chunks)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
 
 /// One bounded page of objects under a prefix, with lookahead indicator.
 #[derive(Clone, Debug)]
@@ -107,11 +248,27 @@ impl ObjectStoreBlob {
                 store: &dyn object_store::ObjectStore,
                 path: &Path,
                 expected_bytes: u64,
+                expected_header_sha256: Option<[u8; 32]>,
                 ranges: &[std::ops::Range<u64>],
-            ) -> Result<Option<Vec<Bytes>>> {
+            ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
                 self.0
-                    .decrypt_ranges(context, store, path, expected_bytes, ranges)
+                    .decrypt_ranges(
+                        context,
+                        store,
+                        path,
+                        expected_bytes,
+                        expected_header_sha256,
+                        ranges,
+                    )
                     .await
+            }
+
+            fn verified_header_sha256(&self, encoded: &[u8]) -> Option<[u8; 32]> {
+                self.0.verified_header_sha256(encoded)
+            }
+
+            fn requires_verified_header_for_disk_ranges(&self) -> bool {
+                self.0.requires_verified_header_for_disk_ranges()
             }
 
             fn inspect(_encoded: &[u8]) -> Result<crate::CipherIdentity> {
@@ -564,7 +721,35 @@ impl ObjectStoreBlob {
         .map_err(|_| Error::Dependency("slot object read deadline exceeded".into()))?
     }
 
+    fn promote_verified_resident(
+        &self,
+        disk: &ciphertext_cache::CiphertextCache,
+        reference: &ObjectRef,
+        resident_id: u64,
+        encoded: &[u8],
+    ) {
+        let header_sha256 = self
+            .codec
+            .as_deref()
+            .and_then(|codec| codec.verified_header_sha256(encoded));
+        disk.mark_digest_verified(
+            &reference.sha256,
+            resident_id,
+            encoded.len() as u64,
+            header_sha256,
+        );
+    }
+
     pub(super) async fn read_committed(&self, path: &Path, reference: &ObjectRef) -> Result<Bytes> {
+        self.read_committed_inner(path, reference, true).await
+    }
+
+    async fn read_committed_inner(
+        &self,
+        path: &Path,
+        reference: &ObjectRef,
+        try_disk: bool,
+    ) -> Result<Bytes> {
         let protected_checkpoint =
             self.codec.is_some() && reference.key.split('/').nth(5) == Some("checkpoints");
         let disk = if protected_checkpoint {
@@ -572,13 +757,34 @@ impl ObjectStoreBlob {
         } else {
             None
         };
-        if let Some(disk) = disk
-            && let ciphertext_cache::CacheReadOutcome::Hit(encoded) = disk.get(reference).await
-        {
-            if let Some(metrics) = &self.metrics {
-                metrics.observe_checkpoint_storage_read("disk", reference.bytes);
+        if try_disk && let Some(disk) = disk {
+            match disk.get_verified(reference).await {
+                VerifiedCacheRead::Hit {
+                    bytes: encoded,
+                    resident_id,
+                } => {
+                    self.promote_verified_resident(disk, reference, resident_id, &encoded);
+                    if let Some(metrics) = &self.metrics {
+                        metrics.observe_checkpoint_storage_read("disk", reference.bytes);
+                    }
+                    return Ok(encoded);
+                }
+                VerifiedCacheRead::LengthMismatch {
+                    bytes: encoded,
+                    resident_id,
+                } => {
+                    self.promote_verified_resident(disk, reference, resident_id, &encoded);
+                    return Err(Error::Corrupt(
+                        "object reference length mismatch".to_string(),
+                    ));
+                }
+                VerifiedCacheRead::Miss
+                | VerifiedCacheRead::Missing { .. }
+                | VerifiedCacheRead::Busy
+                | VerifiedCacheRead::Corrupt { .. }
+                | VerifiedCacheRead::Timeout
+                | VerifiedCacheRead::Error => {}
             }
-            return Ok(encoded);
         }
         let encoded = self
             .read_encoded(path, Some(reference.bytes))
@@ -594,7 +800,11 @@ impl ObjectStoreBlob {
             // The permit is reserved before scheduling, and the handle is
             // intentionally detached. Optional disk writes cannot discard
             // already verified object bytes or consume their read deadline.
-            drop(disk.start_insert(reference, encoded.clone()));
+            let header_sha256 = self
+                .codec
+                .as_deref()
+                .and_then(|codec| codec.verified_header_sha256(&encoded));
+            drop(disk.start_insert(reference, encoded.clone(), header_sha256));
         }
         Ok(encoded)
     }
@@ -920,6 +1130,37 @@ impl BlobStore for ObjectStoreBlob {
         .map_err(|_| Error::Dependency("object read deadline exceeded".into()))?
     }
 
+    fn max_concurrent_range_batches(&self) -> usize {
+        let lane_limit = match current_pending_lane() {
+            PendingLane::Query => self
+                .query_pending
+                .as_ref()
+                .map_or(usize::MAX, |s| s.available_permits().max(1)),
+            PendingLane::Background => self
+                .background_pending
+                .as_ref()
+                .map_or(usize::MAX, |s| s.available_permits().max(1)),
+            PendingLane::Priority => usize::MAX,
+        };
+        let io_limit = self
+            .io_capacity
+            .0
+            .min(self.io_capacity.1)
+            .min(self.permits.available_permits().max(1))
+            .min(self.admission.available_permits().max(1))
+            .min(lane_limit)
+            .max(1);
+        let codec_limit = self
+            .codec
+            .as_ref()
+            .map_or(usize::MAX, |codec| codec.max_concurrent_operations());
+        let disk_limit = self
+            .checkpoint_disk
+            .as_ref()
+            .map_or(usize::MAX, |disk| disk.max_concurrent_operations());
+        io_limit.min(codec_limit).min(disk_limit).clamp(1, 4)
+    }
+
     async fn get_plaintext_ranges(
         &self,
         reference: &ObjectRef,
@@ -940,42 +1181,190 @@ impl BlobStore for ObjectStoreBlob {
             } else {
                 None
             };
-            if let Some(disk) = disk
-                && let ciphertext_cache::CacheReadOutcome::Hit(encoded) = disk.get(reference).await
-            {
-                if let Some(metrics) = &self.metrics {
-                    metrics.observe_checkpoint_storage_read("disk", reference.bytes);
+            let mut try_whole_disk_get = self.codec.is_none();
+            let mut allow_remote_sparse = true;
+            let mut expected_header_sha256: Option<[u8; 32]> = None;
+            let mut legacy_resident_id: Option<u64> = None;
+            if let (Some(disk), Some(codec)) = (disk, &self.codec) {
+                match disk
+                    .open_for_range_reads(
+                        reference,
+                        codec.requires_verified_header_for_disk_ranges(),
+                    )
+                    .await
+                {
+                    OpenRangeReadOutcome::Hit(disk_backend) => {
+                        expected_header_sha256 = disk_backend.header_sha256();
+                        let context = encryption_context(&reference.key)?;
+                        match codec
+                            .decrypt_ranges(
+                                &context,
+                                &disk_backend,
+                                &path,
+                                reference.bytes,
+                                expected_header_sha256,
+                                ranges,
+                            )
+                            .await
+                        {
+                            Ok(Some(slices)) => {
+                                if slices.len() != ranges.len() {
+                                    return Err(Error::Corrupt(
+                                        "decrypted range count mismatch".into(),
+                                    ));
+                                }
+                                if let Some(metrics) = &self.metrics {
+                                    metrics.observe_checkpoint_storage_read(
+                                        "disk",
+                                        disk_backend.bytes_read(),
+                                    );
+                                }
+                                disk.observe("read", "hit");
+                                return Ok(slices);
+                            }
+                            Ok(None) => {
+                                // Legacy/non-chunked format: fall back to whole-object disk cache.
+                                try_whole_disk_get = true;
+                                allow_remote_sparse = false;
+                            }
+                            Err(err) => match disk_backend.failure_kind() {
+                                LocalDiskFailure::Busy => {
+                                    disk.observe("read", "busy");
+                                }
+                                LocalDiskFailure::Timeout => {
+                                    disk.observe("read", "timeout");
+                                }
+                                LocalDiskFailure::Missing => {
+                                    disk.observe("read", "missing");
+                                    disk.invalidate_corrupt_resident(
+                                        &reference.sha256,
+                                        disk_backend.resident_id(),
+                                    )
+                                    .await;
+                                }
+                                LocalDiskFailure::Corrupt => {
+                                    disk.observe("read", "corrupt");
+                                    disk.invalidate_corrupt_resident(
+                                        &reference.sha256,
+                                        disk_backend.resident_id(),
+                                    )
+                                    .await;
+                                }
+                                LocalDiskFailure::Io => {
+                                    disk.observe("read", "error");
+                                }
+                                LocalDiskFailure::InvalidRequest => {
+                                    return Err(err.into_error());
+                                }
+                                LocalDiskFailure::None => match err {
+                                    crate::RangeDecryptError::CiphertextCorrupt(_) => {
+                                        disk.observe("read", "corrupt");
+                                        disk.invalidate_corrupt_resident(
+                                            &reference.sha256,
+                                            disk_backend.resident_id(),
+                                        )
+                                        .await;
+                                    }
+                                    crate::RangeDecryptError::Other(err) => return Err(err),
+                                },
+                            },
+                        }
+                    }
+                    OpenRangeReadOutcome::LegacyFallback(resident_id) => {
+                        try_whole_disk_get = true;
+                        allow_remote_sparse = false;
+                        legacy_resident_id = resident_id;
+                    }
+                    OpenRangeReadOutcome::RequireVerifiedWholeRead => {
+                        allow_remote_sparse = false;
+                    }
+                    OpenRangeReadOutcome::LengthMismatch => {
+                        return Err(Error::Corrupt(
+                            "object reference length mismatch".to_string(),
+                        ));
+                    }
+                    OpenRangeReadOutcome::Error(None)
+                        if codec.requires_verified_header_for_disk_ranges() =>
+                    {
+                        allow_remote_sparse = false;
+                    }
+                    OpenRangeReadOutcome::Miss(sha)
+                    | OpenRangeReadOutcome::Busy(sha)
+                    | OpenRangeReadOutcome::Timeout(sha)
+                    | OpenRangeReadOutcome::Missing(sha)
+                    | OpenRangeReadOutcome::Corrupt(sha)
+                    | OpenRangeReadOutcome::Error(sha) => {
+                        expected_header_sha256 = sha;
+                    }
                 }
-                let plaintext = self
-                    .decrypt_committed_payload(&reference.key, encoded)
-                    .await?;
-                return Ok(s3v_format::layout::slice_plaintext_ranges(
-                    &plaintext, ranges,
-                )?);
             }
-            if let Some(codec) = &self.codec {
+            if try_whole_disk_get && let Some(disk) = disk {
+                match disk.get_verified(reference).await {
+                    VerifiedCacheRead::Hit {
+                        bytes: encoded,
+                        resident_id,
+                    } => {
+                        self.promote_verified_resident(disk, reference, resident_id, &encoded);
+                        if let Some(metrics) = &self.metrics {
+                            metrics.observe_checkpoint_storage_read("disk", reference.bytes);
+                        }
+                        let plaintext = self
+                            .decrypt_committed_payload(&reference.key, encoded)
+                            .await?;
+                        return Ok(s3v_format::layout::slice_plaintext_ranges(
+                            &plaintext, ranges,
+                        )?);
+                    }
+                    VerifiedCacheRead::LengthMismatch {
+                        bytes: encoded,
+                        resident_id,
+                    } => {
+                        self.promote_verified_resident(disk, reference, resident_id, &encoded);
+                        return Err(Error::Corrupt(
+                            "object reference length mismatch".to_string(),
+                        ));
+                    }
+                    VerifiedCacheRead::Corrupt { resident_id }
+                    | VerifiedCacheRead::Missing { resident_id } => {
+                        if let Some(id) = resident_id.or(legacy_resident_id) {
+                            disk.invalidate_corrupt_resident(&reference.sha256, id)
+                                .await;
+                        }
+                    }
+                    VerifiedCacheRead::Busy
+                    | VerifiedCacheRead::Timeout
+                    | VerifiedCacheRead::Error
+                    | VerifiedCacheRead::Miss => {}
+                }
+            }
+            if allow_remote_sparse && let Some(codec) = &self.codec {
                 let context = encryption_context(&reference.key)?;
+                let encoded_store = CountingReadStore::new(Arc::clone(&self.backend));
                 if let Some(slices) = codec
                     .decrypt_ranges(
                         &context,
-                        self.backend.as_ref(),
+                        &encoded_store,
                         &path,
                         reference.bytes,
+                        expected_header_sha256,
                         ranges,
                     )
-                    .await?
+                    .await
+                    .map_err(crate::RangeDecryptError::into_error)?
                 {
                     if slices.len() != ranges.len() {
                         return Err(Error::Corrupt("decrypted range count mismatch".into()));
                     }
                     if protected_checkpoint && let Some(metrics) = &self.metrics {
-                        let read_bytes: u64 = slices.iter().map(|s| s.len() as u64).sum();
-                        metrics.observe_checkpoint_storage_read("object", read_bytes);
+                        metrics
+                            .observe_checkpoint_storage_read("object", encoded_store.bytes_read());
                     }
                     return Ok(slices);
                 }
             }
-            let encoded = self.read_committed(&path, reference).await?;
+            let encoded = self
+                .read_committed_inner(&path, reference, !try_whole_disk_get)
+                .await?;
             let plaintext = self
                 .decrypt_committed_payload(&reference.key, encoded)
                 .await?;

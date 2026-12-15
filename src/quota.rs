@@ -247,6 +247,9 @@ impl crate::storage::BlobStore for ReservedBlobStore {
     ) -> Result<Vec<bytes::Bytes>> {
         self.inner.get_plaintext_ranges(reference, ranges).await
     }
+    fn max_concurrent_range_batches(&self) -> usize {
+        self.inner.max_concurrent_range_batches()
+    }
     async fn delete(
         &self,
         id: &crate::model::IndexId,

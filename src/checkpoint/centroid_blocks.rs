@@ -550,6 +550,18 @@ fn shift_range(range: std::ops::Range<u64>, base_offset: u64) -> Result<std::ops
     Ok(start..end)
 }
 
+async fn fetch_range_batch(
+    store: &dyn BlobStore,
+    reference: &ObjectRef,
+    chunk: &[std::ops::Range<u64>],
+) -> Result<Vec<Bytes>> {
+    let batch = store.get_plaintext_ranges(reference, chunk).await?;
+    if batch.len() != chunk.len() {
+        return Err(corrupt("columnar range response count mismatch"));
+    }
+    Ok(batch)
+}
+
 async fn fetch_ranges_chunked(
     store: &dyn BlobStore,
     reference: &ObjectRef,
@@ -558,12 +570,18 @@ async fn fetch_ranges_chunked(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity(ranges.len());
-    for chunk in ranges.chunks(512) {
-        out.extend(store.get_plaintext_ranges(reference, chunk).await?);
+    if ranges.len() <= 512 {
+        return fetch_range_batch(store, reference, ranges).await;
     }
-    if out.len() != ranges.len() {
-        return Err(corrupt("columnar range response count mismatch"));
+    let batch_futs: Vec<_> = ranges
+        .chunks(512)
+        .map(|chunk| fetch_range_batch(store, reference, chunk))
+        .collect();
+    let mut out = Vec::with_capacity(ranges.len());
+    let concurrency = store.max_concurrent_range_batches().clamp(1, 4);
+    let mut batches = futures::stream::iter(batch_futs).buffered(concurrency);
+    while let Some(batch) = batches.next().await {
+        out.extend(batch?);
     }
     Ok(out)
 }
@@ -2813,8 +2831,8 @@ mod tests {
             metric: crate::model::Metric::Cosine,
         };
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut docs = Vec::with_capacity(640);
-        for idx in 0..640usize {
+        let mut docs = Vec::with_capacity(1280);
+        for idx in 0..1280usize {
             let mut vector = Vec::with_capacity(schema.dimension);
             for _ in 0..schema.dimension {
                 state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -2847,7 +2865,7 @@ mod tests {
         let encoded_rerank = s3v_format::encode_columnar_rerank_pages_with_meta(
             &id,
             &schema,
-            640,
+            1280,
             s3v_format::VectorStoragePrecision::F16,
             docs.iter(),
             SCALED_RERANK_BLOCK_BYTES,
@@ -2875,7 +2893,7 @@ mod tests {
         )
         .unwrap();
         let index_cache = ColumnarRerankIndexCache::new();
-        let picked = [5usize, 320, 610];
+        let picked = [5usize, 640, 1250];
         let selected: Vec<SelectedRerankCandidate<'_>> = picked
             .iter()
             .map(|&idx| SelectedRerankCandidate {
@@ -2893,7 +2911,7 @@ mod tests {
             &store,
             &id,
             &schema,
-            640,
+            1280,
             &reference,
             true,
             SelectedRerankRequest {
@@ -2925,7 +2943,7 @@ mod tests {
             &recorder,
             &id,
             &schema,
-            640,
+            1280,
             &reference,
             true,
             SelectedRerankRequest {
@@ -2951,7 +2969,7 @@ mod tests {
         }
 
         // Full rerank read fallback on S3CB\x01 also unwraps cleanly.
-        let full_unwrapped = read_rerank_page(&store, &id, &schema, 640, &reference)
+        let full_unwrapped = read_rerank_page(&store, &id, &schema, 1280, &reference)
             .await
             .unwrap();
         assert_eq!(full_unwrapped.len(), docs.len());
@@ -2968,9 +2986,758 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            read_rerank_page(&store, &id, &schema, 640, &bad_ref).await,
+            read_rerank_page(&store, &id, &schema, 1280, &bad_ref).await,
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_ranges_chunked_executes_large_batches_concurrently_preserves_order_and_propagates_errors()
+     {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+
+        struct MockChunkedRangeStore {
+            batches: parking_lot::Mutex<Vec<(u64, usize)>>,
+            calls: AtomicUsize,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            hold_first_four: bool,
+            fail_on_call: Option<usize>,
+            gate_tx: tokio::sync::watch::Sender<bool>,
+            gate_rx: tokio::sync::watch::Receiver<bool>,
+        }
+
+        impl MockChunkedRangeStore {
+            fn new(hold_first_four: bool, fail_on_call: Option<usize>) -> Self {
+                let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+                Self {
+                    batches: parking_lot::Mutex::new(Vec::new()),
+                    calls: AtomicUsize::new(0),
+                    in_flight: AtomicUsize::new(0),
+                    max_in_flight: AtomicUsize::new(0),
+                    hold_first_four,
+                    fail_on_call,
+                    gate_tx,
+                    gate_rx,
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for MockChunkedRangeStore {
+            async fn put(&self, _key: &str, _bytes: Bytes) -> Result<ObjectRef> {
+                unreachable!("put unused in MockChunkedRangeStore")
+            }
+
+            async fn get(&self, _reference: &ObjectRef) -> Result<Bytes> {
+                unreachable!("get unused in MockChunkedRangeStore")
+            }
+
+            async fn get_plaintext_ranges(
+                &self,
+                _reference: &ObjectRef,
+                ranges: &[std::ops::Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                let call_idx = self.calls.fetch_add(1, SeqCst);
+                self.batches
+                    .lock()
+                    .push((ranges.first().map_or(0, |r| r.start), ranges.len()));
+
+                let active = self.in_flight.fetch_add(1, SeqCst) + 1;
+                self.max_in_flight.fetch_max(active, SeqCst);
+
+                struct InFlightGuard<'a>(&'a AtomicUsize);
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, SeqCst);
+                    }
+                }
+                let _guard = InFlightGuard(&self.in_flight);
+
+                if self.fail_on_call == Some(call_idx) {
+                    return Err(Error::Dependency(format!(
+                        "injected range batch failure at call {call_idx}"
+                    )));
+                }
+
+                // Hold the first 4 batches behind an async release gate until released,
+                // proving `buffered(4)` dispatches 4 concurrently while holding back the
+                // 5th batch until a slot opens.
+                if self.hold_first_four && call_idx < 4 {
+                    let mut rx = self.gate_rx.clone();
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        rx.wait_for(|&ready| ready),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "expected release gate for held batch {call_idx}: {e} (calls={}, in_flight={}, max_in_flight={})",
+                            self.calls.load(SeqCst),
+                            self.in_flight.load(SeqCst),
+                            self.max_in_flight.load(SeqCst)
+                        )
+                    })
+                    .expect("watch channel open");
+                }
+
+                Ok(ranges
+                    .iter()
+                    .map(|r| Bytes::copy_from_slice(&r.start.to_le_bytes()))
+                    .collect())
+            }
+        }
+
+        let reference = ObjectRef {
+            key: "v1/tenants/t/indexes/i/checkpoints/c/col.s3vr".into(),
+            bytes: 1_000_000,
+            sha256: "0".repeat(64),
+        };
+        let ranges: Vec<std::ops::Range<u64>> =
+            (0..2_124_u64).map(|i| (i * 8)..(i * 8 + 8)).collect();
+
+        // 1. Multi-batch path (> 512): 5 batches (512 * 4 + 76 = 2,124), concurrency capped at 4, exact order.
+        let store = Arc::new(MockChunkedRangeStore::new(true, None));
+        let fut = fetch_ranges_chunked(store.as_ref(), &reference, &ranges);
+        tokio::pin!(fut);
+
+        assert!(futures::poll!(&mut fut).is_pending());
+        assert!(futures::poll!(&mut fut).is_pending());
+        assert_eq!(
+            store.calls.load(SeqCst),
+            4,
+            "5th batch must not start while 4 batches are in flight"
+        );
+        assert_eq!(store.in_flight.load(SeqCst), 4);
+        assert_eq!(store.max_in_flight.load(SeqCst), 4);
+
+        let _ = store.gate_tx.send(true);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .expect("timed out waiting for fetch_ranges_chunked completion")
+            .unwrap();
+        assert_eq!(got.len(), ranges.len());
+        for (i, bytes) in got.iter().enumerate() {
+            assert_eq!(bytes.as_ref(), &(i as u64 * 8).to_le_bytes());
+        }
+        assert_eq!(store.calls.load(SeqCst), 5);
+        assert_eq!(store.in_flight.load(SeqCst), 0);
+        assert_eq!(store.max_in_flight.load(SeqCst), 4);
+        let mut recorded_batches = store.batches.lock().clone();
+        recorded_batches.sort_by_key(|(start, _)| *start);
+        assert_eq!(
+            recorded_batches,
+            vec![
+                (0, 512),
+                (512 * 8, 512),
+                (1024 * 8, 512),
+                (1536 * 8, 512),
+                (2048 * 8, 76),
+            ]
+        );
+
+        // 2. Single-batch fast path (<= 512) and empty path.
+        assert!(
+            fetch_ranges_chunked(store.as_ref(), &reference, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let small_store = MockChunkedRangeStore::new(false, None);
+        let small_got = fetch_ranges_chunked(&small_store, &reference, &ranges[..512])
+            .await
+            .unwrap();
+        assert_eq!(small_got.len(), 512);
+        assert_eq!(small_store.calls.load(SeqCst), 1);
+
+        // 3. Error propagation when one chunk batch fails.
+        let failing_store = MockChunkedRangeStore::new(false, Some(1));
+        let err = fetch_ranges_chunked(&failing_store, &reference, &ranges)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Dependency(ref msg) if msg.contains("injected range batch failure at call 1")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_ranges_chunked_single_crypto_permit_serializes_without_capacity_error() {
+        use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+        use crate::storage::query::{DeadlineQueryStore, QueryStore, RootQueryStore};
+        use object_store::ObjectStore;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+
+        #[derive(Debug)]
+        struct BarrierRangeStore {
+            inner: Arc<object_store::memory::InMemory>,
+            get_ranges_calls: AtomicUsize,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: tokio::sync::Notify,
+        }
+
+        impl std::fmt::Display for BarrierRangeStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "BarrierRangeStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for BarrierRangeStore {
+            async fn put_opts(
+                &self,
+                l: &object_store::path::Path,
+                p: object_store::PutPayload,
+                o: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(l, p, o).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                l: &object_store::path::Path,
+                o: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(l, o).await
+            }
+
+            async fn get_opts(
+                &self,
+                l: &object_store::path::Path,
+                o: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                self.inner.get_opts(l, o).await
+            }
+
+            async fn get_ranges(
+                &self,
+                l: &object_store::path::Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                struct InFlightGuard<'a>(&'a AtomicUsize);
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, SeqCst);
+                    }
+                }
+                let call = self.get_ranges_calls.fetch_add(1, SeqCst);
+                let active = self.in_flight.fetch_add(1, SeqCst) + 1;
+                let _guard = InFlightGuard(&self.in_flight);
+                let mut prev = self.max_in_flight.load(SeqCst);
+                while active > prev {
+                    match self
+                        .max_in_flight
+                        .compare_exchange_weak(prev, active, SeqCst, SeqCst)
+                    {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                if call == 0 {
+                    let notified = self.release.notified();
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    notified.await;
+                }
+                self.inner.get_ranges(l, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locs: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locs)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                p: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(p).await
+            }
+
+            async fn copy_opts(
+                &self,
+                f: &object_store::path::Path,
+                t: &object_store::path::Path,
+                o: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(f, t, o).await
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let barrier = Arc::new(BarrierRangeStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            get_ranges_calls: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: tokio::sync::Notify::new(),
+        });
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([31; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys).with_operation_limit(1));
+        let store = crate::storage::ObjectStoreBlob::new(barrier.clone()).with_encryption(codec);
+
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut raw = Vec::with_capacity(256 * 1024);
+        while raw.len() < 256 * 1024 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            raw.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        let payload = Bytes::from(raw);
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000007/l1-rerank/0/0/0";
+        let reference = store.put(key, payload.clone()).await.unwrap();
+
+        let deadline_store = DeadlineQueryStore {
+            store: &store,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            posting_wait: std::time::Duration::ZERO,
+        };
+        let root_query_store = RootQueryStore::new(&deadline_store);
+        let query_store = QueryStore::new(&root_query_store);
+        assert_eq!(store.max_concurrent_range_batches(), 1);
+        assert_eq!(deadline_store.max_concurrent_range_batches(), 1);
+        assert_eq!(query_store.max_concurrent_range_batches(), 1);
+
+        // 514 ranges across 2 batches (512 + 2) spanning bytes >= 80 KiB (past chunk 0 prefetch)
+        // so batch 1 hits `BarrierRangeStore::get_ranges` while holding the sole crypto permit.
+        let base = 80 * 1024_u64;
+        let ranges: Vec<std::ops::Range<u64>> = (0..514_u64)
+            .map(|i| (base + i * 8)..(base + i * 8 + 8))
+            .collect();
+
+        let read_fut = fetch_ranges_chunked(&query_store, &reference, &ranges);
+        let coord = async {
+            entered_rx
+                .await
+                .expect("first batch must reach BarrierRangeStore::get_ranges");
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(barrier.in_flight.load(SeqCst), 1);
+            assert_eq!(barrier.max_in_flight.load(SeqCst), 1);
+            assert_eq!(barrier.get_ranges_calls.load(SeqCst), 1);
+            barrier.release.notify_waiters();
+        };
+
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(read_fut, coord)
+        })
+        .await
+        .expect("single-permit fetch_ranges_chunked timed out");
+        let slices = result.expect("single crypto permit must serialize without capacity error");
+        assert_eq!(slices.len(), ranges.len());
+        for (range, got) in ranges.iter().zip(slices.iter()) {
+            assert_eq!(
+                got.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(barrier.max_in_flight.load(SeqCst), 1);
+        assert_eq!(barrier.get_ranges_calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_ranges_chunked_single_kms_permit_serializes_without_capacity_error() {
+        use crate::crypto::EnvelopeCodec;
+        use crate::kms::{DecryptedKey, GeneratedKey, KmsClient, KmsFailure, KmsKeyManager};
+        use crate::storage::query::{DeadlineQueryStore, QueryStore, RootQueryStore};
+        use aes_gcm::{
+            Aes256Gcm, KeyInit, Nonce,
+            aead::{Aead, Payload},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+
+        struct BarrierKmsClient {
+            kek: [u8; 32],
+            decrypt_calls: AtomicUsize,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: tokio::sync::Notify,
+        }
+
+        impl BarrierKmsClient {
+            fn aad(context: &std::collections::BTreeMap<String, String>) -> Vec<u8> {
+                let mut aad = Vec::new();
+                for (k, v) in context {
+                    aad.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    aad.extend_from_slice(k.as_bytes());
+                    aad.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                    aad.extend_from_slice(v.as_bytes());
+                }
+                aad
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl KmsClient for BarrierKmsClient {
+            async fn generate(
+                &self,
+                key_arn: &str,
+                context: std::collections::BTreeMap<String, String>,
+            ) -> std::result::Result<GeneratedKey, KmsFailure> {
+                let dek = [0x42u8; 32];
+                let cipher = Aes256Gcm::new_from_slice(&self.kek).unwrap();
+                let nonce = [0x11u8; 12];
+                let ct = cipher
+                    .encrypt(
+                        (&nonce).into(),
+                        Payload {
+                            msg: &dek,
+                            aad: &Self::aad(&context),
+                        },
+                    )
+                    .map_err(|_| KmsFailure::Unavailable)?;
+                let mut wrapped = nonce.to_vec();
+                wrapped.extend_from_slice(&ct);
+                Ok(GeneratedKey {
+                    key_id: key_arn.to_string(),
+                    plaintext: zeroize::Zeroizing::new(dek.to_vec()),
+                    ciphertext: wrapped,
+                })
+            }
+
+            async fn decrypt(
+                &self,
+                key_arn: &str,
+                ciphertext: &[u8],
+                context: std::collections::BTreeMap<String, String>,
+            ) -> std::result::Result<DecryptedKey, KmsFailure> {
+                struct Guard<'a>(&'a AtomicUsize);
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, SeqCst);
+                    }
+                }
+                let call = self.decrypt_calls.fetch_add(1, SeqCst);
+                let active = self.in_flight.fetch_add(1, SeqCst) + 1;
+                let _guard = Guard(&self.in_flight);
+                let mut prev = self.max_in_flight.load(SeqCst);
+                while active > prev {
+                    match self
+                        .max_in_flight
+                        .compare_exchange_weak(prev, active, SeqCst, SeqCst)
+                    {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                if call == 0 {
+                    let notified = self.release.notified();
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    notified.await;
+                }
+                let cipher = Aes256Gcm::new_from_slice(&self.kek).unwrap();
+                let nonce = Nonce::try_from(&ciphertext[..12]).map_err(|_| KmsFailure::Denied)?;
+                let pt = cipher
+                    .decrypt(
+                        &nonce,
+                        Payload {
+                            msg: &ciphertext[12..],
+                            aad: &Self::aad(&context),
+                        },
+                    )
+                    .map_err(|_| KmsFailure::Denied)?;
+                Ok(DecryptedKey {
+                    key_id: key_arn.to_string(),
+                    plaintext: zeroize::Zeroizing::new(pt),
+                })
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let kms_client = Arc::new(BarrierKmsClient {
+            kek: [0x5Au8; 32],
+            decrypt_calls: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: tokio::sync::Notify::new(),
+        });
+        let key_arn = "arn:aws:kms:us-east-1:123456789012:key/00000000-0000-4000-8000-000000000001";
+        let kms = Arc::new(
+            KmsKeyManager::new(
+                "tenant".into(),
+                key_arn.into(),
+                vec![key_arn.into()],
+                kms_client.clone(),
+            )
+            .unwrap()
+            .with_admission_limit(1),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(kms).with_operation_limit(4));
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let store = crate::storage::ObjectStoreBlob::new(mem).with_encryption(codec);
+
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let mut raw = Vec::with_capacity(256 * 1024);
+        while raw.len() < 256 * 1024 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            raw.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        let payload = Bytes::from(raw);
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000008/l1-rerank/0/0/0";
+        let reference = store.put(key, payload.clone()).await.unwrap();
+
+        let deadline_store = DeadlineQueryStore {
+            store: &store,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            posting_wait: std::time::Duration::ZERO,
+        };
+        let root_query_store = RootQueryStore::new(&deadline_store);
+        let query_store = QueryStore::new(&root_query_store);
+        assert_eq!(store.max_concurrent_range_batches(), 1);
+        assert_eq!(query_store.max_concurrent_range_batches(), 1);
+
+        let base = 80 * 1024_u64;
+        let ranges: Vec<std::ops::Range<u64>> = (0..514_u64)
+            .map(|i| (base + i * 8)..(base + i * 8 + 8))
+            .collect();
+
+        let read_fut = fetch_ranges_chunked(&query_store, &reference, &ranges);
+        let coord = async {
+            entered_rx
+                .await
+                .expect("first batch must enter KMS decrypt barrier");
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(kms_client.in_flight.load(SeqCst), 1);
+            assert_eq!(kms_client.max_in_flight.load(SeqCst), 1);
+            kms_client.release.notify_waiters();
+        };
+
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(read_fut, coord)
+        })
+        .await
+        .expect("single-KMS-permit fetch_ranges_chunked timed out");
+        let slices = result.expect("single KMS permit must serialize without Capacity(KMS calls)");
+        assert_eq!(slices.len(), ranges.len());
+        for (range, got) in ranges.iter().zip(slices.iter()) {
+            assert_eq!(
+                got.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(kms_client.max_in_flight.load(SeqCst), 1);
+        assert_eq!(kms_client.decrypt_calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_ranges_chunked_single_disk_permit_serves_locally_without_remote_fallback() {
+        use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+        use crate::storage::query::{DeadlineQueryStore, QueryStore, RootQueryStore};
+        use object_store::ObjectStore;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        };
+
+        #[derive(Debug)]
+        struct ToggleRemoteStore {
+            inner: Arc<object_store::memory::InMemory>,
+            fail_reads: AtomicBool,
+            get_calls: AtomicUsize,
+            get_ranges_calls: AtomicUsize,
+        }
+
+        impl std::fmt::Display for ToggleRemoteStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ToggleRemoteStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for ToggleRemoteStore {
+            async fn put_opts(
+                &self,
+                l: &object_store::path::Path,
+                p: object_store::PutPayload,
+                o: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(l, p, o).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                l: &object_store::path::Path,
+                o: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(l, o).await
+            }
+
+            async fn get_opts(
+                &self,
+                l: &object_store::path::Path,
+                o: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                self.get_calls.fetch_add(1, SeqCst);
+                if self.fail_reads.load(SeqCst) {
+                    return Err(object_store::Error::Generic {
+                        store: "toggle_remote",
+                        source: "remote unavailable".into(),
+                    });
+                }
+                self.inner.get_opts(l, o).await
+            }
+
+            async fn get_ranges(
+                &self,
+                l: &object_store::path::Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                self.get_ranges_calls.fetch_add(1, SeqCst);
+                if self.fail_reads.load(SeqCst) {
+                    return Err(object_store::Error::Generic {
+                        store: "toggle_remote",
+                        source: "remote unavailable".into(),
+                    });
+                }
+                self.inner.get_ranges(l, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locs: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locs)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                p: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(p).await
+            }
+
+            async fn copy_opts(
+                &self,
+                f: &object_store::path::Path,
+                t: &object_store::path::Path,
+                o: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(f, t, o).await
+            }
+        }
+
+        let remote = Arc::new(ToggleRemoteStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            fail_reads: AtomicBool::new(false),
+            get_calls: AtomicUsize::new(0),
+            get_ranges_calls: AtomicUsize::new(0),
+        });
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([39; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys).with_operation_limit(4));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::ObjectStoreBlob::new(remote.clone())
+            .with_encryption(codec)
+            .with_checkpoint_disk_cache_concurrency(1)
+            .with_checkpoint_disk_cache_limits(
+                disk_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits {
+                    capacity_bytes: 8 * 1024 * 1024,
+                    minimum_available_bytes: 0,
+                },
+            )
+            .unwrap();
+
+        let mut state = 0x243f_6a88_85a3_08d3_u64;
+        let mut raw = Vec::with_capacity(256 * 1024);
+        while raw.len() < 256 * 1024 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            raw.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        let payload = Bytes::from(raw);
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000009/l1-rerank/0/0/0";
+        let reference = store.put(key, payload.clone()).await.unwrap();
+        assert_eq!(store.get(&reference).await.unwrap(), payload);
+        store.checkpoint_disk_cache_idle().await;
+        assert!(store.checkpoint_cached_on_disk(&reference));
+
+        remote.fail_reads.store(true, SeqCst);
+        remote.get_calls.store(0, SeqCst);
+        remote.get_ranges_calls.store(0, SeqCst);
+
+        let deadline_store = DeadlineQueryStore {
+            store: &store,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            posting_wait: std::time::Duration::ZERO,
+        };
+        let root_query_store = RootQueryStore::new(&deadline_store);
+        let query_store = QueryStore::new(&root_query_store);
+        assert_eq!(store.max_concurrent_range_batches(), 1);
+        assert_eq!(query_store.max_concurrent_range_batches(), 1);
+
+        let base = 80 * 1024_u64;
+        let ranges: Vec<std::ops::Range<u64>> = (0..514_u64)
+            .map(|i| (base + i * 8)..(base + i * 8 + 8))
+            .collect();
+        let slices = fetch_ranges_chunked(&query_store, &reference, &ranges)
+            .await
+            .expect("single disk permit must serialize locally without remote fallback");
+        assert_eq!(slices.len(), ranges.len());
+        for (range, got) in ranges.iter().zip(slices.iter()) {
+            assert_eq!(
+                got.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(remote.get_calls.load(SeqCst), 0);
+        assert_eq!(remote.get_ranges_calls.load(SeqCst), 0);
     }
 }
 

@@ -287,7 +287,7 @@ impl Default for MetricsInner {
                     "error",
                 ],
             ),
-            ("eviction", vec!["capacity", "replacement"]),
+            ("eviction", vec!["capacity", "replacement", "corrupt"]),
         ] {
             for outcome in outcomes {
                 checkpoint_disk_cache_events.with_label_values(&[operation, outcome]);
@@ -1468,7 +1468,7 @@ impl Metrics {
                     | "reserve"
                     | "space_error"
                     | "error"
-            ) | ("eviction", "capacity" | "replacement")
+            ) | ("eviction", "capacity" | "replacement" | "corrupt")
         ) {
             self.checkpoint_disk_cache_events
                 .with_label_values(&[operation, outcome])
@@ -2142,5 +2142,15 @@ mod inner_unit_tests {
                 "expected zeroed {kind} after clearing sampler"
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_disk_cache_corrupt_eviction_metric_is_registered_and_encoded() {
+        let metrics = Metrics::default();
+        metrics.observe_checkpoint_disk_cache("eviction", "corrupt");
+        let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(text.contains(
+            "s3search_checkpoint_disk_cache_events_total{operation=\"eviction\",outcome=\"corrupt\"} 1\n"
+        ));
     }
 }

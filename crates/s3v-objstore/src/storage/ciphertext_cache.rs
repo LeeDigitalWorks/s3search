@@ -4,7 +4,15 @@ mod policy;
 mod tests;
 
 use super::StorageObserver;
+use async_trait::async_trait;
 use bytes::Bytes;
+use futures::{StreamExt, stream::BoxStream};
+use lru::LruCache;
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    path::Path as ObjectPath,
+};
 use persistence::{
     DIR_LOCK_FILE, ENTRIES_SUBDIR, MANIFEST_FILE, MANIFEST_WAL_FILE, MAX_PERSISTENT_ENTRIES,
     ManifestWriter, PERSISTENT_SUBDIR, WAL_COMPACT_BYTES, WAL_COMPACT_OPS, WalOp, encode_wal_op,
@@ -14,13 +22,15 @@ use policy::{CachedFile, Entries, ManifestEntry, Resident};
 use s3v_format::layout::{MAX_OBJECT_BYTES, checksum};
 use s3v_proto::ObjectRef;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::Write,
+    num::NonZeroUsize,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -92,13 +102,32 @@ fn wait_for_test_gate(gate: &Option<Arc<TestGate>>) {
     }
 }
 
+/// Bounded in-memory defense-in-depth retaining `(stored_bytes, header_sha256)` across
+/// recent resident evictions and retries. Cold remote sparse reads without a cached
+/// resident or retained binding remain governed by `BlobStore::get_plaintext_ranges`'s
+/// `S3SE` key/size/chunk-MAC authentication contract until manifest-level header digests
+/// are introduced in a future format wave.
+pub(super) const MAX_RETAINED_BINDINGS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RetainedDigestBinding {
+    pub(super) stored_bytes: u64,
+    pub(super) header_sha256: Option<[u8; 32]>,
+}
+
+pub(super) fn new_retained_bindings() -> LruCache<String, RetainedDigestBinding> {
+    LruCache::new(NonZeroUsize::new(MAX_RETAINED_BINDINGS).expect("non-zero capacity"))
+}
+
 struct State {
     entries: Entries,
+    retained_bindings: LruCache<String, RetainedDigestBinding>,
     charged: u64,
     next_op_seq: u64,
     pending_wal: VecDeque<WalOp>,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub(super) enum CacheReadOutcome {
     Hit(Bytes),
@@ -110,14 +139,26 @@ pub(super) enum CacheReadOutcome {
     Error,
 }
 
-impl CacheReadOutcome {
+#[derive(Debug, PartialEq)]
+pub(super) enum VerifiedCacheRead {
+    Hit { bytes: Bytes, resident_id: u64 },
+    LengthMismatch { bytes: Bytes, resident_id: u64 },
+    Miss,
+    Missing { resident_id: Option<u64> },
+    Busy,
+    Corrupt { resident_id: Option<u64> },
+    Timeout,
+    Error,
+}
+
+impl VerifiedCacheRead {
     fn label(&self) -> &'static str {
         match self {
-            Self::Hit(_) => "hit",
-            Self::Miss => "miss",
-            Self::Missing => "missing",
+            Self::Hit { .. } => "hit",
+            Self::LengthMismatch { .. } | Self::Miss => "miss",
+            Self::Missing { .. } => "missing",
             Self::Busy => "busy",
-            Self::Corrupt => "corrupt",
+            Self::Corrupt { .. } => "corrupt",
             Self::Timeout => "timeout",
             Self::Error => "error",
         }
@@ -184,8 +225,10 @@ impl CacheDirectory {
 /// object against its SHA-256 digest before returning plaintext.
 pub(super) struct CiphertextCache {
     state: Mutex<State>,
+    resident_ids: Mutex<HashMap<String, u64>>,
     manifest_writer: Mutex<ManifestWriter>,
     next_gen: AtomicU64,
+    next_resident_id: AtomicU64,
     directory: CacheDirectory,
     limits: CheckpointDiskCacheLimits,
     max_entries: usize,
@@ -195,7 +238,11 @@ pub(super) struct CiphertextCache {
     #[cfg(test)]
     read_gate: Option<Arc<TestGate>>,
     #[cfg(test)]
+    open_gate: Option<Arc<TestGate>>,
+    #[cfg(test)]
     write_gate: Option<Arc<TestGate>>,
+    #[cfg(test)]
+    read_wait_override: Option<Duration>,
 }
 
 impl CiphertextCache {
@@ -206,6 +253,34 @@ impl CiphertextCache {
             .try_lock()
             .ok()
             .is_some_and(|state| state.entries.peek(&reference.sha256).is_some())
+    }
+
+    pub(super) fn max_concurrent_operations(&self) -> usize {
+        self.concurrency
+            .min(self.operations.available_permits().max(1))
+    }
+
+    pub(super) fn mark_digest_verified(
+        &self,
+        digest: &str,
+        expected_resident_id: u64,
+        verified_bytes: u64,
+        header_sha256: Option<[u8; 32]>,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Ok(ids) = self.resident_ids.lock() else {
+            return;
+        };
+        if ids.get(digest).copied() != Some(expected_resident_id) {
+            return;
+        }
+        if let Some(resident) = state.entries.peek_mut(digest) {
+            resident.stored_bytes = Some(verified_bytes);
+            resident.header_sha256 = header_sha256;
+            resident.digest_verified = true;
+        }
     }
 
     #[cfg(test)]
@@ -291,6 +366,7 @@ impl CiphertextCache {
                 ),
                 State {
                     entries: Entries::new(limits.capacity_bytes),
+                    retained_bindings: new_retained_bindings(),
                     charged: 0,
                     next_op_seq: 1,
                     pending_wal: VecDeque::new(),
@@ -298,10 +374,18 @@ impl CiphertextCache {
                 1,
             )
         };
+        let next_resident_id = AtomicU64::new(1);
+        let mut resident_ids = HashMap::new();
+        for entry in initial_state.entries.snapshot_manifest() {
+            let id = next_resident_id.fetch_add(1, Ordering::Relaxed);
+            resident_ids.insert(entry.digest, id);
+        }
         let cache = Arc::new(Self {
             state: Mutex::new(initial_state),
+            resident_ids: Mutex::new(resident_ids),
             manifest_writer: Mutex::new(ManifestWriter::default()),
             next_gen: AtomicU64::new(initial_gen),
+            next_resident_id,
             directory,
             limits,
             max_entries,
@@ -311,7 +395,11 @@ impl CiphertextCache {
             #[cfg(test)]
             read_gate: None,
             #[cfg(test)]
+            open_gate: None,
+            #[cfg(test)]
             write_gate: None,
+            #[cfg(test)]
+            read_wait_override: None,
         });
         cache.publish_state();
         Ok(cache)
@@ -428,7 +516,7 @@ impl CiphertextCache {
         }
     }
 
-    fn observe(&self, operation: &'static str, outcome: &'static str) {
+    pub(super) fn observe(&self, operation: &'static str, outcome: &'static str) {
         if let Some(observer) = self.registered_observer() {
             observer.observe_checkpoint_disk_cache(operation, outcome);
         }
@@ -468,6 +556,40 @@ impl CiphertextCache {
             .map(|resident| resident.file.to_path_buf())
     }
 
+    fn read_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = self.read_wait_override {
+            return wait;
+        }
+        CACHE_READ_WAIT
+    }
+
+    #[cfg(test)]
+    pub(super) fn resident_id(&self, reference: &ObjectRef) -> Option<u64> {
+        self.resident_ids
+            .lock()
+            .ok()?
+            .get(&reference.sha256)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn gate_opens_for_test(
+        &mut self,
+        entered: std::sync::mpsc::Sender<()>,
+        release: tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        self.open_gate = Some(Arc::new(TestGate {
+            entered,
+            release: tokio::sync::Mutex::new(release),
+        }));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_read_wait_for_test(&mut self, wait: Duration) {
+        self.read_wait_override = Some(wait);
+    }
+
     #[cfg(test)]
     pub(super) fn gate_reads_for_test(
         &mut self,
@@ -492,16 +614,28 @@ impl CiphertextCache {
         }));
     }
 
+    #[cfg(test)]
     pub(super) async fn get(self: &Arc<Self>, reference: &ObjectRef) -> CacheReadOutcome {
+        match self.get_verified(reference).await {
+            VerifiedCacheRead::Hit { bytes, .. } => CacheReadOutcome::Hit(bytes),
+            VerifiedCacheRead::LengthMismatch { .. } | VerifiedCacheRead::Corrupt { .. } => {
+                CacheReadOutcome::Corrupt
+            }
+            VerifiedCacheRead::Miss => CacheReadOutcome::Miss,
+            VerifiedCacheRead::Missing { .. } => CacheReadOutcome::Missing,
+            VerifiedCacheRead::Busy => CacheReadOutcome::Busy,
+            VerifiedCacheRead::Timeout => CacheReadOutcome::Timeout,
+            VerifiedCacheRead::Error => CacheReadOutcome::Error,
+        }
+    }
+
+    pub(super) async fn get_verified(self: &Arc<Self>, reference: &ObjectRef) -> VerifiedCacheRead {
         let cache = self.clone();
         let digest = reference.sha256.clone();
-        let Ok(len) = usize::try_from(reference.bytes) else {
-            self.observe("read", "error");
-            return CacheReadOutcome::Error;
-        };
+        let expected_ref_bytes = reference.bytes;
         let Ok(permit) = self.operations.clone().try_acquire_owned() else {
             self.observe("read", "busy");
-            return CacheReadOutcome::Busy;
+            return VerifiedCacheRead::Busy;
         };
         let task = tokio::task::spawn_blocking(move || {
             // Drop order matters: `_permit` is declared before `cache` so the
@@ -511,60 +645,277 @@ impl CiphertextCache {
             let cache = cache;
             #[cfg(test)]
             wait_for_test_gate(&cache.read_gate);
-            let path = {
+            let (path, resident_id) = {
                 let mut state = cache.state.lock().map_err(|_| ())?;
+                let ids = cache.resident_ids.lock().map_err(|_| ())?;
                 let Some(cached) = state.entries.get(&digest) else {
-                    return Ok(CacheReadOutcome::Miss);
+                    return Ok(VerifiedCacheRead::Miss);
                 };
-                cached.file.to_path_buf()
+                let Some(&resident_id) = ids.get(&digest) else {
+                    return Ok(VerifiedCacheRead::Miss);
+                };
+                (cached.file.to_path_buf(), resident_id)
             };
             let file = match File::open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(CacheReadOutcome::Missing);
+                    return Ok(VerifiedCacheRead::Missing {
+                        resident_id: Some(resident_id),
+                    });
                 }
                 Err(_) => return Err(()),
             };
             let file_len = file.metadata().map_err(|_| ())?.len();
-            if file_len != len as u64 {
-                return Ok(CacheReadOutcome::Corrupt);
+            if file_len == 0 || file_len > MAX_OBJECT_BYTES as u64 {
+                return Ok(VerifiedCacheRead::Corrupt {
+                    resident_id: Some(resident_id),
+                });
             }
+            let Ok(read_len) = usize::try_from(file_len) else {
+                return Ok(VerifiedCacheRead::Corrupt {
+                    resident_id: Some(resident_id),
+                });
+            };
             if should_advise_sequential(file_len) {
                 advise_sequential_read(&file, file_len);
             }
-            let mut bytes = vec![0u8; len];
+            let mut bytes = vec![0u8; read_len];
             #[cfg(unix)]
             let read_result = std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, 0);
             #[cfg(not(unix))]
             let read_result = {
-                let mut file = file;
-                std::io::Read::read_exact(&mut file, &mut bytes)
+                let mut reader = &file;
+                std::io::Read::read_exact(&mut reader, &mut bytes)
             };
             match read_result {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Ok(CacheReadOutcome::Corrupt);
+                    return Ok(VerifiedCacheRead::Corrupt {
+                        resident_id: Some(resident_id),
+                    });
                 }
                 Err(_) => return Err(()),
             }
-            if checksum(&bytes) == digest {
-                Ok(CacheReadOutcome::Hit(Bytes::from(bytes)))
+            if file.metadata().map_err(|_| ())?.len() != file_len {
+                return Ok(VerifiedCacheRead::Corrupt {
+                    resident_id: Some(resident_id),
+                });
+            }
+            if checksum(&bytes) != digest {
+                return Ok(VerifiedCacheRead::Corrupt {
+                    resident_id: Some(resident_id),
+                });
+            }
+            if file_len == expected_ref_bytes {
+                Ok(VerifiedCacheRead::Hit {
+                    bytes: Bytes::from(bytes),
+                    resident_id,
+                })
             } else {
-                Ok(CacheReadOutcome::Corrupt)
+                Ok(VerifiedCacheRead::LengthMismatch {
+                    bytes: Bytes::from(bytes),
+                    resident_id,
+                })
             }
         });
-        let outcome = match tokio::time::timeout(CACHE_READ_WAIT, task).await {
-            Ok(result) => result.unwrap_or(Err(())).unwrap_or(CacheReadOutcome::Error),
-            Err(_) => CacheReadOutcome::Timeout,
+        let outcome = match tokio::time::timeout(self.read_wait(), task).await {
+            Ok(result) => result
+                .unwrap_or(Err(()))
+                .unwrap_or(VerifiedCacheRead::Error),
+            Err(_) => VerifiedCacheRead::Timeout,
         };
         self.observe("read", outcome.label());
         outcome
+    }
+
+    pub(super) async fn invalidate_corrupt_resident(
+        self: &Arc<Self>,
+        digest: &str,
+        expected_resident_id: u64,
+    ) {
+        let Ok(permit) = self.operations.clone().try_acquire_owned() else {
+            return;
+        };
+        let removed = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Ok(mut ids) = self.resident_ids.lock() else {
+                return;
+            };
+            if ids.get(digest).copied() != Some(expected_resident_id) {
+                return;
+            }
+            let Some(old) = state.entries.remove(digest) else {
+                ids.remove(digest);
+                return;
+            };
+            ids.remove(digest);
+            let (wal_op, file) = remove_entry_locked(
+                &mut state,
+                digest.to_owned(),
+                old,
+                self.directory.is_persistent(),
+            );
+            if let Some(op) = wal_op {
+                state.pending_wal.push_back(op);
+            }
+            self.observe("eviction", "corrupt");
+            self.observe_entry_state(&state);
+            file
+        };
+        let cache = Arc::clone(self);
+        let task = tokio::task::spawn_blocking(move || {
+            // Drop order matters: `_permit` is declared before `cache` so the
+            // `Arc<CiphertextCache>` (and any persistent `_dir_lock`) is always
+            // dropped before releasing the semaphore permit that unblocks `idle()`.
+            let _permit = permit;
+            let cache = cache;
+            unlink_cached_file(removed);
+            if cache.directory.is_persistent() {
+                let _ = cache.persist_manifest_or_wal();
+            }
+        });
+        let _ = tokio::time::timeout(self.read_wait(), task).await;
+    }
+
+    pub(super) async fn open_for_range_reads(
+        self: &Arc<Self>,
+        reference: &ObjectRef,
+        require_header_sha256: bool,
+    ) -> OpenRangeReadOutcome {
+        let (path, stored_bytes, header_sha256, resident_id) = {
+            let Ok(mut state) = self.state.lock() else {
+                self.observe("read", "error");
+                return OpenRangeReadOutcome::Error(None);
+            };
+            let Some(peeked) = state.entries.peek(&reference.sha256) else {
+                self.observe("read", "miss");
+                let Some(&binding) = state.retained_bindings.get(&reference.sha256) else {
+                    return OpenRangeReadOutcome::Miss(None);
+                };
+                if binding.stored_bytes != reference.bytes {
+                    return OpenRangeReadOutcome::LengthMismatch;
+                }
+                if let Some(header_sha256) = binding.header_sha256 {
+                    return OpenRangeReadOutcome::Miss(Some(header_sha256));
+                }
+                if require_header_sha256 {
+                    return OpenRangeReadOutcome::RequireVerifiedWholeRead;
+                }
+                return OpenRangeReadOutcome::Miss(None);
+            };
+            let Ok(ids) = self.resident_ids.lock() else {
+                self.observe("read", "error");
+                return OpenRangeReadOutcome::Error(None);
+            };
+            let resident_id = ids.get(&reference.sha256).copied();
+            if !peeked.digest_verified {
+                return OpenRangeReadOutcome::LegacyFallback(resident_id);
+            }
+            let Some(stored_bytes) = peeked.stored_bytes else {
+                return OpenRangeReadOutcome::LegacyFallback(resident_id);
+            };
+            if stored_bytes != reference.bytes {
+                self.observe("read", "miss");
+                return OpenRangeReadOutcome::LengthMismatch;
+            }
+            if require_header_sha256 && peeked.header_sha256.is_none() {
+                return OpenRangeReadOutcome::LegacyFallback(resident_id);
+            }
+            let Some(cached) = state.entries.get(&reference.sha256) else {
+                self.observe("read", "miss");
+                return OpenRangeReadOutcome::Miss(None);
+            };
+            let header_sha256 = cached.header_sha256;
+            let path = cached.file.to_path_buf();
+            let Some(resident_id) = resident_id else {
+                self.observe("read", "miss");
+                return OpenRangeReadOutcome::Miss(header_sha256);
+            };
+            (path, stored_bytes, header_sha256, resident_id)
+        };
+        let Ok(permit) = self.operations.clone().try_acquire_owned() else {
+            self.observe("read", "busy");
+            return OpenRangeReadOutcome::Busy(header_sha256);
+        };
+        let cache = Arc::clone(self);
+        enum OpenStep {
+            Opened(File),
+            Missing,
+            Corrupt,
+            Error,
+        }
+        let task = tokio::task::spawn_blocking(move || {
+            // Drop order matters: `_permit` is declared before `cache` so the
+            // `Arc<CiphertextCache>` (and any persistent `_dir_lock`) is always
+            // dropped before releasing the semaphore permit that unblocks `idle()`.
+            let _permit = permit;
+            let _cache = cache;
+            #[cfg(test)]
+            wait_for_test_gate(&_cache.open_gate);
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return OpenStep::Missing;
+                }
+                Err(_) => return OpenStep::Error,
+            };
+            let Ok(meta) = file.metadata() else {
+                return OpenStep::Error;
+            };
+            if meta.len() != stored_bytes {
+                return OpenStep::Corrupt;
+            }
+            OpenStep::Opened(file)
+        });
+        let step = match tokio::time::timeout(self.read_wait(), task).await {
+            Ok(Ok(step)) => step,
+            Ok(Err(_)) => {
+                self.observe("read", "error");
+                return OpenRangeReadOutcome::Error(header_sha256);
+            }
+            Err(_) => {
+                self.observe("read", "timeout");
+                return OpenRangeReadOutcome::Timeout(header_sha256);
+            }
+        };
+        match step {
+            OpenStep::Opened(file) => OpenRangeReadOutcome::Hit(DiskRangeBackend {
+                cache: Arc::clone(self),
+                file: Arc::new(file),
+                #[cfg(not(unix))]
+                seek_lock: Arc::new(Mutex::new(())),
+                expected_bytes: stored_bytes,
+                header_sha256,
+                resident_id,
+                bytes_read: Arc::new(AtomicU64::new(0)),
+                last_failure: Arc::new(AtomicU8::new(LocalDiskFailure::None as u8)),
+            }),
+            OpenStep::Missing => {
+                self.invalidate_corrupt_resident(&reference.sha256, resident_id)
+                    .await;
+                self.observe("read", "missing");
+                OpenRangeReadOutcome::Missing(header_sha256)
+            }
+            OpenStep::Corrupt => {
+                self.invalidate_corrupt_resident(&reference.sha256, resident_id)
+                    .await;
+                self.observe("read", "corrupt");
+                OpenRangeReadOutcome::Corrupt(header_sha256)
+            }
+            OpenStep::Error => {
+                self.observe("read", "error");
+                OpenRangeReadOutcome::Error(header_sha256)
+            }
+        }
     }
 
     pub(super) fn start_insert(
         self: &Arc<Self>,
         reference: &ObjectRef,
         encoded: Bytes,
+        header_sha256: Option<[u8; 32]>,
     ) -> CacheWriteStart {
         // Cache ciphertext-framed objects only, never unencrypted or unknown frames.
         if !encoded.starts_with(b"S3SE") {
@@ -647,44 +998,48 @@ impl CiphertextCache {
                         return CacheWriteOutcome::Error;
                     }
                 };
+                let mut ids = match cache.resident_ids.lock() {
+                    Ok(ids) => ids,
+                    Err(_) => {
+                        cache.observe("write", CacheWriteOutcome::Error.label());
+                        return CacheWriteOutcome::Error;
+                    }
+                };
                 // Repair a missing or corrupt file on the next authoritative read.
                 let mut removed = Vec::new();
                 let mut wal_ops = Vec::new();
+                let persistent = cache.directory.is_persistent();
                 let outcome = (|| {
                     if let Some(old) = state.entries.remove(&digest) {
-                        state.charged -= old.charge;
-                        let op_seq = state.next_op_seq;
-                        state.next_op_seq = state.next_op_seq.saturating_add(1);
-                        wal_ops.push(WalOp::Remove {
-                            op_seq,
-                            digest: digest.clone(),
-                            generation: old.generation,
-                        });
-                        removed.push(old.file);
+                        ids.remove(&digest);
+                        let (wal_op, file) =
+                            remove_entry_locked(&mut state, digest.clone(), old, persistent);
+                        wal_ops.extend(wal_op);
+                        removed.push(file);
                         cache.observe("eviction", "replacement");
                     }
                     while state.charged > cache.limits.capacity_bytes - charge
-                        || (cache.directory.is_persistent()
-                            && state.entries.len() >= cache.max_entries)
+                        || (persistent && state.entries.len() >= cache.max_entries)
                     {
                         let Some((evicted_digest, old)) = state.entries.evict() else {
                             return CacheWriteOutcome::Error;
                         };
-                        state.charged -= old.charge;
-                        let op_seq = state.next_op_seq;
-                        state.next_op_seq = state.next_op_seq.saturating_add(1);
-                        wal_ops.push(WalOp::Remove {
-                            op_seq,
-                            digest: evicted_digest,
-                            generation: old.generation,
-                        });
-                        removed.push(old.file);
+                        ids.remove(&evicted_digest);
+                        let (wal_op, file) =
+                            remove_entry_locked(&mut state, evicted_digest, old, persistent);
+                        wal_ops.extend(wal_op);
+                        removed.push(file);
                         cache.observe("eviction", "capacity");
                     }
                     state.charged = state.charged.saturating_add(charge);
-                    let resident = Resident::new(pending, charge, blob_gen);
+                    let stored_bytes = encoded.len() as u64;
+                    let resident =
+                        Resident::new(pending, stored_bytes, header_sha256, charge, blob_gen);
                     let queue = state.entries.insert(digest.clone(), resident);
-                    if cache.directory.is_persistent() {
+                    state.retained_bindings.pop(&digest);
+                    let resident_id = cache.next_resident_id.fetch_add(1, Ordering::Relaxed);
+                    ids.insert(digest.clone(), resident_id);
+                    if persistent {
                         let op_seq = state.next_op_seq;
                         state.next_op_seq = state.next_op_seq.saturating_add(1);
                         wal_ops.push(WalOp::Insert {
@@ -695,6 +1050,8 @@ impl CiphertextCache {
                                 digest,
                                 charge,
                                 generation: blob_gen,
+                                stored_bytes: Some(stored_bytes),
+                                header_sha256,
                             },
                         });
                         state.pending_wal.extend(wal_ops);
@@ -705,9 +1062,7 @@ impl CiphertextCache {
                 (outcome, removed)
             };
             for old_file in removed_files {
-                if let CachedFile::Persistent(path) = old_file {
-                    let _ = std::fs::remove_file(path);
-                }
+                unlink_cached_file(old_file);
             }
             if outcome == CacheWriteOutcome::Stored && cache.persist_manifest_or_wal().is_err() {
                 cache.observe("write", CacheWriteOutcome::Error.label());
@@ -727,9 +1082,461 @@ impl CiphertextCache {
         reference: &ObjectRef,
         encoded: Bytes,
     ) -> CacheWriteOutcome {
-        match self.start_insert(reference, encoded) {
+        match self.start_insert(reference, encoded, None) {
             Ok(task) => task.await.unwrap_or(CacheWriteOutcome::Error),
             Err(outcome) => outcome,
         }
+    }
+}
+
+fn remove_entry_locked(
+    state: &mut State,
+    digest: String,
+    old: Resident,
+    persistent: bool,
+) -> (Option<WalOp>, CachedFile) {
+    state.charged = state.charged.saturating_sub(old.charge);
+    if old.digest_verified
+        && let Some(stored_bytes) = old.stored_bytes
+    {
+        state.retained_bindings.put(
+            digest.clone(),
+            RetainedDigestBinding {
+                stored_bytes,
+                header_sha256: old.header_sha256,
+            },
+        );
+    }
+    let wal_op = if persistent {
+        let op_seq = state.next_op_seq;
+        state.next_op_seq = state.next_op_seq.saturating_add(1);
+        Some(WalOp::Remove {
+            op_seq,
+            digest,
+            generation: old.generation,
+        })
+    } else {
+        None
+    };
+    (wal_op, old.file)
+}
+
+fn unlink_cached_file(file: CachedFile) {
+    if let CachedFile::Persistent(path) = file {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum OpenRangeReadOutcome {
+    Hit(DiskRangeBackend),
+    LegacyFallback(Option<u64>),
+    RequireVerifiedWholeRead,
+    LengthMismatch,
+    Miss(Option<[u8; 32]>),
+    Busy(Option<[u8; 32]>),
+    Timeout(Option<[u8; 32]>),
+    Missing(Option<[u8; 32]>),
+    Corrupt(Option<[u8; 32]>),
+    Error(Option<[u8; 32]>),
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalDiskFailure {
+    None = 0,
+    Busy = 1,
+    Timeout = 2,
+    Missing = 3,
+    Corrupt = 4,
+    Io = 5,
+    InvalidRequest = 6,
+}
+
+impl LocalDiskFailure {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Busy,
+            2 => Self::Timeout,
+            3 => Self::Missing,
+            4 => Self::Corrupt,
+            5 => Self::Io,
+            6 => Self::InvalidRequest,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DiskRangeError {
+    Busy,
+    Timeout,
+    Missing,
+    Truncated,
+    InvalidRange { start: u64, end: u64, expected: u64 },
+    LengthOverflow,
+    Io(std::io::ErrorKind),
+    JoinFailed,
+}
+
+impl std::fmt::Display for DiskRangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("checkpoint disk cache busy"),
+            Self::Timeout => f.write_str("checkpoint disk cache read timed out"),
+            Self::Missing => f.write_str("cached ciphertext file missing"),
+            Self::Truncated => f.write_str("cached ciphertext file truncated or length mismatch"),
+            Self::InvalidRange {
+                start,
+                end,
+                expected,
+            } => write!(
+                f,
+                "invalid cached ciphertext range {start}..{end} for {expected}-byte object"
+            ),
+            Self::LengthOverflow => f.write_str("cached ciphertext range length overflow"),
+            Self::Io(kind) => write!(f, "cached ciphertext read failed: {kind:?}"),
+            Self::JoinFailed => f.write_str("cached ciphertext read task failed"),
+        }
+    }
+}
+
+impl std::error::Error for DiskRangeError {}
+
+fn not_implemented(operation: &str) -> object_store::Error {
+    object_store::Error::NotImplemented {
+        operation: operation.to_owned(),
+        implementer: "DiskRangeBackend".to_owned(),
+    }
+}
+
+fn disk_range_error(location: &ObjectPath, error: DiskRangeError) -> object_store::Error {
+    let _ = location;
+    object_store::Error::Generic {
+        store: "checkpoint_disk_cache",
+        source: Box::new(error),
+    }
+}
+
+/// Positional read-only `ObjectStore` adapter over an opened cached NVMe ciphertext file.
+pub(super) struct DiskRangeBackend {
+    cache: Arc<CiphertextCache>,
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    seek_lock: Arc<Mutex<()>>,
+    expected_bytes: u64,
+    header_sha256: Option<[u8; 32]>,
+    resident_id: u64,
+    bytes_read: Arc<AtomicU64>,
+    last_failure: Arc<AtomicU8>,
+}
+
+impl std::fmt::Debug for DiskRangeBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskRangeBackend")
+            .field("expected_bytes", &self.expected_bytes)
+            .field("resident_id", &self.resident_id)
+            .field("bytes_read", &self.bytes_read())
+            .field("failure_kind", &self.failure_kind())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for DiskRangeBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DiskRangeBackend")
+    }
+}
+
+impl DiskRangeBackend {
+    pub(super) fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn resident_id(&self) -> u64 {
+        self.resident_id
+    }
+
+    pub(super) fn header_sha256(&self) -> Option<[u8; 32]> {
+        self.header_sha256
+    }
+
+    pub(super) fn failure_kind(&self) -> LocalDiskFailure {
+        LocalDiskFailure::from_u8(self.last_failure.load(Ordering::Acquire))
+    }
+
+    fn set_failure(&self, kind: LocalDiskFailure) {
+        self.last_failure.store(kind as u8, Ordering::Release);
+    }
+
+    async fn read_ranges_inner(
+        &self,
+        location: &ObjectPath,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.set_failure(LocalDiskFailure::None);
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut specs = Vec::with_capacity(ranges.len());
+        let mut total_bytes = 0usize;
+        let max_batch = MAX_OBJECT_BYTES.saturating_mul(4);
+        for range in ranges {
+            if range.start > range.end || range.end > self.expected_bytes {
+                self.set_failure(LocalDiskFailure::InvalidRequest);
+                return Err(disk_range_error(
+                    location,
+                    DiskRangeError::InvalidRange {
+                        start: range.start,
+                        end: range.end,
+                        expected: self.expected_bytes,
+                    },
+                ));
+            }
+            let len_u64 = range.end - range.start;
+            let len = usize::try_from(len_u64).map_err(|_| {
+                self.set_failure(LocalDiskFailure::InvalidRequest);
+                disk_range_error(location, DiskRangeError::LengthOverflow)
+            })?;
+            total_bytes = total_bytes
+                .checked_add(len)
+                .filter(|&sum| sum <= max_batch)
+                .ok_or_else(|| {
+                    self.set_failure(LocalDiskFailure::InvalidRequest);
+                    disk_range_error(location, DiskRangeError::LengthOverflow)
+                })?;
+            specs.push((range.start, len));
+        }
+
+        let Ok(permit) = self.cache.operations.clone().try_acquire_owned() else {
+            self.set_failure(LocalDiskFailure::Busy);
+            return Err(disk_range_error(location, DiskRangeError::Busy));
+        };
+        let cache = Arc::clone(&self.cache);
+        let file = Arc::clone(&self.file);
+        #[cfg(not(unix))]
+        let seek_lock = Arc::clone(&self.seek_lock);
+        let expected_bytes = self.expected_bytes;
+        let bytes_read = Arc::clone(&self.bytes_read);
+
+        let task = tokio::task::spawn_blocking(
+            move || -> std::result::Result<Vec<Bytes>, DiskRangeError> {
+                // Drop order matters: `_permit` is declared before `cache` so the
+                // `Arc<CiphertextCache>` (and any persistent `_dir_lock`) is always
+                // dropped before releasing the semaphore permit that unblocks `idle()`.
+                let _permit = permit;
+                let _cache = cache;
+                #[cfg(test)]
+                wait_for_test_gate(&_cache.read_gate);
+                let file_len = file
+                    .metadata()
+                    .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            DiskRangeError::Missing
+                        } else {
+                            DiskRangeError::Io(err.kind())
+                        }
+                    })?
+                    .len();
+                if file_len != expected_bytes {
+                    return Err(DiskRangeError::Truncated);
+                }
+                let mut out = Vec::with_capacity(specs.len());
+                for (start, len) in specs {
+                    if len == 0 {
+                        out.push(Bytes::new());
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    #[cfg(unix)]
+                    let read_res =
+                        std::os::unix::fs::FileExt::read_exact_at(&*file, &mut buf, start);
+                    #[cfg(not(unix))]
+                    let read_res = {
+                        use std::io::{Read, Seek, SeekFrom};
+                        let _guard = seek_lock
+                            .lock()
+                            .map_err(|_| DiskRangeError::Io(std::io::ErrorKind::Other))?;
+                        let mut reader = &*file;
+                        reader
+                            .seek(SeekFrom::Start(start))
+                            .and_then(|_| reader.read_exact(&mut buf))
+                    };
+                    match read_res {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return Err(DiskRangeError::Truncated);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(DiskRangeError::Missing);
+                        }
+                        Err(err) => return Err(DiskRangeError::Io(err.kind())),
+                    }
+                    bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+                    out.push(Bytes::from(buf));
+                }
+                Ok(out)
+            },
+        );
+
+        match tokio::time::timeout(self.cache.read_wait(), task).await {
+            Ok(Ok(Ok(slices))) => Ok(slices),
+            Ok(Ok(Err(err))) => {
+                let kind = match &err {
+                    DiskRangeError::Busy => LocalDiskFailure::Busy,
+                    DiskRangeError::Timeout => LocalDiskFailure::Timeout,
+                    DiskRangeError::Missing => LocalDiskFailure::Missing,
+                    DiskRangeError::Truncated => LocalDiskFailure::Corrupt,
+                    DiskRangeError::InvalidRange { .. } | DiskRangeError::LengthOverflow => {
+                        LocalDiskFailure::InvalidRequest
+                    }
+                    DiskRangeError::Io(_) | DiskRangeError::JoinFailed => LocalDiskFailure::Io,
+                };
+                self.set_failure(kind);
+                Err(disk_range_error(location, err))
+            }
+            Ok(Err(_)) => {
+                self.set_failure(LocalDiskFailure::Io);
+                Err(disk_range_error(location, DiskRangeError::JoinFailed))
+            }
+            Err(_) => {
+                self.set_failure(LocalDiskFailure::Timeout);
+                Err(disk_range_error(location, DiskRangeError::Timeout))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for DiskRangeBackend {
+    async fn put_opts(
+        &self,
+        _location: &ObjectPath,
+        _payload: PutPayload,
+        _opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Err(not_implemented("put_opts"))
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _location: &ObjectPath,
+        _opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Err(not_implemented("put_multipart_opts"))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.set_failure(LocalDiskFailure::None);
+        if options.head
+            || options.if_match.is_some()
+            || options.if_none_match.is_some()
+            || options.if_modified_since.is_some()
+            || options.if_unmodified_since.is_some()
+            || options.version.is_some()
+        {
+            return Err(not_implemented("get_opts"));
+        }
+        let range = match options.range {
+            Some(GetRange::Bounded(range)) => range,
+            Some(GetRange::Offset(start)) => {
+                if start >= self.expected_bytes {
+                    self.set_failure(LocalDiskFailure::InvalidRequest);
+                    return Err(disk_range_error(
+                        location,
+                        DiskRangeError::InvalidRange {
+                            start,
+                            end: self.expected_bytes,
+                            expected: self.expected_bytes,
+                        },
+                    ));
+                }
+                start..self.expected_bytes
+            }
+            Some(GetRange::Suffix(len)) => {
+                self.expected_bytes.saturating_sub(len)..self.expected_bytes
+            }
+            None => 0..self.expected_bytes,
+        };
+        let bytes = self
+            .read_ranges_inner(location, std::slice::from_ref(&range))
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(Box::pin(futures::stream::once(
+                async move { Ok(bytes) },
+            ))),
+            meta: ObjectMeta {
+                location: location.clone(),
+                last_modified: Default::default(),
+                size: self.expected_bytes,
+                e_tag: None,
+                version: None,
+            },
+            range,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &ObjectPath,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.read_ranges_inner(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        futures::stream::once(async { Err(not_implemented("delete_stream")) }).boxed()
+    }
+
+    fn list(
+        &self,
+        _prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        futures::stream::once(async { Err(not_implemented("list")) }).boxed()
+    }
+
+    fn list_with_offset(
+        &self,
+        _prefix: Option<&ObjectPath>,
+        _offset: &ObjectPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        futures::stream::once(async { Err(not_implemented("list_with_offset")) }).boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        _prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        Err(not_implemented("list_with_delimiter"))
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &ObjectPath,
+        _to: &ObjectPath,
+        _options: CopyOptions,
+    ) -> object_store::Result<()> {
+        Err(not_implemented("copy_opts"))
+    }
+
+    async fn rename_opts(
+        &self,
+        _from: &ObjectPath,
+        _to: &ObjectPath,
+        _options: RenameOptions,
+    ) -> object_store::Result<()> {
+        Err(not_implemented("rename_opts"))
     }
 }

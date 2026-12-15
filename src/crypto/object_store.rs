@@ -15,7 +15,10 @@ fn key_context(context: &ScopedContext) -> KeyContext {
 
 fn cipher(error: Error) -> ObjectError {
     match error {
+        Error::Unauthorized => ObjectError::Unauthorized,
+        Error::Invalid(message) => ObjectError::Invalid(message),
         Error::Capacity(message) => ObjectError::Capacity(message),
+        Error::Corrupt(message) => ObjectError::Corrupt(message),
         Error::Dependency(message) => ObjectError::Dependency(message),
         Error::ObjectStorage { category, source } => {
             ObjectError::ObjectStorage { category, source }
@@ -44,21 +47,28 @@ impl ObjectCipher for EnvelopeCodec {
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
         expected_bytes: u64,
+        expected_header_sha256: Option<[u8; 32]>,
         ranges: &[std::ops::Range<u64>],
-    ) -> ObjectResult<Option<Vec<Bytes>>> {
+    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
         let mut usize_ranges = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let start = usize::try_from(range.start)
-                .map_err(|_| cipher(Error::Corrupt("plaintext range offset overflow".into())))?;
-            let end = usize::try_from(range.end)
-                .map_err(|_| cipher(Error::Corrupt("plaintext range offset overflow".into())))?;
+            let start = usize::try_from(range.start).map_err(|_| {
+                s3v_objstore::RangeDecryptError::Other(cipher(Error::Corrupt(
+                    "plaintext range offset overflow".into(),
+                )))
+            })?;
+            let end = usize::try_from(range.end).map_err(|_| {
+                s3v_objstore::RangeDecryptError::Other(cipher(Error::Corrupt(
+                    "plaintext range offset overflow".into(),
+                )))
+            })?;
             usize_ranges.push(start..end);
         }
         let target = super::VerifiedRangeTarget {
             expected_bytes,
-            expected_header_sha256: None,
+            expected_header_sha256,
         };
-        EnvelopeCodec::open_plaintext_ranges_verified(
+        EnvelopeCodec::open_plaintext_ranges_verified_classified(
             self,
             context,
             store,
@@ -68,7 +78,26 @@ impl ObjectCipher for EnvelopeCodec {
         )
         .await
         .map(Some)
-        .map_err(cipher)
+        .map_err(|err| match err {
+            super::ClassifiedRangeError::CiphertextCorrupt(err) => {
+                s3v_objstore::RangeDecryptError::CiphertextCorrupt(cipher(err))
+            }
+            super::ClassifiedRangeError::Other(err) => {
+                s3v_objstore::RangeDecryptError::Other(cipher(err))
+            }
+        })
+    }
+
+    fn verified_header_sha256(&self, encoded: &[u8]) -> Option<[u8; 32]> {
+        super::envelope_header_sha256(encoded)
+    }
+
+    fn requires_verified_header_for_disk_ranges(&self) -> bool {
+        true
+    }
+
+    fn max_concurrent_operations(&self) -> usize {
+        EnvelopeCodec::max_concurrent_operations(self)
     }
 
     fn evict_tenant(&self, tenant: &str) {
@@ -579,5 +608,1352 @@ mod tests {
                 .await,
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn cipher_and_object_error_round_trip_preserves_domain_variants() {
+        assert!(matches!(
+            Error::from(cipher(Error::Unauthorized)),
+            Error::Unauthorized
+        ));
+        assert!(matches!(
+            Error::from(cipher(Error::Invalid("bad key context".into()))),
+            Error::Invalid(msg) if msg == "bad key context"
+        ));
+        assert!(matches!(
+            Error::from(cipher(Error::Capacity("cpu saturated".into()))),
+            Error::Capacity(msg) if msg == "cpu saturated"
+        ));
+        assert!(matches!(
+            Error::from(cipher(Error::Corrupt("plaintext byte range out of bounds".into()))),
+            Error::Corrupt(msg) if msg == "plaintext byte range out of bounds"
+        ));
+        assert!(matches!(
+            Error::from(cipher(Error::Dependency("kms timeout".into()))),
+            Error::Dependency(msg) if msg == "kms timeout"
+        ));
+        assert!(matches!(
+            Error::from(cipher(Error::ObjectStorage {
+                category: "range read",
+                source: object_store::Error::Generic {
+                    store: "test",
+                    source: std::io::Error::other("io err").into(),
+                },
+            })),
+            Error::ObjectStorage {
+                category: "range read",
+                ..
+            }
+        ));
+        assert!(matches!(
+            Error::from(cipher(Error::NotFound)),
+            Error::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn production_adapter_preserves_nvme_cache_on_auth_capacity_dependency_and_oob_and_evicts_on_tamper()
+     {
+        use crate::{
+            crypto::{DataKey, KeyManager, WrappedKey},
+            storage::{BlobStore, ObjectStoreBlob},
+        };
+        use std::sync::{Mutex as StdMutex, atomic::Ordering::SeqCst};
+
+        #[derive(Clone, Copy)]
+        enum UnwrapFault {
+            None,
+            Unauthorized,
+            Capacity,
+            Dependency,
+        }
+
+        struct FaultableKeyManager {
+            inner: LocalKeyManager,
+            fault: StdMutex<UnwrapFault>,
+        }
+
+        #[async_trait]
+        impl KeyManager for FaultableKeyManager {
+            async fn generate_data_key(&self, context: &KeyContext) -> crate::Result<DataKey> {
+                self.inner.generate_data_key(context).await
+            }
+
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> crate::Result<SecretKey> {
+                let fault = *self.fault.lock().unwrap();
+                match fault {
+                    UnwrapFault::None => self.inner.unwrap_data_key(context, wrapped).await,
+                    UnwrapFault::Unauthorized => Err(Error::Unauthorized),
+                    UnwrapFault::Capacity => Err(Error::Capacity("kms throttled".into())),
+                    UnwrapFault::Dependency => Err(Error::Dependency("kms unavailable".into())),
+                }
+            }
+        }
+
+        fn find_cached_blob(dir: &std::path::Path, expected_len: u64) -> std::path::PathBuf {
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                for entry in std::fs::read_dir(&cur).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.is_file() && entry.metadata().unwrap().len() == expected_len {
+                        return path;
+                    }
+                }
+            }
+            panic!(
+                "cached blob of {expected_len} bytes not found under {}",
+                dir.display()
+            );
+        }
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let keys = Arc::new(FaultableKeyManager {
+            inner: LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([9; 32]))
+                .unwrap(),
+            fault: StdMutex::new(UnwrapFault::None),
+        });
+        let codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let enc_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(codec)
+            .with_checkpoint_disk_cache_limits(
+                disk_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+
+        let payload_bytes = Bytes::from(
+            (0..256 * 1024)
+                .map(|i| ((i * 17 + 3) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let ckpt_key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000002/l1-rerank/0/0/0";
+        let reference = enc_store
+            .put(ckpt_key, payload_bytes.clone())
+            .await
+            .unwrap();
+
+        // Populate NVMe disk cache with a full get().
+        assert_eq!(enc_store.get(&reference).await.unwrap(), payload_bytes);
+        enc_store.checkpoint_disk_cache_idle().await;
+        assert!(enc_store.checkpoint_cached_on_disk(&reference));
+
+        // 1. Unauthorized, Capacity, and Dependency from EnvelopeCodec/KMS return immediately
+        //    with zero remote S3 I/O and MUST preserve the healthy NVMe cache entry.
+        for (fault, check) in [
+            (
+                UnwrapFault::Unauthorized,
+                Box::new(|err: &Error| matches!(err, Error::Unauthorized))
+                    as Box<dyn Fn(&Error) -> bool>,
+            ),
+            (
+                UnwrapFault::Capacity,
+                Box::new(|err: &Error| matches!(err, Error::Capacity(_))),
+            ),
+            (
+                UnwrapFault::Dependency,
+                Box::new(|err: &Error| matches!(err, Error::Dependency(_))),
+            ),
+        ] {
+            counting.reset_counts();
+            enc_store.evict_tenant_cipher_cache("tenant");
+            *keys.fault.lock().unwrap() = fault;
+            let err = enc_store
+                .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..1024)))
+                .await
+                .unwrap_err();
+            assert!(check(&err), "unexpected error variant: {err:?}");
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+            assert!(
+                enc_store.checkpoint_cached_on_disk(&reference),
+                "non-corruption cipher error must preserve NVMe cache entry"
+            );
+        }
+
+        // Clear fault and verify NVMe disk cache still serves ranges with 0 remote S3 I/O.
+        *keys.fault.lock().unwrap() = UnwrapFault::None;
+        counting.reset_counts();
+        let ok_slices = enc_store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..1024)))
+            .await
+            .unwrap();
+        assert_eq!(ok_slices[0].as_ref(), &payload_bytes[0..1024]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        // 2. Out-of-bounds plaintext range (even with cold header cache) returns immediately
+        //    with zero remote S3 I/O and preserves the healthy NVMe cache entry.
+        counting.reset_counts();
+        enc_store.evict_tenant_cipher_cache("tenant");
+        let oob_err = enc_store
+            .get_plaintext_ranges(
+                &reference,
+                std::slice::from_ref(&(0..(payload_bytes.len() as u64 + 1))),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&oob_err, Error::Corrupt(msg) if msg == "plaintext byte range out of bounds"),
+            "unexpected OOB error: {oob_err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(enc_store.checkpoint_cached_on_disk(&reference));
+
+        counting.reset_counts();
+        let still_cached = enc_store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..1024)))
+            .await
+            .unwrap();
+        assert_eq!(still_cached[0].as_ref(), &payload_bytes[0..1024]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        // 3. Tampered cached ciphertext invalidates the NVMe cache entry and recovers from S3.
+        let cached_blob = find_cached_blob(disk_dir.path(), reference.bytes);
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&cached_blob)
+                .unwrap();
+            let tamper_offset = reference.bytes - 20;
+            file.seek(SeekFrom::Start(tamper_offset)).unwrap();
+            let mut b = [0u8; 1];
+            file.read_exact(&mut b).unwrap();
+            b[0] ^= 0xff;
+            file.seek(SeekFrom::Start(tamper_offset)).unwrap();
+            file.write_all(&b).unwrap();
+            file.flush().unwrap();
+        }
+
+        counting.reset_counts();
+        let tail_start = payload_bytes.len() as u64 - 1024;
+        let tail_end = payload_bytes.len() as u64;
+        let recovered = enc_store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(tail_start..tail_end)))
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered[0].as_ref(),
+            &payload_bytes[tail_start as usize..tail_end as usize]
+        );
+        assert!(
+            counting.get_calls.load(SeqCst) > 0 || counting.get_ranges_calls.load(SeqCst) > 0,
+            "expected remote S3 fallback after tampered NVMe chunk"
+        );
+        assert!(
+            !enc_store.checkpoint_cached_on_disk(&reference),
+            "tampered cached ciphertext must evict the NVMe cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_header_key_id_corruption_in_nvme_recovers_while_genuine_missing_key_propagates() {
+        use crate::{
+            crypto::{DataKey, KeyManager, WrappedKey},
+            storage::{BlobStore, ObjectStoreBlob},
+        };
+        use std::sync::{Mutex as StdMutex, atomic::Ordering::SeqCst};
+
+        struct RecordingKeyManager {
+            inner: LocalKeyManager,
+            unwrap_key_ids: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl KeyManager for RecordingKeyManager {
+            async fn generate_data_key(&self, context: &KeyContext) -> crate::Result<DataKey> {
+                self.inner.generate_data_key(context).await
+            }
+
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> crate::Result<SecretKey> {
+                self.unwrap_key_ids
+                    .lock()
+                    .unwrap()
+                    .push(wrapped.key_id.clone());
+                self.inner.unwrap_data_key(context, wrapped).await
+            }
+        }
+
+        fn find_blob(dir: &std::path::Path, expected_len: u64) -> std::path::PathBuf {
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                for entry in std::fs::read_dir(&cur).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.is_file() && entry.metadata().unwrap().len() == expected_len {
+                        return path;
+                    }
+                }
+            }
+            panic!("expected cached blob of length {expected_len}");
+        }
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let persistent_dir = disk_dir.path().to_path_buf();
+
+        // Register ONLY `"key"` (unregistered `"zey"` must never reach KMS unwrap).
+        let keys_v1 =
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([9; 32])).unwrap();
+        let recorded_unwraps = Arc::new(StdMutex::new(Vec::new()));
+        let recording_keys = Arc::new(RecordingKeyManager {
+            inner: keys_v1,
+            unwrap_key_ids: Arc::clone(&recorded_unwraps),
+        });
+
+        let ckpt_key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000003/l1-rerank/0/0/0";
+        let payload_bytes = Bytes::from(
+            (0..128 * 1024)
+                .map(|i| ((i * 29 + 5) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+
+        let reference = {
+            let codec = Arc::new(EnvelopeCodec::new(recording_keys.clone()));
+            let store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(codec)
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    &persistent_dir,
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            let reference = store.put(ckpt_key, payload_bytes.clone()).await.unwrap();
+            assert_eq!(store.get(&reference).await.unwrap(), payload_bytes);
+            store.checkpoint_disk_cache_idle().await;
+            assert!(store.checkpoint_cached_on_disk(&reference));
+            reference
+        };
+
+        // 1. Mutate the exact wrapped key_id field (`FIXED_HEADER..FIXED_HEADER + key_len`)
+        //    from `"key"` -> unregistered `"zey"` (same length, syntactically valid) using
+        //    the S3SE header layout rather than scanning random nonce prefix bytes.
+        //    Reopen with a completely fresh EnvelopeCodec (cold verified-header and DEK caches).
+        //    Must reject header digest BEFORE KMS unwrap (zero `unwrap_data_key` calls with
+        //    `"zey"`), evict the damaged NVMe entry, and recover exact plaintext from remote S3.
+        {
+            use crate::crypto::{FIXED_HEADER, parse_header_prefix};
+            let blob_path = find_blob(&persistent_dir, reference.bytes);
+            let mut raw = std::fs::read(&blob_path).unwrap();
+            let key_len = u16::from_le_bytes([raw[40], raw[41]]) as usize;
+            let key_end = FIXED_HEADER + key_len;
+            assert_eq!(&raw[FIXED_HEADER..key_end], b"key");
+            raw[FIXED_HEADER..key_end].copy_from_slice(b"zey");
+            assert_eq!(parse_header_prefix(&raw).unwrap().wrapped.key_id, "zey");
+            std::fs::write(&blob_path, &raw).unwrap();
+        }
+
+        {
+            let cold_codec = Arc::new(EnvelopeCodec::new(recording_keys.clone()));
+            let store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(cold_codec)
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    &persistent_dir,
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            assert!(store.checkpoint_cached_on_disk(&reference));
+
+            counting.reset_counts();
+            recorded_unwraps.lock().unwrap().clear();
+            let recovered = store
+                .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(recovered[0].as_ref(), &payload_bytes[0..2048]);
+            assert!(
+                counting.get_calls.load(SeqCst) > 0 || counting.get_ranges_calls.load(SeqCst) > 0,
+                "expected remote S3 recovery after cold header key_id tamper"
+            );
+            let unwraps = recorded_unwraps.lock().unwrap().clone();
+            assert!(
+                !unwraps.iter().any(|id| id == "zey"),
+                "tampered key_id 'zey' must be rejected BEFORE KMS unwrap: {unwraps:?}"
+            );
+            assert!(
+                !unwraps.is_empty() && unwraps.iter().all(|id| id == "key"),
+                "remote S3 recovery must unwrap only 'key': {unwraps:?}"
+            );
+            store.checkpoint_disk_cache_idle().await;
+            assert!(
+                store.checkpoint_cached_on_disk(&reference),
+                "M12.3 restart SHA-256 rejection must fall back to authoritative remote GET and repair NVMe"
+            );
+
+            // Clean post-repair read must hit repaired NVMe locally with 0 remote S3 GETs.
+            counting.reset_counts();
+            let post_repair = store
+                .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(post_repair[0].as_ref(), &payload_bytes[0..2048]);
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+            // Clear in-memory header/DEK caches while keeping the verified NVMe resident
+            // (`digest_verified == true`) so the next sparse read must parse NVMe's header.
+            store.evict_tenant_cipher_cache("tenant");
+
+            // In-process post-verification tamper (`digest_verified == true`): sparse NVMe
+            // header_sha256 catches `'zey'` before KMS unwrap, evicts the damaged resident,
+            // and recovers exact plaintext from remote S3.
+            {
+                use crate::crypto::{FIXED_HEADER, parse_header_prefix};
+                let blob_path = find_blob(&persistent_dir, reference.bytes);
+                let mut raw = std::fs::read(&blob_path).unwrap();
+                let key_len = u16::from_le_bytes([raw[40], raw[41]]) as usize;
+                let key_end = FIXED_HEADER + key_len;
+                assert_eq!(&raw[FIXED_HEADER..key_end], b"key");
+                raw[FIXED_HEADER..key_end].copy_from_slice(b"zey");
+                assert_eq!(parse_header_prefix(&raw).unwrap().wrapped.key_id, "zey");
+                std::fs::write(&blob_path, &raw).unwrap();
+            }
+            counting.reset_counts();
+            recorded_unwraps.lock().unwrap().clear();
+            let sparse_recovered = store
+                .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(sparse_recovered[0].as_ref(), &payload_bytes[0..2048]);
+            assert!(
+                counting.get_calls.load(SeqCst) > 0 || counting.get_ranges_calls.load(SeqCst) > 0,
+                "expected remote S3 recovery after post-verification key_id tamper"
+            );
+            let sparse_unwraps = recorded_unwraps.lock().unwrap().clone();
+            assert!(
+                !sparse_unwraps.iter().any(|id| id == "zey"),
+                "post-verification tampered key_id 'zey' must be rejected BEFORE KMS unwrap: {sparse_unwraps:?}"
+            );
+            assert!(
+                !sparse_unwraps.is_empty() && sparse_unwraps.iter().all(|id| id == "key"),
+                "sparse remote recovery must unwrap only 'key': {sparse_unwraps:?}"
+            );
+            store.checkpoint_disk_cache_idle().await;
+            assert!(
+                !store.checkpoint_cached_on_disk(&reference),
+                "corrupted sparse NVMe header must evict damaged resident"
+            );
+
+            // Re-warm healthy entry for the genuine KMS missing-key check below.
+            assert_eq!(store.get(&reference).await.unwrap(), payload_bytes);
+            store.checkpoint_disk_cache_idle().await;
+            assert!(store.checkpoint_cached_on_disk(&reference));
+        }
+
+        // 2. With an uncorrupted persisted NVMe resident + valid persisted header_sha256,
+        //    a genuine missing key version in KMS must propagate `Error::Dependency` unchanged,
+        //    perform 0 remote S3 GETs, and preserve the healthy NVMe entry.
+        let missing_keys = Arc::new(
+            LocalKeyManager::new(
+                "tenant".into(),
+                "other-key".into(),
+                SecretKey::new([11; 32]),
+            )
+            .unwrap(),
+        );
+        let cold_missing_codec = Arc::new(EnvelopeCodec::new(missing_keys));
+        let missing_key_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(cold_missing_codec)
+            .with_checkpoint_disk_cache_persistent(true)
+            .with_checkpoint_disk_cache_limits(
+                &persistent_dir,
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+        assert!(missing_key_store.checkpoint_cached_on_disk(&reference));
+
+        counting.reset_counts();
+        let dep_err = missing_key_store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dep_err, Error::Dependency(_)),
+            "expected genuine missing key error Error::Dependency, got {dep_err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(
+            missing_key_store.checkpoint_cached_on_disk(&reference),
+            "genuine KMS Dependency failure must preserve healthy NVMe entry"
+        );
+        drop(missing_key_store);
+
+        // 3. With an uncorrupted persisted NVMe resident + valid persisted header_sha256,
+        //    reopening with the SAME key ID `"key"` but a DIFFERENT KEK produces
+        //    `Error::Corrupt("wrapped key authentication")` AFTER header digest validation.
+        //    Provenance classification (`RangeDecryptError::Other`) must propagate it directly
+        //    with ZERO remote GETs and preserve the healthy NVMe entry.
+        let wrong_kek_mgr = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([42; 32])).unwrap(),
+        );
+        let wrong_kek_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(wrong_kek_mgr)))
+            .with_checkpoint_disk_cache_persistent(true)
+            .with_checkpoint_disk_cache_limits(
+                &persistent_dir,
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+        assert!(wrong_kek_store.checkpoint_cached_on_disk(&reference));
+
+        counting.reset_counts();
+        let wrong_kek_err = wrong_kek_store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&wrong_kek_err, Error::Corrupt(msg) if msg == "wrapped key authentication"),
+            "expected 'wrapped key authentication' error, got {wrong_kek_err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(
+            wrong_kek_store.checkpoint_cached_on_disk(&reference),
+            "same-ID wrong-KEK unwrap failure must preserve healthy NVMe entry"
+        );
+        drop(wrong_kek_store);
+
+        // 4. M6.1: A malformed ObjectRef keeping the healthy resident's sha256 + bytes while
+        //    supplying a different valid checkpoint key on a cold header read must authenticate the
+        //    header digest first, return `Error::Corrupt("encrypted object identity mismatch")`
+        //    with ZERO remote S3 GETs, and preserve the original healthy resident.
+        {
+            let mismatch_codec = Arc::new(EnvelopeCodec::new(recording_keys.clone()));
+            let mismatch_store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(mismatch_codec)
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    &persistent_dir,
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            assert!(mismatch_store.checkpoint_cached_on_disk(&reference));
+
+            let inconsistent_ref = s3v_proto::ObjectRef {
+                key: "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000003/l1-rerank/0/0/1".into(),
+                bytes: reference.bytes,
+                sha256: reference.sha256.clone(),
+            };
+            counting.reset_counts();
+            let id_err = mismatch_store
+                .get_plaintext_ranges(&inconsistent_ref, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&id_err, Error::Corrupt(msg) if msg == "encrypted object identity mismatch"),
+                "expected 'encrypted object identity mismatch', got {id_err:?}"
+            );
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+            assert!(
+                mismatch_store.checkpoint_cached_on_disk(&reference),
+                "inconsistent caller ObjectRef key must not evict healthy NVMe resident"
+            );
+
+            // Original valid ObjectRef still hits NVMe locally with 0 remote S3 GETs.
+            counting.reset_counts();
+            let ok_slices = mismatch_store
+                .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(ok_slices[0].as_ref(), &payload_bytes[0..2048]);
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        }
+
+        // 5. L6.1: An intact legacy 5-column manifest entry (lacking persisted stored_bytes and
+        //    header_sha256) serves range reads locally via checksum-verified whole-object NVMe
+        //    fallback with ZERO remote S3 GETs instead of bypassing local cache.
+        {
+            let cache_dir = persistent_dir.join("ciphertext");
+            let blob_path = find_blob(&persistent_dir, reference.bytes);
+            let blob_name = blob_path.file_name().unwrap().to_str().unwrap();
+            let generation: u64 = blob_name
+                .rsplit_once('-')
+                .and_then(|(_, rest)| rest.strip_suffix(".blob"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let charge = reference.bytes.next_multiple_of(4096);
+            let mut legacy_manifest = format!(
+                "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t1\nS\t1\t{}\t{charge}\t{generation}\n",
+                reference.sha256
+            );
+            let manifest_digest = s3v_format::layout::checksum(legacy_manifest.as_bytes());
+            legacy_manifest.push_str(&format!("SHA256\t{manifest_digest}\n"));
+            std::fs::write(cache_dir.join("manifest.v1"), legacy_manifest).unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("manifest.wal"));
+
+            let legacy_store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(Arc::new(EnvelopeCodec::new(recording_keys)))
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    &persistent_dir,
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            assert!(legacy_store.checkpoint_cached_on_disk(&reference));
+
+            counting.reset_counts();
+            let legacy_slices = legacy_store
+                .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(legacy_slices[0].as_ref(), &payload_bytes[0..2048]);
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingStorageObserver {
+        reads: std::sync::Mutex<Vec<(&'static str, u64)>>,
+    }
+
+    impl s3v_objstore::StorageObserver for RecordingStorageObserver {
+        fn observe_checkpoint_upload(&self, _: u64) {}
+
+        fn observe_checkpoint_storage_read(&self, source: &'static str, bytes: u64) {
+            self.reads.lock().unwrap().push((source, bytes));
+        }
+    }
+
+    fn find_cached_blob_by_len(dir: &std::path::Path, expected_len: u64) -> std::path::PathBuf {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            for entry in std::fs::read_dir(&cur).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() && entry.metadata().unwrap().len() == expected_len {
+                    return path;
+                }
+            }
+        }
+        panic!("expected cached blob of length {expected_len}");
+    }
+
+    fn rewrite_single_legacy_manifest(
+        persistent_dir: &std::path::Path,
+        reference: &s3v_proto::ObjectRef,
+    ) {
+        let cache_dir = persistent_dir.join("ciphertext");
+        let blob_path = find_cached_blob_by_len(persistent_dir, reference.bytes);
+        let blob_name = blob_path.file_name().unwrap().to_str().unwrap();
+        let generation: u64 = blob_name
+            .rsplit_once('-')
+            .and_then(|(_, rest)| rest.strip_suffix(".blob"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let charge = reference.bytes.next_multiple_of(4096);
+        let mut legacy_manifest = format!(
+            "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t1\nS\t1\t{}\t{charge}\t{generation}\n",
+            reference.sha256
+        );
+        let manifest_digest = s3v_format::layout::checksum(legacy_manifest.as_bytes());
+        legacy_manifest.push_str(&format!("SHA256\t{manifest_digest}\n"));
+        std::fs::write(cache_dir.join("manifest.v1"), legacy_manifest).unwrap();
+        let _ = std::fs::remove_file(cache_dir.join("manifest.wal"));
+    }
+
+    #[tokio::test]
+    async fn warm_verified_header_cache_conflict_on_inconsistent_ref_preserves_nvme_and_rejects_with_zero_gets()
+     {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([13; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(codec)
+            .with_checkpoint_disk_cache_limits(
+                disk_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+
+        let payload_a = Bytes::from(
+            (0..128 * 1024)
+                .map(|i| ((i * 19 + 1) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let payload_b = Bytes::from(
+            (0..128 * 1024)
+                .map(|i| ((i * 31 + 7) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let key_a = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000004/l1-rerank/0/0/0";
+        let key_b = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000004/l1-rerank/0/0/1";
+        let ref_a = store.put(key_a, payload_a.clone()).await.unwrap();
+        let ref_b = store.put(key_b, payload_b.clone()).await.unwrap();
+        assert_eq!(ref_a.bytes, ref_b.bytes);
+        assert_ne!(ref_a.sha256, ref_b.sha256);
+
+        // 1. Populate A's NVMe resident via get().
+        assert_eq!(store.get(&ref_a).await.unwrap(), payload_a);
+        store.checkpoint_disk_cache_idle().await;
+        assert!(store.checkpoint_cached_on_disk(&ref_a));
+        assert!(!store.checkpoint_cached_on_disk(&ref_b));
+
+        // 2. Warm B's verified_header_cache entry on the SAME EnvelopeCodec without populating
+        //    B in NVMe.
+        let slices_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(slices_b[0].as_ref(), &payload_b[0..2048]);
+        assert!(!store.checkpoint_cached_on_disk(&ref_b));
+
+        // 3. Submit inconsistent reference with B's key and A's sha256 + bytes (H7.1):
+        //    Must NOT evict A, fall back to remote S3, or return B's plaintext. Must verify A's
+        //    local header digest and fail with `encrypted object identity mismatch` and 0 GETs.
+        let inconsistent_ref = s3v_proto::ObjectRef {
+            key: ref_b.key.clone(),
+            bytes: ref_a.bytes,
+            sha256: ref_a.sha256.clone(),
+        };
+        counting.reset_counts();
+        let err = store
+            .get_plaintext_ranges(&inconsistent_ref, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Corrupt(msg) if msg == "encrypted object identity mismatch"),
+            "expected 'encrypted object identity mismatch', got {err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(
+            store.checkpoint_cached_on_disk(&ref_a),
+            "warm header conflict must preserve healthy NVMe resident A"
+        );
+
+        // 4. Both healthy A (from NVMe with 0 remote GETs) and healthy B (warm header hit:
+        //    0 header get_calls, 1 chunk get_ranges_calls) still read exact bytes cleanly (L8.1).
+        counting.reset_counts();
+        let got_a = store
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(got_a[0].as_ref(), &payload_a[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        counting.reset_counts();
+        let got_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(got_b[0].as_ref(), &payload_b[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
+
+        // 5. H8.1 + H10.1 Case B: if A's local NVMe file goes missing between lookup and fallback
+        //    while B is warm in verified_header_cache, submitting inconsistent reference
+        //    (key_B, sha_A, bytes_A) must carry A's header_sha256 into remote fallback, probe the
+        //    remote header directly (1 header probe, 0 chunk range GETs) to reject B's mismatched
+        //    header digest instead of returning B's plaintext, retain A's header binding across
+        //    eviction so repeating the same inconsistent request also rejects with 0 chunk GETs,
+        //    and keep B's warm cache entry and healthy A intact.
+        let blob_a = find_cached_blob_by_len(disk_dir.path(), ref_a.bytes);
+        std::fs::remove_file(&blob_a).unwrap();
+
+        for attempt in 1..=2 {
+            counting.reset_counts();
+            let fallback_err = store
+                .get_plaintext_ranges(&inconsistent_ref, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&fallback_err, Error::Corrupt(msg) if msg == "encrypted envelope header sha256 mismatch"),
+                "expected 'encrypted envelope header sha256 mismatch' on attempt {attempt}, got {fallback_err:?}"
+            );
+            assert_eq!(counting.get_calls.load(SeqCst), 1);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+            assert!(!store.checkpoint_cached_on_disk(&ref_a));
+        }
+
+        counting.reset_counts();
+        let still_warm_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(still_warm_b[0].as_ref(), &payload_b[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
+
+        let recovered_a = store
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(recovered_a[0].as_ref(), &payload_a[0..2048]);
+    }
+
+    #[tokio::test]
+    async fn missing_legacy_resident_inconsistent_ref_fails_closed_via_authoritative_read_and_on_retry()
+     {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let persistent_dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([23; 32])).unwrap(),
+        );
+
+        let payload_a = Bytes::from(
+            (0..128 * 1024)
+                .map(|i| ((i * 11 + 5) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let payload_b = Bytes::from(
+            (0..128 * 1024)
+                .map(|i| ((i * 23 + 9) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let key_a = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000006/l1-rerank/0/0/0";
+        let key_b = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000006/l1-rerank/0/0/1";
+
+        let (ref_a, ref_b) = {
+            let codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(codec)
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    persistent_dir.path(),
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            let ref_a = store.put(key_a, payload_a.clone()).await.unwrap();
+            let ref_b = store.put(key_b, payload_b.clone()).await.unwrap();
+            assert_eq!(ref_a.bytes, ref_b.bytes);
+            assert_ne!(ref_a.sha256, ref_b.sha256);
+
+            assert_eq!(store.get(&ref_a).await.unwrap(), payload_a);
+            store.checkpoint_disk_cache_idle().await;
+            assert!(store.checkpoint_cached_on_disk(&ref_a));
+            (ref_a, ref_b)
+        };
+
+        rewrite_single_legacy_manifest(persistent_dir.path(), &ref_a);
+
+        let store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(keys)))
+            .with_checkpoint_disk_cache_persistent(true)
+            .with_checkpoint_disk_cache_limits(
+                persistent_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+        assert!(store.checkpoint_cached_on_disk(&ref_a));
+
+        // Warm B in verified_header_cache on the same EnvelopeCodec without caching B on NVMe.
+        let warm_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(warm_b[0].as_ref(), &payload_b[0..2048]);
+        assert!(!store.checkpoint_cached_on_disk(&ref_b));
+
+        // Remove A's local blob so legacy lookup returns Missing, then submit inconsistent ref
+        // `{ key: B.key, bytes: A.bytes, sha256: A.sha256 }` twice (H10.1 Case A).
+        let blob_a = find_cached_blob_by_len(persistent_dir.path(), ref_a.bytes);
+        std::fs::remove_file(&blob_a).unwrap();
+
+        let inconsistent_ref = s3v_proto::ObjectRef {
+            key: ref_b.key.clone(),
+            bytes: ref_a.bytes,
+            sha256: ref_a.sha256.clone(),
+        };
+        for attempt in 1..=2 {
+            let err = store
+                .get_plaintext_ranges(&inconsistent_ref, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::Corrupt(msg) if msg == "object length or checksum mismatch"),
+                "expected authoritative whole-object checksum rejection on attempt {attempt}, got {err:?}"
+            );
+        }
+
+        counting.reset_counts();
+        let still_warm_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(still_warm_b[0].as_ref(), &payload_b[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
+
+        // Legitimate A read repairs A into modern NVMe (with header_sha256) and hits locally after.
+        let repaired_a = store
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(repaired_a[0].as_ref(), &payload_a[0..2048]);
+        store.checkpoint_disk_cache_idle().await;
+        assert!(store.checkpoint_cached_on_disk(&ref_a));
+
+        counting.reset_counts();
+        let local_a = store
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(local_a[0].as_ref(), &payload_a[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unequal_length_inconsistent_ref_fails_closed_without_evicting_or_decrypting_other_object()
+     {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([17; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(codec)
+            .with_checkpoint_disk_cache_limits(
+                disk_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+
+        let payload_a = Bytes::from(
+            (0..96 * 1024)
+                .map(|i| ((i * 17 + 3) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let payload_b = Bytes::from(
+            (0..160 * 1024)
+                .map(|i| ((i * 29 + 11) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let key_a = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000005/l1-rerank/0/0/0";
+        let key_b = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000005/l1-rerank/0/0/1";
+        let ref_a = store.put(key_a, payload_a.clone()).await.unwrap();
+        let ref_b = store.put(key_b, payload_b.clone()).await.unwrap();
+        assert_ne!(ref_a.bytes, ref_b.bytes);
+        assert_ne!(ref_a.sha256, ref_b.sha256);
+
+        // 1. Populate A's NVMe resident via get(). Leave B off NVMe.
+        assert_eq!(store.get(&ref_a).await.unwrap(), payload_a);
+        store.checkpoint_disk_cache_idle().await;
+        assert!(store.checkpoint_cached_on_disk(&ref_a));
+        assert!(!store.checkpoint_cached_on_disk(&ref_b));
+
+        // 2. Cold B header: inconsistent ref { key: B.key, bytes: B.bytes, sha256: A.sha256 }
+        //    must fail closed with 0 remote calls and preserve NVMe resident A (H9.1).
+        let inconsistent_ref = s3v_proto::ObjectRef {
+            key: ref_b.key.clone(),
+            bytes: ref_b.bytes,
+            sha256: ref_a.sha256.clone(),
+        };
+        counting.reset_counts();
+        let cold_err = store
+            .get_plaintext_ranges(&inconsistent_ref, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&cold_err, Error::Corrupt(msg) if msg == "object reference length mismatch"),
+            "expected 'object reference length mismatch' when B header cold, got {cold_err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(store.checkpoint_cached_on_disk(&ref_a));
+
+        // 3. Warm B's verified_header_cache entry on the SAME EnvelopeCodec without caching B on NVMe.
+        let slices_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(slices_b[0].as_ref(), &payload_b[0..2048]);
+        assert!(!store.checkpoint_cached_on_disk(&ref_b));
+
+        // 4. Warm B header: same unequal-length inconsistent ref must still fail closed with
+        //    `object reference length mismatch`, 0 remote calls, and preserve NVMe resident A.
+        counting.reset_counts();
+        let warm_err = store
+            .get_plaintext_ranges(&inconsistent_ref, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&warm_err, Error::Corrupt(msg) if msg == "object reference length mismatch"),
+            "expected 'object reference length mismatch' when B header warm, got {warm_err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(store.checkpoint_cached_on_disk(&ref_a));
+
+        // 5. Healthy reads of A (NVMe, 0 remote GETs) and B (warm header, 0 header GETs / 1 range GET) succeed.
+        counting.reset_counts();
+        let got_a = store
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(got_a[0].as_ref(), &payload_a[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        counting.reset_counts();
+        let got_b = store
+            .get_plaintext_ranges(&ref_b, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(got_b[0].as_ref(), &payload_b[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn restarted_persistent_cache_rejects_swapped_blob_and_forged_manifest_metadata() {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        fn prng_payload(mut state: u64, len: usize) -> Bytes {
+            let mut raw = Vec::with_capacity(len);
+            while raw.len() < len {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                raw.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+            }
+            raw.truncate(len);
+            Bytes::from(raw)
+        }
+
+        fn hex_lower(bytes: &[u8; 32]) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(64);
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let persistent_dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([51; 32])).unwrap(),
+        );
+
+        let payload_a = prng_payload(0x1111_2222_3333_4444, 256 * 1024);
+        let payload_b = prng_payload(0x5555_6666_7777_8888, 256 * 1024);
+        let key_a = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-00000000000a/l1-rerank/0/0/0";
+
+        let ref_a = {
+            let codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(codec)
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    persistent_dir.path(),
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            let ref_a = store.put(key_a, payload_a.clone()).await.unwrap();
+            assert_eq!(store.get(&ref_a).await.unwrap(), payload_a);
+            store.checkpoint_disk_cache_idle().await;
+            assert!(store.checkpoint_cached_on_disk(&ref_a));
+            ref_a
+        };
+
+        // Create authentic equal-length envelope B under the SAME encryption context (key_a),
+        // then cleanly test:
+        // (a) clean restart of unmodified A verifies once locally (0 remote GETs, full `ref_a.bytes`
+        //     physical disk read) then serves sparse NVMe (`< ref_a.bytes` physical disk read, 0 remote GETs);
+        // (b) H13.1: leaving A's intact blob and rewriting manifest.v1 with `stored_bytes = -`
+        //     paired with B's `header_sha256` rejects the forged row at reload so A falls back to
+        //     S3 cleanly without carrying B's forged digest;
+        // (c) overwriting A's .blob with B's ciphertext AND forging manifest.v1's header_sha256 +
+        //     unkeyed manifest checksum fails full-object digest check on reload, recovers A from
+        //     S3 (1 GET), and repairs NVMe.
+        {
+            let observer = Arc::new(RecordingStorageObserver::default());
+            let restarted_clean = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(Arc::new(EnvelopeCodec::new(keys.clone())))
+                .with_metrics(observer.clone())
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    persistent_dir.path(),
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            counting.reset_counts();
+            observer.reads.lock().unwrap().clear();
+            let first = restarted_clean
+                .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(first[0].as_ref(), &payload_a[0..2048]);
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+            assert_eq!(
+                observer.reads.lock().unwrap().as_slice(),
+                &[("disk", ref_a.bytes)]
+            );
+
+            counting.reset_counts();
+            observer.reads.lock().unwrap().clear();
+            let second = restarted_clean
+                .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(65_536..67_584)))
+                .await
+                .unwrap();
+            assert_eq!(second[0].as_ref(), &payload_a[65_536..67_584]);
+            assert_eq!(counting.get_calls.load(SeqCst), 0);
+            assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+            let sparse_reads = observer.reads.lock().unwrap().clone();
+            assert_eq!(sparse_reads.len(), 1);
+            assert_eq!(sparse_reads[0].0, "disk");
+            assert!(
+                sparse_reads[0].1 > 0 && sparse_reads[0].1 < ref_a.bytes,
+                "expected second read after restart to run sparse NVMe range I/O (< {}), got {}",
+                ref_a.bytes,
+                sparse_reads[0].1
+            );
+        }
+
+        let codec_b = EnvelopeCodec::new(keys.clone());
+        let ctx_a = KeyContext {
+            index: crate::model::IndexId {
+                tenant: "tenant".into(),
+                index: "index".into(),
+            },
+            object_key: key_a.to_string(),
+        };
+        let ciphertext_b = codec_b.encrypt(&ctx_a, &payload_b).await.unwrap();
+        assert_eq!(ciphertext_b.len() as u64, ref_a.bytes);
+        assert_ne!(s3v_format::layout::checksum(&ciphertext_b), ref_a.sha256);
+
+        let hdr_b_sha = s3v_objstore::ObjectCipher::verified_header_sha256(&codec_b, &ciphertext_b)
+            .expect("valid S3SE header digest for B");
+        let hdr_b_hex = hex_lower(&hdr_b_sha);
+
+        let blob_path = find_cached_blob_by_len(persistent_dir.path(), ref_a.bytes);
+        let blob_name = blob_path.file_name().unwrap().to_str().unwrap();
+        let generation: u64 = blob_name
+            .rsplit_once('-')
+            .and_then(|(_, rest)| rest.strip_suffix(".blob"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let cache_dir = persistent_dir.path().join("ciphertext");
+        let charge = ref_a.bytes.next_multiple_of(4096);
+
+        // H13.1 mixed legacy `stored_bytes = -` with forged `header_sha256` on intact blob A:
+        // manifest row is rejected at reload instead of trusting forged header digest after legacy pass.
+        {
+            let mut mixed_manifest = format!(
+                "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t1\nS\t1\t{}\t{charge}\t{generation}\t-\t{hdr_b_hex}\n",
+                ref_a.sha256
+            );
+            let mixed_sha = s3v_format::layout::checksum(mixed_manifest.as_bytes());
+            mixed_manifest.push_str(&format!("SHA256\t{mixed_sha}\n"));
+            std::fs::write(cache_dir.join("manifest.v1"), mixed_manifest).unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("manifest.wal"));
+
+            let mixed_store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(Arc::new(EnvelopeCodec::new(keys.clone())))
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    persistent_dir.path(),
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            assert!(!mixed_store.checkpoint_cached_on_disk(&ref_a));
+            let recovered_mixed = mixed_store
+                .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+                .await
+                .unwrap();
+            assert_eq!(recovered_mixed[0].as_ref(), &payload_a[0..2048]);
+            assert_eq!(mixed_store.get(&ref_a).await.unwrap(), payload_a);
+            mixed_store.checkpoint_disk_cache_idle().await;
+            assert!(mixed_store.checkpoint_cached_on_disk(&ref_a));
+        }
+
+        let blob_path = find_cached_blob_by_len(persistent_dir.path(), ref_a.bytes);
+        let blob_name = blob_path.file_name().unwrap().to_str().unwrap();
+        let generation: u64 = blob_name
+            .rsplit_once('-')
+            .and_then(|(_, rest)| rest.strip_suffix(".blob"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        std::fs::write(&blob_path, &ciphertext_b).unwrap();
+
+        let mut forged_manifest = format!(
+            "S3SEARCH_DISK_CACHE_MANIFEST\tv1\t1\nS\t1\t{}\t{charge}\t{generation}\t{}\t{hdr_b_hex}\n",
+            ref_a.sha256, ref_a.bytes
+        );
+        let manifest_digest = s3v_format::layout::checksum(forged_manifest.as_bytes());
+        forged_manifest.push_str(&format!("SHA256\t{manifest_digest}\n"));
+        std::fs::write(cache_dir.join("manifest.v1"), forged_manifest).unwrap();
+        let _ = std::fs::remove_file(cache_dir.join("manifest.wal"));
+
+        let restarted = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(keys)))
+            .with_checkpoint_disk_cache_persistent(true)
+            .with_checkpoint_disk_cache_limits(
+                persistent_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+        assert!(restarted.checkpoint_cached_on_disk(&ref_a));
+
+        counting.reset_counts();
+        let recovered = restarted
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered[0].as_ref(),
+            &payload_a[0..2048],
+            "restarted persistent cache must reject swapped blob + forged manifest and recover A"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 1);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        restarted.checkpoint_disk_cache_idle().await;
+        assert!(restarted.checkpoint_cached_on_disk(&ref_a));
+
+        counting.reset_counts();
+        let post_repair_sparse = restarted
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(65_536..67_584)))
+            .await
+            .unwrap();
+        assert_eq!(post_repair_sparse[0].as_ref(), &payload_a[65_536..67_584]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn restarted_unverified_resident_rejects_bad_ref_length_without_eviction_or_remote_io() {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let persistent_dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([53; 32])).unwrap(),
+        );
+
+        let mut state = 0x9988_7766_5544_3322_u64;
+        let mut raw = Vec::with_capacity(128 * 1024);
+        while raw.len() < 128 * 1024 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            raw.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        let payload = Bytes::from(raw);
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-00000000000b/l1-rerank/0/0/0";
+
+        let ref_a = {
+            let store = ObjectStoreBlob::new(counting.clone())
+                .with_encryption(Arc::new(EnvelopeCodec::new(keys.clone())))
+                .with_checkpoint_disk_cache_persistent(true)
+                .with_checkpoint_disk_cache_limits(
+                    persistent_dir.path(),
+                    s3v_objstore::CheckpointDiskCacheLimits::default(),
+                )
+                .unwrap();
+            let ref_a = store.put(key, payload.clone()).await.unwrap();
+            assert_eq!(store.get(&ref_a).await.unwrap(), payload);
+            store.checkpoint_disk_cache_idle().await;
+            assert!(store.checkpoint_cached_on_disk(&ref_a));
+            ref_a
+        };
+
+        let observer = Arc::new(RecordingStorageObserver::default());
+        let restarted = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(keys)))
+            .with_metrics(observer.clone())
+            .with_checkpoint_disk_cache_persistent(true)
+            .with_checkpoint_disk_cache_limits(
+                persistent_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+        assert!(restarted.checkpoint_cached_on_disk(&ref_a));
+
+        // Submit malformed reference length on restarted (unverified) resident: must verify
+        // physical blob digest, preserve healthy resident A, promote it, and fail closed with
+        // zero remote S3 I/O (M13.1).
+        let bad_ref = s3v_proto::ObjectRef {
+            key: ref_a.key.clone(),
+            bytes: ref_a.bytes - 1,
+            sha256: ref_a.sha256.clone(),
+        };
+        counting.reset_counts();
+        observer.reads.lock().unwrap().clear();
+        let err = restarted
+            .get_plaintext_ranges(&bad_ref, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Corrupt(msg) if msg == "object reference length mismatch"),
+            "expected 'object reference length mismatch', got {err:?}"
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(
+            restarted.checkpoint_cached_on_disk(&ref_a),
+            "bad caller length must NOT evict healthy restarted resident"
+        );
+
+        // Subsequent valid read uses promoted sparse NVMe directly (< ref_a.bytes) with 0 remote GETs.
+        counting.reset_counts();
+        observer.reads.lock().unwrap().clear();
+        let ok = restarted
+            .get_plaintext_ranges(&ref_a, std::slice::from_ref(&(0..2048)))
+            .await
+            .unwrap();
+        assert_eq!(ok[0].as_ref(), &payload[0..2048]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        let sparse_reads = observer.reads.lock().unwrap().clone();
+        assert_eq!(sparse_reads.len(), 1);
+        assert_eq!(sparse_reads[0].0, "disk");
+        assert!(sparse_reads[0].1 > 0 && sparse_reads[0].1 < ref_a.bytes);
     }
 }

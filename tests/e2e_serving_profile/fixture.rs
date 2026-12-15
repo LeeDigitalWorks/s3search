@@ -888,9 +888,14 @@ impl QueryLoadResult {
         self.telemetry.total_get_ops() as f64 / denom
     }
 
-    pub fn full_gets_per_query(&self) -> f64 {
+    pub fn physical_gets_per_query(&self) -> f64 {
         let denom = self.ok_count.max(1) as f64;
-        self.telemetry.get_calls as f64 / denom
+        self.telemetry.physical_get_ops() as f64 / denom
+    }
+
+    pub fn rtt_ops_per_query(&self) -> f64 {
+        let denom = self.ok_count.max(1) as f64;
+        self.telemetry.admitted_rtt_ops as f64 / denom
     }
 
     pub fn get_ranges_per_query(&self) -> f64 {

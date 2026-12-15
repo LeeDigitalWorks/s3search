@@ -90,7 +90,7 @@ fn print_scenario_row(label: &str, res: &QueryLoadResult) {
     println!(
         "{:<36} proto={:<11} ok={:>4}/{:<4} 503_http={:>3} 503_s3={:>4} peak_io={:>3} | \
          mean={:>6.2}ms p50={:>6.2}ms p95={:>6.2}ms p99={:>6.2}ms max={:>6.2}ms QPS={:>7.1} | \
-         GETs/q={:>5.1} HEADs/q={:>4.1} KiB/q={:>7.1} bkt=[{}..{}] recall@10={:.3} (n={})",
+         GETs/q={:>5.1} phys_GETs/q={:>5.1} rtt_ops/q={:>5.1} HEADs/q={:>4.1} KiB/q={:>7.1} bkt=[{}..{}] recall@10={:.3} (n={})",
         label,
         res.protocol.label(),
         res.ok_count,
@@ -105,6 +105,8 @@ fn print_scenario_row(label: &str, res: &QueryLoadResult) {
         res.latency.max_ms,
         res.qps,
         res.gets_per_query(),
+        res.physical_gets_per_query(),
+        res.rtt_ops_per_query(),
         res.heads_per_query(),
         res.bytes_per_query() / 1024.0,
         b_min,
@@ -155,6 +157,8 @@ async fn verify_calibrated_store_primitives() {
     assert_eq!(snap.get_range_calls, 1);
     assert_eq!(snap.get_ranges_calls, 1);
     assert_eq!(snap.get_ranges_segments, 2);
+    assert_eq!(snap.physical_get_ops(), 4);
+    assert_eq!(snap.admitted_rtt_ops, 8);
     assert_eq!(snap.list_calls, 1);
     assert_eq!(snap.delete_calls, 1);
     assert_eq!(snap.bytes_read, 4_096 + 512 + 768);
@@ -947,10 +951,12 @@ async fn e2e_serving_spaces_scale_simulation() {
     ];
 
     println!(
-        "\n{:<38} | {:>7} | {:>12} | {:>6} | {:>8} | {:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+        "\n{:<38} | {:>7} | {:>12} | {:>11} | {:>9} | {:>6} | {:>8} | {:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
         "Variant (Measured)",
         "GETs/q",
         "get_ranges/q",
+        "phys_GETs/q",
+        "rtt_ops/q",
         "post/q",
         "rerank/q",
         "KiB/q",
@@ -960,14 +966,16 @@ async fn e2e_serving_spaces_scale_simulation() {
         "warm p95",
         "recall@10"
     );
-    println!("{}", "-".repeat(154));
+    println!("{}", "-".repeat(180));
     for row in &ab_rows {
         let q = row.cold.total_requests().max(1) as f64;
         println!(
-            "{:<38} | {:>7.1} | {:>12.1} | {:>6.1} | {:>8.1} | {:>8.1} | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>9.3}",
+            "{:<38} | {:>7.1} | {:>12.1} | {:>11.1} | {:>9.1} | {:>6.1} | {:>8.1} | {:>8.1} | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>9.3}",
             row.label,
-            row.cold.full_gets_per_query(),
+            row.cold.gets_per_query(),
             row.cold.get_ranges_per_query(),
+            row.cold.physical_gets_per_query(),
+            row.cold.rtt_ops_per_query(),
             row.cold.telemetry.posting_get_calls as f64 / q,
             row.cold.telemetry.rerank_get_calls as f64 / q,
             row.cold.bytes_per_query() / 1024.0,
@@ -2386,7 +2394,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         .await;
 
     println!(
-        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>5}",
+        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>11} | {:>9} | {:>7} | {:>8} | {:>5}",
         "Selectiv.",
         "Matches",
         "Mode",
@@ -2394,11 +2402,13 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
         "p50",
         "p95",
         "GETs/q",
+        "phys_GETs/q",
+        "rtt_ops/q",
         "post/q",
         "rerank/q",
         "errs"
     );
-    println!("{}", "-".repeat(128));
+    println!("{}", "-".repeat(154));
 
     let mut part1_routed_results = Vec::new();
     let mut part1_exhaustive_results = Vec::new();
@@ -2446,7 +2456,7 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
             let q = res.ok_count.max(1) as f64;
             let errs = res.status_429_count + res.status_503_count + res.other_err_count;
             println!(
-                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>5}",
+                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>11.1} | {:>9.1} | {:>7.1} | {:>8.1} | {:>5}",
                 fset.label,
                 fset.matching_docs,
                 mode_label,
@@ -2454,6 +2464,8 @@ async fn e2e_serving_filtered_and_multi_batch_profile() {
                 res.latency.p50_ms,
                 res.latency.p95_ms,
                 res.gets_per_query(),
+                res.physical_gets_per_query(),
+                res.rtt_ops_per_query(),
                 res.telemetry.posting_get_calls as f64 / q,
                 res.telemetry.rerank_get_calls as f64 / q,
                 errs,
@@ -3600,7 +3612,7 @@ async fn e2e_filtered_768d_profile() {
         .await;
 
     println!(
-        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>7} | {:>8} | {:>7} | {:>5}",
+        "\n{:<14} | {:>7} | {:<26} | {:>9} | {:>9} | {:>9} | {:>8} | {:>11} | {:>9} | {:>7} | {:>8} | {:>7} | {:>5}",
         "Selectiv.",
         "Matches",
         "Mode",
@@ -3608,12 +3620,14 @@ async fn e2e_filtered_768d_profile() {
         "p50",
         "p95",
         "GETs/q",
+        "phys_GETs/q",
+        "rtt_ops/q",
         "post/q",
         "rerank/q",
         "masks",
         "errs"
     );
-    println!("{}", "-".repeat(138));
+    println!("{}", "-".repeat(164));
 
     let mut wanted = vec!["100% broad", "10%", "1% scattered", "1% clustered", "0.1%"];
     if corpus.filtered_sets.iter().any(|f| f.label == "0.01%") {
@@ -3672,7 +3686,7 @@ async fn e2e_filtered_768d_profile() {
             let q = res.ok_count.max(1) as f64;
             let errs = res.status_429_count + res.status_503_count + res.other_err_count;
             println!(
-                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>7.1} | {:>8.1} | {:>7} | {:>5}",
+                "{:<14} | {:>7} | {:<26} | {:>9.3} | {:>7.2}ms | {:>7.2}ms | {:>8.1} | {:>11.1} | {:>9.1} | {:>7.1} | {:>8.1} | {:>7} | {:>5}",
                 fset.label,
                 fset.matching_docs,
                 mode_label,
@@ -3680,6 +3694,8 @@ async fn e2e_filtered_768d_profile() {
                 res.latency.p50_ms,
                 res.latency.p95_ms,
                 res.gets_per_query(),
+                res.physical_gets_per_query(),
+                res.rtt_ops_per_query(),
                 res.telemetry.posting_get_calls as f64 / q,
                 res.telemetry.rerank_get_calls as f64 / q,
                 masks_delta,
@@ -4166,7 +4182,7 @@ async fn e2e_planner_and_physical_read_replay() {
         chunk_slice(6),
         chunk_slice(7),
     ];
-    let dense_ranges: Vec<Range<usize>> = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+    let dense_ranges: Vec<Range<usize>> = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]
         .into_iter()
         .map(chunk_slice)
         .collect();
@@ -4447,7 +4463,7 @@ async fn verify_adaptive_physical_read_fallbacks(store_cfg: CalibratedSpacesConf
         chunk_slice(6),
         chunk_slice(7),
     ];
-    let dense_ranges: Vec<Range<usize>> = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+    let dense_ranges: Vec<Range<usize>> = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]
         .into_iter()
         .map(chunk_slice)
         .collect();
@@ -4852,7 +4868,7 @@ async fn e2e_post_burst_warm_recovery_profile() {
         cfg.shard_count, cfg.dimension
     );
     println!(
-        "{:<18} | {:>5} | {:>5} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9} | {:>7} | {:>10} | {:>10} | {:>7} | {:>9} | {:>9} | {:>9}",
+        "{:<18} | {:>5} | {:>5} | {:>8} | {:>8} | {:>8} | {:>8} | {:>11} | {:>9} | {:>9} | {:>7} | {:>10} | {:>10} | {:>7} | {:>9} | {:>9} | {:>9}",
         "Phase",
         "ok",
         "errs",
@@ -4860,6 +4876,8 @@ async fn e2e_post_burst_warm_recovery_profile() {
         "p50",
         "p95",
         "GETs/q",
+        "phys_GETs/q",
+        "rtt_ops/q",
         "GETs_tot",
         "masks",
         "tot_B",
@@ -4869,14 +4887,14 @@ async fn e2e_post_burst_warm_recovery_profile() {
         "rerank_B",
         "l1_B"
     );
-    println!("{}", "-".repeat(162));
+    println!("{}", "-".repeat(188));
     let print_phase = |phase: &str,
                        res: &QueryLoadResult,
                        errs: usize,
                        masks_delta: u64,
                        stats: SnapshotCacheStatsSnapshot| {
         println!(
-            "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>9} | {:>7} | {:>10} | {:>10} | {:>6.1}% | {:>9} | {:>9} | {:>9}",
+            "{:<18} | {:>5} | {:>5} | {:>8.1} | {:>6.2}ms | {:>6.2}ms | {:>8.2} | {:>11.2} | {:>9.2} | {:>9} | {:>7} | {:>10} | {:>10} | {:>6.1}% | {:>9} | {:>9} | {:>9}",
             phase,
             res.ok_count,
             errs,
@@ -4884,6 +4902,8 @@ async fn e2e_post_burst_warm_recovery_profile() {
             res.latency.p50_ms,
             res.latency.p95_ms,
             res.gets_per_query(),
+            res.physical_gets_per_query(),
+            res.rtt_ops_per_query(),
             res.telemetry.total_get_ops(),
             masks_delta,
             stats.total_bytes,

@@ -249,6 +249,19 @@ fn cache_failed() -> Error {
 
 #[async_trait]
 impl KeyManager for DirectoryKeys {
+    fn max_concurrent_operations(&self) -> usize {
+        self.cached
+            .lock()
+            .ok()
+            .and_then(|cached| {
+                cached
+                    .values()
+                    .map(|profile| profile.keys.max_concurrent_operations())
+                    .min()
+            })
+            .unwrap_or(usize::MAX)
+    }
+
     async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
         self.manager(&context.index.tenant)
             .await?

@@ -2995,10 +2995,10 @@ async fn persistent_disk_cache_survives_store_restart_and_falls_back_on_corrupti
             .unwrap()
     };
 
-    // Corrupt cached ciphertext on disk before Session 3 starts: mandatory SHA-256
+    // Same-length ciphertext tampering before Session 3 starts: mandatory SHA-256
     // verification detects tampering, falls back to authoritative object storage, and
     // self-heals the persistent cache entry.
-    std::fs::write(&cached_blob_path, b"S3SE-corrupted-after-restart").unwrap();
+    std::fs::write(&cached_blob_path, b"S3SE-corrupted-checkpoint-bytez!").unwrap();
     let obs3 = Arc::new(CacheObservations::default());
     {
         let store3 = build_store(obs3.clone());
@@ -3206,4 +3206,1752 @@ async fn immutable_get_hedge_gates_on_payload_size_and_permit_headroom() {
         observer.0.lock().unwrap().get("won").copied().unwrap_or(0),
         2
     );
+}
+
+struct ChunkedTestCipher;
+
+impl ChunkedTestCipher {
+    const HEADER_BYTES: usize = 16;
+    const TAG_BYTES: usize = 64;
+    const CHUNK_SIZE: usize = 64 * 1024;
+
+    fn chunk_tag(context: &s3v_format::layout::ScopedContext, idx: usize, pt: &[u8]) -> String {
+        let mut input = Vec::with_capacity(context.object_key.len() + 8 + pt.len());
+        input.extend_from_slice(context.object_key.as_bytes());
+        input.extend_from_slice(&(idx as u64).to_le_bytes());
+        input.extend_from_slice(pt);
+        checksum(&input)
+    }
+
+    fn encode_chunked(context: &s3v_format::layout::ScopedContext, plaintext: &[u8]) -> Bytes {
+        let mut out = Vec::with_capacity(
+            Self::HEADER_BYTES
+                + plaintext.len()
+                + plaintext.len().div_ceil(Self::CHUNK_SIZE) * Self::TAG_BYTES,
+        );
+        out.extend_from_slice(b"S3SE");
+        out.extend_from_slice(b"CHK1");
+        out.extend_from_slice(&(Self::CHUNK_SIZE as u32).to_le_bytes());
+        out.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+        for (idx, chunk) in plaintext.chunks(Self::CHUNK_SIZE).enumerate() {
+            let mask = 0x5Au8 ^ (idx as u8);
+            for &b in chunk {
+                out.push(b ^ mask);
+            }
+            let tag = Self::chunk_tag(context, idx, chunk);
+            out.extend_from_slice(tag.as_bytes());
+        }
+        Bytes::from(out)
+    }
+
+    fn encode_legacy(context: &s3v_format::layout::ScopedContext, plaintext: &[u8]) -> Bytes {
+        let mut out = Vec::with_capacity(8 + plaintext.len() + Self::TAG_BYTES);
+        out.extend_from_slice(b"S3SE");
+        out.extend_from_slice(b"LEG1");
+        for &b in plaintext {
+            out.push(b ^ 0xA5);
+        }
+        out.extend_from_slice(Self::chunk_tag(context, 0, plaintext).as_bytes());
+        Bytes::from(out)
+    }
+}
+
+#[async_trait]
+impl ObjectCipher for ChunkedTestCipher {
+    async fn encrypt(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        plaintext: &[u8],
+    ) -> Result<Bytes> {
+        Ok(Self::encode_chunked(context, plaintext))
+    }
+
+    async fn decrypt(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        encoded: Bytes,
+    ) -> Result<Bytes> {
+        if encoded.len() < 8 || &encoded[..4] != b"S3SE" {
+            return Err(Error::Corrupt("invalid magic".into()));
+        }
+        if &encoded[4..8] == b"LEG1" {
+            if encoded.len() < 8 + Self::TAG_BYTES {
+                return Err(Error::Corrupt("truncated legacy payload".into()));
+            }
+            let body_end = encoded.len() - Self::TAG_BYTES;
+            let plaintext: Vec<u8> = encoded[8..body_end].iter().map(|b| b ^ 0xA5).collect();
+            let expected_tag = Self::chunk_tag(context, 0, &plaintext);
+            if &encoded[body_end..] != expected_tag.as_bytes() {
+                return Err(Error::Corrupt("legacy tag mismatch".into()));
+            }
+            return Ok(Bytes::from(plaintext));
+        }
+        if &encoded[4..8] != b"CHK1" || encoded.len() < Self::HEADER_BYTES {
+            return Err(Error::Corrupt("unknown ciphertext version".into()));
+        }
+        let chunk_size = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) as usize;
+        let pt_len = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+        let mut plaintext = Vec::with_capacity(pt_len);
+        let mut pos = Self::HEADER_BYTES;
+        let mut idx = 0usize;
+        while plaintext.len() < pt_len {
+            let take = chunk_size.min(pt_len - plaintext.len());
+            if pos + take + Self::TAG_BYTES > encoded.len() {
+                return Err(Error::Corrupt("truncated chunk".into()));
+            }
+            let mask = 0x5Au8 ^ (idx as u8);
+            let chunk_pt: Vec<u8> = encoded[pos..pos + take].iter().map(|b| b ^ mask).collect();
+            let tag = Self::chunk_tag(context, idx, &chunk_pt);
+            if &encoded[pos + take..pos + take + Self::TAG_BYTES] != tag.as_bytes() {
+                return Err(Error::Corrupt("chunk tag mismatch".into()));
+            }
+            plaintext.extend_from_slice(&chunk_pt);
+            pos += take + Self::TAG_BYTES;
+            idx += 1;
+        }
+        Ok(Bytes::from(plaintext))
+    }
+
+    async fn decrypt_ranges(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        store: &dyn ObjectStore,
+        path: &Path,
+        expected_bytes: u64,
+        _expected_header_sha256: Option<[u8; 32]>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
+        use crate::RangeDecryptError;
+
+        let header = store
+            .get_range(path, 0..Self::HEADER_BYTES as u64)
+            .await
+            .map_err(|e| RangeDecryptError::Other(dependency(e)))?;
+        if &header[..4] != b"S3SE" {
+            return Err(RangeDecryptError::CiphertextCorrupt(Error::Corrupt(
+                "invalid magic".into(),
+            )));
+        }
+        if &header[4..8] == b"LEG1" {
+            return Ok(None);
+        }
+        if &header[4..8] != b"CHK1" {
+            return Err(RangeDecryptError::CiphertextCorrupt(Error::Corrupt(
+                "unknown chunk header".into(),
+            )));
+        }
+        let chunk_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64;
+        let pt_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64;
+        if chunk_size == 0 || pt_len == 0 {
+            return Err(RangeDecryptError::CiphertextCorrupt(Error::Corrupt(
+                "invalid chunk metadata".into(),
+            )));
+        }
+        let num_chunks = pt_len.div_ceil(chunk_size);
+        let expected_total =
+            Self::HEADER_BYTES as u64 + pt_len + num_chunks * Self::TAG_BYTES as u64;
+        if expected_total != expected_bytes {
+            return Err(RangeDecryptError::CiphertextCorrupt(Error::Corrupt(
+                "chunked length mismatch".into(),
+            )));
+        }
+
+        let mut needed_chunks = std::collections::BTreeSet::new();
+        for r in ranges {
+            if r.end > pt_len {
+                return Err(RangeDecryptError::Other(Error::Corrupt(
+                    "plaintext range out of bounds".into(),
+                )));
+            }
+            if r.start < r.end {
+                let first = r.start / chunk_size;
+                let last = (r.end - 1) / chunk_size;
+                for c in first..=last {
+                    needed_chunks.insert(c);
+                }
+            }
+        }
+        let chunk_indices: Vec<u64> = needed_chunks.into_iter().collect();
+        let chunk_byte_ranges: Vec<std::ops::Range<u64>> = chunk_indices
+            .iter()
+            .map(|&idx| {
+                let chunk_pt_len = chunk_size.min(pt_len - idx * chunk_size);
+                let start = Self::HEADER_BYTES as u64 + idx * (chunk_size + Self::TAG_BYTES as u64);
+                let end = start + chunk_pt_len + Self::TAG_BYTES as u64;
+                start..end
+            })
+            .collect();
+        let fetched = store
+            .get_ranges(path, &chunk_byte_ranges)
+            .await
+            .map_err(|e| RangeDecryptError::Other(dependency(e)))?;
+        let mut decoded_chunks = std::collections::BTreeMap::new();
+        for (idx, raw) in chunk_indices.into_iter().zip(fetched) {
+            let chunk_pt_len = chunk_size.min(pt_len - idx * chunk_size) as usize;
+            if raw.len() != chunk_pt_len + Self::TAG_BYTES {
+                return Err(RangeDecryptError::CiphertextCorrupt(Error::Corrupt(
+                    "fetched chunk length mismatch".into(),
+                )));
+            }
+            let mask = 0x5Au8 ^ (idx as u8);
+            let chunk_pt: Vec<u8> = raw[..chunk_pt_len].iter().map(|b| b ^ mask).collect();
+            let expected_tag = Self::chunk_tag(context, idx as usize, &chunk_pt);
+            if &raw[chunk_pt_len..] != expected_tag.as_bytes() {
+                return Err(RangeDecryptError::CiphertextCorrupt(Error::Corrupt(
+                    "chunk AEAD/tag mismatch".into(),
+                )));
+            }
+            decoded_chunks.insert(idx, Bytes::from(chunk_pt));
+        }
+
+        let mut out = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if r.start == r.end {
+                out.push(Bytes::new());
+                continue;
+            }
+            let first = r.start / chunk_size;
+            let last = (r.end - 1) / chunk_size;
+            let mut slice = Vec::with_capacity((r.end - r.start) as usize);
+            for idx in first..=last {
+                let chunk_start = idx * chunk_size;
+                let chunk_end = chunk_start + decoded_chunks[&idx].len() as u64;
+                let sub_start = (r.start.max(chunk_start) - chunk_start) as usize;
+                let sub_end = (r.end.min(chunk_end) - chunk_start) as usize;
+                slice.extend_from_slice(&decoded_chunks[&idx][sub_start..sub_end]);
+            }
+            out.push(Bytes::from(slice));
+        }
+        Ok(Some(out))
+    }
+
+    fn inspect(_encoded: &[u8]) -> Result<crate::CipherIdentity> {
+        Ok(crate::CipherIdentity {
+            index: IndexId {
+                tenant: "synthetic".into(),
+                index: "index".into(),
+            },
+            object_key: "synthetic".into(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CountingRemoteStore {
+    inner: InMemory,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for CountingRemoteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CountingRemoteStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountingRemoteStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn sparse_nvme_chunked_range_reads_bypass_remote_and_recover_from_corruption_truncation_and_busy()
+ {
+    use object_store::ObjectStoreExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const HEADER_BYTES: usize = ChunkedTestCipher::HEADER_BYTES;
+    const TAG_BYTES: usize = ChunkedTestCipher::TAG_BYTES;
+    const CHUNK_SIZE: usize = ChunkedTestCipher::CHUNK_SIZE;
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(Arc::new(ChunkedTestCipher))
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    // 1 MiB deterministic plaintext payload.
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/chunked-1mib";
+    let plaintext = Bytes::from(
+        (0..1024 * 1024)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert!(reference.bytes > 1024 * 1024);
+
+    // Populate the disk cache with one full-object read, then reset counters.
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    assert!(store.checkpoint_cached_on_disk(&reference));
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.reads.lock().unwrap().clear();
+    observer.events.lock().unwrap().clear();
+
+    // 1. Selective 2-range read on cached 1 MiB object:
+    //    - strictly < 256 KiB read locally from disk_backend
+    //    - 0 remote backend calls
+    //    - exact plaintext slices returned
+    let r1 = 100u64..2100u64; // chunk 0
+    let r2 = 900_000u64..902_000u64; // chunk 13
+    let ranges = [r1.clone(), r2.clone()];
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(
+        slices[1],
+        plaintext.slice(r2.start as usize..r2.end as usize)
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+    {
+        let reads = observer.reads.lock().unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].0, "disk");
+        assert!(
+            reads[0].1 < 256 * 1024,
+            "expected sparse disk read < 256 KiB, got {} bytes",
+            reads[0].1
+        );
+        assert!(reads[0].1 > 0);
+    }
+    assert!(observer.events.lock().unwrap().contains(&("read", "hit")));
+
+    // Transient Busy during DiskRangeBackend / open_for_range_reads falls back to remote without
+    // evicting the valid disk cache entry.
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    let held_permits = disk
+        .operations_for_test()
+        .try_acquire_many_owned(8)
+        .unwrap();
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    observer.reads.lock().unwrap().clear();
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(
+        slices[1],
+        plaintext.slice(r2.start as usize..r2.end as usize)
+    );
+    assert!(backend.gets.load(Ordering::SeqCst) > 0);
+    assert!(observer.events.lock().unwrap().contains(&("read", "busy")));
+    {
+        let reads = observer.reads.lock().unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].0, "object");
+        let expected_encoded_bytes = (HEADER_BYTES + 2 * (CHUNK_SIZE + TAG_BYTES)) as u64;
+        assert_eq!(reads[0].1, expected_encoded_bytes);
+    }
+    assert!(
+        store.checkpoint_cached_on_disk(&reference),
+        "transient Busy must not evict a valid disk cache entry"
+    );
+    drop(held_permits);
+
+    // Confirm the entry is still cached and serves from disk again with 0 remote calls.
+    backend.gets.store(0, Ordering::SeqCst);
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+
+    // 2. Corrupt a byte inside a requested chunk (chunk 13) on the cached NVMe file:
+    //    local validation fails -> cache entry evicted -> seamless fallback to remote S3 ->
+    //    subsequent read misses disk until reinserted.
+    let cached_path = disk.cached_file(&reference).unwrap();
+    let corrupt_offset = (HEADER_BYTES + 13 * (CHUNK_SIZE + TAG_BYTES) + 512) as u64;
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&cached_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(corrupt_offset)).unwrap();
+        let mut byte = [0u8; 1];
+        f.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0xff;
+        f.seek(SeekFrom::Start(corrupt_offset)).unwrap();
+        f.write_all(&byte).unwrap();
+        f.flush().unwrap();
+    }
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(
+        slices[1],
+        plaintext.slice(r2.start as usize..r2.end as usize)
+    );
+    assert!(backend.gets.load(Ordering::SeqCst) > 0);
+    assert!(
+        !store.checkpoint_cached_on_disk(&reference),
+        "corrupt cached chunk must evict the entry"
+    );
+    assert!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .contains(&("read", "corrupt"))
+    );
+    assert!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .contains(&("eviction", "corrupt"))
+    );
+
+    // Subsequent range read misses disk and hits remote until reinserted.
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(
+        slices[1],
+        plaintext.slice(r2.start as usize..r2.end as usize)
+    );
+    assert!(backend.gets.load(Ordering::SeqCst) > 0);
+    assert!(observer.events.lock().unwrap().contains(&("read", "miss")));
+
+    // Reinsert via full get(), then test 3a: truncated local cache file.
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    assert!(store.checkpoint_cached_on_disk(&reference));
+    let truncated_path = disk.cached_file(&reference).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&truncated_path)
+        .unwrap()
+        .set_len(reference.bytes / 2)
+        .unwrap();
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(
+        slices[1],
+        plaintext.slice(r2.start as usize..r2.end as usize)
+    );
+    assert!(backend.gets.load(Ordering::SeqCst) > 0);
+    assert!(!store.checkpoint_cached_on_disk(&reference));
+    assert!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .contains(&("read", "corrupt"))
+    );
+
+    // Reinsert, then test 3b: missing (unlinked) local cache file.
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    assert!(store.checkpoint_cached_on_disk(&reference));
+    let missing_path = disk.cached_file(&reference).unwrap();
+    std::fs::remove_file(&missing_path).unwrap();
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let slices = store
+        .get_plaintext_ranges(&reference, &ranges)
+        .await
+        .unwrap();
+    assert_eq!(
+        slices[0],
+        plaintext.slice(r1.start as usize..r1.end as usize)
+    );
+    assert_eq!(
+        slices[1],
+        plaintext.slice(r2.start as usize..r2.end as usize)
+    );
+    assert!(backend.gets.load(Ordering::SeqCst) > 0);
+    assert!(!store.checkpoint_cached_on_disk(&reference));
+    assert!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .contains(&("read", "missing"))
+    );
+
+    // 4. Legacy non-chunked format (`decrypt_ranges` returns `Ok(None)`) falls back
+    //    to existing `disk.get(reference)` whole-object path with 0 remote calls.
+    let legacy_key = "v1/tenants/synthetic/indexes/index/checkpoints/legacy-obj";
+    let legacy_pt = Bytes::from_static(b"legacy-checkpoint-payload-for-whole-disk-fallback");
+    let legacy_ctx = encryption_context(legacy_key).unwrap();
+    let legacy_encoded = ChunkedTestCipher::encode_legacy(&legacy_ctx, &legacy_pt);
+    backend
+        .inner
+        .put(&Path::from(legacy_key), legacy_encoded.clone().into())
+        .await
+        .unwrap();
+    let legacy_ref = ObjectRef {
+        key: legacy_key.into(),
+        bytes: legacy_encoded.len() as u64,
+        sha256: checksum(&legacy_encoded),
+    };
+    assert_eq!(store.get(&legacy_ref).await.unwrap(), legacy_pt);
+    store.checkpoint_disk_cache_idle().await;
+    assert!(store.checkpoint_cached_on_disk(&legacy_ref));
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.reads.lock().unwrap().clear();
+    let legacy_slices = store
+        .get_plaintext_ranges(&legacy_ref, &[0..6, 17..27])
+        .await
+        .unwrap();
+    assert_eq!(legacy_slices[0], Bytes::from_static(b"legacy"));
+    assert_eq!(legacy_slices[1], Bytes::from_static(b"-payload-f"));
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *observer.reads.lock().unwrap(),
+        vec![("disk", legacy_ref.bytes)]
+    );
+}
+
+#[tokio::test]
+async fn disk_range_backend_validates_bounds_timeout_not_implemented_and_persistent_eviction() {
+    use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload};
+
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let cache = ciphertext_cache::CiphertextCache::new_with_options(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: 64 * 1024,
+            minimum_available_bytes: 0,
+        },
+        Some(observer.clone()),
+        4,
+        true,
+    )
+    .unwrap();
+
+    let payload = Bytes::from(vec![0x55u8; 8192]);
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(b"S3SE");
+    framed.extend_from_slice(&payload);
+    let encoded = Bytes::from(framed);
+    let reference = ObjectRef {
+        key: "v1/tenants/synthetic/indexes/index/checkpoints/bounds".into(),
+        bytes: encoded.len() as u64,
+        sha256: checksum(&encoded),
+    };
+    assert_eq!(
+        cache.insert(&reference, encoded.clone()).await,
+        ciphertext_cache::CacheWriteOutcome::Stored
+    );
+
+    let ciphertext_cache::OpenRangeReadOutcome::Hit(backend) =
+        cache.open_for_range_reads(&reference, false).await
+    else {
+        panic!("expected cache hit");
+    };
+    let path = Path::from(reference.key.as_str());
+
+    // Empty ranges succeed with 0 bytes read.
+    assert!(backend.get_ranges(&path, &[]).await.unwrap().is_empty());
+    assert_eq!(
+        backend
+            .get_ranges(&path, std::slice::from_ref(&(10..10)))
+            .await
+            .unwrap(),
+        vec![Bytes::new()]
+    );
+    assert_eq!(backend.bytes_read(), 0);
+
+    // Inverted, EOF-offset, and out-of-bounds ranges fail cleanly without invalidating valid entry.
+    for bad in [
+        std::ops::Range { start: 10, end: 5 },
+        0..(reference.bytes + 1),
+        u64::MAX - 1..u64::MAX,
+    ] {
+        assert!(
+            backend
+                .get_ranges(&path, std::slice::from_ref(&bad))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.failure_kind(),
+            ciphertext_cache::LocalDiskFailure::InvalidRequest
+        );
+    }
+    assert!(
+        backend
+            .get_opts(
+                &path,
+                object_store::GetOptions {
+                    range: Some(object_store::GetRange::Offset(reference.bytes)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        backend.failure_kind(),
+        ciphertext_cache::LocalDiskFailure::InvalidRequest
+    );
+    let tail = backend
+        .get_opts(
+            &path,
+            object_store::GetOptions {
+                range: Some(object_store::GetRange::Offset(reference.bytes - 1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(tail.as_ref(), &encoded[encoded.len() - 1..]);
+    assert!(cache.contains(&reference));
+
+    // Unimplemented ObjectStore methods return NotImplemented.
+    assert!(matches!(
+        backend
+            .put_opts(
+                &path,
+                PutPayload::new(),
+                PutOptions::from(PutMode::Overwrite)
+            )
+            .await,
+        Err(object_store::Error::NotImplemented { .. })
+    ));
+    assert!(matches!(
+        backend.list_with_delimiter(None).await,
+        Err(object_store::Error::NotImplemented { .. })
+    ));
+    assert!(matches!(
+        backend.copy_opts(&path, &path, Default::default()).await,
+        Err(object_store::Error::NotImplemented { .. })
+    ));
+    assert!(matches!(
+        backend.delete(&path).await,
+        Err(object_store::Error::NotImplemented { .. })
+    ));
+
+    // Transient Busy on DiskRangeBackend is classified accurately without evicting valid entry.
+    let held = cache
+        .operations_for_test()
+        .try_acquire_many_owned(4)
+        .unwrap();
+    assert!(backend.get_range(&path, 0..16).await.is_err());
+    assert_eq!(
+        backend.failure_kind(),
+        ciphertext_cache::LocalDiskFailure::Busy
+    );
+    drop(held);
+    assert_eq!(
+        backend.get_range(&path, 0..16).await.unwrap(),
+        encoded.slice(0..16)
+    );
+    assert_eq!(
+        backend.failure_kind(),
+        ciphertext_cache::LocalDiskFailure::None
+    );
+
+    // Timeout on DiskRangeBackend is classified as transient (does not evict valid entry).
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut gated_cache = ciphertext_cache::CiphertextCache::new(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: 64 * 1024,
+            minimum_available_bytes: 0,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        gated_cache.insert(&reference, encoded.clone()).await,
+        ciphertext_cache::CacheWriteOutcome::Stored
+    );
+    Arc::get_mut(&mut gated_cache)
+        .unwrap()
+        .gate_reads_for_test(entered_tx, release_rx);
+    let ciphertext_cache::OpenRangeReadOutcome::Hit(gated_backend) =
+        gated_cache.open_for_range_reads(&reference, false).await
+    else {
+        panic!("expected hit on gated cache");
+    };
+    let timed_out = gated_backend.get_range(&path, 0..16).await;
+    assert!(timed_out.is_err());
+    assert_eq!(
+        gated_backend.failure_kind(),
+        ciphertext_cache::LocalDiskFailure::Timeout
+    );
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    drop(release_tx);
+    gated_cache.idle().await;
+    assert!(gated_cache.contains(&reference));
+
+    // Persistent invalidate_corrupt_resident removes file, updates gauges, and persists across reload.
+    let persistent_blob = cache.cached_file(&reference).unwrap();
+    assert!(persistent_blob.exists());
+    cache
+        .invalidate_corrupt_resident(&reference.sha256, backend.resident_id())
+        .await;
+    assert!(!cache.contains(&reference));
+    assert!(!persistent_blob.exists());
+    assert_eq!(observer.gauges.lock().unwrap()["entries"], 0);
+    assert_eq!(observer.gauges.lock().unwrap()["charged_bytes"], 0);
+    drop(backend);
+    drop(cache);
+
+    let reloaded = ciphertext_cache::CiphertextCache::new_with_options(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: 64 * 1024,
+            minimum_available_bytes: 0,
+        },
+        None,
+        4,
+        true,
+    )
+    .unwrap();
+    assert!(!reloaded.contains(&reference));
+}
+
+#[tokio::test]
+async fn stale_reader_corrupt_invalidation_never_evicts_newer_resident_in_persistent_or_ephemeral_cache()
+ {
+    for persistent in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(CacheObservations::default());
+        let cache = ciphertext_cache::CiphertextCache::new_with_options(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 64 * 1024,
+                minimum_available_bytes: 0,
+            },
+            Some(observer.clone()),
+            4,
+            persistent,
+        )
+        .unwrap();
+
+        let mut raw = Vec::with_capacity(4 + 4096);
+        raw.extend_from_slice(b"S3SE");
+        raw.extend_from_slice(&[0x3Cu8; 4096]);
+        let encoded = Bytes::from(raw);
+        let reference = ObjectRef {
+            key: "v1/tenants/synthetic/indexes/index/checkpoints/fencing".into(),
+            bytes: encoded.len() as u64,
+            sha256: checksum(&encoded),
+        };
+        let path = Path::from(reference.key.as_str());
+
+        assert_eq!(
+            cache.insert(&reference, encoded.clone()).await,
+            ciphertext_cache::CacheWriteOutcome::Stored
+        );
+        let id1 = cache.resident_id(&reference).unwrap();
+        assert_eq!(id1, 1);
+
+        let stale_path = cache.cached_file(&reference).unwrap();
+        let ciphertext_cache::OpenRangeReadOutcome::Hit(stale_backend) =
+            cache.open_for_range_reads(&reference, false).await
+        else {
+            panic!("expected hit for resident 1 (persistent={persistent})");
+        };
+        assert_eq!(stale_backend.resident_id(), id1);
+
+        // Truncate the opened file for resident 1 (still held open by `stale_backend`),
+        // then let a writer install a healthy replacement (`resident_id = 2`).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_path)
+            .unwrap()
+            .set_len(128)
+            .unwrap();
+        assert_eq!(
+            cache.insert(&reference, encoded.clone()).await,
+            ciphertext_cache::CacheWriteOutcome::Stored
+        );
+        let id2 = cache.resident_id(&reference).unwrap();
+        assert_eq!(id2, 2);
+
+        // Stale reader reads from its opened corrupt fd -> observes Corrupt -> tries to
+        // invalidate with `id1`, which MUST NOT evict `id2`.
+        assert!(stale_backend.get_range(&path, 0..16).await.is_err());
+        assert_eq!(
+            stale_backend.failure_kind(),
+            ciphertext_cache::LocalDiskFailure::Corrupt
+        );
+        cache
+            .invalidate_corrupt_resident(&reference.sha256, stale_backend.resident_id())
+            .await;
+
+        assert!(
+            cache.contains(&reference),
+            "stale invalidation must not evict newer resident (persistent={persistent})"
+        );
+        assert_eq!(cache.resident_id(&reference), Some(id2));
+        assert!(
+            !observer
+                .events
+                .lock()
+                .unwrap()
+                .contains(&("eviction", "corrupt"))
+        );
+
+        let ciphertext_cache::OpenRangeReadOutcome::Hit(fresh_backend) =
+            cache.open_for_range_reads(&reference, false).await
+        else {
+            panic!("expected hit for healthy resident 2 (persistent={persistent})");
+        };
+        assert_eq!(fresh_backend.resident_id(), id2);
+        assert_eq!(
+            fresh_backend
+                .get_range(&path, 0..encoded.len() as u64)
+                .await
+                .unwrap(),
+            encoded
+        );
+        drop(stale_backend);
+        drop(fresh_backend);
+        drop(cache);
+
+        if persistent {
+            let reloaded = ciphertext_cache::CiphertextCache::new_with_options(
+                root.path(),
+                CheckpointDiskCacheLimits {
+                    capacity_bytes: 64 * 1024,
+                    minimum_available_bytes: 0,
+                },
+                None,
+                4,
+                true,
+            )
+            .unwrap();
+            assert!(reloaded.contains(&reference));
+            assert_eq!(reloaded.resident_id(&reference), Some(1));
+            assert_eq!(
+                reloaded.get(&reference).await,
+                ciphertext_cache::CacheReadOutcome::Hit(encoded)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_file_between_lookup_and_open_uses_resident_id_fencing_and_timeout_does_not_evict()
+{
+    for persistent in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(CacheObservations::default());
+        let mut cache = ciphertext_cache::CiphertextCache::new_with_options(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 64 * 1024,
+                minimum_available_bytes: 0,
+            },
+            Some(observer.clone()),
+            4,
+            persistent,
+        )
+        .unwrap();
+
+        let encoded = Bytes::from_static(b"S3SE-missing-race-fencing-payload");
+        let reference = ObjectRef {
+            key: "v1/tenants/synthetic/indexes/index/checkpoints/missing-fence".into(),
+            bytes: encoded.len() as u64,
+            sha256: checksum(&encoded),
+        };
+        assert_eq!(
+            cache.insert(&reference, encoded.clone()).await,
+            ciphertext_cache::CacheWriteOutcome::Stored
+        );
+        let id1 = cache.resident_id(&reference).unwrap();
+        let path1 = cache.cached_file(&reference).unwrap();
+
+        // 1. Pause reader 1 between state lookup (`id1`, `path1`) and `File::open(&path1)`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let cache_mut = Arc::get_mut(&mut cache).unwrap();
+            cache_mut.set_read_wait_for_test(Duration::from_secs(5));
+            cache_mut.gate_opens_for_test(entered_tx, release_rx);
+        }
+
+        let reader_cache = Arc::clone(&cache);
+        let reader_ref = reference.clone();
+        let open_handle =
+            tokio::spawn(
+                async move { reader_cache.open_for_range_reads(&reader_ref, false).await },
+            );
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .expect("open_for_range_reads must reach open gate after state lookup");
+
+        // Remove `path1` and install a healthy replacement (`id2`) while reader 1 is paused.
+        let _ = std::fs::remove_file(&path1);
+        assert_eq!(
+            cache.insert(&reference, encoded.clone()).await,
+            ciphertext_cache::CacheWriteOutcome::Stored
+        );
+        let id2 = cache.resident_id(&reference).unwrap();
+        let path2 = cache.cached_file(&reference).unwrap();
+        assert_eq!(id2, id1 + 1);
+        assert!(path2.exists());
+
+        drop(release_tx);
+        let outcome = open_handle.await.unwrap();
+        assert!(
+            matches!(outcome, ciphertext_cache::OpenRangeReadOutcome::Missing(_)),
+            "expected Missing from stale path1 open, got {outcome:?}"
+        );
+        assert!(
+            cache.contains(&reference),
+            "stale Missing invalidation must not evict newer resident (persistent={persistent})"
+        );
+        assert_eq!(cache.resident_id(&reference), Some(id2));
+        assert!(path2.exists());
+        assert_eq!(
+            cache.get(&reference).await,
+            ciphertext_cache::CacheReadOutcome::Hit(encoded.clone())
+        );
+
+        // 2. Verify open_for_range_reads timeout observes "timeout", keeps permit until
+        //    blocking open finishes, and NEVER evicts the healthy resident.
+        drop(cache);
+        let timeout_root = tempfile::tempdir().unwrap();
+        let timeout_obs = Arc::new(CacheObservations::default());
+        let mut timeout_cache = ciphertext_cache::CiphertextCache::new_with_options(
+            timeout_root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 64 * 1024,
+                minimum_available_bytes: 0,
+            },
+            Some(timeout_obs.clone()),
+            4,
+            persistent,
+        )
+        .unwrap();
+        assert_eq!(
+            timeout_cache.insert(&reference, encoded.clone()).await,
+            ciphertext_cache::CacheWriteOutcome::Stored
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut timeout_cache)
+            .unwrap()
+            .gate_opens_for_test(entered_tx, release_rx);
+
+        let timed_out = timeout_cache.open_for_range_reads(&reference, false).await;
+        assert!(matches!(
+            timed_out,
+            ciphertext_cache::OpenRangeReadOutcome::Timeout(_)
+        ));
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(timeout_cache.operations_for_test().available_permits(), 3);
+        assert!(
+            timeout_obs
+                .events
+                .lock()
+                .unwrap()
+                .contains(&("read", "timeout"))
+        );
+        assert!(timeout_cache.contains(&reference));
+
+        drop(release_tx);
+        timeout_cache.idle().await;
+        assert_eq!(timeout_cache.operations_for_test().available_permits(), 4);
+        assert!(timeout_cache.contains(&reference));
+    }
+}
+
+#[tokio::test]
+async fn invalidate_corrupt_resident_skips_when_permits_saturated_and_evicts_once_released() {
+    for persistent in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(CacheObservations::default());
+        let concurrency = 4usize;
+        let cache = ciphertext_cache::CiphertextCache::new_with_options(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 64 * 1024,
+                minimum_available_bytes: 0,
+            },
+            Some(observer.clone()),
+            concurrency,
+            persistent,
+        )
+        .unwrap();
+
+        let encoded = Bytes::from_static(b"S3SE-h1-permit-saturation-payload");
+        let reference = ObjectRef {
+            key: "v1/tenants/synthetic/indexes/index/checkpoints/h1-saturated".into(),
+            bytes: encoded.len() as u64,
+            sha256: checksum(&encoded),
+        };
+        assert_eq!(
+            cache.insert(&reference, encoded.clone()).await,
+            ciphertext_cache::CacheWriteOutcome::Stored
+        );
+        let resident_id = cache.resident_id(&reference).unwrap();
+        let cached_path = cache.cached_file(&reference).unwrap();
+        assert!(cache.contains(&reference));
+        assert!(cached_path.exists());
+
+        let held = cache
+            .operations_for_test()
+            .acquire_many_owned(concurrency as u32)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.invalidate_corrupt_resident(&reference.sha256, resident_id),
+        )
+        .await
+        .expect("invalidate_corrupt_resident must not deadlock while permits are saturated");
+
+        assert!(
+            cache.contains(&reference),
+            "resident must remain untouched while permits are saturated (persistent={persistent})"
+        );
+        assert!(
+            cached_path.exists(),
+            "cached file must remain on disk while permits are saturated (persistent={persistent})"
+        );
+        assert!(
+            !observer
+                .events
+                .lock()
+                .unwrap()
+                .contains(&("eviction", "corrupt"))
+        );
+
+        drop(held);
+        cache
+            .invalidate_corrupt_resident(&reference.sha256, resident_id)
+            .await;
+        cache.idle().await;
+
+        assert!(
+            !cache.contains(&reference),
+            "resident must be evicted once permits are available (persistent={persistent})"
+        );
+        assert!(
+            !cached_path.exists(),
+            "cached file must be unlinked once permits are available (persistent={persistent})"
+        );
+        assert!(
+            observer
+                .events
+                .lock()
+                .unwrap()
+                .contains(&("eviction", "corrupt"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn cipher_error_during_cached_range_read_propagates_without_evicting_resident() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CipherErrorRangeCipher;
+
+    #[async_trait]
+    impl ObjectCipher for CipherErrorRangeCipher {
+        async fn encrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            plaintext: &[u8],
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.encrypt(context, plaintext).await
+        }
+
+        async fn decrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            encoded: Bytes,
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.decrypt(context, encoded).await
+        }
+
+        async fn decrypt_ranges(
+            &self,
+            _context: &s3v_format::layout::ScopedContext,
+            _store: &dyn ObjectStore,
+            _path: &Path,
+            _expected_bytes: u64,
+            _expected_header_sha256: Option<[u8; 32]>,
+            _ranges: &[std::ops::Range<u64>],
+        ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
+            Err(crate::RangeDecryptError::Other(Error::Cipher(Box::new(
+                std::io::Error::new(std::io::ErrorKind::NotFound, "missing tenant key"),
+            ))))
+        }
+
+        fn inspect(encoded: &[u8]) -> Result<crate::CipherIdentity> {
+            ChunkedTestCipher::inspect(encoded)
+        }
+    }
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(Arc::new(CipherErrorRangeCipher))
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/m1-cipher-err";
+    let plaintext = Bytes::from(vec![0xABu8; 128 * 1024]);
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains(&reference));
+
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let err = store
+        .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..16)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Cipher(_)),
+        "expected Error::Cipher, got {err:?}"
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+    assert!(disk.contains(&reference));
+    assert_eq!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&ev| ev == ("eviction", "corrupt"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn mismatched_reference_bytes_with_matching_sha256_does_not_evict_cached_resident() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(Arc::new(ChunkedTestCipher))
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/m2-bytes-mismatch";
+    let plaintext = Bytes::from(vec![0x42u8; 128 * 1024]);
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains(&reference));
+    let cached_path = disk.cached_file(&reference).unwrap();
+    assert!(cached_path.exists());
+
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+
+    let malformed = ObjectRef {
+        key: reference.key.clone(),
+        bytes: reference.bytes - 7,
+        sha256: reference.sha256.clone(),
+    };
+    assert!(matches!(
+        disk.open_for_range_reads(&malformed, false).await,
+        ciphertext_cache::OpenRangeReadOutcome::LengthMismatch
+    ));
+    let err = store
+        .get_plaintext_ranges(&malformed, std::slice::from_ref(&(0..16)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt(msg) if msg == "object reference length mismatch"),
+        "expected Error::Corrupt(object reference length mismatch), got {err:?}"
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+    assert!(disk.contains(&reference));
+    assert!(cached_path.exists());
+    assert_eq!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&ev| ev == ("eviction", "corrupt"))
+            .count(),
+        0
+    );
+
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let slices = store
+        .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..16)))
+        .await
+        .unwrap();
+    assert_eq!(slices, vec![plaintext.slice(0..16)]);
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+    assert!(observer.events.lock().unwrap().contains(&("read", "hit")));
+}
+
+#[tokio::test]
+async fn fallback_preserves_resident_header_digest_across_pre_and_post_open_busy() {
+    use std::sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct HeaderDigestRecordingCipher {
+        seen_header_sha: StdMutex<Vec<Option<[u8; 32]>>>,
+        post_open_busy_once: StdMutex<Option<Arc<tokio::sync::Semaphore>>>,
+        digest: [u8; 32],
+    }
+
+    #[async_trait]
+    impl crate::ObjectCipher for HeaderDigestRecordingCipher {
+        async fn encrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            plaintext: &[u8],
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.encrypt(context, plaintext).await
+        }
+
+        async fn decrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            encoded: Bytes,
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.decrypt(context, encoded).await
+        }
+
+        async fn decrypt_ranges(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            store: &dyn ObjectStore,
+            path: &Path,
+            expected_bytes: u64,
+            expected_header_sha256: Option<[u8; 32]>,
+            ranges: &[std::ops::Range<u64>],
+        ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
+            self.seen_header_sha
+                .lock()
+                .unwrap()
+                .push(expected_header_sha256);
+            let post_open = self.post_open_busy_once.lock().unwrap().take();
+            if let Some(sem) = post_open {
+                let held = sem.try_acquire_many_owned(4).unwrap();
+                let res = ChunkedTestCipher
+                    .decrypt_ranges(
+                        context,
+                        store,
+                        path,
+                        expected_bytes,
+                        expected_header_sha256,
+                        ranges,
+                    )
+                    .await;
+                drop(held);
+                return res;
+            }
+            ChunkedTestCipher
+                .decrypt_ranges(
+                    context,
+                    store,
+                    path,
+                    expected_bytes,
+                    expected_header_sha256,
+                    ranges,
+                )
+                .await
+        }
+
+        fn verified_header_sha256(&self, _encoded: &[u8]) -> Option<[u8; 32]> {
+            Some(self.digest)
+        }
+
+        fn requires_verified_header_for_disk_ranges(&self) -> bool {
+            true
+        }
+
+        fn inspect(encoded: &[u8]) -> Result<crate::CipherIdentity> {
+            ChunkedTestCipher::inspect(encoded)
+        }
+    }
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let cipher = Arc::new(HeaderDigestRecordingCipher {
+        seen_header_sha: StdMutex::new(Vec::new()),
+        post_open_busy_once: StdMutex::new(None),
+        digest: [0x77; 32],
+    });
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(cipher.clone())
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_concurrency(4)
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/h81-busy-header";
+    let plaintext = Bytes::from(vec![0x3Cu8; 128 * 1024]);
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains(&reference));
+
+    // 1. Pre-open Busy: open_for_range_reads returns Busy(Some(digest)); remote fallback MUST
+    //    still receive Some([0x77; 32]) and healthy NVMe resident stays intact.
+    backend.gets.store(0, Ordering::SeqCst);
+    cipher.seen_header_sha.lock().unwrap().clear();
+    observer.events.lock().unwrap().clear();
+    let held = disk
+        .operations_for_test()
+        .try_acquire_many_owned(4)
+        .unwrap();
+    let got_pre = store
+        .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..32)))
+        .await
+        .unwrap();
+    drop(held);
+    assert_eq!(got_pre, vec![plaintext.slice(0..32)]);
+    assert_eq!(
+        *cipher.seen_header_sha.lock().unwrap(),
+        vec![Some([0x77; 32])]
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 2);
+    assert!(disk.contains(&reference));
+    assert!(observer.events.lock().unwrap().contains(&("read", "busy")));
+    assert_eq!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&ev| ev == ("eviction", "corrupt"))
+            .count(),
+        0
+    );
+
+    // 2. Post-open Busy: open_for_range_reads succeeds, then DiskRangeBackend hits Busy before
+    //    reading header; remote fallback STILL receives Some([0x77; 32]) without evicting.
+    backend.gets.store(0, Ordering::SeqCst);
+    cipher.seen_header_sha.lock().unwrap().clear();
+    observer.events.lock().unwrap().clear();
+    *cipher.post_open_busy_once.lock().unwrap() = Some(disk.operations_for_test());
+    let got_post = store
+        .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..32)))
+        .await
+        .unwrap();
+    assert_eq!(got_post, vec![plaintext.slice(0..32)]);
+    assert_eq!(
+        *cipher.seen_header_sha.lock().unwrap(),
+        vec![Some([0x77; 32]), Some([0x77; 32])]
+    );
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 2);
+    assert!(disk.contains(&reference));
+    assert!(observer.events.lock().unwrap().contains(&("read", "busy")));
+    assert_eq!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&ev| ev == ("eviction", "corrupt"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn backend_invalid_range_and_batch_overflow_preserve_healthy_nvme_resident_without_remote_io()
+{
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    struct BackendRangeFaultCipher {
+        mode: AtomicU8,
+    }
+
+    #[async_trait]
+    impl crate::ObjectCipher for BackendRangeFaultCipher {
+        async fn encrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            plaintext: &[u8],
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.encrypt(context, plaintext).await
+        }
+
+        async fn decrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            encoded: Bytes,
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.decrypt(context, encoded).await
+        }
+
+        async fn decrypt_ranges(
+            &self,
+            _context: &s3v_format::layout::ScopedContext,
+            store: &dyn ObjectStore,
+            path: &Path,
+            expected_bytes: u64,
+            _expected_header_sha256: Option<[u8; 32]>,
+            _ranges: &[std::ops::Range<u64>],
+        ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
+            let err = match self.mode.load(Ordering::SeqCst) {
+                // Invalid range against DiskRangeBackend.
+                1 => store
+                    .get_ranges(path, std::slice::from_ref(&(0..(expected_bytes + 1))))
+                    .await
+                    .unwrap_err(),
+                // EOF offset request against DiskRangeBackend (must match object_store `start >= len`).
+                3 => store
+                    .get_opts(
+                        path,
+                        object_store::GetOptions {
+                            range: Some(object_store::GetRange::Offset(expected_bytes)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_err(),
+                // Aggregate batch exceeding MAX_OBJECT_BYTES * 4 on DiskRangeBackend.
+                _ => {
+                    let per_range = 0..expected_bytes;
+                    let count = (MAX_OBJECT_BYTES * 4) / (expected_bytes as usize) + 1;
+                    let batch = vec![per_range; count];
+                    store.get_ranges(path, &batch).await.unwrap_err()
+                }
+            };
+            Err(crate::RangeDecryptError::Other(Error::Invalid(format!(
+                "backend validation rejected request: {err}"
+            ))))
+        }
+
+        fn inspect(encoded: &[u8]) -> Result<crate::CipherIdentity> {
+            ChunkedTestCipher::inspect(encoded)
+        }
+    }
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let cipher = Arc::new(BackendRangeFaultCipher {
+        mode: AtomicU8::new(1),
+    });
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(cipher.clone())
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/m81-invalid-request";
+    let plaintext = Bytes::from(vec![0x6Au8; 256 * 1024]);
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains(&reference));
+
+    for mode in [1u8, 2u8, 3u8] {
+        cipher.mode.store(mode, Ordering::SeqCst);
+        backend.gets.store(0, Ordering::SeqCst);
+        observer.events.lock().unwrap().clear();
+
+        let err = store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..32)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "expected Error::Invalid for mode {mode}, got {err:?}"
+        );
+        assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+        assert!(disk.contains(&reference));
+        let events = observer.events.lock().unwrap();
+        assert!(
+            !events.contains(&("read", "corrupt")) && !events.contains(&("eviction", "corrupt")),
+            "mode {mode} must not mark healthy resident corrupt: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_range_decrypt_cardinality_mismatch_fails_closed_without_evicting_or_retrying_remote()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CardinalityMismatchCipher {
+        decrypt_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::ObjectCipher for CardinalityMismatchCipher {
+        async fn encrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            plaintext: &[u8],
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.encrypt(context, plaintext).await
+        }
+
+        async fn decrypt(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            encoded: Bytes,
+        ) -> Result<Bytes> {
+            ChunkedTestCipher.decrypt(context, encoded).await
+        }
+
+        async fn decrypt_ranges(
+            &self,
+            context: &s3v_format::layout::ScopedContext,
+            store: &dyn ObjectStore,
+            path: &Path,
+            expected_bytes: u64,
+            expected_header_sha256: Option<[u8; 32]>,
+            ranges: &[std::ops::Range<u64>],
+        ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
+            let call = self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // Wrong number of slices on first (local) call: contract violation, not disk corruption.
+                return Ok(Some(Vec::new()));
+            }
+            ChunkedTestCipher
+                .decrypt_ranges(
+                    context,
+                    store,
+                    path,
+                    expected_bytes,
+                    expected_header_sha256,
+                    ranges,
+                )
+                .await
+        }
+
+        fn inspect(encoded: &[u8]) -> Result<crate::CipherIdentity> {
+            ChunkedTestCipher::inspect(encoded)
+        }
+    }
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let cipher = Arc::new(CardinalityMismatchCipher {
+        decrypt_calls: AtomicUsize::new(0),
+    });
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(cipher.clone())
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/m101-cardinality-mismatch";
+    let plaintext = Bytes::from(vec![0x3Bu8; 128 * 1024]);
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains(&reference));
+
+    backend.gets.store(0, Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+
+    let err = store
+        .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..32)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt(msg) if msg == "decrypted range count mismatch"),
+        "expected Error::Corrupt(decrypted range count mismatch), got {err:?}"
+    );
+    assert_eq!(cipher.decrypt_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.gets.load(Ordering::SeqCst), 0);
+    assert!(disk.contains(&reference));
+    let events = observer.events.lock().unwrap();
+    assert!(
+        !events.contains(&("read", "corrupt")) && !events.contains(&("eviction", "corrupt")),
+        "cardinality mismatch must not mark or evict healthy resident as corrupt: {events:?}"
+    );
+}
+
+#[test]
+fn disk_cache_concurrency_one_caps_max_concurrent_range_batches_to_one() {
+    let backend = Arc::new(InMemory::new());
+    let root = tempfile::tempdir().unwrap();
+    let store = ObjectStoreBlob::new(backend)
+        .with_encryption(Arc::new(ChunkedTestCipher))
+        .with_checkpoint_disk_cache_concurrency(1)
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(store.max_concurrent_range_batches(), 1);
 }

@@ -52,11 +52,36 @@ impl EnvelopeAlgorithm {
         }
     }
 }
+/// Classifies range-decryption errors so cached-ciphertext eviction only triggers
+/// on confirmed local ciphertext corruption, never on caller bounds or KEK/KMS failures.
+#[derive(Debug)]
+pub(crate) enum ClassifiedRangeError {
+    CiphertextCorrupt(Error),
+    Other(Error),
+}
+
+impl ClassifiedRangeError {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::CiphertextCorrupt(err) | Self::Other(err) => err,
+        }
+    }
+
+    fn from_ciphertext_io(err: Error) -> Self {
+        if matches!(err, Error::Corrupt(_)) {
+            Self::CiphertextCorrupt(err)
+        } else {
+            Self::Other(err)
+        }
+    }
+}
+
 pub const MAX_ENCRYPTED_BYTES: usize = MAX_BATCH_BYTES + 8192;
 const SMALL_PAYLOAD_INLINE_BYTES: usize = 16 * 1024;
 const HEADER_PREFIX_FAST_BYTES: u64 = 4096;
 const HEADER_PLUS_CHUNK0_PREFETCH_BYTES: u64 = 72 * 1024;
 const MAX_COALESCED_CIPHER_SPAN_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_COALESCE_GAP_BYTES: u64 = 128 * 1024;
 pub const DEFAULT_PHYSICAL_READ_RTT_MS: u32 = 20;
 pub const DEFAULT_PHYSICAL_READ_BANDWIDTH_MIB_PER_S: u32 = 250;
 pub const DEFAULT_PHYSICAL_READ_DECRYPT_MIB_PER_S: u32 = 1000;
@@ -159,6 +184,11 @@ pub trait KeyManager: Send + Sync {
     /// Monotonic epoch bumped on reload/rotation so callers invalidate cached DEKs.
     fn unwrap_epoch(&self) -> u64 {
         0
+    }
+
+    /// Maximum concurrent key-manager operations safely admitted right now.
+    fn max_concurrent_operations(&self) -> usize {
+        usize::MAX
     }
 }
 
@@ -474,6 +504,15 @@ pub fn inspect_envelope(encoded: &[u8]) -> Result<EnvelopeInfo> {
 /// chunks are decrypted with the header bound as AAD.
 pub fn parse_envelope_header_prefix(prefix: &[u8]) -> Result<EnvelopeInfo> {
     Ok(parse_header_prefix(prefix)?.info)
+}
+
+/// Computes the SHA-256 digest of the `S3SE` header prefix of an already-authenticated
+/// encoded envelope object, for binding subsequent range-read headers before key lookup.
+pub(crate) fn envelope_header_sha256(encoded: &[u8]) -> Option<[u8; 32]> {
+    let info = parse_envelope_header_prefix(encoded).ok()?;
+    let header_len = usize::try_from(info.header_bytes).ok()?;
+    let header = encoded.get(..header_len)?;
+    Some(Sha256::digest(header).into())
 }
 
 /// Overflow-safe mapping from a plaintext byte range `[start..end)` to the covering
@@ -1547,6 +1586,7 @@ pub struct EnvelopeCodec {
     pub(crate) encryption_cpu_contention: Option<EncryptionCpuContention>,
     keys: Arc<dyn KeyManager>,
     operations: Arc<Semaphore>,
+    operation_limit: usize,
     cpu: Arc<Semaphore>,
     encryption_cpu_wait: Duration,
     checkpoint_encryption_cpu_wait: Option<Duration>,
@@ -1565,6 +1605,7 @@ impl EnvelopeCodec {
         Self {
             keys,
             operations: Arc::new(Semaphore::new(DEFAULT_ENVELOPE_OPERATIONS)),
+            operation_limit: DEFAULT_ENVELOPE_OPERATIONS,
             cpu,
             encryption_cpu_wait: Duration::ZERO,
             checkpoint_encryption_cpu_wait: None,
@@ -1668,8 +1709,17 @@ impl EnvelopeCodec {
     }
 
     pub fn with_operation_limit(mut self, operations: usize) -> Self {
-        self.operations = Arc::new(Semaphore::new(operations.clamp(1, MAX_ENVELOPE_OPERATIONS)));
+        let limit = operations.clamp(1, MAX_ENVELOPE_OPERATIONS);
+        self.operation_limit = limit;
+        self.operations = Arc::new(Semaphore::new(limit));
         self
+    }
+
+    /// Maximum concurrent operations safely admitted by this codec right now.
+    pub fn max_concurrent_operations(&self) -> usize {
+        self.operation_limit
+            .min(self.operations.available_permits().max(1))
+            .min(self.keys.max_concurrent_operations())
     }
 
     pub(crate) fn with_encryption_cpu_wait(mut self, wait: Duration) -> Self {
@@ -2044,10 +2094,12 @@ impl EnvelopeCodec {
             path,
             ranges,
             None,
+            false,
             self.physical_read_cost_model.max_coalesced_span_bytes,
             policy,
         )
         .await
+        .map_err(ClassifiedRangeError::into_error)
     }
 
     /// Authenticate and decrypt multiple plaintext byte ranges from a manifest-bound
@@ -2078,6 +2130,26 @@ impl EnvelopeCodec {
         .await
     }
 
+    pub(crate) async fn open_plaintext_ranges_verified_classified(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &VerifiedRangeTarget,
+        ranges: &[Range<usize>],
+    ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
+        self.open_plaintext_ranges_verified_with_policy_classified(
+            context,
+            store,
+            path,
+            target,
+            ranges,
+            target.expected_header_sha256.is_some(),
+            self.physical_read_cost_model.policy,
+        )
+        .await
+    }
+
     pub async fn open_plaintext_ranges_verified_with_policy(
         &self,
         context: &ScopedContext,
@@ -2087,20 +2159,44 @@ impl EnvelopeCodec {
         ranges: &[Range<usize>],
         policy: PhysicalReadPolicy,
     ) -> Result<Vec<Bytes>> {
+        self.open_plaintext_ranges_verified_with_policy_classified(
+            context, store, path, target, ranges, false, policy,
+        )
+        .await
+        .map_err(ClassifiedRangeError::into_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_plaintext_ranges_verified_with_policy_classified(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &VerifiedRangeTarget,
+        ranges: &[Range<usize>],
+        verify_store_header_on_warm_mismatch: bool,
+        policy: PhysicalReadPolicy,
+    ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
         let key_context = KeyContext {
             index: context.index.clone(),
             object_key: context.object_key.clone(),
         };
-        key_context.validate()?;
+        key_context
+            .validate()
+            .map_err(ClassifiedRangeError::Other)?;
         if ranges.len() > MAX_PLAINTEXT_RANGES {
-            return Err(Error::Invalid("plaintext range batch exceeds limit".into()));
+            return Err(ClassifiedRangeError::Other(Error::Invalid(
+                "plaintext range batch exceeds limit".into(),
+            )));
         }
         let mut u64_ranges = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let start = u64::try_from(range.start)
-                .map_err(|_| corrupt("plaintext range offset overflow"))?;
-            let end =
-                u64::try_from(range.end).map_err(|_| corrupt("plaintext range offset overflow"))?;
+            let start = u64::try_from(range.start).map_err(|_| {
+                ClassifiedRangeError::Other(corrupt("plaintext range offset overflow"))
+            })?;
+            let end = u64::try_from(range.end).map_err(|_| {
+                ClassifiedRangeError::Other(corrupt("plaintext range offset overflow"))
+            })?;
             u64_ranges.push(start..end);
         }
         self.open_plaintext_ranges_inner_with_options(
@@ -2109,6 +2205,7 @@ impl EnvelopeCodec {
             path,
             &u64_ranges,
             Some(target),
+            verify_store_header_on_warm_mismatch,
             self.physical_read_cost_model.max_coalesced_span_bytes,
             policy,
         )
@@ -2121,8 +2218,9 @@ impl EnvelopeCodec {
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
         verified_target: Option<&VerifiedRangeTarget>,
+        verify_store_header_on_warm_mismatch: bool,
         prefetch_chunk_zero: bool,
-    ) -> Result<ResolvedEnvelopeHeader> {
+    ) -> std::result::Result<ResolvedEnvelopeHeader, ClassifiedRangeError> {
         let probe_bytes = if prefetch_chunk_zero {
             HEADER_PLUS_CHUNK0_PREFETCH_BYTES
         } else {
@@ -2137,22 +2235,33 @@ impl EnvelopeCodec {
             };
             let (cached, evict_epoch) = self.verified_header_cache.get(&cache_key);
             if let Some(entry) = cached {
-                if let Some(expected_sha) = target.expected_header_sha256
-                    && entry.header_sha256 != expected_sha
-                {
-                    return Err(corrupt("encrypted envelope header sha256 mismatch"));
+                let digest_mismatch = target
+                    .expected_header_sha256
+                    .is_some_and(|expected_sha| entry.header_sha256 != expected_sha);
+                if digest_mismatch {
+                    if !verify_store_header_on_warm_mismatch {
+                        return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
+                            "encrypted envelope header sha256 mismatch",
+                        )));
+                    }
+                    // Conflicting warm header for this key (e.g., inconsistent caller reference on
+                    // a local disk resident): ignore the warm entry and authenticate `store`'s
+                    // actual header directly against `expected_header_sha256`.
+                } else {
+                    if entry.header_bytes.len() != entry.header_bytes_len {
+                        return Err(ClassifiedRangeError::Other(corrupt(
+                            "cached encrypted header length mismatch",
+                        )));
+                    }
+                    return Ok(ResolvedEnvelopeHeader {
+                        info: entry.info,
+                        wrapped: entry.wrapped,
+                        header_bytes: entry.header_bytes,
+                        prefetched_prefix: Bytes::new(),
+                        from_cache: true,
+                        pending_cache: None,
+                    });
                 }
-                if entry.header_bytes.len() != entry.header_bytes_len {
-                    return Err(corrupt("cached encrypted header length mismatch"));
-                }
-                return Ok(ResolvedEnvelopeHeader {
-                    info: entry.info,
-                    wrapped: entry.wrapped,
-                    header_bytes: entry.header_bytes,
-                    prefetched_prefix: Bytes::new(),
-                    from_cache: true,
-                    pending_cache: None,
-                });
             }
 
             let (header_bytes, prefetched_prefix, object_size) = fetch_envelope_header_bytes(
@@ -2161,17 +2270,32 @@ impl EnvelopeCodec {
                 Some(target.expected_bytes),
                 HEADER_PLUS_CHUNK0_PREFETCH_BYTES,
             )
-            .await?;
-            let (info, wrapped) = parse_and_validate_header(&header_bytes, context)?;
-            let expected_size = expected_encoded_object_bytes(&info)?;
-            if object_size != target.expected_bytes || expected_size != target.expected_bytes {
-                return Err(corrupt("encrypted envelope size mismatch"));
-            }
+            .await
+            .map_err(ClassifiedRangeError::from_ciphertext_io)?;
             let header_sha256: [u8; 32] = Sha256::digest(&header_bytes).into();
             if let Some(expected_sha) = target.expected_header_sha256
                 && header_sha256 != expected_sha
             {
-                return Err(corrupt("encrypted envelope header sha256 mismatch"));
+                return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
+                    "encrypted envelope header sha256 mismatch",
+                )));
+            }
+            let header_authenticated = target.expected_header_sha256.is_some();
+            let classify_after_digest = |err| {
+                if header_authenticated {
+                    ClassifiedRangeError::Other(err)
+                } else {
+                    ClassifiedRangeError::from_ciphertext_io(err)
+                }
+            };
+            let (info, wrapped) =
+                parse_and_validate_header(&header_bytes, context).map_err(classify_after_digest)?;
+            let expected_size =
+                expected_encoded_object_bytes(&info).map_err(classify_after_digest)?;
+            if object_size != target.expected_bytes || expected_size != target.expected_bytes {
+                return Err(classify_after_digest(corrupt(
+                    "encrypted envelope size mismatch",
+                )));
             }
             return Ok(ResolvedEnvelopeHeader {
                 info,
@@ -2184,11 +2308,17 @@ impl EnvelopeCodec {
         }
 
         let (header_bytes, prefetched_prefix, object_size) =
-            fetch_envelope_header_bytes(store, path, None, probe_bytes).await?;
-        let (info, wrapped) = parse_and_validate_header(&header_bytes, context)?;
-        let expected_size = expected_encoded_object_bytes(&info)?;
+            fetch_envelope_header_bytes(store, path, None, probe_bytes)
+                .await
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+        let (info, wrapped) = parse_and_validate_header(&header_bytes, context)
+            .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+        let expected_size = expected_encoded_object_bytes(&info)
+            .map_err(ClassifiedRangeError::from_ciphertext_io)?;
         if object_size != expected_size {
-            return Err(corrupt("encrypted envelope size mismatch"));
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "encrypted envelope size mismatch",
+            )));
         }
         Ok(ResolvedEnvelopeHeader {
             info,
@@ -2216,10 +2346,12 @@ impl EnvelopeCodec {
             path,
             ranges,
             verified_target,
+            false,
             max_coalesced_span_bytes,
             self.physical_read_cost_model.policy,
         )
         .await
+        .map_err(ClassifiedRangeError::into_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2230,22 +2362,23 @@ impl EnvelopeCodec {
         path: &::object_store::path::Path,
         ranges: &[Range<u64>],
         verified_target: Option<&VerifiedRangeTarget>,
+        verify_store_header_on_warm_mismatch: bool,
         max_coalesced_span_bytes: u64,
         policy: PhysicalReadPolicy,
-    ) -> Result<Vec<Bytes>> {
-        validate_plaintext_ranges(context, ranges)?;
+    ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
+        validate_plaintext_ranges(context, ranges).map_err(ClassifiedRangeError::Other)?;
         if let Some(target) = verified_target
             && (target.expected_bytes < FIXED_HEADER as u64
                 || target.expected_bytes > MAX_ENCRYPTED_BYTES as u64)
         {
-            return Err(corrupt("encrypted envelope size mismatch"));
+            return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
+                "encrypted envelope size mismatch",
+            )));
         }
         let prefetch_chunk_zero = verified_target.is_some();
-        let _admission = self
-            .operations
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Capacity("decryption operations".into()))?;
+        let _admission = self.operations.clone().try_acquire_owned().map_err(|_| {
+            ClassifiedRangeError::Other(Error::Capacity("decryption operations".into()))
+        })?;
         tokio::time::timeout(Duration::from_secs(10), async {
             let resolved = self
                 .resolve_envelope_header_for_ranges(
@@ -2253,12 +2386,27 @@ impl EnvelopeCodec {
                     store,
                     path,
                     verified_target,
+                    verify_store_header_on_warm_mismatch,
                     prefetch_chunk_zero,
                 )
                 .await?;
+            if verified_target
+                .and_then(|target| target.expected_header_sha256)
+                .is_some()
+            {
+                for range in ranges {
+                    if range.end > resolved.info.plaintext_bytes {
+                        return Err(ClassifiedRangeError::Other(corrupt(
+                            "plaintext byte range out of bounds",
+                        )));
+                    }
+                }
+            }
             let ensure_chunk_zero = verified_target.is_some() && !resolved.from_cache;
-            let total_object_bytes = expected_encoded_object_bytes(&resolved.info)?;
-            let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)?;
+            let total_object_bytes = expected_encoded_object_bytes(&resolved.info)
+                .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
+            let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)
+                .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
 
             let prefetched_len = resolved.prefetched_prefix.len() as u64;
             let mut fetched_map: BTreeMap<usize, Bytes> = BTreeMap::new();
@@ -2274,7 +2422,9 @@ impl EnvelopeCodec {
                     if let Some(prev_end) = prev_missing_end
                         && byte_range.start < prev_end
                     {
-                        return Err(corrupt("missing chunk byte ranges out of order"));
+                        return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
+                            "missing chunk byte ranges out of order",
+                        )));
                     }
                     prev_missing_end = Some(byte_range.end);
                     missing_chunks.push((chunk_idx, byte_range));
@@ -2292,20 +2442,36 @@ impl EnvelopeCodec {
                     cost_model,
                     &mut fetched_map,
                 )
-                .await?;
+                .await
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
             }
             let total_cipher_bytes: usize = fetched_map.values().map(Bytes::len).sum();
 
             let (key, pending_dek_cache) = self
                 .unwrap_data_key_cached(context, resolved.info.algorithm, &resolved.wrapped)
-                .await?;
+                .await
+                .map_err(|err| {
+                    // When the persisted header SHA-256 already authenticated `resolved.wrapped`,
+                    // any unwrap failure (including wrong KEK authentication) originates from KMS/KEK,
+                    // never from corrupt local ciphertext.
+                    if verified_target
+                        .and_then(|target| target.expected_header_sha256)
+                        .is_some()
+                    {
+                        ClassifiedRangeError::Other(err)
+                    } else {
+                        ClassifiedRangeError::from_ciphertext_io(err)
+                    }
+                })?;
             let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
                 self.cpu.clone(),
                 "decrypt",
                 s3v_objstore::cpu_owner_label,
             )
             .await
-            .map_err(|_| Error::Dependency("decryption CPU queue closed".into()))?;
+            .map_err(|_| {
+                ClassifiedRangeError::Other(Error::Dependency("decryption CPU queue closed".into()))
+            })?;
             let cpu = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
                 cpu,
                 "decrypt",
@@ -2322,7 +2488,8 @@ impl EnvelopeCodec {
                     &ranges_owned,
                     &per_range_chunks,
                     key,
-                )?
+                )
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?
             } else {
                 let info = resolved.info.clone();
                 let header_bytes = resolved.header_bytes.clone();
@@ -2338,7 +2505,12 @@ impl EnvelopeCodec {
                     )
                 })
                 .await
-                .map_err(|_| Error::Dependency("decryption worker failed".into()))??
+                .map_err(|_| {
+                    ClassifiedRangeError::Other(Error::Dependency(
+                        "decryption worker failed".into(),
+                    ))
+                })?
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?
             };
             if let Some((cache_key, evict_epoch, header_sha256)) = resolved.pending_cache {
                 self.verified_header_cache.insert_if_epoch(
@@ -2357,7 +2529,9 @@ impl EnvelopeCodec {
             Ok(opened)
         })
         .await
-        .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))?
+        .map_err(|_| {
+            ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
+        })?
     }
 }
 
@@ -2401,6 +2575,7 @@ async fn fetch_missing_chunks_with_strategy(
             let coalesced = coalesce_missing_chunk_ranges(
                 &missing_chunks,
                 cost_model.max_coalesced_span_bytes,
+                DEFAULT_MAX_COALESCE_GAP_BYTES,
             )?;
             let missing_chunk_bytes: u64 =
                 missing_chunks.iter().map(|(_, r)| r.end - r.start).sum();
@@ -2459,6 +2634,7 @@ async fn fetch_missing_chunks_with_strategy(
                 None => coalesce_missing_chunk_ranges(
                     &missing_chunks,
                     cost_model.max_coalesced_span_bytes,
+                    DEFAULT_MAX_COALESCE_GAP_BYTES,
                 )?,
             };
             let span_ranges: Vec<Range<u64>> =
@@ -2576,12 +2752,14 @@ struct PlannedRangeChunks {
 
 type CoalescedChunkSpan = (Range<u64>, Vec<(usize, Range<usize>)>);
 
-/// Coalesces strictly contiguous ciphertext chunk ranges (`next.start == prev.end`)
-/// into bounded spans up to `max_span_bytes`, returning each span range paired
-/// with `(chunk_idx, local_range)` slices for zero-copy per-chunk extraction.
+/// Coalesces ciphertext chunk ranges with gaps up to `max_gap_bytes` into bounded
+/// spans up to `max_span_bytes`, returning each span range paired with
+/// `(chunk_idx, local_range)` slices for zero-copy per-chunk extraction of only the
+/// requested chunks (never unrequested gap bytes).
 fn coalesce_missing_chunk_ranges(
     missing: &[(usize, Range<u64>)],
     max_span_bytes: u64,
+    max_gap_bytes: u64,
 ) -> Result<Vec<CoalescedChunkSpan>> {
     if max_span_bytes == 0 {
         return Err(corrupt("invalid coalesced span limit"));
@@ -2622,12 +2800,20 @@ fn coalesce_missing_chunk_ranges(
         if range.start < current_span.end {
             return Err(corrupt("overlapping missing chunk byte ranges"));
         }
+        let gap = range
+            .start
+            .checked_sub(current_span.end)
+            .ok_or_else(|| corrupt("overlapping missing chunk byte ranges"))?;
         let combined_len = range
             .end
             .checked_sub(current_span.start)
             .ok_or_else(|| corrupt("coalesced chunk span overflow"))?;
-        if range.start == current_span.end && combined_len <= max_span_bytes {
-            let local_start = usize::try_from(range.start - current_span.start)
+        if gap <= max_gap_bytes && combined_len <= max_span_bytes {
+            let local_start_u64 = range
+                .start
+                .checked_sub(current_span.start)
+                .ok_or_else(|| corrupt("coalesced chunk offset overflow"))?;
+            let local_start = usize::try_from(local_start_u64)
                 .map_err(|_| corrupt("coalesced chunk offset overflow"))?;
             let local_end = usize::try_from(combined_len)
                 .map_err(|_| corrupt("coalesced chunk offset overflow"))?;
@@ -4829,8 +5015,8 @@ mod tests {
              full={full_s3_bytes} B, selective={batched_s3_bytes} B, reduction={batched_reduction_pct:.2}%"
         );
         assert!(
-            batched_reduction_pct > 80.0,
-            "expected >80% batched S3 byte reduction, got {batched_reduction_pct:.2}%"
+            batched_reduction_pct > 70.0,
+            "expected >70% batched S3 byte reduction (with 1-chunk gap coalescing), got {batched_reduction_pct:.2}%"
         );
     }
 
@@ -5008,7 +5194,7 @@ mod tests {
         );
 
         // 2nd call (cache hit) targeting chunk 1 and chunk 3: 0 header GETs, 1 get_ranges call,
-        // and only chunks 1 & 3 are fetched (no chunk 0!).
+        // 1 gap-bridged segment covering chunks 1..=3 (no chunk 0!).
         store.reset_counters();
         let r2a = (CHUNK_BYTES + 10)..(CHUNK_BYTES + 250);
         let r2b = (CHUNK_BYTES * 3 + 32)..(CHUNK_BYTES * 3 + 96);
@@ -5027,9 +5213,14 @@ mod tests {
         assert_eq!(got2[1].as_ref(), &payload[r2b]);
         assert_eq!(store.get_opts_calls(), 0);
         assert_eq!(store.get_ranges_calls(), 1);
+        assert_eq!(store.get_ranges_segments(), 1);
         assert_eq!(
             store.bytes_read(),
-            u64::from(info.chunks[1].ciphertext_bytes + info.chunks[3].ciphertext_bytes)
+            u64::from(
+                info.chunks[1].ciphertext_bytes
+                    + info.chunks[2].ciphertext_bytes
+                    + info.chunks[3].ciphertext_bytes
+            )
         );
 
         // Cache hit when target omits expected_header_sha256 also skips header GETs.
@@ -5653,8 +5844,12 @@ mod tests {
                 (idx, start..(start + chunk_cipher_bytes))
             })
             .collect();
-        let coalesced =
-            coalesce_missing_chunk_ranges(&missing, MAX_COALESCED_CIPHER_SPAN_BYTES).unwrap();
+        let coalesced = coalesce_missing_chunk_ranges(
+            &missing,
+            MAX_COALESCED_CIPHER_SPAN_BYTES,
+            DEFAULT_MAX_COALESCE_GAP_BYTES,
+        )
+        .unwrap();
         assert_eq!(coalesced.len(), 2);
         let span0_len = coalesced[0].0.end - coalesced[0].0.start;
         let span1_len = coalesced[1].0.end - coalesced[1].0.start;
@@ -5673,27 +5868,41 @@ mod tests {
         let mut reversed = missing.clone();
         reversed.reverse();
         assert_eq!(
-            coalesce_missing_chunk_ranges(&reversed, MAX_COALESCED_CIPHER_SPAN_BYTES).unwrap(),
+            coalesce_missing_chunk_ranges(
+                &reversed,
+                MAX_COALESCED_CIPHER_SPAN_BYTES,
+                DEFAULT_MAX_COALESCE_GAP_BYTES
+            )
+            .unwrap(),
             coalesced
         );
         assert!(
-            coalesce_missing_chunk_ranges(&[], MAX_COALESCED_CIPHER_SPAN_BYTES)
-                .unwrap()
-                .is_empty()
+            coalesce_missing_chunk_ranges(
+                &[],
+                MAX_COALESCED_CIPHER_SPAN_BYTES,
+                DEFAULT_MAX_COALESCE_GAP_BYTES
+            )
+            .unwrap()
+            .is_empty()
         );
         assert!(matches!(
             coalesce_missing_chunk_ranges(
                 &[(0, 100..200), (1, 150..250)],
-                MAX_COALESCED_CIPHER_SPAN_BYTES
+                MAX_COALESCED_CIPHER_SPAN_BYTES,
+                DEFAULT_MAX_COALESCE_GAP_BYTES
             ),
             Err(Error::Corrupt(_))
         ));
         assert!(matches!(
-            coalesce_missing_chunk_ranges(&[(0, 100..100)], MAX_COALESCED_CIPHER_SPAN_BYTES),
+            coalesce_missing_chunk_ranges(
+                &[(0, 100..100)],
+                MAX_COALESCED_CIPHER_SPAN_BYTES,
+                DEFAULT_MAX_COALESCE_GAP_BYTES
+            ),
             Err(Error::Corrupt(_))
         ));
         assert!(matches!(
-            coalesce_missing_chunk_ranges(&[(0, 100..200)], 0),
+            coalesce_missing_chunk_ranges(&[(0, 100..200)], 0, DEFAULT_MAX_COALESCE_GAP_BYTES),
             Err(Error::Corrupt(_))
         ));
 
@@ -5722,6 +5931,7 @@ mod tests {
                 .map(|idx| (idx, chunk_cipher_range(&info, idx).unwrap()))
                 .collect::<Vec<_>>(),
             span_cap,
+            DEFAULT_MAX_COALESCE_GAP_BYTES,
         )
         .unwrap()
         .len();
@@ -5751,6 +5961,244 @@ mod tests {
         assert_eq!(single_got, split_got);
         assert_eq!(store.get_ranges_calls(), 1);
         assert_eq!(store.get_ranges_segments(), 1);
+    }
+
+    #[test]
+    fn coalesce_missing_chunk_ranges_gap_bridging_table() {
+        let chunk = CHUNK_BYTES as u64;
+        let max_span = 512 * 1024;
+        let max_gap = DEFAULT_MAX_COALESCE_GAP_BYTES;
+        let c0_start = 1_000_u64;
+        let c0_end = c0_start + chunk;
+
+        struct Case {
+            name: &'static str,
+            missing: Vec<(usize, Range<u64>)>,
+            max_span_bytes: u64,
+            max_gap_bytes: u64,
+            expected: Result<Vec<CoalescedChunkSpan>>,
+        }
+
+        let cases = [
+            Case {
+                name: "gap_zero_adjacent_chunks_merge_within_max_span",
+                missing: vec![(0, c0_start..c0_end), (1, c0_end..(c0_end + chunk))],
+                max_span_bytes: max_span,
+                max_gap_bytes: max_gap,
+                expected: Ok(vec![(
+                    c0_start..(c0_end + chunk),
+                    vec![(0, 0..CHUNK_BYTES), (1, CHUNK_BYTES..(CHUNK_BYTES * 2))],
+                )]),
+            },
+            Case {
+                name: "one_chunk_gap_bridges_without_recording_gap_slice",
+                missing: vec![
+                    (0, c0_start..c0_end),
+                    (2, (c0_end + chunk)..(c0_end + 2 * chunk)),
+                ],
+                max_span_bytes: max_span,
+                max_gap_bytes: max_gap,
+                expected: Ok(vec![(
+                    c0_start..(c0_end + 2 * chunk),
+                    vec![
+                        (0, 0..CHUNK_BYTES),
+                        (2, (CHUNK_BYTES * 2)..(CHUNK_BYTES * 3)),
+                    ],
+                )]),
+            },
+            Case {
+                name: "two_chunk_gap_at_limit_bridges_without_recording_gap_slices",
+                missing: vec![
+                    (0, c0_start..c0_end),
+                    (3, (c0_end + 2 * chunk)..(c0_end + 3 * chunk)),
+                ],
+                max_span_bytes: max_span,
+                max_gap_bytes: max_gap,
+                expected: Ok(vec![(
+                    c0_start..(c0_end + 3 * chunk),
+                    vec![
+                        (0, 0..CHUNK_BYTES),
+                        (3, (CHUNK_BYTES * 3)..(CHUNK_BYTES * 4)),
+                    ],
+                )]),
+            },
+            Case {
+                name: "gap_exceeding_max_gap_splits_into_separate_spans",
+                missing: vec![
+                    (0, c0_start..c0_end),
+                    (3, (c0_end + max_gap + 1)..(c0_end + max_gap + 1 + chunk)),
+                ],
+                max_span_bytes: max_span,
+                max_gap_bytes: max_gap,
+                expected: Ok(vec![
+                    (c0_start..c0_end, vec![(0, 0..CHUNK_BYTES)]),
+                    (
+                        (c0_end + max_gap + 1)..(c0_end + max_gap + 1 + chunk),
+                        vec![(3, 0..CHUNK_BYTES)],
+                    ),
+                ]),
+            },
+            Case {
+                name: "combined_len_exceeding_max_span_splits_when_gap_fits",
+                missing: vec![
+                    (0, c0_start..c0_end),
+                    (2, (c0_end + chunk)..(c0_end + 2 * chunk)),
+                ],
+                max_span_bytes: 3 * chunk - 1,
+                max_gap_bytes: max_gap,
+                expected: Ok(vec![
+                    (c0_start..c0_end, vec![(0, 0..CHUNK_BYTES)]),
+                    (
+                        (c0_end + chunk)..(c0_end + 2 * chunk),
+                        vec![(2, 0..CHUNK_BYTES)],
+                    ),
+                ]),
+            },
+            Case {
+                name: "overlapping_ranges_return_corrupt_error",
+                missing: vec![(0, 100..200), (1, 199..300)],
+                max_span_bytes: max_span,
+                max_gap_bytes: max_gap,
+                expected: Err(corrupt("overlapping missing chunk byte ranges")),
+            },
+            Case {
+                name: "same_start_overlapping_ranges_return_corrupt_error",
+                missing: vec![(0, 100..200), (1, 100..150)],
+                max_span_bytes: max_span,
+                max_gap_bytes: max_gap,
+                expected: Err(corrupt("overlapping missing chunk byte ranges")),
+            },
+        ];
+
+        for case in cases {
+            let got = coalesce_missing_chunk_ranges(
+                &case.missing,
+                case.max_span_bytes,
+                case.max_gap_bytes,
+            );
+            match (&got, &case.expected) {
+                (Ok(actual), Ok(expected)) => {
+                    assert_eq!(actual, expected, "case '{}' mismatch", case.name);
+                }
+                (Err(Error::Corrupt(_)), Err(Error::Corrupt(_))) => {}
+                _ => panic!(
+                    "case '{}' unexpected result: got={got:?}, expected={:?}",
+                    case.name, case.expected
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypt_ranges_bridges_one_chunk_gap_and_ignores_corrupt_gap_chunk() {
+        use ::object_store::ObjectStoreExt as _;
+        use s3v_objstore::ObjectCipher as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([59; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys).with_dek_cache(8, Duration::from_secs(60));
+        let scoped = scoped_context("tenant", "index", "33333333-3333-4333-8333-333333333333");
+        let ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        // 5 incompressible 64 KiB chunks: target chunks 1 and 3, leaving chunk 2 as a 1-chunk gap.
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 4 + 512, 7171);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        assert_eq!(info.chunks.len(), 5);
+        let total_bytes = encoded.len() as u64;
+
+        let ranges = [
+            (CHUNK_BYTES as u64 + 32)..(CHUNK_BYTES as u64 + 544),
+            (CHUNK_BYTES as u64 * 3 + 64)..(CHUNK_BYTES as u64 * 3 + 768),
+        ];
+
+        // (a) Intact store: 1 range span issued instead of 2, exact plaintext slices returned.
+        let intact_store = CountingObjectStore::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        intact_store
+            .put(&path, encoded.clone().into())
+            .await
+            .unwrap();
+        intact_store.reset_counters();
+
+        let got = codec
+            .decrypt_ranges(&scoped, &intact_store, &path, total_bytes, None, &ranges)
+            .await
+            .unwrap()
+            .expect("EnvelopeCodec::decrypt_ranges must return decrypted slices");
+        assert_eq!(got.len(), 2);
+        for (slice, range) in got.iter().zip(&ranges) {
+            assert_eq!(
+                slice.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(intact_store.get_ranges_calls(), 1);
+        assert_eq!(intact_store.get_ranges_segments(), 1);
+        assert_eq!(
+            intact_store.bytes_read(),
+            total_bytes.min(HEADER_PLUS_CHUNK0_PREFETCH_BYTES)
+                + u64::from(
+                    info.chunks[1].ciphertext_bytes
+                        + info.chunks[2].ciphertext_bytes
+                        + info.chunks[3].ciphertext_bytes
+                )
+        );
+
+        // (b) Corrupt every byte of unrequested gap chunk 2 on the store:
+        //     gap bytes are bridged in transit but never extracted/decrypted/authenticated.
+        let mut corrupt_gap_bytes = encoded.to_vec();
+        let gap_range = chunk_cipher_range(&info, 2).unwrap();
+        for b in &mut corrupt_gap_bytes[gap_range.start as usize..gap_range.end as usize] {
+            *b ^= 0xff;
+        }
+        let corrupt_gap_store = CountingObjectStore::new();
+        corrupt_gap_store
+            .put(&path, Bytes::from(corrupt_gap_bytes).into())
+            .await
+            .unwrap();
+
+        // Test both cold-cache (prefetched header+chunk0) and warm-cache paths.
+        codec.evict_tenant("tenant");
+        corrupt_gap_store.reset_counters();
+        let got_cold = codec
+            .decrypt_ranges(
+                &scoped,
+                &corrupt_gap_store,
+                &path,
+                total_bytes,
+                None,
+                &ranges,
+            )
+            .await
+            .unwrap()
+            .expect("EnvelopeCodec::decrypt_ranges must ignore unrequested gap corruption");
+        assert_eq!(got_cold, got);
+        assert_eq!(corrupt_gap_store.get_opts_calls(), 1);
+        assert_eq!(corrupt_gap_store.get_ranges_calls(), 1);
+        assert_eq!(corrupt_gap_store.get_ranges_segments(), 1);
+
+        corrupt_gap_store.reset_counters();
+        let got_warm = codec
+            .decrypt_ranges(
+                &scoped,
+                &corrupt_gap_store,
+                &path,
+                total_bytes,
+                None,
+                &ranges,
+            )
+            .await
+            .unwrap()
+            .expect("warm EnvelopeCodec::decrypt_ranges must ignore unrequested gap corruption");
+        assert_eq!(got_warm, got);
+        assert_eq!(corrupt_gap_store.get_opts_calls(), 0);
+        assert_eq!(corrupt_gap_store.get_ranges_calls(), 1);
+        assert_eq!(corrupt_gap_store.get_ranges_segments(), 1);
     }
 
     #[test]
@@ -6017,17 +6465,17 @@ mod tests {
             );
         }
 
-        // 3. Dense multi-span workload (chunks 1..=5 and 7..=11, leaving only chunk 6 as gap):
-        //    Adaptive promotes to FullObject.
-        let dense_ranges: Vec<Range<u64>> = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+        // 3. Dense multi-span workload (chunks 1..=4 and 7..=11, leaving chunks 5..=6 as a >128 KiB gap):
+        //    MergedSpans keeps 2 segments, while Adaptive promotes to FullObject.
+        let dense_ranges: Vec<Range<u64>> = [1, 2, 3, 4, 7, 8, 9, 10, 11]
             .into_iter()
             .map(chunk_slice)
             .collect();
-        let dense_exact_chunks = chunk_cipher_sum(&[1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
+        let dense_exact_chunks = chunk_cipher_sum(&[1, 2, 3, 4, 7, 8, 9, 10, 11]);
         for (policy, expected_segments, expected_chunk_bytes) in [
             (
                 PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
-                10,
+                9,
                 dense_exact_chunks,
             ),
             (
@@ -6062,7 +6510,7 @@ mod tests {
         // 4. Verified range reads preserve prefetched chunk 0 on cold cache and skip header GETs on warm cache.
         let verified_dense: Vec<Range<usize>> = std::iter::once(0..128)
             .chain(
-                [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
+                [1, 2, 3, 4, 7, 8, 9, 10, 11]
                     .into_iter()
                     .map(|idx| (idx * CHUNK_BYTES + 16)..(idx * CHUNK_BYTES + 144)),
             )
@@ -6089,7 +6537,7 @@ mod tests {
                 false,
                 PhysicalReadPolicy::Force(PhysicalReadStrategy::Ranges),
                 0,
-                11,
+                10,
                 u64::from(info.chunks[0].ciphertext_bytes) + dense_exact_chunks,
             ),
         ] {

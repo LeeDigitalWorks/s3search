@@ -380,6 +380,14 @@ struct EnvelopeGenGate {
 }
 #[async_trait]
 impl KeyManager for ScopedKeys {
+    fn max_concurrent_operations(&self) -> usize {
+        self.tenants
+            .values()
+            .map(|manager| manager.max_concurrent_operations())
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
     async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
         self.tenants
             .get(&context.index.tenant)
@@ -512,6 +520,10 @@ impl ReloadableKeyManager {
 impl KeyManager for ReloadableKeyManager {
     fn unwrap_epoch(&self) -> u64 {
         self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn max_concurrent_operations(&self) -> usize {
+        self.snapshot().max_concurrent_operations()
     }
 
     async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
