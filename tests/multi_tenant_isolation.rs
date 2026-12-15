@@ -1190,6 +1190,7 @@ struct FleetCluster {
     specs: Vec<ReaderNodeSpec>,
     active_pool: Arc<RwLock<Arc<ReaderPool>>>,
     retired_pools: Vec<Arc<ReaderPool>>,
+    old_pool_drained: Arc<AtomicBool>,
 }
 
 impl FleetCluster {
@@ -1229,6 +1230,7 @@ impl FleetCluster {
             specs,
             active_pool: Arc::new(RwLock::new(pool)),
             retired_pools: Vec::new(),
+            old_pool_drained: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1265,6 +1267,7 @@ impl FleetCluster {
     }
 
     async fn replace_with_cold_reader(&mut self, idx: usize) -> Instant {
+        self.old_pool_drained.store(false, Ordering::Release);
         let (new_engine, _, api) =
             build_server_components(self.obj_store.clone(), self.cache_bytes, None, None);
         let new_srv = NativeApiServer::bind(
@@ -1290,6 +1293,7 @@ impl FleetCluster {
         for node_idx in 0..old_pool.snapshot().len() {
             Self::wait_inflight_zero(&old_pool, node_idx).await;
         }
+        self.old_pool_drained.store(true, Ordering::Release);
         if let Some(old_srv) = self.servers[idx].take() {
             old_srv.shutdown().await.unwrap();
         }
@@ -2086,6 +2090,7 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
     }
 
     let (total_ok, total_errs) = {
+        let old_pool_drained = Arc::clone(&cluster.old_pool_drained);
         let replace_fut = cluster.replace_with_cold_reader(target_idx);
         tokio::pin!(replace_fut);
 
@@ -2132,13 +2137,21 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
             ),
             () = phase_a_fut => {}
         }
+        assert!(
+            !old_pool_drained.load(Ordering::Acquire),
+            "old_pool must not reach post-drain shutdown while old-pool leases remain held"
+        );
 
         // Phase B: Release only the replaced-node lease (`held_dec`) while `non_replaced_dec`
-        // remains held; replacement must STILL remain pending until `non_replaced_dec` drops.
+        // remains held; replacement must STILL stay inside the drain loop until `non_replaced_dec` drops.
         drop(held_dec);
         let phase_b_deadline = Instant::now() + Duration::from_secs(10);
         let phase_b_fut = async {
             while old_pool.snapshot()[target_idx].inflight > 0 {
+                assert!(
+                    !old_pool_drained.load(Ordering::Acquire),
+                    "old_pool crossed drain boundary while non-replaced lease remained held"
+                );
                 assert!(
                     Instant::now() < phase_b_deadline,
                     "timed out waiting for target_idx inflight to drop to zero"
@@ -2150,6 +2163,10 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
                     old_pool.snapshot()[other_idx].inflight >= 1,
                     "non-replaced lease must remain active during Phase B"
                 );
+                assert!(
+                    !old_pool_drained.load(Ordering::Acquire),
+                    "old_pool crossed drain boundary while non-replaced lease remained held"
+                );
                 tokio::task::yield_now().await;
             }
         };
@@ -2160,12 +2177,20 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
             ),
             () = phase_b_fut => {}
         }
+        assert!(
+            !old_pool_drained.load(Ordering::Acquire),
+            "old_pool crossed drain boundary before non_replaced_dec dropped"
+        );
 
-        // Phase C: Release final old-pool lease (`non_replaced_dec`); replacement must now finish.
+        // Phase C: Release final old-pool lease (`non_replaced_dec`); replacement must now drain and finish.
         drop(non_replaced_dec);
         tokio::time::timeout(Duration::from_secs(10), &mut replace_fut)
             .await
             .expect("replace_with_cold_reader must complete after releasing final old-pool lease");
+        assert!(
+            old_pool_drained.load(Ordering::Acquire),
+            "old_pool_drained barrier must be set once replace_with_cold_reader completes"
+        );
 
         // Phase D: Join all racing and mid-swap workers and tally exact counts.
         let mut ok = 2usize;
