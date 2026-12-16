@@ -1048,7 +1048,7 @@ impl SnapshotCache {
             centroid_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Rerank);
-            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
             delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
         }
@@ -1532,15 +1532,27 @@ impl SnapshotCache {
         &self.columnar_rerank_indexes
     }
 
-    /// Two-hit admission for selective-range-capable rerank pages:
-    /// 1st cold miss returns `false` (caller uses selective range read);
-    /// 2nd hit pops and returns `true` (caller promotes full page to RAM cache).
+    /// Pressure-aware N-hit admission for selective-range-capable rerank pages:
+    /// requires 2 hits when aggregate pool usage is below 75% (ceiling `limit - limit / 4`),
+    /// rising to 4 hits when usage meets or exceeds 75% to curb full-page promotion thrashing
+    /// under memory pressure. Once admitted, pops the counter and returns `true`.
     pub(super) fn admit_compact_rerank_full_load(&self, key: &CheckpointPageKey) -> bool {
+        const UNPRESSURED_PROMOTE_HITS: u8 = 2;
+        const PRESSURED_PROMOTE_HITS: u8 = 4;
+        let limit = self.byte_pool.limit();
+        let pressure_threshold = limit - limit / 4;
+        let threshold = if limit > 0 && self.byte_pool.used_bytes() >= pressure_threshold {
+            PRESSURED_PROMOTE_HITS
+        } else {
+            UNPRESSURED_PROMOTE_HITS
+        };
         let mut guard = self.compact_rerank_two_hit.lock();
-        if guard.pop(key).is_some() {
+        let next_hits = guard.get(key).copied().unwrap_or(0).saturating_add(1);
+        if next_hits >= threshold {
+            guard.pop(key);
             true
         } else {
-            guard.put(key.clone(), ());
+            guard.put(key.clone(), next_hits);
             false
         }
     }

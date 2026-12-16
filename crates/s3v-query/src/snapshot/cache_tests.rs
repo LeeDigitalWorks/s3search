@@ -4525,21 +4525,24 @@ fn batched_eviction_pops_multi_victim_under_single_lock_and_respects_priority_an
             assert!(cache.get(&k).is_some());
         }
 
-        // Evict 500 bytes: must drain all 5 cold entries first and leave every warm entry intact.
+        // Evict 500 bytes: with 5 cold / 12 live, cold excess is drained first down to the
+        // 1/8 cold probation reserve (4 cold victims -> 1 cold left out of 8 live), then
+        // 1 warm tail victim is taken before breaching the probation floor.
         let mut evicted = Vec::new();
         let freed = {
             let _evict = cache.evict_lock.acquire();
             cache.evict_across_stripes_for_test(500, None, usize::MAX, &mut evicted)
         };
         assert_eq!(freed, 500);
-        let cold_evicted: BTreeSet<usize> = evicted.iter().map(|e| *e.key()).collect();
-        let expected_cold: BTreeSet<usize> = s0[..3].iter().chain(&s1[..2]).copied().collect();
-        assert_eq!(cold_evicted, expected_cold);
-        for &k in s0[3..].iter().chain(&s1[2..]).chain(&s2) {
-            assert!(cache.peek(&k));
-        }
+        let first_evicted: BTreeSet<usize> = evicted.iter().map(|e| *e.key()).collect();
+        let all_cold: BTreeSet<usize> = s0[..3].iter().chain(&s1[..2]).copied().collect();
+        let all_warm: BTreeSet<usize> =
+            s0[3..].iter().chain(&s1[2..]).chain(&s2).copied().collect();
+        assert_eq!(first_evicted.intersection(&all_cold).count(), 4);
+        assert_eq!(first_evicted.intersection(&all_warm).count(), 1);
 
-        // Next 200 bytes must evict 2 warm entries cleanly.
+        // Next 200 bytes sees 1 cold / 7 live (> 1/8), draining the protected cold entry plus
+        // 1 more warm entry.
         let mut evicted_warm = Vec::new();
         let freed_warm = {
             let _evict = cache.evict_lock.acquire();
@@ -4547,6 +4550,14 @@ fn batched_eviction_pops_multi_victim_under_single_lock_and_respects_priority_an
         };
         assert_eq!(freed_warm, 200);
         assert_eq!(evicted_warm.len(), 2);
+        let second_evicted: BTreeSet<usize> = evicted_warm.iter().map(|e| *e.key()).collect();
+        assert_eq!(
+            first_evicted
+                .union(&second_evicted)
+                .filter(|k| all_cold.contains(k))
+                .count(),
+            all_cold.len()
+        );
         assert_eq!(cache.len(), 5);
         assert_eq!(cache.bytes(), 500);
     }
@@ -6610,7 +6621,7 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
     let rerank_warm_bytes = cache.compact_rerank_pages.bytes();
     assert_eq!(rerank_warm_bytes, 128 * 1024);
 
-    // 2. Flood Hierarchical L1 + Compact Candidates (Bulk tier) past pool limit.
+    // 2. Flood Hierarchical L1 (Metadata tier) + Centroid Pages (Bulk tier) past pool limit.
     let l1_budget = cache.hierarchical_l1_partitions.budget;
     assert_eq!(l1_budget, budget / 3);
     for i in 0..24 {
@@ -9230,6 +9241,678 @@ fn snapshot_cache_borrowed_residency_and_filter_empty_table_driven() {
             case.expected,
             "cached_shard_filter_definitely_empty_compiled case '{}'",
             case.name
+        );
+    }
+}
+
+#[test]
+fn prehashed_lru_pop_warm_lru_with_clock_bounded_table_driven() {
+    use super::read_cache::{CacheEntry, PrehashedLru, cache_key_hash};
+
+    enum Case {
+        Empty,
+        AllCold,
+        AllWarmSecondChanceOrder,
+        MixedWarmAndCold,
+        MaxChargeRejectsOversizedWarmVictim,
+    }
+
+    let charge = 128usize;
+    let cases = [
+        ("empty", Case::Empty),
+        ("all_cold", Case::AllCold),
+        ("all_warm_second_chance", Case::AllWarmSecondChanceOrder),
+        ("mixed_warm_and_cold", Case::MixedWarmAndCold),
+        (
+            "max_charge_rejects_oversized",
+            Case::MaxChargeRejectsOversizedWarmVictim,
+        ),
+    ];
+
+    for (name, case) in cases {
+        let mut lru = PrehashedLru::<usize, usize>::default();
+        let mut seq = 1u64;
+        match case {
+            Case::Empty => {
+                assert!(lru.peek_warm_lru_with_freq().is_none(), "{name}");
+                assert!(
+                    lru.pop_warm_lru_with_clock_bounded(None, |_| 0).is_none(),
+                    "{name}"
+                );
+                assert_eq!(lru.len(), 0, "{name}");
+                assert_eq!(lru.cold_len(), 0, "{name}");
+            }
+            Case::AllCold => {
+                for key in 0..4usize {
+                    let h = cache_key_hash(&key);
+                    lru.put_hashed(
+                        h,
+                        CacheEntry::new(Arc::new(key), Arc::new(key), charge, seq),
+                    );
+                    seq += 1;
+                }
+                assert_eq!(lru.len(), 4, "{name}");
+                assert_eq!(lru.cold_len(), 4, "{name}");
+                assert!(lru.peek_warm_lru_with_freq().is_none(), "{name}");
+                assert!(
+                    lru.pop_warm_lru_with_clock_bounded(None, |_| 0).is_none(),
+                    "{name}"
+                );
+                assert_eq!(lru.len(), 4, "{name}");
+                assert_eq!(lru.cold_len(), 4, "{name}");
+            }
+            Case::AllWarmSecondChanceOrder => {
+                for key in 0..3usize {
+                    let h = cache_key_hash(&key);
+                    lru.put_hashed(
+                        h,
+                        CacheEntry::new(Arc::new(key), Arc::new(key), charge, seq),
+                    );
+                    seq += 1;
+                    // Promote to freq == 3.
+                    for _ in 0..3 {
+                        assert!(lru.get_mut_hashed(h, &key).is_some(), "{name}");
+                    }
+                }
+                let (freq, peeked) = lru.peek_warm_lru_with_freq().expect("warm tail");
+                assert_eq!(freq, 3, "{name}");
+                assert_eq!(*peeked.key(), 0, "{name}");
+
+                let mut second_chances = 0usize;
+                let (popped_key, _) = lru
+                    .pop_warm_lru_with_clock_bounded(None, |_| {
+                        second_chances += 1;
+                        seq += 1;
+                        seq
+                    })
+                    .expect("evict warm victim");
+                assert_eq!(*popped_key, 0, "{name}");
+                // All 3 entries start at freq=3: two full sweeps across the 3 entries (6 rotations)
+                // drop 0's freq 3 -> 2 -> 1 before removing it.
+                assert_eq!(second_chances, 6, "{name}");
+                assert_eq!(lru.len(), 2, "{name}");
+                assert_eq!(lru.cold_len(), 0, "{name}");
+            }
+            Case::MixedWarmAndCold => {
+                for key in 0..2usize {
+                    let h = cache_key_hash(&key);
+                    lru.put_hashed(
+                        h,
+                        CacheEntry::new(Arc::new(key), Arc::new(key), charge, seq),
+                    );
+                    seq += 1;
+                    for _ in 0..2 {
+                        assert!(lru.get_mut_hashed(h, &key).is_some(), "{name}");
+                    }
+                }
+                for key in 10..12usize {
+                    let h = cache_key_hash(&key);
+                    lru.put_hashed(
+                        h,
+                        CacheEntry::new(Arc::new(key), Arc::new(key), charge, seq),
+                    );
+                    seq += 1;
+                }
+                assert_eq!(lru.len(), 4, "{name}");
+                assert_eq!(lru.cold_len(), 2, "{name}");
+                let (popped_key, _) = lru
+                    .pop_warm_lru_with_clock_bounded(None, |_| {
+                        seq += 1;
+                        seq
+                    })
+                    .expect("evict warm victim while sparing cold entries");
+                assert_eq!(*popped_key, 0, "{name}");
+                assert_eq!(lru.len(), 3, "{name}");
+                assert_eq!(
+                    lru.cold_len(),
+                    2,
+                    "cold entries must remain untouched: {name}"
+                );
+                assert!(lru.peek_hashed(cache_key_hash(&10usize), &10).is_some());
+                assert!(lru.peek_hashed(cache_key_hash(&11usize), &11).is_some());
+            }
+            Case::MaxChargeRejectsOversizedWarmVictim => {
+                let h = cache_key_hash(&7usize);
+                lru.put_hashed(
+                    h,
+                    CacheEntry::new(Arc::new(7usize), Arc::new(7usize), 512, seq),
+                );
+                assert!(lru.get_mut_hashed(h, &7).is_some(), "{name}");
+                assert!(
+                    lru.pop_warm_lru_with_clock_bounded(Some(256), |_| 0)
+                        .is_none(),
+                    "{name}"
+                );
+                assert_eq!(lru.len(), 1, "{name}");
+                assert_eq!(lru.cold_len(), 0, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn read_cache_cold_probation_prevents_working_set_self_eviction() {
+    let capacity = 100usize;
+    let entry_charge = 1024usize;
+    let budget = capacity * entry_charge;
+    let cache = ReadCache::<usize, usize>::with_capacity(budget, capacity);
+
+    // Query 0: saturate cache with 100 hot entries (freq = 3).
+    for key in 0..capacity {
+        cache.remember(key, key, entry_charge);
+        for _ in 0..3 {
+            assert_eq!(cache.get(&key).as_deref(), Some(&key));
+        }
+    }
+    assert_eq!(cache.len(), capacity);
+    assert_eq!(cache.bytes(), budget);
+
+    // Query 1: shift working set to 10 new keys (10% <= 12.5% cold probation quota).
+    let new_keys = 1000..1010usize;
+    for key in new_keys.clone() {
+        cache.remember(key, key, entry_charge);
+        assert!(cache.bytes() <= budget);
+        assert_eq!(cache.len(), capacity);
+    }
+
+    // Query 2: all 10 new keys must survive probation to hit 10/10 and promote to warm.
+    let mut hits_q2 = 0usize;
+    for key in new_keys.clone() {
+        if cache.get(&key).as_deref() == Some(&key) {
+            hits_q2 += 1;
+        }
+    }
+    assert_eq!(
+        hits_q2, 10,
+        "new working set must not self-evict on Query 2"
+    );
+
+    let hot_survivors_q2 = (0..capacity).filter(|k| cache.peek(k)).count();
+    assert_eq!(hot_survivors_q2, 90);
+
+    // Query 3: all 10 newly promoted entries must remain resident with zero new evictions.
+    let mut hits_q3 = 0usize;
+    for key in new_keys {
+        if cache.get(&key).as_deref() == Some(&key) {
+            hits_q3 += 1;
+        }
+    }
+    assert_eq!(hits_q3, 10);
+    assert_eq!(cache.len(), capacity);
+    assert_eq!((0..capacity).filter(|k| cache.peek(k)).count(), 90);
+}
+
+#[test]
+fn read_cache_scan_burst_above_probation_quota_preserves_hot_working_set() {
+    let entry_charge = 1024usize;
+    let hot_count = 80usize;
+    let min_hot_survivors = 68usize; // >= 85% of 80 hot entries
+
+    for (name, capacity) in [("exact_80_cap", 80usize), ("padded_100_cap", 100usize)] {
+        let budget = capacity * entry_charge;
+        let cache = ReadCache::<usize, usize>::with_capacity(budget, capacity);
+        for key in 0..hot_count {
+            cache.remember(key, key, entry_charge);
+            for _ in 0..3 {
+                assert_eq!(cache.get(&key).as_deref(), Some(&key), "{name}");
+            }
+        }
+        // Stream 200 one-hit scan entries (> 12.5% probation quota).
+        for scan_key in 10_000..10_200usize {
+            cache.remember(scan_key, scan_key, entry_charge);
+            assert!(cache.bytes() <= budget, "{name}");
+        }
+        let survivors = (0..hot_count).filter(|k| cache.peek(k)).count();
+        assert!(
+            survivors >= min_hot_survivors,
+            "{name}: expected >= {min_hot_survivors}/80 hot entries to survive scan burst, got {survivors}"
+        );
+    }
+}
+
+#[test]
+fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let budget = 64 * 1024usize;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_ckpt = |i: usize| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: "l1-meta-tenant".into(),
+                index: format!("idx-{i:03}"),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/{i}/manifest"),
+                    sha256: format!("{i:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    };
+    let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
+        checkpoint: make_ckpt(i),
+        object: ObjectRef {
+            key: format!("checkpoints/{i}/{kind}"),
+            sha256: format!("{i:064x}"),
+            bytes: 256,
+        },
+    };
+
+    // Populate Metadata tier: 8 KiB centroid_directories + 16 KiB hierarchical_l1_partitions = 24 KiB.
+    for i in 0..4usize {
+        let ckpt = make_ckpt(i);
+        let obj = ckpt.manifest.object.clone();
+        cache.centroid_directories.remember(
+            ckpt.clone(),
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            2048,
+        );
+        cache.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: ckpt,
+                l0: 0,
+            },
+            HierarchicalL1Partition::new(0, Vec::new(), None, false),
+            4096,
+        );
+    }
+    assert_eq!(cache.centroid_directories.bytes(), 8 * 1024);
+    assert_eq!(cache.hierarchical_l1_partitions.bytes(), 16 * 1024);
+
+    // Stream sustained Bulk (compact_candidates) + Rerank (compact_rerank_pages) churn.
+    for i in 0..16usize {
+        cache.compact_candidates.remember(
+            make_page_key(i, "bulk-cand"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+        cache.compact_rerank_pages.remember(
+            make_page_key(i, "rerank-page"),
+            crate::snapshot::CachedRerankPage::from_records(Records::new()),
+            4096,
+        );
+        assert!(cache.resident_bytes() <= budget);
+    }
+    assert_eq!(
+        cache.hierarchical_l1_partitions.bytes(),
+        16 * 1024,
+        "Metadata L1 partitions must survive Bulk and Rerank pressure"
+    );
+    assert_eq!(cache.centroid_directories.bytes(), 8 * 1024);
+
+    // Extreme Bulk exhaustion (48 KiB = compact_candidates.budget) leaves only 16 KiB of the
+    // 64 KiB budget, forcing Metadata (24 KiB) to trim cleanly down to <= 16 KiB.
+    cache.compact_candidates.remember(
+        make_page_key(999, "oversized-bulk-cand"),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        48 * 1024,
+    );
+    assert!(cache.resident_bytes() <= budget);
+    assert!(
+        cache.centroid_directories.bytes() + cache.hierarchical_l1_partitions.bytes() <= 16 * 1024,
+        "Metadata must yield when Bulk needs budget exceeding Metadata headroom"
+    );
+}
+
+#[test]
+fn read_cache_batch_eviction_re_evaluates_probation_ratio_in_both_directions() {
+    use super::read_cache::CacheEntry;
+
+    // Direction A: start at exact 12.5% boundary in a single stripe (56 warm + 8 cold = 64).
+    // Trimming 56 entries must maintain the probation ratio downward instead of leaving 8 cold + 0 warm.
+    let single_stripe_cache = ReadCache::<usize, usize>::with_capacity(64 * 100, 64);
+    for key in 0..56usize {
+        let mut stripe0_key = key * 64 + 1_000;
+        while (super::read_cache::cache_key_hash(&stripe0_key) & 63) != 0
+            || single_stripe_cache.peek(&stripe0_key)
+        {
+            stripe0_key += 1;
+        }
+        single_stripe_cache.remember(stripe0_key, stripe0_key, 100);
+        assert!(single_stripe_cache.get(&stripe0_key).is_some());
+    }
+    let mut cold_keys_a = Vec::new();
+    let mut candidate = 100_000usize;
+    while cold_keys_a.len() < 8 {
+        if (super::read_cache::cache_key_hash(&candidate) & 63) == 0 {
+            single_stripe_cache.remember(candidate, candidate, 100);
+            cold_keys_a.push(candidate);
+        }
+        candidate += 1;
+    }
+    assert_eq!(single_stripe_cache.len(), 64);
+
+    let mut evicted_a = Vec::new();
+    let freed_a = single_stripe_cache.evict_across_stripes_for_test(
+        56 * 100,
+        None,
+        usize::MAX,
+        &mut evicted_a,
+    );
+    assert_eq!(freed_a, 56 * 100);
+    assert_eq!(single_stripe_cache.len(), 8);
+    let cold_left_a = cold_keys_a
+        .iter()
+        .filter(|k| single_stripe_cache.peek(k))
+        .count();
+    assert_eq!(
+        cold_left_a, 1,
+        "batch eviction must preserve the 1/8 cold probation reserve (left {cold_left_a}/8 cold)"
+    );
+
+    // Direction B: start above threshold (72 warm + 12 cold = 84) and evict 10 entries in one batch.
+    // Dynamic probation drains 2 cold -> 3 warm -> 1 cold -> 4 warm across transitions, leaving
+    // 9 cold entries out of 74 live (3 cold + 7 warm evicted).
+    let cache_b = ReadCache::<usize, usize>::with_capacity(100 * 100, 100);
+    for key in 0..72usize {
+        cache_b.remember(key, key, 100);
+        assert!(cache_b.get(&key).is_some());
+    }
+    for key in 1000..1012usize {
+        cache_b.remember(key, key, 100);
+    }
+    assert_eq!(cache_b.len(), 84);
+    let mut evicted_b: Vec<CacheEntry<usize, usize>> = Vec::new();
+    let freed_b = cache_b.evict_across_stripes_for_test(10 * 100, None, usize::MAX, &mut evicted_b);
+    assert_eq!(freed_b, 10 * 100);
+    assert_eq!(cache_b.len(), 74);
+    let cold_left_b = (1000..1012usize).filter(|k| cache_b.peek(k)).count();
+    assert_eq!(
+        cold_left_b, 9,
+        "batch eviction must follow dynamic quota transitions back to 9/74 cold (left {cold_left_b}/12 cold)"
+    );
+}
+
+#[test]
+fn read_cache_capped_pool_eviction_finds_fitting_cold_victim_outside_preferred_batch() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    // 1560-byte pool -> 390-byte rerank floor (`1560 / 4`). Fill 391 bytes of rerank across 40
+    // distinct stripes (`35` warm `10B` with `freq = 1` + `4` older cold `10B` + `1` newest cold
+    // `1B` = 5/40 = 12.5% exact probation boundary, so `initial_protect_cold == true` and
+    // cap-aware selection filters out all 39 oversized `10B` stripes to isolate the single
+    // fitting `1B` cold stripe) and 1169 bytes of Bulk. Inserting 1 byte into Bulk must reclaim
+    // only the 1-byte cold victim without Bulk spill and without demoting any oversized surviving
+    // `freq = 1` warm entries to cold.
+    let budget = 1_560usize;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        false,
+    );
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "capped-spill-tenant".into(),
+            index: "idx-000".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "checkpoints/0/manifest".into(),
+                sha256: "0".repeat(64),
+                bytes: 128,
+            },
+        },
+    );
+    let make_key = |label: &str| CheckpointPageKey {
+        checkpoint: ckpt.clone(),
+        object: ObjectRef {
+            key: format!("checkpoints/0/rerank/{label}"),
+            sha256: format!("{label:0<64}"),
+            bytes: 64,
+        },
+    };
+    let stripe_of = |k: &CheckpointPageKey| {
+        (super::read_cache::cache_key_hash(k) as usize)
+            & (super::read_cache::READ_CACHE_STRIPES - 1)
+    };
+
+    let mut used_stripes = std::collections::HashSet::new();
+    let mut n = 0usize;
+    let mut warm_keys = Vec::with_capacity(35);
+    while warm_keys.len() < 35 {
+        let key = make_key(&format!("w{n:04x}"));
+        n += 1;
+        if used_stripes.insert(stripe_of(&key)) {
+            cache.compact_rerank_pages.remember(
+                key.clone(),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                10,
+            );
+            assert!(cache.compact_rerank_pages.get(&key).is_some());
+            warm_keys.push(key);
+        }
+    }
+    let mut cold_ten_count = 0usize;
+    while cold_ten_count < 4 {
+        let key = make_key(&format!("c10-{n:04x}"));
+        n += 1;
+        if used_stripes.insert(stripe_of(&key)) {
+            cache.compact_rerank_pages.remember(
+                key,
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                10,
+            );
+            cold_ten_count += 1;
+        }
+    }
+    let cold_key = loop {
+        let key = make_key(&format!("c{n:04x}"));
+        n += 1;
+        if used_stripes.insert(stripe_of(&key)) {
+            break key;
+        }
+    };
+    cache.compact_rerank_pages.remember(
+        cold_key.clone(),
+        crate::snapshot::CachedRerankPage::from_records(Records::new()),
+        1,
+    );
+    assert_eq!(cache.compact_rerank_pages.bytes(), 391);
+    assert_eq!(cache.compact_rerank_pages.cold_len(), 5);
+
+    let bulk_existing = make_key("bulk-1169");
+    cache.compact_candidates.remember(
+        bulk_existing.clone(),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        1_169,
+    );
+    assert_eq!(cache.resident_bytes(), budget);
+
+    // Insert 1 byte into Bulk (`1170 == budget * 3 / 4`): Rerank surplus trimmer has hard_cap=1,
+    // which filters out the 39 oversized `10B` stripes and reclaims the 40th stripe's 1-byte cold
+    // victim without spilling into Bulk or demoting oversized warm entries.
+    let bulk_one = make_key("bulk-1");
+    cache.compact_candidates.remember(
+        bulk_one.clone(),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        1,
+    );
+    assert_eq!(cache.compact_rerank_pages.bytes(), 390);
+    assert!(!cache.compact_rerank_pages.peek(&cold_key));
+    for warm_key in &warm_keys {
+        assert!(cache.compact_rerank_pages.peek(warm_key));
+    }
+    assert_eq!(cache.compact_rerank_pages.cold_len(), 4);
+    assert!(cache.compact_candidates.peek(&bulk_existing));
+    assert!(cache.compact_candidates.peek(&bulk_one));
+    assert_eq!(cache.compact_candidates.bytes(), 1_170);
+    assert_eq!(cache.resident_bytes(), budget);
+}
+
+#[test]
+fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let make_page_key =
+        |tenant: &str, idx_num: usize, page: &str, schema: &IndexSchema| CheckpointPageKey {
+            checkpoint: CheckpointKey::new(
+                IndexId {
+                    tenant: tenant.into(),
+                    index: format!("idx-{idx_num:03}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{idx_num}/manifest"),
+                        sha256: format!("{idx_num:064x}"),
+                        bytes: 128,
+                    },
+                },
+            ),
+            object: ObjectRef {
+                key: format!("checkpoints/{idx_num}/l1-rerank/{page}"),
+                sha256: format!("{idx_num:064x}"),
+                bytes: 256,
+            },
+        };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+
+    // Exact ceiling check on non-divisible budgets (`limit - limit / 4`):
+    // - 1-byte empty pool (`threshold = 1 - 0 = 1`) must remain unpressured when empty (0 < 1).
+    let tiny_empty = SnapshotCache::new_with_replay_cache(
+        1,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        false,
+    );
+    let tiny_key = make_page_key("t-tiny", 1, "p0", &schema);
+    assert!(!tiny_empty.admit_compact_rerank_full_load(&tiny_key));
+    assert!(tiny_empty.admit_compact_rerank_full_load(&tiny_key));
+
+    // - 7-byte pool (`threshold = 7 - 1 = 6`): 5 bytes (~71.4%) is still unpressured (2 hits);
+    //   6 bytes (~85.7%) activates pressured mode (4 hits). (`compact_candidates` budget = 7*3/4 = 5;
+    //   put 5 in `compact_candidates` + 1 in `checkpoints` = 6 bytes).
+    let pool_only_cache = SnapshotCache::new_with_replay_cache(
+        7,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        false,
+    );
+    pool_only_cache.compact_candidates.remember(
+        make_page_key("t-fill", 1, "c5", &schema),
+        CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+        5,
+    );
+    assert_eq!(pool_only_cache.resident_bytes(), 5);
+    let odd_under = make_page_key("t-odd-u", 2, "p0", &schema);
+    assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_under));
+    assert!(pool_only_cache.admit_compact_rerank_full_load(&odd_under));
+
+    pool_only_cache.checkpoints.remember(
+        make_page_key("t-fill", 2, "c1", &schema).checkpoint,
+        Records::new(),
+        1,
+    );
+    assert_eq!(pool_only_cache.resident_bytes(), 6);
+    let odd_at = make_page_key("t-odd-a", 3, "p0", &schema);
+    assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_at));
+    assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_at));
+    assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_at));
+    assert!(pool_only_cache.admit_compact_rerank_full_load(&odd_at));
+
+    // Exact 64 KiB budget check + eviction reset paths:
+    let budget = 64 * 1024usize;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        false,
+    );
+
+    // Unpressured pool (< 75% of 64 KiB): promotes on hit 2.
+    let unpressured_key = make_page_key("t-unpressured", 1, "p0", &schema);
+    assert!(!cache.admit_compact_rerank_full_load(&unpressured_key));
+    assert!(cache.admit_compact_rerank_full_load(&unpressured_key));
+
+    // Pressure the pool to 48 KiB / 64 KiB (exactly 75%).
+    for i in 0..12usize {
+        cache.compact_candidates.remember(
+            make_page_key("t-fill", 100 + i, "cand", &schema),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+    }
+    assert_eq!(cache.resident_bytes(), 48 * 1024);
+
+    // Pressured pool (>= 75%): requires 4 hits to promote.
+    let pressured_a = make_page_key("t-alpha", 2, "p0", &schema);
+    assert!(!cache.admit_compact_rerank_full_load(&pressured_a));
+    assert!(!cache.admit_compact_rerank_full_load(&pressured_a));
+    assert!(!cache.admit_compact_rerank_full_load(&pressured_a));
+    assert!(cache.admit_compact_rerank_full_load(&pressured_a));
+
+    // Eviction methods (evict_index / evict_tenant / evict_indexes) reset hit history.
+    let k_idx = make_page_key("t-evict", 3, "p0", &schema);
+    let k_ten = make_page_key("t-evict-ten", 4, "p0", &schema);
+    let k_batch = make_page_key("t-evict-batch", 5, "p0", &schema);
+    for _ in 0..3 {
+        assert!(!cache.admit_compact_rerank_full_load(&k_idx));
+        assert!(!cache.admit_compact_rerank_full_load(&k_ten));
+        assert!(!cache.admit_compact_rerank_full_load(&k_batch));
+    }
+    cache.evict_index(&k_idx.checkpoint.index);
+    cache.evict_tenant("t-evict-ten");
+    let batch_set: std::collections::HashSet<&IndexId> =
+        [&k_batch.checkpoint.index].into_iter().collect();
+    cache.evict_indexes(&batch_set);
+
+    for k in [&k_idx, &k_ten, &k_batch] {
+        assert!(
+            !cache.admit_compact_rerank_full_load(k),
+            "hit 1 after evict"
+        );
+        assert!(
+            !cache.admit_compact_rerank_full_load(k),
+            "hit 2 after evict"
+        );
+        assert!(
+            !cache.admit_compact_rerank_full_load(k),
+            "hit 3 after evict"
+        );
+        assert!(
+            cache.admit_compact_rerank_full_load(k),
+            "hit 4 promotes after reset"
         );
     }
 }

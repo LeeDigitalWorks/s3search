@@ -424,7 +424,8 @@ impl SharedSnapshotBytePool {
             return false;
         }
         // Protect a minimum Rerank working set (`limit / 4`) across filtered bursts so hot rerank
-        // pages recover from Bulk (`hierarchical_l1` / `compact_candidates`) rather than self-evicting.
+        // pages recover from Bulk (`packed_pages` / `compact_candidates`) rather than self-evicting;
+        // `hierarchical_l1_partitions` sits in Metadata so L1 routing state is preserved across churn.
         let rerank_floor = self.limit / 4;
         let rerank_used = self.rerank_bytes.load(Acquire);
         if caller_tier == PoolEvictionTier::Rerank && rerank_used < rerank_floor {
@@ -576,6 +577,32 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     #[inline]
     pub(super) fn has_cold(&self) -> bool {
         self.cold_len > 0
+    }
+
+    #[inline]
+    pub(super) fn cold_len(&self) -> usize {
+        self.cold_len
+    }
+
+    #[inline]
+    pub(super) fn has_warm(&self) -> bool {
+        self.len > self.cold_len
+    }
+
+    #[inline]
+    fn warm_tail_idx(&self) -> Option<usize> {
+        if self.len <= self.cold_len {
+            return None;
+        }
+        let idx = if self.cold_head != LRU_NONE {
+            self.slots[self.cold_head as usize]
+                .as_ref()
+                .expect("live cold_head")
+                .prev
+        } else {
+            self.tail
+        };
+        (idx != LRU_NONE).then_some(idx as usize)
     }
 
     #[inline]
@@ -829,6 +856,35 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             .map(|slot| (slot.freq.load(Relaxed), &slot.entry))
     }
 
+    #[inline]
+    pub(super) fn peek_warm_lru_with_freq(&self) -> Option<(u8, &CacheEntry<K, V>)> {
+        let tail_idx = self.warm_tail_idx()?;
+        self.slots[tail_idx]
+            .as_ref()
+            .map(|slot| (slot.freq.load(Relaxed), &slot.entry))
+    }
+
+    fn remove_tail_idx_if_within(
+        &mut self,
+        tail_idx: usize,
+        max_charge: Option<usize>,
+    ) -> Option<(Arc<K>, CacheEntry<K, V>)> {
+        let (hash, mask, victim_charge) = {
+            let slot = self.slots[tail_idx].as_ref().expect("live tail");
+            (slot.hash, self.buckets.len() - 1, slot.entry.charge)
+        };
+        if max_charge.is_some_and(|cap| victim_charge > cap) {
+            return None;
+        }
+        let mut pos = Self::bucket_start(hash, mask);
+        while self.buckets[pos] != (tail_idx + 1) as u32 {
+            pos = (pos + 1) & mask;
+        }
+        let entry = self.remove_at(pos, tail_idx);
+        let key = Arc::clone(&entry.key);
+        Some((key, entry))
+    }
+
     #[cfg(test)]
     pub(super) fn pop_lru_with_clock(
         &mut self,
@@ -845,15 +901,21 @@ impl<K: Eq, V> PrehashedLru<K, V> {
         if self.tail == LRU_NONE {
             return None;
         }
+        let mut fallback_fitting_idx = None;
         loop {
             let tail_idx = self.tail as usize;
-            let freq = self.slots[tail_idx]
-                .as_ref()
-                .expect("live tail")
-                .freq
-                .load(Relaxed);
+            let (freq, charge) = {
+                let slot = self.slots[tail_idx].as_ref().expect("live tail");
+                (slot.freq.load(Relaxed), slot.entry.charge)
+            };
             if freq == 0 {
                 break;
+            }
+            if max_charge.is_some_and(|cap| charge > cap) {
+                break;
+            }
+            if fallback_fitting_idx.is_none() && max_charge.is_some() {
+                fallback_fitting_idx = Some(tail_idx);
             }
             let new_seq = {
                 let slot = self.slots[tail_idx].as_ref().expect("live tail");
@@ -873,21 +935,54 @@ impl<K: Eq, V> PrehashedLru<K, V> {
             }
             self.link_front(tail_idx as u32);
         }
-        let tail_idx = self.tail as usize;
-        let (hash, mask, victim_charge) = {
-            let slot = self.slots[tail_idx].as_ref().expect("live tail");
-            (slot.hash, self.buckets.len() - 1, slot.entry.charge)
-        };
-        if max_charge.is_some_and(|cap| victim_charge > cap) {
-            return None;
+        if let Some(popped) = self.remove_tail_idx_if_within(self.tail as usize, max_charge) {
+            return Some(popped);
         }
-        let mut pos = Self::bucket_start(hash, mask);
-        while self.buckets[pos] != (tail_idx + 1) as u32 {
-            pos = (pos + 1) & mask;
+        let fallback_idx = fallback_fitting_idx?;
+        self.remove_tail_idx_if_within(fallback_idx, max_charge)
+    }
+
+    pub(super) fn pop_warm_lru_with_clock_bounded(
+        &mut self,
+        max_charge: Option<usize>,
+        mut on_second_chance: impl FnMut(&Arc<K>) -> u64,
+    ) -> Option<(Arc<K>, CacheEntry<K, V>)> {
+        let mut victim_idx = None;
+        let mut fallback_fitting_idx = None;
+        while let Some(tail_idx) = self.warm_tail_idx() {
+            let (freq, charge) = {
+                let slot = self.slots[tail_idx].as_ref().expect("live warm tail");
+                (slot.freq.load(Relaxed), slot.entry.charge)
+            };
+            if freq <= 1 {
+                victim_idx = Some(tail_idx);
+                break;
+            }
+            if max_charge.is_some_and(|cap| charge > cap) {
+                break;
+            }
+            if fallback_fitting_idx.is_none() && max_charge.is_some() {
+                fallback_fitting_idx = Some(tail_idx);
+            }
+            let new_seq = {
+                let slot = self.slots[tail_idx].as_ref().expect("live warm tail");
+                on_second_chance(&slot.entry.key)
+            };
+            {
+                let slot = self.slots[tail_idx].as_mut().expect("live warm tail");
+                *slot.freq.get_mut() = freq - 1;
+                slot.entry.access_seq = new_seq;
+            }
+            self.unlink(tail_idx as u32);
+            self.link_front(tail_idx as u32);
         }
-        let entry = self.remove_at(pos, tail_idx);
-        let key = Arc::clone(&entry.key);
-        Some((key, entry))
+        if let Some(tail_idx) = victim_idx.or_else(|| self.warm_tail_idx())
+            && let Some(popped) = self.remove_tail_idx_if_within(tail_idx, max_charge)
+        {
+            return Some(popped);
+        }
+        let fallback_idx = fallback_fitting_idx?;
+        self.remove_tail_idx_if_within(fallback_idx, max_charge)
     }
 
     pub(super) fn pop_hashed(&mut self, hash: u64, key: &K) -> Option<CacheEntry<K, V>>
@@ -3979,6 +4074,15 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     #[cfg(test)]
+    pub(super) fn cold_len(&self) -> usize {
+        self.stripes
+            .iter()
+            .filter(|stripe| !stripe.is_empty_hint())
+            .map(|stripe| stripe.read().entries.cold_len())
+            .sum()
+    }
+
+    #[cfg(test)]
     pub(super) fn evict_across_stripes_for_test(
         &self,
         target_bytes: usize,
@@ -3998,6 +4102,31 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             hard_cap,
             max_victims,
             evicted,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn evict_across_stripes_with_before_pass_hook_for_test(
+        &self,
+        target_bytes: usize,
+        hard_cap: Option<usize>,
+        max_victims: usize,
+        evicted: &mut Vec<CacheEntry<K, V>>,
+        before_pass: &dyn Fn(),
+    ) -> usize {
+        evict_across_stripes_from_parts_inner(
+            &self.stripes,
+            &self.total_entries,
+            &self.total_bytes,
+            &self.access_clock,
+            self.per_tenant_budget.is_some(),
+            self.byte_pool.as_deref(),
+            self.pool_tier,
+            target_bytes,
+            hard_cap,
+            max_victims,
+            evicted,
+            Some(before_pass),
         )
     }
 
@@ -4498,6 +4627,306 @@ fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScop
     )
 }
 
+#[derive(Clone, Copy)]
+struct StripeScan {
+    has_cold: bool,
+    cold_freq: u8,
+    cold_seq: u64,
+    cold_charge: usize,
+    has_warm: bool,
+    warm_freq: u8,
+    warm_seq: u64,
+    warm_charge: usize,
+    idx: usize,
+}
+
+#[inline]
+fn probation_status(live: usize, cold: usize) -> (bool, usize) {
+    const COLD_PROBATION_DIVISOR: usize = 8;
+    let cold_scaled = cold.saturating_mul(COLD_PROBATION_DIVISOR);
+    if cold_scaled <= live {
+        let slack = live.saturating_sub(cold_scaled);
+        // Reserve up to 1/8 of live entries for cold probation; when already on the exact boundary
+        // (`slack == 0`), take at most one warm victim before re-checking the ratio.
+        (true, slack.max(1))
+    } else {
+        let excess = cold_scaled - live;
+        let to_drain = excess.div_ceil(COLD_PROBATION_DIVISOR - 1);
+        (false, to_drain.max(1))
+    }
+}
+
+fn scan_stripes_for_eviction<K: Eq + Hash + Clone + CacheScope, V>(
+    stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
+    scans: &mut [StripeScan; READ_CACHE_STRIPES],
+) -> (usize, usize, usize) {
+    let mut candidate_len = 0usize;
+    let mut total_live = 0usize;
+    let mut total_cold = 0usize;
+    for (idx, stripe_slot) in stripes.iter().enumerate() {
+        if stripe_slot.is_empty_hint() {
+            continue;
+        }
+        let stripe = stripe_slot.read();
+        total_live = total_live.saturating_add(stripe.entries.len());
+        total_cold = total_cold.saturating_add(stripe.entries.cold_len());
+        let has_cold = stripe.entries.has_cold();
+        if let Some((cold_freq, cold_entry)) = stripe.entries.peek_lru_with_freq() {
+            let warm = stripe.entries.peek_warm_lru_with_freq();
+            let (has_warm, warm_freq, warm_seq, warm_charge) = match warm {
+                Some((f, e)) => (true, f, e.access_seq, e.charge),
+                None => (false, u8::MAX, u64::MAX, usize::MAX),
+            };
+            scans[candidate_len] = StripeScan {
+                has_cold,
+                cold_freq,
+                cold_seq: cold_entry.access_seq,
+                cold_charge: if has_cold {
+                    cold_entry.charge
+                } else {
+                    usize::MAX
+                },
+                has_warm,
+                warm_freq,
+                warm_seq,
+                warm_charge,
+                idx,
+            };
+            candidate_len += 1;
+        }
+    }
+    (candidate_len, total_live, total_cold)
+}
+
+fn select_eviction_batch(
+    scans: &[StripeScan],
+    protect_cold: bool,
+    remaining_cap: Option<usize>,
+    max_victims: usize,
+    selected_idxs: &mut [usize; EVICT_CANDIDATE_BATCH],
+) -> usize {
+    if scans.is_empty() || max_victims == 0 {
+        return 0;
+    }
+    let mut primary = [(false, 0u8, 0u64, 0usize); READ_CACHE_STRIPES];
+    let mut secondary = [(false, 0u8, 0u64, 0usize); READ_CACHE_STRIPES];
+    let mut eligible_len = 0usize;
+    let mut has_secondary_candidates = false;
+    for (slot, scan) in scans.iter().enumerate() {
+        let warm_fits = scan.has_warm && remaining_cap.is_none_or(|cap| scan.warm_charge <= cap);
+        let cold_fits = scan.has_cold && remaining_cap.is_none_or(|cap| scan.cold_charge <= cap);
+        if !warm_fits && !cold_fits {
+            continue;
+        }
+        primary[eligible_len] = if protect_cold {
+            if cold_fits {
+                has_secondary_candidates = true;
+            }
+            (!warm_fits, scan.warm_freq, scan.warm_seq, slot)
+        } else {
+            if warm_fits {
+                has_secondary_candidates = true;
+            }
+            (!cold_fits, scan.cold_freq, scan.cold_seq, slot)
+        };
+        secondary[eligible_len] = if protect_cold {
+            (!cold_fits, scan.cold_freq, scan.cold_seq, slot)
+        } else {
+            (!warm_fits, scan.warm_freq, scan.warm_seq, slot)
+        };
+        eligible_len += 1;
+    }
+    let batch_len = eligible_len.min(EVICT_CANDIDATE_BATCH).min(max_victims);
+    if batch_len == 0 {
+        return 0;
+    }
+    if batch_len == 1 {
+        if let Some((_, _, _, scan_slot)) = primary[..eligible_len].iter().copied().min() {
+            selected_idxs[0] = scans[scan_slot].idx;
+        }
+        return 1;
+    }
+
+    primary[..eligible_len].sort_unstable();
+    let mut chosen = [false; READ_CACHE_STRIPES];
+    let mut out_len = 0usize;
+    let mut secondary_covered = 0usize;
+    let primary_quota = if has_secondary_candidates {
+        batch_len.div_ceil(2)
+    } else {
+        batch_len
+    };
+    let secondary_target = batch_len - primary_quota;
+    for &(_, _, _, scan_slot) in primary[..eligible_len].iter().take(primary_quota) {
+        let scan = scans[scan_slot];
+        let covers_secondary = if protect_cold {
+            scan.has_cold && remaining_cap.is_none_or(|cap| scan.cold_charge <= cap)
+        } else {
+            scan.has_warm && remaining_cap.is_none_or(|cap| scan.warm_charge <= cap)
+        };
+        if covers_secondary {
+            secondary_covered += 1;
+        }
+        selected_idxs[out_len] = scan.idx;
+        chosen[scan_slot] = true;
+        out_len += 1;
+    }
+    if has_secondary_candidates && secondary_covered < secondary_target && out_len < batch_len {
+        secondary[..eligible_len].sort_unstable();
+        for &(missing_secondary, _, _, scan_slot) in &secondary[..eligible_len] {
+            if secondary_covered >= secondary_target || out_len >= batch_len || missing_secondary {
+                break;
+            }
+            if !chosen[scan_slot] {
+                selected_idxs[out_len] = scans[scan_slot].idx;
+                chosen[scan_slot] = true;
+                secondary_covered += 1;
+                out_len += 1;
+            }
+        }
+    }
+    if out_len < batch_len {
+        for &(_, _, _, scan_slot) in &primary[..eligible_len] {
+            if out_len >= batch_len {
+                break;
+            }
+            if !chosen[scan_slot] {
+                selected_idxs[out_len] = scans[scan_slot].idx;
+                chosen[scan_slot] = true;
+                out_len += 1;
+            }
+        }
+    }
+    out_len
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stripe_eviction_pass<K: Eq + Hash + Clone + CacheScope, V>(
+    stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
+    access_clock: &AtomicU64,
+    track_tenant: bool,
+    target_bytes: usize,
+    hard_cap: Option<usize>,
+    victim_limit: usize,
+    stripe_idxs: &[usize],
+    regime_protect_cold: bool,
+    preferred_only: bool,
+    freed: &mut usize,
+    removed: &mut usize,
+    evicted: &mut Vec<CacheEntry<K, V>>,
+) -> (isize, isize) {
+    let mut active = [true; READ_CACHE_STRIPES];
+    let mut active_count = stripe_idxs.len();
+    let mut live_delta = 0isize;
+    let mut cold_delta = 0isize;
+    let prefer_warm_tail = regime_protect_cold && preferred_only;
+    while *freed < target_bytes && *removed < victim_limit && active_count > 0 {
+        let mut progressed = false;
+        for (slot, &idx) in stripe_idxs.iter().enumerate() {
+            if !active[slot] {
+                continue;
+            }
+            let remaining_target = target_bytes.saturating_sub(*freed);
+            let remaining_victims = victim_limit.saturating_sub(*removed);
+            let per_stripe_target = remaining_target.div_ceil(active_count).max(1);
+            let per_stripe_max = remaining_victims
+                .div_ceil(active_count)
+                .clamp(1, MAX_VICTIMS_PER_LOCK_PASS)
+                .min(remaining_victims);
+
+            let mut stop_stripe = false;
+            let mut stripe_freed = 0usize;
+            let mut stripe_removed = 0usize;
+            let mut batch_evicted: [Option<CacheEntry<K, V>>; MAX_VICTIMS_PER_LOCK_PASS] =
+                [const { None }; MAX_VICTIMS_PER_LOCK_PASS];
+            let (before_len, before_cold, after_len, after_cold) = {
+                let mut stripe = stripes[idx].write();
+                let before_len = stripe.entries.len();
+                let before_cold = stripe.entries.cold_len();
+                while stripe_removed < per_stripe_max
+                    && stripe_freed < per_stripe_target
+                    && freed.saturating_add(stripe_freed) < target_bytes
+                    && *removed + stripe_removed < victim_limit
+                {
+                    if stripe.entries.is_empty() {
+                        stop_stripe = true;
+                        break;
+                    }
+                    let stripe_has_preferred = if regime_protect_cold {
+                        stripe.entries.has_warm()
+                    } else {
+                        stripe.entries.has_cold()
+                    };
+                    if preferred_only && !stripe_has_preferred {
+                        stop_stripe = true;
+                        break;
+                    }
+                    let remaining_cap =
+                        hard_cap.map(|cap| cap.saturating_sub(freed.saturating_add(stripe_freed)));
+                    if remaining_cap == Some(0) {
+                        stop_stripe = true;
+                        break;
+                    }
+                    let popped = stripe
+                        .evict_oldest_bounded(
+                            track_tenant,
+                            access_clock,
+                            remaining_cap,
+                            prefer_warm_tail,
+                        )
+                        .or_else(|| {
+                            (!preferred_only
+                                && remaining_cap.is_some()
+                                && stripe.entries.has_cold()
+                                && stripe.entries.has_warm())
+                            .then(|| {
+                                stripe.evict_oldest_bounded(
+                                    track_tenant,
+                                    access_clock,
+                                    remaining_cap,
+                                    true,
+                                )
+                            })
+                            .flatten()
+                        });
+                    let Some(entry) = popped else {
+                        stop_stripe = true;
+                        break;
+                    };
+                    stripe_freed = stripe_freed.saturating_add(entry.charge);
+                    batch_evicted[stripe_removed] = Some(entry);
+                    stripe_removed += 1;
+                }
+                (
+                    before_len,
+                    before_cold,
+                    stripe.entries.len(),
+                    stripe.entries.cold_len(),
+                )
+            };
+            live_delta += after_len as isize - before_len as isize;
+            cold_delta += after_cold as isize - before_cold as isize;
+            if stripe_removed > 0 {
+                progressed = true;
+                *removed += stripe_removed;
+                *freed = freed.saturating_add(stripe_freed);
+                evicted.extend(batch_evicted.into_iter().take(stripe_removed).flatten());
+            }
+            if stop_stripe {
+                active[slot] = false;
+                active_count -= 1;
+            }
+            if *freed >= target_bytes || *removed >= victim_limit {
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    (live_delta, cold_delta)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
     stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
@@ -4512,129 +4941,163 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
     max_victims: usize,
     evicted: &mut Vec<CacheEntry<K, V>>,
 ) -> usize {
+    evict_across_stripes_from_parts_inner(
+        stripes,
+        total_entries,
+        total_bytes,
+        access_clock,
+        track_tenant,
+        byte_pool,
+        pool_tier,
+        target_bytes,
+        hard_cap,
+        max_victims,
+        evicted,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope, V>(
+    stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
+    total_entries: &AtomicUsize,
+    total_bytes: &AtomicUsize,
+    access_clock: &AtomicU64,
+    track_tenant: bool,
+    byte_pool: Option<&SharedSnapshotBytePool>,
+    pool_tier: PoolEvictionTier,
+    target_bytes: usize,
+    hard_cap: Option<usize>,
+    max_victims: usize,
+    evicted: &mut Vec<CacheEntry<K, V>>,
+    #[cfg(test)] before_pass: Option<&dyn Fn()>,
+) -> usize {
     if target_bytes == 0 || max_victims == 0 {
         return 0;
     }
-    let mut candidates = [(false, 0u8, 0u64, 0usize); READ_CACHE_STRIPES];
-    let mut candidate_len = 0usize;
-    for (idx, stripe_slot) in stripes.iter().enumerate() {
-        if stripe_slot.is_empty_hint() {
-            continue;
-        }
-        let stripe = stripe_slot.read();
-        let has_cold = stripe.entries.has_cold();
-        if let Some((tail_freq, entry)) = stripe.entries.peek_lru_with_freq() {
-            candidates[candidate_len] = (!has_cold, tail_freq, entry.access_seq, idx);
-            candidate_len += 1;
-        }
-    }
+    let mut scans = [StripeScan {
+        has_cold: false,
+        cold_freq: 0,
+        cold_seq: 0,
+        cold_charge: usize::MAX,
+        has_warm: false,
+        warm_freq: u8::MAX,
+        warm_seq: u64::MAX,
+        warm_charge: usize::MAX,
+        idx: 0,
+    }; READ_CACHE_STRIPES];
+
+    let (candidate_len, mut total_live, mut total_cold) =
+        scan_stripes_for_eviction(stripes, &mut scans);
     if candidate_len == 0 {
         return 0;
     }
-    let batch_len = candidate_len.min(EVICT_CANDIDATE_BATCH).min(max_victims);
-    if batch_len == 1 {
-        if let Some(best) = candidates[..candidate_len].iter().copied().min() {
-            candidates[0] = best;
-        }
-    } else {
-        if candidate_len > batch_len {
-            candidates[..candidate_len].select_nth_unstable(batch_len - 1);
-        }
-        candidates[..batch_len].sort_unstable();
+
+    let (initial_protect_cold, _) = probation_status(total_live, total_cold);
+    let mut selected_idxs = [0usize; EVICT_CANDIDATE_BATCH];
+    let batch_len = select_eviction_batch(
+        &scans[..candidate_len],
+        initial_protect_cold,
+        hard_cap,
+        max_victims,
+        &mut selected_idxs,
+    );
+    #[cfg(test)]
+    if let Some(hook) = before_pass {
+        hook();
     }
 
     let mut freed = 0usize;
     let mut removed = 0usize;
-    let mut active = [true; EVICT_CANDIDATE_BATCH];
-    let mut stripe_has_cold = [false; EVICT_CANDIDATE_BATCH];
-    for (slot, &(not_cold, _, _, _)) in candidates[..batch_len].iter().enumerate() {
-        stripe_has_cold[slot] = !not_cold;
-    }
-    let mut active_count = batch_len;
-    // Drain cold stripes first (only popping while a stripe still holds cold entries) before
-    // round-robining through remaining warm stripes in the batch.
-    for cold_only in [true, false] {
-        while freed < target_bytes && removed < max_victims && active_count > 0 {
-            let mut progressed = false;
-            for (slot, &(_, _, _, idx)) in candidates[..batch_len].iter().enumerate() {
-                if !active[slot] || (cold_only && !stripe_has_cold[slot]) {
-                    continue;
-                }
-                let remaining_target = target_bytes.saturating_sub(freed);
-                let remaining_victims = max_victims.saturating_sub(removed);
-                let per_stripe_target = remaining_target.div_ceil(active_count).max(1);
-                let per_stripe_max = remaining_victims
-                    .div_ceil(active_count)
-                    .clamp(1, MAX_VICTIMS_PER_LOCK_PASS);
+    while freed < target_bytes && removed < max_victims {
+        let (protect_cold, regime_step) = probation_status(total_live, total_cold);
+        let regime_victim_limit = removed + (max_victims - removed).min(regime_step);
 
-                let mut skipped_warm = false;
-                let mut capped = false;
-                let mut exhausted = false;
-                let mut stripe_freed = 0usize;
-                let mut stripe_removed = 0usize;
-                let mut batch_evicted: [Option<CacheEntry<K, V>>; MAX_VICTIMS_PER_LOCK_PASS] =
-                    [const { None }; MAX_VICTIMS_PER_LOCK_PASS];
-                let (still_cold, now_empty) = {
-                    let mut stripe = stripes[idx].write();
-                    while stripe_removed < per_stripe_max
-                        && stripe_freed < per_stripe_target
-                        && freed.saturating_add(stripe_freed) < target_bytes
-                        && removed + stripe_removed < max_victims
-                    {
-                        if stripe.entries.is_empty() {
-                            exhausted = true;
-                            break;
-                        }
-                        if cold_only && !stripe.entries.has_cold() {
-                            if stripe_removed == 0 {
-                                skipped_warm = true;
-                            }
-                            break;
-                        }
-                        let remaining_cap = hard_cap
-                            .map(|cap| cap.saturating_sub(freed.saturating_add(stripe_freed)));
-                        if remaining_cap == Some(0) {
-                            capped = true;
-                            break;
-                        }
-                        let popped =
-                            stripe.evict_oldest_bounded(track_tenant, access_clock, remaining_cap);
-                        let Some(entry) = popped else {
-                            if !stripe.entries.is_empty() && remaining_cap.is_some() {
-                                capped = true;
-                            } else {
-                                exhausted = true;
-                            }
-                            break;
-                        };
-                        stripe_freed = stripe_freed.saturating_add(entry.charge);
-                        batch_evicted[stripe_removed] = Some(entry);
-                        stripe_removed += 1;
-                    }
-                    (stripe.entries.has_cold(), stripe.entries.is_empty())
-                };
-                stripe_has_cold[slot] = still_cold;
-                if stripe_removed > 0 {
-                    progressed = true;
-                    removed += stripe_removed;
-                    freed = freed.saturating_add(stripe_freed);
-                    evicted.extend(batch_evicted.into_iter().take(stripe_removed).flatten());
-                }
-                if skipped_warm {
-                    continue;
-                }
-                if capped || exhausted || now_empty {
-                    active[slot] = false;
-                    active_count -= 1;
-                }
-                if freed >= target_bytes || removed >= max_victims {
-                    break;
-                }
-            }
-            if !progressed {
+        let removed_before = removed;
+        let (live_delta, cold_delta) = run_stripe_eviction_pass(
+            stripes,
+            access_clock,
+            track_tenant,
+            target_bytes,
+            hard_cap,
+            regime_victim_limit,
+            &selected_idxs[..batch_len],
+            protect_cold,
+            true,
+            &mut freed,
+            &mut removed,
+            evicted,
+        );
+        total_live = total_live.saturating_add_signed(live_delta);
+        total_cold = total_cold.saturating_add_signed(cold_delta);
+        if removed > removed_before {
+            continue;
+        }
+        if removed > 0 {
+            break;
+        }
+
+        // Uncapped zero-progress (e.g. concurrent readers promoted all selected cold entries while
+        // `evict_lock` was held) falls back strictly within `selected_idxs` so single-call work
+        // never escapes the `EVICT_CANDIDATE_BATCH` stripe bound. Only capped calls search all
+        // remaining candidate stripes for a victim within `hard_cap`.
+        if hard_cap.is_none() {
+            run_stripe_eviction_pass(
+                stripes,
+                access_clock,
+                track_tenant,
+                target_bytes,
+                None,
+                max_victims,
+                &selected_idxs[..batch_len],
+                false,
+                false,
+                &mut freed,
+                &mut removed,
+                evicted,
+            );
+            break;
+        }
+
+        let mut all_idxs = [0usize; READ_CACHE_STRIPES];
+        for (slot, scan) in scans[..candidate_len].iter().enumerate() {
+            all_idxs[slot] = scan.idx;
+        }
+        if candidate_len > batch_len {
+            run_stripe_eviction_pass(
+                stripes,
+                access_clock,
+                track_tenant,
+                target_bytes,
+                hard_cap,
+                regime_victim_limit,
+                &all_idxs[..candidate_len],
+                protect_cold,
+                true,
+                &mut freed,
+                &mut removed,
+                evicted,
+            );
+            if removed > 0 {
                 break;
             }
         }
+        run_stripe_eviction_pass(
+            stripes,
+            access_clock,
+            track_tenant,
+            target_bytes,
+            hard_cap,
+            max_victims,
+            &all_idxs[..candidate_len],
+            false,
+            false,
+            &mut freed,
+            &mut removed,
+            evicted,
+        );
+        break;
     }
 
     if removed > 0 {
@@ -4777,27 +5240,33 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         track_tenant: bool,
         access_clock: &AtomicU64,
         max_charge: Option<usize>,
+        prefer_warm_tail: bool,
     ) -> Option<CacheEntry<K, V>> {
         let mut touched_tenants: Vec<String> = Vec::new();
         let tenant_order = &mut self.tenant_order;
-        let popped = self
-            .entries
-            .pop_lru_with_clock_bounded(max_charge, |entry_key| {
-                let seq = access_clock.fetch_add(1, Relaxed);
-                if track_tenant {
-                    let tenant = entry_key.tenant();
-                    let queue = if let Some(existing) = tenant_order.get_mut(tenant) {
-                        existing
-                    } else {
-                        tenant_order.entry(tenant.to_owned()).or_default()
-                    };
-                    queue.push_back((seq, Arc::clone(entry_key)));
-                    if !touched_tenants.iter().any(|t| t == tenant) {
-                        touched_tenants.push(tenant.to_owned());
-                    }
+        let mut on_second_chance = |entry_key: &Arc<K>| {
+            let seq = access_clock.fetch_add(1, Relaxed);
+            if track_tenant {
+                let tenant = entry_key.tenant();
+                let queue = if let Some(existing) = tenant_order.get_mut(tenant) {
+                    existing
+                } else {
+                    tenant_order.entry(tenant.to_owned()).or_default()
+                };
+                queue.push_back((seq, Arc::clone(entry_key)));
+                if !touched_tenants.iter().any(|t| t == tenant) {
+                    touched_tenants.push(tenant.to_owned());
                 }
-                seq
-            });
+            }
+            seq
+        };
+        let popped = if prefer_warm_tail {
+            self.entries
+                .pop_warm_lru_with_clock_bounded(max_charge, &mut on_second_chance)
+        } else {
+            self.entries
+                .pop_lru_with_clock_bounded(max_charge, &mut on_second_chance)
+        };
         for tenant in touched_tenants {
             let live_count = self.tenant_counts.get(&tenant).copied().unwrap_or(0);
             if let Some(queue) = self.tenant_order.get_mut(&tenant)
@@ -5526,5 +5995,389 @@ mod tests {
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(cache.get(key).is_some(), i % 4 != 3);
         }
+    }
+
+    #[test]
+    fn uncapped_concurrent_promotion_stays_within_eight_stripe_batch() {
+        let cache = ReadCache::<usize, usize>::with_capacity(10_000, 64);
+        let stripe_keys: Vec<usize> = (0..10)
+            .map(|stripe| keys_in_stripe(stripe, 1, 0)[0])
+            .collect();
+        for (stripe, &key) in stripe_keys.iter().enumerate() {
+            cache.remember(key, stripe, 100);
+        }
+
+        let mut evicted = Vec::new();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let freed = std::thread::scope(|s| {
+            let cache_ref = &cache;
+            let promote_keys = &stripe_keys[..8];
+            s.spawn(move || {
+                rx_ready.recv().expect("before-pass signal");
+                for &key in promote_keys {
+                    assert!(cache_ref.get(&key).is_some());
+                }
+                tx_done.send(()).expect("promotion done signal");
+            });
+            let _evict = cache.evict_lock.acquire();
+            cache.evict_across_stripes_with_before_pass_hook_for_test(
+                1_000,
+                None,
+                usize::MAX,
+                &mut evicted,
+                &|| {
+                    tx_ready.send(()).expect("notify promoter");
+                    rx_done.recv().expect("wait for concurrent promotion");
+                },
+            )
+        });
+
+        assert_eq!(freed, 800);
+        assert_eq!(evicted.len(), 8);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 200);
+        assert!(cache.peek(&stripe_keys[8]));
+        assert!(cache.peek(&stripe_keys[9]));
+    }
+
+    #[test]
+    fn separated_warm_and_cold_stripes_drain_256_rerank_surplus_without_spilling_into_bulk() {
+        let pool = SharedSnapshotBytePool::new(1_280);
+        let mut rerank = ReadCache::<usize, usize>::with_capacity(1_280, 2_048);
+        rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+        let mut bulk = ReadCache::<usize, usize>::with_capacity(1_280, 64);
+        bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        // Populate 896 warm 1B entries across 16 warm-only stripes and 128 cold 1B entries across
+        // 16 disjoint cold-only stripes (1,024B total at the exact 1/8 probation boundary).
+        for stripe in 0..16usize {
+            for &key in &keys_in_stripe(stripe, 56, 0) {
+                rerank.remember(key, key, 1);
+                assert!(rerank.get(&key).is_some());
+            }
+        }
+        for stripe in 16..32usize {
+            for &key in &keys_in_stripe(stripe, 8, 10_000) {
+                rerank.remember(key, key, 1);
+            }
+        }
+        assert_eq!(rerank.bytes(), 1_024);
+        assert_eq!(rerank.cold_len(), 128);
+
+        let existing_bulk = keys_in_stripe(32, 1, 20_000)[0];
+        bulk.remember(existing_bulk, 1, 256);
+        assert_eq!(pool.used_bytes(), 1_280);
+
+        // Requesting 256B in Bulk must reclaim the full 256B from Rerank surplus (floor = 320)
+        // across quota transitions without exhausting MAX_TRIM_PASSES or spilling into Bulk.
+        let new_bulk = keys_in_stripe(33, 1, 30_000)[0];
+        bulk.remember(new_bulk, 2, 256);
+        assert_eq!(rerank.bytes(), 768);
+        assert_eq!(rerank.cold_len(), 96);
+        assert_eq!(bulk.bytes(), 512);
+        assert!(bulk.peek(&existing_bulk));
+        assert!(bulk.peek(&new_bulk));
+        assert_eq!(pool.used_bytes(), 1_280);
+    }
+
+    #[test]
+    fn heterogeneous_oversized_warm_stripes_do_not_stall_256_rerank_surplus_reclamation() {
+        let pool = SharedSnapshotBytePool::new(8_192);
+        let mut rerank = ReadCache::<usize, usize>::with_capacity(8_192, 2_048);
+        rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+        let mut bulk = ReadCache::<usize, usize>::with_capacity(8_192, 64);
+        bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        let mut oversized_warm_keys = Vec::with_capacity(4);
+        for stripe in 0..4usize {
+            let key = keys_in_stripe(stripe, 1, 0)[0];
+            rerank.remember(key, stripe, 321);
+            assert!(rerank.get(&key).is_some());
+            oversized_warm_keys.push(key);
+        }
+        for stripe in 4..20usize {
+            let per_stripe = if stripe < 16 { 56 } else { 55 };
+            for &key in &keys_in_stripe(stripe, per_stripe, 10_000) {
+                rerank.remember(key, key, 1);
+                assert!(rerank.get(&key).is_some());
+            }
+        }
+        for stripe in 20..36usize {
+            for &key in &keys_in_stripe(stripe, 8, 50_000) {
+                rerank.remember(key, key, 1);
+            }
+        }
+        assert_eq!(rerank.bytes(), 2_304);
+        assert_eq!(rerank.cold_len(), 128);
+
+        let existing_bulk = keys_in_stripe(36, 1, 80_000)[0];
+        bulk.remember(existing_bulk, 1, 5_888);
+        assert_eq!(pool.used_bytes(), 8_192);
+
+        let new_bulk = keys_in_stripe(37, 1, 90_000)[0];
+        bulk.remember(new_bulk, 2, 256);
+
+        assert_eq!(rerank.bytes(), 2_048);
+        assert_eq!(rerank.cold_len(), 96);
+        for key in &oversized_warm_keys {
+            assert!(rerank.peek(key));
+        }
+        assert_eq!(bulk.bytes(), 6_144);
+        assert!(bulk.peek(&existing_bulk));
+        assert!(bulk.peek(&new_bulk));
+        assert_eq!(pool.used_bytes(), 8_192);
+    }
+
+    #[test]
+    fn mixed_stripe_oversized_cold_tail_still_reclaims_fitting_warm_victim_under_hard_cap() {
+        let pool = SharedSnapshotBytePool::new(100);
+        let mut rerank = ReadCache::<usize, usize>::with_capacity(100, 16);
+        rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+        let mut bulk = ReadCache::<usize, usize>::with_capacity(100, 16);
+        bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+        let s0 = keys_in_stripe(0, 2, 0);
+        let cold_a = s0[0];
+        let warm_b = s0[1];
+        rerank.remember(cold_a, 1, 25);
+        rerank.remember(warm_b, 2, 1);
+        assert!(rerank.get(&warm_b).is_some());
+        assert_eq!(rerank.bytes(), 26);
+        assert_eq!(rerank.cold_len(), 1);
+
+        let bulk_c = keys_in_stripe(1, 1, 1_000)[0];
+        bulk.remember(bulk_c, 3, 74);
+        assert_eq!(pool.used_bytes(), 100);
+
+        let bulk_d = keys_in_stripe(2, 1, 2_000)[0];
+        bulk.remember(bulk_d, 4, 1);
+
+        assert_eq!(rerank.bytes(), 25);
+        assert!(rerank.peek(&cold_a));
+        assert!(!rerank.peek(&warm_b));
+        assert_eq!(rerank.cold_len(), 1);
+        assert_eq!(bulk.bytes(), 75);
+        assert!(bulk.peek(&bulk_c));
+        assert!(bulk.peek(&bulk_d));
+        assert_eq!(pool.used_bytes(), 100);
+    }
+
+    #[test]
+    fn clock_rotated_fitting_warm_victim_before_oversized_warm_head_reclaims_without_bulk_spill() {
+        // Case 1 (mixed stripe): [Cold tail 23B (freq=0), Warm tail 1B (freq=2), Warm head 2B (freq=1)]
+        // with Rerank floor=25 and cap=1 must reclaim the 1B warm entry even when rotating it
+        // once exposes the oversized 2B entry.
+        {
+            let pool = SharedSnapshotBytePool::new(100);
+            let mut rerank = ReadCache::<usize, usize>::with_capacity(100, 16);
+            rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+            let mut bulk = ReadCache::<usize, usize>::with_capacity(100, 16);
+            bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+            let s0 = keys_in_stripe(0, 3, 0);
+            let cold_23b = s0[0];
+            let warm_1b = s0[1];
+            let warm_2b = s0[2];
+            rerank.remember(cold_23b, 1, 23);
+            rerank.remember(warm_1b, 2, 1);
+            assert!(rerank.get(&warm_1b).is_some());
+            assert!(rerank.get(&warm_1b).is_some()); // freq=2
+            rerank.remember(warm_2b, 3, 2);
+            assert!(rerank.get(&warm_2b).is_some()); // freq=1, newer head
+            assert_eq!(rerank.bytes(), 26);
+            assert_eq!(rerank.cold_len(), 1);
+
+            let bulk_74b = keys_in_stripe(1, 1, 1_000)[0];
+            bulk.remember(bulk_74b, 4, 74);
+            assert_eq!(pool.used_bytes(), 100);
+
+            let bulk_1b = keys_in_stripe(2, 1, 2_000)[0];
+            bulk.remember(bulk_1b, 5, 1);
+
+            assert_eq!(rerank.bytes(), 25);
+            assert!(rerank.peek(&cold_23b));
+            assert!(!rerank.peek(&warm_1b));
+            assert!(rerank.peek(&warm_2b));
+            assert_eq!(rerank.cold_len(), 1);
+            assert_eq!(bulk.bytes(), 75);
+            assert!(bulk.peek(&bulk_74b));
+            assert!(bulk.peek(&bulk_1b));
+            assert_eq!(pool.used_bytes(), 100);
+        }
+
+        // Case 2 (pure warm stripe): [Warm tail 1B (freq=2), Warm head 25B (freq=1)] with floor=25
+        // and cap=1 exercises the `pop_warm_lru_with_clock_bounded` fallback path while keeping 25B warm.
+        {
+            let pool = SharedSnapshotBytePool::new(100);
+            let mut rerank = ReadCache::<usize, usize>::with_capacity(100, 16);
+            rerank.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Rerank);
+            let mut bulk = ReadCache::<usize, usize>::with_capacity(100, 16);
+            bulk.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Bulk);
+
+            let s0 = keys_in_stripe(0, 2, 0);
+            let warm_1b = s0[0];
+            let warm_25b = s0[1];
+            rerank.remember(warm_1b, 1, 1);
+            assert!(rerank.get(&warm_1b).is_some());
+            assert!(rerank.get(&warm_1b).is_some()); // freq=2
+            rerank.remember(warm_25b, 2, 25);
+            assert!(rerank.get(&warm_25b).is_some()); // freq=1, newer head
+            assert_eq!(rerank.bytes(), 26);
+            assert_eq!(rerank.cold_len(), 0);
+
+            let bulk_74b = keys_in_stripe(1, 1, 3_000)[0];
+            bulk.remember(bulk_74b, 3, 74);
+            let bulk_1b = keys_in_stripe(2, 1, 4_000)[0];
+            bulk.remember(bulk_1b, 4, 1);
+
+            assert_eq!(rerank.bytes(), 25);
+            assert!(!rerank.peek(&warm_1b));
+            assert!(rerank.peek(&warm_25b));
+            assert_eq!(rerank.cold_len(), 0);
+            assert_eq!(bulk.bytes(), 75);
+            assert!(bulk.peek(&bulk_74b));
+            assert!(bulk.peek(&bulk_1b));
+            assert_eq!(pool.used_bytes(), 100);
+        }
+
+        // Case 3 (direct general CLOCK pop): [Warm tail 1B (freq=2), Warm head 25B (freq=1)]
+        // popped via `pop_lru_with_clock_bounded(Some(1))` also reclaims the 1B victim without
+        // demoting the oversized 25B head.
+        {
+            let mut lru: PrehashedLru<usize, usize> = PrehashedLru::default();
+            let k_1b = 1usize;
+            let h_1b = cache_key_hash(&k_1b);
+            let k_25b = 2usize;
+            let h_25b = cache_key_hash(&k_25b);
+
+            assert!(
+                lru.put_hashed(
+                    h_1b,
+                    CacheEntry {
+                        key: Arc::new(k_1b),
+                        value: Arc::new(1),
+                        charge: 1,
+                        access_seq: 1,
+                    },
+                )
+                .is_none()
+            );
+            assert!(lru.get_mut_hashed(h_1b, &k_1b).is_some());
+            assert!(lru.get_mut_hashed(h_1b, &k_1b).is_some());
+            assert_eq!(
+                lru.peek_hashed_with_freq(h_1b, &k_1b).map(|(f, _)| f),
+                Some(2)
+            );
+
+            assert!(
+                lru.put_hashed(
+                    h_25b,
+                    CacheEntry {
+                        key: Arc::new(k_25b),
+                        value: Arc::new(2),
+                        charge: 25,
+                        access_seq: 2,
+                    },
+                )
+                .is_none()
+            );
+            assert!(lru.get_mut_hashed(h_25b, &k_25b).is_some());
+            assert_eq!(
+                lru.peek_hashed_with_freq(h_25b, &k_25b).map(|(f, _)| f),
+                Some(1)
+            );
+            assert_eq!(lru.len(), 2);
+            assert_eq!(lru.cold_len(), 0);
+
+            let mut seq = 10u64;
+            let (evicted_key, evicted_entry) = lru
+                .pop_lru_with_clock_bounded(Some(1), |_| {
+                    seq += 1;
+                    seq
+                })
+                .expect("expected fitting 1B warm victim");
+            assert_eq!(*evicted_key, k_1b);
+            assert_eq!(evicted_entry.charge, 1);
+            assert_eq!(lru.len(), 1);
+            assert_eq!(lru.cold_len(), 0);
+            assert!(lru.peek_hashed(h_1b, &k_1b).is_none());
+            let (surviving_freq, surviving_entry) = lru
+                .peek_hashed_with_freq(h_25b, &k_25b)
+                .expect("oversized warm head must remain resident");
+            assert_eq!(surviving_freq, 1);
+            assert_eq!(surviving_entry.charge, 25);
+        }
+    }
+
+    #[test]
+    fn select_eviction_batch_filters_oversized_candidates_and_returns_eligible_len() {
+        let make_warm = |idx: usize, charge: usize, seq: u64| StripeScan {
+            has_cold: false,
+            cold_freq: 1,
+            cold_seq: seq,
+            cold_charge: usize::MAX,
+            has_warm: true,
+            warm_freq: 1,
+            warm_seq: seq,
+            warm_charge: charge,
+            idx,
+        };
+        let make_cold = |idx: usize, charge: usize, seq: u64| StripeScan {
+            has_cold: true,
+            cold_freq: 0,
+            cold_seq: seq,
+            cold_charge: charge,
+            has_warm: false,
+            warm_freq: u8::MAX,
+            warm_seq: u64::MAX,
+            warm_charge: usize::MAX,
+            idx,
+        };
+
+        // 1. 39 oversized (10B) + 1 fitting (1B) under Some(1) selects only that 1 fitting stripe.
+        let mut scans_one: Vec<StripeScan> = (0..39usize)
+            .map(|i| {
+                if i < 35 {
+                    make_warm(i, 10, i as u64)
+                } else {
+                    make_cold(i, 10, i as u64)
+                }
+            })
+            .collect();
+        scans_one.push(make_cold(39, 1, 39));
+        let mut selected = [0usize; EVICT_CANDIDATE_BATCH];
+        let len_one = select_eviction_batch(&scans_one, true, Some(1), usize::MAX, &mut selected);
+        assert_eq!(len_one, 1);
+        assert_eq!(selected[0], 39);
+
+        // 2. All oversized under Some(1) yields 0.
+        let len_zero =
+            select_eviction_batch(&scans_one[..39], true, Some(1), usize::MAX, &mut selected);
+        assert_eq!(len_zero, 0);
+
+        // 3. Oversized + 8 fitting warm + 8 fitting cold selects 4 fitting warm + 4 fitting cold.
+        let mut scans_mixed = Vec::new();
+        for i in 0..4usize {
+            scans_mixed.push(make_warm(i, 10, i as u64));
+            scans_mixed.push(make_cold(4 + i, 10, i as u64));
+        }
+        for i in 8..16usize {
+            scans_mixed.push(make_warm(i, 1, i as u64));
+            scans_mixed.push(make_cold(8 + i, 1, i as u64));
+        }
+        let len_mixed =
+            select_eviction_batch(&scans_mixed, true, Some(1), usize::MAX, &mut selected);
+        assert_eq!(len_mixed, 8);
+        let warm_selected = selected[..len_mixed]
+            .iter()
+            .filter(|&&idx| (8..16).contains(&idx))
+            .count();
+        let cold_selected = selected[..len_mixed]
+            .iter()
+            .filter(|&&idx| (16..24).contains(&idx))
+            .count();
+        assert_eq!(warm_selected, 4);
+        assert_eq!(cold_selected, 4);
     }
 }
