@@ -683,7 +683,7 @@ async fn materialization_keys_uses_packed_manifest_and_caches_matched_pages() {
         fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
             let (object, first, last, _) = &self.pages[ordinal];
             CanonicalPageIdentity {
-                object,
+                object: std::borrow::Cow::Borrowed(object),
                 watermark: 1,
                 first,
                 last,

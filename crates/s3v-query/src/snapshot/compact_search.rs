@@ -3526,8 +3526,10 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         let local: Option<&ObjectRef> =
             cluster.map(|cluster| &clusters[ranked_slice[cluster].0].rerank_pages[ordinal]);
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
-            let rerank_object: &ObjectRef =
-                local.unwrap_or_else(|| checkpoint.page_identity(ordinal).object);
+            let owned_rerank_object: std::borrow::Cow<'_, ObjectRef> = local
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| checkpoint.page_identity(ordinal).object);
+            let rerank_object: &ObjectRef = owned_rerank_object.as_ref();
             let rerank_key = CheckpointPageKeyRef {
                 checkpoint: key,
                 object: rerank_object,
@@ -3613,13 +3615,16 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 let colocated_rerank = miss
                     .cluster
                     .and_then(|cluster| colocated_reranks_ref.get(&(cluster, ordinal)));
-                let cache_object = miss
-                    .use_cache
-                    .then(|| local.unwrap_or_else(|| checkpoint.page_identity(ordinal).object));
+                let cache_object: Option<std::borrow::Cow<'_, ObjectRef>> =
+                    miss.use_cache.then(|| {
+                        local
+                            .map(std::borrow::Cow::Borrowed)
+                            .unwrap_or_else(|| checkpoint.page_identity(ordinal).object)
+                    });
                 if let Some(rerank_object) = cache_object {
                     let rerank_key = CheckpointPageKey {
                         checkpoint: key.clone(),
-                        object: rerank_object.clone(),
+                        object: rerank_object.into_owned(),
                     };
                     let cached = cache
                         .compact_rerank_loads
@@ -4218,7 +4223,7 @@ pub async fn search_centroid_snapshot_observed(
     };
     drop(directory_load);
     let planned_rank = plan.and_then(|plan| plan.ranked_ordinals(&key, request));
-    if let Some(l0_centers) = directory.hierarchical_l0_centers() {
+    if directory.has_hierarchical_l0_centers() {
         let request = crate::CentroidQuery {
             probes: request
                 .probes
@@ -4235,7 +4240,6 @@ pub async fn search_centroid_snapshot_observed(
             compact_rerank,
             &key,
             directory,
-            l0_centers,
             request,
             None,
             timing,
@@ -7128,7 +7132,7 @@ mod colocated_rerank_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.clusters_list[0].rerank_pages[0],
+                    object: std::borrow::Cow::Borrowed(&self.clusters_list[0].rerank_pages[0]),
                     watermark: self.docs.len() as u64,
                     first: &self.docs[0].document.key,
                     last: &self.docs.last().unwrap().document.key,
@@ -8082,7 +8086,7 @@ mod colocated_rerank_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.clusters_list[0].rerank_pages[0],
+                    object: std::borrow::Cow::Borrowed(&self.clusters_list[0].rerank_pages[0]),
                     watermark: self.docs.len() as u64,
                     first: &self.docs[0].document.key,
                     last: &self.docs.last().unwrap().document.key,
@@ -8600,7 +8604,7 @@ mod colocated_rerank_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.cluster.rerank_pages[0],
+                    object: std::borrow::Cow::Borrowed(&self.cluster.rerank_pages[0]),
                     watermark: 1,
                     first: "cold-far",
                     last: "cold-far",
@@ -8839,7 +8843,7 @@ mod colocated_rerank_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.cluster.rerank_pages[0],
+                    object: std::borrow::Cow::Borrowed(&self.cluster.rerank_pages[0]),
                     watermark: self.rerank_docs.len() as u64,
                     first: &self.rerank_docs[0].document.key,
                     last: &self.rerank_docs.last().unwrap().document.key,
@@ -9241,7 +9245,7 @@ mod colocated_rerank_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.cluster.rerank_pages[0],
+                    object: std::borrow::Cow::Borrowed(&self.cluster.rerank_pages[0]),
                     watermark: 1,
                     first: &self.docs[0].document.key,
                     last: &self.docs[0].document.key,
@@ -9582,7 +9586,7 @@ mod colocated_rerank_tests {
         }
         fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
             CanonicalPageIdentity {
-                object: &self.clusters_list[0].rerank_pages[0],
+                object: std::borrow::Cow::Borrowed(&self.clusters_list[0].rerank_pages[0]),
                 watermark: self.docs.len() as u64,
                 first: &self.docs[0].document.key,
                 last: &self.docs.last().unwrap().document.key,
@@ -10093,7 +10097,7 @@ mod colocated_rerank_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.cluster.rerank_pages[0],
+                    object: std::borrow::Cow::Borrowed(&self.cluster.rerank_pages[0]),
                     watermark: self.docs.len() as u64,
                     first: &self.docs[0].document.key,
                     last: &self.docs.last().unwrap().document.key,

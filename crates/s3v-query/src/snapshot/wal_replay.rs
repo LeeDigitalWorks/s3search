@@ -467,8 +467,8 @@ async fn materialize_snapshot(
                             let view = view.clone();
                             let matching: Vec<usize> = (0..view.page_count())
                                 .filter(|&ordinal| {
-                                    let identity = view.page_identity(ordinal);
-                                    keys.range(identity.first..=identity.last).next().is_some()
+                                    let (first, last) = view.page_key_bounds(ordinal);
+                                    keys.range(first..=last).next().is_some()
                                 })
                                 .collect();
                             let page_reads = async {
@@ -494,8 +494,8 @@ async fn materialize_snapshot(
                                 while let Some((ordinal, page)) =
                                     futures::TryStreamExt::try_next(&mut pages).await?
                                 {
-                                    let identity = view.page_identity(ordinal);
-                                    for &requested in keys.range(identity.first..=identity.last) {
+                                    let (first, last) = view.page_key_bounds(ordinal);
+                                    for &requested in keys.range(first..=last) {
                                         if let Some(record) = page.get(requested) {
                                             records.insert(requested.to_owned(), record.clone());
                                         }
@@ -1185,7 +1185,7 @@ mod slice2_wal_replay_tests {
         }
         fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
             CanonicalPageIdentity {
-                object: &self.page.0,
+                object: std::borrow::Cow::Borrowed(&self.page.0),
                 watermark: 1,
                 first: "a",
                 last: "z",

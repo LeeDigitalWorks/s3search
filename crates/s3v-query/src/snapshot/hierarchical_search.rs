@@ -68,9 +68,9 @@ pub async fn search_hierarchical_snapshot(
         manifest,
     };
     let directory = cache.centroid_directory(blobs, &key).await?;
-    let Some(l0_centers) = directory.hierarchical_l0_centers() else {
+    if !directory.has_hierarchical_l0_centers() {
         return Ok(None);
-    };
+    }
     search_hierarchical_snapshot_observed(
         blobs,
         snapshot,
@@ -81,7 +81,6 @@ pub async fn search_hierarchical_snapshot(
         compact_rerank,
         &key,
         directory.as_ref().as_ref(),
-        l0_centers,
         request,
         Some(l0_probes),
         timing,
@@ -101,7 +100,6 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     compact_rerank: Option<usize>,
     key: &CheckpointKey,
     directory: &dyn ProtectedCheckpointView,
-    l0_centers: &[Vec<f64>],
     request: CentroidQuery<'_>,
     l0_probes_override: Option<usize>,
     mut timing: Option<&mut MaterializationTiming>,
@@ -151,25 +149,26 @@ pub(super) async fn search_hierarchical_snapshot_observed(
     let prepared =
         super::active_prepared_query(key.schema.metric, snapshot.schema.dimension, request.vector);
     let prepared_f32 = prepared.as_deref().and_then(|p| p.coordinates_f32());
-    let initial_l0 = active_l0_probes(l0_probes_override).min(l0_centers.len());
+    let l0_len = directory.hierarchical_l0_centers_len();
+    let initial_l0 = active_l0_probes(l0_probes_override).min(l0_len);
     let l0_rank_cap = if request.filter.is_some() {
-        l0_centers.len()
+        l0_len
     } else {
         initial_l0
     };
-    let l0_order = if l0_centers.is_empty() {
+    let l0_order = if l0_len == 0 {
         Vec::new()
-    } else {
-        directory
-            .hierarchical_l0_centers_f32()
-            .and_then(|flat| {
-                prepared_f32
-                    .and_then(|pf32| flat.rank_prepared(pf32, l0_rank_cap))
-                    .or_else(|| flat.rank(key.schema.metric, request.vector, l0_rank_cap))
-            })
+    } else if let Some(flat) = directory.hierarchical_l0_centers_f32() {
+        prepared_f32
+            .and_then(|pf32| flat.rank_prepared(pf32, l0_rank_cap))
+            .or_else(|| flat.rank(key.schema.metric, request.vector, l0_rank_cap))
             .unwrap_or_else(|| {
-                s3v_index::rank_centers(key.schema.metric, l0_centers, request.vector, l0_rank_cap)
+                flat.rank_f64_fallback(key.schema.metric, request.vector, l0_rank_cap)
             })
+    } else if let Some(l0_centers) = directory.hierarchical_l0_centers() {
+        s3v_index::rank_centers(key.schema.metric, l0_centers, request.vector, l0_rank_cap)
+    } else {
+        Vec::new()
     };
     let initial_l0 = initial_l0.min(l0_order.len());
     let mut next_l0 = initial_l0;
@@ -1604,7 +1603,7 @@ mod tests {
 
             fn page_identity(&self, ordinal: usize) -> super::super::CanonicalPageIdentity<'_> {
                 super::super::CanonicalPageIdentity {
-                    object: &self.page_objects[ordinal],
+                    object: std::borrow::Cow::Borrowed(&self.page_objects[ordinal]),
                     watermark: 10,
                     first: "a",
                     last: "z",

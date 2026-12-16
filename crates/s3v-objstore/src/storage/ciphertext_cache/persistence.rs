@@ -442,6 +442,7 @@ pub(super) fn write_manifest_atomic(
     file.write_all(&encoded)?;
     file.flush()?;
     file.as_file().sync_all()?;
+    super::advise_dont_need(file.as_file(), 0, encoded.len() as u64);
     file.persist(manifest_path).map_err(|err| err.error)?;
     sync_dir(root);
     Ok(())
@@ -506,8 +507,11 @@ fn load_persistent_state_inner(
     let (snapshot_seq, parsed_entries) = match File::open(manifest_path) {
         Ok(file) => {
             let mut bytes = Vec::new();
-            file.take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
-                .read_to_end(&mut bytes)?;
+            let read_res = (&file)
+                .take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes);
+            super::advise_dont_need(&file, 0, bytes.len() as u64);
+            read_res?;
             if bytes.len() > MAX_MANIFEST_BYTES {
                 let _ = std::fs::remove_file(manifest_path);
                 let _ = std::fs::remove_file(wal_path);
@@ -571,8 +575,11 @@ fn load_persistent_state_inner(
         match File::open(wal_path) {
             Ok(file) => {
                 let mut wal_bytes = Vec::new();
-                file.take((WAL_COMPACT_BYTES as u64).saturating_mul(2))
-                    .read_to_end(&mut wal_bytes)?;
+                let read_res = (&file)
+                    .take((WAL_COMPACT_BYTES as u64).saturating_mul(2))
+                    .read_to_end(&mut wal_bytes);
+                super::advise_dont_need(&file, 0, wal_bytes.len() as u64);
+                read_res?;
                 let (ops, truncated) = parse_wal_lines(&wal_bytes);
                 if truncated || wal_bytes.is_empty() || !ops.is_empty() {
                     needs_compact = true;

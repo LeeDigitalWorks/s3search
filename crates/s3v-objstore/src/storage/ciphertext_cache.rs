@@ -127,7 +127,15 @@ fn coalesce_page_aligned_ranges(specs: &[(u64, usize)], page_size: u64) -> Vec<(
 }
 
 #[cfg(target_os = "linux")]
-fn advise_dont_need(file: &File, offset: u64, len: u64) {
+pub(super) fn advise_random(file: &File) {
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Random);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn advise_random(_file: &File) {}
+
+#[cfg(target_os = "linux")]
+pub(super) fn advise_dont_need(file: &File, offset: u64, len: u64) {
     if let Some((aligned_start, aligned_len)) =
         page_aligned_dont_need_range_with(offset, len, kernel_page_size())
     {
@@ -141,7 +149,7 @@ fn advise_dont_need(file: &File, offset: u64, len: u64) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn advise_dont_need(_file: &File, _offset: u64, _len: u64) {}
+pub(super) fn advise_dont_need(_file: &File, _offset: u64, _len: u64) {}
 
 #[cfg(target_os = "linux")]
 fn advise_coalesced_dont_need(file: &File, specs: &[(u64, usize)]) {
@@ -584,6 +592,11 @@ impl CiphertextCache {
             file.write_all(encoded_batch.as_bytes())?;
             file.flush()?;
             file.sync_data()?;
+            let file_len = file
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(encoded_batch.len() as u64);
+            advise_dont_need(&file, 0, file_len);
             Ok(())
         })();
         if let Err(err) = write_result {
@@ -978,6 +991,7 @@ impl CiphertextCache {
             if meta.len() != stored_bytes {
                 return OpenStep::Corrupt;
             }
+            advise_random(&file);
             OpenStep::Opened(file)
         });
         let step = match tokio::time::timeout(self.read_wait(), task).await {
@@ -1330,6 +1344,56 @@ fn disk_range_error(location: &ObjectPath, error: DiskRangeError) -> object_stor
     }
 }
 
+fn read_range_specs(
+    file: &File,
+    #[cfg(not(unix))] seek_lock: &Mutex<()>,
+    specs: &[(u64, usize)],
+    bytes_read: &AtomicU64,
+) -> std::result::Result<Vec<Bytes>, DiskRangeError> {
+    let mut out = Vec::with_capacity(specs.len());
+    let mut attempted = 0usize;
+    let read_all = (|| -> std::result::Result<(), DiskRangeError> {
+        for &(start, len) in specs {
+            attempted += 1;
+            if len == 0 {
+                out.push(Bytes::new());
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            #[cfg(unix)]
+            let read_res = std::os::unix::fs::FileExt::read_exact_at(file, &mut buf, start);
+            #[cfg(not(unix))]
+            let read_res = {
+                use std::io::{Read, Seek, SeekFrom};
+                let _guard = seek_lock
+                    .lock()
+                    .map_err(|_| DiskRangeError::Io(std::io::ErrorKind::Other))?;
+                let mut reader = file;
+                reader
+                    .seek(SeekFrom::Start(start))
+                    .and_then(|_| reader.read_exact(&mut buf))
+            };
+            match read_res {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(DiskRangeError::Truncated);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(DiskRangeError::Missing);
+                }
+                Err(err) => return Err(DiskRangeError::Io(err.kind())),
+            }
+            bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+            out.push(Bytes::from(buf));
+        }
+        Ok(())
+    })();
+    // Release pages for every slice attempted so far, including any partially-populated failing slice.
+    advise_coalesced_dont_need(file, &specs[..attempted]);
+    read_all?;
+    Ok(out)
+}
+
 /// Positional read-only `ObjectStore` adapter over an opened cached NVMe ciphertext file.
 pub(super) struct DiskRangeBackend {
     cache: Arc<CiphertextCache>,
@@ -1480,42 +1544,13 @@ impl DiskRangeBackend {
                 if file_len != expected_bytes {
                     return Err(DiskRangeError::Truncated);
                 }
-                let mut out = Vec::with_capacity(specs.len());
-                for &(start, len) in &specs {
-                    if len == 0 {
-                        out.push(Bytes::new());
-                        continue;
-                    }
-                    let mut buf = vec![0u8; len];
-                    #[cfg(unix)]
-                    let read_res =
-                        std::os::unix::fs::FileExt::read_exact_at(&*file, &mut buf, start);
+                read_range_specs(
+                    &file,
                     #[cfg(not(unix))]
-                    let read_res = {
-                        use std::io::{Read, Seek, SeekFrom};
-                        let _guard = seek_lock
-                            .lock()
-                            .map_err(|_| DiskRangeError::Io(std::io::ErrorKind::Other))?;
-                        let mut reader = &*file;
-                        reader
-                            .seek(SeekFrom::Start(start))
-                            .and_then(|_| reader.read_exact(&mut buf))
-                    };
-                    match read_res {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            return Err(DiskRangeError::Truncated);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            return Err(DiskRangeError::Missing);
-                        }
-                        Err(err) => return Err(DiskRangeError::Io(err.kind())),
-                    }
-                    bytes_read.fetch_add(len as u64, Ordering::Relaxed);
-                    out.push(Bytes::from(buf));
-                }
-                advise_coalesced_dont_need(&file, &specs);
-                Ok(out)
+                    &seek_lock,
+                    &specs,
+                    &bytes_read,
+                )
             })();
             DiskRangeReadOutput {
                 result,

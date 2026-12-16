@@ -16,6 +16,7 @@ use bytes::Bytes;
 use s3v_index::{Encoding, centroid_blocks::Cluster};
 use s3v_proto::{IndexId, IndexSchema, ManifestRef, Metric, ObjectRef, VersionedDocument};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
@@ -223,9 +224,9 @@ pub struct TextArchiveData {
     pub files: Vec<TextFileData>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct CanonicalPageIdentity<'a> {
-    pub object: &'a ObjectRef,
+    pub object: Cow<'a, ObjectRef>,
     pub watermark: u64,
     pub first: &'a str,
     pub last: &'a str,
@@ -558,6 +559,10 @@ pub trait ProtectedCheckpointView: Send + Sync {
         0
     }
     fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_>;
+    fn page_key_bounds(&self, ordinal: usize) -> (&str, &str) {
+        let identity = self.page_identity(ordinal);
+        (identity.first, identity.last)
+    }
     /// This view's rankable clusters, with center coordinates present.
     fn clusters(&self) -> Option<&[Cluster]>;
     /// Validated posting references and filter summaries. External coordinates
@@ -586,6 +591,16 @@ pub trait ProtectedCheckpointView: Send + Sync {
 
     fn hierarchical_l0_centers_f32(&self) -> Option<&s3v_index::FlatCentersF32> {
         None
+    }
+    fn has_hierarchical_l0_centers(&self) -> bool {
+        self.hierarchical_l0_centers_f32().is_some() || self.hierarchical_l0_centers().is_some()
+    }
+    fn hierarchical_l0_centers_len(&self) -> usize {
+        if let Some(flat) = self.hierarchical_l0_centers_f32() {
+            flat.len()
+        } else {
+            self.hierarchical_l0_centers().map_or(0, <[Vec<f64>]>::len)
+        }
     }
     fn hierarchical_l0_count(&self) -> usize {
         0
@@ -620,7 +635,7 @@ pub trait ProtectedCheckpointView: Send + Sync {
             MAX_CENTROID_BYTES, MAX_PACKED_CENTROID_BYTES, MAX_SCALED_FLAT_BYTES,
             MAX_TREE_CANONICAL_BYTES,
         };
-        if self.hierarchical_l0_centers().is_some() {
+        if self.has_hierarchical_l0_centers() {
             MAX_TREE_CANONICAL_BYTES
         } else if self.scaled_flat() {
             MAX_SCALED_FLAT_BYTES

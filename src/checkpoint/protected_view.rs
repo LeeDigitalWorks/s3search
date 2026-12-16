@@ -5,11 +5,12 @@
 //! constructs an owned view, after the existing complete manifest validation.
 
 use super::{
-    Checkpoint, PageSelection, RecordSelection, candidate_bundles, corrupt, is_candidate_bundle,
-    load_checkpoint_keys, load_checkpoint_page, load_checkpoint_records,
+    Checkpoint, PageSelection, RecordPageSpec, RecordSelection, candidate_bundles, corrupt,
+    is_candidate_bundle, load_checkpoint_keys, load_checkpoint_page, load_checkpoint_records,
     load_checkpoint_with_optional_text, read_centroid_page, read_centroid_page_with_budget,
     read_manifest, read_record_pages, read_record_pages_with_workspace, read_rerank_page,
     read_rerank_page_selected_with_workspace, read_rerank_page_with_workspace,
+    read_single_record_page_with_workspace,
 };
 use crate::{
     model::{IndexId, IndexSchema, ManifestRef, ObjectRef, VersionedDocument},
@@ -28,7 +29,8 @@ use s3v_query::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
 };
@@ -37,9 +39,267 @@ use std::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RootCheckpointFactory;
 
+struct CompactRecordPageEntry {
+    sha256: [u8; 32],
+    object_bytes: u64,
+    plaintext_bytes: u64,
+    watermark: u64,
+    first_off: u32,
+    last_off: u32,
+    key_ordinal_or_off: u32,
+    prefix_idx: u16,
+    first_len: u16,
+    last_len: u16,
+    fallback_key_len: u16,
+}
+
+struct CompactRecordPages {
+    prefixes: Vec<String>,
+    entries: Vec<CompactRecordPageEntry>,
+    key_arena: Vec<u8>,
+    all_filter_bits: Option<Vec<PageFilter>>,
+    sparse_filter_bits: Option<Vec<Option<PageFilter>>>,
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+        out[idx] = (hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?;
+    }
+    Some(out)
+}
+
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn push_key_arena(arena: &mut Vec<u8>, value: &str) -> Option<(u32, u16)> {
+    let off = u32::try_from(arena.len()).ok()?;
+    let len = u16::try_from(value.len()).ok()?;
+    arena.extend_from_slice(value.as_bytes());
+    Some((off, len))
+}
+
+fn intern_record_dir_prefix<'a>(
+    prefixes: &mut Vec<String>,
+    prefix_map: &mut HashMap<&'a str, u16>,
+    key: &'a str,
+) -> Option<(u16, u32)> {
+    let (dir, ordinal_str) = key.rsplit_once('/')?;
+    if !dir.ends_with("/records") && !dir.ends_with("/packed-records") {
+        return None;
+    }
+    if ordinal_str.is_empty()
+        || (ordinal_str.len() > 1 && ordinal_str.starts_with('0'))
+        || !ordinal_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let ordinal = ordinal_str.parse::<u32>().ok()?;
+    if let Some(&idx) = prefix_map.get(dir) {
+        return Some((idx, ordinal));
+    }
+    let next_idx = u16::try_from(prefixes.len())
+        .ok()
+        .filter(|&idx| idx != u16::MAX)?;
+    prefixes.push(dir.to_owned());
+    prefix_map.insert(dir, next_idx);
+    Some((next_idx, ordinal))
+}
+
+impl CompactRecordPages {
+    fn try_from_checkpoint(checkpoint: &Checkpoint) -> Option<Self> {
+        if checkpoint.records_pages.is_empty() {
+            return None;
+        }
+        let ranges = checkpoint.record_page_ranges.as_ref()?;
+        let watermarks = checkpoint.page_watermarks.as_ref()?;
+        if ranges.len() != checkpoint.records_pages.len()
+            || watermarks.len() != checkpoint.records_pages.len()
+        {
+            return None;
+        }
+        // Unhydrated tree manifests with centroid_directory may later re-run checkpoint validation.
+        if checkpoint.centroid_directory.is_some() && checkpoint.centroids.is_none() {
+            return None;
+        }
+
+        let count = checkpoint.records_pages.len();
+        let mut prefixes = Vec::new();
+        let mut prefix_map = HashMap::new();
+        let mut entries = Vec::with_capacity(count);
+        let mut key_arena = Vec::with_capacity(count.saturating_mul(32));
+        let all_have_filters = ranges.iter().all(|range| range.filter_bits().is_some());
+        let mut all_filter_bits = all_have_filters.then(|| Vec::with_capacity(count));
+        let mut sparse_filter_bits = (!all_have_filters).then(|| Vec::with_capacity(count));
+
+        for ((object, range), &watermark) in
+            checkpoint.records_pages.iter().zip(ranges).zip(watermarks)
+        {
+            let sha256 = decode_hex_32(&object.sha256)?;
+            let (first_off, first_len) = push_key_arena(&mut key_arena, range.first())?;
+            let (last_off, last_len) = push_key_arena(&mut key_arena, range.last())?;
+            let (prefix_idx, key_ordinal_or_off, fallback_key_len) = if let Some((idx, ord)) =
+                intern_record_dir_prefix(&mut prefixes, &mut prefix_map, &object.key)
+            {
+                (idx, ord, 0)
+            } else {
+                let (off, len) = push_key_arena(&mut key_arena, &object.key)?;
+                (u16::MAX, off, len)
+            };
+            entries.push(CompactRecordPageEntry {
+                sha256,
+                object_bytes: object.bytes,
+                plaintext_bytes: range.plaintext_bytes(),
+                watermark,
+                first_off,
+                last_off,
+                key_ordinal_or_off,
+                prefix_idx,
+                first_len,
+                last_len,
+                fallback_key_len,
+            });
+            if let Some(filters) = &mut all_filter_bits {
+                filters.push(range.filter_bits().cloned()?);
+            } else if let Some(filters) = &mut sparse_filter_bits {
+                filters.push(range.filter_bits().cloned());
+            }
+        }
+
+        prefixes.shrink_to_fit();
+        entries.shrink_to_fit();
+        key_arena.shrink_to_fit();
+        if let Some(filters) = &mut all_filter_bits {
+            filters.shrink_to_fit();
+        }
+        if let Some(filters) = &mut sparse_filter_bits {
+            filters.shrink_to_fit();
+        }
+
+        Some(Self {
+            prefixes,
+            entries,
+            key_arena,
+            all_filter_bits,
+            sparse_filter_bits,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn arena_str(&self, off: u32, len: u16) -> &str {
+        let start = off as usize;
+        let end = start + usize::from(len);
+        std::str::from_utf8(&self.key_arena[start..end]).expect("validated UTF-8 key arena slice")
+    }
+
+    fn filter_bits(&self, ordinal: usize) -> Option<&PageFilter> {
+        if let Some(filters) = &self.all_filter_bits {
+            filters.get(ordinal)
+        } else {
+            self.sparse_filter_bits
+                .as_ref()
+                .and_then(|filters| filters.get(ordinal))
+                .and_then(Option::as_ref)
+        }
+    }
+
+    fn may_match(&self, ordinal: usize, filter: &Filter) -> bool {
+        self.filter_bits(ordinal)
+            .is_none_or(|bits| bits.may_match(filter))
+    }
+
+    fn key_bounds(&self, ordinal: usize) -> (&str, &str) {
+        let entry = &self.entries[ordinal];
+        (
+            self.arena_str(entry.first_off, entry.first_len),
+            self.arena_str(entry.last_off, entry.last_len),
+        )
+    }
+
+    fn object_ref(&self, ordinal: usize) -> ObjectRef {
+        let entry = &self.entries[ordinal];
+        let key = if entry.prefix_idx != u16::MAX {
+            format!(
+                "{}/{}",
+                self.prefixes[usize::from(entry.prefix_idx)],
+                entry.key_ordinal_or_off
+            )
+        } else {
+            self.arena_str(entry.key_ordinal_or_off, entry.fallback_key_len)
+                .to_owned()
+        };
+        ObjectRef {
+            key,
+            sha256: encode_hex_32(&entry.sha256),
+            bytes: entry.object_bytes,
+        }
+    }
+
+    fn identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
+        let entry = &self.entries[ordinal];
+        CanonicalPageIdentity {
+            object: Cow::Owned(self.object_ref(ordinal)),
+            watermark: entry.watermark,
+            first: self.arena_str(entry.first_off, entry.first_len),
+            last: self.arena_str(entry.last_off, entry.last_len),
+            bytes: entry.plaintext_bytes,
+            summary: self.filter_bits(ordinal).map(PageFilter::summary_words),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let prefixes_bytes = self.prefixes.iter().fold(
+            self.prefixes.capacity().saturating_mul(size_of::<String>()),
+            |acc, prefix| acc.saturating_add(prefix.capacity()),
+        );
+        let entries_bytes = self
+            .entries
+            .capacity()
+            .saturating_mul(size_of::<CompactRecordPageEntry>());
+        let arena_bytes = self.key_arena.capacity();
+        let filter_bytes = self
+            .all_filter_bits
+            .as_ref()
+            .map_or(0, |bits| {
+                bits.capacity().saturating_mul(size_of::<PageFilter>())
+            })
+            .saturating_add(self.sparse_filter_bits.as_ref().map_or(0, |bits| {
+                bits.capacity()
+                    .saturating_mul(size_of::<Option<PageFilter>>())
+            }));
+        size_of::<Self>()
+            .saturating_add(prefixes_bytes)
+            .saturating_add(entries_bytes)
+            .saturating_add(arena_bytes)
+            .saturating_add(filter_bytes)
+    }
+}
+
 struct RootCheckpointView {
     checkpoint: Checkpoint,
-    l0_centers_f32: std::sync::OnceLock<Option<s3v_index::FlatCentersF32>>,
+    compact_records: Option<Arc<CompactRecordPages>>,
+    l0_centers_f32: Option<s3v_index::FlatCentersF32>,
     aggregate_page_filter: Option<PageFilter>,
     packed_totals: Option<(usize, u64, u64)>,
     resident_bytes: usize,
@@ -218,16 +478,10 @@ fn checkpoint_resident_bytes(checkpoint: &Checkpoint) -> usize {
         )
     });
     let l0_centers_cache = checkpoint.l0_centers_cache.as_ref().map_or(0, |cache| {
-        let f64_bytes = cache.iter().fold(
+        cache.iter().fold(
             cache.capacity().saturating_mul(size_of::<Vec<f64>>()),
             |acc, center| acc.saturating_add(center.capacity().saturating_mul(size_of::<f64>())),
-        );
-        let lazy_f32_bytes = checkpoint.hierarchical_ivf.as_ref().map_or(0, |dir| {
-            dir.l0_count
-                .saturating_mul(checkpoint.schema.dimension)
-                .saturating_mul(size_of::<f32>())
-        });
-        f64_bytes.saturating_add(lazy_f32_bytes)
+        )
     });
 
     base.saturating_add(records_pages)
@@ -280,11 +534,50 @@ fn compute_packed_summaries(
 
 impl RootCheckpointView {
     fn new(checkpoint: Checkpoint) -> Self {
-        let (aggregate_page_filter, packed_totals) = compute_packed_summaries(&checkpoint);
-        let resident_bytes = checkpoint_resident_bytes(&checkpoint);
+        Self::from_parts(checkpoint, None, None, None)
+    }
+
+    fn from_parts(
+        mut checkpoint: Checkpoint,
+        existing_compact: Option<Arc<CompactRecordPages>>,
+        existing_agg: Option<PageFilter>,
+        existing_totals: Option<(usize, u64, u64)>,
+    ) -> Self {
+        let (aggregate_page_filter, packed_totals, compact_records) =
+            if let Some(compact) = existing_compact {
+                (existing_agg, existing_totals, Some(compact))
+            } else {
+                let (agg, totals) = compute_packed_summaries(&checkpoint);
+                let compact = CompactRecordPages::try_from_checkpoint(&checkpoint).map(Arc::new);
+                if compact.is_some() {
+                    checkpoint.records_pages = Vec::new();
+                    checkpoint.record_page_ranges = None;
+                    checkpoint.page_watermarks = None;
+                }
+                (agg, totals, compact)
+            };
+        let l0_centers_f32 = checkpoint
+            .l0_centers_cache
+            .as_deref()
+            .and_then(s3v_index::FlatCentersF32::from_f64_rows);
+        if l0_centers_f32.is_some() {
+            checkpoint.l0_centers_cache = None;
+        }
+        let resident_bytes = checkpoint_resident_bytes(&checkpoint)
+            .saturating_add(
+                compact_records
+                    .as_ref()
+                    .map_or(0, |compact| compact.heap_bytes()),
+            )
+            .saturating_add(
+                l0_centers_f32
+                    .as_ref()
+                    .map_or(0, s3v_index::FlatCentersF32::heap_bytes),
+            );
         Self {
             checkpoint,
-            l0_centers_f32: std::sync::OnceLock::new(),
+            compact_records,
+            l0_centers_f32,
             aggregate_page_filter,
             packed_totals,
             resident_bytes,
@@ -296,7 +589,7 @@ impl RootCheckpointView {
             return true;
         }
         if self.checkpoint.hierarchical_ivf.is_some() {
-            return self.checkpoint.l0_centers_cache.is_none();
+            return self.l0_centers_f32.is_none() && self.checkpoint.l0_centers_cache.is_none();
         }
         self.checkpoint.scaled_flat.is_some()
             && self
@@ -517,10 +810,15 @@ macro_rules! impl_protected_view {
             }
 
             fn page_count(&self) -> usize {
-                self.checkpoint.records_pages.len()
+                self.compact_records
+                    .as_ref()
+                    .map_or(self.checkpoint.records_pages.len(), |compact| compact.len())
             }
 
             fn page_may_match(&self, ordinal: usize, filter: &Filter) -> bool {
+                if let Some(compact) = &self.compact_records {
+                    return compact.may_match(ordinal, filter);
+                }
                 self.checkpoint
                     .record_page_ranges
                     .as_ref()
@@ -537,6 +835,9 @@ macro_rules! impl_protected_view {
             }
 
             fn page_filter_bits(&self, ordinal: usize) -> Option<&PageFilter> {
+                if let Some(compact) = &self.compact_records {
+                    return compact.filter_bits(ordinal);
+                }
                 self.checkpoint
                     .record_page_ranges
                     .as_ref()
@@ -549,6 +850,9 @@ macro_rules! impl_protected_view {
             }
 
             fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
+                if let Some(compact) = &self.compact_records {
+                    return compact.identity(ordinal);
+                }
                 let range = &self
                     .checkpoint
                     .record_page_ranges
@@ -560,13 +864,25 @@ macro_rules! impl_protected_view {
                     .as_ref()
                     .expect("packed watermarks")[ordinal];
                 CanonicalPageIdentity {
-                    object: &self.checkpoint.records_pages[ordinal],
+                    object: Cow::Borrowed(&self.checkpoint.records_pages[ordinal]),
                     watermark,
                     first: range.first(),
                     last: range.last(),
                     bytes: range.plaintext_bytes(),
                     summary: range.filter_summary(),
                 }
+            }
+
+            fn page_key_bounds(&self, ordinal: usize) -> (&str, &str) {
+                if let Some(compact) = &self.compact_records {
+                    return compact.key_bounds(ordinal);
+                }
+                let range = &self
+                    .checkpoint
+                    .record_page_ranges
+                    .as_ref()
+                    .expect("packed ranges")[ordinal];
+                (range.first(), range.last())
             }
 
             fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
@@ -613,18 +929,29 @@ macro_rules! impl_protected_view {
                     .load_scaled_centers(&store)
                     .await
                     .map_err(QueryError::backend)?;
-                Ok(Some(Arc::new(RootCheckpointView::new(checkpoint))))
+                let preserve_compact = self.compact_records.clone();
+                Ok(Some(Arc::new(RootCheckpointView::from_parts(
+                    checkpoint,
+                    preserve_compact,
+                    self.aggregate_page_filter.clone(),
+                    self.packed_totals,
+                ))))
             }
 
             fn external_centroid_bytes(&self) -> usize {
                 if self.checkpoint.hierarchical_ivf.is_some() {
-                    return self
+                    let f32_bytes = self
+                        .l0_centers_f32
+                        .as_ref()
+                        .map_or(0, s3v_index::FlatCentersF32::heap_bytes);
+                    let f64_bytes: usize = self
                         .checkpoint
                         .l0_centers_cache
                         .iter()
                         .flatten()
                         .map(|center| center.capacity() * size_of::<f64>())
                         .sum();
+                    return f32_bytes.saturating_add(f64_bytes);
                 }
                 if self.checkpoint.scaled_flat.is_none() {
                     return 0;
@@ -646,10 +973,7 @@ macro_rules! impl_protected_view {
             }
 
             fn hierarchical_l0_centers_f32(&self) -> Option<&s3v_index::FlatCentersF32> {
-                let rows = self.checkpoint.l0_centers_cache.as_deref()?;
-                self.l0_centers_f32
-                    .get_or_init(|| s3v_index::FlatCentersF32::from_f64_rows(rows))
-                    .as_ref()
+                self.l0_centers_f32.as_ref()
             }
 
             fn hierarchical_l0_count(&self) -> usize {
@@ -735,6 +1059,36 @@ macro_rules! impl_protected_view {
             ) -> QueryResult<Records> {
                 let store = QueryStore::new(store);
                 let checkpoint = &self.checkpoint;
+                if let Some(compact) = &self.compact_records {
+                    if ordinal >= compact.len() {
+                        return Err(QueryError::backend(corrupt(
+                            "record page ordinal out of bounds",
+                        )));
+                    }
+                    let identity = compact.identity(ordinal);
+                    let (records, _, _) = read_single_record_page_with_workspace(
+                        &store,
+                        RecordPageSpec {
+                            id: &checkpoint.index,
+                            schema: &checkpoint.schema,
+                            reference: identity.object.as_ref(),
+                            range: Some((
+                                identity.first,
+                                identity.last,
+                                identity.bytes,
+                                compact.filter_bits(ordinal),
+                            )),
+                            watermark: identity.watermark,
+                            max_canonical_bytes: checkpoint.record_limits().1,
+                        },
+                        None,
+                        #[cfg(test)]
+                        false,
+                    )
+                    .await
+                    .map_err(QueryError::backend)?;
+                    return Ok(records);
+                }
                 let (records, _) = read_record_pages(
                     &store,
                     &checkpoint.index,
@@ -755,25 +1109,66 @@ macro_rules! impl_protected_view {
                 keys: &BTreeSet<&str>,
             ) -> QueryResult<Records> {
                 let checkpoint = &self.checkpoint;
-                let Some(reference) = checkpoint.records_pages.get(ordinal) else {
-                    return Err(QueryError::backend(corrupt(
-                        "record page ordinal out of bounds",
-                    )));
-                };
+                let (owned_reference, borrowed_reference, first_last_bytes, watermark) =
+                    if let Some(compact) = &self.compact_records {
+                        if ordinal >= compact.len() {
+                            return Err(QueryError::backend(corrupt(
+                                "record page ordinal out of bounds",
+                            )));
+                        }
+                        let identity = compact.identity(ordinal);
+                        let first_last_bytes = Some((
+                            identity.first.to_owned(),
+                            identity.last.to_owned(),
+                            identity.bytes,
+                        ));
+                        let watermark = identity.watermark;
+                        (
+                            Some(identity.object.into_owned()),
+                            None,
+                            first_last_bytes,
+                            watermark,
+                        )
+                    } else {
+                        let Some(reference) = checkpoint.records_pages.get(ordinal) else {
+                            return Err(QueryError::backend(corrupt(
+                                "record page ordinal out of bounds",
+                            )));
+                        };
+                        let range = checkpoint
+                            .record_page_ranges
+                            .as_ref()
+                            .map(|ranges| &ranges[ordinal])
+                            .map(|r| {
+                                (
+                                    r.first().to_owned(),
+                                    r.last().to_owned(),
+                                    r.plaintext_bytes(),
+                                )
+                            });
+                        let watermark = checkpoint
+                            .page_watermarks
+                            .as_ref()
+                            .map_or(checkpoint.indexed_through, |watermarks| watermarks[ordinal]);
+                        (None, Some(reference), range, watermark)
+                    };
+                let reference = owned_reference
+                    .as_ref()
+                    .or(borrowed_reference)
+                    .expect("record page reference");
                 if !super::is_packed_page(reference) {
                     let mut records = self.read_page(store, ordinal).await?;
                     records.retain(|key, _| keys.contains(key.as_str()));
                     return Ok(records);
                 }
                 let query_store = QueryStore::new(store);
-                let range = checkpoint
-                    .record_page_ranges
-                    .as_ref()
-                    .map(|ranges| &ranges[ordinal]);
                 let payload = crate::storage::BlobStore::get(&query_store, reference)
                     .await
                     .map_err(QueryError::backend)?;
-                if range.is_some_and(|range| range.plaintext_bytes() != payload.len() as u64) {
+                if first_last_bytes
+                    .as_ref()
+                    .is_some_and(|(_, _, bytes)| *bytes != payload.len() as u64)
+                {
                     return Err(QueryError::backend(corrupt(
                         "record page length disagrees with manifest",
                     )));
@@ -781,10 +1176,6 @@ macro_rules! impl_protected_view {
                 if payload.len() as u64 > checkpoint.record_limits().1 {
                     return Err(QueryError::backend(corrupt("canonical byte limit")));
                 }
-                let watermark = checkpoint
-                    .page_watermarks
-                    .as_ref()
-                    .map_or(checkpoint.indexed_through, |watermarks| watermarks[ordinal]);
                 let selected = super::packed_vectors::decode_packed_selected_keys(
                     &payload,
                     &checkpoint.index,
@@ -799,9 +1190,9 @@ macro_rules! impl_protected_view {
                 for record in selected {
                     super::validate_record(&checkpoint.schema, watermark, &record)
                         .map_err(|_| QueryError::backend(corrupt("invalid canonical record")))?;
-                    if range.is_some_and(|range| {
-                        record.document.key.as_str() < range.first()
-                            || record.document.key.as_str() > range.last()
+                    if first_last_bytes.as_ref().is_some_and(|(first, last, _)| {
+                        record.document.key.as_str() < first.as_str()
+                            || record.document.key.as_str() > last.as_str()
                     }) {
                         return Err(QueryError::backend(corrupt(
                             "record page range disagrees with contents",
@@ -901,19 +1292,49 @@ macro_rules! impl_protected_view {
             ) -> QueryResult<CompactPageRecords> {
                 let store = QueryStore::new(store);
                 let checkpoint = &self.checkpoint;
-                let (records, _, reservation) = read_record_pages_with_workspace(
-                    &store,
-                    &checkpoint.index,
-                    &checkpoint.schema,
-                    checkpoint.indexed_through,
-                    checkpoint,
-                    RecordSelection::Ordinal(ordinal),
-                    Some(workspace),
-                    #[cfg(test)]
-                    false,
-                )
-                .await
-                .map_err(QueryError::backend)?;
+                let (records, _, reservation) = if let Some(compact) = &self.compact_records {
+                    if ordinal >= compact.len() {
+                        return Err(QueryError::backend(corrupt(
+                            "record page ordinal out of bounds",
+                        )));
+                    }
+                    let identity = compact.identity(ordinal);
+                    read_single_record_page_with_workspace(
+                        &store,
+                        RecordPageSpec {
+                            id: &checkpoint.index,
+                            schema: &checkpoint.schema,
+                            reference: identity.object.as_ref(),
+                            range: Some((
+                                identity.first,
+                                identity.last,
+                                identity.bytes,
+                                compact.filter_bits(ordinal),
+                            )),
+                            watermark: identity.watermark,
+                            max_canonical_bytes: checkpoint.record_limits().1,
+                        },
+                        Some(workspace),
+                        #[cfg(test)]
+                        false,
+                    )
+                    .await
+                    .map_err(QueryError::backend)?
+                } else {
+                    read_record_pages_with_workspace(
+                        &store,
+                        &checkpoint.index,
+                        &checkpoint.schema,
+                        checkpoint.indexed_through,
+                        checkpoint,
+                        RecordSelection::Ordinal(ordinal),
+                        Some(workspace),
+                        #[cfg(test)]
+                        false,
+                    )
+                    .await
+                    .map_err(QueryError::backend)?
+                };
                 let reservation =
                     reservation.expect("compact ordinal reads own one canonical page reservation");
                 Ok(CompactPageRecords::new(records, reservation))
@@ -1728,7 +2149,8 @@ mod tests {
                 .unwrap();
             assert_eq!(checkpoint.records_pages.len(), 1);
             checkpoint.records_pages[0] = replacement;
-            let mut view = RootCheckpointView::new(checkpoint);
+            let mut raw_checkpoint = checkpoint.clone();
+            let view = RootCheckpointView::new(checkpoint);
             let tiny = crate::query::snapshot::compact_workspace_budget(
                 1,
                 Arc::new(crate::metrics::Metrics::default()),
@@ -1767,7 +2189,7 @@ mod tests {
                     &id,
                     &schema,
                     2,
-                    &view.checkpoint,
+                    &raw_checkpoint,
                     RecordSelection::Ordinal(0),
                     Some(&workspace),
                     true,
@@ -1797,16 +2219,16 @@ mod tests {
                 let mut invalid_legacy = legacy.clone();
                 invalid_legacy[sequence_start] = b'3';
                 assert_eq!(legacy.len(), invalid_legacy.len());
-                view.checkpoint.records_pages[0] =
+                raw_checkpoint.records_pages[0] =
                     blobs.put(&legacy_key, invalid_legacy.into()).await.unwrap();
-                view.checkpoint.record_page_ranges.as_mut().unwrap()[0]
+                raw_checkpoint.record_page_ranges.as_mut().unwrap()[0]
                     .set_plaintext_bytes(legacy.len() as u64);
                 let result = read_record_pages_with_workspace(
                     &blobs,
                     &id,
                     &schema,
                     2,
-                    &view.checkpoint,
+                    &raw_checkpoint,
                     RecordSelection::Ordinal(0),
                     Some(&workspace),
                     true,
@@ -2647,6 +3069,524 @@ mod tests {
         assert!(legacy_view.packed_totals().is_none());
         assert!(legacy_view.page_filter_bits(0).is_none());
         assert!(legacy_view.resident_bytes_estimate() > size_of::<Checkpoint>() + 1024);
+    }
+
+    #[tokio::test]
+    async fn compact_record_pages_preserves_multi_prefix_and_fallback_behavior_with_lower_memory() {
+        let blobs = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let id = IndexId {
+            tenant: "synthetic".into(),
+            index: "compact-view".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let p0_records: Records = BTreeMap::from([
+            (
+                "doc-00".to_owned(),
+                VersionedDocument {
+                    sequence: 1,
+                    document: Document {
+                        key: "doc-00".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: BTreeMap::from([("shard".into(), serde_json::json!(0))]),
+                        text: None,
+                    },
+                },
+            ),
+            (
+                "doc-01".to_owned(),
+                VersionedDocument {
+                    sequence: 2,
+                    document: Document {
+                        key: "doc-01".into(),
+                        vector: vec![0.0, 1.0],
+                        metadata: BTreeMap::from([("shard".into(), serde_json::json!(1))]),
+                        text: None,
+                    },
+                },
+            ),
+        ]);
+        let p1_records: Records = BTreeMap::from([(
+            "doc-02".to_owned(),
+            VersionedDocument {
+                sequence: 3,
+                document: Document {
+                    key: "doc-02".into(),
+                    vector: vec![1.0, 1.0],
+                    metadata: BTreeMap::from([("shard".into(), serde_json::json!(2))]),
+                    text: None,
+                },
+            },
+        )]);
+        let mut pf0 = PageFilter::from_records(p0_records.values());
+        let pf1 = PageFilter::from_records(p1_records.values());
+        let (encoded0, range0) = s3v_format::checkpoint::encode_packed_pages_with_limit(
+            &id,
+            &schema,
+            2,
+            p0_records.values(),
+            crate::model::MAX_BATCH_BYTES,
+        )
+        .unwrap()
+        .remove(0);
+        let (encoded1, range1) = s3v_format::checkpoint::encode_packed_pages_with_limit(
+            &id,
+            &schema,
+            3,
+            p1_records.values(),
+            crate::model::MAX_BATCH_BYTES,
+        )
+        .unwrap()
+        .remove(0);
+        let ref0 = blobs
+            .put(
+                "v1/tenants/synthetic/indexes/compact-view/checkpoints/c1/packed-records/0",
+                encoded0,
+            )
+            .await
+            .unwrap();
+        let ref1 = blobs
+            .put(
+                "v1/tenants/synthetic/indexes/compact-view/checkpoints/c2/packed-records/1",
+                encoded1,
+            )
+            .await
+            .unwrap();
+        pf0.union_assign(&pf1);
+        let expected_agg = pf0;
+        let large_page_count = 4096usize;
+        let mut big_pages = Vec::with_capacity(large_page_count);
+        let mut big_ranges = Vec::with_capacity(large_page_count);
+        let mut big_watermarks = Vec::with_capacity(large_page_count);
+        for ord in 0..large_page_count {
+            let src_ref = if ord % 2 == 0 { &ref0 } else { &ref1 };
+            let prefix = if ord % 2 == 0 {
+                "v1/tenants/synthetic/indexes/compact-view/checkpoints/c1/packed-records"
+            } else {
+                "v1/tenants/synthetic/indexes/compact-view/checkpoints/c2/packed-records"
+            };
+            let mut key = format!("{prefix}/{ord}");
+            key.reserve(32);
+            let mut sha = src_ref.sha256.clone();
+            sha.reserve(16);
+            big_pages.push(ObjectRef {
+                key,
+                sha256: sha,
+                bytes: src_ref.bytes,
+            });
+            let src_range = if ord % 2 == 0 { &range0 } else { &range1 };
+            big_ranges.push(src_range.clone());
+            big_watermarks.push(if ord % 2 == 0 { 2 } else { 3 });
+        }
+        let raw_checkpoint = Checkpoint {
+            format_version: crate::checkpoint::PACKED_MANIFEST_VERSION,
+            index: id.clone(),
+            schema: schema.clone(),
+            indexed_through: 3,
+            records_pages: big_pages,
+            record_page_ranges: Some(big_ranges),
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: Some(big_watermarks),
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let uncompacted_bytes = checkpoint_resident_bytes(&raw_checkpoint);
+        let expected_identity0 = (
+            raw_checkpoint.records_pages[0].clone(),
+            raw_checkpoint.page_watermarks.as_ref().unwrap()[0],
+            raw_checkpoint.record_page_ranges.as_ref().unwrap()[0]
+                .first()
+                .to_owned(),
+            raw_checkpoint.record_page_ranges.as_ref().unwrap()[0]
+                .last()
+                .to_owned(),
+            raw_checkpoint.record_page_ranges.as_ref().unwrap()[0].plaintext_bytes(),
+        );
+        let expected_identity1 = (
+            raw_checkpoint.records_pages[1].clone(),
+            raw_checkpoint.page_watermarks.as_ref().unwrap()[1],
+            raw_checkpoint.record_page_ranges.as_ref().unwrap()[1]
+                .first()
+                .to_owned(),
+            raw_checkpoint.record_page_ranges.as_ref().unwrap()[1]
+                .last()
+                .to_owned(),
+            raw_checkpoint.record_page_ranges.as_ref().unwrap()[1].plaintext_bytes(),
+        );
+        let compact_view = RootCheckpointView::new(raw_checkpoint);
+        assert!(compact_view.compact_records.is_some());
+        assert_eq!(compact_view.page_count(), large_page_count);
+        assert_eq!(compact_view.aggregate_page_filter(), Some(&expected_agg));
+        assert!(
+            compact_view.resident_bytes_estimate() * 2 <= uncompacted_bytes,
+            "compacted view ({}) must save >=50% vs uncompacted ({uncompacted_bytes})",
+            compact_view.resident_bytes_estimate()
+        );
+        for (ord, expected) in [(0usize, expected_identity0), (1usize, expected_identity1)] {
+            let id_view = compact_view.page_identity(ord);
+            assert_eq!(id_view.object.as_ref(), &expected.0);
+            assert_eq!(id_view.watermark, expected.1);
+            assert_eq!(id_view.first, expected.2);
+            assert_eq!(id_view.last, expected.3);
+            assert_eq!(id_view.bytes, expected.4);
+            assert_eq!(
+                id_view.summary,
+                compact_view
+                    .page_filter_bits(ord)
+                    .map(PageFilter::summary_words)
+            );
+        }
+
+        // Round-trip read_page and read_page_keys on a 2-page compacted view with standard keys.
+        let two_page_ckpt = Checkpoint {
+            format_version: crate::checkpoint::PACKED_MANIFEST_VERSION,
+            index: id.clone(),
+            schema: schema.clone(),
+            indexed_through: 3,
+            records_pages: vec![ref0.clone(), ref1.clone()],
+            record_page_ranges: Some(vec![range0.clone(), range1.clone()]),
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: Some(vec![2, 3]),
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let two_view = RootCheckpointView::new(two_page_ckpt);
+        let qstore = crate::storage::query::RootQueryStore::new(&blobs);
+        assert_eq!(two_view.read_page(&qstore, 0).await.unwrap(), p0_records);
+        assert_eq!(two_view.read_page(&qstore, 1).await.unwrap(), p1_records);
+        let subset = BTreeSet::from(["doc-01"]);
+        let key_hits = two_view.read_page_keys(&qstore, 0, &subset).await.unwrap();
+        assert_eq!(key_hits.len(), 1);
+        assert!(key_hits.contains_key("doc-01"));
+
+        // Verify compacted view also round-trips canonical JSON `/records/` pages cleanly.
+        let (canon_bytes, canon_range) =
+            s3v_format::checkpoint::encode_canonical_pages(&id, &schema, 3, &p1_records, &[])
+                .unwrap()
+                .remove(0);
+        let canon_ref = blobs
+            .put(
+                "v1/tenants/synthetic/indexes/compact-view/checkpoints/c3/records/0",
+                canon_bytes,
+            )
+            .await
+            .unwrap();
+        let canon_view = RootCheckpointView::new(Checkpoint {
+            format_version: crate::model::FORMAT_VERSION,
+            index: id.clone(),
+            schema: schema.clone(),
+            indexed_through: 3,
+            records_pages: vec![canon_ref],
+            record_page_ranges: Some(vec![canon_range]),
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: Some(vec![3]),
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        });
+        assert!(canon_view.compact_records.is_some());
+        assert_eq!(canon_view.read_page(&qstore, 0).await.unwrap(), p1_records);
+
+        // Eager FlatCentersF32 conversion drops f64 l0_centers_cache without losing L0 readiness.
+        let l0_rows = vec![vec![0.0_f64; 16], vec![1.0_f64; 16]];
+        let hier_ckpt = Checkpoint {
+            format_version: crate::checkpoint::TREE_MANIFEST_VERSION,
+            index: id.clone(),
+            schema: IndexSchema {
+                version: 1,
+                dimension: 16,
+                metric: Metric::Euclidean,
+            },
+            indexed_through: 3,
+            records_pages: vec![ref0.clone(), ref1.clone()],
+            record_page_ranges: Some(vec![range0.clone(), range1.clone()]),
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: Some(vec![2, 3]),
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: Some(
+                crate::checkpoint::hierarchical_ivf::HierarchicalIvfDirectory {
+                    recipe: crate::checkpoint::hierarchical_ivf::RECIPE_COMPACT_INT8,
+                    training: s3v_index::HierarchicalTrainingOptions::default(),
+                    compact_encoding: Some(s3v_index::Encoding::Int8),
+                    local_rerank: true,
+                    columnar_rerank: None,
+                    center_f32: false,
+                    l0_count: 2,
+                    l0_centers: vec![ref0.clone()],
+                    l1_partitions: vec![ref0.clone(), ref1.clone()],
+                    l1_partition_watermarks: Vec::new(),
+                },
+            ),
+            delta_segments: None,
+            l0_centers_cache: Some(l0_rows.clone()),
+        };
+        let f64_plus_lazy_bytes = checkpoint_resident_bytes(&hier_ckpt)
+            + s3v_index::FlatCentersF32::from_f64_rows(&l0_rows)
+                .unwrap()
+                .heap_bytes();
+        let hier_view = RootCheckpointView::new(hier_ckpt);
+        assert!(!hier_view.needs_coordinates());
+        assert!(hier_view.hierarchical_l0_centers().is_none());
+        assert_eq!(
+            hier_view
+                .hierarchical_l0_centers_f32()
+                .map(|f| (f.len(), f.dimension())),
+            Some((2, 16))
+        );
+        assert!(hier_view.has_hierarchical_l0_centers());
+        assert!(hier_view.resident_bytes_estimate() < f64_plus_lazy_bytes);
+
+        // Fallback cases table: non-hex sha256, non-standard key path, missing filter_bits.
+        struct FallbackCase {
+            name: &'static str,
+            sha: String,
+            key: String,
+            clear_first_filter: bool,
+            expect_compacted: bool,
+        }
+        for case in [
+            FallbackCase {
+                name: "non_hex_sha256_falls_back_to_raw_checkpoint",
+                sha: "not-hex".into(),
+                key: ref0.key.clone(),
+                clear_first_filter: false,
+                expect_compacted: false,
+            },
+            FallbackCase {
+                name: "non_standard_key_compacts_via_fallback_arena",
+                sha: ref0.sha256.clone(),
+                key: "v1/tenants/synthetic/indexes/compact-view/custom/alpha".into(),
+                clear_first_filter: false,
+                expect_compacted: true,
+            },
+            FallbackCase {
+                name: "partial_filter_bits_preserves_sparse_filter_slots",
+                sha: ref0.sha256.clone(),
+                key: ref0.key.clone(),
+                clear_first_filter: true,
+                expect_compacted: true,
+            },
+        ] {
+            let mut r0 = range0.clone();
+            if case.clear_first_filter {
+                r0.set_filter_bits(None);
+            }
+            let ckpt = Checkpoint {
+                format_version: crate::checkpoint::PACKED_MANIFEST_VERSION,
+                index: id.clone(),
+                schema: schema.clone(),
+                indexed_through: 3,
+                records_pages: vec![
+                    ObjectRef {
+                        key: case.key.clone(),
+                        sha256: case.sha.clone(),
+                        bytes: ref0.bytes,
+                    },
+                    ref1.clone(),
+                ],
+                record_page_ranges: Some(vec![r0, range1.clone()]),
+                text_files: Vec::new(),
+                centroids: None,
+                scaled_flat: None,
+                page_watermarks: Some(vec![2, 3]),
+                lexical_pack: None,
+                record_directory: None,
+                centroid_directory: None,
+                lexical_packs: None,
+                hierarchical_ivf: None,
+                delta_segments: None,
+                l0_centers_cache: None,
+            };
+            let view = RootCheckpointView::new(ckpt);
+            assert_eq!(
+                view.compact_records.is_some(),
+                case.expect_compacted,
+                "case {}",
+                case.name
+            );
+            assert_eq!(view.page_count(), 2, "case {}", case.name);
+            assert_eq!(
+                view.page_identity(0).object.key,
+                case.key,
+                "case {}",
+                case.name
+            );
+            assert_eq!(
+                view.page_identity(0).object.sha256,
+                case.sha,
+                "case {}",
+                case.name
+            );
+            assert_eq!(
+                view.page_filter_bits(0).is_some(),
+                !case.clear_first_filter,
+                "case {}",
+                case.name
+            );
+            assert!(view.page_filter_bits(1).is_some(), "case {}", case.name);
+            assert_eq!(
+                view.page_key_bounds(0),
+                ("doc-00", "doc-01"),
+                "case {}",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scaled_flat_tree_with_centroid_coordinates_preserves_compacted_canonical_pages() {
+        use crate::{
+            engine::{Engine, FlatCutTrainingOptions, Principal},
+            metadata::object::ObjectMetadata,
+            model::{Document, FORMAT_VERSION, Metric, Mutation},
+            storage::ObjectStoreBlob,
+        };
+        use s3v_query::snapshot::ProtectedCheckpointFactory as _;
+        use std::sync::Arc;
+
+        let backend = Arc::new(object_store::memory::InMemory::new());
+        let store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let metadata = Arc::new(ObjectMetadata::new(backend, "scaled_flat_h1_test", None).unwrap());
+        let mut flat = FlatCutTrainingOptions::default();
+        flat.trainer.target_posting_bytes = 64 * 1024;
+        let engine = crate::object_runtime::configure_int8_compact_candidates(
+            Engine::new(metadata.clone(), store.clone())
+                .with_vector_only_checkpoints(true)
+                .with_tree_manifest(true)
+                .with_scaled_flat_centroids(flat)
+                .unwrap()
+                .with_centroid_probes(6)
+                .with_checkpoint_cache_policy(32 * 1024 * 1024, true)
+                .with_shared_checkpoint_loads(true)
+                .with_centroid_training_budget(32 * 1024 * 1024)
+                .unwrap(),
+            Some(64),
+            true,
+        );
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "scaled-flat-tree-h1".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 32,
+            metric: Metric::Cosine,
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine
+            .ensure_api_writer(&principal, &id, "writer")
+            .await
+            .unwrap();
+
+        let count = s3v_index::MIN_RECORDS;
+        let mut docs = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut vector = vec![0.05_f32; schema.dimension];
+            vector[i % 16] = 1.0;
+            vector[(i * 7 + 3) % schema.dimension] += 0.35;
+            let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+            for v in &mut vector {
+                *v /= norm;
+            }
+            docs.push(Mutation::Upsert {
+                document: Document {
+                    key: format!("doc-{i:05}"),
+                    vector,
+                    text: None,
+                    metadata: BTreeMap::from([("shard".into(), serde_json::json!(i % 8))]),
+                },
+            });
+        }
+        for (chunk_idx, chunk) in docs.chunks(256).enumerate() {
+            engine
+                .apply(
+                    &principal,
+                    &id,
+                    &writer,
+                    &format!("seed-{chunk_idx}"),
+                    chunk.to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        let manifest_ref = engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+        let raw_bytes = store.get(&manifest_ref.object).await.unwrap();
+        let raw_ckpt: Checkpoint = super::super::decode(&raw_bytes).unwrap();
+        assert_eq!(
+            raw_ckpt.format_version,
+            crate::checkpoint::TREE_MANIFEST_VERSION
+        );
+        assert!(raw_ckpt.centroid_directory.is_some());
+
+        let qstore = crate::storage::query::RootQueryStore::new(store.as_ref());
+        let canonical = RootCheckpointFactory
+            .open_canonical_view(&qstore, &id, &schema, &manifest_ref)
+            .await
+            .unwrap();
+        assert!(canonical.scaled_flat());
+        let expected_pages = canonical.page_count();
+        assert!(expected_pages > 0);
+        assert!(canonical.clusters().is_none());
+        let expected_bounds = canonical.page_key_bounds(0);
+        let expected_id = canonical.page_identity(0);
+        let expected_bits = canonical.page_filter_bits(0).cloned();
+        assert_eq!(expected_bounds, (expected_id.first, expected_id.last));
+
+        let hydrated = canonical
+            .with_centroid_coordinates(&qstore)
+            .await
+            .unwrap()
+            .expect("scaled-flat canonical view must hydrate external coordinates");
+        assert!(hydrated.clusters().is_some());
+        assert_eq!(hydrated.page_count(), expected_pages);
+        assert_eq!(hydrated.page_key_bounds(0), expected_bounds);
+        let hydrated_id = hydrated.page_identity(0);
+        assert_eq!(hydrated_id.object.as_ref(), expected_id.object.as_ref());
+        assert_eq!(hydrated_id.watermark, expected_id.watermark);
+        assert_eq!(hydrated.page_filter_bits(0), expected_bits.as_ref());
+        let sample_key = expected_bounds.0;
+        let expected_docs = canonical
+            .read_page_keys(&qstore, 0, &BTreeSet::from([sample_key]))
+            .await
+            .unwrap();
+        let hydrated_docs = hydrated
+            .read_page_keys(&qstore, 0, &BTreeSet::from([sample_key]))
+            .await
+            .unwrap();
+        assert_eq!(hydrated_docs, expected_docs);
+        assert!(!hydrated_docs.is_empty());
     }
 
     #[test]

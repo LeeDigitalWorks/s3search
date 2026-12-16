@@ -1,6 +1,9 @@
 //! Pure 2-level hierarchical e-means centroid training and deterministic routing.
 use super::{closest_with_loss_flat, emeans, flat};
-use crate::{Error, Result, centroids::squared_distance};
+use crate::{
+    Error, Result,
+    centroids::{safe_query_coordinates, squared_distance},
+};
 use s3v_format::layout::{
     MAX_HIERARCHICAL_L0_CLUSTERS, MAX_HIERARCHICAL_L1_PER_L0, MAX_SCALED_FLAT_DIMENSION,
 };
@@ -315,24 +318,6 @@ fn push_sample_coordinates(
         }
     }
     Ok(())
-}
-
-fn safe_query_coordinates(metric: Metric, vector: &[f32]) -> Vec<f64> {
-    match metric {
-        Metric::Euclidean => vector.iter().copied().map(f64::from).collect(),
-        Metric::Cosine => {
-            let norm = vector
-                .iter()
-                .map(|&x| f64::from(x).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if norm > 0.0 && norm.is_finite() {
-                vector.iter().map(|&x| f64::from(x) / norm).collect()
-            } else {
-                vec![0.0; vector.len()]
-            }
-        }
-    }
 }
 
 fn train_level(

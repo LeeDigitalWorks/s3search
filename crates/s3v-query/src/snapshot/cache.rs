@@ -940,7 +940,8 @@ impl SnapshotCache {
         let centroid_dir_budget = budget / 4;
         let compact_candidates_budget = budget * 3 / 4;
         let compact_rerank_budget = budget / 2;
-        let hierarchical_l1_budget = budget / 6;
+        let hierarchical_l1_budget =
+            super::read_cache::SharedSnapshotBytePool::meta_ceiling(budget).max(budget / 6);
         let delta_overlay_budget = budget / 4;
         let columnar_index_budget = budget / 8;
         let packed_manifest_budget = (budget / 8).max(canonical_budget / 16);
@@ -1034,17 +1035,17 @@ impl SnapshotCache {
             (filtered_budget / FILTERED_CACHE_BYTES_PER_ENTRY).clamp(1, MAX_FILTERED_CACHE_ENTRIES);
         let mut filtered_pages = ReadCache::with_capacity(filtered_budget, filtered_entries);
         if attach_pool {
-            use super::read_cache::PoolEvictionTier::{Bulk, Metadata, Rerank};
+            use super::read_cache::PoolEvictionTier::{Bulk, Directory, Metadata, Rerank};
             checkpoints.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            packed_manifests.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            packed_manifests.attach_byte_pool(Arc::clone(&byte_pool), Directory);
             packed_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             packed_point_records.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             wal.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             if let Some(replayed_cache) = &mut replayed {
                 replayed_cache.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             }
-            centroids.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
-            centroid_directories.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            centroids.attach_byte_pool(Arc::clone(&byte_pool), Directory);
+            centroid_directories.attach_byte_pool(Arc::clone(&byte_pool), Directory);
             centroid_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Rerank);
@@ -1519,7 +1520,8 @@ impl SnapshotCache {
         self.compact_candidates.set_per_tenant_budget(cap);
         let cap = sub_cap(self.compact_rerank_pages.budget);
         self.compact_rerank_pages.set_per_tenant_budget(cap);
-        let cap = sub_cap(self.hierarchical_l1_partitions.budget);
+        let l1_cap_base = (self.configured_budget / 6).min(self.hierarchical_l1_partitions.budget);
+        let cap = sub_cap(l1_cap_base);
         self.hierarchical_l1_partitions.set_per_tenant_budget(cap);
         let cap = sub_cap(self.delta_overlays.budget);
         self.delta_overlays.set_per_tenant_budget(cap);
@@ -1745,7 +1747,7 @@ impl SnapshotCache {
         } = checkpoint.page_identity(ordinal);
         let key = FilteredPageKey {
             index: checkpoint_key.index.clone(),
-            object: object.clone(),
+            object: object.into_owned(),
             schema: checkpoint_key.schema.clone(),
             watermark,
             first: first.into(),
@@ -2023,10 +2025,10 @@ impl SnapshotCache {
         checkpoint: &dyn ProtectedCheckpointView,
         ordinal: usize,
     ) -> Option<Arc<Records>> {
-        let object = checkpoint.page_identity(ordinal).object;
+        let page = checkpoint.page_identity(ordinal);
         self.packed_pages.get_ref(&CheckpointPageKeyRef {
             checkpoint: key,
-            object,
+            object: page.object.as_ref(),
         })
     }
 
@@ -2051,7 +2053,8 @@ impl SnapshotCache {
         if keys.len() > MAX_POINT_RECORD_CACHE_KEYS || self.packed_point_records.budget == 0 {
             return self.packed_page(store, key, checkpoint, ordinal).await;
         }
-        let object = checkpoint.page_identity(ordinal).object;
+        let page = checkpoint.page_identity(ordinal);
+        let object = page.object.as_ref();
         let mut records = Records::new();
         let mut missing = std::collections::BTreeSet::new();
         for &record_key in keys {
@@ -2101,12 +2104,12 @@ impl SnapshotCache {
         checkpoint: &dyn ProtectedCheckpointView,
         ordinal: usize,
     ) -> Result<Arc<Records>> {
-        let object = checkpoint.page_identity(ordinal).object;
-        if let Some(page) = self.packed_pages.get_ref(&CheckpointPageKeyRef {
+        let page = checkpoint.page_identity(ordinal);
+        if let Some(cached_page) = self.packed_pages.get_ref(&CheckpointPageKeyRef {
             checkpoint: key,
-            object,
+            object: page.object.as_ref(),
         }) {
-            return Ok(page);
+            return Ok(cached_page);
         }
         if !self.cache_packed_pages && !self.share_checkpoint_loads {
             self.metrics.observe_checkpoint_load("packed_page_fetch");
@@ -2115,7 +2118,7 @@ impl SnapshotCache {
         }
         let page_key = CheckpointPageKey {
             checkpoint: key.clone(),
-            object: object.clone(),
+            object: page.object.into_owned(),
         };
         self.packed_page_loads
             .get_or_init(
@@ -2133,7 +2136,7 @@ impl SnapshotCache {
                         return Ok::<_, Error>(Arc::new(records));
                     }
                     let charge = 1024
-                        + object.bytes as usize
+                        + page_key.object.bytes as usize
                         + records.values().map(record_charge).sum::<usize>();
                     Ok::<_, Error>(self.packed_pages.remember(page_key, records, charge))
                 },
@@ -3148,7 +3151,7 @@ mod slice2_cache_tests {
         }
         fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
             CanonicalPageIdentity {
-                object: &self.object,
+                object: std::borrow::Cow::Borrowed(&self.object),
                 watermark: 1,
                 first: "a",
                 last: "a",
@@ -3462,7 +3465,7 @@ mod slice2_cache_tests {
             }
             fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.object,
+                    object: std::borrow::Cow::Borrowed(&self.object),
                     watermark: 1,
                     first: "a",
                     last: "z",

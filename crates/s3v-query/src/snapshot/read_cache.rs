@@ -196,6 +196,13 @@ pub(super) enum TrimOutcome {
     Empty,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolRoomOutcome {
+    Ready,
+    NoRoom,
+    BlockedByTierCeiling,
+}
+
 pub(super) type DeferredDrops = Vec<Box<dyn std::any::Any>>;
 
 pub(super) type PoolTrimmer =
@@ -206,6 +213,7 @@ pub(super) enum PoolEvictionTier {
     Rerank,
     Bulk,
     Metadata,
+    Directory,
 }
 
 /// Process-local aggregate byte cap shared across all resident sub-caches of one `SnapshotCache`.
@@ -215,15 +223,19 @@ pub(super) struct SharedSnapshotBytePool {
     rerank_bytes: AtomicUsize,
     bulk_bytes: AtomicUsize,
     meta_bytes: AtomicUsize,
+    dir_bytes: AtomicUsize,
     rerank_cursor: AtomicUsize,
     bulk_cursor: AtomicUsize,
     meta_cursor: AtomicUsize,
+    dir_cursor: AtomicUsize,
     rerank_trim_lock: ParkingMutex<()>,
     bulk_trim_lock: ParkingMutex<()>,
     meta_trim_lock: ParkingMutex<()>,
+    dir_trim_lock: ParkingMutex<()>,
     rerank_trimmers: RwLock<Vec<PoolTrimmer>>,
     bulk_trimmers: RwLock<Vec<PoolTrimmer>>,
     meta_trimmers: RwLock<Vec<PoolTrimmer>>,
+    dir_trimmers: RwLock<Vec<PoolTrimmer>>,
 }
 
 impl SharedSnapshotBytePool {
@@ -234,16 +246,26 @@ impl SharedSnapshotBytePool {
             rerank_bytes: AtomicUsize::new(0),
             bulk_bytes: AtomicUsize::new(0),
             meta_bytes: AtomicUsize::new(0),
+            dir_bytes: AtomicUsize::new(0),
             rerank_cursor: AtomicUsize::new(0),
             bulk_cursor: AtomicUsize::new(0),
             meta_cursor: AtomicUsize::new(0),
+            dir_cursor: AtomicUsize::new(0),
             rerank_trim_lock: ParkingMutex::new(()),
             bulk_trim_lock: ParkingMutex::new(()),
             meta_trim_lock: ParkingMutex::new(()),
+            dir_trim_lock: ParkingMutex::new(()),
             rerank_trimmers: RwLock::new(Vec::new()),
             bulk_trimmers: RwLock::new(Vec::new()),
             meta_trimmers: RwLock::new(Vec::new()),
+            dir_trimmers: RwLock::new(Vec::new()),
         })
+    }
+
+    pub(super) fn meta_ceiling(limit: usize) -> usize {
+        (limit / 8)
+            .saturating_mul(3)
+            .saturating_add(((limit % 8) * 3) / 8)
     }
 
     pub(super) fn limit(&self) -> usize {
@@ -259,6 +281,29 @@ impl SharedSnapshotBytePool {
             PoolEvictionTier::Rerank => &self.rerank_bytes,
             PoolEvictionTier::Bulk => &self.bulk_bytes,
             PoolEvictionTier::Metadata => &self.meta_bytes,
+            PoolEvictionTier::Directory => &self.dir_bytes,
+        }
+    }
+
+    fn tier_ring_parts(
+        &self,
+        tier: PoolEvictionTier,
+    ) -> (&RwLock<Vec<PoolTrimmer>>, &ParkingMutex<()>, &AtomicUsize) {
+        match tier {
+            PoolEvictionTier::Rerank => (
+                &self.rerank_trimmers,
+                &self.rerank_trim_lock,
+                &self.rerank_cursor,
+            ),
+            PoolEvictionTier::Bulk => {
+                (&self.bulk_trimmers, &self.bulk_trim_lock, &self.bulk_cursor)
+            }
+            PoolEvictionTier::Metadata => {
+                (&self.meta_trimmers, &self.meta_trim_lock, &self.meta_cursor)
+            }
+            PoolEvictionTier::Directory => {
+                (&self.dir_trimmers, &self.dir_trim_lock, &self.dir_cursor)
+            }
         }
     }
 
@@ -294,11 +339,17 @@ impl SharedSnapshotBytePool {
     }
 
     pub(super) fn register_trimmer(&self, tier: PoolEvictionTier, trimmer: PoolTrimmer) {
-        match tier {
-            PoolEvictionTier::Rerank => self.rerank_trimmers.write().push(trimmer),
-            PoolEvictionTier::Bulk => self.bulk_trimmers.write().push(trimmer),
-            PoolEvictionTier::Metadata => self.meta_trimmers.write().push(trimmer),
-        }
+        self.tier_ring_parts(tier).0.write().push(trimmer);
+    }
+
+    fn trim_tier(
+        &self,
+        tier: PoolEvictionTier,
+        charge: usize,
+        surplus_floor: Option<(&AtomicUsize, usize, bool)>,
+    ) -> bool {
+        let (ring, trim_lock, cursor) = self.tier_ring_parts(tier);
+        self.trim_ring(ring, trim_lock, cursor, charge, surplus_floor)
     }
 
     fn trim_ring(
@@ -423,107 +474,191 @@ impl SharedSnapshotBytePool {
         self.has_room(charge)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn evict_to_make_room(&self, charge: usize, caller_tier: PoolEvictionTier) -> bool {
+        matches!(
+            self.evict_to_make_room_status(charge, caller_tier),
+            PoolRoomOutcome::Ready
+        )
+    }
+
+    pub(super) fn evict_to_make_room_status(
+        &self,
+        charge: usize,
+        caller_tier: PoolEvictionTier,
+    ) -> PoolRoomOutcome {
+        let to_outcome = |ready: bool| {
+            if ready {
+                PoolRoomOutcome::Ready
+            } else {
+                PoolRoomOutcome::NoRoom
+            }
+        };
         if charge > self.limit {
-            return false;
+            return PoolRoomOutcome::BlockedByTierCeiling;
         }
         // Protect a minimum Rerank working set (`limit / 4`) across filtered bursts so hot rerank
         // pages recover from Bulk (`packed_pages` / `compact_candidates`) rather than self-evicting;
-        // cap aggregate Metadata (`centroid_directories`, `hierarchical_l1_partitions`, etc.) at
-        // `limit * 3 / 8` (37.5%) so directory/L1 metadata churn evicts cold Metadata first.
+        // cap aggregate directory + L1 metadata (`Directory` + `Metadata`) at `limit * 3 / 8`
+        // (37.5%) and always trim `Metadata` (`hierarchical_l1_partitions`) before `Directory`
+        // (`centroid_directories`, `packed_manifests`, `centroids`) so L1 churn never starves
+        // snapshot directories/manifests.
         let rerank_floor = self.limit / 4;
-        let meta_ceiling = (self.limit / 8)
-            .saturating_mul(3)
-            .saturating_add(((self.limit % 8) * 3) / 8);
+        let meta_ceiling = Self::meta_ceiling(self.limit);
         let rerank_used = self.rerank_bytes.load(Acquire);
         let meta_used = self.meta_bytes.load(Acquire);
-        if caller_tier == PoolEvictionTier::Metadata
-            && meta_used.saturating_add(charge) > meta_ceiling
-            && charge <= meta_ceiling
-        {
-            if self.trim_ring(
-                &self.meta_trimmers,
-                &self.meta_trim_lock,
-                &self.meta_cursor,
-                charge,
-                Some((&self.meta_bytes, meta_ceiling - charge, false)),
-            ) {
-                return true;
+        let dir_used = self.dir_bytes.load(Acquire);
+        let combined_meta = meta_used.saturating_add(dir_used);
+
+        match caller_tier {
+            PoolEvictionTier::Metadata => {
+                if combined_meta.saturating_add(charge) > meta_ceiling {
+                    // If `dir_used + charge > meta_ceiling`, check whether trimming only
+                    // `Metadata` can create enough pool room without touching `Directory`,
+                    // `Bulk`, or `Rerank`. Return `BlockedByTierCeiling` so callers do not
+                    // evict existing `Metadata` entries only to reject the incoming burst anyway.
+                    if dir_used.saturating_add(charge) > meta_ceiling
+                        && self
+                            .used_bytes
+                            .load(Acquire)
+                            .saturating_sub(meta_used)
+                            .saturating_add(charge)
+                            > self.limit
+                    {
+                        return if self.has_room(charge) {
+                            PoolRoomOutcome::Ready
+                        } else {
+                            PoolRoomOutcome::BlockedByTierCeiling
+                        };
+                    }
+                    let meta_floor = meta_ceiling.saturating_sub(dir_used).saturating_sub(charge);
+                    if meta_used > meta_floor
+                        && self.trim_tier(
+                            PoolEvictionTier::Metadata,
+                            charge,
+                            Some((&self.meta_bytes, meta_floor, false)),
+                        )
+                    {
+                        return PoolRoomOutcome::Ready;
+                    }
+                    let remaining_combined = self
+                        .meta_bytes
+                        .load(Acquire)
+                        .saturating_add(self.dir_bytes.load(Acquire));
+                    if remaining_combined.saturating_add(charge) > meta_ceiling {
+                        return if self.has_room(charge) {
+                            PoolRoomOutcome::Ready
+                        } else {
+                            PoolRoomOutcome::BlockedByTierCeiling
+                        };
+                    }
+                }
             }
-        } else if meta_used > meta_ceiling
-            && self.trim_ring(
-                &self.meta_trimmers,
-                &self.meta_trim_lock,
-                &self.meta_cursor,
-                charge,
-                Some((&self.meta_bytes, meta_ceiling, false)),
-            )
-        {
-            return true;
+            PoolEvictionTier::Directory => {
+                if combined_meta.saturating_add(charge) > meta_ceiling {
+                    if charge > meta_ceiling
+                        && self
+                            .used_bytes
+                            .load(Acquire)
+                            .saturating_sub(combined_meta)
+                            .saturating_add(charge)
+                            > self.limit
+                    {
+                        return if self.has_room(charge) {
+                            PoolRoomOutcome::Ready
+                        } else {
+                            PoolRoomOutcome::BlockedByTierCeiling
+                        };
+                    }
+                    let meta_floor = meta_ceiling.saturating_sub(dir_used).saturating_sub(charge);
+                    if meta_used > meta_floor
+                        && self.trim_tier(
+                            PoolEvictionTier::Metadata,
+                            charge,
+                            Some((&self.meta_bytes, meta_floor, false)),
+                        )
+                    {
+                        return PoolRoomOutcome::Ready;
+                    }
+                    let dir_floor = meta_ceiling.saturating_sub(charge);
+                    if dir_used > dir_floor
+                        && self.trim_tier(
+                            PoolEvictionTier::Directory,
+                            charge,
+                            Some((&self.dir_bytes, dir_floor, false)),
+                        )
+                    {
+                        return PoolRoomOutcome::Ready;
+                    }
+                    let remaining_combined = self
+                        .meta_bytes
+                        .load(Acquire)
+                        .saturating_add(self.dir_bytes.load(Acquire));
+                    if remaining_combined.saturating_add(charge) > meta_ceiling {
+                        return if self.has_room(charge) {
+                            PoolRoomOutcome::Ready
+                        } else {
+                            PoolRoomOutcome::BlockedByTierCeiling
+                        };
+                    }
+                }
+            }
+            PoolEvictionTier::Rerank | PoolEvictionTier::Bulk => {
+                if combined_meta > meta_ceiling {
+                    let meta_floor = meta_ceiling.saturating_sub(dir_used);
+                    if meta_used > meta_floor
+                        && self.trim_tier(
+                            PoolEvictionTier::Metadata,
+                            charge,
+                            Some((&self.meta_bytes, meta_floor, false)),
+                        )
+                    {
+                        return PoolRoomOutcome::Ready;
+                    }
+                    if dir_used > meta_ceiling
+                        && self.trim_tier(
+                            PoolEvictionTier::Directory,
+                            charge,
+                            Some((&self.dir_bytes, meta_ceiling, false)),
+                        )
+                    {
+                        return PoolRoomOutcome::Ready;
+                    }
+                }
+            }
         }
+
         if caller_tier == PoolEvictionTier::Rerank && rerank_used < rerank_floor {
-            if self.trim_ring(
-                &self.bulk_trimmers,
-                &self.bulk_trim_lock,
-                &self.bulk_cursor,
-                charge,
-                None,
-            ) {
-                return true;
+            if self.trim_tier(PoolEvictionTier::Bulk, charge, None) {
+                return PoolRoomOutcome::Ready;
             }
-            if self.trim_ring(
-                &self.rerank_trimmers,
-                &self.rerank_trim_lock,
-                &self.rerank_cursor,
-                charge,
-                None,
-            ) {
-                return true;
+            if self.trim_tier(PoolEvictionTier::Rerank, charge, None) {
+                return PoolRoomOutcome::Ready;
             }
-            return self.trim_ring(
-                &self.meta_trimmers,
-                &self.meta_trim_lock,
-                &self.meta_cursor,
-                charge,
-                None,
-            );
+            if self.trim_tier(PoolEvictionTier::Metadata, charge, None) {
+                return PoolRoomOutcome::Ready;
+            }
+            return to_outcome(self.trim_tier(PoolEvictionTier::Directory, charge, None));
         }
         if rerank_used > rerank_floor
-            && self.trim_ring(
-                &self.rerank_trimmers,
-                &self.rerank_trim_lock,
-                &self.rerank_cursor,
+            && self.trim_tier(
+                PoolEvictionTier::Rerank,
                 charge,
                 Some((&self.rerank_bytes, rerank_floor, true)),
             )
         {
-            return true;
+            return PoolRoomOutcome::Ready;
         }
-        if self.trim_ring(
-            &self.bulk_trimmers,
-            &self.bulk_trim_lock,
-            &self.bulk_cursor,
-            charge,
-            None,
-        ) {
-            return true;
+        if self.trim_tier(PoolEvictionTier::Bulk, charge, None) {
+            return PoolRoomOutcome::Ready;
         }
-        if self.trim_ring(
-            &self.rerank_trimmers,
-            &self.rerank_trim_lock,
-            &self.rerank_cursor,
-            charge,
-            None,
-        ) {
-            return true;
+        if self.trim_tier(PoolEvictionTier::Rerank, charge, None) {
+            return PoolRoomOutcome::Ready;
         }
-        self.trim_ring(
-            &self.meta_trimmers,
-            &self.meta_trim_lock,
-            &self.meta_cursor,
-            charge,
-            None,
-        )
+        if self.trim_tier(PoolEvictionTier::Metadata, charge, None) {
+            return PoolRoomOutcome::Ready;
+        }
+        to_outcome(self.trim_tier(PoolEvictionTier::Directory, charge, None))
     }
 }
 
@@ -4464,8 +4599,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
 
         if let Some(pool) = &self.byte_pool
             && !pool.has_room(charge)
+            && pool.evict_to_make_room_status(charge, self.pool_tier)
+                == PoolRoomOutcome::BlockedByTierCeiling
         {
-            pool.evict_to_make_room(charge, self.pool_tier);
+            if let Some(t) = trace {
+                t.bypassed += 1;
+            }
+            return value;
         }
         let mut pending_key = key;
         let mut pending_value = value;
@@ -4490,11 +4630,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 Err((ret_key, ret_val)) => {
                     pending_key = ret_key;
                     pending_value = ret_val;
-                    let made_room = self
+                    let room = self
                         .byte_pool
                         .as_ref()
-                        .is_some_and(|pool| pool.evict_to_make_room(charge, self.pool_tier));
-                    if !made_room && attempt >= 1 {
+                        .map(|pool| pool.evict_to_make_room_status(charge, self.pool_tier));
+                    if room == Some(PoolRoomOutcome::BlockedByTierCeiling)
+                        || (room != Some(PoolRoomOutcome::Ready) && attempt >= 1)
+                    {
                         break;
                     }
                 }
@@ -4528,11 +4670,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
         if let Some(pool) = &self.byte_pool
             && !pool.has_room(charge)
+            && (!should_commit()
+                || pool.evict_to_make_room_status(charge, self.pool_tier)
+                    == PoolRoomOutcome::BlockedByTierCeiling)
         {
-            if !should_commit() {
-                return false;
-            }
-            pool.evict_to_make_room(charge, self.pool_tier);
+            return false;
         }
         let mut pending_key = key;
         let mut pending_value = Arc::new(value);
@@ -4563,11 +4705,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     if !should_commit() {
                         return false;
                     }
-                    let made_room = self
+                    let room = self
                         .byte_pool
                         .as_ref()
-                        .is_some_and(|pool| pool.evict_to_make_room(charge, self.pool_tier));
-                    if !made_room && attempt >= 1 {
+                        .map(|pool| pool.evict_to_make_room_status(charge, self.pool_tier));
+                    if room == Some(PoolRoomOutcome::BlockedByTierCeiling)
+                        || (room != Some(PoolRoomOutcome::Ready) && attempt >= 1)
+                    {
                         break;
                     }
                 }
@@ -4598,8 +4742,13 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
         if let Some(pool) = &self.byte_pool
             && !pool.has_room(charge)
+            && pool.evict_to_make_room_status(charge, self.pool_tier)
+                == PoolRoomOutcome::BlockedByTierCeiling
         {
-            pool.evict_to_make_room(charge, self.pool_tier);
+            if let Some(t) = trace {
+                t.bypassed += 1;
+            }
+            return value;
         }
         let mut evicted_entries = Vec::new();
         let outcome = self.remember_with_budget_collecting(

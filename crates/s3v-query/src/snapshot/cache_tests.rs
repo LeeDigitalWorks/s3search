@@ -2417,7 +2417,10 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
     );
     assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
     assert_eq!(cache.compact_rerank_pages.budget, budget / 2);
-    assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 6);
+    assert_eq!(
+        cache.hierarchical_l1_partitions.budget,
+        super::read_cache::SharedSnapshotBytePool::meta_ceiling(budget).max(budget / 6)
+    );
     assert_eq!(cache.centroid_directories.budget, budget / 4);
     assert_eq!(cache.delta_overlays.budget, budget / 4);
     assert!(
@@ -3597,7 +3600,7 @@ impl ProtectedCheckpointView for TestSummaryView {
     }
     fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
         CanonicalPageIdentity {
-            object: &self.obj,
+            object: std::borrow::Cow::Borrowed(&self.obj),
             watermark: 1,
             first: "",
             last: "",
@@ -6624,7 +6627,10 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
 
     // 2. Flood Hierarchical L1 (Metadata tier) + Centroid Pages (Bulk tier) past pool limit.
     let l1_budget = cache.hierarchical_l1_partitions.budget;
-    assert_eq!(l1_budget, budget / 6);
+    assert_eq!(
+        l1_budget,
+        super::read_cache::SharedSnapshotBytePool::meta_ceiling(budget).max(budget / 6)
+    );
     for i in 0..24 {
         let pk = HierarchicalPartitionKey {
             checkpoint: ckpt.clone(),
@@ -10415,6 +10421,451 @@ fn cached_rerank_page_packs_lossless_f16_and_promotes_non_exact_to_f32() {
                 .document
                 .vector,
             expected.document.vector
+        );
+    }
+}
+
+#[test]
+fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_ceiling() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let budget = 64 * 1024usize;
+    let meta_ceiling = super::read_cache::SharedSnapshotBytePool::meta_ceiling(budget);
+    assert_eq!(meta_ceiling, 24 * 1024);
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_ckpt = |i: usize| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: "dir-tier-tenant".into(),
+                index: format!("idx-{i:04}"),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/{i}/manifest"),
+                    sha256: format!("{i:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    };
+    let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
+        checkpoint: make_ckpt(i),
+        object: ObjectRef {
+            key: format!("checkpoints/{i}/{kind}"),
+            sha256: format!("{i:064x}"),
+            bytes: 256,
+        },
+    };
+    let make_dir_view = |ckpt: &CheckpointKey| -> Arc<dyn ProtectedCheckpointView> {
+        Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: ckpt.manifest.object.clone(),
+        })
+    };
+
+    // Part 1: Table-driven heavy `hierarchical_l1_partitions` churn at pool limit.
+    struct ChurnCase {
+        name: &'static str,
+        bulk_entries: usize,
+        rerank_entries: usize,
+        dir_entries: usize,
+        manifest_entries: usize,
+        initial_l1_entries: usize,
+        churn_l1_entries: usize,
+        churn_l1_charge: usize,
+        expect_l1_admitted: bool,
+    }
+    let churn_cases = [
+        ChurnCase {
+            name: "l1_churn_at_ceiling_evicts_l1_and_preserves_directory",
+            bulk_entries: 6,       // 24 KiB
+            rerank_entries: 4,     // 16 KiB (protected floor)
+            dir_entries: 2,        // 8 KiB
+            manifest_entries: 2,   // 4 KiB
+            initial_l1_entries: 6, // 12 KiB -> combined = 24 KiB
+            churn_l1_entries: 12,
+            churn_l1_charge: 2048,
+            expect_l1_admitted: true,
+        },
+        ChurnCase {
+            name: "l1_oversized_burst_above_remaining_ceiling_preserves_directory",
+            bulk_entries: 6,       // 24 KiB
+            rerank_entries: 4,     // 16 KiB
+            dir_entries: 4,        // 16 KiB
+            manifest_entries: 3,   // 6 KiB -> dir = 22 KiB
+            initial_l1_entries: 1, // 2 KiB -> combined = 24 KiB
+            churn_l1_entries: 6,
+            churn_l1_charge: 4096, // dir(22K) + 4K = 26K > 24K ceiling
+            expect_l1_admitted: false,
+        },
+    ];
+
+    for case in &churn_cases {
+        let cache = SnapshotCache::new_with_replay_cache(
+            budget,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            true,
+        );
+        for i in 0..case.bulk_entries {
+            cache.compact_candidates.remember(
+                make_page_key(i, "bulk"),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                4096,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        for i in 0..case.rerank_entries {
+            cache.compact_rerank_pages.remember(
+                make_page_key(i, "rerank"),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                4096,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        let mut dir_keys = Vec::with_capacity(case.dir_entries);
+        for i in 0..case.dir_entries {
+            let ckpt = make_ckpt(100 + i);
+            cache
+                .centroid_directories
+                .remember(ckpt.clone(), make_dir_view(&ckpt), 4096);
+            dir_keys.push(ckpt);
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        let mut manifest_keys = Vec::with_capacity(case.manifest_entries);
+        for i in 0..case.manifest_entries {
+            let ckpt = make_ckpt(200 + i);
+            cache.packed_manifests.remember(ckpt.clone(), None, 2048);
+            manifest_keys.push(ckpt);
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        let mut initial_l1_keys = Vec::with_capacity(case.initial_l1_entries);
+        for i in 0..case.initial_l1_entries {
+            let l1_key = HierarchicalPartitionKey {
+                checkpoint: make_ckpt(300 + i),
+                l0: 0,
+            };
+            cache.hierarchical_l1_partitions.remember(
+                l1_key.clone(),
+                HierarchicalL1Partition::new(0, Vec::new(), None, false),
+                2048,
+            );
+            initial_l1_keys.push(l1_key);
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        assert_eq!(cache.byte_pool.used_bytes(), budget, "{}", case.name);
+
+        let mut churn_keys = Vec::with_capacity(case.churn_l1_entries);
+        for i in 0..case.churn_l1_entries {
+            let l1_key = HierarchicalPartitionKey {
+                checkpoint: make_ckpt(400 + i),
+                l0: 1,
+            };
+            cache.hierarchical_l1_partitions.remember(
+                l1_key.clone(),
+                HierarchicalL1Partition::new(1, Vec::new(), None, false),
+                case.churn_l1_charge,
+            );
+            churn_keys.push(l1_key);
+            assert!(
+                cache.byte_pool.used_bytes() <= budget,
+                "{}: byte_pool exceeded limit",
+                case.name
+            );
+        }
+
+        for k in &dir_keys {
+            assert!(
+                cache.centroid_directories.peek(k),
+                "{}: centroid_directories entry lost during L1 churn",
+                case.name
+            );
+        }
+        for k in &manifest_keys {
+            assert!(
+                cache.packed_manifests.peek(k),
+                "{}: packed_manifests entry lost during L1 churn",
+                case.name
+            );
+        }
+        assert_eq!(
+            cache.compact_candidates.bytes(),
+            case.bulk_entries * 4096,
+            "{}: Bulk entries disturbed by L1 churn",
+            case.name
+        );
+        assert_eq!(
+            cache.compact_rerank_pages.bytes(),
+            case.rerank_entries * 4096,
+            "{}: Rerank entries disturbed by L1 churn",
+            case.name
+        );
+        let retained_churn = churn_keys
+            .iter()
+            .filter(|k| cache.hierarchical_l1_partitions.peek(k))
+            .count();
+        if case.expect_l1_admitted {
+            assert!(
+                retained_churn > 0,
+                "{}: expected recent L1 churn entries to replace cold L1 entries",
+                case.name
+            );
+        } else {
+            assert_eq!(
+                retained_churn, 0,
+                "{}: oversized L1 burst should be bypassed instead of evicting Directory/Bulk/Rerank",
+                case.name
+            );
+            for k in &initial_l1_keys {
+                assert!(
+                    cache.hierarchical_l1_partitions.peek(k),
+                    "{}: pre-existing L1 entry must survive rejected oversized L1 burst",
+                    case.name
+                );
+            }
+        }
+    }
+
+    // Part 2: Adaptive `hierarchical_l1_partitions` sub-budget grows above `budget / 6` when
+    // Directory is smaller, then contracts cleanly under Bulk/Rerank pressure while keeping Directory 100%.
+    {
+        let cache = SnapshotCache::new_with_replay_cache(
+            budget,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            true,
+        );
+        assert_eq!(cache.hierarchical_l1_partitions.budget, meta_ceiling);
+        let dir_ckpt = make_ckpt(900);
+        cache
+            .centroid_directories
+            .remember(dir_ckpt.clone(), make_dir_view(&dir_ckpt), 4096);
+        let manifest_ckpt = make_ckpt(901);
+        cache
+            .packed_manifests
+            .remember(manifest_ckpt.clone(), None, 2048);
+        // L1 grows to 18 KiB (> budget / 6 = 10,922 B) using unused ceiling/pool space.
+        for i in 0..9usize {
+            cache.hierarchical_l1_partitions.remember(
+                HierarchicalPartitionKey {
+                    checkpoint: make_ckpt(910 + i),
+                    l0: 0,
+                },
+                HierarchicalL1Partition::new(0, Vec::new(), None, false),
+                2048,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget);
+        }
+        assert_eq!(cache.hierarchical_l1_partitions.bytes(), 18 * 1024);
+
+        // Now Bulk (24K) + Rerank (22K) push pool to limit, forcing L1 to yield before Directory.
+        for i in 0..6usize {
+            cache.compact_candidates.remember(
+                make_page_key(950 + i, "bulk-grow"),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                4096,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget);
+        }
+        for i in 0..5usize {
+            cache.compact_rerank_pages.remember(
+                make_page_key(960 + i, "rerank-grow"),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                4096,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget);
+        }
+        assert!(cache.centroid_directories.peek(&dir_ckpt));
+        assert!(cache.packed_manifests.peek(&manifest_ckpt));
+        assert!(cache.byte_pool.used_bytes() <= budget);
+    }
+
+    // Part 3: Table-driven Directory admission (`centroid_directories` or `packed_manifests`) near
+    // `meta_ceiling` evicts `hierarchical_l1_partitions` first and preserves existing `Directory` entries.
+    #[derive(Clone, Copy)]
+    enum DirTarget {
+        CentroidDirectories,
+        PackedManifests,
+    }
+    struct DirAdmitCase {
+        name: &'static str,
+        target: DirTarget,
+        bulk_bytes: usize,
+        rerank_bytes: usize,
+        expected_rerank_bytes: usize,
+        expected_l1_bytes: usize,
+        dir_entries: usize,
+        manifest_entries: usize,
+        l1_entries: usize,
+        new_charge: usize,
+    }
+    let admit_cases = [
+        DirAdmitCase {
+            name: "new_centroid_directory_at_ceiling_evicts_l1_first",
+            target: DirTarget::CentroidDirectories,
+            bulk_bytes: 24 * 1024,
+            rerank_bytes: 16 * 1024,
+            expected_rerank_bytes: 16 * 1024,
+            expected_l1_bytes: 8 * 1024,
+            dir_entries: 2,      // 8 KiB
+            manifest_entries: 2, // 4 KiB
+            l1_entries: 6,       // 12 KiB -> combined = 24 KiB
+            new_charge: 4096,
+        },
+        DirAdmitCase {
+            name: "new_packed_manifest_at_ceiling_evicts_l1_first",
+            target: DirTarget::PackedManifests,
+            bulk_bytes: 24 * 1024,
+            rerank_bytes: 16 * 1024,
+            expected_rerank_bytes: 16 * 1024,
+            expected_l1_bytes: 8 * 1024,
+            dir_entries: 2,      // 8 KiB
+            manifest_entries: 2, // 4 KiB
+            l1_entries: 6,       // 12 KiB -> combined = 24 KiB
+            new_charge: 4096,
+        },
+        DirAdmitCase {
+            name: "new_centroid_directory_near_ceiling_evicts_l1_first",
+            target: DirTarget::CentroidDirectories,
+            bulk_bytes: 24 * 1024,
+            rerank_bytes: 18 * 1024,
+            expected_rerank_bytes: 16 * 1024, // 2 KiB Rerank surplus trims after L1 trims to ceiling
+            expected_l1_bytes: 10 * 1024,
+            dir_entries: 2,      // 8 KiB
+            manifest_entries: 1, // 2 KiB
+            l1_entries: 6,       // 12 KiB -> combined = 22 KiB (near 24 KiB ceiling)
+            new_charge: 4096,    // 22K + 4K = 26K > 24K ceiling -> L1 trims 2K, Rerank surplus 2K
+        },
+    ];
+
+    for case in &admit_cases {
+        let cache = SnapshotCache::new_with_replay_cache(
+            budget,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            true,
+        );
+        for i in 0..(case.bulk_bytes / 2048) {
+            cache.compact_candidates.remember(
+                make_page_key(1000 + i, "bulk-admit"),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                2048,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        for i in 0..(case.rerank_bytes / 2048) {
+            cache.compact_rerank_pages.remember(
+                make_page_key(1100 + i, "rerank-admit"),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                2048,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        let mut existing_dirs = Vec::with_capacity(case.dir_entries);
+        for i in 0..case.dir_entries {
+            let ckpt = make_ckpt(1200 + i);
+            cache
+                .centroid_directories
+                .remember(ckpt.clone(), make_dir_view(&ckpt), 4096);
+            existing_dirs.push(ckpt);
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        let mut existing_manifests = Vec::with_capacity(case.manifest_entries);
+        for i in 0..case.manifest_entries {
+            let ckpt = make_ckpt(1300 + i);
+            cache.packed_manifests.remember(ckpt.clone(), None, 2048);
+            existing_manifests.push(ckpt);
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        for i in 0..case.l1_entries {
+            cache.hierarchical_l1_partitions.remember(
+                HierarchicalPartitionKey {
+                    checkpoint: make_ckpt(1400 + i),
+                    l0: 0,
+                },
+                HierarchicalL1Partition::new(0, Vec::new(), None, false),
+                2048,
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget, "{}", case.name);
+        }
+        assert_eq!(cache.byte_pool.used_bytes(), budget, "{}", case.name);
+        let l1_before = cache.hierarchical_l1_partitions.bytes();
+
+        let new_ckpt = make_ckpt(1999);
+        match case.target {
+            DirTarget::CentroidDirectories => {
+                cache.centroid_directories.remember(
+                    new_ckpt.clone(),
+                    make_dir_view(&new_ckpt),
+                    case.new_charge,
+                );
+                assert!(
+                    cache.centroid_directories.peek(&new_ckpt),
+                    "{}: new centroid_directory must be admitted",
+                    case.name
+                );
+            }
+            DirTarget::PackedManifests => {
+                cache
+                    .packed_manifests
+                    .remember(new_ckpt.clone(), None, case.new_charge);
+                assert!(
+                    cache.packed_manifests.peek(&new_ckpt),
+                    "{}: new packed_manifest must be admitted",
+                    case.name
+                );
+            }
+        }
+
+        assert!(
+            cache.byte_pool.used_bytes() <= budget,
+            "{}: byte_pool exceeded limit",
+            case.name
+        );
+        assert_eq!(
+            cache.hierarchical_l1_partitions.bytes(),
+            case.expected_l1_bytes,
+            "{}: unexpected L1 bytes after Directory admission (before={})",
+            case.name,
+            l1_before
+        );
+        for k in &existing_dirs {
+            assert!(
+                cache.centroid_directories.peek(k),
+                "{}: existing centroid_directories entry evicted",
+                case.name
+            );
+        }
+        for k in &existing_manifests {
+            assert!(
+                cache.packed_manifests.peek(k),
+                "{}: existing packed_manifests entry evicted",
+                case.name
+            );
+        }
+        assert_eq!(
+            cache.compact_candidates.bytes(),
+            case.bulk_bytes,
+            "{}: Bulk unexpectedly evicted",
+            case.name
+        );
+        assert_eq!(
+            cache.compact_rerank_pages.bytes(),
+            case.expected_rerank_bytes,
+            "{}: Rerank bytes mismatch",
+            case.name
         );
     }
 }

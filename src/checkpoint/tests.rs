@@ -1475,7 +1475,7 @@ async fn format_16_hierarchical_ivf_int8_local_rerank_roundtrips_and_references_
         )
         .await
         .unwrap();
-    let l0_centers = view.hierarchical_l0_centers().unwrap();
+    let l0_centers = view.hierarchical_l0_centers_f32().unwrap();
     assert_eq!(l0_centers.len(), view.hierarchical_l0_count());
     assert!(!l0_centers.is_empty());
 

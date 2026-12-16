@@ -1909,3 +1909,239 @@ async fn disk_range_buffer_reservation_stays_held_across_cancellation_until_work
     assert_eq!(slices_b[0].as_ref(), &bytes_b[..4096]);
     assert_eq!(cache.available_range_buffer_units(), 2);
 }
+
+#[tokio::test]
+async fn disk_range_backend_partial_error_and_invalid_later_range() {
+    struct Case {
+        name: &'static str,
+        file_len: usize,
+        specs: &'static [(u64, usize)],
+        expected_bytes_read: u64,
+    }
+
+    let cases = [
+        Case {
+            name: "valid_first_then_eof_second",
+            file_len: 4096,
+            specs: &[(0, 4096), (4096, 4096)],
+            expected_bytes_read: 4096,
+        },
+        Case {
+            name: "valid_first_then_partially_present_second",
+            file_len: 6144,
+            specs: &[(0, 4096), (4096, 4096)],
+            expected_bytes_read: 4096,
+        },
+        Case {
+            name: "zero_len_first_then_eof_second",
+            file_len: 4096,
+            specs: &[(0, 0), (4096, 4096)],
+            expected_bytes_read: 0,
+        },
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    for case in cases {
+        let path = dir.path().join(format!("{}.bin", case.name));
+        std::fs::write(&path, vec![0x5a; case.file_len]).unwrap();
+        let file = File::open(&path).unwrap();
+        let bytes_read = AtomicU64::new(0);
+        #[cfg(not(unix))]
+        let seek_lock = Mutex::new(());
+
+        let err = super::read_range_specs(
+            &file,
+            #[cfg(not(unix))]
+            &seek_lock,
+            case.specs,
+            &bytes_read,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, super::DiskRangeError::Truncated),
+            "case {} expected Truncated, got {err:?}",
+            case.name
+        );
+        assert_eq!(
+            bytes_read.load(Ordering::Relaxed),
+            case.expected_bytes_read,
+            "case {} bytes_read mismatch",
+            case.name
+        );
+    }
+
+    // End-to-end DiskRangeBackend check: invalid later range fails cleanly and
+    // post-open truncation fails with Corrupt without returning partial slices.
+    let limits = CheckpointDiskCacheLimits {
+        capacity_bytes: MIN_ENTRY_CHARGE * 16,
+        minimum_available_bytes: 0,
+    };
+    let cache = CiphertextCache::new_with_options(dir.path(), limits, None, 2, false).unwrap();
+    let mut raw = vec![0x3c; 8192];
+    raw[..4].copy_from_slice(b"S3SE");
+    let bytes = Bytes::from(raw);
+    let reference = ObjectRef {
+        key: "k/disk-range-partial-err".to_owned(),
+        bytes: bytes.len() as u64,
+        sha256: checksum(&bytes),
+    };
+    assert_eq!(
+        cache
+            .start_insert(&reference, bytes, Some([0x77; 32]))
+            .unwrap()
+            .await
+            .unwrap(),
+        CacheWriteOutcome::Stored
+    );
+    cache.idle().await;
+
+    let super::OpenRangeReadOutcome::Hit(backend) =
+        cache.open_for_range_reads(&reference, true).await
+    else {
+        panic!("expected sparse hit");
+    };
+    let loc = ObjectPath::from("k/disk-range-partial-err");
+
+    let invalid_err = backend
+        .get_ranges(&loc, &[0..4096, 4096..16384])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        backend.failure_kind(),
+        LocalDiskFailure::InvalidRequest,
+        "{invalid_err:?}"
+    );
+    assert_eq!(backend.bytes_read(), 0);
+
+    let blob_path = cache.cached_file(&reference).unwrap();
+    let file = OpenOptions::new().write(true).open(&blob_path).unwrap();
+    file.set_len(4096).unwrap();
+    drop(file);
+
+    let trunc_err = backend
+        .get_ranges(&loc, &[0..4096, 4096..8192])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        backend.failure_kind(),
+        LocalDiskFailure::Corrupt,
+        "{trunc_err:?}"
+    );
+}
+
+#[test]
+fn write_manifest_atomic_and_load_persistent_state_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    let cache_dir = root.path().join(persistence::PERSISTENT_SUBDIR);
+    let entries_dir = cache_dir.join(persistence::ENTRIES_SUBDIR);
+    std::fs::create_dir_all(&entries_dir).unwrap();
+
+    let make_blob = |tag: u8, len: usize| -> (ObjectRef, Bytes) {
+        let mut raw = vec![tag; len];
+        raw[..4].copy_from_slice(b"S3SE");
+        let bytes = Bytes::from(raw);
+        let reference = ObjectRef {
+            key: format!("k/roundtrip-{tag}"),
+            bytes: bytes.len() as u64,
+            sha256: checksum(&bytes),
+        };
+        (reference, bytes)
+    };
+
+    let (ref_a, bytes_a) = make_blob(0x11, 4096);
+    let (ref_b, bytes_b) = make_blob(0x22, 8192);
+    let (ref_wal, bytes_wal) = make_blob(0x33, 4096);
+
+    std::fs::write(
+        persistence::entry_blob_path(&entries_dir, &ref_a.sha256, 1),
+        &bytes_a,
+    )
+    .unwrap();
+    std::fs::write(
+        persistence::entry_blob_path(&entries_dir, &ref_b.sha256, 2),
+        &bytes_b,
+    )
+    .unwrap();
+    std::fs::write(
+        persistence::entry_blob_path(&entries_dir, &ref_wal.sha256, 5),
+        &bytes_wal,
+    )
+    .unwrap();
+
+    let header_a = Some([0xaa; 32]);
+    let header_wal = Some([0xbb; 32]);
+    let snapshot = vec![
+        policy::ManifestEntry {
+            queue: policy::ManifestQueue::S3Small,
+            hits: 1,
+            digest: ref_a.sha256.clone(),
+            charge: MIN_ENTRY_CHARGE,
+            generation: 1,
+            stored_bytes: Some(ref_a.bytes),
+            header_sha256: header_a,
+        },
+        policy::ManifestEntry {
+            queue: policy::ManifestQueue::S3Main,
+            hits: 2,
+            digest: ref_b.sha256.clone(),
+            charge: MIN_ENTRY_CHARGE * 2,
+            generation: 2,
+            stored_bytes: Some(ref_b.bytes),
+            header_sha256: None,
+        },
+    ];
+
+    let manifest_path = cache_dir.join(MANIFEST_FILE);
+    let wal_path = cache_dir.join(MANIFEST_WAL_FILE);
+    persistence::write_manifest_atomic(&cache_dir, &manifest_path, 10, &snapshot).unwrap();
+
+    let wal_op = WalOp::Insert {
+        op_seq: 11,
+        entry: policy::ManifestEntry {
+            queue: policy::ManifestQueue::S3Small,
+            hits: 0,
+            digest: ref_wal.sha256.clone(),
+            charge: MIN_ENTRY_CHARGE,
+            generation: 5,
+            stored_bytes: Some(ref_wal.bytes),
+            header_sha256: header_wal,
+        },
+    };
+    std::fs::write(&wal_path, encode_wal_op(&wal_op)).unwrap();
+
+    let (state, next_gen) = persistence::load_persistent_state(
+        &cache_dir,
+        &entries_dir,
+        &manifest_path,
+        &wal_path,
+        MIN_ENTRY_CHARGE * 16,
+        1024,
+    )
+    .unwrap();
+
+    assert_eq!(state.entries.len(), 3);
+    assert_eq!(state.charged, MIN_ENTRY_CHARGE * 4);
+    assert_eq!(state.next_op_seq, 12);
+    assert_eq!(next_gen, 6);
+
+    let res_a = state.entries.peek(&ref_a.sha256).unwrap();
+    assert!(!res_a.digest_verified);
+    assert_eq!(res_a.stored_bytes, Some(ref_a.bytes));
+    assert_eq!(res_a.header_sha256, None);
+    assert_eq!(res_a.charge, MIN_ENTRY_CHARGE);
+    assert_eq!(res_a.generation, 1);
+
+    let res_b = state.entries.peek(&ref_b.sha256).unwrap();
+    assert!(!res_b.digest_verified);
+    assert_eq!(res_b.stored_bytes, Some(ref_b.bytes));
+    assert_eq!(res_b.header_sha256, None);
+    assert_eq!(res_b.charge, MIN_ENTRY_CHARGE * 2);
+    assert_eq!(res_b.generation, 2);
+
+    let res_wal = state.entries.peek(&ref_wal.sha256).unwrap();
+    assert!(!res_wal.digest_verified);
+    assert_eq!(res_wal.stored_bytes, Some(ref_wal.bytes));
+    assert_eq!(res_wal.header_sha256, None);
+    assert_eq!(res_wal.charge, MIN_ENTRY_CHARGE);
+    assert_eq!(res_wal.generation, 5);
+}

@@ -962,6 +962,134 @@ impl Drop for CanonicalDropProbe {
     }
 }
 
+pub(super) struct RecordPageSpec<'a> {
+    pub(super) id: &'a IndexId,
+    pub(super) schema: &'a IndexSchema,
+    pub(super) reference: &'a ObjectRef,
+    pub(super) range: Option<(&'a str, &'a str, u64, Option<&'a PageFilter>)>,
+    pub(super) watermark: u64,
+    pub(super) max_canonical_bytes: u64,
+}
+
+fn apply_record_page_payload(
+    spec: RecordPageSpec<'_>,
+    workspace: Option<&SharedCompactWorkspaceBudget>,
+    payload: &[u8],
+    selection: &RecordSelection<'_>,
+    page: &mut CanonicalPageBody,
+    page_reservation: &mut Option<CompactWorkspaceReservation>,
+) -> Result<()> {
+    let id = spec.id;
+    let schema = spec.schema;
+    if spec
+        .range
+        .is_some_and(|(_, _, plaintext_bytes, _)| plaintext_bytes != payload.len() as u64)
+    {
+        return Err(corrupt("record page length disagrees with manifest"));
+    }
+    page.canonical_bytes = page
+        .canonical_bytes
+        .checked_add(payload.len() as u64)
+        .ok_or_else(|| corrupt("canonical size overflow"))?;
+    if page.canonical_bytes > spec.max_canonical_bytes {
+        return Err(corrupt("canonical byte limit"));
+    }
+    let watermark = spec.watermark;
+    let records_in_page = if is_packed_page(spec.reference) {
+        if let Some(workspace) = workspace {
+            // Cheap framing/scope validation precedes admission; owned document
+            // JSON, vector and map materialization follows it. No second read.
+            let stats = packed_vectors::inspect_packed_records(payload, id, schema, watermark)?;
+            *page_reservation = Some(
+                workspace
+                    .retain_page_records(stats, schema.dimension, CompactPageKind::Canonical)
+                    .map_err(Error::from)?,
+            );
+        }
+        packed_vectors::decode_packed_records(payload, id, schema, watermark)?
+    } else {
+        if let Some(workspace) = workspace {
+            let stats = inspect_canonical_page(payload, id, schema, watermark)?;
+            *page_reservation = Some(
+                workspace
+                    .retain_canonical_records(stats, schema.dimension)
+                    .map_err(Error::from)?,
+            );
+        }
+        decode_record_page(payload, id, schema, watermark)?.into_records()
+    };
+    if let Some((expected_first, expected_last, _, filter_bits)) = spec.range {
+        if records_in_page.first().map(|r| r.document.key.as_str()) != Some(expected_first)
+            || records_in_page.last().map(|r| r.document.key.as_str()) != Some(expected_last)
+        {
+            return Err(corrupt("record page range disagrees with contents"));
+        }
+        if let Some(bits) = filter_bits {
+            let actual = PageFilter::from_records(&records_in_page);
+            if *bits != actual {
+                return Err(corrupt("record page filter disagrees with contents"));
+            }
+        }
+    }
+    for record in records_in_page {
+        validate_record(schema, watermark, &record)
+            .map_err(|_| corrupt("invalid canonical record"))?;
+        if page
+            .last_key
+            .as_ref()
+            .is_some_and(|key| key >= &record.document.key)
+            || !page.sequences.insert(record.sequence)
+        {
+            return Err(corrupt(
+                "canonical keys or sequences are not unique/ordered",
+            ));
+        }
+        page.last_key = Some(record.document.key.clone());
+        let key = record.document.key.as_str();
+        let include = match selection {
+            RecordSelection::All | RecordSelection::Ordinal(_) => true,
+            RecordSelection::Keys(keys) => keys.contains(key),
+            RecordSelection::Page(page_sel) => {
+                page.records.len() < page_sel.limit
+                    && key > page_sel.after
+                    && !page_sel.changed.contains(key)
+            }
+        };
+        if include {
+            page.records.insert(record.document.key.clone(), record);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn read_single_record_page_with_workspace(
+    store: &dyn BlobStore,
+    spec: RecordPageSpec<'_>,
+    workspace: Option<&SharedCompactWorkspaceBudget>,
+    #[cfg(test)] drop_order_probe: bool,
+) -> Result<(
+    BTreeMap<String, VersionedDocument>,
+    u64,
+    Option<CompactWorkspaceReservation>,
+)> {
+    let mut page_reservation = None;
+    let mut page = CanonicalPageBody::new(
+        workspace,
+        #[cfg(test)]
+        drop_order_probe,
+    );
+    let payload = store.get(spec.reference).await?;
+    apply_record_page_payload(
+        spec,
+        workspace,
+        &payload,
+        &RecordSelection::All,
+        &mut page,
+        &mut page_reservation,
+    )?;
+    Ok((page.records, page.canonical_bytes, page_reservation))
+}
+
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn read_record_pages_with_workspace(
     store: &dyn BlobStore,
@@ -1022,93 +1150,29 @@ async fn read_record_pages_with_workspace(
         };
         for (&ordinal, payload) in chunk.iter().zip(payloads) {
             let reference = &checkpoint.records_pages[ordinal];
-            let range = checkpoint
-                .record_page_ranges
-                .as_ref()
-                .map(|ranges| &ranges[ordinal]);
-            if range.is_some_and(|range| range.plaintext_bytes() != payload.len() as u64) {
-                return Err(corrupt("record page length disagrees with manifest"));
-            }
-            page.canonical_bytes = page
-                .canonical_bytes
-                .checked_add(payload.len() as u64)
-                .ok_or_else(|| corrupt("canonical size overflow"))?;
-            if page.canonical_bytes > checkpoint.record_limits().1 {
-                return Err(corrupt("canonical byte limit"));
-            }
+            let range = checkpoint.record_page_ranges.as_ref().map(|ranges| {
+                let r = &ranges[ordinal];
+                (r.first(), r.last(), r.plaintext_bytes(), r.filter_bits())
+            });
             let watermark = checkpoint
                 .page_watermarks
                 .as_ref()
                 .map_or(indexed_through, |watermarks| watermarks[ordinal]);
-            let records_in_page = if is_packed_page(reference) {
-                if let Some(workspace) = workspace {
-                    // Cheap framing/scope validation precedes admission; owned document
-                    // JSON, vector and map materialization follows it. No second read.
-                    let stats =
-                        packed_vectors::inspect_packed_records(&payload, id, schema, watermark)?;
-                    page_reservation = Some(
-                        workspace
-                            .retain_page_records(
-                                stats,
-                                schema.dimension,
-                                CompactPageKind::Canonical,
-                            )
-                            .map_err(Error::from)?,
-                    );
-                }
-                packed_vectors::decode_packed_records(&payload, id, schema, watermark)?
-            } else {
-                if let Some(workspace) = workspace {
-                    let stats = inspect_canonical_page(&payload, id, schema, watermark)?;
-                    page_reservation = Some(
-                        workspace
-                            .retain_canonical_records(stats, schema.dimension)
-                            .map_err(Error::from)?,
-                    );
-                }
-                decode_record_page(&payload, id, schema, watermark)?.into_records()
-            };
-            if let Some(range) = range
-                && (records_in_page.first().map(|r| r.document.key.as_str()) != Some(range.first())
-                    || records_in_page.last().map(|r| r.document.key.as_str())
-                        != Some(range.last()))
-            {
-                return Err(corrupt("record page range disagrees with contents"));
-            }
-            if let Some(bits) = range.and_then(RecordPageRange::filter_bits) {
-                let actual = PageFilter::from_records(&records_in_page);
-                if *bits != actual {
-                    return Err(corrupt("record page filter disagrees with contents"));
-                }
-            }
-            for record in records_in_page {
-                validate_record(schema, watermark, &record)
-                    .map_err(|_| corrupt("invalid canonical record"))?;
-                if page
-                    .last_key
-                    .as_ref()
-                    .is_some_and(|key| key >= &record.document.key)
-                    || !page.sequences.insert(record.sequence)
-                {
-                    return Err(corrupt(
-                        "canonical keys or sequences are not unique/ordered",
-                    ));
-                }
-                page.last_key = Some(record.document.key.clone());
-                let key = record.document.key.as_str();
-                let include = match &selection {
-                    RecordSelection::All | RecordSelection::Ordinal(_) => true,
-                    RecordSelection::Keys(keys) => keys.contains(key),
-                    RecordSelection::Page(selection) => {
-                        page.records.len() < selection.limit
-                            && key > selection.after
-                            && !selection.changed.contains(key)
-                    }
-                };
-                if include {
-                    page.records.insert(record.document.key.clone(), record);
-                }
-            }
+            apply_record_page_payload(
+                RecordPageSpec {
+                    id,
+                    schema,
+                    reference,
+                    range,
+                    watermark,
+                    max_canonical_bytes: checkpoint.record_limits().1,
+                },
+                workspace,
+                &payload,
+                &selection,
+                &mut page,
+                &mut page_reservation,
+            )?;
             if checkpoint.record_page_ranges.is_some()
                 && matches!(&selection, RecordSelection::Page(selection) if page.records.len() == selection.limit)
             {

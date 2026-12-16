@@ -20,6 +20,24 @@ fn unit_vector(vector: &[f32]) -> Vec<f64> {
     vector.iter().map(|&x| f64::from(x) / norm).collect()
 }
 
+pub(crate) fn safe_query_coordinates(metric: Metric, vector: &[f32]) -> Vec<f64> {
+    match metric {
+        Metric::Euclidean => vector.iter().copied().map(f64::from).collect(),
+        Metric::Cosine => {
+            let norm = vector
+                .iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if norm > 0.0 && norm.is_finite() {
+                vector.iter().map(|&x| f64::from(x) / norm).collect()
+            } else {
+                vec![0.0; vector.len()]
+            }
+        }
+    }
+}
+
 pub(crate) fn dot_unrolled(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
@@ -71,7 +89,8 @@ pub(crate) fn flat_squared_distance(
     }
 }
 
-pub fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
+#[inline]
+fn squared_distance_into_f64<T: Copy + Into<f64>>(a: &[T], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut acc0 = [0.0_f64; 4];
@@ -80,15 +99,15 @@ pub fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
     let mut b_chunks = b.chunks_exact(8);
     for (ac, bc) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
         for lane in 0..4 {
-            let d0 = ac[lane] - bc[lane];
-            let d1 = ac[lane + 4] - bc[lane + 4];
+            let d0 = ac[lane].into() - bc[lane];
+            let d1 = ac[lane + 4].into() - bc[lane + 4];
             acc0[lane] = d0.mul_add(d0, acc0[lane]);
             acc1[lane] = d1.mul_add(d1, acc1[lane]);
         }
     }
     let mut rem = 0.0_f64;
     for (&x, &y) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
-        let d = x - y;
+        let d = x.into() - y;
         rem += d * d;
     }
     let sum = [
@@ -98,6 +117,10 @@ pub fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
         acc0[3] + acc1[3],
     ];
     ((sum[0] + sum[1]) + (sum[2] + sum[3])) + rem
+}
+
+pub fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
+    squared_distance_into_f64(a, b)
 }
 
 #[inline]
@@ -349,13 +372,62 @@ impl FlatCentersF32 {
         self.count
     }
 
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     pub fn dimension(&self) -> usize {
         self.dimension
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        self.centers_flat.capacity() * size_of::<f32>()
-            + self.center_norm_sq.capacity() * size_of::<f32>()
+        self.centers_flat
+            .capacity()
+            .saturating_mul(size_of::<f32>())
+            .saturating_add(
+                self.center_norm_sq
+                    .capacity()
+                    .saturating_mul(size_of::<f32>()),
+            )
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.estimated_bytes()
+    }
+
+    /// Deterministic `f64` fallback ranking from stored `f32` centers when `f32` scoring
+    /// overflows or a caller passes non-finite/degenerate coordinates.
+    pub fn rank_f64_fallback(&self, metric: Metric, vector: &[f32], top_k: usize) -> Vec<usize> {
+        if self.count == 0 || top_k == 0 {
+            return Vec::new();
+        }
+        let keep = top_k.min(self.count);
+        if self.dimension == 0
+            || vector.len() != self.dimension
+            || vector.iter().any(|x| !x.is_finite())
+        {
+            return (0..keep).collect();
+        }
+        let query = safe_query_coordinates(metric, vector);
+        let mut ranked: Vec<(usize, f64)> = (0..self.count)
+            .map(|idx| {
+                let start = idx * self.dimension;
+                let center = &self.centers_flat[start..start + self.dimension];
+                (idx, squared_distance_into_f64(center, &query))
+            })
+            .collect();
+        if keep < ranked.len() {
+            ranked.select_nth_unstable_by(keep, |a, b| {
+                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+            });
+            ranked.truncate(keep);
+        }
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.into_iter().map(|(idx, _)| idx).collect()
     }
 
     /// Ranks centers against `vector`, returning up to `top_k` ordinals sorted by `(dist, ordinal)`.
@@ -1181,5 +1253,27 @@ mod tests {
             flat.squared_distances_for_f32_subset(&q_f32[..dim - 1], &[0])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn flat_centers_f32_f64_fallback_matches_rank_centers_across_overflow_and_ties() {
+        let rows = vec![
+            vec![0.0_f64; 16],
+            {
+                let mut r = vec![0.0_f64; 16];
+                for x in &mut r[9..16] {
+                    *x = (2.0_f64).powi(38);
+                }
+                r
+            },
+            vec![(2.0_f64).powi(30); 16],
+        ];
+        let flat = FlatCentersF32::from_f64_rows(&rows).unwrap();
+        let mut query = vec![0.0_f32; 16];
+        query[0] = (2.0_f32).powi(65);
+        assert!(flat.rank(Metric::Euclidean, &query, 3).is_none());
+        let expected = crate::rank_centers(Metric::Euclidean, &rows, &query, 3);
+        let actual = flat.rank_f64_fallback(Metric::Euclidean, &query, 3);
+        assert_eq!(actual, expected);
     }
 }

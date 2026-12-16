@@ -103,7 +103,7 @@ impl RecordPageRange {
     }
 
     pub fn filter_summary(&self) -> Option<[u64; 4]> {
-        self.filter_bits.as_ref().map(|bits| bits.0)
+        self.filter_bits.as_ref().map(PageFilter::summary_words)
     }
 
     pub fn set_filter_bits(&mut self, filter_bits: Option<PageFilter>) {
@@ -121,6 +121,10 @@ impl RecordPageRange {
 pub struct PageFilter([u64; 4]);
 
 impl PageFilter {
+    pub fn summary_words(&self) -> [u64; 4] {
+        self.0
+    }
+
     pub fn from_records<'a>(records: impl IntoIterator<Item = &'a VersionedDocument>) -> Self {
         let mut summary = Self::default();
         for record in records {

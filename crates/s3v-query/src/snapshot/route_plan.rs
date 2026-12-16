@@ -221,7 +221,7 @@ fn count_resident_all_packed_pages(
             let page = directory.page_identity(ordinal);
             cache.packed_pages.peek_exists_ref(&CheckpointPageKeyRef {
                 checkpoint: key,
-                object: page.object,
+                object: page.object.as_ref(),
             })
         })
         .count()
@@ -332,7 +332,6 @@ fn cached_hierarchical_ann_estimate(
     metric: s3v_proto::Metric,
     request: CentroidQuery<'_>,
     filter: &Filter,
-    l0_centers: &[Vec<f64>],
     estimate_ann: impl Fn(
         &dyn ProtectedCheckpointView,
         usize,
@@ -341,16 +340,18 @@ fn cached_hierarchical_ann_estimate(
         usize,
     ) -> QueryRouteEstimate,
 ) -> Option<QueryRouteEstimate> {
-    if l0_centers.is_empty() || request.probes == 0 {
+    let l0_len = directory.hierarchical_l0_centers_len();
+    if l0_len == 0 || request.probes == 0 {
         return None;
     }
-    let initial_l0 = super::hierarchical_search::active_l0_probes(None).min(l0_centers.len());
-    let l0_order = directory
-        .hierarchical_l0_centers_f32()
-        .and_then(|flat| flat.rank(metric, request.vector, l0_centers.len()))
-        .unwrap_or_else(|| {
-            s3v_index::rank_centers(metric, l0_centers, request.vector, l0_centers.len())
-        });
+    let initial_l0 = super::hierarchical_search::active_l0_probes(None).min(l0_len);
+    let l0_order = if let Some(flat) = directory.hierarchical_l0_centers_f32() {
+        flat.rank(metric, request.vector, l0_len)
+            .unwrap_or_else(|| flat.rank_f64_fallback(metric, request.vector, l0_len))
+    } else {
+        let l0_centers = directory.hierarchical_l0_centers()?;
+        s3v_index::rank_centers(metric, l0_centers, request.vector, l0_len)
+    };
     let initial_l0 = initial_l0.min(l0_order.len());
     if initial_l0 == 0 {
         return None;
@@ -503,7 +504,7 @@ pub async fn plan_filtered_query<'query>(
                             let hit = check_packed_cache
                                 && cache.packed_pages.peek_exists_ref(&CheckpointPageKeyRef {
                                     checkpoint: &key,
-                                    object: page.object,
+                                    object: page.object.as_ref(),
                                 });
                             Some((
                                 pages + 1,
@@ -521,7 +522,7 @@ pub async fn plan_filtered_query<'query>(
             Some((0, 0_u64, 0_u64, 0_usize))
         } else {
             let has_ann_index =
-                directory.clusters().is_some() || directory.hierarchical_l0_centers().is_some();
+                directory.clusters().is_some() || directory.has_hierarchical_l0_centers();
             let max_exact_scan_pages = request
                 .probes
                 .max(HIERARCHICAL_RESIDENT_PACKED_PAGE_LIMIT)
@@ -529,20 +530,23 @@ pub async fn plan_filtered_query<'query>(
                 .max(64);
             let mut acc = Some((0_usize, 0_u64, 0_u64, 0_usize));
             for ordinal in 0..directory.page_count() {
-                let page = directory.page_identity(ordinal);
                 let may_match = if let Some(bits) = directory.page_filter_bits(ordinal) {
                     compiled.may_match(bits)
-                } else if page.summary.is_some() {
-                    directory.page_may_match(ordinal, filter)
                 } else {
-                    acc = None;
-                    break;
+                    let page = directory.page_identity(ordinal);
+                    if page.summary.is_some() {
+                        directory.page_may_match(ordinal, filter)
+                    } else {
+                        acc = None;
+                        break;
+                    }
                 };
                 if may_match {
+                    let page = directory.page_identity(ordinal);
                     let hit = check_packed_cache
                         && cache.packed_pages.peek_exists_ref(&CheckpointPageKeyRef {
                             checkpoint: &key,
-                            object: page.object,
+                            object: page.object.as_ref(),
                         });
                     if let Some((pages, bytes, plaintext, resident)) = acc.as_mut() {
                         *pages += 1;
@@ -615,13 +619,17 @@ pub async fn plan_filtered_query<'query>(
     if request.probes > 0
         && let Some(packed) = plan.packed
     {
-        let l0_centers = directory.hierarchical_l0_centers();
-        let l0_count = l0_centers.map_or_else(|| directory.hierarchical_l0_count(), |c| c.len());
+        let has_l0 = directory.has_hierarchical_l0_centers();
+        let l0_count = if has_l0 {
+            directory.hierarchical_l0_centers_len()
+        } else {
+            directory.hierarchical_l0_count()
+        };
         let small_vs_l0 = packed.pages <= 2 && l0_count > packed.pages;
         let resident_small_packed = packed.cold_gets == 0
             && packed.pages <= HIERARCHICAL_RESIDENT_PACKED_PAGE_LIMIT
             && packed.eligible_rows_upper_bound <= HIERARCHICAL_RESIDENT_PACKED_ROWS_LIMIT;
-        if (l0_centers.is_some() || l0_count > 0) && (small_vs_l0 || resident_small_packed) {
+        if (has_l0 || l0_count > 0) && (small_vs_l0 || resident_small_packed) {
             plan.decision = QueryRouteDecision::PackedExact;
             plan.reason = if packed.cold_gets == 0 {
                 QueryRouteChoiceReason::PackedResidentExact
@@ -681,9 +689,7 @@ pub async fn plan_filtered_query<'query>(
             request,
             ranked.into_iter().map(|(ordinal, _)| ordinal).collect(),
         ));
-    } else if request.probes > 0
-        && let Some(l0_centers) = directory.hierarchical_l0_centers()
-    {
+    } else if request.probes > 0 && directory.has_hierarchical_l0_centers() {
         plan.ann = cached_hierarchical_ann_estimate(
             directory.as_ref(),
             cache,
@@ -691,7 +697,6 @@ pub async fn plan_filtered_query<'query>(
             snapshot.schema.metric,
             request,
             filter,
-            l0_centers,
             estimate_ann,
         );
     }
@@ -961,7 +966,7 @@ mod tests {
 
             fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.pages[ordinal],
+                    object: std::borrow::Cow::Borrowed(&self.pages[ordinal]),
                     watermark: 100,
                     first: "a",
                     last: "z",
@@ -1298,7 +1303,7 @@ mod tests {
         fn page_identity(&self, ordinal: usize) -> super::super::CanonicalPageIdentity<'_> {
             let (object, plaintext_bytes) = &self.packed_pages[ordinal];
             super::super::CanonicalPageIdentity {
-                object,
+                object: std::borrow::Cow::Borrowed(object),
                 watermark: 100,
                 first: "a",
                 last: "z",
@@ -2494,7 +2499,7 @@ mod tests {
             }
             fn page_identity(&self, ordinal: usize) -> CanonicalPageIdentity<'_> {
                 CanonicalPageIdentity {
-                    object: &self.pages[ordinal].0,
+                    object: std::borrow::Cow::Borrowed(&self.pages[ordinal].0),
                     watermark: 100,
                     first: "a",
                     last: "z",
