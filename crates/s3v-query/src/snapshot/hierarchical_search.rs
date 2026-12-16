@@ -253,7 +253,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         } else {
             base_rerank
         };
-        let (mut best_hits, mut best_records, initial_truncated) =
+        let (mut best_hits, mut best_records, initial_truncated, globally_pruned) =
             compact_search::search_compact_pages_timed_with_truncation(
                 blobs,
                 cache,
@@ -282,7 +282,10 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     .min(max_candidates)
                     .max(request.top_k),
             );
-            if initial_truncated && !initial_clusters.is_empty() && expanded_rerank != rerank_limit
+            if !globally_pruned
+                && initial_truncated
+                && !initial_clusters.is_empty()
+                && expanded_rerank != rerank_limit
             {
                 let (retry_hits, retry_records) = compact_search::search_compact_pages_timed(
                     blobs,
@@ -2310,5 +2313,495 @@ mod tests {
         );
         assert_eq!(reads_b[&k0b].load(Ordering::SeqCst), 2);
         assert_eq!(reads_b[&k1b].load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn hierarchical_filtered_global_pruning_preserves_l0_partition_expansion() {
+        use crate::snapshot::{ProtectedCheckpointFactory, SnapshotRead, SnapshotReadRef};
+        use bytes::Bytes;
+        use s3v_proto::*;
+        use std::{
+            collections::{BTreeSet, HashMap},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct NoopStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for NoopStore {
+            async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                unreachable!()
+            }
+        }
+        struct EmptyFactory;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for EmptyFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<super::super::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<super::super::ProtectedView> {
+                unreachable!()
+            }
+        }
+
+        struct TestBatch {
+            page: s3v_index::compact_candidates::OwnedPage,
+        }
+        #[async_trait::async_trait]
+        impl super::super::ProtectedCandidateBatch for TestBatch {
+            fn frame_for_member(
+                &self,
+                member: usize,
+            ) -> Result<Option<super::super::CandidateFrame<'_>>> {
+                Ok((member == 0).then(|| super::super::CandidateFrame::from_decoded(&self.page)))
+            }
+            fn frames(&self, _: usize) -> Result<Vec<(usize, super::super::CandidateFrame<'_>)>> {
+                Ok(vec![(
+                    0,
+                    super::super::CandidateFrame::from_decoded(&self.page),
+                )])
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                1024
+            }
+        }
+
+        struct L0ExpandView {
+            l0_centers: Vec<Vec<f64>>,
+            partitions: Vec<Arc<HierarchicalL1Partition>>,
+            batches: HashMap<String, Arc<dyn super::super::ProtectedCandidateBatch>>,
+            docs: Vec<VersionedDocument>,
+            cand_reads: Arc<HashMap<String, AtomicUsize>>,
+            rerank_reads: Arc<HashMap<String, AtomicUsize>>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for L0ExpandView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                self.partitions.len()
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> super::super::CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: super::super::SnapshotReadRef<'_>,
+                l0_idx: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                Ok(Arc::clone(&self.partitions[l0_idx]))
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                Some(s3v_index::Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &super::super::SharedDecodedCentroidPageBudget,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                workspace: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                self.rerank_reads[&reference.key].fetch_add(1, Ordering::SeqCst);
+                let target_prefix = if reference.key.starts_with("rerank-0") {
+                    "p0-"
+                } else {
+                    "p1-"
+                };
+                let map: Records = self
+                    .docs
+                    .iter()
+                    .filter(|d| d.document.key.starts_with(target_prefix))
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    super::super::CompactPageKind::Canonical,
+                )?;
+                Ok(super::super::CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn super::super::ProtectedCandidateBatch>> {
+                self.cand_reads[&reference.key].fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.batches[&reference.key]))
+            }
+        }
+
+        let make_custom_part = |case: &str, l0: usize, docs: Vec<VersionedDocument>| {
+            let payload = s3v_index::compact_candidates::encode(
+                s3v_index::Encoding::Int8,
+                &[0.0, 0.0],
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let page =
+                s3v_index::compact_candidates::decode_owned(&payload, s3v_index::Encoding::Int8, 2)
+                    .unwrap();
+            let cand_key = format!("cand-{l0}-{case}");
+            let rerank_key = format!("rerank-{l0}-{case}");
+            let cluster = Cluster {
+                center: vec![if l0 == 0 { 0.0 } else { 5.0 }, 0.0],
+                pages: vec![ObjectRef {
+                    key: cand_key.clone(),
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                encoding: Some(s3v_index::Encoding::Int8),
+                rerank_pages: vec![ObjectRef {
+                    key: rerank_key.clone(),
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            };
+            let part = Arc::new(HierarchicalL1Partition::new(
+                l0,
+                vec![cluster],
+                Some(s3v_index::Encoding::Int8),
+                false,
+            ));
+            (
+                cand_key,
+                rerank_key,
+                part,
+                Arc::new(TestBatch { page }),
+                docs,
+            )
+        };
+
+        let store = NoopStore;
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("keep"),
+        };
+        let req = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 4,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let budget = super::super::SharedWalBatchBudget::with_capacity(
+            4 * 1024 * 1024,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let workspace = super::super::SharedCompactWorkspaceBudget::with_capacity(
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 256,
+            object: ObjectRef {
+                key: "hier-global-prune-manifest".into(),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snap = Snapshot {
+            wal_floor: 256,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 256,
+            slot_cut: None,
+        };
+
+        let p0_partial = vec![
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "p0-miss-near".into(),
+                    vector: vec![0.316, 0.0], // dist ~ 0.10 <= 0.40 cutoff, fails metadata filter
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("skip"))]),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: Document {
+                    key: "p0-miss-far".into(),
+                    vector: vec![0.894, 0.0], // dist ~ 0.80 > 0.40 cutoff -> pruned by cutoff!
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("skip"))]),
+                    text: None,
+                },
+            },
+        ];
+        let p0_complete = vec![VersionedDocument {
+            sequence: 3,
+            document: Document {
+                key: "p0-miss-only".into(),
+                vector: vec![0.894, 0.0], // dist ~ 0.80 > 0.40 cutoff -> complete initial prune!
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!("skip"))]),
+                text: None,
+            },
+        }];
+        let mut p0_truncated = Vec::with_capacity(37);
+        for i in 0..4usize {
+            p0_truncated.push(VersionedDocument {
+                sequence: 4 + i as u64,
+                document: Document {
+                    key: format!("p0-near-miss-{i}"),
+                    vector: vec![0.316, 0.0], // dist ~ 0.10 <= 0.40 cutoff, fails metadata filter
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("skip"))]),
+                    text: None,
+                },
+            });
+        }
+        for i in 0..32usize {
+            p0_truncated.push(VersionedDocument {
+                sequence: 8 + i as u64,
+                document: Document {
+                    key: format!("p0-far-miss-{i}"),
+                    vector: vec![0.894 + (i as f32) * 0.01, 0.0], // dist >= 0.80 > 0.40 cutoff
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("skip"))]),
+                    text: None,
+                },
+            });
+        }
+        p0_truncated.push(VersionedDocument {
+            sequence: 40,
+            document: Document {
+                key: "p0-hit-far".into(),
+                vector: vec![2.0, 0.0], // dist = 4.0, truncated past initial rerank_limit=32
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!("keep"))]),
+                text: None,
+            },
+        });
+
+        for (case, p0_docs, expected_p0_reranks) in [
+            ("partial", p0_partial, 1usize),
+            ("complete", p0_complete, 0usize),
+            ("truncated_retry_suppressed", p0_truncated, 1usize),
+        ] {
+            let (k0, rk0, p0, b0, mut d0) = make_custom_part(case, 0, p0_docs);
+            let p1_hit = vec![VersionedDocument {
+                sequence: 10,
+                document: Document {
+                    key: "p1-hit-0".into(),
+                    vector: vec![0.1, 0.0], // dist = 0.01 in unexplored L0[1]!
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("keep"))]),
+                    text: None,
+                },
+            }];
+            let (k1, rk1, p1, b1, d1) = make_custom_part(case, 1, p1_hit);
+            d0.extend(d1);
+            let reads = Arc::new(HashMap::from([
+                (k0.clone(), AtomicUsize::new(0)),
+                (k1.clone(), AtomicUsize::new(0)),
+            ]));
+            let rerank_reads = Arc::new(HashMap::from([
+                (rk0.clone(), AtomicUsize::new(0)),
+                (rk1.clone(), AtomicUsize::new(0)),
+            ]));
+            let view: super::super::ProtectedView = Arc::new(L0ExpandView {
+                l0_centers: vec![vec![0.0, 0.0], vec![5.0, 0.0]],
+                partitions: vec![p0, p1],
+                batches: HashMap::from([
+                    (
+                        k0.clone(),
+                        b0 as Arc<dyn super::super::ProtectedCandidateBatch>,
+                    ),
+                    (
+                        k1.clone(),
+                        b1 as Arc<dyn super::super::ProtectedCandidateBatch>,
+                    ),
+                ]),
+                docs: d0,
+                cand_reads: Arc::clone(&reads),
+                rerank_reads: Arc::clone(&rerank_reads),
+            });
+            let id = IndexId {
+                tenant: format!("t-{case}"),
+                index: format!("idx-{case}"),
+            };
+            let key =
+                super::super::CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+            let cache = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(EmptyFactory),
+                Arc::new(super::super::UnitObserver),
+            );
+            cache.centroid_directories.remember(key, view, 1024);
+
+            // Sibling establishes proven cutoff at 0.40 so L0[0] sees globally_pruned = true.
+            let coord = Arc::new(
+                compact_search::GlobalRerankCoordinator::new_filtered_with_cutoff(2, 1, None),
+            );
+            let (hier_res, _) = tokio::join!(
+                compact_search::with_global_rerank_shard(coord.clone(), 0, async {
+                    with_hierarchical_l0_probes(1, async {
+                        search_hierarchical_snapshot(
+                            &store,
+                            &id,
+                            &snap,
+                            &cache,
+                            &budget,
+                            Arc::clone(&cpu),
+                            &workspace,
+                            None,
+                            req,
+                            1,
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .expect("hierarchical search result")
+                    })
+                    .await
+                }),
+                compact_search::with_global_rerank_shard(coord.clone(), 1, async {
+                    coord
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::Int8,
+                            vec![compact_search::GlobalRerankCandidate {
+                                distance: 0.40,
+                                sequence: 99,
+                                local_idx: 0,
+                                proven_match: true,
+                            }],
+                        )
+                        .await
+                }),
+            );
+            let (hits, _) = hier_res;
+            assert_eq!(
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec!["p1-hit-0"],
+                "{case} initial global prune must still expand L0[1] and recover p1-hit-0"
+            );
+            assert_eq!(
+                reads[&k0].load(Ordering::SeqCst),
+                1,
+                "{case} L0[0] should read once without retry"
+            );
+            assert_eq!(
+                rerank_reads[&rk0].load(Ordering::SeqCst),
+                expected_p0_reranks,
+                "{case} L0[0] canonical rerank read count must prove global pruning"
+            );
+            assert_eq!(
+                reads[&k1].load(Ordering::SeqCst),
+                1,
+                "{case} L0[1] must expand on underfill"
+            );
+            assert_eq!(
+                rerank_reads[&rk1].load(Ordering::SeqCst),
+                1,
+                "{case} L0[1] must fetch its canonical rerank page"
+            );
+        }
     }
 }

@@ -91,12 +91,26 @@ pub(super) fn prescore_filter_masks_enabled() -> bool {
         .unwrap_or_else(|_| default_prescore_filter_masks())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GlobalRerankCandidate {
+    pub(super) distance: f64,
+    pub(super) sequence: u64,
+    pub(super) local_idx: usize,
+    pub(super) proven_match: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GlobalRerankSelection {
+    pub(super) keep: Vec<usize>,
+    pub(super) pruned_by_cutoff: bool,
+}
+
 enum GlobalSlotState {
     Pending,
     Left,
     Submitted {
         encoding: s3v_index::Encoding,
-        scores: Vec<(f64, u64, usize)>,
+        candidates: Vec<GlobalRerankCandidate>,
     },
 }
 
@@ -105,6 +119,7 @@ struct QuorumWatermark {
     encoding: s3v_index::Encoding,
     cutoff_distance: Option<f64>,
     global_budget: usize,
+    preserve_cutoff_ties: bool,
 }
 
 struct GlobalRerankInner {
@@ -115,12 +130,12 @@ struct GlobalRerankInner {
     quorum_deadline: Option<tokio::time::Instant>,
     quorum_watermark: Option<QuorumWatermark>,
     skip_pruning: bool,
-    selection: Option<Vec<Vec<usize>>>,
+    selection: Option<Vec<GlobalRerankSelection>>,
 }
 
 enum GlobalSubmitOutcome {
     Wait { notify: bool },
-    Ready(Option<Vec<usize>>),
+    Ready(Option<GlobalRerankSelection>),
 }
 
 struct GlobalApproxCutoffInner {
@@ -156,6 +171,7 @@ impl GlobalApproxCutoff {
 pub struct GlobalRerankCoordinator {
     global_budget: usize,
     quorum_grace: Duration,
+    preserve_cutoff_ties: bool,
     cutoff: Option<Arc<GlobalApproxCutoff>>,
     inner: Mutex<GlobalRerankInner>,
     notify: Notify,
@@ -184,6 +200,20 @@ impl GlobalRerankCoordinator {
         )
     }
 
+    pub fn new_filtered_with_cutoff(
+        expected_shards: usize,
+        global_budget: usize,
+        cutoff: Option<Arc<GlobalApproxCutoff>>,
+    ) -> Self {
+        Self::with_quorum_grace_cutoff_and_ties(
+            expected_shards,
+            global_budget,
+            DEFAULT_GLOBAL_RERANK_QUORUM_GRACE,
+            cutoff,
+            true,
+        )
+    }
+
     pub fn with_quorum_grace(
         expected_shards: usize,
         global_budget: usize,
@@ -198,6 +228,22 @@ impl GlobalRerankCoordinator {
         quorum_grace: Duration,
         cutoff: Option<Arc<GlobalApproxCutoff>>,
     ) -> Self {
+        Self::with_quorum_grace_cutoff_and_ties(
+            expected_shards,
+            global_budget,
+            quorum_grace,
+            cutoff,
+            false,
+        )
+    }
+
+    pub fn with_quorum_grace_cutoff_and_ties(
+        expected_shards: usize,
+        global_budget: usize,
+        quorum_grace: Duration,
+        cutoff: Option<Arc<GlobalApproxCutoff>>,
+        preserve_cutoff_ties: bool,
+    ) -> Self {
         let slots = (0..expected_shards)
             .map(|_| GlobalSlotState::Pending)
             .collect();
@@ -205,6 +251,7 @@ impl GlobalRerankCoordinator {
         Self {
             global_budget,
             quorum_grace,
+            preserve_cutoff_ties,
             cutoff,
             inner: Mutex::new(GlobalRerankInner {
                 slots,
@@ -248,24 +295,31 @@ impl GlobalRerankCoordinator {
         inner: &mut GlobalRerankInner,
         global_budget: usize,
         cutoff: Option<&GlobalApproxCutoff>,
+        preserve_cutoff_ties: bool,
         is_quorum: bool,
     ) {
         if inner.selection.is_some() || inner.quorum_watermark.is_some() || inner.skip_pruning {
             return;
         }
-        let total_scores: usize = inner
+        let mut expected_encoding: Option<s3v_index::Encoding> = None;
+        let proven_scores: usize = inner
             .slots
             .iter()
             .filter_map(|state| match state {
-                GlobalSlotState::Submitted { scores, .. } => Some(scores.len()),
+                GlobalSlotState::Submitted { candidates, .. } => {
+                    Some(candidates.iter().filter(|c| c.proven_match).count())
+                }
                 _ => None,
             })
             .sum();
-        let mut expected_encoding: Option<s3v_index::Encoding> = None;
-        let mut combined: Vec<(f64, u64, usize, usize)> =
-            Vec::with_capacity(total_scores.saturating_add(cutoff.map_or(0, |c| c.budget)));
+        let mut proven: Vec<(f64, u64, usize, usize)> =
+            Vec::with_capacity(proven_scores.saturating_add(cutoff.map_or(0, |c| c.budget)));
         for (slot, state) in inner.slots.iter().enumerate() {
-            if let GlobalSlotState::Submitted { encoding, scores } = state {
+            if let GlobalSlotState::Submitted {
+                encoding,
+                candidates,
+            } = state
+            {
                 if let Some(first) = expected_encoding {
                     if *encoding != first {
                         inner.skip_pruning = true;
@@ -283,8 +337,15 @@ impl GlobalRerankCoordinator {
                 } else {
                     expected_encoding = Some(*encoding);
                 }
-                for &(distance, sequence, local_idx) in scores {
-                    combined.push((distance, sequence, slot + 1, local_idx));
+                for candidate in candidates {
+                    if candidate.proven_match {
+                        proven.push((
+                            candidate.distance,
+                            candidate.sequence,
+                            slot + 1,
+                            candidate.local_idx,
+                        ));
+                    }
                 }
             }
         }
@@ -306,7 +367,7 @@ impl GlobalRerankCoordinator {
             } else if !shared_inner.mixed_encoding {
                 for &(distance, sequence) in &shared_inner.best {
                     // Slot order `0` lets existing cross-wave survivors win exact `(distance, sequence)` ties.
-                    combined.push((distance, sequence, 0, 0));
+                    proven.push((distance, sequence, 0, 0));
                 }
             }
         }
@@ -317,15 +378,15 @@ impl GlobalRerankCoordinator {
                 .then_with(|| a.3.cmp(&b.3))
         };
         let cutoff_distance = if global_budget == 0 {
-            combined.clear();
+            proven.clear();
             None
-        } else if combined.len() > global_budget {
-            combined.select_nth_unstable_by(global_budget - 1, cmp);
-            let cutoff = combined[global_budget - 1].0;
-            combined.truncate(global_budget);
+        } else if proven.len() > global_budget {
+            proven.select_nth_unstable_by(global_budget - 1, cmp);
+            let cutoff = proven[global_budget - 1].0;
+            proven.truncate(global_budget);
             Some(cutoff)
-        } else if combined.len() == global_budget {
-            combined
+        } else if proven.len() == global_budget {
+            proven
                 .iter()
                 .map(|(distance, ..)| *distance)
                 .max_by(f64::total_cmp)
@@ -336,20 +397,52 @@ impl GlobalRerankCoordinator {
             && !shared_inner.mixed_encoding
             && let Some(shared) = cutoff
         {
+            if proven.len() > shared.budget {
+                proven.sort_unstable_by(cmp);
+            }
             shared_inner.encoding = Some(enc);
             shared_inner.best.clear();
             shared_inner.best.extend(
-                combined
+                proven
                     .iter()
                     .take(shared.budget)
                     .map(|&(distance, sequence, ..)| (distance, sequence)),
             );
         }
         drop(cutoff_guard);
-        let mut selection = vec![Vec::new(); inner.slots.len()];
-        for (_, _, slot_plus_one, local_idx) in combined {
-            if slot_plus_one > 0 {
-                selection[slot_plus_one - 1].push(local_idx);
+        let mut selection = vec![GlobalRerankSelection::default(); inner.slots.len()];
+        if preserve_cutoff_ties {
+            for (slot, state) in inner.slots.iter().enumerate() {
+                if let GlobalSlotState::Submitted { candidates, .. } = state {
+                    let slot_sel = &mut selection[slot];
+                    for candidate in candidates {
+                        if cutoff_distance.is_none_or(|limit| candidate.distance <= limit) {
+                            slot_sel.keep.push(candidate.local_idx);
+                        }
+                    }
+                    slot_sel.pruned_by_cutoff =
+                        cutoff_distance.is_some() && slot_sel.keep.len() < candidates.len();
+                }
+            }
+        } else {
+            for (_, _, slot_plus_one, local_idx) in proven {
+                if slot_plus_one > 0 {
+                    selection[slot_plus_one - 1].keep.push(local_idx);
+                }
+            }
+            for (slot, state) in inner.slots.iter().enumerate() {
+                if let GlobalSlotState::Submitted { candidates, .. } = state {
+                    let slot_sel = &mut selection[slot];
+                    for candidate in candidates {
+                        if !candidate.proven_match
+                            && cutoff_distance.is_none_or(|limit| candidate.distance <= limit)
+                        {
+                            slot_sel.keep.push(candidate.local_idx);
+                        }
+                    }
+                    slot_sel.pruned_by_cutoff =
+                        cutoff_distance.is_some() && slot_sel.keep.len() < candidates.len();
+                }
             }
         }
         inner.selection = Some(selection);
@@ -358,6 +451,7 @@ impl GlobalRerankCoordinator {
                 encoding,
                 cutoff_distance,
                 global_budget,
+                preserve_cutoff_ties,
             });
         }
     }
@@ -365,26 +459,55 @@ impl GlobalRerankCoordinator {
     fn select_late_against_watermark(
         watermark: &QuorumWatermark,
         encoding: s3v_index::Encoding,
-        mut scores: Vec<(f64, u64, usize)>,
-    ) -> Option<Vec<usize>> {
+        candidates: Vec<GlobalRerankCandidate>,
+    ) -> Option<GlobalRerankSelection> {
         if encoding != watermark.encoding {
             return None;
         }
-        scores.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let mut kept = Vec::with_capacity(scores.len().min(watermark.global_budget));
-        for (distance, _, local_idx) in scores.into_iter().take(watermark.global_budget) {
-            if let Some(limit) = watermark.cutoff_distance
-                && distance > limit
-            {
-                break;
+        let total_submitted = candidates.len();
+        let mut keep = Vec::with_capacity(candidates.len());
+        if watermark.preserve_cutoff_ties {
+            for candidate in candidates {
+                if watermark
+                    .cutoff_distance
+                    .is_none_or(|limit| candidate.distance <= limit)
+                {
+                    keep.push(candidate.local_idx);
+                }
             }
-            kept.push(local_idx);
+        } else {
+            let mut proven = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                if candidate.proven_match {
+                    proven.push(candidate);
+                } else if watermark
+                    .cutoff_distance
+                    .is_none_or(|limit| candidate.distance <= limit)
+                {
+                    keep.push(candidate.local_idx);
+                }
+            }
+            proven.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.sequence.cmp(&b.sequence))
+                    .then_with(|| a.local_idx.cmp(&b.local_idx))
+            });
+            for candidate in proven.into_iter().take(watermark.global_budget) {
+                if watermark
+                    .cutoff_distance
+                    .is_some_and(|limit| candidate.distance > limit || candidate.distance.is_nan())
+                {
+                    break;
+                }
+                keep.push(candidate.local_idx);
+            }
         }
-        Some(kept)
+        let pruned_by_cutoff = watermark.cutoff_distance.is_some() && keep.len() < total_submitted;
+        Some(GlobalRerankSelection {
+            keep,
+            pruned_by_cutoff,
+        })
     }
 
     fn leave(&self, slot: usize) {
@@ -405,6 +528,7 @@ impl GlobalRerankCoordinator {
                         &mut inner,
                         self.global_budget,
                         self.cutoff.as_deref(),
+                        self.preserve_cutoff_ties,
                         false,
                     );
                     true
@@ -422,15 +546,15 @@ impl GlobalRerankCoordinator {
         }
     }
 
-    /// Submit one shard's candidate distances `(distance, sequence, local_idx)` and wait until all
+    /// Submit one shard's candidate distances and filter certainty states and wait until all
     /// participating shards finish or quorum grace expires ahead of slow stragglers. Returns
-    /// `Some(retained_indices)` or `None` if cross-shard pruning is disabled/aborted.
+    /// `Some(selection)` or `None` if cross-shard pruning is disabled/aborted.
     pub(super) async fn submit_and_wait(
         &self,
         slot: usize,
         encoding: s3v_index::Encoding,
-        scores: Vec<(f64, u64, usize)>,
-    ) -> Option<Vec<usize>> {
+        candidates: Vec<GlobalRerankCandidate>,
+    ) -> Option<GlobalRerankSelection> {
         let immediate = {
             let mut inner = self.inner.lock().expect("global rerank lock");
             if inner.skip_pruning {
@@ -450,14 +574,17 @@ impl GlobalRerankCoordinator {
                 *slot_state = GlobalSlotState::Left;
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.left_count += 1;
-                let kept = Self::select_late_against_watermark(&watermark, encoding, scores);
+                let kept = Self::select_late_against_watermark(&watermark, encoding, candidates);
                 GlobalSubmitOutcome::Ready(kept)
             } else {
                 let slot_state = inner.slots.get_mut(slot)?;
                 if !matches!(*slot_state, GlobalSlotState::Pending) {
                     return None;
                 }
-                *slot_state = GlobalSlotState::Submitted { encoding, scores };
+                *slot_state = GlobalSlotState::Submitted {
+                    encoding,
+                    candidates,
+                };
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.submitted_count += 1;
                 if inner.pending_count == 0 {
@@ -465,6 +592,7 @@ impl GlobalRerankCoordinator {
                         &mut inner,
                         self.global_budget,
                         self.cutoff.as_deref(),
+                        self.preserve_cutoff_ties,
                         false,
                     );
                     GlobalSubmitOutcome::Wait { notify: true }
@@ -522,6 +650,7 @@ impl GlobalRerankCoordinator {
                                         &mut inner,
                                         self.global_budget,
                                         self.cutoff.as_deref(),
+                                        self.preserve_cutoff_ties,
                                         true,
                                     );
                                     finalize_notify = true;
@@ -940,7 +1069,10 @@ pub(super) async fn search_centroid_pages_overlay(
 }
 
 pub(super) const CLUSTER_NONE: u16 = u16::MAX;
-const CLUSTER_ROW_NONE: u32 = u32::MAX;
+const CLUSTER_ROW_NONE_VALUE: u32 = 0x7FFF_FFFF;
+#[cfg(test)]
+const CLUSTER_ROW_NONE: u32 = CLUSTER_ROW_NONE_VALUE;
+const CLUSTER_ROW_PROVEN_BIT: u32 = 1u32 << 31;
 
 /// Small-string optimized document key for compact ANN candidates.
 /// Stores keys up to 46 UTF-8 bytes inline (covering 36-byte UUIDs and 40-byte
@@ -1088,14 +1220,25 @@ impl CompactCandidate {
 
     #[inline]
     pub(super) fn cluster_row(&self) -> Option<u32> {
-        (self.cluster_row != CLUSTER_ROW_NONE).then_some(self.cluster_row)
+        let row = self.cluster_row & !CLUSTER_ROW_PROVEN_BIT;
+        (row != CLUSTER_ROW_NONE_VALUE).then_some(row)
     }
 
     #[inline]
-    fn from_cluster_row(row: Option<u32>) -> u32 {
-        match row {
-            Some(value) if value != CLUSTER_ROW_NONE => value,
-            _ => CLUSTER_ROW_NONE,
+    pub(super) fn proven_filter_match(&self) -> bool {
+        (self.cluster_row & CLUSTER_ROW_PROVEN_BIT) != 0
+    }
+
+    #[inline]
+    fn pack_cluster_row(row: Option<u32>, proven_filter_match: bool) -> u32 {
+        let base = match row {
+            Some(value) if value < CLUSTER_ROW_NONE_VALUE => value,
+            _ => CLUSTER_ROW_NONE_VALUE,
+        };
+        if proven_filter_match {
+            base | CLUSTER_ROW_PROVEN_BIT
+        } else {
+            base
         }
     }
 }
@@ -1236,11 +1379,13 @@ impl CompactCandidateHeap {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn replace_worst_fields(
         &mut self,
         distance: f64,
         key: &str,
-        cluster_row: u32,
+        cluster_row: Option<u32>,
+        proven_filter_match: bool,
         ordinal: u16,
         cluster: u16,
         sequence: u64,
@@ -1250,7 +1395,7 @@ impl CompactCandidateHeap {
         let worst = &mut self.slots[root_slot];
         worst.distance = distance;
         worst.key.assign(key);
-        worst.cluster_row = cluster_row;
+        worst.cluster_row = CompactCandidate::pack_cluster_row(cluster_row, proven_filter_match);
         worst.ordinal = ordinal;
         worst.cluster = cluster;
         worst.sequence = sequence;
@@ -1782,6 +1927,7 @@ struct CompactScoreContext<'a> {
     cursor: u64,
     has_changed: bool,
     changed: &'a BTreeSet<String>,
+    has_filter: bool,
     limit: usize,
     top_k: usize,
     overlay_eligible: usize,
@@ -2024,6 +2170,7 @@ fn score_compact_frame(
         None => None,
     };
     let eligible_mask = mask_info.map(|(words, _)| words);
+    let proven_filter_match = !ctx.has_filter || eligible_mask.is_some();
     let eligible = frame.score_threshold_with_cluster_scorer_masked(
         scorer,
         target.center.as_deref(),
@@ -2036,11 +2183,9 @@ fn score_compact_frame(
         |key| ctx.changed.contains(key),
         eligible_mask,
         |row_in_page, ordinal, sequence, key, distance, cutoff_ref| {
-            let cluster_row = CompactCandidate::from_cluster_row(
-                target
-                    .page_row_offset
-                    .and_then(|base| base.checked_add(row_in_page)),
-            );
+            let decoded_row = target
+                .page_row_offset
+                .and_then(|base| base.checked_add(row_in_page));
             let compact_ordinal = ordinal as u16;
             if candidates_in.values.len() < ctx.limit {
                 candidates_in.values.push_or_replace(
@@ -2048,7 +2193,10 @@ fn score_compact_frame(
                     CompactCandidate {
                         distance,
                         key: CandidateKey::from_str(key),
-                        cluster_row,
+                        cluster_row: CompactCandidate::pack_cluster_row(
+                            decoded_row,
+                            proven_filter_match,
+                        ),
                         ordinal: compact_ordinal,
                         cluster: target_cluster,
                         sequence,
@@ -2072,7 +2220,8 @@ fn score_compact_frame(
             candidates_in.values.replace_worst_fields(
                 distance,
                 key,
-                cluster_row,
+                decoded_row,
+                proven_filter_match,
                 compact_ordinal,
                 target_cluster,
                 sequence,
@@ -2263,6 +2412,7 @@ fn spawn_compact_scoring_worker(
     q_rot: Option<Arc<[f64]>>,
     q_rot_f32: Option<Arc<[f32]>>,
     cursor: u64,
+    has_filter: bool,
     overlay_ref: Arc<replay_cache::ReplayOverlay>,
     #[cfg(test)] workspace: SharedCompactWorkspaceBudget,
 ) -> (
@@ -2305,6 +2455,7 @@ fn spawn_compact_scoring_worker(
                 cursor,
                 has_changed,
                 changed: &overlay_ref.changed,
+                has_filter,
                 limit,
                 top_k,
                 overlay_eligible,
@@ -2526,7 +2677,7 @@ pub(super) async fn search_compact_pages_timed(
     overlay: Arc<replay_cache::ReplayOverlay>,
     timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>)> {
-    let (hits, records, _) = search_compact_pages_timed_with_truncation(
+    let (hits, records, _, _) = search_compact_pages_timed_with_truncation(
         blobs,
         cache,
         cpu,
@@ -2564,7 +2715,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     rerank: Option<usize>,
     overlay: Arc<replay_cache::ReplayOverlay>,
     mut timing: Option<&mut MaterializationTiming>,
-) -> Result<(Vec<crate::SearchHit>, Arc<Records>, bool)> {
+) -> Result<(Vec<crate::SearchHit>, Arc<Records>, bool, bool)> {
     use s3v_index::{coordinates, squared_distance};
 
     let overlay_eligible = match request.filter {
@@ -2907,6 +3058,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     q_rot.clone(),
                     q_rot_f32.clone(),
                     cursor,
+                    request.filter.is_some(),
                     overlay.clone(),
                     #[cfg(test)]
                     workspace.clone(),
@@ -3047,6 +3199,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     q_rot.clone(),
                     q_rot_f32.clone(),
                     cursor,
+                    request.filter.is_some(),
                     overlay.clone(),
                     #[cfg(test)]
                     workspace.clone(),
@@ -3105,17 +3258,27 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
 
     let (candidate_heap, candidate_reservation) = candidates.into_parts();
     let mut candidate_vec = candidate_heap.into_vec();
-    if request.filter.is_none()
-        && let Ok((coordinator, slot)) =
-            GLOBAL_RERANK_SLOT.try_with(|pair| (Arc::clone(&pair.0), pair.1))
+    let mut globally_pruned = false;
+    if let Ok((coordinator, slot)) =
+        GLOBAL_RERANK_SLOT.try_with(|pair| (Arc::clone(&pair.0), pair.1))
     {
-        let scores: Vec<(f64, u64, usize)> = candidate_vec
+        let scores: Vec<GlobalRerankCandidate> = candidate_vec
             .iter()
             .enumerate()
-            .map(|(idx, candidate)| (candidate.distance, candidate.sequence, idx))
+            .map(|(idx, candidate)| GlobalRerankCandidate {
+                distance: candidate.distance,
+                sequence: candidate.sequence,
+                local_idx: idx,
+                proven_match: candidate.proven_filter_match(),
+            })
             .collect();
         let selection = coordinator.submit_and_wait(slot, encoding, scores).await;
-        if let Some(mut keep) = selection {
+        if let Some(GlobalRerankSelection {
+            mut keep,
+            pruned_by_cutoff,
+        }) = selection
+        {
+            globally_pruned = pruned_by_cutoff;
             keep.sort_unstable();
             keep.dedup();
             let mut keep_idx = 0usize;
@@ -3138,7 +3301,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         drop(candidate_reservation);
         drop(scoring_scratch_guard);
         if overlay.records.is_empty() {
-            return Ok((Vec::new(), Arc::clone(&EMPTY_RECORDS), candidates_truncated));
+            return Ok((
+                Vec::new(),
+                Arc::clone(&EMPTY_RECORDS),
+                candidates_truncated,
+                globally_pruned,
+            ));
         }
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
         let hits = crate::score_records(
@@ -3149,7 +3317,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             request.filter,
         )?;
         if super::prepared_query::skip_matched_records() {
-            return Ok((hits, Arc::clone(&EMPTY_RECORDS), candidates_truncated));
+            return Ok((
+                hits,
+                Arc::clone(&EMPTY_RECORDS),
+                candidates_truncated,
+                globally_pruned,
+            ));
         }
         let matched = hits
             .iter()
@@ -3162,7 +3335,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 (hit.key.clone(), record)
             })
             .collect();
-        return Ok((hits, Arc::new(matched), candidates_truncated));
+        return Ok((
+            hits,
+            Arc::new(matched),
+            candidates_truncated,
+            globally_pruned,
+        ));
     }
 
     let skip_matched = super::prepared_query::skip_matched_records();
@@ -3583,7 +3761,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         request.filter,
     )?;
     if super::prepared_query::skip_matched_records() {
-        return Ok((hits, Arc::clone(&EMPTY_RECORDS), candidates_truncated));
+        return Ok((
+            hits,
+            Arc::clone(&EMPTY_RECORDS),
+            candidates_truncated,
+            globally_pruned,
+        ));
     }
     let mut matched = Records::new();
     if cached_hits.len() + unvalidated_records.len() <= 128 {
@@ -3633,7 +3816,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             matched.insert(hit.key.clone(), record);
         }
     }
-    Ok((hits, Arc::new(matched), candidates_truncated))
+    Ok((
+        hits,
+        Arc::new(matched),
+        candidates_truncated,
+        globally_pruned,
+    ))
 }
 
 pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize {
@@ -3975,11 +4163,37 @@ mod global_rerank_tests {
     use super::*;
     use std::time::Duration;
 
-    fn sorted_opt(opt: Option<Vec<usize>>) -> Option<Vec<usize>> {
-        opt.map(|mut indices| {
-            indices.sort_unstable();
-            indices
+    fn sorted_opt(opt: Option<GlobalRerankSelection>) -> Option<Vec<usize>> {
+        opt.map(|mut selection| {
+            selection.keep.sort_unstable();
+            selection.keep
         })
+    }
+
+    fn proven(scores: Vec<(f64, u64, usize)>) -> Vec<GlobalRerankCandidate> {
+        scores
+            .into_iter()
+            .map(|(distance, sequence, local_idx)| GlobalRerankCandidate {
+                distance,
+                sequence,
+                local_idx,
+                proven_match: true,
+            })
+            .collect()
+    }
+
+    fn mixed(scores: Vec<(f64, u64, usize, bool)>) -> Vec<GlobalRerankCandidate> {
+        scores
+            .into_iter()
+            .map(
+                |(distance, sequence, local_idx, proven_match)| GlobalRerankCandidate {
+                    distance,
+                    sequence,
+                    local_idx,
+                    proven_match,
+                },
+            )
+            .collect()
     }
 
     #[tokio::test]
@@ -3991,7 +4205,7 @@ mod global_rerank_tests {
                     .submit_and_wait(
                         0,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.1, 1, 0), (0.3, 2, 1), (0.9, 3, 2)],
+                        proven(vec![(0.1, 1, 0), (0.3, 2, 1), (0.9, 3, 2)]),
                     )
                     .await
             }),
@@ -4000,7 +4214,7 @@ mod global_rerank_tests {
                     .submit_and_wait(
                         1,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.2, 4, 0), (1.5, 5, 1)],
+                        proven(vec![(0.2, 4, 0), (1.5, 5, 1)]),
                     )
                     .await
             }),
@@ -4009,7 +4223,7 @@ mod global_rerank_tests {
                     .submit_and_wait(
                         2,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(2.0, 6, 0), (3.0, 7, 1)],
+                        proven(vec![(2.0, 6, 0), (3.0, 7, 1)]),
                     )
                     .await
             }),
@@ -4024,7 +4238,7 @@ mod global_rerank_tests {
         let coord = Arc::new(GlobalRerankCoordinator::new(2, 2));
         let waiter = with_global_rerank_shard(coord.clone(), 0, async {
             coord
-                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.4, 10, 0)])
+                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.4, 10, 0)]))
                 .await
         });
         let early_exit = with_global_rerank_shard(coord.clone(), 1, async {
@@ -4046,12 +4260,12 @@ mod global_rerank_tests {
         let (r0, r1) = tokio::join!(
             with_global_rerank_shard(coord.clone(), 0, async {
                 coord
-                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.1, 1, 0)])
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.1, 1, 0)]))
                     .await
             }),
             with_global_rerank_shard(coord.clone(), 1, async {
                 coord
-                    .submit_and_wait(1, s3v_index::Encoding::Int8, vec![(5.0, 2, 0)])
+                    .submit_and_wait(1, s3v_index::Encoding::Int8, proven(vec![(5.0, 2, 0)]))
                     .await
             }),
         );
@@ -4080,7 +4294,7 @@ mod global_rerank_tests {
                     c0.submit_and_wait(
                         0,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.2, 1, 0), (2.0, 2, 1)],
+                        proven(vec![(0.2, 1, 0), (2.0, 2, 1)]),
                     )
                     .await
                 }),
@@ -4088,12 +4302,12 @@ mod global_rerank_tests {
                     c1.submit_and_wait(
                         1,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.5, 3, 0), (1.0, 4, 1)],
+                        proven(vec![(0.5, 3, 0), (1.0, 4, 1)]),
                     )
                     .await
                 }),
                 with_global_rerank_shard(c2.clone(), 2, async {
-                    c2.submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(1.5, 5, 0)])
+                    c2.submit_and_wait(2, s3v_index::Encoding::RaBitQ, proven(vec![(1.5, 5, 0)]))
                         .await
                 }),
             )
@@ -4103,7 +4317,7 @@ mod global_rerank_tests {
             c3.submit_and_wait(
                 3,
                 s3v_index::Encoding::RaBitQ,
-                vec![(0.1, 10, 0), (0.9, 11, 1)],
+                proven(vec![(0.1, 10, 0), (0.9, 11, 1)]),
             )
             .await
         }));
@@ -4146,16 +4360,16 @@ mod global_rerank_tests {
                     c0.submit_and_wait(
                         0,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.8, 1, 0), (0.2, 2, 1)],
+                        proven(vec![(0.8, 1, 0), (0.2, 2, 1)]),
                     )
                     .await
                 }),
                 with_global_rerank_shard(c1.clone(), 1, async {
-                    c1.submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.5, 3, 0)])
+                    c1.submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.5, 3, 0)]))
                         .await
                 }),
                 with_global_rerank_shard(c2.clone(), 2, async {
-                    c2.submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(0.8, 4, 0)])
+                    c2.submit_and_wait(2, s3v_index::Encoding::RaBitQ, proven(vec![(0.8, 4, 0)]))
                         .await
                 }),
             )
@@ -4165,7 +4379,7 @@ mod global_rerank_tests {
             c3.submit_and_wait(
                 3,
                 s3v_index::Encoding::RaBitQ,
-                vec![(0.800001, 12, 0), (0.8, 11, 1), (0.1, 10, 2)],
+                proven(vec![(0.800001, 12, 0), (0.8, 11, 1), (0.1, 10, 2)]),
             )
             .await
         }));
@@ -4198,7 +4412,7 @@ mod global_rerank_tests {
                     c0.submit_and_wait(
                         0,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.9, 5, 0), (0.3, 2, 1), (0.5, 8, 2)],
+                        proven(vec![(0.9, 5, 0), (0.3, 2, 1), (0.5, 8, 2)]),
                     )
                     .await
                 }),
@@ -4206,7 +4420,7 @@ mod global_rerank_tests {
                     c1.submit_and_wait(
                         1,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.5, 4, 0), (0.1, 1, 1)],
+                        proven(vec![(0.5, 4, 0), (0.1, 1, 1)]),
                     )
                     .await
                 }),
@@ -4214,7 +4428,7 @@ mod global_rerank_tests {
                     c2.submit_and_wait(
                         2,
                         s3v_index::Encoding::RaBitQ,
-                        vec![(0.5, 3, 0), (1.2, 6, 1)],
+                        proven(vec![(0.5, 3, 0), (1.2, 6, 1)]),
                     )
                     .await
                 }),
@@ -4225,7 +4439,7 @@ mod global_rerank_tests {
             c3.submit_and_wait(
                 3,
                 s3v_index::Encoding::RaBitQ,
-                vec![(0.5001, 22, 0), (0.5, 21, 1), (0.4, 20, 2)],
+                proven(vec![(0.5001, 22, 0), (0.5, 21, 1), (0.4, 20, 2)]),
             )
             .await
         }));
@@ -4268,12 +4482,13 @@ mod global_rerank_tests {
         let mono_coord = Arc::new(GlobalRerankCoordinator::new(shard_count, budget));
         let mono_futs = all_scores.iter().enumerate().map(|(slot, scores)| {
             let coord = Arc::clone(&mono_coord);
-            let scores = scores.clone();
+            let scores = proven(scores.clone());
             with_global_rerank_shard(coord.clone(), slot, async move {
                 coord
                     .submit_and_wait(slot, s3v_index::Encoding::ExRaBitQ4, scores)
                     .await
                     .unwrap()
+                    .keep
             })
         });
         let mono_kept = futures::future::join_all(mono_futs).await;
@@ -4289,11 +4504,12 @@ mod global_rerank_tests {
             ));
             let futs = wave.iter().enumerate().map(|(slot, scores)| {
                 let c = Arc::clone(&coord);
-                let scores = scores.clone();
+                let scores = proven(scores.clone());
                 with_global_rerank_shard(c.clone(), slot, async move {
                     c.submit_and_wait(slot, s3v_index::Encoding::ExRaBitQ4, scores)
                         .await
                         .unwrap()
+                        .keep
                 })
             });
             wave_kept.extend(futures::future::join_all(futs).await);
@@ -4327,12 +4543,20 @@ mod global_rerank_tests {
         ));
         let _ = tokio::join!(
             with_global_rerank_shard(c1.clone(), 0, async {
-                c1.submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![(0.05, 1, 0)])
-                    .await
+                c1.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(0.05, 1, 0)]),
+                )
+                .await
             }),
             with_global_rerank_shard(c1.clone(), 1, async {
-                c1.submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![(0.90, 2, 0)])
-                    .await
+                c1.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(0.90, 2, 0)]),
+                )
+                .await
             }),
         );
         let c_tail = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
@@ -4342,11 +4566,15 @@ mod global_rerank_tests {
         ));
         let tail_kept = with_global_rerank_shard(c_tail.clone(), 0, async {
             c_tail
-                .submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![(0.80, 3, 0)])
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(0.80, 3, 0)]),
+                )
                 .await
         })
         .await;
-        assert_eq!(tail_kept, Some(Vec::new()));
+        assert_eq!(sorted_opt(tail_kept), Some(Vec::new()));
     }
 
     #[tokio::test]
@@ -4362,16 +4590,16 @@ mod global_rerank_tests {
         ));
         let (r0, r1) = tokio::join!(
             with_global_rerank_shard(w1.clone(), 0, async {
-                w1.submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.01, 1, 0)])
+                w1.submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.01, 1, 0)]))
                     .await
             }),
             with_global_rerank_shard(w1.clone(), 1, async {
-                w1.submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.50, 2, 0)])
+                w1.submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.50, 2, 0)]))
                     .await
             }),
         );
-        assert_eq!(r0, Some(vec![0]));
-        assert_eq!(r1, Some(vec![]));
+        assert_eq!(sorted_opt(r0), Some(vec![0]));
+        assert_eq!(sorted_opt(r1), Some(vec![]));
 
         let w2 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
             2,
@@ -4380,17 +4608,25 @@ mod global_rerank_tests {
         ));
         let (e0, e1) = tokio::join!(
             with_global_rerank_shard(w2.clone(), 0, async {
-                w2.submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![(0.80, 3, 0)])
-                    .await
+                w2.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(0.80, 3, 0)]),
+                )
+                .await
             }),
             with_global_rerank_shard(w2.clone(), 1, async {
-                w2.submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![(0.95, 4, 0)])
-                    .await
+                w2.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(0.95, 4, 0)]),
+                )
+                .await
             }),
         );
         // Must still prune uniformly within Wave 2 rather than pruning Wave 2 against RaBitQ 0.01.
-        assert_eq!(e0, Some(vec![0]));
-        assert_eq!(e1, Some(vec![]));
+        assert_eq!(sorted_opt(e0), Some(vec![0]));
+        assert_eq!(sorted_opt(e1), Some(vec![]));
 
         // Quorum grace inside Wave 1 still publishes cutoff for Wave 2 cleanly.
         let cutoff_q = Arc::new(GlobalApproxCutoff::new(2));
@@ -4405,24 +4641,24 @@ mod global_rerank_tests {
         let straggler = tokio::spawn(with_global_rerank_shard(coord_s.clone(), 3, async move {
             let _ = rx.await;
             coord_s
-                .submit_and_wait(3, s3v_index::Encoding::RaBitQ, vec![(0.90, 99, 0)])
+                .submit_and_wait(3, s3v_index::Encoding::RaBitQ, proven(vec![(0.90, 99, 0)]))
                 .await
         }));
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::join!(
                 with_global_rerank_shard(coord_q.clone(), 0, async {
                     coord_q
-                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.05, 1, 0)])
+                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.05, 1, 0)]))
                         .await
                 }),
                 with_global_rerank_shard(coord_q.clone(), 1, async {
                     coord_q
-                        .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.10, 2, 0)])
+                        .submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.10, 2, 0)]))
                         .await
                 }),
                 with_global_rerank_shard(coord_q.clone(), 2, async {
                     coord_q
-                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(0.40, 3, 0)])
+                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, proven(vec![(0.40, 3, 0)]))
                         .await
                 }),
             )
@@ -4430,7 +4666,7 @@ mod global_rerank_tests {
         .await
         .expect("wave 1 quorum releases");
         tx.send(()).unwrap();
-        assert_eq!(straggler.await.unwrap(), Some(Vec::new()));
+        assert_eq!(sorted_opt(straggler.await.unwrap()), Some(Vec::new()));
 
         let wave2_q = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
             2,
@@ -4440,17 +4676,17 @@ mod global_rerank_tests {
         let (q0, q1) = tokio::join!(
             with_global_rerank_shard(wave2_q.clone(), 0, async {
                 wave2_q
-                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.02, 10, 0)])
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.02, 10, 0)]))
                     .await
             }),
             with_global_rerank_shard(wave2_q.clone(), 1, async {
                 wave2_q
-                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.60, 11, 0)])
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.60, 11, 0)]))
                     .await
             }),
         );
-        assert_eq!(q0, Some(vec![0]));
-        assert_eq!(q1, Some(Vec::new()));
+        assert_eq!(sorted_opt(q0), Some(vec![0]));
+        assert_eq!(sorted_opt(q1), Some(Vec::new()));
 
         // Verify cross-wave exact `(distance, sequence)` ties prefer existing prior-wave
         // survivors rather than causing redundant canonical GETs on tied later-wave rows.
@@ -4463,17 +4699,17 @@ mod global_rerank_tests {
         let (tw1_a, tw1_b) = tokio::join!(
             with_global_rerank_shard(tie_w1.clone(), 0, async {
                 tie_w1
-                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.05, 1, 0)])
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.05, 1, 0)]))
                     .await
             }),
             with_global_rerank_shard(tie_w1.clone(), 1, async {
                 tie_w1
-                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.10, 2, 0)])
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.10, 2, 0)]))
                     .await
             }),
         );
-        assert_eq!(tw1_a, Some(vec![0]));
-        assert_eq!(tw1_b, Some(vec![0]));
+        assert_eq!(sorted_opt(tw1_a), Some(vec![0]));
+        assert_eq!(sorted_opt(tw1_b), Some(vec![0]));
         let tie_w2 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
             2,
             2,
@@ -4482,17 +4718,17 @@ mod global_rerank_tests {
         let (tw2_a, tw2_b) = tokio::join!(
             with_global_rerank_shard(tie_w2.clone(), 0, async {
                 tie_w2
-                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.10, 2, 0)])
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.10, 2, 0)]))
                     .await
             }),
             with_global_rerank_shard(tie_w2.clone(), 1, async {
                 tie_w2
-                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, vec![(0.20, 3, 0)])
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.20, 3, 0)]))
                     .await
             }),
         );
-        assert_eq!(tw2_a, Some(Vec::new()));
-        assert_eq!(tw2_b, Some(Vec::new()));
+        assert_eq!(sorted_opt(tw2_a), Some(Vec::new()));
+        assert_eq!(sorted_opt(tw2_b), Some(Vec::new()));
     }
 
     #[tokio::test]
@@ -4508,7 +4744,7 @@ mod global_rerank_tests {
         let straggler = tokio::spawn(with_global_rerank_shard(coord_s.clone(), 3, async move {
             let _ = straggler_rx.await;
             coord_s
-                .submit_and_wait(3, s3v_index::Encoding::RaBitQ, vec![(0.9, 9, 0)])
+                .submit_and_wait(3, s3v_index::Encoding::RaBitQ, proven(vec![(0.9, 9, 0)]))
                 .await
         }));
 
@@ -4516,17 +4752,21 @@ mod global_rerank_tests {
             tokio::join!(
                 with_global_rerank_shard(coord.clone(), 0, async {
                     coord
-                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, vec![(0.05, 1, 0)])
+                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.05, 1, 0)]))
                         .await
                 }),
                 with_global_rerank_shard(coord.clone(), 1, async {
                     coord
-                        .submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![(0.06, 2, 0)])
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            proven(vec![(0.06, 2, 0)]),
+                        )
                         .await
                 }),
                 with_global_rerank_shard(coord.clone(), 2, async {
                     coord
-                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, vec![(0.10, 3, 0)])
+                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, proven(vec![(0.10, 3, 0)]))
                         .await
                 }),
             )
@@ -4546,6 +4786,647 @@ mod global_rerank_tests {
             .expect("straggler must exit without waiting after skip_pruning is set")
             .unwrap();
         assert_eq!(r3, None);
+    }
+
+    #[tokio::test]
+    async fn global_rerank_unresolved_never_advances_cutoff_or_prunes_proven_matches() {
+        struct Case {
+            name: &'static str,
+            global_budget: usize,
+            shard0: Vec<(f64, u64, usize, bool)>,
+            shard1: Vec<(f64, u64, usize, bool)>,
+            expected0: GlobalRerankSelection,
+            expected1: GlobalRerankSelection,
+        }
+        let cases = [
+            Case {
+                name: "very_close_unresolved_cannot_prune_proven_matches",
+                global_budget: 2,
+                shard0: vec![(0.01, 1, 0, false), (0.02, 2, 1, false)],
+                shard1: vec![(5.0, 3, 0, true), (6.0, 4, 1, true)],
+                expected0: GlobalRerankSelection {
+                    keep: vec![0, 1],
+                    pruned_by_cutoff: false,
+                },
+                expected1: GlobalRerankSelection {
+                    keep: vec![0, 1],
+                    pruned_by_cutoff: false,
+                },
+            },
+            Case {
+                name: "unresolved_cannot_combine_with_proven_to_meet_budget",
+                global_budget: 3,
+                shard0: vec![(0.05, 1, 0, false), (0.10, 2, 1, false)],
+                shard1: vec![(1.0, 3, 0, true), (2.0, 4, 1, true)],
+                expected0: GlobalRerankSelection {
+                    keep: vec![0, 1],
+                    pruned_by_cutoff: false,
+                },
+                expected1: GlobalRerankSelection {
+                    keep: vec![0, 1],
+                    pruned_by_cutoff: false,
+                },
+            },
+        ];
+        for case in cases {
+            let coord = Arc::new(GlobalRerankCoordinator::new(2, case.global_budget));
+            let coord0 = Arc::clone(&coord);
+            let coord1 = Arc::clone(&coord);
+            let s0 = case.shard0;
+            let s1 = case.shard1;
+            let (r0, r1) = tokio::join!(
+                with_global_rerank_shard(coord0.clone(), 0, async move {
+                    coord0
+                        .submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, mixed(s0))
+                        .await
+                        .unwrap()
+                }),
+                with_global_rerank_shard(coord1.clone(), 1, async move {
+                    coord1
+                        .submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, mixed(s1))
+                        .await
+                        .unwrap()
+                }),
+            );
+            let sort_sel = |mut sel: GlobalRerankSelection| {
+                sel.keep.sort_unstable();
+                sel
+            };
+            assert_eq!(sort_sel(r0), case.expected0, "{}", case.name);
+            assert_eq!(sort_sel(r1), case.expected1, "{}", case.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn global_rerank_cold_all_unresolved_preserves_all_candidates_without_starvation() {
+        let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            3, 2, None,
+        ));
+        let (r0, r1, r2) = tokio::join!(
+            with_global_rerank_shard(coord.clone(), 0, async {
+                coord
+                    .submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.1, 1, 0, false), (0.2, 2, 1, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 1, async {
+                coord
+                    .submit_and_wait(
+                        1,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.3, 3, 0, false), (0.9, 4, 1, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 2, async {
+                coord
+                    .submit_and_wait(
+                        2,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(5.0, 5, 0, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+        );
+        assert!(!r0.pruned_by_cutoff);
+        assert!(!r1.pruned_by_cutoff);
+        assert!(!r2.pruned_by_cutoff);
+        assert_eq!(r0.keep, vec![0, 1]);
+        assert_eq!(r1.keep, vec![0, 1]);
+        assert_eq!(r2.keep, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn global_rerank_proven_cutoff_prunes_distant_unresolved_and_keeps_close_unresolved() {
+        let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            3, 2, None,
+        ));
+        let (r0, r1, r2) = tokio::join!(
+            with_global_rerank_shard(coord.clone(), 0, async {
+                coord
+                    .submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![
+                            (0.2, 1, 0, true),
+                            (0.4, 2, 1, true),
+                            (0.9, 3, 2, true),
+                        ]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 1, async {
+                coord
+                    .submit_and_wait(
+                        1,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![
+                            (0.1, 10, 0, false),
+                            (0.4, 11, 1, false),
+                            (0.5, 12, 2, false),
+                        ]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 2, async {
+                coord
+                    .submit_and_wait(
+                        2,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.7, 20, 0, false), (0.8, 21, 1, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+        );
+        assert_eq!(
+            r0,
+            GlobalRerankSelection {
+                keep: vec![0, 1],
+                pruned_by_cutoff: true,
+            }
+        );
+        assert_eq!(
+            r1,
+            GlobalRerankSelection {
+                keep: vec![0, 1],
+                pruned_by_cutoff: true,
+            }
+        );
+        assert_eq!(
+            r2,
+            GlobalRerankSelection {
+                keep: vec![],
+                pruned_by_cutoff: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn global_rerank_cross_wave_cutoff_ignores_unresolved_and_propagates_proven() {
+        let cutoff = Arc::new(GlobalApproxCutoff::new(2));
+
+        // Wave 1 has only Unresolved candidates: must NOT seed GlobalApproxCutoff.
+        let w1_cold = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&cutoff)),
+        ));
+        let (c0, c1) = tokio::join!(
+            with_global_rerank_shard(w1_cold.clone(), 0, async {
+                w1_cold
+                    .submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.01, 1, 0, false), (0.02, 2, 1, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            with_global_rerank_shard(w1_cold.clone(), 1, async {
+                w1_cold
+                    .submit_and_wait(
+                        1,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.03, 3, 0, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+        );
+        assert!(!c0.pruned_by_cutoff && c0.keep == vec![0, 1]);
+        assert!(!c1.pruned_by_cutoff && c1.keep == vec![0]);
+
+        // Wave 2 establishes a ProvenMatch cutoff at 0.30.
+        let w2_warm = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&cutoff)),
+        ));
+        let _ = tokio::join!(
+            with_global_rerank_shard(w2_warm.clone(), 0, async {
+                w2_warm
+                    .submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.20, 10, 0, true), (0.80, 11, 1, false)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            with_global_rerank_shard(w2_warm.clone(), 1, async {
+                w2_warm
+                    .submit_and_wait(
+                        1,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.30, 12, 0, true)]),
+                    )
+                    .await
+                    .unwrap()
+            }),
+        );
+
+        // Wave 3 sees the ProvenMatch cutoff (0.30): keeps <= 0.30 (both proven and unresolved)
+        // and prunes > 0.30 (both proven and unresolved).
+        let w3 = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&cutoff)),
+        ));
+        let (p0, p1) = tokio::join!(
+            with_global_rerank_shard(w3.clone(), 0, async {
+                w3.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![(0.25, 20, 0, false), (0.60, 21, 1, false)]),
+                )
+                .await
+                .unwrap()
+            }),
+            with_global_rerank_shard(w3.clone(), 1, async {
+                w3.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![(0.50, 22, 0, true)]),
+                )
+                .await
+                .unwrap()
+            }),
+        );
+        assert_eq!(
+            p0,
+            GlobalRerankSelection {
+                keep: vec![0],
+                pruned_by_cutoff: true,
+            }
+        );
+        assert_eq!(
+            p1,
+            GlobalRerankSelection {
+                keep: vec![],
+                pruned_by_cutoff: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn global_rerank_quorum_watermark_preserves_unresolved_without_proven_cutoff_and_prunes_with_it()
+     {
+        tokio::time::pause();
+
+        // Case A: fast shards only have Unresolved matches -> cutoff_distance is None ->
+        // late straggler keeps both close and distant Unresolved rows without pruning.
+        let cold_coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace(
+            4,
+            2,
+            Duration::from_millis(5),
+        ));
+        let (tx_a, rx_a) = tokio::sync::oneshot::channel::<()>();
+        let straggler_a_coord = Arc::clone(&cold_coord);
+        let straggler_a = tokio::spawn(with_global_rerank_shard(
+            straggler_a_coord.clone(),
+            3,
+            async move {
+                let _ = rx_a.await;
+                straggler_a_coord
+                    .submit_and_wait(
+                        3,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![(0.05, 10, 0, false), (9.0, 11, 1, false)]),
+                    )
+                    .await
+                    .unwrap()
+            },
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                with_global_rerank_shard(cold_coord.clone(), 0, async {
+                    cold_coord
+                        .submit_and_wait(
+                            0,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.1, 1, 0, false)]),
+                        )
+                        .await
+                }),
+                with_global_rerank_shard(cold_coord.clone(), 1, async {
+                    cold_coord
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.2, 2, 0, false)]),
+                        )
+                        .await
+                }),
+                with_global_rerank_shard(cold_coord.clone(), 2, async {
+                    cold_coord
+                        .submit_and_wait(
+                            2,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.3, 3, 0, false)]),
+                        )
+                        .await
+                }),
+            )
+        })
+        .await
+        .expect("cold quorum releases");
+        tx_a.send(()).unwrap();
+        let late_a = straggler_a.await.unwrap();
+        assert_eq!(
+            late_a,
+            GlobalRerankSelection {
+                keep: vec![0, 1],
+                pruned_by_cutoff: false,
+            }
+        );
+
+        // Case B: fast shards have 2 ProvenMatch rows (0.2, 0.4) -> cutoff_distance = Some(0.4) ->
+        // late straggler keeps <= 0.4 Unresolved and prunes > 0.4 Unresolved.
+        let warm_coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace(
+            4,
+            2,
+            Duration::from_millis(5),
+        ));
+        let (tx_b, rx_b) = tokio::sync::oneshot::channel::<()>();
+        let straggler_b_coord = Arc::clone(&warm_coord);
+        let straggler_b = tokio::spawn(with_global_rerank_shard(
+            straggler_b_coord.clone(),
+            3,
+            async move {
+                let _ = rx_b.await;
+                straggler_b_coord
+                    .submit_and_wait(
+                        3,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        mixed(vec![
+                            (0.1, 20, 0, false),
+                            (0.4, 21, 1, false),
+                            (0.8, 22, 2, false),
+                        ]),
+                    )
+                    .await
+                    .unwrap()
+            },
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                with_global_rerank_shard(warm_coord.clone(), 0, async {
+                    warm_coord
+                        .submit_and_wait(
+                            0,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.2, 1, 0, true)]),
+                        )
+                        .await
+                }),
+                with_global_rerank_shard(warm_coord.clone(), 1, async {
+                    warm_coord
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.4, 2, 0, true)]),
+                        )
+                        .await
+                }),
+                with_global_rerank_shard(warm_coord.clone(), 2, async {
+                    warm_coord
+                        .submit_and_wait(
+                            2,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.9, 3, 0, false)]),
+                        )
+                        .await
+                }),
+            )
+        })
+        .await
+        .expect("warm quorum releases");
+        tx_b.send(()).unwrap();
+        let late_b = straggler_b.await.unwrap();
+        assert_eq!(
+            late_b,
+            GlobalRerankSelection {
+                keep: vec![0, 1],
+                pruned_by_cutoff: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn global_rerank_filtered_preserves_equal_distance_cutoff_ties_across_cold_warm_and_waves()
+     {
+        tokio::time::pause();
+
+        // Single-wave cold vs warm vs mixed: global_budget = 2, with 4 equal-distance ties at 0.50
+        // plus one strictly worse candidate at 0.90.
+        for (name, p0, p1, p2, expect_pruned) in [
+            ("all_cold", false, false, false, false),
+            ("mixed_warm_cold", true, false, false, true),
+            ("all_warm", true, true, true, true),
+        ] {
+            let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+                3, 2, None,
+            ));
+            let (r0, r1, r2) = tokio::join!(
+                with_global_rerank_shard(coord.clone(), 0, async {
+                    coord
+                        .submit_and_wait(
+                            0,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.50, 1, 0, p0), (0.50, 2, 1, p0)]),
+                        )
+                        .await
+                        .unwrap()
+                }),
+                with_global_rerank_shard(coord.clone(), 1, async {
+                    coord
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.50, 100, 0, p1)]),
+                        )
+                        .await
+                        .unwrap()
+                }),
+                with_global_rerank_shard(coord.clone(), 2, async {
+                    coord
+                        .submit_and_wait(
+                            2,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.50, 200, 0, p2), (0.90, 201, 1, p2)]),
+                        )
+                        .await
+                        .unwrap()
+                }),
+            );
+            assert_eq!(
+                r0,
+                GlobalRerankSelection {
+                    keep: vec![0, 1],
+                    pruned_by_cutoff: false,
+                },
+                "{name} r0"
+            );
+            assert_eq!(
+                r1,
+                GlobalRerankSelection {
+                    keep: vec![0],
+                    pruned_by_cutoff: false,
+                },
+                "{name} r1"
+            );
+            assert_eq!(
+                r2,
+                GlobalRerankSelection {
+                    keep: if expect_pruned { vec![0] } else { vec![0, 1] },
+                    pruned_by_cutoff: expect_pruned,
+                },
+                "{name} r2"
+            );
+        }
+
+        // Cross-wave: Wave 1 establishes cutoff = 0.50 from 2 proven ties; Wave 2 has both proven
+        // and unresolved 0.50 ties plus 0.90 -> all 0.50 ties survive while 0.90 is pruned!
+        let shared = Arc::new(GlobalApproxCutoff::new(2));
+        let w1 = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&shared)),
+        ));
+        let _ = tokio::join!(
+            with_global_rerank_shard(w1.clone(), 0, async {
+                w1.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![(0.50, 1, 0, true)]),
+                )
+                .await
+            }),
+            with_global_rerank_shard(w1.clone(), 1, async {
+                w1.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![(0.50, 2, 0, true)]),
+                )
+                .await
+            }),
+        );
+        let w2 = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            2,
+            2,
+            Some(Arc::clone(&shared)),
+        ));
+        let (w2_a, w2_b) = tokio::join!(
+            with_global_rerank_shard(w2.clone(), 0, async {
+                w2.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![(0.50, 50, 0, true), (0.90, 51, 1, true)]),
+                )
+                .await
+                .unwrap()
+            }),
+            with_global_rerank_shard(w2.clone(), 1, async {
+                w2.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![(0.50, 60, 0, false), (0.90, 61, 1, false)]),
+                )
+                .await
+                .unwrap()
+            }),
+        );
+        assert_eq!(
+            w2_a,
+            GlobalRerankSelection {
+                keep: vec![0],
+                pruned_by_cutoff: true,
+            }
+        );
+        assert_eq!(
+            w2_b,
+            GlobalRerankSelection {
+                keep: vec![0],
+                pruned_by_cutoff: true,
+            }
+        );
+
+        // Quorum straggler with preserve_cutoff_ties = true: keeps all > global_budget proven ties.
+        let q_coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+            4,
+            2,
+            Duration::from_millis(5),
+            None,
+            true,
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let q_coord_s = Arc::clone(&q_coord);
+        let late = tokio::spawn(with_global_rerank_shard(q_coord_s.clone(), 3, async move {
+            let _ = rx.await;
+            q_coord_s
+                .submit_and_wait(
+                    3,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    mixed(vec![
+                        (0.50, 90, 0, true),
+                        (0.50, 91, 1, true),
+                        (0.50, 92, 2, true),
+                        (0.90, 93, 3, true),
+                    ]),
+                )
+                .await
+                .unwrap()
+        }));
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                with_global_rerank_shard(q_coord.clone(), 0, async {
+                    q_coord
+                        .submit_and_wait(
+                            0,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.50, 1, 0, true)]),
+                        )
+                        .await
+                }),
+                with_global_rerank_shard(q_coord.clone(), 1, async {
+                    q_coord
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.50, 2, 0, true)]),
+                        )
+                        .await
+                }),
+                with_global_rerank_shard(q_coord.clone(), 2, async {
+                    q_coord
+                        .submit_and_wait(
+                            2,
+                            s3v_index::Encoding::ExRaBitQ4,
+                            mixed(vec![(0.90, 3, 0, false)]),
+                        )
+                        .await
+                }),
+            )
+        })
+        .await
+        .expect("filtered tie quorum releases");
+        tx.send(()).unwrap();
+        assert_eq!(
+            late.await.unwrap(),
+            GlobalRerankSelection {
+                keep: vec![0, 1, 2],
+                pruned_by_cutoff: true,
+            }
+        );
     }
 
     #[test]
@@ -4606,6 +5487,7 @@ mod global_rerank_tests {
             overlay_eligible: 0,
             has_changed: false,
             changed: &changed,
+            has_filter: false,
         };
         let target0 = SelectedClusterTarget {
             index: 0,
@@ -4704,6 +5586,103 @@ mod global_rerank_tests {
         assert!(e1);
         assert!(truncated);
         assert_eq!(masked_skipped, 0);
+    }
+
+    #[test]
+    fn score_compact_frame_mask_row_mismatch_falls_back_to_unresolved() {
+        use crate::snapshot::CandidateFrame;
+        use s3v_index::Encoding;
+        use s3v_index::compact_candidates;
+        use s3v_proto::{Document, Metric};
+
+        let dim = 2usize;
+        let center = vec![0.0_f64, 0.0];
+        let doc = VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "k-mismatch".into(),
+                vector: vec![0.1, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let payload =
+            compact_candidates::encode(Encoding::Int8, &center, dim, std::iter::once((0u32, &doc)))
+                .unwrap();
+        let decoded = compact_candidates::decode_owned(&payload, Encoding::Int8, dim).unwrap();
+        let query = vec![0.0_f32, 0.0];
+        let prepared = crate::snapshot::PreparedVectorQuery::new(Metric::Euclidean, dim, &query);
+        let changed = BTreeSet::new();
+        let ctx = CompactScoreContext {
+            metric: Metric::Euclidean,
+            vector: &query,
+            prevalidated_query_norm: Some(prepared.query_norm()),
+            q_rot: None,
+            cursor: 10,
+            limit: 4,
+            top_k: 2,
+            overlay_eligible: 0,
+            has_changed: false,
+            changed: &changed,
+            has_filter: true,
+        };
+        let target = SelectedClusterTarget {
+            index: 0,
+            member: 0,
+            center: ClusterCenter::Shared(Arc::from(center)),
+            c_rot: None,
+            q_rel_norm_sq: 0.0,
+            local: true,
+            page_count: 1,
+            page_row_offset: Some(0),
+            eligible_mask: Some(0..1),
+            eligible_mask_rows: 99,
+            eligible_mask_ones: 1,
+        };
+        let mut cluster_scratch = s3v_index::compact_candidates::ClusterScoringScratch::default();
+        let workspace = SharedCompactWorkspaceBudget::with_capacity(
+            8 * 1024 * 1024,
+            Arc::new(crate::snapshot::UnitObserver),
+        )
+        .unwrap();
+        let mut candidates = workspace.candidates(4).unwrap();
+        let mut cutoff = f64::INFINITY;
+        let mut truncated = false;
+        let mut masked_skipped = 0usize;
+        let mut scorer = cluster_scratch
+            .prepare(
+                Encoding::Int8,
+                dim,
+                target.center.as_deref(),
+                ctx.metric,
+                ctx.vector,
+                ctx.prevalidated_query_norm,
+                ctx.q_rot,
+                None,
+                Some(target.q_rel_norm_sq),
+                None,
+            )
+            .unwrap();
+        let eligible_mask_words = [1u64];
+        let eligible = score_compact_frame(
+            &ctx,
+            &target,
+            &CandidateFrame::from_decoded(&decoded),
+            &mut scorer,
+            &mut cutoff,
+            &mut candidates,
+            &mut truncated,
+            &mut masked_skipped,
+            &eligible_mask_words,
+        )
+        .unwrap();
+        assert!(eligible);
+        let emitted = candidates.into_parts().0.into_vec();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            !emitted[0].proven_filter_match(),
+            "mask length mismatch must fall back to unresolved"
+        );
     }
 
     #[test]
@@ -4811,7 +5790,41 @@ mod compact_candidate_tests {
         for cluster in [None, Some(0), Some(1), Some(CLUSTER_NONE as usize - 1)] {
             let item = candidate(0.5, "doc", cluster, 7, 9);
             assert_eq!(item.cluster(), cluster);
+            assert_eq!(item.cluster_row(), None);
+            assert!(!item.proven_filter_match());
         }
+        let max_valid_row = CLUSTER_ROW_NONE_VALUE - 1;
+        for (row, proven_match, expected_row) in [
+            (Some(0), false, Some(0)),
+            (Some(42), true, Some(42)),
+            (Some(max_valid_row), true, Some(max_valid_row)),
+            (Some(CLUSTER_ROW_NONE_VALUE), true, None),
+            (Some(u32::MAX), true, None),
+            (None, true, None),
+        ] {
+            let mut packed = candidate(0.25, "packed", Some(1), 2, 3);
+            packed.cluster_row = CompactCandidate::pack_cluster_row(row, proven_match);
+            assert_eq!(packed.cluster_row(), expected_row);
+            assert_eq!(packed.proven_filter_match(), proven_match);
+        }
+
+        let mut heap = CompactCandidateHeap::with_capacity(2);
+        assert!(heap.push_or_replace(2, candidate(5.0, "a", Some(0), 1, 1)));
+        assert!(heap.push_or_replace(2, candidate(4.0, "b", Some(0), 2, 2)));
+        heap.replace_worst_fields(3.0, "c", Some(11), true, 3, 0, 3);
+        let vec_after_up = heap.into_vec();
+        let c_entry = vec_after_up.iter().find(|c| c.key.as_str() == "c").unwrap();
+        assert!(c_entry.proven_filter_match());
+        assert_eq!(c_entry.cluster_row(), Some(11));
+
+        let mut flip_heap = CompactCandidateHeap::with_capacity(1);
+        let mut proven_cand = candidate(5.0, "p", Some(0), 1, 1);
+        proven_cand.cluster_row = CompactCandidate::pack_cluster_row(Some(9), true);
+        assert!(flip_heap.push_or_replace(1, proven_cand));
+        flip_heap.replace_worst_fields(2.0, "u", Some(12), false, 2, 0, 2);
+        let flipped = flip_heap.into_vec();
+        assert!(!flipped[0].proven_filter_match());
+        assert_eq!(flipped[0].cluster_row(), Some(12));
     }
 
     #[test]
@@ -5123,13 +6136,14 @@ mod compact_candidate_tests {
         reusable.replace_worst_fields(
             3.0,
             &long_a,
-            7,
+            Some(7),
+            false,
             3,
             CompactCandidate::from_cluster(Some(2)).unwrap(),
             3,
         );
         assert_eq!(reusable.peek_distance(), Some(4.0));
-        reusable.replace_worst_fields(2.0, "tiny", 8, 4, CLUSTER_NONE, 4);
+        reusable.replace_worst_fields(2.0, "tiny", Some(8), false, 4, CLUSTER_NONE, 4);
         assert_eq!(reusable.peek_distance(), Some(3.0));
         reusable.clear();
         assert!(reusable.is_empty());
@@ -6916,7 +7930,7 @@ mod colocated_rerank_tests {
                 probes: 10,
                 filter: None,
             };
-            let (non_pipe_hits, _, non_pipe_truncated) =
+            let (non_pipe_hits, _, non_pipe_truncated, _) =
                 search_compact_pages_timed_with_truncation(
                     &DummyStore,
                     &warm_cache,
@@ -6974,7 +7988,7 @@ mod colocated_rerank_tests {
                 scored_batches
             });
 
-            let (pipe_hits, _, pipe_truncated) = search_compact_pages_timed_with_truncation(
+            let (pipe_hits, _, pipe_truncated, _) = search_compact_pages_timed_with_truncation(
                 &DummyStore,
                 &pipe_cache,
                 Arc::clone(&cpu),
@@ -7019,7 +8033,7 @@ mod colocated_rerank_tests {
             probes: 10,
             filter: None,
         };
-        let (baseline_hits, _, baseline_truncated) = search_compact_pages_timed_with_truncation(
+        let (baseline_hits, _, baseline_truncated, _) = search_compact_pages_timed_with_truncation(
             &DummyStore,
             &SnapshotCache::new(
                 8 * 1024 * 1024,
@@ -7099,7 +8113,7 @@ mod colocated_rerank_tests {
         assert_eq!(recovery_cache.compact_wave_scratch.lock().len(), 1);
 
         // Reuse the same cache/pooled scratch and workspace on a healthy search.
-        let (after_fetch_err_hits, _, after_fetch_err_truncated) =
+        let (after_fetch_err_hits, _, after_fetch_err_truncated, _) =
             search_compact_pages_timed_with_truncation(
                 &DummyStore,
                 &recovery_cache,
@@ -7174,7 +8188,7 @@ mod colocated_rerank_tests {
         );
         assert_eq!(recovery_ws.reserved_bytes(), 0);
 
-        let (after_worker_err_hits, _, after_worker_err_truncated) =
+        let (after_worker_err_hits, _, after_worker_err_truncated, _) =
             search_compact_pages_timed_with_truncation(
                 &DummyStore,
                 &worker_err_cache,
@@ -7206,5 +8220,990 @@ mod colocated_rerank_tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(recovery_ws.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn globally_pruned_filtered_shard_still_scores_wal_overlay_and_skips_rerank_reads() {
+        use crate::snapshot::CanonicalPageIdentity;
+        use s3v_filter::Filter;
+        use s3v_proto::Document;
+
+        struct CountingRerankView {
+            cluster: Cluster,
+            batch: Arc<dyn ProtectedCandidateBatch>,
+            rerank_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for CountingRerankView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.cluster.rerank_pages[0],
+                    watermark: 1,
+                    first: "cold-far",
+                    last: "cold-far",
+                    bytes: 128,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                Some(std::slice::from_ref(&self.cluster))
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("globally pruned shard must not fetch rerank pages")
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("globally pruned shard must not fetch rerank pages")
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                Ok(Arc::clone(&self.batch))
+            }
+            async fn read_selected_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: SelectedRerankRequest<'_>,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("globally pruned shard must not fetch selective rerank pages")
+            }
+        }
+
+        let center = vec![0.0_f64, 0.0];
+        let cold_doc = VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "cold-far".into(),
+                vector: vec![9.0, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                text: None,
+            },
+        };
+        let encoded = compact_candidates::encode(
+            Encoding::Int8,
+            &center,
+            2,
+            std::iter::once((0u32, &cold_doc)),
+        )
+        .unwrap();
+        let owned = compact_candidates::decode_owned(&encoded, Encoding::Int8, 2).unwrap();
+        let batch: Arc<dyn ProtectedCandidateBatch> = Arc::new(SizedBatch {
+            member: 0,
+            page: owned,
+            resident_bytes: 1024,
+        });
+        let cluster = Cluster {
+            center,
+            pages: vec![ObjectRef {
+                key: "cand-cold".into(),
+                bytes: 256,
+                sha256: String::new(),
+            }],
+            encoding: Some(Encoding::Int8),
+            rerank_pages: vec![ObjectRef {
+                key: "rerank-cold".into(),
+                bytes: 256,
+                sha256: String::new(),
+            }],
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: vec![0],
+        };
+        let view = CountingRerankView {
+            cluster: cluster.clone(),
+            batch,
+            rerank_calls: AtomicUsize::new(0),
+        };
+        let key = make_test_checkpoint_key("pruned-wal");
+        let wal_doc = VersionedDocument {
+            sequence: 2,
+            document: Document {
+                key: "wal-match".into(),
+                vector: vec![0.2, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                text: None,
+            },
+        };
+        let overlay = Arc::new(crate::snapshot::replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: BTreeMap::from([(wal_doc.document.key.clone(), wal_doc)]),
+        });
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("target".into()),
+        };
+        let coord = Arc::new(GlobalRerankCoordinator::new(2, 1));
+        let cluster_refs = [&cluster];
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        );
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+
+        let (pruned_res, _sibling) = tokio::join!(
+            with_global_rerank_shard(coord.clone(), 0, async {
+                search_compact_pages_timed_with_truncation(
+                    &DummyStore,
+                    &cache,
+                    cpu,
+                    &ws,
+                    &key,
+                    &view,
+                    Encoding::Int8,
+                    &cluster_refs,
+                    &[],
+                    &[],
+                    &[],
+                    crate::CentroidQuery {
+                        vector: &[0.0, 0.0],
+                        top_k: 2,
+                        probes: 1,
+                        filter: Some(&filter),
+                    },
+                    Some(4),
+                    overlay,
+                    None,
+                )
+                .await
+                .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 1, async {
+                coord
+                    .submit_and_wait(
+                        1,
+                        Encoding::Int8,
+                        vec![GlobalRerankCandidate {
+                            distance: 0.01,
+                            sequence: 99,
+                            local_idx: 0,
+                            proven_match: true,
+                        }],
+                    )
+                    .await
+            }),
+        );
+
+        let (hits, records, _, globally_pruned) = pruned_res;
+        assert!(
+            globally_pruned,
+            "distant unresolved shard must be pruned by proven cutoff"
+        );
+        assert_eq!(
+            view.rerank_calls.load(Ordering::SeqCst),
+            0,
+            "pruned shard must perform 0 rerank page reads"
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "wal-match");
+        assert!(records.contains_key("wal-match"));
+    }
+
+    #[tokio::test]
+    async fn warm_derived_filtered_shard_prunes_distant_cold_shard_without_manual_proven_injection()
+    {
+        use crate::snapshot::CanonicalPageIdentity;
+        use s3v_filter::Filter;
+        use s3v_proto::Document;
+
+        struct MultiRoleView {
+            cluster: Cluster,
+            batch: Arc<dyn ProtectedCandidateBatch>,
+            rerank_docs: Vec<VersionedDocument>,
+            rerank_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for MultiRoleView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.cluster.rerank_pages[0],
+                    watermark: self.rerank_docs.len() as u64,
+                    first: &self.rerank_docs[0].document.key,
+                    last: &self.rerank_docs.last().unwrap().document.key,
+                    bytes: 256,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                Some(std::slice::from_ref(&self.cluster))
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.rerank_docs.clone())
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                let map: Records = self
+                    .rerank_docs
+                    .iter()
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    crate::snapshot::CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                Ok(Arc::clone(&self.batch))
+            }
+            async fn read_selected_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                request: SelectedRerankRequest<'_>,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                let mut map = Records::new();
+                for sel in request.selected {
+                    if let Some(doc) = self
+                        .rerank_docs
+                        .iter()
+                        .find(|d| d.document.key == sel.key && d.sequence == sel.sequence)
+                    {
+                        map.insert(doc.document.key.clone(), doc.clone());
+                    }
+                }
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    crate::snapshot::CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+        }
+
+        let make_role = |prefix: &str,
+                         docs: Vec<VersionedDocument>,
+                         warm_cache: Option<&SnapshotCache>,
+                         key: &CheckpointKey| {
+            let center = vec![0.0_f64, 0.0];
+            let encoded = compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&encoded, Encoding::Int8, 2).unwrap();
+            let rerank_ref = ObjectRef {
+                key: format!("{prefix}-rerank"),
+                bytes: 256,
+                sha256: String::new(),
+            };
+            let cluster = Cluster {
+                center,
+                pages: vec![ObjectRef {
+                    key: format!("{prefix}-cand"),
+                    bytes: 256,
+                    sha256: String::new(),
+                }],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![rerank_ref.clone()],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: vec![0],
+            };
+            if let Some(cache) = warm_cache {
+                let mut page = crate::snapshot::CachedRerankPage::from_validated_sorted_vec(
+                    docs.clone(),
+                    s3v_proto::Metric::Euclidean,
+                );
+                page.attach_derived_pool(
+                    Arc::clone(&cache.byte_pool),
+                    Some(Arc::clone(&cache.derived_filter_bytes)),
+                );
+                let rerank_key = CheckpointPageKey {
+                    checkpoint: key.clone(),
+                    object: rerank_ref,
+                };
+                cache.compact_rerank_pages.remember(rerank_key, page, 1024);
+            }
+            let batch: Arc<dyn ProtectedCandidateBatch> = Arc::new(SizedBatch {
+                member: 0,
+                page: owned,
+                resident_bytes: 1024,
+            });
+            MultiRoleView {
+                cluster,
+                batch,
+                rerank_docs: docs,
+                rerank_calls: AtomicUsize::new(0),
+            }
+        };
+
+        let key0 = make_test_checkpoint_key("warm-s0");
+        let key1 = make_test_checkpoint_key("cold-s1");
+        let key2 = make_test_checkpoint_key("cold-s2");
+        let mut warm_cache0 = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        );
+        warm_cache0.share_checkpoint_loads(true);
+        let mut cold_cache1 = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        );
+        cold_cache1.share_checkpoint_loads(true);
+        let mut cold_cache2 = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        );
+        cold_cache2.share_checkpoint_loads(true);
+
+        let view0 = make_role(
+            "s0",
+            vec![
+                VersionedDocument {
+                    sequence: 1,
+                    document: Document {
+                        key: "w-drop".into(),
+                        vector: vec![0.05, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("skip"))]),
+                        text: None,
+                    },
+                },
+                VersionedDocument {
+                    sequence: 2,
+                    document: Document {
+                        key: "w-keep-0".into(),
+                        vector: vec![0.1, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                        text: None,
+                    },
+                },
+                VersionedDocument {
+                    sequence: 3,
+                    document: Document {
+                        key: "w-keep-1".into(),
+                        vector: vec![0.2, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                        text: None,
+                    },
+                },
+            ],
+            Some(&warm_cache0),
+            &key0,
+        );
+        let view1 = make_role(
+            "s1",
+            vec![
+                VersionedDocument {
+                    sequence: 4,
+                    document: Document {
+                        key: "cold-close".into(),
+                        vector: vec![0.14, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                        text: None,
+                    },
+                },
+                VersionedDocument {
+                    sequence: 5,
+                    document: Document {
+                        key: "cold-far".into(),
+                        vector: vec![2.0, 0.0],
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                        text: None,
+                    },
+                },
+            ],
+            None,
+            &key1,
+        );
+        let view2 = make_role(
+            "s2",
+            vec![VersionedDocument {
+                sequence: 6,
+                document: Document {
+                    key: "cold-only-far".into(),
+                    vector: vec![3.0, 0.0],
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                    text: None,
+                },
+            }],
+            None,
+            &key2,
+        );
+
+        let empty_overlay = Arc::new(crate::snapshot::replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("target".into()),
+        };
+        let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            3, 2, None,
+        ));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(4));
+        let query = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 2,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let c0_refs = [&view0.cluster];
+        let c1_refs = [&view1.cluster];
+        let c2_refs = [&view2.cluster];
+
+        let (r0, r1, r2) = tokio::join!(
+            with_global_rerank_shard(coord.clone(), 0, async {
+                search_compact_pages_timed_with_truncation(
+                    &DummyStore,
+                    &warm_cache0,
+                    Arc::clone(&cpu),
+                    &ws,
+                    &key0,
+                    &view0,
+                    Encoding::Int8,
+                    &c0_refs,
+                    &[],
+                    &[],
+                    &[],
+                    query,
+                    Some(4),
+                    Arc::clone(&empty_overlay),
+                    None,
+                )
+                .await
+                .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 1, async {
+                search_compact_pages_timed_with_truncation(
+                    &DummyStore,
+                    &cold_cache1,
+                    Arc::clone(&cpu),
+                    &ws,
+                    &key1,
+                    &view1,
+                    Encoding::Int8,
+                    &c1_refs,
+                    &[],
+                    &[],
+                    &[],
+                    query,
+                    Some(4),
+                    Arc::clone(&empty_overlay),
+                    None,
+                )
+                .await
+                .unwrap()
+            }),
+            with_global_rerank_shard(coord.clone(), 2, async {
+                search_compact_pages_timed_with_truncation(
+                    &DummyStore,
+                    &cold_cache2,
+                    Arc::clone(&cpu),
+                    &ws,
+                    &key2,
+                    &view2,
+                    Encoding::Int8,
+                    &c2_refs,
+                    &[],
+                    &[],
+                    &[],
+                    query,
+                    Some(4),
+                    Arc::clone(&empty_overlay),
+                    None,
+                )
+                .await
+                .unwrap()
+            }),
+        );
+
+        let (hits0, _, _, _) = r0;
+        let (hits1, _, _, pruned1) = r1;
+        let (hits2, _, _, pruned2) = r2;
+        assert_eq!(
+            hits0.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["w-keep-0", "w-keep-1"]
+        );
+        assert!(pruned1, "shard 1 should prune distant cold-far");
+        assert_eq!(
+            hits1.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["cold-close"]
+        );
+        assert!(
+            pruned2,
+            "shard 2 should prune distant cold-only-far completely"
+        );
+        assert!(hits2.is_empty());
+        assert_eq!(view2.rerank_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn filtered_equal_distance_ties_produce_identical_top_k_cold_and_warm() {
+        use crate::snapshot::CanonicalPageIdentity;
+        use s3v_filter::Filter;
+        use s3v_proto::Document;
+
+        struct TieView {
+            cluster: Cluster,
+            batch: Arc<dyn ProtectedCandidateBatch>,
+            docs: Vec<VersionedDocument>,
+            rerank_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for TieView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: &self.cluster.rerank_pages[0],
+                    watermark: 1,
+                    first: &self.docs[0].document.key,
+                    last: &self.docs[0].document.key,
+                    bytes: 128,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                Some(std::slice::from_ref(&self.cluster))
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.docs.clone())
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                let map: Records = self
+                    .docs
+                    .iter()
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    crate::snapshot::CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                Ok(Arc::clone(&self.batch))
+            }
+            async fn read_selected_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                request: SelectedRerankRequest<'_>,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                self.rerank_calls.fetch_add(1, Ordering::SeqCst);
+                let mut map = Records::new();
+                for sel in request.selected {
+                    if let Some(doc) = self
+                        .docs
+                        .iter()
+                        .find(|d| d.document.key == sel.key && d.sequence == sel.sequence)
+                    {
+                        map.insert(doc.document.key.clone(), doc.clone());
+                    }
+                }
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    crate::snapshot::CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+        }
+
+        let make_tie_shard = |name: &str, key_str: &str, vec: Vec<f32>, seq: u64| {
+            let center = vec![0.0_f64, 0.0];
+            let doc = VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: key_str.into(),
+                    vector: vec,
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("target"))]),
+                    text: None,
+                },
+            };
+            let docs = vec![doc];
+            let encoded = compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&encoded, Encoding::Int8, 2).unwrap();
+            let rerank_ref = ObjectRef {
+                key: format!("{name}-rerank"),
+                bytes: 128,
+                sha256: String::new(),
+            };
+            let cluster = Cluster {
+                center,
+                pages: vec![ObjectRef {
+                    key: format!("{name}-cand"),
+                    bytes: 128,
+                    sha256: String::new(),
+                }],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![rerank_ref.clone()],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: vec![0],
+            };
+            let view = TieView {
+                cluster,
+                batch: Arc::new(SizedBatch {
+                    member: 0,
+                    page: owned,
+                    resident_bytes: 1024,
+                }),
+                docs: docs.clone(),
+                rerank_calls: AtomicUsize::new(0),
+            };
+            (view, docs, rerank_ref)
+        };
+
+        let empty_overlay = Arc::new(crate::snapshot::replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("target".into()),
+        };
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(4));
+        let query = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 1,
+            probes: 1,
+            filter: Some(&filter),
+        };
+
+        let mut winners = Vec::new();
+        for warm in [false, true] {
+            let (v0, docs0, rr0) = make_tie_shard("tie-z", "doc-z", vec![0.1, 0.0], 1);
+            let (v1, docs1, rr1) = make_tie_shard("tie-a", "doc-a", vec![0.1, 0.0], 5);
+            let (v2, _, _) = make_tie_shard("tie-far", "doc-far", vec![2.0, 0.0], 2);
+
+            let k0 = make_test_checkpoint_key(&format!("tie0-{warm}"));
+            let k1 = make_test_checkpoint_key(&format!("tie1-{warm}"));
+            let k2 = make_test_checkpoint_key(&format!("tie2-{warm}"));
+
+            let mut c0 = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(DummyFactory),
+                Arc::new(UnitObserver),
+            );
+            c0.share_checkpoint_loads(true);
+            let mut c1 = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(DummyFactory),
+                Arc::new(UnitObserver),
+            );
+            c1.share_checkpoint_loads(true);
+            let mut c2 = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(DummyFactory),
+                Arc::new(UnitObserver),
+            );
+            c2.share_checkpoint_loads(true);
+
+            if warm {
+                for (cache, ck, docs, rr) in [(&c0, &k0, docs0, rr0), (&c1, &k1, docs1, rr1)] {
+                    let mut page = crate::snapshot::CachedRerankPage::from_validated_sorted_vec(
+                        docs,
+                        s3v_proto::Metric::Euclidean,
+                    );
+                    page.attach_derived_pool(
+                        Arc::clone(&cache.byte_pool),
+                        Some(Arc::clone(&cache.derived_filter_bytes)),
+                    );
+                    cache.compact_rerank_pages.remember(
+                        CheckpointPageKey {
+                            checkpoint: ck.clone(),
+                            object: rr,
+                        },
+                        page,
+                        1024,
+                    );
+                }
+            }
+
+            let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+                3, 1, None,
+            ));
+            let r0_ref = [&v0.cluster];
+            let r1_ref = [&v1.cluster];
+            let r2_ref = [&v2.cluster];
+            let (res0, res1, res2) = tokio::join!(
+                with_global_rerank_shard(coord.clone(), 0, async {
+                    search_compact_pages_timed_with_truncation(
+                        &DummyStore,
+                        &c0,
+                        Arc::clone(&cpu),
+                        &ws,
+                        &k0,
+                        &v0,
+                        Encoding::Int8,
+                        &r0_ref,
+                        &[],
+                        &[],
+                        &[],
+                        query,
+                        Some(4),
+                        Arc::clone(&empty_overlay),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                }),
+                with_global_rerank_shard(coord.clone(), 1, async {
+                    search_compact_pages_timed_with_truncation(
+                        &DummyStore,
+                        &c1,
+                        Arc::clone(&cpu),
+                        &ws,
+                        &k1,
+                        &v1,
+                        Encoding::Int8,
+                        &r1_ref,
+                        &[],
+                        &[],
+                        &[],
+                        query,
+                        Some(4),
+                        Arc::clone(&empty_overlay),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                }),
+                with_global_rerank_shard(coord.clone(), 2, async {
+                    search_compact_pages_timed_with_truncation(
+                        &DummyStore,
+                        &c2,
+                        Arc::clone(&cpu),
+                        &ws,
+                        &k2,
+                        &v2,
+                        Encoding::Int8,
+                        &r2_ref,
+                        &[],
+                        &[],
+                        &[],
+                        query,
+                        Some(4),
+                        Arc::clone(&empty_overlay),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                }),
+            );
+            let mut merged = res0.0;
+            merged.extend(res1.0);
+            merged.extend(res2.0);
+            merged.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            assert_eq!(merged[0].key, "doc-a", "warm={warm}");
+            if warm {
+                assert!(res2.3, "warm proven cutoff must prune far shard");
+                assert_eq!(v2.rerank_calls.load(Ordering::SeqCst), 0);
+            }
+            winners.push(merged[0].key.clone());
+        }
+        assert_eq!(winners, vec!["doc-a", "doc-a"]);
     }
 }

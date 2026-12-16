@@ -32,8 +32,8 @@ fn lookup_shard_doc<'a>(
 }
 
 #[inline]
-fn should_use_global_rerank(unfiltered: bool, target_len: usize) -> bool {
-    unfiltered && target_len > 2
+fn should_use_global_rerank(target_len: usize) -> bool {
+    target_len > 2
 }
 
 pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 64;
@@ -726,6 +726,16 @@ pub(super) fn sharded_per_shard_rerank(
     )
 }
 
+#[inline]
+fn global_rerank_wave_width(engine: &Engine, filtered: bool) -> usize {
+    let op_fanout = shard_engine_op_fanout(engine);
+    if filtered {
+        op_fanout.min(shard_cpu_fanout(engine)).max(1)
+    } else {
+        op_fanout.max(1)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_shards(
     engine: &Engine,
@@ -744,10 +754,16 @@ async fn probe_vector_shards(
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
     let op_fanout = shard_engine_op_fanout(engine);
     let fanout = op_fanout.min(shard_cpu_fanout(engine));
-    let results = if should_use_global_rerank(filter.is_none(), targets.len()) {
-        let (global_rerank_budget, per_shard_gather) =
+    let results = if should_use_global_rerank(targets.len()) {
+        let (global_rerank_budget, unfiltered_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);
-        let wave_width = op_fanout.max(1);
+        let per_shard_gather = if filter.is_some() {
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k)
+                .unwrap_or(unfiltered_gather)
+        } else {
+            unfiltered_gather
+        };
+        let wave_width = global_rerank_wave_width(engine, filter.is_some());
         let target_len = targets.len();
         let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > wave_width)
             .then(|| {
@@ -759,13 +775,19 @@ async fn probe_vector_shards(
         let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
             let chunk: Vec<IndexId> = iter.by_ref().take(wave_width).collect();
-            let coordinator = Arc::new(
+            let coordinator = Arc::new(if filter.is_some() {
+                s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
+                    chunk.len(),
+                    global_rerank_budget,
+                    shared_cutoff.clone(),
+                )
+            } else {
                 s3v_query::snapshot::GlobalRerankCoordinator::new_with_cutoff(
                     chunk.len(),
                     global_rerank_budget,
                     shared_cutoff.clone(),
-                ),
-            );
+                )
+            });
             let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
                 |(slot, shard_id)| {
                     let coordinator = Arc::clone(&coordinator);
@@ -1165,10 +1187,16 @@ async fn probe_vector_snapshots(
         return Ok((Vec::new(), Vec::new(), 0));
     }
     let fanout = shard_cpu_fanout(engine);
-    let results = if should_use_global_rerank(filter.is_none(), target_len) {
-        let (global_rerank_budget, per_shard_gather) =
+    let results = if should_use_global_rerank(target_len) {
+        let (global_rerank_budget, unfiltered_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);
-        let wave_width = shard_engine_op_fanout(engine).max(1);
+        let per_shard_gather = if filter.is_some() {
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
+                .unwrap_or(unfiltered_gather)
+        } else {
+            unfiltered_gather
+        };
+        let wave_width = global_rerank_wave_width(engine, filter.is_some());
         let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > wave_width)
             .then(|| {
                 Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
@@ -1179,13 +1207,19 @@ async fn probe_vector_snapshots(
         let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
             let chunk: Vec<(IndexId, Snapshot)> = iter.by_ref().take(wave_width).collect();
-            let coordinator = Arc::new(
+            let coordinator = Arc::new(if filter.is_some() {
+                s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
+                    chunk.len(),
+                    global_rerank_budget,
+                    shared_cutoff.clone(),
+                )
+            } else {
                 s3v_query::snapshot::GlobalRerankCoordinator::new_with_cutoff(
                     chunk.len(),
                     global_rerank_budget,
                     shared_cutoff.clone(),
-                ),
-            );
+                )
+            });
             let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
                 |(slot, (shard_id, cut))| {
                     let coordinator = Arc::clone(&coordinator);
@@ -2623,15 +2657,31 @@ mod tests {
         assert_eq!(global_rerank_limits(Some(64), 10), (128, 64));
         assert_eq!(global_rerank_limits(Some(128), 10), (256, 128));
         assert_eq!(global_rerank_limits(None, 50), (200, 100));
-        // Unfiltered sharded probes coordinate across wave_width chunks via GlobalApproxCutoff
-        // even beyond 64 shards, while filtered queries remain uncoordinated.
-        assert!(!should_use_global_rerank(true, 2));
-        assert!(should_use_global_rerank(true, 17));
-        assert!(should_use_global_rerank(true, 64));
-        assert!(should_use_global_rerank(true, 65));
-        assert!(should_use_global_rerank(true, 512));
-        assert!(!should_use_global_rerank(false, 16));
-        assert!(!should_use_global_rerank(false, 128));
+        // Both unfiltered and filtered sharded probes coordinate across wave_width chunks via
+        // GlobalApproxCutoff even beyond 64 shards (filtered cutoff only advances on proven matches).
+        assert!(!should_use_global_rerank(2));
+        assert!(should_use_global_rerank(3));
+        assert!(should_use_global_rerank(17));
+        assert!(should_use_global_rerank(64));
+        assert!(should_use_global_rerank(65));
+        assert!(should_use_global_rerank(512));
+
+        let meta_w = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let blobs_w = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let wave_engine = Engine::with_limits(
+            meta_w,
+            blobs_w,
+            crate::engine::EngineLimits {
+                operations: 16,
+                cpu_tasks: 2,
+                background_operations: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(global_rerank_wave_width(&wave_engine, true), 2);
+        assert_eq!(global_rerank_wave_width(&wave_engine, false), 16);
 
         assert_eq!(progressive_expansion_wave_sizes(0, 4), Vec::<usize>::new());
         assert_eq!(progressive_expansion_wave_sizes(5, 4), vec![5]);
@@ -4786,6 +4836,180 @@ mod tests {
             }
             assert!(!boundary.allows(shard_count));
             assert!(!boundary.allows(usize::MAX));
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_global_rerank_respects_cpu_admission_across_multiple_waves() {
+        use crate::{
+            api::ApiConfig,
+            catalog::MemoryCatalog,
+            checkpoint::build_and_publish_global_read_tree,
+            engine::EngineLimits,
+            metadata::memory::MemoryMetadata,
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation},
+            storage::ObjectStoreBlob,
+        };
+        use object_store::memory::InMemory;
+
+        for cpu_tasks in [1usize, 2usize] {
+            let metadata = Arc::new(MemoryMetadata::default());
+            let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 4_096,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                seed: 7,
+                ..Default::default()
+            };
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata.clone(),
+                    blobs.clone(),
+                    EngineLimits {
+                        operations: 8,
+                        cpu_tasks,
+                        background_operations: 1,
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(16 * 1024 * 1024)
+                .with_centroid_scoring_cpu_wait(std::time::Duration::ZERO)
+                .unwrap()
+                .with_shared_checkpoint_loads(true)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(16)
+                .with_exrabitq4_compact_candidates(Some(16), true),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine.clone(),
+                    catalog,
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "filtered-wave-test".into(),
+                    },
+                )
+                .unwrap()
+                .with_global_tree_shard_probes(4),
+            );
+            let principal = Principal::local(format!("tenant-wave-cpu{cpu_tasks}")).unwrap();
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            };
+            let mut shards = Vec::with_capacity(4);
+            for s in 0..4usize {
+                let id = IndexId {
+                    tenant: principal.tenant().to_owned(),
+                    index: format!("wave-s{s}"),
+                };
+                engine.create_index(&principal, &id, &schema).await.unwrap();
+                let w = engine.claim_writer(&principal, &id, "w").await.unwrap();
+                let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+                for i in 0..s3v_index::MIN_RECORDS {
+                    let is_match = i == 0;
+                    mutations.push(Mutation::Upsert {
+                        document: Document {
+                            key: format!("s{s}-d{i:04}"),
+                            vector: if is_match {
+                                vec![1.0 - (s as f32) * 0.1, 0.1 * (s as f32 + 1.0), 0.0, 0.0]
+                            } else {
+                                vec![0.0, 0.0, 1.0, ((i % 7) as f32) * 0.1]
+                            },
+                            metadata: BTreeMap::from([(
+                                "tag".into(),
+                                serde_json::json!(if is_match { "target" } else { "skip" }),
+                            )]),
+                            text: None,
+                        },
+                    });
+                }
+                for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                    engine
+                        .apply(
+                            &principal,
+                            &id,
+                            &w,
+                            &format!("seed-{s}-{chunk_idx}"),
+                            chunk.to_vec(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                engine.checkpoint(&principal, &id, &w, 0).await.unwrap();
+                shards.push(id);
+            }
+            let record = IndexRecord {
+                bucket: "bucket".into(),
+                name: "idx".into(),
+                id: shards[0].clone(),
+                shard_ids: shards.clone(),
+                shard_buckets: Vec::new(),
+                shard_routing: Default::default(),
+                schema: schema.clone(),
+                created_at_ms: 1,
+                non_filterable_metadata_keys: Vec::new(),
+                tags: BTreeMap::new(),
+            };
+            let _ = build_and_publish_global_read_tree(
+                blobs.as_ref(),
+                metadata.as_ref(),
+                principal.tenant(),
+                &record.id.index,
+                &schema,
+                &shards,
+                4,
+                1,
+            )
+            .await
+            .unwrap();
+
+            let filter = Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("target"),
+            };
+            let query = [1.0_f32, 0.0, 0.0, 0.0];
+            let mut stage = VectorReadStage::default();
+            let (ev_hits, _, _) = query_vectors_sharded(
+                &api,
+                &principal,
+                &record,
+                &query,
+                4,
+                Some(&filter),
+                None,
+                &mut stage,
+            )
+            .await
+            .expect("eventual filtered multi-wave search must not trigger capacity error");
+            assert_eq!(ev_hits.len(), 4, "cpu_tasks={cpu_tasks}");
+            assert_eq!(ev_hits[0].key, "s0-d0000");
+
+            let (strong_snaps, _) = select_sharded_query_snapshots(
+                &engine,
+                &principal,
+                &record,
+                ReadConsistency::Strong,
+            )
+            .await
+            .unwrap();
+            let (st_hits, _, _) = probe_vector_snapshots(
+                &engine,
+                shards.into_iter().zip(strong_snaps).collect(),
+                &query,
+                4,
+                Some(&filter),
+            )
+            .await
+            .expect("strong filtered multi-wave search must not trigger capacity error");
+            assert_eq!(st_hits.len(), 4, "cpu_tasks={cpu_tasks}");
+            assert_eq!(st_hits[0].key, "s0-d0000");
         }
     }
 }
