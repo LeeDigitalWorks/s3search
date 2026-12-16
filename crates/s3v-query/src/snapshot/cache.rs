@@ -937,10 +937,10 @@ impl SnapshotCache {
         let replay_budget = if reuse_replay { budget / 4 } else { 0 };
         let filtered_budget = if reuse_replay { budget / 8 } else { budget / 4 };
         let canonical_budget = budget - wal_budget - replay_budget - filtered_budget;
-        let centroid_dir_budget = budget / 2;
+        let centroid_dir_budget = budget / 4;
         let compact_candidates_budget = budget * 3 / 4;
         let compact_rerank_budget = budget / 2;
-        let hierarchical_l1_budget = budget / 3;
+        let hierarchical_l1_budget = budget / 6;
         let delta_overlay_budget = budget / 4;
         let columnar_index_budget = budget / 8;
         let packed_manifest_budget = (budget / 8).max(canonical_budget / 16);
@@ -2854,22 +2854,40 @@ impl SnapshotCache {
             });
             candidates.truncate(rerank);
             let mut exact_rows_scored = 0usize;
-            let prevalidated = candidates.iter().filter_map(|&(_, page_idx, row)| {
+            let mut decoded_slab: Vec<f32> = Vec::new();
+            let mut prepared: Vec<(usize, usize, Option<std::ops::Range<usize>>)> =
+                Vec::with_capacity(candidates.len());
+            for &(_, page_idx, row) in &candidates {
                 let page = &rerank_pages[page_idx];
-                if let Some(f) = filter {
-                    match page.matches_filter_at_with_derived(row, f, use_derived) {
-                        Ok(true) => {}
-                        Ok(false) => return None,
-                        Err(err) => return Some(Err(err)),
-                    }
+                if let Some(f) = filter
+                    && !page.matches_filter_at_with_derived(row, f, use_derived)?
+                {
+                    continue;
                 }
                 exact_rows_scored += 1;
-                Some(Ok(crate::PrevalidatedBorrowedRecord {
-                    key: page.key_at(row),
-                    sequence: page.sequence_at(row),
-                    vector: page.vector_at(row),
-                    inv_norm: page.inv_norm_at(row),
-                }))
+                let decoded_range = if page.vector_f32_slice(row).is_some() {
+                    None
+                } else {
+                    let start = decoded_slab.len();
+                    page.append_vector_into(row, &mut decoded_slab);
+                    Some(start..decoded_slab.len())
+                };
+                prepared.push((page_idx, row, decoded_range));
+            }
+            let prevalidated = prepared.iter().map(|(page_idx, row, decoded_range)| {
+                let page = &rerank_pages[*page_idx];
+                let vector = match decoded_range {
+                    None => page
+                        .vector_f32_slice(*row)
+                        .expect("F32 slice checked during preparation"),
+                    Some(range) => &decoded_slab[range.clone()],
+                };
+                Ok(crate::PrevalidatedBorrowedRecord {
+                    key: page.key_at(*row),
+                    sequence: page.sequence_at(*row),
+                    vector,
+                    inv_norm: page.inv_norm_at(*row),
+                })
             });
             let hits = crate::score_prevalidated_borrowed_and_overlay_records(
                 &schema,

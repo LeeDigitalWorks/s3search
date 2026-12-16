@@ -2135,11 +2135,12 @@ fn rerank_records_charge_accounts_decoded_ram_without_encoded_double_count() {
         },
     };
     let page = CachedRerankPage::from_sorted_vec(vec![doc]);
+    assert!(page.is_f16(), "0.25_f32 coordinates pack losslessly as F16");
     let expected = std::mem::size_of::<CachedRerankPage>()
         + "doc-0001".len()
         + std::mem::size_of::<u32>()
         + std::mem::size_of::<u64>()
-        + 768 * std::mem::size_of::<f32>()
+        + 768 * std::mem::size_of::<u16>()
         + metadata_json_len
         + std::mem::size_of::<u32>()
         + "hello".len()
@@ -2416,8 +2417,8 @@ fn snapshot_cache_disables_per_tenant_tracking_when_cap_covers_budget_and_rebala
     );
     assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
     assert_eq!(cache.compact_rerank_pages.budget, budget / 2);
-    assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 3);
-    assert_eq!(cache.centroid_directories.budget, budget / 2);
+    assert_eq!(cache.hierarchical_l1_partitions.budget, budget / 6);
+    assert_eq!(cache.centroid_directories.budget, budget / 4);
     assert_eq!(cache.delta_overlays.budget, budget / 4);
     assert!(
         cache.compact_candidates.budget <= budget
@@ -2807,12 +2808,12 @@ fn cached_rerank_page_precomputes_inv_norms_and_prevalidated_flag() {
     );
     let row_a = cosine_page.lookup_row_by_key("doc-a").unwrap();
     assert_eq!(cosine_page.sequence_at(row_a), 1);
-    assert_eq!(cosine_page.vector_at(row_a), &[3.0, 4.0]);
+    assert_eq!(cosine_page.vector_cow_at(row_a).as_ref(), &[3.0, 4.0]);
     assert!(cosine_page.prevalidated());
     assert!((cosine_page.inv_norm_at(row_a).unwrap() - (1.0 / 5.0)).abs() < 1e-12);
     let row_b = cosine_page.lookup_row_by_key("doc-b").unwrap();
     assert_eq!(cosine_page.sequence_at(row_b), 2);
-    assert_eq!(cosine_page.vector_at(row_b), &[0.0, 5.0, 12.0]);
+    assert_eq!(cosine_page.vector_cow_at(row_b).as_ref(), &[0.0, 5.0, 12.0]);
     assert!((cosine_page.inv_norm_at(row_b).unwrap() - (1.0 / 13.0)).abs() < 1e-12);
     assert!(cosine_page.lookup_row_by_key("missing").is_none());
 
@@ -5341,7 +5342,7 @@ fn cached_rerank_page_get_with_inv_norm_hinted_handles_hits_fallbacks_and_mismat
                 assert_eq!(page.key_at(row), key, "{page_label}/{case_name} key");
                 assert_eq!(page.sequence_at(row), seq, "{page_label}/{case_name} seq");
                 assert_eq!(
-                    page.vector_at(row),
+                    page.vector_cow_at(row).as_ref(),
                     &[3.0, 4.0],
                     "{page_label}/{case_name} vec"
                 );
@@ -5520,7 +5521,7 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
     assert_eq!(cache.compact_candidates.bytes(), 44 * 1024);
     assert!(cache.resident_bytes() == 44 * 1024 && cache.resident_bytes() <= budget);
 
-    // 2. Clear and populate Metadata tier (dirs + L1 partitions = 24 KiB) + Bulk tier
+    // 2. Clear and populate Metadata tier (16 KiB dirs + 8 KiB L1 partitions = 24 KiB) + Bulk tier
     // (compact_candidates = 40 KiB) cleanly up to the exact 64 KiB aggregate budget.
     let fresh = SnapshotCache::new_with_replay_cache(
         budget,
@@ -5539,7 +5540,7 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
                 pages: Vec::new(),
                 obj,
             }),
-            2048,
+            4096,
         );
         fresh.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
@@ -5547,11 +5548,11 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
-            4096,
+            2048,
         );
     }
-    assert_eq!(fresh.centroid_directories.bytes(), 8 * 1024);
-    assert_eq!(fresh.hierarchical_l1_partitions.bytes(), 16 * 1024);
+    assert_eq!(fresh.centroid_directories.bytes(), 16 * 1024);
+    assert_eq!(fresh.hierarchical_l1_partitions.bytes(), 8 * 1024);
 
     for i in 0..10usize {
         fresh.compact_candidates.remember(
@@ -5573,12 +5574,12 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
     }
     assert_eq!(
         fresh.centroid_directories.bytes(),
-        8 * 1024,
+        16 * 1024,
         "centroid_directories must survive Bulk-tier pressure"
     );
     assert_eq!(
         fresh.hierarchical_l1_partitions.bytes(),
-        16 * 1024,
+        8 * 1024,
         "hierarchical_l1_partitions must survive Bulk-tier pressure"
     );
     assert!(fresh.compact_candidates.bytes() < 40 * 1024);
@@ -6623,7 +6624,7 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
 
     // 2. Flood Hierarchical L1 (Metadata tier) + Centroid Pages (Bulk tier) past pool limit.
     let l1_budget = cache.hierarchical_l1_partitions.budget;
-    assert_eq!(l1_budget, budget / 3);
+    assert_eq!(l1_budget, budget / 6);
     for i in 0..24 {
         let pk = HierarchicalPartitionKey {
             checkpoint: ckpt.clone(),
@@ -9515,7 +9516,7 @@ fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
         },
     };
 
-    // Populate Metadata tier: 8 KiB centroid_directories + 16 KiB hierarchical_l1_partitions = 24 KiB.
+    // Populate Metadata tier: 16 KiB centroid_directories + 8 KiB hierarchical_l1_partitions = 24 KiB.
     for i in 0..4usize {
         let ckpt = make_ckpt(i);
         let obj = ckpt.manifest.object.clone();
@@ -9527,7 +9528,7 @@ fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
                 pages: Vec::new(),
                 obj,
             }),
-            2048,
+            4096,
         );
         cache.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
@@ -9535,11 +9536,11 @@ fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
-            4096,
+            2048,
         );
     }
-    assert_eq!(cache.centroid_directories.bytes(), 8 * 1024);
-    assert_eq!(cache.hierarchical_l1_partitions.bytes(), 16 * 1024);
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
+    assert_eq!(cache.hierarchical_l1_partitions.bytes(), 8 * 1024);
 
     // Stream sustained Bulk (compact_candidates) + Rerank (compact_rerank_pages) churn.
     for i in 0..16usize {
@@ -9557,10 +9558,10 @@ fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
     }
     assert_eq!(
         cache.hierarchical_l1_partitions.bytes(),
-        16 * 1024,
+        8 * 1024,
         "Metadata L1 partitions must survive Bulk and Rerank pressure"
     );
-    assert_eq!(cache.centroid_directories.bytes(), 8 * 1024);
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
 
     // Extreme Bulk exhaustion (48 KiB = compact_candidates.budget) leaves only 16 KiB of the
     // 64 KiB budget, forcing Metadata (24 KiB) to trim cleanly down to <= 16 KiB.
@@ -10054,4 +10055,366 @@ fn borrowed_peek_checkpoint_page_microbenchmark() {
         "CheckpointPagePartsRef peek  : {borrowed_parts_ns:.2} ns/op ({borrowed_parts_elapsed:?}, {:.2}x speedup)",
         owned_ns / borrowed_parts_ns
     );
+}
+
+#[test]
+fn snapshot_cache_byte_pool_caps_metadata_tier_at_three_eighths_and_allows_metadata_only_fill() {
+    use s3v_proto::Metric;
+    use s3v_proto::model::FORMAT_VERSION;
+
+    let budget = 64 * 1024usize;
+    let cache = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_ckpt = |i: usize| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: "meta-ceiling-tenant".into(),
+                index: format!("idx-{i:03}"),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/{i}/manifest"),
+                    sha256: format!("{i:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    };
+    let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
+        checkpoint: make_ckpt(i),
+        object: ObjectRef {
+            key: format!("checkpoints/{i}/{kind}"),
+            sha256: format!("{i:064x}"),
+            bytes: 256,
+        },
+    };
+
+    // Fill Bulk (24 KiB) + Rerank (16 KiB = protected floor) + Metadata (24 KiB = 37.5% ceiling).
+    for i in 0..6usize {
+        cache.compact_candidates.remember(
+            make_page_key(i, "bulk-cand"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+    }
+    for i in 0..4usize {
+        cache.compact_rerank_pages.remember(
+            make_page_key(i, "rerank-page"),
+            crate::snapshot::CachedRerankPage::from_records(Records::new()),
+            4096,
+        );
+    }
+    for i in 0..4usize {
+        let ckpt = make_ckpt(i);
+        let obj = ckpt.manifest.object.clone();
+        cache.centroid_directories.remember(
+            ckpt.clone(),
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            4096,
+        );
+        cache.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: ckpt,
+                l0: 0,
+            },
+            HierarchicalL1Partition::new(0, Vec::new(), None, false),
+            2048,
+        );
+    }
+    assert_eq!(cache.compact_candidates.bytes(), 24 * 1024);
+    assert_eq!(cache.compact_rerank_pages.bytes(), 16 * 1024);
+    assert_eq!(cache.centroid_directories.bytes(), 16 * 1024);
+    assert_eq!(cache.hierarchical_l1_partitions.bytes(), 8 * 1024);
+    assert_eq!(cache.resident_bytes(), budget);
+
+    // Burst of Metadata inserts past 37.5% must evict cold Metadata rather than Bulk or Rerank.
+    for i in 100..104usize {
+        let ckpt = make_ckpt(i);
+        let obj = ckpt.manifest.object.clone();
+        cache.centroid_directories.remember(
+            ckpt.clone(),
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            4096,
+        );
+        cache.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: ckpt,
+                l0: 0,
+            },
+            HierarchicalL1Partition::new(0, Vec::new(), None, false),
+            2048,
+        );
+        assert!(cache.resident_bytes() <= budget);
+    }
+    assert_eq!(
+        cache.compact_candidates.bytes(),
+        24 * 1024,
+        "Metadata burst past 37.5% must not evict Bulk"
+    );
+    assert_eq!(
+        cache.compact_rerank_pages.bytes(),
+        16 * 1024,
+        "Metadata burst past 37.5% must not evict Rerank"
+    );
+    assert!(
+        cache.centroid_directories.bytes() + cache.hierarchical_l1_partitions.bytes() <= 24 * 1024,
+        "Metadata aggregate must stay within 37.5% ceiling"
+    );
+
+    // Metadata-only pool fills cleanly up to budget / 4 without spurious rejections.
+    let meta_only = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    for i in 0..8usize {
+        let ckpt = make_ckpt(200 + i);
+        let obj = ckpt.manifest.object.clone();
+        meta_only.centroid_directories.remember(
+            ckpt,
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            2048,
+        );
+    }
+    assert_eq!(meta_only.centroid_directories.bytes(), budget / 4);
+    for i in 0..8usize {
+        assert!(
+            meta_only.centroid_directories.peek(&make_ckpt(200 + i)),
+            "Metadata-only pool must retain all entries up to budget / 4"
+        );
+    }
+
+    // Heterogeneous sizes: full pool at exact 37.5% Metadata ceiling (4 KiB victims) receiving
+    // 1 KiB Metadata inserts must evict one cold Metadata victim rather than spilling into Bulk/Rerank.
+    let hetero = SnapshotCache::new_with_replay_cache(
+        budget,
+        Arc::new(NoopFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    for i in 0..6usize {
+        hetero.compact_candidates.remember(
+            make_page_key(i, "hetero-bulk"),
+            CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+            4096,
+        );
+    }
+    for i in 0..4usize {
+        hetero.compact_rerank_pages.remember(
+            make_page_key(i, "hetero-rerank"),
+            crate::snapshot::CachedRerankPage::from_records(Records::new()),
+            4096,
+        );
+    }
+    for i in 0..4usize {
+        let ckpt = make_ckpt(300 + i);
+        let obj = ckpt.manifest.object.clone();
+        hetero.centroid_directories.remember(
+            ckpt.clone(),
+            Arc::new(TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj,
+            }),
+            4096,
+        );
+        hetero.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: ckpt,
+                l0: 0,
+            },
+            HierarchicalL1Partition::new(0, Vec::new(), None, false),
+            2048,
+        );
+    }
+    assert_eq!(hetero.resident_bytes(), budget);
+    for i in 0..8usize {
+        hetero.hierarchical_l1_partitions.remember(
+            HierarchicalPartitionKey {
+                checkpoint: make_ckpt(400 + i),
+                l0: 1,
+            },
+            HierarchicalL1Partition::new(1, Vec::new(), None, false),
+            1024,
+        );
+        assert!(hetero.resident_bytes() <= budget);
+    }
+    assert_eq!(
+        hetero.compact_candidates.bytes(),
+        24 * 1024,
+        "1 KiB Metadata inserts against 4 KiB Metadata victims must not spill eviction into Bulk"
+    );
+    assert_eq!(
+        hetero.compact_rerank_pages.bytes(),
+        16 * 1024,
+        "1 KiB Metadata inserts against 4 KiB Metadata victims must not spill eviction into Rerank"
+    );
+    assert!(
+        hetero.centroid_directories.bytes() + hetero.hierarchical_l1_partitions.bytes()
+            <= 24 * 1024,
+        "Metadata aggregate must stay <= 37.5% ceiling after heterogeneous admissions"
+    );
+}
+
+#[test]
+fn cached_rerank_page_packs_lossless_f16_and_promotes_non_exact_to_f32() {
+    use s3v_proto::{Document, Metric};
+
+    let make_doc = |key: &str, seq: u64, vector: Vec<f32>| VersionedDocument {
+        sequence: seq,
+        document: Document {
+            key: key.into(),
+            vector,
+            metadata: BTreeMap::from([("k".into(), serde_json::json!(seq))]),
+            text: Some(format!("text-{seq}")),
+        },
+    };
+
+    // 1. All F16-exact coordinates pack as F16 with half the vector storage and bit-exact round-trip.
+    let dim = 128usize;
+    let f16_docs: Vec<VersionedDocument> = (0..16usize)
+        .map(|row| {
+            let mut vec = vec![0.5_f32; dim];
+            vec[0] = (row as f32) * 0.25_f32;
+            vec[1] = -1.25_f32;
+            vec[2] = -0.0_f32;
+            make_doc(&format!("f16-{row:02}"), (row + 1) as u64, vec)
+        })
+        .collect();
+    let f16_page = CachedRerankPage::from_validated_sorted_vec(f16_docs.clone(), Metric::Cosine);
+    assert!(f16_page.is_f16());
+    let mut scratch = Vec::new();
+    for (row, expected) in f16_docs.iter().enumerate() {
+        assert!(f16_page.vector_f32_slice(row).is_none());
+        scratch.clear();
+        f16_page.append_vector_into(row, &mut scratch);
+        let cow = f16_page.vector_cow_at(row);
+        let materialized = f16_page.materialize_document_at(row).unwrap();
+        let expected_bits: Vec<u32> = expected
+            .document
+            .vector
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(
+            scratch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_bits
+        );
+        assert_eq!(
+            cow.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_bits
+        );
+        assert_eq!(
+            materialized
+                .document
+                .vector
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected_bits
+        );
+        let expected_inv = 1.0 / crate::vector_l2_norm(&expected.document.vector);
+        assert!((f16_page.inv_norm_at(row).unwrap() - expected_inv).abs() < 1e-12);
+    }
+
+    // Equivalent page with a single non-F16-exact coordinate (0.1_f32) promotes to F32.
+    let mut f32_docs = f16_docs.clone();
+    f32_docs[0].document.vector[3] = 0.1_f32;
+    let f32_page = CachedRerankPage::from_validated_sorted_vec(f32_docs.clone(), Metric::Cosine);
+    assert!(!f32_page.is_f16());
+    assert_eq!(
+        f32_page.resident_bytes_estimate() - f16_page.resident_bytes_estimate(),
+        f16_docs.len() * dim * (std::mem::size_of::<f32>() - std::mem::size_of::<u16>())
+    );
+
+    // 2. Mid-page promotion (prefix F16-exact docs + mixed doc with F16 prefix + 0.1_f32 + trailing doc)
+    // and variable-dim page promotion both preserve every coordinate bit-for-bit.
+    let mixed_docs = vec![
+        make_doc("m-0", 1, vec![1.0_f32, 2.0_f32, -0.5_f32, 4.0_f32]),
+        make_doc("m-1", 2, vec![0.25_f32, -3.5_f32, 0.0_f32, 8.0_f32]),
+        make_doc("m-2", 3, vec![1.5_f32, 0.1_f32, 0.2_f32, -0.3_f32]),
+        make_doc("m-3", 4, vec![2.0_f32, 4.0_f32, 6.0_f32, 8.0_f32]),
+    ];
+    let mixed_page =
+        CachedRerankPage::from_validated_sorted_vec(mixed_docs.clone(), Metric::Cosine);
+    assert!(!mixed_page.is_f16());
+    for (row, expected) in mixed_docs.iter().enumerate() {
+        let slice = mixed_page
+            .vector_f32_slice(row)
+            .expect("promoted F32 page exposes borrowed slice");
+        assert_eq!(
+            slice.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected
+                .document
+                .vector
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        let materialized = mixed_page.materialize_document_at(row).unwrap();
+        assert_eq!(
+            materialized
+                .document
+                .vector
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .document
+                .vector
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        let expected_inv = 1.0 / crate::vector_l2_norm(&expected.document.vector);
+        assert!((mixed_page.inv_norm_at(row).unwrap() - expected_inv).abs() < 1e-12);
+    }
+
+    let ragged_mixed = vec![
+        make_doc("r-0", 1, vec![1.0_f32, 2.0_f32]),
+        make_doc("r-1", 2, vec![1.0_f32, 0.1_f32, 3.0_f32]),
+        make_doc("r-2", 3, vec![4.0_f32]),
+    ];
+    let ragged_page = CachedRerankPage::from_sorted_vec(ragged_mixed.clone());
+    assert!(!ragged_page.is_f16());
+    for (row, expected) in ragged_mixed.iter().enumerate() {
+        assert_eq!(
+            ragged_page
+                .materialize_document_at(row)
+                .unwrap()
+                .document
+                .vector,
+            expected.document.vector
+        );
+    }
 }

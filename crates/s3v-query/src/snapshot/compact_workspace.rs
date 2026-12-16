@@ -308,15 +308,6 @@ impl SharedCompactWorkspaceBudget {
         })
     }
 
-    #[allow(dead_code)]
-    pub(super) fn select_records(
-        &self,
-        count: usize,
-        dimension: usize,
-    ) -> Result<CompactWorkspaceReservation> {
-        self.select_records_with_payload(count, dimension, true, true)
-    }
-
     pub(super) fn select_records_with_payload(
         &self,
         count: usize,

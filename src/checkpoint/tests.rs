@@ -1274,10 +1274,6 @@ async fn format_16_multi_pack_lexical_shards_above_corpus_bytes_and_roundtrips()
     assert_eq!(loaded.len(), pack_meta.len());
     let total_members: usize = loaded.iter().map(|(members, _, _)| members.len()).sum();
     assert_eq!(total_members, 1500);
-    assert!(matches!(
-        load_lexical_checkpoint_pack(&store, &id, &schema, 1500, &manifest_ref).await,
-        Err(Error::Capacity(_))
-    ));
 
     let refs = checkpoint_references(&store, &id, &schema, 1500, &manifest_ref)
         .await

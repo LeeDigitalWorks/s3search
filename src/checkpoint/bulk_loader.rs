@@ -33,7 +33,7 @@ use crate::{
 };
 use aes_gcm::Aes256Gcm;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use s3v_format::{
     checkpoint::{PageFilter, RecordPageRange, encode_packed_record_frame, packed_page_prefix},
     layout::{
@@ -889,53 +889,6 @@ impl<'a> PackedPageStreamer<'a> {
             .collect::<Result<Vec<_>>>()?;
         Ok((refs, self.ranges))
     }
-}
-
-fn encode_centers_f32(centers: &[Vec<f64>], dimension: usize) -> Result<Vec<u8>> {
-    let total_bytes = centers
-        .len()
-        .checked_mul(dimension)
-        .and_then(|n| n.checked_mul(size_of::<f32>()))
-        .ok_or_else(|| Error::Capacity("hierarchical center byte overflow".into()))?;
-    let mut encoded = Vec::with_capacity(total_bytes);
-    for center in centers {
-        if center.len() != dimension {
-            return Err(corrupt("hierarchical center dimension mismatch"));
-        }
-        for &coordinate in center {
-            let narrowed = coordinate as f32;
-            if !coordinate.is_finite() || !narrowed.is_finite() {
-                return Err(corrupt("invalid hierarchical center coordinate"));
-            }
-            encoded.extend_from_slice(&narrowed.to_le_bytes());
-        }
-    }
-    Ok(encoded)
-}
-
-async fn upload_center_objects(
-    store: &dyn BlobStore,
-    key_prefix: &str,
-    centers: &[Vec<f64>],
-    dimension: usize,
-) -> Result<Vec<ObjectRef>> {
-    let raw = Bytes::from(encode_centers_f32(centers, dimension)?);
-    let total = raw.len();
-    futures::stream::iter((0..total).step_by(MAX_BATCH_BYTES).enumerate().map(
-        |(ordinal, start)| {
-            let slice = raw.slice(start..(start + MAX_BATCH_BYTES).min(total));
-            (ordinal, slice)
-        },
-    ))
-    .map(|(ordinal, slice)| async move {
-        let key = format!("{key_prefix}/{ordinal}");
-        let reference = store.put(&key, slice).await?;
-        checked_reference(&reference, &key)?;
-        Ok::<_, Error>(reference)
-    })
-    .buffered(L1_UPLOAD_WIDTH)
-    .try_collect()
-    .await
 }
 
 const SYNTHETIC_CLUSTERS_PER_SHARD: usize = 4;
@@ -2033,11 +1986,12 @@ async fn seed_single_shard(
             });
         }
 
-        let l1_centers = upload_center_objects(
+        let l1_centers = hierarchical_ivf::upload_center_objects(
             store,
             &format!("{prefix}/l1-centers/{packed_l0}"),
             &active_l1_centers,
             schema.dimension,
+            L1_UPLOAD_WIDTH,
         )
         .await?;
 
@@ -2070,11 +2024,12 @@ async fn seed_single_shard(
         ));
     }
 
-    let l0_centers_refs = upload_center_objects(
+    let l0_centers_refs = hierarchical_ivf::upload_center_objects(
         store,
         &format!("{prefix}/l0-centers"),
         &active_l0_centers,
         schema.dimension,
+        L1_UPLOAD_WIDTH,
     )
     .await?;
 

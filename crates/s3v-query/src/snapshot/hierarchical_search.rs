@@ -240,6 +240,10 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 coordinates,
                 request.probes,
             );
+            let all_initial_proven = !initial_clusters.is_empty()
+                && initial_clusters
+                    .iter()
+                    .all(|cluster| cluster.definitely_matches_all(filter));
             Some(selectivity_aware_rerank_limit(
                 &probe_clusters,
                 filter,
@@ -249,6 +253,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 base_rerank,
                 override_rerank.is_some(),
                 max_candidates,
+                all_initial_proven,
             ))
         } else {
             base_rerank
@@ -532,7 +537,20 @@ fn selectivity_aware_rerank_limit(
     explicit_rerank: Option<usize>,
     sharded_override: bool,
     max_candidates: usize,
+    all_initial_clusters_proven: bool,
 ) -> usize {
+    if all_initial_clusters_proven
+        && !clusters.is_empty()
+        && clusters
+            .iter()
+            .take(probes.max(1))
+            .all(|cluster| cluster.definitely_matches_all(filter))
+    {
+        return explicit_rerank
+            .unwrap_or(default_rerank)
+            .min(max_candidates)
+            .max(top_k);
+    }
     let floor_mult = if sharded_override { 2 } else { 4 };
     let base_floor = explicit_rerank
         .unwrap_or(default_rerank)
@@ -1362,6 +1380,9 @@ mod tests {
                 .map(|(idx, (rows, elig))| make_cluster(idx as f64, rows, elig))
                 .collect();
             let refs: Vec<&Cluster> = owned.iter().collect();
+            let all_proven = owned
+                .iter()
+                .all(|cluster| cluster.definitely_matches_all(&filter));
             let actual = selectivity_aware_rerank_limit(
                 &refs,
                 &filter,
@@ -1371,6 +1392,7 @@ mod tests {
                 explicit_rerank,
                 sharded_override,
                 max_candidates,
+                all_proven,
             );
             assert_eq!(actual, expected, "case {name}");
         }
@@ -1382,8 +1404,96 @@ mod tests {
         let picked = top_probe_clusters(&all, None, &[0.0, 0.0], 1);
         assert_eq!(picked.len(), 1);
         assert_eq!(
-            selectivity_aware_rerank_limit(&picked, &filter, 1, 10, 128, None, false, 4096),
+            selectivity_aware_rerank_limit(&picked, &filter, 1, 10, 128, None, false, 4096, false),
             1280
+        );
+
+        // Clusters whose hints prove `definitely_matches_all` skip `top_k * 4` floor inflation.
+        let make_range_cluster = |min_val: i64, max_val: i64| Cluster {
+            center: vec![0.0, 0.0],
+            pages: Vec::new(),
+            encoding: None,
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: Some(ClusterFilterHints {
+                row_count: 1000,
+                fields: BTreeMap::from([(
+                    "shard".into(),
+                    ClusterFieldHint {
+                        present_count: 1000,
+                        numeric_count: 1000,
+                        min_number: Some(serde_json::Number::from(min_val)),
+                        max_number: Some(serde_json::Number::from(max_val)),
+                    },
+                )]),
+                fields_truncated: false,
+            }),
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+        };
+        let broad_gte0 = s3v_filter::Filter::Gte {
+            field: "shard".into(),
+            value: serde_json::Number::from(0),
+        };
+        let all_match_cluster = make_range_cluster(0, 7);
+        let partial_cluster = make_range_cluster(-1, 7);
+        assert_eq!(
+            selectivity_aware_rerank_limit(
+                &[&all_match_cluster],
+                &broad_gte0,
+                1,
+                10,
+                16,
+                None,
+                false,
+                4096,
+                true,
+            ),
+            16
+        );
+        assert_eq!(
+            selectivity_aware_rerank_limit(
+                &[&all_match_cluster],
+                &broad_gte0,
+                1,
+                10,
+                16,
+                Some(12),
+                true,
+                4096,
+                true,
+            ),
+            12
+        );
+        // Partial cluster outside the initial probe window prevents reducing the rerank floor.
+        assert_eq!(
+            selectivity_aware_rerank_limit(
+                &[&all_match_cluster],
+                &broad_gte0,
+                1,
+                10,
+                16,
+                None,
+                false,
+                4096,
+                false,
+            ),
+            40
+        );
+        assert_eq!(
+            selectivity_aware_rerank_limit(
+                &[&all_match_cluster, &partial_cluster],
+                &broad_gte0,
+                2,
+                10,
+                16,
+                None,
+                false,
+                4096,
+                false,
+            ),
+            40
         );
     }
 

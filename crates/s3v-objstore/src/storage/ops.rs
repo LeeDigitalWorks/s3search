@@ -1,6 +1,6 @@
 use super::{
     BlobStore, ENVELOPE_HEADER_BYTES, Error, IoOwner, MAX_OBJECT_BYTES, ORPHAN_GRACE_MS,
-    ObjectCipher, ObjectStoreBlob, OrphanKind, PreparedBlob, Result, VerifiedOrphanProof,
+    ObjectStoreBlob, OrphanKind, PreparedBlob, Result, VerifiedOrphanProof,
     admission_trace::Tracked,
     budget::{PendingLane, PendingPermit, current_pending_lane, try_lane_pending},
     checked_path, checksum, ciphertext_cache, current_io_owner, current_snapshot_pending_wait,
@@ -221,101 +221,13 @@ impl ObjectStoreBlob {
     }
 
     fn conditional_state(&self, namespace: &str) -> Result<crate::conditional::ConditionalState> {
-        // Wrap `Arc<dyn ObjectCipher>` in a sized adapter for `ConditionalState::new`.
-        struct DynamicCipher(Arc<dyn ObjectCipher>);
-
-        #[async_trait]
-        impl ObjectCipher for DynamicCipher {
-            async fn encrypt(
-                &self,
-                context: &s3v_format::layout::ScopedContext,
-                plaintext: &[u8],
-            ) -> Result<Bytes> {
-                self.0.encrypt(context, plaintext).await
-            }
-
-            async fn decrypt(
-                &self,
-                context: &s3v_format::layout::ScopedContext,
-                encoded: Bytes,
-            ) -> Result<Bytes> {
-                self.0.decrypt(context, encoded).await
-            }
-
-            async fn decrypt_with_deadline(
-                &self,
-                context: &s3v_format::layout::ScopedContext,
-                encoded: Bytes,
-                deadline: tokio::time::Instant,
-            ) -> Result<Bytes> {
-                self.0
-                    .decrypt_with_deadline(context, encoded, deadline)
-                    .await
-            }
-
-            async fn decrypt_ranges(
-                &self,
-                context: &s3v_format::layout::ScopedContext,
-                store: &dyn object_store::ObjectStore,
-                path: &Path,
-                expected_bytes: u64,
-                expected_header_sha256: Option<[u8; 32]>,
-                ranges: &[std::ops::Range<u64>],
-            ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
-                self.0
-                    .decrypt_ranges(
-                        context,
-                        store,
-                        path,
-                        expected_bytes,
-                        expected_header_sha256,
-                        ranges,
-                    )
-                    .await
-            }
-
-            async fn decrypt_ranges_with_deadline(
-                &self,
-                context: &s3v_format::layout::ScopedContext,
-                store: &dyn object_store::ObjectStore,
-                path: &Path,
-                expected_bytes: u64,
-                expected_header_sha256: Option<[u8; 32]>,
-                ranges: &[std::ops::Range<u64>],
-                deadline: tokio::time::Instant,
-            ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
-                self.0
-                    .decrypt_ranges_with_deadline(
-                        context,
-                        store,
-                        path,
-                        expected_bytes,
-                        expected_header_sha256,
-                        ranges,
-                        deadline,
-                    )
-                    .await
-            }
-
-            fn verified_header_sha256(&self, encoded: &[u8]) -> Option<[u8; 32]> {
-                self.0.verified_header_sha256(encoded)
-            }
-
-            fn requires_verified_header_for_disk_ranges(&self) -> bool {
-                self.0.requires_verified_header_for_disk_ranges()
-            }
-
-            fn inspect(_encoded: &[u8]) -> Result<crate::CipherIdentity> {
-                Err(Error::Invalid(
-                    "dynamic cipher inspection unavailable".into(),
-                ))
-            }
-        }
-
         let mut conditional = crate::conditional::ConditionalState::new(
             self.conditional_backend.clone(),
             namespace,
-            self.codec.clone().map(DynamicCipher).map(Arc::new),
+            self.codec
+                .clone()
+                .map(crate::SharedObjectCipher)
+                .map(Arc::new),
         )?;
         if self.spaces_etags {
             conditional = conditional.with_spaces_etags(true);

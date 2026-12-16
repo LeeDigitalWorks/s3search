@@ -159,7 +159,7 @@ impl Ledger {
 }
 
 impl Ledger {
-    #[allow(dead_code)] // Standalone helper also supports focused internal inventory tests.
+    #[cfg(test)]
     pub fn inventory(
         &self,
         tenant: &str,

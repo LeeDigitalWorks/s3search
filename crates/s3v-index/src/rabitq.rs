@@ -1507,6 +1507,7 @@ fn diff_slice_min_max_exact<T: FloatDiff>(
     Some((v_min, v_max))
 }
 
+#[cfg(test)]
 #[inline]
 fn diff_slice_min_max<T: FloatDiff>(
     q_rot: &[T],
@@ -1518,18 +1519,6 @@ fn diff_slice_min_max<T: FloatDiff>(
     }
     let n = dst.len().min(q_rot.len()).min(c_rot.len());
     diff_slice_min_max_exact(&q_rot[..n], &c_rot[..n], &mut dst[..n])
-}
-
-#[inline]
-#[cfg_attr(not(test), allow(dead_code))]
-fn narrow_diff_slice_min_max(q_rot: &[f64], c_rot: &[f64], dst: &mut [f32]) -> Option<(f32, f32)> {
-    diff_slice_min_max(q_rot, c_rot, dst)
-}
-
-#[inline]
-#[cfg_attr(not(test), allow(dead_code))]
-fn diff_f32_slice_min_max(q_rot: &[f32], c_rot: &[f32], dst: &mut [f32]) -> Option<(f32, f32)> {
-    diff_slice_min_max(q_rot, c_rot, dst)
 }
 
 /// Returns the smallest power-of-two padded dimension `D >= dimension`.
@@ -2730,8 +2719,8 @@ mod tests {
             let mut out64 = vec![0.0_f32; n];
             let mut out32 = vec![0.0_f32; n];
 
-            let got64 = narrow_diff_slice_min_max(&q64, &c64, &mut out64);
-            let got32 = diff_f32_slice_min_max(&q32, &c32, &mut out32);
+            let got64 = diff_slice_min_max(&q64, &c64, &mut out64);
+            let got32 = diff_slice_min_max(&q32, &c32, &mut out32);
 
             if n == 0 {
                 assert_eq!(got64, None);
@@ -2754,7 +2743,7 @@ mod tests {
             // Identical vectors yield zero span and matching (0.0, 0.0).
             let mut same32 = vec![-1.0_f32; n];
             assert_eq!(
-                diff_f32_slice_min_max(&q32, &q32, &mut same32),
+                diff_slice_min_max(&q32, &q32, &mut same32),
                 Some((0.0, 0.0)),
                 "identical n={n}"
             );
@@ -2777,14 +2766,14 @@ mod tests {
                 let mut dst32 = vec![0.0_f32; len];
                 q32[bad_idx] = bad;
                 assert_eq!(
-                    diff_f32_slice_min_max(&q32, &c32, &mut dst32),
+                    diff_slice_min_max(&q32, &c32, &mut dst32),
                     None,
                     "f32 q bad={bad} len={len} idx={bad_idx}"
                 );
                 q32[bad_idx] = 1.0_f32;
                 c32[bad_idx] = bad;
                 assert_eq!(
-                    diff_f32_slice_min_max(&q32, &c32, &mut dst32),
+                    diff_slice_min_max(&q32, &c32, &mut dst32),
                     None,
                     "f32 c bad={bad} len={len} idx={bad_idx}"
                 );
@@ -2794,14 +2783,14 @@ mod tests {
                 let mut dst64 = vec![0.0_f32; len];
                 q64[bad_idx] = f64::from(bad);
                 assert_eq!(
-                    narrow_diff_slice_min_max(&q64, &c64, &mut dst64),
+                    diff_slice_min_max(&q64, &c64, &mut dst64),
                     None,
                     "f64 q bad={bad} len={len} idx={bad_idx}"
                 );
                 q64[bad_idx] = 1.0_f64;
                 c64[bad_idx] = f64::from(bad);
                 assert_eq!(
-                    narrow_diff_slice_min_max(&q64, &c64, &mut dst64),
+                    diff_slice_min_max(&q64, &c64, &mut dst64),
                     None,
                     "f64 c bad={bad} len={len} idx={bad_idx}"
                 );
@@ -2836,7 +2825,7 @@ mod tests {
         let q32: Vec<f32> = diffs.to_vec();
         let c32 = vec![0.0_f32; diffs.len()];
         let mut dst32 = vec![99.0_f32; diffs.len() + 3];
-        let got32 = diff_f32_slice_min_max(&q32, &c32, &mut dst32[..diffs.len()]);
+        let got32 = diff_slice_min_max(&q32, &c32, &mut dst32[..diffs.len()]);
         assert_eq!(got32, Some((-f32::MAX, f32::MAX)));
         assert_eq!(&dst32[diffs.len()..], &[99.0_f32; 3]);
 
@@ -2845,7 +2834,7 @@ mod tests {
         let neg_c64 = vec![0.0_f64; neg_q64.len()];
         let mut neg_dst = vec![0.0_f32; neg_q64.len()];
         assert_eq!(
-            narrow_diff_slice_min_max(&neg_q64, &neg_c64, &mut neg_dst),
+            diff_slice_min_max(&neg_q64, &neg_c64, &mut neg_dst),
             Some((-26.25_f32, -1.25_f32))
         );
 
@@ -2856,7 +2845,7 @@ mod tests {
             let mut dst = vec![0.0_f32; 17];
             q_arr[16] = q;
             c_arr[16] = c;
-            assert_eq!(diff_f32_slice_min_max(&q_arr, &c_arr, &mut dst), None);
+            assert_eq!(diff_slice_min_max(&q_arr, &c_arr, &mut dst), None);
         }
         for (q, c) in [(1.0e40_f64, -1.0e40_f64), (-1.0e40_f64, 1.0e40_f64)] {
             let mut q_arr = vec![0.0_f64; 17];
@@ -2864,7 +2853,7 @@ mod tests {
             let mut dst = vec![0.0_f32; 17];
             q_arr[15] = q;
             c_arr[15] = c;
-            assert_eq!(narrow_diff_slice_min_max(&q_arr, &c_arr, &mut dst), None);
+            assert_eq!(diff_slice_min_max(&q_arr, &c_arr, &mut dst), None);
         }
 
         // Direct `narrow_slice_min_max` edge coverage.

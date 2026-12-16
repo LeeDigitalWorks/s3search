@@ -3,7 +3,6 @@ use crate::{
     CommitError, PublishManifestRequest, Result, RetirementRequest, SeedBulkManifestRequest,
     SharedClosedRetirementInspector,
 };
-use bytes::Bytes;
 use object_store::ObjectStore;
 use s3v_objstore::{ImmutableIoBudget, ObjectCipher};
 use s3v_proto::{
@@ -47,88 +46,7 @@ impl Clock for SystemClock {
     }
 }
 
-/// A sized adapter lets the existing conditional primitive accept a trait-object cipher.
-pub(crate) struct CipherAdapter(pub(crate) Arc<dyn ObjectCipher>);
-
-#[async_trait::async_trait]
-impl ObjectCipher for CipherAdapter {
-    async fn encrypt(
-        &self,
-        context: &s3v_format::layout::ScopedContext,
-        plaintext: &[u8],
-    ) -> s3v_objstore::Result<Bytes> {
-        self.0.encrypt(context, plaintext).await
-    }
-
-    async fn decrypt(
-        &self,
-        context: &s3v_format::layout::ScopedContext,
-        encoded: Bytes,
-    ) -> s3v_objstore::Result<Bytes> {
-        self.0.decrypt(context, encoded).await
-    }
-
-    async fn decrypt_with_deadline(
-        &self,
-        context: &s3v_format::layout::ScopedContext,
-        encoded: Bytes,
-        deadline: tokio::time::Instant,
-    ) -> s3v_objstore::Result<Bytes> {
-        self.0
-            .decrypt_with_deadline(context, encoded, deadline)
-            .await
-    }
-
-    async fn decrypt_ranges(
-        &self,
-        context: &s3v_format::layout::ScopedContext,
-        store: &dyn object_store::ObjectStore,
-        path: &object_store::path::Path,
-        expected_bytes: u64,
-        expected_header_sha256: Option<[u8; 32]>,
-        ranges: &[std::ops::Range<u64>],
-    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
-        self.0
-            .decrypt_ranges(
-                context,
-                store,
-                path,
-                expected_bytes,
-                expected_header_sha256,
-                ranges,
-            )
-            .await
-    }
-
-    async fn decrypt_ranges_with_deadline(
-        &self,
-        context: &s3v_format::layout::ScopedContext,
-        store: &dyn object_store::ObjectStore,
-        path: &object_store::path::Path,
-        expected_bytes: u64,
-        expected_header_sha256: Option<[u8; 32]>,
-        ranges: &[std::ops::Range<u64>],
-        deadline: tokio::time::Instant,
-    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
-        self.0
-            .decrypt_ranges_with_deadline(
-                context,
-                store,
-                path,
-                expected_bytes,
-                expected_header_sha256,
-                ranges,
-                deadline,
-            )
-            .await
-    }
-
-    fn inspect(_encoded: &[u8]) -> s3v_objstore::Result<s3v_objstore::CipherIdentity> {
-        Err(s3v_objstore::Error::Invalid(
-            "dynamic cipher inspection unavailable".into(),
-        ))
-    }
-}
+pub(crate) use s3v_objstore::SharedObjectCipher as CipherAdapter;
 
 /// Work permitted by the resource and reader state observed at the start of an indexing visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

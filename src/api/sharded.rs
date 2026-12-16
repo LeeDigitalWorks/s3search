@@ -4,8 +4,8 @@
 use super::{
     Api, ApiResult,
     native::{
-        FacetBucket, NativeQueryHit, NativeQueryMode, NativeQueryRequest, NativeQueryResponse,
-        QueryMeterStats, compute_facets,
+        NativeQueryHit, NativeQueryMode, NativeQueryRequest, NativeQueryResponse, QueryMeterStats,
+        compute_facets,
     },
     s3vectors::{chunk_request_id, key_in_segment, plan_mutation_chunks},
 };
@@ -736,6 +736,68 @@ fn global_rerank_wave_width(engine: &Engine, filtered: bool) -> usize {
     }
 }
 
+struct GlobalRerankPlan {
+    global_rerank_budget: usize,
+    per_shard_gather: usize,
+    chunk_width: usize,
+    shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+}
+
+impl GlobalRerankPlan {
+    fn new(engine: &Engine, target_len: usize, top_k: usize, filtered: bool) -> Self {
+        let (global_rerank_budget, unfiltered_gather) =
+            global_rerank_limits(engine.compact_rerank(), top_k);
+        let per_shard_gather = if filtered {
+            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
+                .unwrap_or(unfiltered_gather)
+                .max(top_k.saturating_mul(2).min(global_rerank_budget))
+        } else {
+            unfiltered_gather
+        };
+        let chunk_width = global_rerank_wave_width(engine, filtered);
+        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > chunk_width)
+            .then(|| {
+                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
+                    global_rerank_budget,
+                ))
+            });
+        Self {
+            global_rerank_budget,
+            per_shard_gather,
+            chunk_width,
+            shared_cutoff,
+        }
+    }
+
+    fn coordinator(
+        &self,
+        chunk_len: usize,
+        filtered: bool,
+    ) -> Arc<s3v_query::snapshot::GlobalRerankCoordinator> {
+        Arc::new(if filtered {
+            s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
+                chunk_len,
+                self.global_rerank_budget,
+                self.shared_cutoff.clone(),
+            )
+        } else {
+            s3v_query::snapshot::GlobalRerankCoordinator::new_with_cutoff(
+                chunk_len,
+                self.global_rerank_budget,
+                self.shared_cutoff.clone(),
+            )
+        })
+    }
+}
+
+#[derive(Default)]
+struct VectorProbeOutcome {
+    hits: Vec<SearchHit>,
+    shard_maps: Vec<Arc<BTreeMap<String, VersionedDocument>>>,
+    scanned: u64,
+    effective_raw_hits: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_shards(
     engine: &Engine,
@@ -746,48 +808,20 @@ async fn probe_vector_shards(
     top_k: usize,
     filter: Option<&Filter>,
     stage: &mut VectorReadStage,
-) -> Result<(
-    Vec<SearchHit>,
-    Vec<Arc<BTreeMap<String, VersionedDocument>>>,
-    u64,
-)> {
+) -> Result<VectorProbeOutcome> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
     let op_fanout = shard_engine_op_fanout(engine);
     let fanout = op_fanout.min(shard_cpu_fanout(engine));
     let results = if should_use_global_rerank(targets.len()) {
-        let (global_rerank_budget, unfiltered_gather) =
-            global_rerank_limits(engine.compact_rerank(), top_k);
-        let per_shard_gather = if filter.is_some() {
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k)
-                .unwrap_or(unfiltered_gather)
-        } else {
-            unfiltered_gather
-        };
-        let wave_width = global_rerank_wave_width(engine, filter.is_some());
         let target_len = targets.len();
-        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > wave_width)
-            .then(|| {
-                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                    global_rerank_budget,
-                ))
-            });
+        let filtered = filter.is_some();
+        let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
+        let per_shard_gather = plan.per_shard_gather;
         let mut iter = targets.into_iter();
         let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
-            let chunk: Vec<IndexId> = iter.by_ref().take(wave_width).collect();
-            let coordinator = Arc::new(if filter.is_some() {
-                s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
-                    chunk.len(),
-                    global_rerank_budget,
-                    shared_cutoff.clone(),
-                )
-            } else {
-                s3v_query::snapshot::GlobalRerankCoordinator::new_with_cutoff(
-                    chunk.len(),
-                    global_rerank_budget,
-                    shared_cutoff.clone(),
-                )
-            });
+            let chunk: Vec<IndexId> = iter.by_ref().take(plan.chunk_width).collect();
+            let coordinator = plan.coordinator(chunk.len(), filtered);
             let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
                 |(slot, shard_id)| {
                     let coordinator = Arc::clone(&coordinator);
@@ -806,13 +840,17 @@ async fn probe_vector_shards(
                         let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
                             per_shard_gather,
                             s3v_query::snapshot::with_global_rerank_shard(
-                                coordinator,
+                                Arc::clone(&coordinator),
                                 slot,
                                 query_fut,
                             ),
                         )
                         .await?;
-                        Ok::<_, Error>((result.hits, records, local_stage))
+                        let effective_hits = result
+                            .hits
+                            .len()
+                            .max(coordinator.slot_proven_count(slot).min(top_k));
+                        Ok::<_, Error>((result.hits, records, local_stage, effective_hits))
                     }
                     .boxed()
                 },
@@ -844,7 +882,8 @@ async fn probe_vector_shards(
                     }
                     None => query_fut.await?,
                 };
-                Ok::<_, Error>((result.hits, records, local_stage))
+                let effective_hits = result.hits.len();
+                Ok::<_, Error>((result.hits, records, local_stage, effective_hits))
             }
             .boxed()
         }))
@@ -857,15 +896,22 @@ async fn probe_vector_shards(
     let mut all_hits = Vec::new();
     let mut shard_maps = Vec::with_capacity(indices.len());
     let mut scanned = 0u64;
-    for (hits, records, local_stage) in results {
+    let mut effective_raw_hits = 0usize;
+    for (hits, records, local_stage, effective_hits) in results {
         *stage = local_stage;
         scanned = scanned.saturating_add(records.len().max(hits.len()) as u64);
+        effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
         all_hits.extend(hits);
         if !records.is_empty() {
             shard_maps.push(records);
         }
     }
-    Ok((all_hits, shard_maps, scanned))
+    Ok(VectorProbeOutcome {
+        hits: all_hits,
+        shard_maps,
+        scanned,
+        effective_raw_hits,
+    })
 }
 
 /// Scatter a vector `QueryVectors` / `search` request across `allowed_shards` (or Global Read
@@ -910,7 +956,7 @@ pub(super) async fn query_vectors_sharded(
         Arc::clone(&prepared),
         async {
             let prepared_vector = prepared.vector();
-            let (all_hits, mut shard_maps, mut scanned) = probe_vector_shards(
+            let initial = probe_vector_shards(
                 engine,
                 principal,
                 shards,
@@ -922,8 +968,10 @@ pub(super) async fn query_vectors_sharded(
             )
             .boxed()
             .await?;
-            let initial_raw_hits = all_hits.len();
-            let mut merged_hits = merge_vector_hits(all_hits, top_k);
+            let mut shard_maps = initial.shard_maps;
+            let mut scanned = initial.scanned;
+            let initial_raw_hits = initial.effective_raw_hits;
+            let mut merged_hits = merge_vector_hits(initial.hits, top_k);
 
             if filter.is_some()
                 && let Some(routed) = routed_indices.as_deref()
@@ -945,7 +993,7 @@ pub(super) async fn query_vectors_sharded(
                 .await?;
                 while let Some(batch_indices) = planner.next_batch(&merged_hits, top_k) {
                     let batch_len = batch_indices.len();
-                    let (extra_hits, extra_maps, extra_scanned) = probe_vector_shards(
+                    let extra = probe_vector_shards(
                         engine,
                         principal,
                         shards,
@@ -957,10 +1005,10 @@ pub(super) async fn query_vectors_sharded(
                     )
                     .boxed()
                     .await?;
-                    let batch_raw_hits = extra_hits.len();
-                    scanned = scanned.saturating_add(extra_scanned);
-                    shard_maps.extend(extra_maps);
-                    merged_hits.extend(extra_hits);
+                    let batch_raw_hits = extra.effective_raw_hits;
+                    scanned = scanned.saturating_add(extra.scanned);
+                    shard_maps.extend(extra.shard_maps);
+                    merged_hits.extend(extra.hits);
                     merged_hits = merge_vector_hits(merged_hits, top_k);
                     planner.record_round(batch_len, batch_raw_hits);
                 }
@@ -1157,11 +1205,7 @@ async fn probe_vector_snapshots(
     vector: &[f32],
     top_k: usize,
     filter: Option<&Filter>,
-) -> Result<(
-    Vec<SearchHit>,
-    Vec<Arc<BTreeMap<String, VersionedDocument>>>,
-    u64,
-)> {
+) -> Result<VectorProbeOutcome> {
     let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
         if compiled.is_always_true() {
@@ -1184,42 +1228,18 @@ async fn probe_vector_snapshots(
     };
     let target_len = targets.len();
     if target_len == 0 {
-        return Ok((Vec::new(), Vec::new(), 0));
+        return Ok(VectorProbeOutcome::default());
     }
     let fanout = shard_cpu_fanout(engine);
     let results = if should_use_global_rerank(target_len) {
-        let (global_rerank_budget, unfiltered_gather) =
-            global_rerank_limits(engine.compact_rerank(), top_k);
-        let per_shard_gather = if filter.is_some() {
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
-                .unwrap_or(unfiltered_gather)
-        } else {
-            unfiltered_gather
-        };
-        let wave_width = global_rerank_wave_width(engine, filter.is_some());
-        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > wave_width)
-            .then(|| {
-                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                    global_rerank_budget,
-                ))
-            });
+        let filtered = filter.is_some();
+        let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
+        let per_shard_gather = plan.per_shard_gather;
         let mut iter = targets.into_iter();
         let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
-            let chunk: Vec<(IndexId, Snapshot)> = iter.by_ref().take(wave_width).collect();
-            let coordinator = Arc::new(if filter.is_some() {
-                s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
-                    chunk.len(),
-                    global_rerank_budget,
-                    shared_cutoff.clone(),
-                )
-            } else {
-                s3v_query::snapshot::GlobalRerankCoordinator::new_with_cutoff(
-                    chunk.len(),
-                    global_rerank_budget,
-                    shared_cutoff.clone(),
-                )
-            });
+            let chunk: Vec<(IndexId, Snapshot)> = iter.by_ref().take(plan.chunk_width).collect();
+            let coordinator = plan.coordinator(chunk.len(), filtered);
             let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
                 |(slot, (shard_id, cut))| {
                     let coordinator = Arc::clone(&coordinator);
@@ -1233,13 +1253,17 @@ async fn probe_vector_snapshots(
                         let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
                             per_shard_gather,
                             s3v_query::snapshot::with_global_rerank_shard(
-                                coordinator,
+                                Arc::clone(&coordinator),
                                 slot,
                                 query_fut,
                             ),
                         )
                         .await?;
-                        Ok::<_, Error>((result.hits, records))
+                        let effective_hits = result
+                            .hits
+                            .len()
+                            .max(coordinator.slot_proven_count(slot).min(top_k));
+                        Ok::<_, Error>((result.hits, records, effective_hits))
                     }
                     .boxed()
                 },
@@ -1266,7 +1290,8 @@ async fn probe_vector_snapshots(
                     }
                     None => query_fut.await?,
                 };
-                Ok::<_, Error>((result.hits, records))
+                let effective_hits = result.hits.len();
+                Ok::<_, Error>((result.hits, records, effective_hits))
             }
             .boxed()
         }))
@@ -1279,15 +1304,22 @@ async fn probe_vector_snapshots(
     let mut all_hits = Vec::new();
     let mut shard_maps = Vec::with_capacity(target_len);
     let mut scanned_vectors = 0u64;
-    for (shard_hits, records) in results {
+    let mut effective_raw_hits = 0usize;
+    for (shard_hits, records, effective_hits) in results {
         scanned_vectors =
             scanned_vectors.saturating_add(records.len().max(shard_hits.len()) as u64);
+        effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
         all_hits.extend(shard_hits);
         if !records.is_empty() {
             shard_maps.push(records);
         }
     }
-    Ok((all_hits, shard_maps, scanned_vectors))
+    Ok(VectorProbeOutcome {
+        hits: all_hits,
+        shard_maps,
+        scanned: scanned_vectors,
+        effective_raw_hits,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,7 +1453,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                 async {
                     let prepared_vector = prepared.vector();
                     let initial_probed = targets.len();
-                    let (all_hits, mut shard_maps, mut scanned_vectors) = {
+                    let initial = {
                         let _engine_permit = engine.admit_operation()?;
                         probe_vector_snapshots(
                             engine,
@@ -1433,8 +1465,10 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                         .boxed()
                         .await?
                     };
-                    let initial_raw_hits = all_hits.len();
-                    let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
+                    let mut shard_maps = initial.shard_maps;
+                    let mut scanned_vectors = initial.scanned;
+                    let initial_raw_hits = initial.effective_raw_hits;
+                    let mut merged_hits = merge_vector_hits(initial.hits, request.top_k);
 
                     if request.filter.is_some()
                         && let Some(routed) = routed_indices.as_deref()
@@ -1471,7 +1505,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                 .into_iter()
                                 .map(|(idx, cut)| (shards[idx].clone(), cut))
                                 .collect();
-                            let (extra_hits, extra_maps, extra_scanned) = {
+                            let extra = {
                                 let _engine_permit = engine.admit_operation()?;
                                 probe_vector_snapshots(
                                     engine,
@@ -1483,10 +1517,10 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                 .boxed()
                                 .await?
                             };
-                            let batch_raw_hits = extra_hits.len();
-                            scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
-                            shard_maps.extend(extra_maps);
-                            merged_hits.extend(extra_hits);
+                            let batch_raw_hits = extra.effective_raw_hits;
+                            scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
+                            shard_maps.extend(extra.shard_maps);
+                            merged_hits.extend(extra.hits);
                             merged_hits = merge_vector_hits(merged_hits, request.top_k);
                             planner.record_round(batch_probed, batch_raw_hits);
                         }
@@ -1634,18 +1668,19 @@ pub(super) async fn execute_native_query_sharded(
                         async {
                             let prepared_vector = prepared.vector();
                             let initial_probed = targets.len();
-                            let (all_hits, mut shard_maps, mut scanned_vectors) =
-                                probe_vector_snapshots(
-                                    engine,
-                                    targets,
-                                    prepared_vector,
-                                    request.top_k,
-                                    request.filter.as_ref(),
-                                )
-                                .boxed()
-                                .await?;
-                            let initial_raw_hits = all_hits.len();
-                            let mut merged_hits = merge_vector_hits(all_hits, request.top_k);
+                            let initial = probe_vector_snapshots(
+                                engine,
+                                targets,
+                                prepared_vector,
+                                request.top_k,
+                                request.filter.as_ref(),
+                            )
+                            .boxed()
+                            .await?;
+                            let mut shard_maps = initial.shard_maps;
+                            let mut scanned_vectors = initial.scanned;
+                            let initial_raw_hits = initial.effective_raw_hits;
+                            let mut merged_hits = merge_vector_hits(initial.hits, request.top_k);
 
                             if request.filter.is_some()
                                 && let Some(routed) = routed_indices.as_deref()
@@ -1673,20 +1708,19 @@ pub(super) async fn execute_native_query_sharded(
                                         .iter()
                                         .map(|&idx| (shards[idx].clone(), snapshots[idx].clone()))
                                         .collect();
-                                    let (extra_hits, extra_maps, extra_scanned) =
-                                        probe_vector_snapshots(
-                                            engine,
-                                            extra_targets,
-                                            prepared_vector,
-                                            request.top_k,
-                                            request.filter.as_ref(),
-                                        )
-                                        .boxed()
-                                        .await?;
-                                    let batch_raw_hits = extra_hits.len();
-                                    scanned_vectors = scanned_vectors.saturating_add(extra_scanned);
-                                    shard_maps.extend(extra_maps);
-                                    merged_hits.extend(extra_hits);
+                                    let extra = probe_vector_snapshots(
+                                        engine,
+                                        extra_targets,
+                                        prepared_vector,
+                                        request.top_k,
+                                        request.filter.as_ref(),
+                                    )
+                                    .boxed()
+                                    .await?;
+                                    let batch_raw_hits = extra.effective_raw_hits;
+                                    scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
+                                    shard_maps.extend(extra.shard_maps);
+                                    merged_hits.extend(extra.hits);
                                     merged_hits = merge_vector_hits(merged_hits, request.top_k);
                                     planner.record_round(batch_probed, batch_raw_hits);
                                 }
@@ -1973,7 +2007,7 @@ pub(super) async fn execute_native_query_sharded(
                                                 (shards[idx].clone(), snapshots[idx].clone())
                                             })
                                             .collect();
-                                        let (extra_hits, extra_maps, _) = probe_vector_snapshots(
+                                        let extra = probe_vector_snapshots(
                                             engine,
                                             extra_targets,
                                             prepared_vector,
@@ -1982,9 +2016,9 @@ pub(super) async fn execute_native_query_sharded(
                                         )
                                         .boxed()
                                         .await?;
-                                        let batch_raw_hits = extra_hits.len();
-                                        shard_maps.extend(extra_maps);
-                                        merged_vector.extend(extra_hits);
+                                        let batch_raw_hits = extra.effective_raw_hits;
+                                        shard_maps.extend(extra.shard_maps);
+                                        merged_vector.extend(extra.hits);
                                         merged_vector =
                                             merge_vector_hits(merged_vector, request.top_k);
                                         planner.record_round(batch_probed, batch_raw_hits);
@@ -2078,44 +2112,9 @@ pub(super) async fn execute_native_query_sharded(
     ))
 }
 
-/// Merge per-shard facet bucket maps by summing bucket counts deterministically.
-#[allow(dead_code)]
-pub(super) fn merge_facet_buckets(
-    shard_facets: Vec<BTreeMap<String, Vec<FacetBucket>>>,
-    max_buckets_per_field: usize,
-) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
-    let mut combined: BTreeMap<String, BTreeMap<String, (serde_json::Value, u64)>> =
-        BTreeMap::new();
-    for map in shard_facets {
-        for (field, buckets) in map {
-            let field_counts = combined.entry(field).or_default();
-            for bucket in buckets {
-                let canonical = serde_json::to_string(&bucket.value)
-                    .map_err(|_| Error::Corrupt("failed to serialize facet value".into()))?;
-                field_counts
-                    .entry(canonical)
-                    .and_modify(|(_, total)| *total = total.saturating_add(bucket.count))
-                    .or_insert((bucket.value, bucket.count));
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    for (field, counts) in combined {
-        let mut buckets: Vec<(String, FacetBucket)> = counts
-            .into_iter()
-            .map(|(canonical, (value, count))| (canonical, FacetBucket { value, count }))
-            .collect();
-        buckets.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
-        buckets.truncate(max_buckets_per_field);
-        out.insert(field, buckets.into_iter().map(|(_, b)| b).collect());
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn shard_target_indices_filters_dedups_and_bounds() {
@@ -2303,50 +2302,6 @@ mod tests {
             ]
         );
         assert!(merge_vector_hits(Vec::new(), 5).is_empty());
-    }
-
-    #[test]
-    fn merge_facet_buckets_sums_across_shards_deterministically() {
-        let s0 = BTreeMap::from([(
-            "tier".into(),
-            vec![
-                FacetBucket {
-                    value: json!("pro"),
-                    count: 3,
-                },
-                FacetBucket {
-                    value: json!("free"),
-                    count: 2,
-                },
-            ],
-        )]);
-        let s1 = BTreeMap::from([(
-            "tier".into(),
-            vec![
-                FacetBucket {
-                    value: json!("pro"),
-                    count: 4,
-                },
-                FacetBucket {
-                    value: json!("starter"),
-                    count: 7,
-                },
-            ],
-        )]);
-        let merged = merge_facet_buckets(vec![s0, s1], 2).unwrap();
-        assert_eq!(
-            merged["tier"],
-            vec![
-                FacetBucket {
-                    value: json!("pro"),
-                    count: 7,
-                },
-                FacetBucket {
-                    value: json!("starter"),
-                    count: 7,
-                },
-            ]
-        );
     }
 
     #[tokio::test]
@@ -2693,6 +2648,87 @@ mod tests {
             progressive_expansion_wave_sizes(200, 16),
             vec![16, 32, 64, 64, 24]
         );
+
+        struct PlanCase {
+            name: &'static str,
+            compact_rerank: Option<usize>,
+            target_len: usize,
+            top_k: usize,
+            filtered: bool,
+            expected_global_budget: usize,
+            expected_per_shard_gather: usize,
+        }
+        let plan_cases = [
+            PlanCase {
+                name: "filtered_explicit_16_p8_topk10",
+                compact_rerank: Some(16),
+                target_len: 8,
+                top_k: 10,
+                filtered: true,
+                expected_global_budget: 40,
+                expected_per_shard_gather: 20,
+            },
+            PlanCase {
+                name: "filtered_explicit_16_p32_topk10",
+                compact_rerank: Some(16),
+                target_len: 32,
+                top_k: 10,
+                filtered: true,
+                expected_global_budget: 40,
+                expected_per_shard_gather: 20,
+            },
+            PlanCase {
+                name: "filtered_explicit_16_p8_topk50",
+                compact_rerank: Some(16),
+                target_len: 8,
+                top_k: 50,
+                filtered: true,
+                expected_global_budget: 200,
+                expected_per_shard_gather: 100,
+            },
+            PlanCase {
+                name: "filtered_default_p8_topk10",
+                compact_rerank: None,
+                target_len: 8,
+                top_k: 10,
+                filtered: true,
+                expected_global_budget: 96,
+                expected_per_shard_gather: 32,
+            },
+            PlanCase {
+                name: "filtered_default_p16_topk10",
+                compact_rerank: None,
+                target_len: 16,
+                top_k: 10,
+                filtered: true,
+                expected_global_budget: 96,
+                expected_per_shard_gather: 20,
+            },
+            PlanCase {
+                name: "unfiltered_explicit_16_p8_topk10",
+                compact_rerank: Some(16),
+                target_len: 8,
+                top_k: 10,
+                filtered: false,
+                expected_global_budget: 40,
+                expected_per_shard_gather: 20,
+            },
+        ];
+        for case in &plan_cases {
+            let meta_p = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+            let blobs_p = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let plan_engine = Engine::new(meta_p, blobs_p).with_compact_rerank(case.compact_rerank);
+            let plan =
+                GlobalRerankPlan::new(&plan_engine, case.target_len, case.top_k, case.filtered);
+            assert_eq!(
+                (plan.global_rerank_budget, plan.per_shard_gather),
+                (case.expected_global_budget, case.expected_per_shard_gather),
+                "case '{}' mismatch",
+                case.name
+            );
+        }
     }
 
     #[cfg(feature = "lexical-search")]
@@ -4999,7 +5035,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let (st_hits, _, _) = probe_vector_snapshots(
+            let st_probe = probe_vector_snapshots(
                 &engine,
                 shards.into_iter().zip(strong_snaps).collect(),
                 &query,
@@ -5008,8 +5044,8 @@ mod tests {
             )
             .await
             .expect("strong filtered multi-wave search must not trigger capacity error");
-            assert_eq!(st_hits.len(), 4, "cpu_tasks={cpu_tasks}");
-            assert_eq!(st_hits[0].key, "s0-d0000");
+            assert_eq!(st_probe.hits.len(), 4, "cpu_tasks={cpu_tasks}");
+            assert_eq!(st_probe.hits[0].key, "s0-d0000");
         }
     }
 }

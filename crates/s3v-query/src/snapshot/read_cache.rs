@@ -307,7 +307,7 @@ impl SharedSnapshotBytePool {
         trim_lock: &ParkingMutex<()>,
         cursor: &AtomicUsize,
         charge: usize,
-        surplus_floor: Option<usize>,
+        surplus_floor: Option<(&AtomicUsize, usize, bool)>,
     ) -> bool {
         const MAX_BUSY_RETRIES: usize = 4;
         const MAX_STALLED_PASSES: usize = 4;
@@ -325,7 +325,8 @@ impl SharedSnapshotBytePool {
                 // surplus-floor trims never double-spend surplus or falsely spill on try_acquire() races.
                 let _trim_guard = trim_lock.lock();
                 if self.has_room(charge)
-                    || surplus_floor.is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor)
+                    || surplus_floor
+                        .is_some_and(|(tier_counter, floor, _)| tier_counter.load(Acquire) <= floor)
                 {
                     (true, 0, false)
                 } else {
@@ -354,14 +355,17 @@ impl SharedSnapshotBytePool {
                                 .saturating_add(charge)
                                 .saturating_sub(self.limit)
                                 .max(1);
-                            let hard_cap = surplus_floor
-                                .map(|floor| self.rerank_bytes.load(Acquire).saturating_sub(floor));
-                            if let Some(cap) = hard_cap {
-                                if cap == 0 {
+                            let mut hard_cap = None;
+                            if let Some((tier_counter, floor, enforce_hard_cap)) = surplus_floor {
+                                let surplus = tier_counter.load(Acquire).saturating_sub(floor);
+                                if surplus == 0 {
                                     hit_stop = true;
                                     break;
                                 }
-                                deficit = deficit.min(cap);
+                                deficit = deficit.min(surplus);
+                                if enforce_hard_cap {
+                                    hard_cap = Some(surplus);
+                                }
                             }
                             match trimmers[idx](deficit, hard_cap, &mut deferred_drops) {
                                 TrimOutcome::Freed(freed) => {
@@ -376,9 +380,9 @@ impl SharedSnapshotBytePool {
                                 hit_stop = true;
                                 break;
                             }
-                            if surplus_floor
-                                .is_some_and(|floor| self.rerank_bytes.load(Acquire) <= floor)
-                            {
+                            if surplus_floor.is_some_and(|(tier_counter, floor, _)| {
+                                tier_counter.load(Acquire) <= floor
+                            }) {
                                 hit_stop = true;
                                 break;
                             }
@@ -425,9 +429,38 @@ impl SharedSnapshotBytePool {
         }
         // Protect a minimum Rerank working set (`limit / 4`) across filtered bursts so hot rerank
         // pages recover from Bulk (`packed_pages` / `compact_candidates`) rather than self-evicting;
-        // `hierarchical_l1_partitions` sits in Metadata so L1 routing state is preserved across churn.
+        // cap aggregate Metadata (`centroid_directories`, `hierarchical_l1_partitions`, etc.) at
+        // `limit * 3 / 8` (37.5%) so directory/L1 metadata churn evicts cold Metadata first.
         let rerank_floor = self.limit / 4;
+        let meta_ceiling = (self.limit / 8)
+            .saturating_mul(3)
+            .saturating_add(((self.limit % 8) * 3) / 8);
         let rerank_used = self.rerank_bytes.load(Acquire);
+        let meta_used = self.meta_bytes.load(Acquire);
+        if caller_tier == PoolEvictionTier::Metadata
+            && meta_used.saturating_add(charge) > meta_ceiling
+            && charge <= meta_ceiling
+        {
+            if self.trim_ring(
+                &self.meta_trimmers,
+                &self.meta_trim_lock,
+                &self.meta_cursor,
+                charge,
+                Some((&self.meta_bytes, meta_ceiling - charge, false)),
+            ) {
+                return true;
+            }
+        } else if meta_used > meta_ceiling
+            && self.trim_ring(
+                &self.meta_trimmers,
+                &self.meta_trim_lock,
+                &self.meta_cursor,
+                charge,
+                Some((&self.meta_bytes, meta_ceiling, false)),
+            )
+        {
+            return true;
+        }
         if caller_tier == PoolEvictionTier::Rerank && rerank_used < rerank_floor {
             if self.trim_ring(
                 &self.bulk_trimmers,
@@ -461,7 +494,7 @@ impl SharedSnapshotBytePool {
                 &self.rerank_trim_lock,
                 &self.rerank_cursor,
                 charge,
-                Some(rerank_floor),
+                Some((&self.rerank_bytes, rerank_floor, true)),
             )
         {
             return true;
@@ -2586,6 +2619,11 @@ impl RerankKeyIndex {
     }
 }
 
+enum CachedRerankVectors {
+    F32(Box<[f32]>),
+    F16(Box<[u16]>),
+}
+
 /// Slab-packed canonical rerank documents loaded into `compact_rerank_pages`.
 /// Uses an open-addressed `u32` hash index for pages with `>= 16` docs and binary search for smaller pages.
 pub(super) struct CachedRerankPage {
@@ -2594,7 +2632,7 @@ pub(super) struct CachedRerankPage {
     keys: Box<[u8]>,
     key_ends: Box<[u32]>,
     sequences: Box<[u64]>,
-    vectors: Box<[f32]>,
+    vectors: CachedRerankVectors,
     vector_ends: Option<Box<[u32]>>,
     metadata_json: Box<[u8]>,
     metadata_ends: Box<[u32]>,
@@ -2622,7 +2660,7 @@ impl CachedRerankPage {
                 keys: Box::default(),
                 key_ends: Box::default(),
                 sequences: Box::default(),
-                vectors: Box::default(),
+                vectors: CachedRerankVectors::F32(Box::default()),
                 vector_ends: None,
                 metadata_json: Box::default(),
                 metadata_ends: Box::default(),
@@ -2639,7 +2677,9 @@ impl CachedRerankPage {
         let mut keys = Vec::new();
         let mut key_ends = Vec::with_capacity(len);
         let mut sequences = Vec::with_capacity(len);
-        let mut vectors = Vec::new();
+        let mut vectors_f16: Vec<u16> = Vec::new();
+        let mut vectors_f32: Vec<f32> = Vec::new();
+        let mut using_f16 = true;
         let mut first_dim: Option<usize> = None;
         let mut vector_ends: Option<Vec<u32>> = None;
         let mut metadata_json = Vec::new();
@@ -2664,7 +2704,7 @@ impl CachedRerankPage {
             match first_dim {
                 None => {
                     first_dim = Some(doc_dim);
-                    vectors.reserve(len.saturating_mul(doc_dim));
+                    vectors_f16.reserve(len.saturating_mul(doc_dim));
                 }
                 Some(expected_dim) if doc_dim != expected_dim && vector_ends.is_none() => {
                     let mut ends = Vec::with_capacity(len);
@@ -2681,9 +2721,35 @@ impl CachedRerankPage {
             if compute_inv_norms {
                 inv_norms.push(1.0 / crate::vector_l2_norm(&doc.document.vector));
             }
-            vectors.extend_from_slice(&doc.document.vector);
+            if using_f16 {
+                let rollback_len = vectors_f16.len();
+                for &v in &doc.document.vector {
+                    let h = s3v_format::f32_to_f16(v);
+                    if s3v_format::f16_to_f32(h).to_bits() == v.to_bits() {
+                        vectors_f16.push(h);
+                    } else {
+                        using_f16 = false;
+                        vectors_f16.truncate(rollback_len);
+                        let total_expected = first_dim
+                            .map_or(0, |d| len.saturating_mul(d))
+                            .max(rollback_len.saturating_add(doc_dim));
+                        vectors_f32.reserve(total_expected);
+                        vectors_f32.extend(vectors_f16.drain(..).map(s3v_format::f16_to_f32));
+                        vectors_f16 = Vec::new();
+                        vectors_f32.extend_from_slice(&doc.document.vector);
+                        break;
+                    }
+                }
+            } else {
+                vectors_f32.extend_from_slice(&doc.document.vector);
+            }
+            let slab_len = if using_f16 {
+                vectors_f16.len()
+            } else {
+                vectors_f32.len()
+            };
             if let Some(ends) = vector_ends.as_mut() {
-                ends.push(u32::try_from(vectors.len()).expect("rerank vector slab fits u32"));
+                ends.push(u32::try_from(slab_len).expect("rerank vector slab fits u32"));
             }
 
             if !doc.document.metadata.is_empty() {
@@ -2722,6 +2788,11 @@ impl CachedRerankPage {
         } else {
             first_dim.unwrap_or(0)
         };
+        let vectors = if using_f16 {
+            CachedRerankVectors::F16(vectors_f16.into_boxed_slice())
+        } else {
+            CachedRerankVectors::F32(vectors_f32.into_boxed_slice())
+        };
         let keys = keys.into_boxed_slice();
         let key_ends = key_ends.into_boxed_slice();
         let key_index = RerankKeyIndex::build(len, &keys, &key_ends);
@@ -2731,7 +2802,7 @@ impl CachedRerankPage {
             keys,
             key_ends,
             sequences: sequences.into_boxed_slice(),
-            vectors: vectors.into_boxed_slice(),
+            vectors,
             vector_ends: vector_ends.map(Vec::into_boxed_slice),
             metadata_json: metadata_json.into_boxed_slice(),
             metadata_ends: metadata_ends.into_boxed_slice(),
@@ -2852,13 +2923,60 @@ impl CachedRerankPage {
     }
 
     #[inline]
-    pub(super) fn vector_at(&self, row: usize) -> &[f32] {
+    fn vector_range(&self, row: usize) -> std::ops::Range<usize> {
         debug_assert!(row < self.len);
         if let Some(ends) = self.vector_ends.as_deref() {
-            &self.vectors[slab_range(ends, row)]
+            slab_range(ends, row)
         } else {
             let start = row * self.dim;
-            &self.vectors[start..start + self.dim]
+            start..start + self.dim
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_f16(&self) -> bool {
+        matches!(self.vectors, CachedRerankVectors::F16(_))
+    }
+
+    #[inline]
+    pub(super) fn vector_f32_slice(&self, row: usize) -> Option<&[f32]> {
+        let range = self.vector_range(row);
+        match &self.vectors {
+            CachedRerankVectors::F32(v) => Some(&v[range]),
+            CachedRerankVectors::F16(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn vector_len(&self, row: usize) -> usize {
+        self.vector_range(row).len()
+    }
+
+    #[inline]
+    pub(super) fn append_vector_into(&self, row: usize, out: &mut Vec<f32>) {
+        let range = self.vector_range(row);
+        match &self.vectors {
+            CachedRerankVectors::F32(v) => out.extend_from_slice(&v[range]),
+            CachedRerankVectors::F16(v) => {
+                out.reserve(range.len());
+                out.extend(v[range].iter().copied().map(s3v_format::f16_to_f32));
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn vector_cow_at(&self, row: usize) -> std::borrow::Cow<'_, [f32]> {
+        let range = self.vector_range(row);
+        match &self.vectors {
+            CachedRerankVectors::F32(v) => std::borrow::Cow::Borrowed(&v[range]),
+            CachedRerankVectors::F16(v) => std::borrow::Cow::Owned(
+                v[range]
+                    .iter()
+                    .copied()
+                    .map(s3v_format::f16_to_f32)
+                    .collect(),
+            ),
         }
     }
 
@@ -3526,7 +3644,7 @@ impl CachedRerankPage {
             sequence: self.sequences[row],
             document: s3v_proto::Document {
                 key: self.key_at(row).to_owned(),
-                vector: self.vector_at(row).to_vec(),
+                vector: self.vector_cow_at(row).into_owned(),
                 metadata,
                 text,
             },
@@ -3557,11 +3675,10 @@ impl CachedRerankPage {
                     .len()
                     .saturating_mul(std::mem::size_of::<u64>()),
             )
-            .saturating_add(
-                self.vectors
-                    .len()
-                    .saturating_mul(std::mem::size_of::<f32>()),
-            )
+            .saturating_add(match &self.vectors {
+                CachedRerankVectors::F32(v) => v.len().saturating_mul(std::mem::size_of::<f32>()),
+                CachedRerankVectors::F16(v) => v.len().saturating_mul(std::mem::size_of::<u16>()),
+            })
             .saturating_add(self.vector_ends.as_ref().map_or(0, |ends| {
                 ends.len().saturating_mul(std::mem::size_of::<u32>())
             }))
@@ -5746,8 +5863,9 @@ mod tests {
         // cleanly to Metadata.
         {
             let pool = SharedSnapshotBytePool::new(100);
-            assert!(pool.try_reserve(PoolEvictionTier::Metadata, 90));
-            assert!(pool.try_reserve(PoolEvictionTier::Bulk, 10));
+            assert!(pool.try_reserve(PoolEvictionTier::Rerank, 25));
+            assert!(pool.try_reserve(PoolEvictionTier::Metadata, 35));
+            assert!(pool.try_reserve(PoolEvictionTier::Bulk, 40));
 
             let bulk_calls = Arc::new(AtomicUsize::new(0));
             let meta_calls = Arc::new(AtomicUsize::new(0));
@@ -5793,8 +5911,9 @@ mod tests {
         // cleanly to Metadata.
         {
             let pool = SharedSnapshotBytePool::new(1_000);
-            assert!(pool.try_reserve(PoolEvictionTier::Metadata, 900));
-            assert!(pool.try_reserve(PoolEvictionTier::Bulk, 100));
+            assert!(pool.try_reserve(PoolEvictionTier::Rerank, 250));
+            assert!(pool.try_reserve(PoolEvictionTier::Metadata, 350));
+            assert!(pool.try_reserve(PoolEvictionTier::Bulk, 400));
 
             let bulk_calls = Arc::new(AtomicUsize::new(0));
             let meta_calls = Arc::new(AtomicUsize::new(0));

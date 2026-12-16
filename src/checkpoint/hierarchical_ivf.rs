@@ -102,11 +102,12 @@ fn encode_centers_f32(centers: &[Vec<f64>], dimension: usize) -> Result<Vec<u8>>
     Ok(encoded)
 }
 
-async fn upload_center_objects(
+pub(super) async fn upload_center_objects(
     store: &dyn BlobStore,
     key_prefix: &str,
     centers: &[Vec<f64>],
     dimension: usize,
+    concurrency: usize,
 ) -> Result<Vec<ObjectRef>> {
     let raw = Bytes::from(encode_centers_f32(centers, dimension)?);
     let total = raw.len();
@@ -122,7 +123,7 @@ async fn upload_center_objects(
         checked_reference(&reference, &key)?;
         Ok::<_, Error>(reference)
     })
-    .buffered(IO_CONCURRENCY)
+    .buffered(concurrency.max(1))
     .try_collect()
     .await
 }
@@ -919,6 +920,7 @@ pub(super) async fn build_hierarchical_ivf(
         &format!("{prefix}/l0-centers"),
         &active_l0_centers,
         schema.dimension,
+        IO_CONCURRENCY,
     )
     .await?;
 
@@ -1105,6 +1107,7 @@ async fn encode_and_upload_l1_partition(
         &format!("{prefix}/l1-centers/{packed_l0}"),
         &active_l1_centers,
         schema.dimension,
+        IO_CONCURRENCY,
     )
     .await?;
 

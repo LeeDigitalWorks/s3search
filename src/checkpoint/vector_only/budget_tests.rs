@@ -273,13 +273,14 @@ async fn aggregate_page_count_precedes_budget_admission() {
         .collect::<Vec<_>>();
     let first_page = encoded[0].0.len();
     let budget = BuildPageBudget::new(first_page as u64, Arc::new(Metrics::default())).unwrap();
-    let error = encode_for_build(
+    let error = encode_for_build_with_limit(
         &id,
         &snapshot.schema,
         snapshot.cursor,
         records.values(),
         &mut pages,
         &budget,
+        MAX_PACKED_RECORD_PAGES,
     )
     .unwrap_err();
     assert!(matches!(

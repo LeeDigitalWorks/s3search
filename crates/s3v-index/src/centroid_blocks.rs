@@ -195,6 +195,79 @@ impl Cluster {
         }
     }
 
+    /// Returns `true` only when valid filter hints prove every row in this cluster matches `filter`.
+    pub fn definitely_matches_all(&self, filter: &Filter) -> bool {
+        let Some(hints) = &self.filter_hints else {
+            return false;
+        };
+        if hints.row_count == 0 || !hints.is_valid() {
+            return false;
+        }
+        match filter {
+            Filter::And { filters } => filters.iter().all(|f| self.definitely_matches_all(f)),
+            Filter::Or { filters } => filters.iter().any(|f| self.definitely_matches_all(f)),
+            Filter::Exists { field, exists } => {
+                if *exists {
+                    hints
+                        .fields
+                        .get(field)
+                        .is_some_and(|h| h.present_count == hints.row_count)
+                } else {
+                    !hints.fields_truncated && !hints.fields.contains_key(field)
+                }
+            }
+            Filter::Gte { field, value } => all_rows_numeric_hint(hints, field).is_some_and(|h| {
+                h.min_number.as_ref().is_some_and(|min| {
+                    matches!(
+                        compare_numbers(min, value),
+                        Some(Ordering::Greater | Ordering::Equal)
+                    )
+                })
+            }),
+            Filter::Gt { field, value } => all_rows_numeric_hint(hints, field).is_some_and(|h| {
+                h.min_number
+                    .as_ref()
+                    .is_some_and(|min| compare_numbers(min, value) == Some(Ordering::Greater))
+            }),
+            Filter::Lte { field, value } => all_rows_numeric_hint(hints, field).is_some_and(|h| {
+                h.max_number.as_ref().is_some_and(|max| {
+                    matches!(
+                        compare_numbers(max, value),
+                        Some(Ordering::Less | Ordering::Equal)
+                    )
+                })
+            }),
+            Filter::Lt { field, value } => all_rows_numeric_hint(hints, field).is_some_and(|h| {
+                h.max_number
+                    .as_ref()
+                    .is_some_and(|max| compare_numbers(max, value) == Some(Ordering::Less))
+            }),
+            Filter::NumericEq { field, value } => {
+                all_rows_numeric_hint(hints, field).is_some_and(|h| {
+                    h.min_number
+                        .as_ref()
+                        .is_some_and(|min| compare_numbers(min, value) == Some(Ordering::Equal))
+                        && h.max_number
+                            .as_ref()
+                            .is_some_and(|max| compare_numbers(max, value) == Some(Ordering::Equal))
+                })
+            }
+            Filter::NumericNe { field, value } => match hints.fields.get(field) {
+                None => !hints.fields_truncated,
+                Some(h) => {
+                    h.numeric_count == 0
+                        || h.max_number
+                            .as_ref()
+                            .is_some_and(|max| compare_numbers(max, value) == Some(Ordering::Less))
+                        || h.min_number.as_ref().is_some_and(|min| {
+                            compare_numbers(min, value) == Some(Ordering::Greater)
+                        })
+                }
+            },
+            Filter::Eq { .. } | Filter::Ne { .. } | Filter::In { .. } | Filter::Nin { .. } => false,
+        }
+    }
+
     /// Provable upper bound on rows in this cluster matching `filter` when
     /// typed cardinality hints exist, or `None` when unknown.
     pub fn eligible_rows_upper_bound(&self, filter: &Filter) -> Option<u64> {
@@ -373,6 +446,16 @@ impl Cluster {
             Filter::Ne { .. } | Filter::Nin { .. } | Filter::And { .. } | Filter::Or { .. } => true,
         }
     }
+}
+
+fn all_rows_numeric_hint<'a>(
+    hints: &'a ClusterFilterHints,
+    field: &str,
+) -> Option<&'a ClusterFieldHint> {
+    hints
+        .fields
+        .get(field)
+        .filter(|h| h.present_count == hints.row_count && h.numeric_count == hints.row_count)
 }
 
 fn field_hint_bound(
@@ -976,5 +1059,661 @@ mod tests {
         assert!(decoded.colocated_rerank);
         assert_eq!(decoded.columnar_rerank_meta, extended.columnar_rerank_meta);
         assert_eq!(decoded.posting_row_offsets, extended.posting_row_offsets);
+    }
+
+    #[test]
+    fn definitely_matches_all_handles_all_operators_and_edge_cases() {
+        fn make_cluster(hints: Option<ClusterFilterHints>) -> Cluster {
+            Cluster {
+                center: vec![0.0],
+                pages: Vec::new(),
+                encoding: None,
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: hints,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            }
+        }
+
+        fn doc_row(id: usize, metadata: BTreeMap<String, serde_json::Value>) -> VersionedDocument {
+            VersionedDocument {
+                sequence: id as u64 + 1,
+                document: s3v_proto::Document {
+                    key: format!("doc-{id}"),
+                    vector: vec![id as f32],
+                    text: None,
+                    metadata,
+                },
+            }
+        }
+
+        let num = serde_json::Number::from;
+        let f64_num = |v: f64| serde_json::Number::from_f64(v).unwrap();
+
+        // Standard cluster with uniform, ranged, partial, mixed numeric+string, and 64-bit integer fields.
+        let standard_rows = vec![
+            doc_row(
+                0,
+                BTreeMap::from([
+                    ("const_i".into(), json!(1)),
+                    ("score".into(), json!(10)),
+                    ("partial".into(), json!(100)),
+                    ("mixed".into(), json!(5)),
+                    ("str_only".into(), json!("alpha")),
+                    ("partial_str".into(), json!("beta")),
+                    ("big".into(), json!(9_007_199_254_740_993_u64)),
+                ]),
+            ),
+            doc_row(
+                1,
+                BTreeMap::from([
+                    ("const_i".into(), json!(1)),
+                    ("score".into(), json!(20)),
+                    ("mixed".into(), json!("non-numeric")),
+                    ("str_only".into(), json!("gamma")),
+                    ("big".into(), json!(9_007_199_254_740_993_u64)),
+                ]),
+            ),
+        ];
+        let standard_hints = summarize_hints(&standard_rows);
+        assert!(standard_hints.is_valid());
+        let standard_cluster = make_cluster(Some(standard_hints));
+
+        let standard_cases: &[(&str, Filter, bool)] = &[
+            // Exists
+            (
+                "exists true on full field",
+                Filter::Exists {
+                    field: "score".into(),
+                    exists: true,
+                },
+                true,
+            ),
+            (
+                "exists true on mixed field",
+                Filter::Exists {
+                    field: "mixed".into(),
+                    exists: true,
+                },
+                true,
+            ),
+            (
+                "exists true on partial field",
+                Filter::Exists {
+                    field: "partial".into(),
+                    exists: true,
+                },
+                false,
+            ),
+            (
+                "exists true on missing field",
+                Filter::Exists {
+                    field: "absent".into(),
+                    exists: true,
+                },
+                false,
+            ),
+            (
+                "exists false on absent non-truncated",
+                Filter::Exists {
+                    field: "absent".into(),
+                    exists: false,
+                },
+                true,
+            ),
+            (
+                "exists false on partial field",
+                Filter::Exists {
+                    field: "partial".into(),
+                    exists: false,
+                },
+                false,
+            ),
+            (
+                "exists false on full field",
+                Filter::Exists {
+                    field: "score".into(),
+                    exists: false,
+                },
+                false,
+            ),
+            // Gt / Gte / Lt / Lte
+            (
+                "gt below min",
+                Filter::Gt {
+                    field: "score".into(),
+                    value: num(9),
+                },
+                true,
+            ),
+            (
+                "gt equal min",
+                Filter::Gt {
+                    field: "score".into(),
+                    value: num(10),
+                },
+                false,
+            ),
+            (
+                "gte equal min",
+                Filter::Gte {
+                    field: "score".into(),
+                    value: num(10),
+                },
+                true,
+            ),
+            (
+                "gte above min",
+                Filter::Gte {
+                    field: "score".into(),
+                    value: num(11),
+                },
+                false,
+            ),
+            (
+                "lt above max",
+                Filter::Lt {
+                    field: "score".into(),
+                    value: num(21),
+                },
+                true,
+            ),
+            (
+                "lt equal max",
+                Filter::Lt {
+                    field: "score".into(),
+                    value: num(20),
+                },
+                false,
+            ),
+            (
+                "lte equal max",
+                Filter::Lte {
+                    field: "score".into(),
+                    value: num(20),
+                },
+                true,
+            ),
+            (
+                "lte below max",
+                Filter::Lte {
+                    field: "score".into(),
+                    value: num(19),
+                },
+                false,
+            ),
+            // Missing or mixed numeric+string must return false for range & NumericEq
+            (
+                "gte on partial numeric field",
+                Filter::Gte {
+                    field: "partial".into(),
+                    value: num(100),
+                },
+                false,
+            ),
+            (
+                "gte on mixed numeric+string field",
+                Filter::Gte {
+                    field: "mixed".into(),
+                    value: num(5),
+                },
+                false,
+            ),
+            (
+                "lte on string-only field",
+                Filter::Lte {
+                    field: "str_only".into(),
+                    value: num(100),
+                },
+                false,
+            ),
+            (
+                "gt on absent field",
+                Filter::Gt {
+                    field: "absent".into(),
+                    value: num(0),
+                },
+                false,
+            ),
+            // NumericEq vs Eq (including 1 vs 1.0 and 64-bit integer precision)
+            (
+                "numeric_eq int matches int",
+                Filter::NumericEq {
+                    field: "const_i".into(),
+                    value: num(1),
+                },
+                true,
+            ),
+            (
+                "numeric_eq float 1.0 matches int 1",
+                Filter::NumericEq {
+                    field: "const_i".into(),
+                    value: f64_num(1.0),
+                },
+                true,
+            ),
+            (
+                "numeric_eq misses when min != max",
+                Filter::NumericEq {
+                    field: "score".into(),
+                    value: num(10),
+                },
+                false,
+            ),
+            (
+                "numeric_eq misses when value differs",
+                Filter::NumericEq {
+                    field: "const_i".into(),
+                    value: num(2),
+                },
+                false,
+            ),
+            (
+                "numeric_eq misses on partial field",
+                Filter::NumericEq {
+                    field: "partial".into(),
+                    value: num(100),
+                },
+                false,
+            ),
+            (
+                "numeric_eq misses on mixed field",
+                Filter::NumericEq {
+                    field: "mixed".into(),
+                    value: num(5),
+                },
+                false,
+            ),
+            (
+                "numeric_eq preserves 64-bit precision (2^53+1 != 2^53.0)",
+                Filter::NumericEq {
+                    field: "big".into(),
+                    value: f64_num(9_007_199_254_740_992.0),
+                },
+                false,
+            ),
+            (
+                "numeric_eq matches exact 64-bit int",
+                Filter::NumericEq {
+                    field: "big".into(),
+                    value: serde_json::Number::from(9_007_199_254_740_993_u64),
+                },
+                true,
+            ),
+            (
+                "eq is conservative even for identical int",
+                Filter::Eq {
+                    field: "const_i".into(),
+                    value: json!(1),
+                },
+                false,
+            ),
+            (
+                "eq 1.0 vs int 1 is conservative",
+                Filter::Eq {
+                    field: "const_i".into(),
+                    value: json!(1.0),
+                },
+                false,
+            ),
+            // Conservative operators
+            (
+                "ne is conservative",
+                Filter::Ne {
+                    field: "const_i".into(),
+                    value: json!(99),
+                },
+                false,
+            ),
+            (
+                "in is conservative",
+                Filter::In {
+                    field: "const_i".into(),
+                    values: vec![json!(1)],
+                },
+                false,
+            ),
+            (
+                "nin is conservative",
+                Filter::Nin {
+                    field: "const_i".into(),
+                    values: vec![json!(99)],
+                },
+                false,
+            ),
+            // NumericNe
+            (
+                "numeric_ne on absent non-truncated field",
+                Filter::NumericNe {
+                    field: "absent".into(),
+                    value: num(1),
+                },
+                true,
+            ),
+            (
+                "numeric_ne on string-only full field (numeric_count == 0)",
+                Filter::NumericNe {
+                    field: "str_only".into(),
+                    value: num(1),
+                },
+                true,
+            ),
+            (
+                "numeric_ne on partial string field (numeric_count == 0)",
+                Filter::NumericNe {
+                    field: "partial_str".into(),
+                    value: num(1),
+                },
+                true,
+            ),
+            (
+                "numeric_ne below min on full numeric field",
+                Filter::NumericNe {
+                    field: "score".into(),
+                    value: num(9),
+                },
+                true,
+            ),
+            (
+                "numeric_ne above max on partial numeric field",
+                Filter::NumericNe {
+                    field: "partial".into(),
+                    value: num(101),
+                },
+                true,
+            ),
+            (
+                "numeric_ne below min on mixed field",
+                Filter::NumericNe {
+                    field: "mixed".into(),
+                    value: num(4),
+                },
+                true,
+            ),
+            (
+                "numeric_ne inside range returns false",
+                Filter::NumericNe {
+                    field: "score".into(),
+                    value: num(15),
+                },
+                false,
+            ),
+            (
+                "numeric_ne at endpoint returns false",
+                Filter::NumericNe {
+                    field: "score".into(),
+                    value: num(10),
+                },
+                false,
+            ),
+            (
+                "numeric_ne float 1.0 equals int 1 returns false",
+                Filter::NumericNe {
+                    field: "const_i".into(),
+                    value: f64_num(1.0),
+                },
+                false,
+            ),
+            // And / Or including empty children
+            (
+                "empty and on valid non-empty cluster",
+                Filter::And {
+                    filters: Vec::new(),
+                },
+                true,
+            ),
+            (
+                "empty or on valid non-empty cluster",
+                Filter::Or {
+                    filters: Vec::new(),
+                },
+                false,
+            ),
+            (
+                "and where all children definitely match",
+                Filter::And {
+                    filters: vec![
+                        Filter::Gte {
+                            field: "score".into(),
+                            value: num(10),
+                        },
+                        Filter::Lte {
+                            field: "score".into(),
+                            value: num(20),
+                        },
+                        Filter::NumericEq {
+                            field: "const_i".into(),
+                            value: f64_num(1.0),
+                        },
+                    ],
+                },
+                true,
+            ),
+            (
+                "and where one child does not definitely match",
+                Filter::And {
+                    filters: vec![
+                        Filter::Gte {
+                            field: "score".into(),
+                            value: num(10),
+                        },
+                        Filter::Eq {
+                            field: "const_i".into(),
+                            value: json!(1),
+                        },
+                    ],
+                },
+                false,
+            ),
+            (
+                "or where one branch definitely matches",
+                Filter::Or {
+                    filters: vec![
+                        Filter::Eq {
+                            field: "const_i".into(),
+                            value: json!(99),
+                        },
+                        Filter::NumericEq {
+                            field: "const_i".into(),
+                            value: f64_num(1.0),
+                        },
+                    ],
+                },
+                true,
+            ),
+            (
+                "or where neither branch alone definitely matches all rows",
+                Filter::Or {
+                    filters: vec![
+                        Filter::Lt {
+                            field: "score".into(),
+                            value: num(15),
+                        },
+                        Filter::Gte {
+                            field: "score".into(),
+                            value: num(15),
+                        },
+                    ],
+                },
+                false,
+            ),
+        ];
+
+        for (name, filter, expected) in standard_cases {
+            let actual = standard_cluster.definitely_matches_all(filter);
+            assert_eq!(actual, *expected, "standard case: {name}");
+            if actual {
+                assert!(
+                    standard_rows
+                        .iter()
+                        .all(|r| s3v_filter::matches(filter, &r.document.metadata)),
+                    "soundness violation against s3v_filter::matches for {name}: {filter:?}"
+                );
+            }
+        }
+
+        // Truncated hints (fields_truncated = true): > MAX_FILTER_HINT_FIELDS distinct fields.
+        let mut trunc_meta_0 = BTreeMap::new();
+        let mut trunc_meta_1 = BTreeMap::new();
+        for idx in 0..=MAX_FILTER_HINT_FIELDS {
+            let field = format!("f_{idx:03}");
+            trunc_meta_0.insert(field.clone(), json!(idx));
+            trunc_meta_1.insert(field, json!(idx));
+        }
+        let trunc_rows = vec![doc_row(0, trunc_meta_0), doc_row(1, trunc_meta_1)];
+        let trunc_hints = summarize_hints(&trunc_rows);
+        assert!(trunc_hints.fields_truncated);
+        assert!(trunc_hints.is_valid());
+        let trunc_cluster = make_cluster(Some(trunc_hints));
+
+        for (name, filter, expected) in [
+            (
+                "truncated exists false on unrecorded field",
+                Filter::Exists {
+                    field: "f_064".into(),
+                    exists: false,
+                },
+                false,
+            ),
+            (
+                "truncated numeric_ne on unrecorded field",
+                Filter::NumericNe {
+                    field: "f_064".into(),
+                    value: num(64),
+                },
+                false,
+            ),
+            (
+                "truncated exists true on recorded field",
+                Filter::Exists {
+                    field: "f_000".into(),
+                    exists: true,
+                },
+                true,
+            ),
+            (
+                "truncated numeric_eq on recorded field",
+                Filter::NumericEq {
+                    field: "f_000".into(),
+                    value: num(0),
+                },
+                true,
+            ),
+        ] {
+            let actual = trunc_cluster.definitely_matches_all(&filter);
+            assert_eq!(actual, expected, "truncated case: {name}");
+            if actual {
+                assert!(
+                    trunc_rows
+                        .iter()
+                        .all(|r| s3v_filter::matches(&filter, &r.document.metadata)),
+                    "truncated soundness violation for {name}"
+                );
+            }
+        }
+
+        // Absent hints, row_count == 0, and invalid hints must always return false.
+        let invalid_present_gt_rows = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "score".into(),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 1,
+                    min_number: Some(num(10)),
+                    max_number: Some(num(10)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        assert!(!invalid_present_gt_rows.is_valid());
+
+        let invalid_min_gt_max = ClusterFilterHints {
+            row_count: 2,
+            fields: BTreeMap::from([(
+                "score".into(),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 2,
+                    min_number: Some(num(20)),
+                    max_number: Some(num(10)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        assert!(!invalid_min_gt_max.is_valid());
+
+        let invalid_numeric_without_bounds = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "score".into(),
+                ClusterFieldHint {
+                    present_count: 1,
+                    numeric_count: 1,
+                    min_number: None,
+                    max_number: None,
+                },
+            )]),
+            fields_truncated: false,
+        };
+        assert!(!invalid_numeric_without_bounds.is_valid());
+
+        let degenerate_clusters = [
+            ("absent filter_hints", make_cluster(None)),
+            (
+                "row_count == 0",
+                make_cluster(Some(ClusterFilterHints::default())),
+            ),
+            (
+                "present_count > row_count",
+                make_cluster(Some(invalid_present_gt_rows)),
+            ),
+            (
+                "min_number > max_number",
+                make_cluster(Some(invalid_min_gt_max)),
+            ),
+            (
+                "numeric_count > 0 without bounds",
+                make_cluster(Some(invalid_numeric_without_bounds)),
+            ),
+        ];
+        let degenerate_filters = [
+            Filter::And {
+                filters: Vec::new(),
+            },
+            Filter::Or {
+                filters: Vec::new(),
+            },
+            Filter::Exists {
+                field: "score".into(),
+                exists: true,
+            },
+            Filter::Exists {
+                field: "score".into(),
+                exists: false,
+            },
+            Filter::NumericNe {
+                field: "score".into(),
+                value: num(1),
+            },
+            Filter::NumericEq {
+                field: "score".into(),
+                value: num(10),
+            },
+            Filter::Gte {
+                field: "score".into(),
+                value: num(10),
+            },
+        ];
+        for (cluster_name, cluster) in &degenerate_clusters {
+            for filter in &degenerate_filters {
+                assert!(
+                    !cluster.definitely_matches_all(filter),
+                    "{cluster_name} must return false for {filter:?}"
+                );
+            }
+        }
     }
 }

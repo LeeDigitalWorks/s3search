@@ -69,6 +69,95 @@ fn advise_sequential_read(file: &File, len: u64) {
 #[cfg(not(target_os = "linux"))]
 fn advise_sequential_read(_file: &File, _len: u64) {}
 
+#[cfg(target_os = "linux")]
+fn kernel_page_size() -> u64 {
+    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        u64::try_from(rustix::param::page_size())
+            .ok()
+            .filter(|&p| p > 0 && p.is_power_of_two())
+            .unwrap_or(4096)
+    })
+}
+
+// Linux `mm/fadvise.c` ignores sub-page partial ranges on `POSIX_FADV_DONTNEED`,
+// so align outward to kernel page boundaries or small reads stay in the page cache.
+#[cfg(any(target_os = "linux", test))]
+fn page_aligned_dont_need_range_with(offset: u64, len: u64, page_size: u64) -> Option<(u64, u64)> {
+    if len == 0 || page_size == 0 {
+        return None;
+    }
+    let aligned_start = if page_size.is_power_of_two() {
+        offset & !(page_size - 1)
+    } else {
+        (offset / page_size) * page_size
+    };
+    let end = offset.saturating_add(len);
+    let aligned_end = end.checked_next_multiple_of(page_size).unwrap_or(u64::MAX);
+    let aligned_len = aligned_end.saturating_sub(aligned_start);
+    (aligned_len > 0).then_some((aligned_start, aligned_len))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn coalesce_page_aligned_ranges(specs: &[(u64, usize)], page_size: u64) -> Vec<(u64, u64)> {
+    let mut aligned: Vec<(u64, u64)> = specs
+        .iter()
+        .filter_map(|&(offset, len)| {
+            page_aligned_dont_need_range_with(offset, len as u64, page_size)
+        })
+        .collect();
+    if aligned.is_empty() {
+        return aligned;
+    }
+    aligned.sort_unstable_by_key(|&(start, _)| start);
+    let mut coalesced: Vec<(u64, u64)> = Vec::with_capacity(aligned.len());
+    for (start, len) in aligned {
+        let end = start.saturating_add(len);
+        if let Some((prev_start, prev_len)) = coalesced.last_mut() {
+            let prev_end = prev_start.saturating_add(*prev_len);
+            if start <= prev_end {
+                let new_end = prev_end.max(end);
+                *prev_len = new_end.saturating_sub(*prev_start);
+                continue;
+            }
+        }
+        coalesced.push((start, len));
+    }
+    coalesced
+}
+
+#[cfg(target_os = "linux")]
+fn advise_dont_need(file: &File, offset: u64, len: u64) {
+    if let Some((aligned_start, aligned_len)) =
+        page_aligned_dont_need_range_with(offset, len, kernel_page_size())
+    {
+        let _ = rustix::fs::fadvise(
+            file,
+            aligned_start,
+            std::num::NonZeroU64::new(aligned_len),
+            rustix::fs::Advice::DontNeed,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_dont_need(_file: &File, _offset: u64, _len: u64) {}
+
+#[cfg(target_os = "linux")]
+fn advise_coalesced_dont_need(file: &File, specs: &[(u64, usize)]) {
+    for (aligned_start, aligned_len) in coalesce_page_aligned_ranges(specs, kernel_page_size()) {
+        let _ = rustix::fs::fadvise(
+            file,
+            aligned_start,
+            std::num::NonZeroU64::new(aligned_len),
+            rustix::fs::Advice::DontNeed,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_coalesced_dont_need(_file: &File, _specs: &[(u64, usize)]) {}
+
 // Called only for a nonzero minimum; zero bypasses the filesystem probe.
 fn available_space_admits(available: u64, charge: u64, minimum: u64) -> bool {
     charge
@@ -717,6 +806,7 @@ impl CiphertextCache {
                 }
                 Err(_) => return Err(()),
             }
+            advise_dont_need(&file, 0, file_len);
             if file.metadata().map_err(|_| ())?.len() != file_len {
                 return Ok(VerifiedCacheRead::Corrupt {
                     resident_id: Some(resident_id),
@@ -998,6 +1088,7 @@ impl CiphertextCache {
                     cache.observe("write", CacheWriteOutcome::Error.label());
                     return CacheWriteOutcome::Error;
                 }
+                advise_dont_need(file.as_file(), 0, encoded.len() as u64);
                 let generation = cache.next_gen.fetch_add(1, Ordering::Relaxed);
                 let target_path = entry_blob_path(cache.directory.path(), &digest, generation);
                 if file.persist(&target_path).is_err() {
@@ -1390,7 +1481,7 @@ impl DiskRangeBackend {
                     return Err(DiskRangeError::Truncated);
                 }
                 let mut out = Vec::with_capacity(specs.len());
-                for (start, len) in specs {
+                for &(start, len) in &specs {
                     if len == 0 {
                         out.push(Bytes::new());
                         continue;
@@ -1423,6 +1514,7 @@ impl DiskRangeBackend {
                     bytes_read.fetch_add(len as u64, Ordering::Relaxed);
                     out.push(Bytes::from(buf));
                 }
+                advise_coalesced_dont_need(&file, &specs);
                 Ok(out)
             })();
             DiskRangeReadOutput {
@@ -1596,5 +1688,231 @@ impl ObjectStore for DiskRangeBackend {
         _options: RenameOptions,
     ) -> object_store::Result<()> {
         Err(not_implemented("rename_opts"))
+    }
+}
+
+#[cfg(test)]
+mod page_alignment_tests {
+    use super::{coalesce_page_aligned_ranges, page_aligned_dont_need_range_with};
+
+    #[test]
+    fn page_aligned_dont_need_range_table() {
+        struct Case {
+            name: &'static str,
+            offset: u64,
+            len: u64,
+            page_size: u64,
+            expected: Option<(u64, u64)>,
+        }
+
+        let cases = [
+            Case {
+                name: "zero_len_at_zero_4k",
+                offset: 0,
+                len: 0,
+                page_size: 4096,
+                expected: None,
+            },
+            Case {
+                name: "zero_len_at_nonzero_4k",
+                offset: 123,
+                len: 0,
+                page_size: 4096,
+                expected: None,
+            },
+            Case {
+                name: "zero_len_at_page_boundary_4k",
+                offset: 4096,
+                len: 0,
+                page_size: 4096,
+                expected: None,
+            },
+            Case {
+                name: "zero_page_size",
+                offset: 0,
+                len: 80,
+                page_size: 0,
+                expected: None,
+            },
+            Case {
+                name: "subpage_at_zero_4k",
+                offset: 0,
+                len: 80,
+                page_size: 4096,
+                expected: Some((0, 4096)),
+            },
+            Case {
+                name: "subpage_interior_4k",
+                offset: 100,
+                len: 1536,
+                page_size: 4096,
+                expected: Some((0, 4096)),
+            },
+            Case {
+                name: "cross_page_boundary_4k",
+                offset: 4090,
+                len: 20,
+                page_size: 4096,
+                expected: Some((0, 8192)),
+            },
+            Case {
+                name: "exact_page_4k",
+                offset: 4096,
+                len: 4096,
+                page_size: 4096,
+                expected: Some((4096, 4096)),
+            },
+            Case {
+                name: "overflow_saturation_4k",
+                offset: u64::MAX - 10,
+                len: 20,
+                page_size: 4096,
+                expected: Some((u64::MAX - 4095, 4095)),
+            },
+            Case {
+                name: "subpage_interior_16k",
+                offset: 5000,
+                len: 1024,
+                page_size: 16 * 1024,
+                expected: Some((0, 16 * 1024)),
+            },
+            Case {
+                name: "cross_page_boundary_16k",
+                offset: 16 * 1024 - 8,
+                len: 16,
+                page_size: 16 * 1024,
+                expected: Some((0, 32 * 1024)),
+            },
+            Case {
+                name: "exact_page_16k",
+                offset: 16 * 1024,
+                len: 16 * 1024,
+                page_size: 16 * 1024,
+                expected: Some((16 * 1024, 16 * 1024)),
+            },
+            Case {
+                name: "subpage_interior_64k",
+                offset: 20_000,
+                len: 4096,
+                page_size: 64 * 1024,
+                expected: Some((0, 64 * 1024)),
+            },
+            Case {
+                name: "cross_page_boundary_64k",
+                offset: 64 * 1024 - 1,
+                len: 2,
+                page_size: 64 * 1024,
+                expected: Some((0, 128 * 1024)),
+            },
+            Case {
+                name: "exact_page_64k",
+                offset: 64 * 1024,
+                len: 64 * 1024,
+                page_size: 64 * 1024,
+                expected: Some((64 * 1024, 64 * 1024)),
+            },
+            Case {
+                name: "non_power_of_two_fallback",
+                offset: 1500,
+                len: 1000,
+                page_size: 1000,
+                expected: Some((1000, 2000)),
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                page_aligned_dont_need_range_with(case.offset, case.len, case.page_size),
+                case.expected,
+                "case {} failed for offset={}, len={}, page_size={}",
+                case.name,
+                case.offset,
+                case.len,
+                case.page_size
+            );
+        }
+    }
+
+    #[test]
+    fn coalesce_page_aligned_ranges_table() {
+        struct Case {
+            name: &'static str,
+            specs: &'static [(u64, usize)],
+            page_size: u64,
+            expected: &'static [(u64, u64)],
+        }
+
+        let cases = [
+            Case {
+                name: "empty_specs",
+                specs: &[],
+                page_size: 4096,
+                expected: &[],
+            },
+            Case {
+                name: "all_zero_len_skipped",
+                specs: &[(0, 0), (4096, 0), (9000, 0)],
+                page_size: 4096,
+                expected: &[],
+            },
+            Case {
+                name: "zero_len_skipped_with_non_empty",
+                specs: &[(0, 0), (100, 200), (8192, 0)],
+                page_size: 4096,
+                expected: &[(0, 4096)],
+            },
+            Case {
+                name: "same_page_ranges_merge",
+                specs: &[(100, 50), (2000, 100)],
+                page_size: 4096,
+                expected: &[(0, 4096)],
+            },
+            Case {
+                name: "adjacent_pages_merge_unsorted",
+                specs: &[(4096, 128), (0, 64)],
+                page_size: 4096,
+                expected: &[(0, 8192)],
+            },
+            Case {
+                name: "overlapping_multi_page_merge",
+                specs: &[(3000, 2000), (4000, 5000)],
+                page_size: 4096,
+                expected: &[(0, 12288)],
+            },
+            Case {
+                name: "disjoint_ranges_stay_separate",
+                specs: &[(8192, 100), (0, 100), (20_000, 100)],
+                page_size: 4096,
+                expected: &[(0, 4096), (8192, 4096), (16384, 4096)],
+            },
+            Case {
+                name: "adjacent_merge_16k",
+                specs: &[(0, 100), (16 * 1024, 100)],
+                page_size: 16 * 1024,
+                expected: &[(0, 32 * 1024)],
+            },
+            Case {
+                name: "disjoint_16k",
+                specs: &[(0, 100), (32 * 1024, 100)],
+                page_size: 16 * 1024,
+                expected: &[(0, 16 * 1024), (32 * 1024, 16 * 1024)],
+            },
+            Case {
+                name: "shared_page_merge_64k",
+                specs: &[(100, 64), (50_000, 128)],
+                page_size: 64 * 1024,
+                expected: &[(0, 64 * 1024)],
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                coalesce_page_aligned_ranges(case.specs, case.page_size),
+                case.expected,
+                "case {} failed for page_size={}",
+                case.name,
+                case.page_size
+            );
+        }
     }
 }

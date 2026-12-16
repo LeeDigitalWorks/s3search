@@ -132,11 +132,6 @@ pub(super) fn paused_requests_limit(requests: usize) -> Result<usize> {
 }
 
 impl WriterRoutesFile {
-    #[allow(dead_code)]
-    pub(super) async fn open(path: PathBuf, requests: usize) -> Result<Self> {
-        Self::open_with_mtls(path, requests, None).await
-    }
-
     pub(super) async fn open_with_mtls(
         path: PathBuf,
         requests: usize,
@@ -397,7 +392,9 @@ mod tests {
         let path = directory.path().join("routes.json");
         let initial = r#"{"revision":1,"assignments":[]}"#;
         tokio::fs::write(&path, initial).await.unwrap();
-        let mut file = WriterRoutesFile::open(path.clone(), 16).await.unwrap();
+        let mut file = WriterRoutesFile::open_with_mtls(path.clone(), 16, None)
+            .await
+            .unwrap();
         tokio::fs::write(&path, "{").await.unwrap();
         assert!(file.refresh().await.is_err());
         let next = initial.replace(":1", ":2");
@@ -415,7 +412,9 @@ mod tests {
         let doc_1 = r#"{"revision":1,"assignments":[]}"#;
         let doc_2 = r#"{"revision":2,"assignments":[]}"#;
         tokio::fs::write(&path, doc_1).await.unwrap();
-        let file = WriterRoutesFile::open(path.clone(), 16).await.unwrap();
+        let file = WriterRoutesFile::open_with_mtls(path.clone(), 16, None)
+            .await
+            .unwrap();
         let mirror = WriterRoutes::empty_with_mtls(4, None).unwrap();
 
         assert_eq!(mirror.sync_from(&file).await.unwrap(), 1);

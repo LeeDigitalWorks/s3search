@@ -445,7 +445,7 @@ impl TenantStorage {
         .await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     async fn load_with(
         &self,
         a: &TenantAssignment,

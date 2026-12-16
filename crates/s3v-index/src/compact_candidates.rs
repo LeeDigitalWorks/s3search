@@ -5212,8 +5212,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Wave 4 CPU/assembly microbenchmark measuring 768d RaBitQ legacy decode+score vs OwnedPage+NibbleTablesF32"]
-    fn wave4_rabitq_scoring_microbench() {
+    #[ignore = "CPU/assembly microbenchmark measuring 768d RaBitQ legacy decode+score vs OwnedPage+NibbleTablesF32"]
+    fn rabitq_scoring_kernel_comparison_bench() {
         let dim = 768;
         let clusters = 24;
         let rows_per_cluster = 512;
@@ -5261,8 +5261,8 @@ mod tests {
         }
         let legacy_dt = t_legacy.elapsed();
 
-        let t_wave4 = std::time::Instant::now();
-        let mut wave4_acc = 0.0_f64;
+        let t_nibble = std::time::Instant::now();
+        let mut nibble_acc = 0.0_f64;
         for _ in 0..queries {
             let q_coord = crate::centroids::coordinates(Metric::Cosine, &query);
             let q_rot = rabitq::rotate(dim, &q_coord).unwrap();
@@ -5275,13 +5275,13 @@ mod tests {
                         Some(&q_rot),
                         Some(&c_rot),
                         |_, _, _, dist| {
-                            wave4_acc += dist;
+                            nibble_acc += dist;
                         },
                     )
                     .unwrap();
             }
         }
-        let wave4_dt = t_wave4.elapsed();
+        let nibble_dt = t_nibble.elapsed();
 
         let bench_bp = |bits: usize| -> (std::time::Duration, f64) {
             let t = std::time::Instant::now();
@@ -5409,7 +5409,7 @@ mod tests {
 
         std::hint::black_box((
             legacy_acc,
-            wave4_acc,
+            nibble_acc,
             bp4_acc,
             bp5_acc,
             bp6_acc,
@@ -5417,11 +5417,11 @@ mod tests {
             bp5_topk_acc,
         ));
         let legacy_ms = legacy_dt.as_secs_f64() * 1e3 / queries as f64;
-        let wave4_ms = wave4_dt.as_secs_f64() * 1e3 / queries as f64;
+        let nibble_ms = nibble_dt.as_secs_f64() * 1e3 / queries as f64;
         let legacy_ns_vec = legacy_dt.as_nanos() as f64 / total_vecs;
-        let wave4_ns_vec = wave4_dt.as_nanos() as f64 / total_vecs;
+        let nibble_ns_vec = nibble_dt.as_nanos() as f64 / total_vecs;
         println!(
-            "wave4_rabitq_scoring_microbench (768d, 24x512=12288 vecs/query, {queries} queries): legacy={legacy_ms:.2} ms/q ({legacy_ns_vec:.1} ns/vec) | nibble_u64={wave4_ms:.2} ms/q ({wave4_ns_vec:.1} ns/vec) | bp4={:.2}ms ({:.1} ns/v) | bp5={:.2}ms ({:.1} ns/v) | bp6={:.2}ms ({:.1} ns/v) | bp4_topk64={:.2}ms ({:.1} ns/v) | bp5_topk64={:.2}ms ({:.1} ns/v)",
+            "rabitq_scoring_kernel_comparison_bench (768d, 24x512=12288 vecs/query, {queries} queries): legacy={legacy_ms:.2} ms/q ({legacy_ns_vec:.1} ns/vec) | nibble_u64={nibble_ms:.2} ms/q ({nibble_ns_vec:.1} ns/vec) | bp4={:.2}ms ({:.1} ns/v) | bp5={:.2}ms ({:.1} ns/v) | bp6={:.2}ms ({:.1} ns/v) | bp4_topk64={:.2}ms ({:.1} ns/v) | bp5_topk64={:.2}ms ({:.1} ns/v)",
             bp4_dt.as_secs_f64() * 1e3 / queries as f64,
             bp4_dt.as_nanos() as f64 / total_vecs,
             bp5_dt.as_secs_f64() * 1e3 / queries as f64,

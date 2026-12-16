@@ -374,40 +374,6 @@ impl<'a> CandidateFrame<'a> {
     }
 
     #[inline]
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn score_threshold_with_cluster_scorer<F, V>(
-        &self,
-        scorer: &mut s3v_index::compact_candidates::PreparedClusterScorer<'_, 4>,
-        center: Option<&[f64]>,
-        metric: Metric,
-        vector: &[f32],
-        page_count: usize,
-        cursor: u64,
-        cutoff: &mut f64,
-        has_changed: bool,
-        is_changed: F,
-        visit: V,
-    ) -> Result<bool>
-    where
-        F: FnMut(&str) -> bool,
-        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
-    {
-        self.score_threshold_with_cluster_scorer_masked(
-            scorer,
-            center,
-            metric,
-            vector,
-            page_count,
-            cursor,
-            cutoff,
-            has_changed,
-            is_changed,
-            None,
-            visit,
-        )
-    }
-
-    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer_masked<F, V>(
         &self,

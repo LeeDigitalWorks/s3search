@@ -114,10 +114,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
+#[cfg(test)]
+pub(crate) use vector_only::save_vector_checkpoint;
 #[allow(unused_imports)]
-pub(crate) use vector_only::{
-    CentroidBuild, ScaledBuild, save_vector_checkpoint, save_vector_checkpoint_with_options,
-};
+pub(crate) use vector_only::{CentroidBuild, ScaledBuild, save_vector_checkpoint_with_options};
 
 pub const MAX_CANONICAL_BYTES: u64 = s3v_format::layout::MAX_CANONICAL_BYTES;
 pub const MAX_RECORD_PAGES: usize = s3v_format::layout::MAX_RECORD_PAGES;
@@ -1334,36 +1334,6 @@ async fn load_one_lexical_pack(
         return Err(corrupt("lexical pack member count mismatch"));
     }
     Ok((members, pack.total_tokens, archive))
-}
-
-#[cfg(feature = "lexical-search")]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn load_lexical_checkpoint_pack(
-    store: &dyn BlobStore,
-    id: &IndexId,
-    schema: &IndexSchema,
-    indexed_through: u64,
-    reference: &ObjectRef,
-) -> Result<Option<(Vec<crate::text::LexicalMember>, u64, TextArchive)>> {
-    tokio::time::timeout(CHECKPOINT_DEADLINE, async {
-        let checkpoint = read_manifest(store, id, schema, indexed_through, reference).await?;
-        if let Some(pack) = checkpoint.lexical_pack {
-            return Ok(Some(load_one_lexical_pack(store, pack).await?));
-        }
-        if let Some(mut packs) = checkpoint.lexical_packs {
-            if packs.len() == 1 {
-                return Ok(Some(
-                    load_one_lexical_pack(store, packs.remove(0).pack).await?,
-                ));
-            }
-            return Err(Error::Capacity(
-                "multi-pack lexical checkpoint requires multi-pack loader".into(),
-            ));
-        }
-        Ok(None)
-    })
-    .await
-    .map_err(|_| Error::Dependency("lexical pack read deadline exceeded".into()))?
 }
 
 #[cfg(feature = "lexical-search")]

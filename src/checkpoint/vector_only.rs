@@ -36,26 +36,6 @@ fn encode_for_build_with_limit<'a>(
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn encode_for_build<'a>(
-    id: &IndexId,
-    schema: &IndexSchema,
-    cursor: u64,
-    records: impl IntoIterator<Item = &'a VersionedDocument>,
-    pages: &mut Vec<(RecordPageRange, PlannedPage)>,
-    budget: &BuildPageBudget,
-) -> Result<()> {
-    encode_for_build_with_limit(
-        id,
-        schema,
-        cursor,
-        records,
-        pages,
-        budget,
-        MAX_PACKED_RECORD_PAGES,
-    )
-}
-
 pub(crate) struct CentroidBuild {
     pub(crate) cpu: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) training_budget: BuildCentroidTrainingBudget,
@@ -71,7 +51,7 @@ pub(crate) enum ScaledBuild {
     Reused(scaled_flat::ReusablePostings),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn save_vector_checkpoint(
     store: &dyn BlobStore,
     id: &IndexId,

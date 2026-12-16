@@ -11,6 +11,7 @@ pub(crate) const MAX_BYTES: u64 = s3v_format::layout::MAX_CENTROID_BYTES;
 pub(super) const RERANK_BLOCK_BYTES: usize = 128 * 1024;
 pub(super) const SCALED_RERANK_BLOCK_BYTES: usize = s3v_format::layout::MAX_BATCH_BYTES;
 const COLUMNAR_RERANK_PREFIX_PROBE_BYTES: u64 = 64 * 1024;
+const DIRECT_ORDINAL_FULL_GET_THRESHOLD: u64 = 64 * 1024;
 const SMALL_RERANK_FULL_GET_THRESHOLD: u64 = 256 * 1024;
 
 fn max_rerank_block_bytes(reference: &ObjectRef) -> usize {
@@ -1681,7 +1682,8 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     // 3. Direct-ordinal S3VR\x01 fast path (skip 0..64 KiB prefix probe completely).
     if !is_colocated_key
         && let Some(meta) = request.columnar_meta
-        && meta.total_plaintext_bytes > SMALL_RERANK_FULL_GET_THRESHOLD
+        && meta.total_plaintext_bytes > DIRECT_ORDINAL_FULL_GET_THRESHOLD
+        && request.selected.len().saturating_mul(4) < meta.row_count as usize
         && request.selected.iter().all(|c| {
             c.cluster_row.is_some_and(|row| {
                 row >= meta.first_cluster_row
@@ -2804,6 +2806,162 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(Error::Corrupt(_))));
+    }
+
+    #[tokio::test]
+    async fn direct_ordinal_medium_columnar_page_uses_ranges_under_quarter_and_full_get_above() {
+        use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let counting = Arc::new(CountingObjectStore::new(Arc::clone(&mem)));
+        let id = IndexId {
+            tenant: "tenant-med".into(),
+            index: "index-med".into(),
+        };
+        let keys = Arc::new(
+            LocalKeyManager::new(id.tenant.clone(), "kek".into(), SecretKey::new([11; 32]))
+                .unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let store = crate::storage::ObjectStoreBlob::new(counting.clone()).with_encryption(codec);
+        let recorder = PlaintextRangeRecorder::new(&store);
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 208,
+            metric: crate::model::Metric::Cosine,
+        };
+        let row_count = 280usize;
+        let mut docs = Vec::with_capacity(row_count);
+        for idx in 0..row_count {
+            let vector = vec![((idx % 32) as f32) * 0.25_f32 + 1.0_f32; schema.dimension];
+            docs.push(VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("med-doc-{idx:04}"),
+                    vector,
+                    text: None,
+                    metadata: BTreeMap::from([("b".into(), json!(idx % 8))]),
+                },
+            });
+        }
+
+        let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            row_count as u64,
+            s3v_format::VectorStoragePrecision::F16,
+            docs.iter(),
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        assert_eq!(encoded.len(), 1);
+        let (page_bytes, _range, meta) = &encoded[0];
+        assert_eq!(meta.row_count as usize, row_count);
+        assert!(
+            meta.total_plaintext_bytes > DIRECT_ORDINAL_FULL_GET_THRESHOLD
+                && meta.total_plaintext_bytes <= SMALL_RERANK_FULL_GET_THRESHOLD,
+            "expected ~128 KiB page in (64 KiB, 256 KiB], got {} bytes",
+            meta.total_plaintext_bytes
+        );
+
+        let key = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000010/l1-rerank/0/0/0",
+            id.tenant, id.index
+        );
+        let reference = store.put(&key, page_bytes.clone()).await.unwrap();
+        assert!(reference.bytes <= SMALL_RERANK_FULL_GET_THRESHOLD);
+
+        let workspace = crate::query::snapshot::compact_workspace_budget(
+            16 * 1024 * 1024,
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap();
+        let index_cache = ColumnarRerankIndexCache::new();
+        let full_decoded = read_rerank_page(&store, &id, &schema, row_count as u64, &reference)
+            .await
+            .unwrap();
+
+        // 1. Small candidate set (< 25% of rows) uses direct-ordinal get_plaintext_ranges.
+        let small_picked = [3usize, 211];
+        let small_selected: Vec<SelectedRerankCandidate<'_>> = small_picked
+            .iter()
+            .map(|&idx| SelectedRerankCandidate {
+                key: docs[idx].document.key.as_str(),
+                sequence: docs[idx].sequence,
+                cluster_row: Some(idx as u32),
+            })
+            .collect();
+        counting.reset();
+        recorder.reset();
+        let mut small_got = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &small_selected,
+                include_metadata: false,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                index_cache: &index_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(small_got.record_count(), small_picked.len());
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 1);
+        for &idx in &small_picked {
+            let record = small_got
+                .select_record(docs[idx].document.key.as_str(), docs[idx].sequence)
+                .unwrap();
+            assert_eq!(record.document.vector, full_decoded[idx].document.vector);
+        }
+
+        // 2. Selecting >= row_count / 4 rows falls back to a single whole-object get().
+        let quarter_count = row_count / 4;
+        let large_selected: Vec<SelectedRerankCandidate<'_>> = (0..quarter_count)
+            .map(|idx| SelectedRerankCandidate {
+                key: docs[idx].document.key.as_str(),
+                sequence: docs[idx].sequence,
+                cluster_row: Some(idx as u32),
+            })
+            .collect();
+        counting.reset();
+        recorder.reset();
+        let mut large_got = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &large_selected,
+                include_metadata: false,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                index_cache: &index_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(large_got.record_count(), quarter_count);
+        assert_eq!(recorder.get_calls.load(SeqCst), 1);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
+        for idx in 0..quarter_count {
+            let record = large_got
+                .select_record(docs[idx].document.key.as_str(), docs[idx].sequence)
+                .unwrap();
+            assert_eq!(record.document.vector, full_decoded[idx].document.vector);
+        }
     }
 
     #[tokio::test]
