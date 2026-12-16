@@ -50,6 +50,10 @@ const CACHE_READ_WAIT: Duration = Duration::from_millis(100);
 // pages beyond Linux's default 128 KiB readahead window, skipping the extra
 // syscall on small hits.
 const FADVISE_SEQUENTIAL_MIN_BYTES: u64 = 128 * 1024;
+const DISK_RANGE_BUFFER_UNIT_BYTES: usize = 4096;
+const DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_UNITS: usize =
+    DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_BYTES / DISK_RANGE_BUFFER_UNIT_BYTES;
 
 fn should_advise_sequential(len: u64) -> bool {
     len >= FADVISE_SEQUENTIAL_MIN_BYTES
@@ -235,6 +239,10 @@ pub(super) struct CiphertextCache {
     observer: RwLock<Option<Arc<dyn StorageObserver>>>,
     operations: Arc<Semaphore>,
     concurrency: usize,
+    // Dedicated cancellation-safe ciphertext memory bound for blocking disk range reads
+    // (including detached workers after caller timeout/cancellation).
+    range_buffer_units: Arc<Semaphore>,
+    range_buffer_unit_limit: usize,
     #[cfg(test)]
     read_gate: Option<Arc<TestGate>>,
     #[cfg(test)]
@@ -392,6 +400,8 @@ impl CiphertextCache {
             observer: RwLock::new(observer),
             operations: Arc::new(Semaphore::new(concurrency)),
             concurrency,
+            range_buffer_units: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_UNITS)),
+            range_buffer_unit_limit: DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_UNITS,
             #[cfg(test)]
             read_gate: None,
             #[cfg(test)]
@@ -588,6 +598,17 @@ impl CiphertextCache {
     #[cfg(test)]
     pub(super) fn set_read_wait_for_test(&mut self, wait: Duration) {
         self.read_wait_override = Some(wait);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_range_buffer_unit_limit_for_test(&mut self, units: usize) {
+        self.range_buffer_unit_limit = units;
+        self.range_buffer_units = Arc::new(Semaphore::new(units));
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_range_buffer_units(&self) -> usize {
+        self.range_buffer_units.available_permits()
     }
 
     #[cfg(test)]
@@ -1312,6 +1333,29 @@ impl DiskRangeBackend {
             self.set_failure(LocalDiskFailure::Busy);
             return Err(disk_range_error(location, DiskRangeError::Busy));
         };
+        let buffer_units = total_bytes.div_ceil(DISK_RANGE_BUFFER_UNIT_BYTES);
+        let buffer_permit = if buffer_units > 0 {
+            let Ok(units) = u32::try_from(buffer_units) else {
+                self.set_failure(LocalDiskFailure::InvalidRequest);
+                return Err(disk_range_error(location, DiskRangeError::LengthOverflow));
+            };
+            if buffer_units > self.cache.range_buffer_unit_limit {
+                self.set_failure(LocalDiskFailure::Busy);
+                return Err(disk_range_error(location, DiskRangeError::Busy));
+            }
+            let Ok(buf_permit) = self
+                .cache
+                .range_buffer_units
+                .clone()
+                .try_acquire_many_owned(units)
+            else {
+                self.set_failure(LocalDiskFailure::Busy);
+                return Err(disk_range_error(location, DiskRangeError::Busy));
+            };
+            Some(buf_permit)
+        } else {
+            None
+        };
         let cache = Arc::clone(&self.cache);
         let file = Arc::clone(&self.file);
         #[cfg(not(unix))]
@@ -1319,15 +1363,19 @@ impl DiskRangeBackend {
         let expected_bytes = self.expected_bytes;
         let bytes_read = Arc::clone(&self.bytes_read);
 
-        let task = tokio::task::spawn_blocking(
-            move || -> std::result::Result<Vec<Bytes>, DiskRangeError> {
-                // Drop order matters: `_permit` is declared before `cache` so the
-                // `Arc<CiphertextCache>` (and any persistent `_dir_lock`) is always
-                // dropped before releasing the semaphore permit that unblocks `idle()`.
-                let _permit = permit;
-                let _cache = cache;
+        struct DiskRangeReadOutput {
+            // Field drop order ensures allocated ciphertext buffers drop BEFORE releasing
+            // the disk range buffer reservation, `_cache`, and the concurrency `_permit`.
+            result: std::result::Result<Vec<Bytes>, DiskRangeError>,
+            _buffer_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+            _cache: Arc<CiphertextCache>,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+        }
+
+        let task = tokio::task::spawn_blocking(move || -> DiskRangeReadOutput {
+            let result = (|| -> std::result::Result<Vec<Bytes>, DiskRangeError> {
                 #[cfg(test)]
-                wait_for_test_gate(&_cache.read_gate);
+                wait_for_test_gate(&cache.read_gate);
                 let file_len = file
                     .metadata()
                     .map_err(|err| {
@@ -1376,12 +1424,22 @@ impl DiskRangeBackend {
                     out.push(Bytes::from(buf));
                 }
                 Ok(out)
-            },
-        );
+            })();
+            DiskRangeReadOutput {
+                result,
+                _buffer_permit: buffer_permit,
+                _cache: cache,
+                _permit: permit,
+            }
+        });
 
         match tokio::time::timeout(self.cache.read_wait(), task).await {
-            Ok(Ok(Ok(slices))) => Ok(slices),
-            Ok(Ok(Err(err))) => {
+            Ok(Ok(DiskRangeReadOutput {
+                result: Ok(slices), ..
+            })) => Ok(slices),
+            Ok(Ok(DiskRangeReadOutput {
+                result: Err(err), ..
+            })) => {
                 let kind = match &err {
                     DiskRangeError::Busy => LocalDiskFailure::Busy,
                     DiskRangeError::Timeout => LocalDiskFailure::Timeout,

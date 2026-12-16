@@ -242,6 +242,17 @@ impl ObjectStoreBlob {
                 self.0.decrypt(context, encoded).await
             }
 
+            async fn decrypt_with_deadline(
+                &self,
+                context: &s3v_format::layout::ScopedContext,
+                encoded: Bytes,
+                deadline: tokio::time::Instant,
+            ) -> Result<Bytes> {
+                self.0
+                    .decrypt_with_deadline(context, encoded, deadline)
+                    .await
+            }
+
             async fn decrypt_ranges(
                 &self,
                 context: &s3v_format::layout::ScopedContext,
@@ -259,6 +270,29 @@ impl ObjectStoreBlob {
                         expected_bytes,
                         expected_header_sha256,
                         ranges,
+                    )
+                    .await
+            }
+
+            async fn decrypt_ranges_with_deadline(
+                &self,
+                context: &s3v_format::layout::ScopedContext,
+                store: &dyn object_store::ObjectStore,
+                path: &Path,
+                expected_bytes: u64,
+                expected_header_sha256: Option<[u8; 32]>,
+                ranges: &[std::ops::Range<u64>],
+                deadline: tokio::time::Instant,
+            ) -> std::result::Result<Option<Vec<Bytes>>, crate::RangeDecryptError> {
+                self.0
+                    .decrypt_ranges_with_deadline(
+                        context,
+                        store,
+                        path,
+                        expected_bytes,
+                        expected_header_sha256,
+                        ranges,
+                        deadline,
                     )
                     .await
             }
@@ -710,7 +744,7 @@ impl ObjectStoreBlob {
             };
             let body = if let Some(codec) = &self.codec {
                 codec
-                    .decrypt(&encryption_context(&reference.key)?, encoded)
+                    .decrypt_with_deadline(&encryption_context(&reference.key)?, encoded, deadline)
                     .await?
             } else {
                 decode_envelope(encoded)?
@@ -822,7 +856,9 @@ impl ObjectStoreBlob {
             let context = encryption_context(key)?;
             tokio::time::timeout_at(deadline, async {
                 if let Some(existing) = self.read_encoded_once(path).await? {
-                    let original = codec.decrypt(&context, existing.clone()).await?;
+                    let original = codec
+                        .decrypt_with_deadline(&context, existing.clone(), deadline)
+                        .await?;
                     if original != *payload {
                         return Err(Error::IdempotencyConflict);
                     }
@@ -1123,7 +1159,7 @@ impl BlobStore for ObjectStoreBlob {
                 error.into_error(|| Error::Dependency("object read deadline exceeded".into()))
             })?;
             let encoded = self.read_committed(&path, reference).await?;
-            self.decrypt_committed_payload(&reference.key, encoded)
+            self.decrypt_committed_payload(&reference.key, encoded, deadline)
                 .await
         })
         .await
@@ -1197,13 +1233,14 @@ impl BlobStore for ObjectStoreBlob {
                         expected_header_sha256 = disk_backend.header_sha256();
                         let context = encryption_context(&reference.key)?;
                         match codec
-                            .decrypt_ranges(
+                            .decrypt_ranges_with_deadline(
                                 &context,
                                 &disk_backend,
                                 &path,
                                 reference.bytes,
                                 expected_header_sha256,
                                 ranges,
+                                deadline,
                             )
                             .await
                         {
@@ -1309,7 +1346,7 @@ impl BlobStore for ObjectStoreBlob {
                             metrics.observe_checkpoint_storage_read("disk", reference.bytes);
                         }
                         let plaintext = self
-                            .decrypt_committed_payload(&reference.key, encoded)
+                            .decrypt_committed_payload(&reference.key, encoded, deadline)
                             .await?;
                         return Ok(s3v_format::layout::slice_plaintext_ranges(
                             &plaintext, ranges,
@@ -1341,13 +1378,14 @@ impl BlobStore for ObjectStoreBlob {
                 let context = encryption_context(&reference.key)?;
                 let encoded_store = CountingReadStore::new(Arc::clone(&self.backend));
                 if let Some(slices) = codec
-                    .decrypt_ranges(
+                    .decrypt_ranges_with_deadline(
                         &context,
                         &encoded_store,
                         &path,
                         reference.bytes,
                         expected_header_sha256,
                         ranges,
+                        deadline,
                     )
                     .await
                     .map_err(crate::RangeDecryptError::into_error)?
@@ -1366,7 +1404,7 @@ impl BlobStore for ObjectStoreBlob {
                 .read_committed_inner(&path, reference, !try_whole_disk_get)
                 .await?;
             let plaintext = self
-                .decrypt_committed_payload(&reference.key, encoded)
+                .decrypt_committed_payload(&reference.key, encoded, deadline)
                 .await?;
             Ok(s3v_format::layout::slice_plaintext_ranges(
                 &plaintext, ranges,
@@ -1396,9 +1434,16 @@ fn validate_object_ref_for_read(reference: &ObjectRef) -> Result<Path> {
 }
 
 impl ObjectStoreBlob {
-    async fn decrypt_committed_payload(&self, key: &str, encoded: Bytes) -> Result<Bytes> {
+    async fn decrypt_committed_payload(
+        &self,
+        key: &str,
+        encoded: Bytes,
+        deadline: tokio::time::Instant,
+    ) -> Result<Bytes> {
         if let Some(codec) = &self.codec {
-            codec.decrypt(&encryption_context(key)?, encoded).await
+            codec
+                .decrypt_with_deadline(&encryption_context(key)?, encoded, deadline)
+                .await
         } else {
             decode_envelope(encoded)
         }

@@ -689,7 +689,7 @@ pub(super) async fn run_with_role_and_protocol_args(
     let default_crypto_operations = cfg
         .engine
         .max_crypto_operations
-        .unwrap_or_else(|| (cpu_tasks * 4).clamp(64, crate::crypto::MAX_ENVELOPE_OPERATIONS));
+        .unwrap_or_else(|| super::default_crypto_operations(cpu_tasks));
     let crypto_operations = resolver.usize_in(
         "S3SEARCH_MAX_CRYPTO_OPERATIONS",
         1..=crate::crypto::MAX_ENVELOPE_OPERATIONS,

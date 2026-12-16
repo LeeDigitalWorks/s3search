@@ -1814,6 +1814,7 @@ impl Metrics {
                 "storage pending operation limit" => "storage_pending",
                 "encryption operations" => "encrypt_operations",
                 "decryption operations" => "decrypt_operations",
+                "decryption range buffer" => "decrypt_buffer",
                 "encryption CPU tasks" => "encrypt_cpu",
                 "decryption CPU tasks" => "decrypt_cpu",
                 "slot request contention" => "slot_request_contention",

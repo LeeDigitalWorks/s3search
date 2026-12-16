@@ -27,6 +27,37 @@ fn cipher(error: Error) -> ObjectError {
     }
 }
 
+fn convert_u64_ranges(
+    ranges: &[std::ops::Range<u64>],
+) -> std::result::Result<Vec<std::ops::Range<usize>>, s3v_objstore::RangeDecryptError> {
+    let mut usize_ranges = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let start = usize::try_from(range.start).map_err(|_| {
+            s3v_objstore::RangeDecryptError::Other(cipher(Error::Corrupt(
+                "plaintext range offset overflow".into(),
+            )))
+        })?;
+        let end = usize::try_from(range.end).map_err(|_| {
+            s3v_objstore::RangeDecryptError::Other(cipher(Error::Corrupt(
+                "plaintext range offset overflow".into(),
+            )))
+        })?;
+        usize_ranges.push(start..end);
+    }
+    Ok(usize_ranges)
+}
+
+fn map_range_decrypt_error(err: super::ClassifiedRangeError) -> s3v_objstore::RangeDecryptError {
+    match err {
+        super::ClassifiedRangeError::CiphertextCorrupt(err) => {
+            s3v_objstore::RangeDecryptError::CiphertextCorrupt(cipher(err))
+        }
+        super::ClassifiedRangeError::Other(err) => {
+            s3v_objstore::RangeDecryptError::Other(cipher(err))
+        }
+    }
+}
+
 #[async_trait]
 impl ObjectCipher for EnvelopeCodec {
     async fn encrypt(&self, context: &ScopedContext, plaintext: &[u8]) -> ObjectResult<Bytes> {
@@ -41,6 +72,17 @@ impl ObjectCipher for EnvelopeCodec {
             .map_err(cipher)
     }
 
+    async fn decrypt_with_deadline(
+        &self,
+        context: &ScopedContext,
+        encoded: Bytes,
+        deadline: tokio::time::Instant,
+    ) -> ObjectResult<Bytes> {
+        EnvelopeCodec::decrypt_bytes_until(self, &key_context(context), encoded, deadline)
+            .await
+            .map_err(cipher)
+    }
+
     async fn decrypt_ranges(
         &self,
         context: &ScopedContext,
@@ -50,20 +92,7 @@ impl ObjectCipher for EnvelopeCodec {
         expected_header_sha256: Option<[u8; 32]>,
         ranges: &[std::ops::Range<u64>],
     ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
-        let mut usize_ranges = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let start = usize::try_from(range.start).map_err(|_| {
-                s3v_objstore::RangeDecryptError::Other(cipher(Error::Corrupt(
-                    "plaintext range offset overflow".into(),
-                )))
-            })?;
-            let end = usize::try_from(range.end).map_err(|_| {
-                s3v_objstore::RangeDecryptError::Other(cipher(Error::Corrupt(
-                    "plaintext range offset overflow".into(),
-                )))
-            })?;
-            usize_ranges.push(start..end);
-        }
+        let usize_ranges = convert_u64_ranges(ranges)?;
         let target = super::VerifiedRangeTarget {
             expected_bytes,
             expected_header_sha256,
@@ -78,14 +107,36 @@ impl ObjectCipher for EnvelopeCodec {
         )
         .await
         .map(Some)
-        .map_err(|err| match err {
-            super::ClassifiedRangeError::CiphertextCorrupt(err) => {
-                s3v_objstore::RangeDecryptError::CiphertextCorrupt(cipher(err))
-            }
-            super::ClassifiedRangeError::Other(err) => {
-                s3v_objstore::RangeDecryptError::Other(cipher(err))
-            }
-        })
+        .map_err(map_range_decrypt_error)
+    }
+
+    async fn decrypt_ranges_with_deadline(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        expected_bytes: u64,
+        expected_header_sha256: Option<[u8; 32]>,
+        ranges: &[std::ops::Range<u64>],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
+        let usize_ranges = convert_u64_ranges(ranges)?;
+        let target = super::VerifiedRangeTarget {
+            expected_bytes,
+            expected_header_sha256,
+        };
+        EnvelopeCodec::open_plaintext_ranges_verified_classified_until(
+            self,
+            context,
+            store,
+            path,
+            &target,
+            &usize_ranges,
+            deadline,
+        )
+        .await
+        .map(Some)
+        .map_err(map_range_decrypt_error)
     }
 
     fn verified_header_sha256(&self, encoded: &[u8]) -> Option<[u8; 32]> {
@@ -1955,5 +2006,159 @@ mod tests {
         assert_eq!(sparse_reads.len(), 1);
         assert_eq!(sparse_reads[0].0, "disk");
         assert!(sparse_reads[0].1 > 0 && sparse_reads[0].1 < ref_a.bytes);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn object_store_blob_decrypt_cpu_saturation_preserves_capacity_under_outer_deadline() {
+        use crate::storage::{BlobStore, ObjectStoreBlob};
+
+        #[derive(Debug)]
+        struct DelayedReadStore {
+            inner: Arc<InMemory>,
+            read_delay: std::time::Duration,
+        }
+
+        impl std::fmt::Display for DelayedReadStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "DelayedReadStore")
+            }
+        }
+
+        #[async_trait]
+        impl object_store::ObjectStore for DelayedReadStore {
+            async fn put_opts(
+                &self,
+                l: &object_store::path::Path,
+                p: object_store::PutPayload,
+                o: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(l, p, o).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                l: &object_store::path::Path,
+                o: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(l, o).await
+            }
+
+            async fn get_opts(
+                &self,
+                l: &object_store::path::Path,
+                o: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if !o.head && !self.read_delay.is_zero() {
+                    tokio::time::sleep(self.read_delay).await;
+                }
+                self.inner.get_opts(l, o).await
+            }
+
+            async fn get_ranges(
+                &self,
+                l: &object_store::path::Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                if !self.read_delay.is_zero() {
+                    tokio::time::sleep(self.read_delay).await;
+                }
+                self.inner.get_ranges(l, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+                offset: &object_store::path::Path,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::RenameOptions,
+            ) -> object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([61; 32])).unwrap(),
+        );
+        let cpu = Arc::new(Semaphore::new(1));
+        let codec = Arc::new(EnvelopeCodec::with_cpu_budget(keys, cpu.clone()));
+        let delayed_backend = Arc::new(DelayedReadStore {
+            inner: Arc::new(InMemory::new()),
+            read_delay: std::time::Duration::from_secs(3),
+        });
+        let storage_timeout = std::time::Duration::from_secs(10);
+        let store = ObjectStoreBlob::with_limits(delayed_backend, 8, storage_timeout)
+            .unwrap()
+            .with_encryption(codec);
+
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-00000000000c/l1-rerank/0/0/0";
+        let payload = Bytes::from(vec![0xAB; 72 * 1024]);
+        let reference = store.put(key, payload).await.unwrap();
+
+        let _occupied_cpu = cpu.clone().try_acquire_owned().unwrap();
+
+        // Both whole-object get and range decrypt lose 3s to remote reads inside the 10s storage
+        // budget before attempting decrypt CPU admission. The propagated deadline must expire
+        // with Error::Capacity("decryption CPU tasks"), never outer Error::Dependency.
+        let get_started = tokio::time::Instant::now();
+        let get_err = store.get(&reference).await.unwrap_err();
+        assert!(
+            matches!(get_err, Error::Capacity(ref msg) if msg == "decryption CPU tasks"),
+            "ObjectStoreBlob::get with exhausted decrypt CPU must return Capacity, got {get_err:?}"
+        );
+        assert_eq!(get_started.elapsed(), storage_timeout);
+
+        let ranges_started = tokio::time::Instant::now();
+        let range_err = store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..64)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(range_err, Error::Capacity(ref msg) if msg == "decryption CPU tasks"),
+            "ObjectStoreBlob::get_plaintext_ranges with exhausted decrypt CPU must return Capacity, got {range_err:?}"
+        );
+        assert_eq!(ranges_started.elapsed(), storage_timeout);
     }
 }

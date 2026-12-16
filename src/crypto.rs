@@ -1158,71 +1158,139 @@ fn map_object_store_error(category: &'static str, source: ::object_store::Error)
     }
 }
 
-async fn fetch_envelope_header_bytes(
-    store: &dyn ::object_store::ObjectStore,
-    path: &::object_store::path::Path,
-    expected_object_bytes: Option<u64>,
-    probe_bytes: u64,
-) -> Result<(Bytes, Bytes, u64)> {
-    let probe_end = expected_object_bytes
+fn header_prefix_probe_end(expected_object_bytes: Option<u64>, probe_bytes: u64) -> u64 {
+    expected_object_bytes
         .map_or(probe_bytes, |expected| expected.min(probe_bytes))
         .max(
             HEADER_PREFIX_FAST_BYTES.min(expected_object_bytes.unwrap_or(HEADER_PREFIX_FAST_BYTES)),
-        );
-    let initial_opts = ::object_store::GetOptions {
-        range: Some(::object_store::GetRange::Bounded(0..probe_end)),
-        ..Default::default()
-    };
-    let initial_res = store
-        .get_opts(path, initial_opts)
-        .await
-        .map_err(|e| map_object_store_error("envelope header prefix read", e))?;
-    let object_size = initial_res.meta.size;
-    if let Some(expected) = expected_object_bytes
-        && object_size != expected
-    {
-        return Err(corrupt("encrypted envelope size mismatch"));
+        )
+}
+
+const MAX_CONSECUTIVE_EMPTY_HEADER_STREAM_CHUNKS: usize = 64;
+
+async fn collect_bounded_get_result(
+    res: ::object_store::GetResult,
+    expected_range_start: u64,
+    max_bytes: usize,
+    category: &'static str,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Bytes, ClassifiedRangeError> {
+    use futures::StreamExt as _;
+
+    let range_len = res.range.end.checked_sub(res.range.start).ok_or_else(|| {
+        ClassifiedRangeError::from_ciphertext_io(corrupt(
+            "object store header range exceeds requested bounds",
+        ))
+    })?;
+    if res.range.start != expected_range_start || range_len > max_bytes as u64 {
+        return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+            "object store header range exceeds requested bounds",
+        )));
     }
-    let initial = initial_res
-        .bytes()
-        .await
-        .map_err(|e| map_object_store_error("envelope header prefix read", e))?;
-    if initial.len() < FIXED_HEADER {
-        return Err(corrupt("truncated encrypted envelope header"));
+    let strict_ceiling = usize::try_from(range_len)
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut stream = res.into_stream();
+    let mut buf: Option<Vec<u8>> = None;
+    let mut consecutive_empty = 0usize;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ClassifiedRangeError::Other(Error::Dependency(
+                "decryption deadline exceeded".into(),
+            )));
+        }
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| {
+                ClassifiedRangeError::Other(Error::Dependency(
+                    "decryption deadline exceeded".into(),
+                ))
+            })?;
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| {
+            ClassifiedRangeError::from_ciphertext_io(map_object_store_error(category, e))
+        })?;
+        if chunk.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_HEADER_STREAM_CHUNKS {
+                return Err(ClassifiedRangeError::Other(Error::Dependency(
+                    "object store header stream produced excessive empty chunks".into(),
+                )));
+            }
+            tokio::task::yield_now().await;
+            continue;
+        }
+        consecutive_empty = 0;
+        let current_len = buf.as_ref().map_or(0, Vec::len);
+        if chunk.len() > strict_ceiling.saturating_sub(current_len) {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "object store header response exceeds requested byte bound",
+            )));
+        }
+        buf.get_or_insert_with(|| Vec::with_capacity(strict_ceiling))
+            .extend_from_slice(&chunk);
     }
-    let header_bytes = peek_envelope_header_bytes(&initial)?;
-    if initial.len() >= header_bytes {
-        return Ok((initial.slice(..header_bytes), initial, object_size));
+    let collected_len = buf.as_ref().map_or(0, Vec::len);
+    if collected_len != strict_ceiling {
+        return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+            "object store header response truncated before declared range end",
+        )));
     }
-    if (initial.len() as u64) < probe_end {
-        return Err(corrupt("truncated encrypted envelope header"));
+    Ok(buf.map_or_else(Bytes::new, Bytes::from))
+}
+
+async fn fetch_exact_header_bytes(
+    store: &dyn ::object_store::ObjectStore,
+    path: &::object_store::path::Path,
+    header_len: usize,
+    expected_object_bytes: u64,
+    expected_header_digest: [u8; 32],
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Bytes, ClassifiedRangeError> {
+    EnvelopeCodec::ensure_decrypt_deadline_remaining(deadline)
+        .map_err(ClassifiedRangeError::Other)?;
+    let res = tokio::time::timeout_at(
+        deadline,
+        store.get_opts(
+            path,
+            ::object_store::GetOptions {
+                range: Some(::object_store::GetRange::Bounded(0..header_len as u64)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
+    })?
+    .map_err(|e| {
+        ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+            "envelope header exact read",
+            e,
+        ))
+    })?;
+    if res.meta.size != expected_object_bytes {
+        return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+            "encrypted envelope size changed mid-read",
+        )));
     }
-    let tail_opts = ::object_store::GetOptions {
-        range: Some(::object_store::GetRange::Bounded(
-            initial.len() as u64..header_bytes as u64,
-        )),
-        ..Default::default()
-    };
-    let tail_res = store
-        .get_opts(path, tail_opts)
-        .await
-        .map_err(|e| map_object_store_error("envelope header extension read", e))?;
-    if tail_res.meta.size != object_size {
-        return Err(corrupt("encrypted envelope size changed mid-read"));
+    let header =
+        collect_bounded_get_result(res, 0, header_len, "envelope header exact read", deadline)
+            .await?;
+    if header.len() != header_len {
+        return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+            "truncated encrypted envelope header",
+        )));
     }
-    let tail = tail_res
-        .bytes()
-        .await
-        .map_err(|e| map_object_store_error("envelope header extension read", e))?;
-    let mut combined = Vec::with_capacity(header_bytes);
-    combined.extend_from_slice(&initial);
-    combined.extend_from_slice(&tail);
-    if combined.len() < header_bytes {
-        return Err(corrupt("truncated encrypted envelope header"));
+    let actual_digest: [u8; 32] = Sha256::digest(&header).into();
+    if actual_digest != expected_header_digest {
+        return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
+            "encrypted envelope header sha256 mismatch",
+        )));
     }
-    combined.truncate(header_bytes);
-    let combined = Bytes::from(combined);
-    Ok((combined.clone(), combined, object_size))
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -1232,6 +1300,12 @@ pub(crate) type EncryptionCpuContention =
 pub(crate) const ENVELOPE_CPU_CONCURRENCY: usize = 4;
 pub const DEFAULT_ENVELOPE_OPERATIONS: usize = 16;
 pub const MAX_ENVELOPE_OPERATIONS: usize = 512;
+const DECRYPT_DEADLINE: Duration = Duration::from_secs(10);
+const OBJECT_STORE_GET_RANGES_COALESCE_BYTES: u64 = 1024 * 1024;
+const RANGE_CIPHER_BUFFER_UNIT_BYTES: usize = 4096;
+const DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_BYTES: usize = 128 * 1024 * 1024;
+const DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_UNITS: usize =
+    DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_BYTES / RANGE_CIPHER_BUFFER_UNIT_BYTES;
 pub const DEFAULT_DEK_CACHE_ENTRIES: usize = 4096;
 pub const DEFAULT_DEK_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_VERIFIED_HEADER_CACHE_ENTRIES: usize = 4096;
@@ -1584,9 +1658,13 @@ type PendingDekCacheEntry = (u64, EnvelopeAlgorithm, [u8; 32], Zeroizing<[u8; 32
 pub struct EnvelopeCodec {
     #[cfg(test)]
     pub(crate) encryption_cpu_contention: Option<EncryptionCpuContention>,
+    #[cfg(test)]
+    post_decrypt_before_cache_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     keys: Arc<dyn KeyManager>,
     operations: Arc<Semaphore>,
     operation_limit: usize,
+    range_cipher_buffer_units: Arc<Semaphore>,
+    range_cipher_buffer_unit_limit: usize,
     cpu: Arc<Semaphore>,
     encryption_cpu_wait: Duration,
     checkpoint_encryption_cpu_wait: Option<Duration>,
@@ -1606,6 +1684,10 @@ impl EnvelopeCodec {
             keys,
             operations: Arc::new(Semaphore::new(DEFAULT_ENVELOPE_OPERATIONS)),
             operation_limit: DEFAULT_ENVELOPE_OPERATIONS,
+            range_cipher_buffer_units: Arc::new(Semaphore::new(
+                DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_UNITS,
+            )),
+            range_cipher_buffer_unit_limit: DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_UNITS,
             cpu,
             encryption_cpu_wait: Duration::ZERO,
             checkpoint_encryption_cpu_wait: None,
@@ -1616,6 +1698,8 @@ impl EnvelopeCodec {
             physical_read_cost_model: PhysicalReadCostModel::default(),
             #[cfg(test)]
             encryption_cpu_contention: None,
+            #[cfg(test)]
+            post_decrypt_before_cache_gate: None,
         }
     }
 
@@ -1715,6 +1799,16 @@ impl EnvelopeCodec {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_max_in_flight_range_cipher_bytes(mut self, bytes: usize) -> Self {
+        let units = bytes
+            .div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES)
+            .clamp(1, DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_UNITS);
+        self.range_cipher_buffer_unit_limit = units;
+        self.range_cipher_buffer_units = Arc::new(Semaphore::new(units));
+        self
+    }
+
     /// Maximum concurrent operations safely admitted by this codec right now.
     pub fn max_concurrent_operations(&self) -> usize {
         self.operation_limit
@@ -1733,6 +1827,101 @@ impl EnvelopeCodec {
     pub(crate) fn with_checkpoint_encryption_cpu_wait(mut self, wait: Duration) -> Self {
         self.checkpoint_encryption_cpu_wait = Some(wait.min(Duration::from_millis(25)));
         self
+    }
+
+    fn effective_decrypt_deadline(
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> tokio::time::Instant {
+        let default_deadline = tokio::time::Instant::now() + DECRYPT_DEADLINE;
+        match caller_deadline {
+            Some(deadline) => deadline.min(default_deadline),
+            None => default_deadline,
+        }
+    }
+
+    fn ensure_decrypt_deadline_remaining(deadline: tokio::time::Instant) -> Result<()> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(Error::Dependency("decryption deadline exceeded".into()));
+        }
+        Ok(())
+    }
+
+    async fn acquire_bounded_permits_until(
+        sem: &Arc<Semaphore>,
+        permits: u32,
+        configured_wait: Duration,
+        deadline: tokio::time::Instant,
+        capacity_reason: &'static str,
+    ) -> Result<OwnedSemaphorePermit> {
+        let capacity = || Error::Capacity(capacity_reason.into());
+        let now = tokio::time::Instant::now();
+        if deadline <= now {
+            if sem.available_permits() < permits as usize {
+                return Err(capacity());
+            }
+            return Err(Error::Dependency("decryption deadline exceeded".into()));
+        }
+        if let Ok(permit) = sem.clone().try_acquire_many_owned(permits) {
+            return Ok(permit);
+        }
+        if configured_wait.is_zero() {
+            return Err(capacity());
+        }
+        let bounded_deadline = now
+            .checked_add(configured_wait)
+            .map_or(deadline, |wait_until| wait_until.min(deadline));
+        if bounded_deadline <= now {
+            return Err(capacity());
+        }
+        tokio::time::timeout_at(bounded_deadline, sem.clone().acquire_many_owned(permits))
+            .await
+            .map_err(|_| capacity())?
+            .map_err(|_| capacity())
+    }
+
+    async fn acquire_decrypt_cpu_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<s3v_query::snapshot::checkpoint_cpu_trace::Permit> {
+        if deadline <= tokio::time::Instant::now() {
+            if self.cpu.available_permits() == 0 {
+                return Err(Error::Capacity("decryption CPU tasks".into()));
+            }
+            return Err(Error::Dependency("decryption deadline exceeded".into()));
+        }
+        let raw = match self.cpu.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) if deadline <= tokio::time::Instant::now() => {
+                return Err(Error::Capacity("decryption CPU tasks".into()));
+            }
+            Err(_) => tokio::time::timeout_at(
+                deadline,
+                s3v_query::snapshot::checkpoint_cpu_trace::acquire(
+                    self.cpu.clone(),
+                    "decrypt",
+                    s3v_objstore::cpu_owner_label,
+                ),
+            )
+            .await
+            .map_err(|_| Error::Capacity("decryption CPU tasks".into()))?
+            .map_err(|_| Error::Dependency("decryption CPU queue closed".into()))?,
+        };
+        Ok(s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
+            raw,
+            "decrypt",
+            s3v_objstore::cpu_owner_label,
+        ))
+    }
+
+    fn range_cipher_buffer_units_for_bytes(&self, bytes: usize) -> Result<usize> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let units = bytes.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        if units > self.range_cipher_buffer_unit_limit {
+            return Err(Error::Capacity("decryption range buffer".into()));
+        }
+        Ok(units)
     }
 
     async fn acquire_encryption_cpu(&self, context: &KeyContext) -> Result<OwnedSemaphorePermit> {
@@ -1963,7 +2152,7 @@ impl EnvelopeCodec {
         .map_err(|_| Error::Dependency("encryption deadline exceeded".into()))?
     }
     pub async fn decrypt(&self, context: &KeyContext, encoded: &[u8]) -> Result<Bytes> {
-        self.decrypt_inner(context, encoded, || Bytes::copy_from_slice(encoded))
+        self.decrypt_inner(context, encoded, None, || Bytes::copy_from_slice(encoded))
             .await
     }
 
@@ -1973,7 +2162,17 @@ impl EnvelopeCodec {
         encoded: Bytes,
     ) -> Result<Bytes> {
         // Clone the buffer handle only after validation and CPU admission.
-        self.decrypt_inner(context, &encoded, || encoded.clone())
+        self.decrypt_inner(context, &encoded, None, || encoded.clone())
+            .await
+    }
+
+    pub(crate) async fn decrypt_bytes_until(
+        &self,
+        context: &KeyContext,
+        encoded: Bytes,
+        deadline: tokio::time::Instant,
+    ) -> Result<Bytes> {
+        self.decrypt_inner(context, &encoded, Some(deadline), || encoded.clone())
             .await
     }
 
@@ -1981,56 +2180,57 @@ impl EnvelopeCodec {
         &self,
         context: &KeyContext,
         encoded: &[u8],
+        caller_deadline: Option<tokio::time::Instant>,
         worker_buffer: impl FnOnce() -> Bytes,
     ) -> Result<Bytes> {
         context.validate()?;
-        let _admission = self
-            .operations
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Capacity("decryption operations".into()))?;
+        let deadline = Self::effective_decrypt_deadline(caller_deadline);
+        let admission = Self::acquire_bounded_permits_until(
+            &self.operations,
+            1,
+            self.encryption_cpu_wait,
+            deadline,
+            "decryption operations",
+        )
+        .await?;
         let parsed = parse(encoded)?;
         if parsed.info.index != context.index || parsed.info.object_key != context.object_key {
             return Err(corrupt("encrypted object identity mismatch"));
         }
         let Parsed { info, wrapped, .. } = parsed;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let (key, pending_cache) = self
-                .unwrap_data_key_cached(context, info.algorithm, &wrapped)
-                .await?;
-            // The operation permit bounds this queue, and the read deadline
-            // includes the time spent waiting for a CPU slot.
-            let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
-                self.cpu.clone(),
-                "decrypt",
-                s3v_objstore::cpu_owner_label,
-            )
-            .await
-            .map_err(|_| Error::Dependency("decryption CPU queue closed".into()))?;
-            let cpu = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
-                cpu,
-                "decrypt",
-                s3v_objstore::cpu_owner_label,
-            );
-            let opened = if encoded.len().saturating_sub(info.header_bytes as usize)
+        Self::ensure_decrypt_deadline_remaining(deadline)?;
+        let (key, pending_cache) = tokio::time::timeout_at(
+            deadline,
+            self.unwrap_data_key_cached(context, info.algorithm, &wrapped),
+        )
+        .await
+        .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))??;
+        // Acquire decrypt CPU outside the dependency timeout wrapper so local CPU saturation
+        // surfaces as capacity exhaustion (429) rather than a dependency timeout (503).
+        let cpu = self.acquire_decrypt_cpu_until(deadline).await?;
+        Self::ensure_decrypt_deadline_remaining(deadline)?;
+        let opened = tokio::time::timeout_at(deadline, async {
+            if encoded.len().saturating_sub(info.header_bytes as usize)
                 <= SMALL_PAYLOAD_INLINE_BYTES
             {
+                let _admission = admission;
                 let _cpu = cpu;
-                open_encoded(&info, encoded, key)?
+                open_encoded(&info, encoded, key)
             } else {
                 let encoded = worker_buffer();
                 tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
                     let _cpu = cpu;
                     open_encoded(&info, &encoded, key)
                 })
                 .await
-                .map_err(|_| Error::Dependency("decryption worker failed".into()))??
-            };
-            self.cache_authenticated_dek(context, &wrapped, pending_cache);
-            Ok(opened)
+                .map_err(|_| Error::Dependency("decryption worker failed".into()))?
+            }
         })
         .await
-        .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))?
+        .map_err(|_| Error::Dependency("decryption deadline exceeded".into()))??;
+        self.cache_authenticated_dek(context, &wrapped, pending_cache);
+        Ok(opened)
     }
 
     /// Authenticate and decrypt an arbitrary plaintext byte range `[range.start..range.end)`
@@ -2097,6 +2297,7 @@ impl EnvelopeCodec {
             false,
             self.physical_read_cost_model.max_coalesced_span_bytes,
             policy,
+            None,
         )
         .await
         .map_err(ClassifiedRangeError::into_error)
@@ -2130,6 +2331,7 @@ impl EnvelopeCodec {
         .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn open_plaintext_ranges_verified_classified(
         &self,
         context: &ScopedContext,
@@ -2146,6 +2348,29 @@ impl EnvelopeCodec {
             ranges,
             target.expected_header_sha256.is_some(),
             self.physical_read_cost_model.policy,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_plaintext_ranges_verified_classified_until(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &VerifiedRangeTarget,
+        ranges: &[Range<usize>],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
+        self.open_plaintext_ranges_verified_with_policy_classified(
+            context,
+            store,
+            path,
+            target,
+            ranges,
+            target.expected_header_sha256.is_some(),
+            self.physical_read_cost_model.policy,
+            Some(deadline),
         )
         .await
     }
@@ -2160,7 +2385,7 @@ impl EnvelopeCodec {
         policy: PhysicalReadPolicy,
     ) -> Result<Vec<Bytes>> {
         self.open_plaintext_ranges_verified_with_policy_classified(
-            context, store, path, target, ranges, false, policy,
+            context, store, path, target, ranges, false, policy, None,
         )
         .await
         .map_err(ClassifiedRangeError::into_error)
@@ -2176,6 +2401,7 @@ impl EnvelopeCodec {
         ranges: &[Range<usize>],
         verify_store_header_on_warm_mismatch: bool,
         policy: PhysicalReadPolicy,
+        caller_deadline: Option<tokio::time::Instant>,
     ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
         let key_context = KeyContext {
             index: context.index.clone(),
@@ -2208,10 +2434,278 @@ impl EnvelopeCodec {
             verify_store_header_on_warm_mismatch,
             self.physical_read_cost_model.max_coalesced_span_bytes,
             policy,
+            caller_deadline,
         )
         .await
     }
 
+    async fn fetch_envelope_header_bytes_bounded(
+        &self,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        expected_object_bytes: Option<u64>,
+        probe_bytes: u64,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<FetchedEnvelopeHeader, ClassifiedRangeError> {
+        let probe_end = header_prefix_probe_end(expected_object_bytes, probe_bytes);
+        let probe_len = usize::try_from(probe_end)
+            .map_err(|_| ClassifiedRangeError::Other(corrupt("header probe length overflow")))?;
+        let prefix_units = self
+            .range_cipher_buffer_units_for_bytes(probe_len)
+            .map_err(ClassifiedRangeError::Other)?;
+        let prefix_permit = if prefix_units > 0 {
+            Some(
+                Self::acquire_bounded_permits_until(
+                    &self.range_cipher_buffer_units,
+                    u32::try_from(prefix_units).unwrap_or(u32::MAX),
+                    self.encryption_cpu_wait,
+                    deadline,
+                    "decryption range buffer",
+                )
+                .await
+                .map_err(ClassifiedRangeError::Other)?,
+            )
+        } else {
+            None
+        };
+        Self::ensure_decrypt_deadline_remaining(deadline).map_err(ClassifiedRangeError::Other)?;
+        let initial_res = tokio::time::timeout_at(
+            deadline,
+            store.get_opts(
+                path,
+                ::object_store::GetOptions {
+                    range: Some(::object_store::GetRange::Bounded(0..probe_end)),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
+        })?
+        .map_err(|e| {
+            ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+                "envelope header prefix read",
+                e,
+            ))
+        })?;
+        let object_size = initial_res.meta.size;
+        if let Some(expected) = expected_object_bytes
+            && object_size != expected
+        {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "encrypted envelope size mismatch",
+            )));
+        }
+        let initial = collect_bounded_get_result(
+            initial_res,
+            0,
+            probe_len,
+            "envelope header prefix read",
+            deadline,
+        )
+        .await?;
+        if initial.len() < FIXED_HEADER {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "truncated encrypted envelope header",
+            )));
+        }
+        let header_bytes = peek_envelope_header_bytes(&initial)
+            .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+        if initial.len() >= header_bytes {
+            // Slice cleanly inside `initial` under `prefix_permit`; cache/detach copies later.
+            return Ok(FetchedEnvelopeHeader {
+                header_bytes: initial.slice(..header_bytes),
+                prefetched_prefix: initial,
+                object_size,
+                prefix_permit,
+                prefix_units,
+            });
+        }
+        if (initial.len() as u64) < probe_end {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "truncated encrypted envelope header",
+            )));
+        }
+        // Fail fast before any extension read if the final header itself cannot fit the buffer limit.
+        let retained_units = self
+            .range_cipher_buffer_units_for_bytes(header_bytes)
+            .map_err(ClassifiedRangeError::Other)?;
+        let tail_len = header_bytes - initial.len();
+        let peak_bytes = initial
+            .len()
+            .saturating_add(tail_len)
+            .saturating_add(header_bytes);
+        let peak_units = peak_bytes.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        let extra_units = peak_units.saturating_sub(prefix_units);
+        let extra_attempt: Option<Option<OwnedSemaphorePermit>> =
+            if peak_units <= self.range_cipher_buffer_unit_limit {
+                if extra_units == 0 {
+                    Some(None)
+                } else {
+                    self.range_cipher_buffer_units
+                        .clone()
+                        .try_acquire_many_owned(u32::try_from(extra_units).unwrap_or(u32::MAX))
+                        .ok()
+                        .map(Some)
+                }
+            } else {
+                None
+            };
+
+        if let Some(extra_permit) = extra_attempt {
+            let tail_start = initial.len() as u64;
+            Self::ensure_decrypt_deadline_remaining(deadline)
+                .map_err(ClassifiedRangeError::Other)?;
+            let tail_res = tokio::time::timeout_at(
+                deadline,
+                store.get_opts(
+                    path,
+                    ::object_store::GetOptions {
+                        range: Some(::object_store::GetRange::Bounded(
+                            tail_start..header_bytes as u64,
+                        )),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| {
+                ClassifiedRangeError::Other(Error::Dependency(
+                    "decryption deadline exceeded".into(),
+                ))
+            })?
+            .map_err(|e| {
+                ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+                    "envelope header extension read",
+                    e,
+                ))
+            })?;
+            if tail_res.meta.size != object_size {
+                return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                    "encrypted envelope size changed mid-read",
+                )));
+            }
+            let tail = collect_bounded_get_result(
+                tail_res,
+                tail_start,
+                tail_len,
+                "envelope header extension read",
+                deadline,
+            )
+            .await?;
+            if tail.len() != tail_len {
+                return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                    "truncated encrypted envelope header",
+                )));
+            }
+            let mut combined = Vec::with_capacity(header_bytes);
+            combined.extend_from_slice(&initial);
+            combined.extend_from_slice(&tail);
+            // Release input buffers before splitting down to the retained header permit count.
+            drop(initial);
+            drop(tail);
+            let combined = Bytes::from(combined);
+            let mut combined_permit = match (prefix_permit, extra_permit) {
+                (Some(mut p), Some(e)) => {
+                    p.merge(e);
+                    Some(p)
+                }
+                (Some(p), None) | (None, Some(p)) => Some(p),
+                (None, None) => None,
+            };
+            let retained_permit = if retained_units == 0 {
+                None
+            } else {
+                combined_permit
+                    .as_mut()
+                    .and_then(|p| p.split(retained_units))
+                    .or_else(|| combined_permit.take())
+            };
+            return Ok(FetchedEnvelopeHeader {
+                header_bytes: combined.clone(),
+                prefetched_prefix: combined,
+                object_size,
+                prefix_permit: retained_permit,
+                prefix_units: retained_units,
+            });
+        }
+
+        // Release initial buffer & prefix permit before acquiring full single-buffer budget
+        // so concurrent extension readers do not deadlock holding partial permits.
+        drop(initial);
+        drop(prefix_permit);
+        let full_permit = if retained_units > 0 {
+            Some(
+                Self::acquire_bounded_permits_until(
+                    &self.range_cipher_buffer_units,
+                    u32::try_from(retained_units).unwrap_or(u32::MAX),
+                    self.encryption_cpu_wait,
+                    deadline,
+                    "decryption range buffer",
+                )
+                .await
+                .map_err(ClassifiedRangeError::Other)?,
+            )
+        } else {
+            None
+        };
+        Self::ensure_decrypt_deadline_remaining(deadline).map_err(ClassifiedRangeError::Other)?;
+        let full_res = tokio::time::timeout_at(
+            deadline,
+            store.get_opts(
+                path,
+                ::object_store::GetOptions {
+                    range: Some(::object_store::GetRange::Bounded(0..header_bytes as u64)),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
+        })?
+        .map_err(|e| {
+            ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+                "envelope header full read",
+                e,
+            ))
+        })?;
+        if full_res.meta.size != object_size {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "encrypted envelope size changed mid-read",
+            )));
+        }
+        let full = collect_bounded_get_result(
+            full_res,
+            0,
+            header_bytes,
+            "envelope header full read",
+            deadline,
+        )
+        .await?;
+        if full.len() != header_bytes {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "truncated encrypted envelope header",
+            )));
+        }
+        if peek_envelope_header_bytes(&full).map_err(ClassifiedRangeError::from_ciphertext_io)?
+            != header_bytes
+        {
+            return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                "encrypted envelope header length changed mid-read",
+            )));
+        }
+        Ok(FetchedEnvelopeHeader {
+            header_bytes: full.clone(),
+            prefetched_prefix: full,
+            object_size,
+            prefix_permit: full_permit,
+            prefix_units: retained_units,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_envelope_header_for_ranges(
         &self,
         context: &KeyContext,
@@ -2220,6 +2714,7 @@ impl EnvelopeCodec {
         verified_target: Option<&VerifiedRangeTarget>,
         verify_store_header_on_warm_mismatch: bool,
         prefetch_chunk_zero: bool,
+        deadline: tokio::time::Instant,
     ) -> std::result::Result<ResolvedEnvelopeHeader, ClassifiedRangeError> {
         let probe_bytes = if prefetch_chunk_zero {
             HEADER_PLUS_CHUNK0_PREFETCH_BYTES
@@ -2260,19 +2755,22 @@ impl EnvelopeCodec {
                         prefetched_prefix: Bytes::new(),
                         from_cache: true,
                         pending_cache: None,
+                        prefix_permit: None,
+                        prefix_units: 0,
                     });
                 }
             }
 
-            let (header_bytes, prefetched_prefix, object_size) = fetch_envelope_header_bytes(
-                store,
-                path,
-                Some(target.expected_bytes),
-                HEADER_PLUS_CHUNK0_PREFETCH_BYTES,
-            )
-            .await
-            .map_err(ClassifiedRangeError::from_ciphertext_io)?;
-            let header_sha256: [u8; 32] = Sha256::digest(&header_bytes).into();
+            let fetched = self
+                .fetch_envelope_header_bytes_bounded(
+                    store,
+                    path,
+                    Some(target.expected_bytes),
+                    HEADER_PLUS_CHUNK0_PREFETCH_BYTES,
+                    deadline,
+                )
+                .await?;
+            let header_sha256: [u8; 32] = Sha256::digest(&fetched.header_bytes).into();
             if let Some(expected_sha) = target.expected_header_sha256
                 && header_sha256 != expected_sha
             {
@@ -2288,11 +2786,13 @@ impl EnvelopeCodec {
                     ClassifiedRangeError::from_ciphertext_io(err)
                 }
             };
-            let (info, wrapped) =
-                parse_and_validate_header(&header_bytes, context).map_err(classify_after_digest)?;
+            let (info, wrapped) = parse_and_validate_header(&fetched.header_bytes, context)
+                .map_err(classify_after_digest)?;
             let expected_size =
                 expected_encoded_object_bytes(&info).map_err(classify_after_digest)?;
-            if object_size != target.expected_bytes || expected_size != target.expected_bytes {
+            if fetched.object_size != target.expected_bytes
+                || expected_size != target.expected_bytes
+            {
                 return Err(classify_after_digest(corrupt(
                     "encrypted envelope size mismatch",
                 )));
@@ -2300,22 +2800,23 @@ impl EnvelopeCodec {
             return Ok(ResolvedEnvelopeHeader {
                 info,
                 wrapped,
-                header_bytes,
-                prefetched_prefix,
+                header_bytes: fetched.header_bytes,
+                prefetched_prefix: fetched.prefetched_prefix,
                 from_cache: false,
                 pending_cache: Some((cache_key, evict_epoch, header_sha256)),
+                prefix_permit: fetched.prefix_permit,
+                prefix_units: fetched.prefix_units,
             });
         }
 
-        let (header_bytes, prefetched_prefix, object_size) =
-            fetch_envelope_header_bytes(store, path, None, probe_bytes)
-                .await
-                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
-        let (info, wrapped) = parse_and_validate_header(&header_bytes, context)
+        let fetched = self
+            .fetch_envelope_header_bytes_bounded(store, path, None, probe_bytes, deadline)
+            .await?;
+        let (info, wrapped) = parse_and_validate_header(&fetched.header_bytes, context)
             .map_err(ClassifiedRangeError::from_ciphertext_io)?;
         let expected_size = expected_encoded_object_bytes(&info)
             .map_err(ClassifiedRangeError::from_ciphertext_io)?;
-        if object_size != expected_size {
+        if fetched.object_size != expected_size {
             return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
                 "encrypted envelope size mismatch",
             )));
@@ -2323,10 +2824,12 @@ impl EnvelopeCodec {
         Ok(ResolvedEnvelopeHeader {
             info,
             wrapped,
-            header_bytes,
-            prefetched_prefix,
+            header_bytes: fetched.header_bytes,
+            prefetched_prefix: fetched.prefetched_prefix,
             from_cache: false,
             pending_cache: None,
+            prefix_permit: fetched.prefix_permit,
+            prefix_units: fetched.prefix_units,
         })
     }
 
@@ -2349,6 +2852,7 @@ impl EnvelopeCodec {
             false,
             max_coalesced_span_bytes,
             self.physical_read_cost_model.policy,
+            None,
         )
         .await
         .map_err(ClassifiedRangeError::into_error)
@@ -2365,6 +2869,7 @@ impl EnvelopeCodec {
         verify_store_header_on_warm_mismatch: bool,
         max_coalesced_span_bytes: u64,
         policy: PhysicalReadPolicy,
+        caller_deadline: Option<tokio::time::Instant>,
     ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
         validate_plaintext_ranges(context, ranges).map_err(ClassifiedRangeError::Other)?;
         if let Some(target) = verified_target
@@ -2376,163 +2881,497 @@ impl EnvelopeCodec {
             )));
         }
         let prefetch_chunk_zero = verified_target.is_some();
-        let _admission = self.operations.clone().try_acquire_owned().map_err(|_| {
-            ClassifiedRangeError::Other(Error::Capacity("decryption operations".into()))
-        })?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let resolved = self
-                .resolve_envelope_header_for_ranges(
-                    context,
-                    store,
-                    path,
-                    verified_target,
-                    verify_store_header_on_warm_mismatch,
-                    prefetch_chunk_zero,
+        let deadline = Self::effective_decrypt_deadline(caller_deadline);
+        // Declare buffer permits before `resolved` and `fetched_map` so any early exit drops
+        // ciphertext and header buffers before releasing permits.
+        let mut cipher_buf_permit: Option<OwnedSemaphorePermit> = None;
+        let mut resolved = self
+            .resolve_envelope_header_for_ranges(
+                context,
+                store,
+                path,
+                verified_target,
+                verify_store_header_on_warm_mismatch,
+                prefetch_chunk_zero,
+                deadline,
+            )
+            .await?;
+        if verified_target
+            .and_then(|target| target.expected_header_sha256)
+            .is_some()
+        {
+            for range in ranges {
+                if range.end > resolved.info.plaintext_bytes {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "plaintext byte range out of bounds",
+                    )));
+                }
+            }
+        }
+        let ensure_chunk_zero = verified_target.is_some() && !resolved.from_cache;
+        let total_object_bytes = expected_encoded_object_bytes(&resolved.info)
+            .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
+        let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)
+            .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
+
+        let prefetched_len = resolved.prefetched_prefix.len() as u64;
+        let mut fetched_map: BTreeMap<usize, Bytes> = BTreeMap::new();
+        let mut missing_chunks = Vec::new();
+        let mut prev_missing_end: Option<u64> = None;
+        let mut used_prefetch = false;
+        for (&chunk_idx, byte_range) in &planned.unique_chunks {
+            if byte_range.end <= prefetched_len {
+                let slice = resolved
+                    .prefetched_prefix
+                    .slice(byte_range.start as usize..byte_range.end as usize);
+                fetched_map.insert(chunk_idx, slice);
+                used_prefetch = true;
+            } else {
+                if let Some(prev_end) = prev_missing_end
+                    && byte_range.start < prev_end
+                {
+                    return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
+                        "missing chunk byte ranges out of order",
+                    )));
+                }
+                prev_missing_end = Some(byte_range.end);
+                missing_chunks.push((chunk_idx, byte_range.clone()));
+            }
+        }
+        let mut cost_model = self.physical_read_cost_model;
+        cost_model.policy = policy;
+        cost_model.max_coalesced_span_bytes = max_coalesced_span_bytes;
+        let mut planned_read =
+            plan_missing_chunks_physical_read(missing_chunks, total_object_bytes, cost_model)
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+        let prefetched_len = resolved.prefetched_prefix.len();
+        let header_len = resolved.header_bytes.len();
+        let mut header_is_detached = resolved.from_cache || prefetched_len == header_len;
+        let mut run_atomic_fallback = false;
+        if resolved.from_cache {
+            resolved.prefetched_prefix = Bytes::new();
+            let fetch_units = self
+                .range_cipher_buffer_units_for_bytes(planned_read.fetch_bytes())
+                .map_err(ClassifiedRangeError::Other)?;
+            cipher_buf_permit = if fetch_units > 0 {
+                Some(
+                    Self::acquire_bounded_permits_until(
+                        &self.range_cipher_buffer_units,
+                        u32::try_from(fetch_units).unwrap_or(u32::MAX),
+                        self.encryption_cpu_wait,
+                        deadline,
+                        "decryption range buffer",
+                    )
+                    .await
+                    .map_err(ClassifiedRangeError::Other)?,
                 )
-                .await?;
+            } else {
+                None
+            };
+        } else if used_prefetch {
+            resolved.prefetched_prefix = Bytes::new();
+            if planned_read.fetch_bytes() != 0 {
+                let fetch_units = self
+                    .range_cipher_buffer_units_for_bytes(planned_read.fetch_bytes())
+                    .map_err(ClassifiedRangeError::Other)?;
+                let combined_fits = resolved
+                    .prefix_units
+                    .checked_add(fetch_units)
+                    .is_some_and(|total| total <= self.range_cipher_buffer_unit_limit);
+                let immediate_extra = if combined_fits {
+                    self.range_cipher_buffer_units
+                        .clone()
+                        .try_acquire_many_owned(u32::try_from(fetch_units).unwrap_or(u32::MAX))
+                        .ok()
+                } else {
+                    None
+                };
+                if let Some(extra) = immediate_extra {
+                    cipher_buf_permit = Some(extra);
+                } else {
+                    run_atomic_fallback = true;
+                }
+            }
+        } else {
+            let exact_total_units = self
+                .range_cipher_buffer_units_for_bytes(
+                    header_len.saturating_add(planned_read.fetch_bytes()),
+                )
+                .map_err(ClassifiedRangeError::Other)?;
+            let detached_ok = if prefetched_len > header_len {
+                let detach_peak_units = prefetched_len
+                    .saturating_add(header_len)
+                    .div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+                let detach_extra = detach_peak_units.saturating_sub(resolved.prefix_units);
+                let detach_permit = if detach_peak_units <= self.range_cipher_buffer_unit_limit {
+                    if detach_extra == 0 {
+                        Some(None)
+                    } else {
+                        self.range_cipher_buffer_units
+                            .clone()
+                            .try_acquire_many_owned(u32::try_from(detach_extra).unwrap_or(u32::MAX))
+                            .ok()
+                            .map(Some)
+                    }
+                } else {
+                    None
+                };
+                if let Some(detach_extra_permit) = detach_permit {
+                    resolved.header_bytes = Bytes::copy_from_slice(&resolved.header_bytes);
+                    resolved.prefetched_prefix = Bytes::new();
+                    header_is_detached = true;
+                    drop(detach_extra_permit);
+                    let header_units = header_len.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+                    if let Some(split_permit) = resolved
+                        .prefix_permit
+                        .as_mut()
+                        .and_then(|p| p.split(header_units))
+                    {
+                        resolved.prefix_permit = Some(split_permit);
+                        resolved.prefix_units = header_units;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                resolved.prefetched_prefix = Bytes::new();
+                true
+            };
+            if detached_ok {
+                let held_units = resolved.prefix_units;
+                let extra_units = exact_total_units.saturating_sub(held_units);
+                if extra_units == 0 {
+                    if held_units > exact_total_units
+                        && let Some(split) = resolved
+                            .prefix_permit
+                            .as_mut()
+                            .and_then(|p| p.split(exact_total_units))
+                    {
+                        resolved.prefix_permit = Some(split);
+                    }
+                } else if exact_total_units <= self.range_cipher_buffer_unit_limit
+                    && let Ok(extra) = self
+                        .range_cipher_buffer_units
+                        .clone()
+                        .try_acquire_many_owned(u32::try_from(extra_units).unwrap_or(u32::MAX))
+                {
+                    let merged = match resolved.prefix_permit.take() {
+                        Some(mut held) => {
+                            held.merge(extra);
+                            held
+                        }
+                        None => extra,
+                    };
+                    cipher_buf_permit = Some(merged);
+                } else {
+                    run_atomic_fallback = true;
+                }
+            } else {
+                run_atomic_fallback = true;
+            }
+        }
+        if run_atomic_fallback {
+            // Release all retained header/prefix buffers and permits before waiting so concurrent
+            // readers cannot deadlock holding partial permits, then reserve atomically.
+            let expected_header_digest: [u8; 32] = Sha256::digest(&resolved.header_bytes).into();
+            fetched_map.clear();
+            resolved.prefetched_prefix = Bytes::new();
+            resolved.header_bytes = Bytes::new();
+            resolved.prefix_permit = None;
+            resolved.prefix_units = 0;
+            if used_prefetch {
+                planned_read = plan_missing_chunks_physical_read(
+                    planned.unique_chunks.into_iter().collect(),
+                    total_object_bytes,
+                    cost_model,
+                )
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+            }
+            let full_units = self
+                .range_cipher_buffer_units_for_bytes(
+                    header_len.saturating_add(planned_read.fetch_bytes()),
+                )
+                .map_err(ClassifiedRangeError::Other)?;
+            cipher_buf_permit = if full_units > 0 {
+                Some(
+                    Self::acquire_bounded_permits_until(
+                        &self.range_cipher_buffer_units,
+                        u32::try_from(full_units).unwrap_or(u32::MAX),
+                        self.encryption_cpu_wait,
+                        deadline,
+                        "decryption range buffer",
+                    )
+                    .await
+                    .map_err(ClassifiedRangeError::Other)?,
+                )
+            } else {
+                None
+            };
+            resolved.header_bytes = fetch_exact_header_bytes(
+                store,
+                path,
+                header_len,
+                total_object_bytes,
+                expected_header_digest,
+                deadline,
+            )
+            .await?;
+            header_is_detached = true;
+        }
+
+        let info = resolved.info;
+        let wrapped = resolved.wrapped;
+        let pending_cache = resolved.pending_cache;
+        let mut active = ActiveCiphertextBuffers {
+            header_bytes: resolved.header_bytes,
+            fetched_map,
+            _prefix_permit: resolved.prefix_permit.take(),
+            _cipher_buf_permit: cipher_buf_permit,
+        };
+
+        if !matches!(planned_read, PlannedPhysicalRead::Empty) {
+            Self::ensure_decrypt_deadline_remaining(deadline)
+                .map_err(ClassifiedRangeError::Other)?;
+        }
+        tokio::time::timeout_at(
+            deadline,
+            execute_planned_physical_read(
+                store,
+                path,
+                planned_read,
+                &mut active.fetched_map,
+                &self.range_cipher_buffer_units,
+                self.range_cipher_buffer_unit_limit,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
+        })??;
+        let total_cipher_bytes: usize = active.fetched_map.values().map(Bytes::len).sum();
+        let admission = Self::acquire_bounded_permits_until(
+            &self.operations,
+            1,
+            self.encryption_cpu_wait,
+            deadline,
+            "decryption operations",
+        )
+        .await
+        .map_err(ClassifiedRangeError::Other)?;
+
+        Self::ensure_decrypt_deadline_remaining(deadline).map_err(ClassifiedRangeError::Other)?;
+        let (key, pending_dek_cache) = tokio::time::timeout_at(
+            deadline,
+            self.unwrap_data_key_cached(context, info.algorithm, &wrapped),
+        )
+        .await
+        .map_err(|_| {
+            ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
+        })?
+        .map_err(|err| {
+            // When the persisted header SHA-256 already authenticated `wrapped`,
+            // any unwrap failure (including wrong KEK authentication) originates from KMS/KEK,
+            // never from corrupt local ciphertext.
             if verified_target
                 .and_then(|target| target.expected_header_sha256)
                 .is_some()
             {
-                for range in ranges {
-                    if range.end > resolved.info.plaintext_bytes {
-                        return Err(ClassifiedRangeError::Other(corrupt(
-                            "plaintext byte range out of bounds",
-                        )));
-                    }
-                }
+                ClassifiedRangeError::Other(err)
+            } else {
+                ClassifiedRangeError::from_ciphertext_io(err)
             }
-            let ensure_chunk_zero = verified_target.is_some() && !resolved.from_cache;
-            let total_object_bytes = expected_encoded_object_bytes(&resolved.info)
-                .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
-            let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)
-                .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
-
-            let prefetched_len = resolved.prefetched_prefix.len() as u64;
-            let mut fetched_map: BTreeMap<usize, Bytes> = BTreeMap::new();
-            let mut missing_chunks = Vec::new();
-            let mut prev_missing_end: Option<u64> = None;
-            for (chunk_idx, byte_range) in planned.unique_chunks {
-                if byte_range.end <= prefetched_len {
-                    let slice = resolved
-                        .prefetched_prefix
-                        .slice(byte_range.start as usize..byte_range.end as usize);
-                    fetched_map.insert(chunk_idx, slice);
-                } else {
-                    if let Some(prev_end) = prev_missing_end
-                        && byte_range.start < prev_end
-                    {
-                        return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
-                            "missing chunk byte ranges out of order",
-                        )));
-                    }
-                    prev_missing_end = Some(byte_range.end);
-                    missing_chunks.push((chunk_idx, byte_range));
-                }
-            }
-            if !missing_chunks.is_empty() {
-                let mut cost_model = self.physical_read_cost_model;
-                cost_model.policy = policy;
-                cost_model.max_coalesced_span_bytes = max_coalesced_span_bytes;
-                fetch_missing_chunks_with_strategy(
-                    store,
-                    path,
-                    missing_chunks,
-                    total_object_bytes,
-                    cost_model,
-                    &mut fetched_map,
-                )
-                .await
-                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
-            }
-            let total_cipher_bytes: usize = fetched_map.values().map(Bytes::len).sum();
-
-            let (key, pending_dek_cache) = self
-                .unwrap_data_key_cached(context, resolved.info.algorithm, &resolved.wrapped)
-                .await
-                .map_err(|err| {
-                    // When the persisted header SHA-256 already authenticated `resolved.wrapped`,
-                    // any unwrap failure (including wrong KEK authentication) originates from KMS/KEK,
-                    // never from corrupt local ciphertext.
-                    if verified_target
-                        .and_then(|target| target.expected_header_sha256)
-                        .is_some()
-                    {
-                        ClassifiedRangeError::Other(err)
-                    } else {
-                        ClassifiedRangeError::from_ciphertext_io(err)
-                    }
-                })?;
-            let cpu = s3v_query::snapshot::checkpoint_cpu_trace::acquire(
-                self.cpu.clone(),
-                "decrypt",
-                s3v_objstore::cpu_owner_label,
-            )
+        })?;
+        // Acquire decrypt CPU outside the dependency timeout wrapper so local CPU saturation
+        // surfaces as capacity exhaustion (429) rather than a dependency timeout (503).
+        let cpu = self
+            .acquire_decrypt_cpu_until(deadline)
             .await
-            .map_err(|_| {
-                ClassifiedRangeError::Other(Error::Dependency("decryption CPU queue closed".into()))
-            })?;
-            let cpu = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
-                cpu,
-                "decrypt",
-                s3v_objstore::cpu_owner_label,
-            );
-            let ranges_owned = ranges.to_vec();
-            let per_range_chunks = planned.per_range_chunks;
-            let opened = if total_cipher_bytes <= SMALL_PAYLOAD_INLINE_BYTES {
-                let _cpu = cpu;
-                open_multi_ranges_from_chunks(
-                    &resolved.info,
-                    &resolved.header_bytes,
-                    &fetched_map,
+            .map_err(ClassifiedRangeError::Other)?;
+        Self::ensure_decrypt_deadline_remaining(deadline).map_err(ClassifiedRangeError::Other)?;
+        struct RetainedHeaderGuard {
+            // Field drop order guarantees retained header memory drops BEFORE releasing permits.
+            header_bytes: Bytes,
+            _prefix_permit: Option<OwnedSemaphorePermit>,
+            _cipher_buf_permit: Option<OwnedSemaphorePermit>,
+        }
+
+        struct RangeDecryptOutput {
+            opened: std::result::Result<Vec<Bytes>, ClassifiedRangeError>,
+            retained_header: Option<RetainedHeaderGuard>,
+        }
+
+        let ranges_owned = ranges.to_vec();
+        let per_range_chunks = planned.per_range_chunks;
+        let info_for_cache = info.clone();
+        let wrapped_for_cache = wrapped.clone();
+        let retain_header_for_cache = pending_cache.is_some();
+        let RangeDecryptOutput {
+            opened,
+            mut retained_header,
+        } = tokio::time::timeout_at(deadline, async {
+            if total_cipher_bytes <= SMALL_PAYLOAD_INLINE_BYTES {
+                let opened = open_multi_ranges_from_chunks(
+                    &info,
+                    &active.header_bytes,
+                    &active.fetched_map,
                     &ranges_owned,
                     &per_range_chunks,
                     key,
                 )
-                .map_err(ClassifiedRangeError::from_ciphertext_io)?
+                .map_err(ClassifiedRangeError::from_ciphertext_io);
+                let ActiveCiphertextBuffers {
+                    header_bytes,
+                    fetched_map,
+                    _prefix_permit,
+                    _cipher_buf_permit,
+                } = active;
+                drop(fetched_map);
+                drop(cpu);
+                drop(admission);
+                let retained_header = if retain_header_for_cache && opened.is_ok() {
+                    Some(RetainedHeaderGuard {
+                        header_bytes,
+                        _prefix_permit,
+                        _cipher_buf_permit,
+                    })
+                } else {
+                    drop(header_bytes);
+                    drop(_prefix_permit);
+                    drop(_cipher_buf_permit);
+                    None
+                };
+                Ok::<RangeDecryptOutput, ClassifiedRangeError>(RangeDecryptOutput {
+                    opened,
+                    retained_header,
+                })
             } else {
-                let info = resolved.info.clone();
-                let header_bytes = resolved.header_bytes.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _cpu = cpu;
-                    open_multi_ranges_from_chunks(
+                    let opened = open_multi_ranges_from_chunks(
                         &info,
-                        &header_bytes,
-                        &fetched_map,
+                        &active.header_bytes,
+                        &active.fetched_map,
                         &ranges_owned,
                         &per_range_chunks,
                         key,
                     )
+                    .map_err(ClassifiedRangeError::from_ciphertext_io);
+                    let ActiveCiphertextBuffers {
+                        header_bytes,
+                        fetched_map,
+                        _prefix_permit,
+                        _cipher_buf_permit,
+                    } = active;
+                    drop(fetched_map);
+                    drop(cpu);
+                    drop(admission);
+                    let retained_header = if retain_header_for_cache && opened.is_ok() {
+                        Some(RetainedHeaderGuard {
+                            header_bytes,
+                            _prefix_permit,
+                            _cipher_buf_permit,
+                        })
+                    } else {
+                        drop(header_bytes);
+                        drop(_prefix_permit);
+                        drop(_cipher_buf_permit);
+                        None
+                    };
+                    RangeDecryptOutput {
+                        opened,
+                        retained_header,
+                    }
                 })
                 .await
                 .map_err(|_| {
                     ClassifiedRangeError::Other(Error::Dependency(
                         "decryption worker failed".into(),
                     ))
-                })?
-                .map_err(ClassifiedRangeError::from_ciphertext_io)?
-            };
-            if let Some((cache_key, evict_epoch, header_sha256)) = resolved.pending_cache {
-                self.verified_header_cache.insert_if_epoch(
-                    cache_key,
-                    CachedVerifiedEnvelopeHeader {
-                        info: resolved.info,
-                        wrapped: resolved.wrapped.clone(),
-                        header_bytes_len: resolved.header_bytes.len(),
-                        header_bytes: resolved.header_bytes,
-                        header_sha256,
-                    },
-                    evict_epoch,
-                );
+                })
             }
-            self.cache_authenticated_dek(context, &resolved.wrapped, pending_dek_cache);
-            Ok(opened)
         })
         .await
         .map_err(|_| {
             ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
-        })?
+        })??;
+        #[cfg(test)]
+        if let Some((entered, release)) = &self.post_decrypt_before_cache_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(err) => {
+                drop(retained_header);
+                return Err(err);
+            }
+        };
+        if let (Some((cache_key, evict_epoch, header_sha256)), Some(guard)) =
+            (pending_cache, retained_header.take())
+        {
+            let RetainedHeaderGuard {
+                header_bytes,
+                _prefix_permit,
+                _cipher_buf_permit,
+            } = guard;
+            if header_is_detached {
+                self.verified_header_cache.insert_if_epoch(
+                    cache_key,
+                    CachedVerifiedEnvelopeHeader {
+                        info: info_for_cache,
+                        wrapped: wrapped_for_cache.clone(),
+                        header_bytes_len: header_bytes.len(),
+                        header_bytes,
+                        header_sha256,
+                    },
+                    evict_epoch,
+                );
+            } else {
+                let copy_units = header_bytes.len().div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+                let copy_permit = if copy_units == 0 {
+                    Ok(None)
+                } else {
+                    self.range_cipher_buffer_units
+                        .clone()
+                        .try_acquire_many_owned(u32::try_from(copy_units).unwrap_or(u32::MAX))
+                        .map(Some)
+                };
+                if let Ok(copy_permit) = copy_permit {
+                    let detached = Bytes::copy_from_slice(&header_bytes);
+                    drop(header_bytes);
+                    drop(_prefix_permit);
+                    drop(_cipher_buf_permit);
+                    self.verified_header_cache.insert_if_epoch(
+                        cache_key,
+                        CachedVerifiedEnvelopeHeader {
+                            info: info_for_cache,
+                            wrapped: wrapped_for_cache.clone(),
+                            header_bytes_len: detached.len(),
+                            header_bytes: detached,
+                            header_sha256,
+                        },
+                        evict_epoch,
+                    );
+                    drop(copy_permit);
+                } else {
+                    drop(header_bytes);
+                    drop(_prefix_permit);
+                    drop(_cipher_buf_permit);
+                }
+            }
+        }
+        self.cache_authenticated_dek(context, &wrapped_for_cache, pending_dek_cache);
+        Ok(opened)
     }
+}
+
+struct FetchedEnvelopeHeader {
+    // Field drop order guarantees header/prefix buffers drop BEFORE releasing `prefix_permit`.
+    header_bytes: Bytes,
+    prefetched_prefix: Bytes,
+    object_size: u64,
+    prefix_permit: Option<OwnedSemaphorePermit>,
+    prefix_units: usize,
 }
 
 struct ResolvedEnvelopeHeader {
@@ -2542,18 +3381,98 @@ struct ResolvedEnvelopeHeader {
     prefetched_prefix: Bytes,
     from_cache: bool,
     pending_cache: Option<(VerifiedHeaderCacheKey, u64, [u8; 32])>,
+    prefix_permit: Option<OwnedSemaphorePermit>,
+    prefix_units: usize,
 }
 
-async fn fetch_missing_chunks_with_strategy(
-    store: &dyn ::object_store::ObjectStore,
-    path: &::object_store::path::Path,
+struct ActiveCiphertextBuffers {
+    // Field drop order guarantees all ciphertext and header allocations drop BEFORE
+    // releasing `_prefix_permit` and `_cipher_buf_permit` across any pre-worker exit.
+    header_bytes: Bytes,
+    fetched_map: BTreeMap<usize, Bytes>,
+    _prefix_permit: Option<OwnedSemaphorePermit>,
+    _cipher_buf_permit: Option<OwnedSemaphorePermit>,
+}
+
+type CoalescedChunkSpans = Vec<(Range<u64>, Vec<(usize, Range<usize>)>)>;
+
+enum PlannedPhysicalRead {
+    Empty,
+    Ranges {
+        missing_chunks: Vec<(usize, Range<u64>)>,
+        fetch_bytes: usize,
+    },
+    MergedSpans {
+        coalesced: CoalescedChunkSpans,
+        fetch_bytes: usize,
+    },
+    FullObject {
+        missing_chunks: Vec<(usize, Range<u64>)>,
+        first_missing_start: u64,
+        total_object_bytes: u64,
+        expected_tail_len: usize,
+    },
+}
+
+impl PlannedPhysicalRead {
+    fn fetch_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Ranges { fetch_bytes, .. } | Self::MergedSpans { fetch_bytes, .. } => {
+                *fetch_bytes
+            }
+            Self::FullObject {
+                expected_tail_len, ..
+            } => *expected_tail_len,
+        }
+    }
+}
+
+fn worst_case_get_ranges_backing_bytes<'a>(
+    ranges: impl IntoIterator<Item = &'a Range<u64>>,
+) -> Result<usize> {
+    let mut total_bytes = 0usize;
+    let mut active_span: Option<Range<u64>> = None;
+    for range in ranges {
+        let _ = usize::try_from(range.end - range.start)
+            .map_err(|_| corrupt("chunk range length overflow"))?;
+        match active_span.as_mut() {
+            Some(span)
+                if range.start
+                    <= span
+                        .end
+                        .saturating_add(OBJECT_STORE_GET_RANGES_COALESCE_BYTES) =>
+            {
+                span.end = span.end.max(range.end);
+            }
+            Some(span) => {
+                let len = usize::try_from(span.end - span.start)
+                    .map_err(|_| corrupt("coalesced span length overflow"))?;
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .ok_or_else(|| corrupt("coalesced span length overflow"))?;
+                *span = range.clone();
+            }
+            None => active_span = Some(range.clone()),
+        }
+    }
+    if let Some(span) = active_span {
+        let len = usize::try_from(span.end - span.start)
+            .map_err(|_| corrupt("coalesced span length overflow"))?;
+        total_bytes = total_bytes
+            .checked_add(len)
+            .ok_or_else(|| corrupt("coalesced span length overflow"))?;
+    }
+    Ok(total_bytes)
+}
+
+fn plan_missing_chunks_physical_read(
     missing_chunks: Vec<(usize, Range<u64>)>,
     total_object_bytes: u64,
     cost_model: PhysicalReadCostModel,
-    fetched_map: &mut BTreeMap<usize, Bytes>,
-) -> Result<()> {
+) -> Result<PlannedPhysicalRead> {
     if missing_chunks.is_empty() {
-        return Ok(());
+        return Ok(PlannedPhysicalRead::Empty);
     }
     let first_missing_start = missing_chunks
         .first()
@@ -2606,27 +3525,12 @@ async fn fetch_missing_chunks_with_strategy(
 
     match strategy {
         PhysicalReadStrategy::Ranges => {
-            let single_ranges: Vec<Range<u64>> = missing_chunks
-                .iter()
-                .map(|(_, range)| range.clone())
-                .collect();
-            let fetched = store
-                .get_ranges(path, &single_ranges)
-                .await
-                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
-            if fetched.len() != missing_chunks.len() {
-                return Err(corrupt("object store range count mismatch"));
-            }
-            for ((chunk_idx, expected_range), chunk_bytes) in
-                missing_chunks.into_iter().zip(fetched)
-            {
-                let expected_len = usize::try_from(expected_range.end - expected_range.start)
-                    .map_err(|_| corrupt("chunk range length overflow"))?;
-                if chunk_bytes.len() != expected_len {
-                    return Err(corrupt("object store range length mismatch"));
-                }
-                fetched_map.insert(chunk_idx, chunk_bytes);
-            }
+            let fetch_bytes =
+                worst_case_get_ranges_backing_bytes(missing_chunks.iter().map(|(_, range)| range))?;
+            Ok(PlannedPhysicalRead::Ranges {
+                missing_chunks,
+                fetch_bytes,
+            })
         }
         PhysicalReadStrategy::MergedSpans => {
             let coalesced = match precomputed_coalesced {
@@ -2637,65 +3541,303 @@ async fn fetch_missing_chunks_with_strategy(
                     DEFAULT_MAX_COALESCE_GAP_BYTES,
                 )?,
             };
-            let span_ranges: Vec<Range<u64>> =
-                coalesced.iter().map(|(span, _)| span.clone()).collect();
-            let fetched = store
-                .get_ranges(path, &span_ranges)
-                .await
-                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
-            if fetched.len() != coalesced.len() {
-                return Err(corrupt("object store range count mismatch"));
-            }
-            for ((span, local_chunks), span_bytes) in coalesced.into_iter().zip(fetched) {
-                let expected_len = usize::try_from(span.end - span.start)
-                    .map_err(|_| corrupt("coalesced span length overflow"))?;
-                if span_bytes.len() != expected_len {
-                    return Err(corrupt("object store range length mismatch"));
-                }
-                for (chunk_idx, local_range) in local_chunks {
-                    if local_range.end > span_bytes.len() {
-                        return Err(corrupt("coalesced chunk range out of bounds"));
-                    }
-                    fetched_map.insert(chunk_idx, span_bytes.slice(local_range));
-                }
-            }
+            let fetch_bytes =
+                worst_case_get_ranges_backing_bytes(coalesced.iter().map(|(span, _)| span))?;
+            Ok(PlannedPhysicalRead::MergedSpans {
+                coalesced,
+                fetch_bytes,
+            })
         }
         PhysicalReadStrategy::FullObject => {
-            let tail_span = first_missing_start..total_object_bytes;
-            let expected_tail_len = usize::try_from(tail_span.end - tail_span.start)
+            let expected_tail_len = usize::try_from(total_object_bytes - first_missing_start)
                 .map_err(|_| corrupt("full object tail span length overflow"))?;
             if expected_tail_len == 0 {
                 return Err(corrupt("empty full object tail span"));
             }
+            Ok(PlannedPhysicalRead::FullObject {
+                missing_chunks,
+                first_missing_start,
+                total_object_bytes,
+                expected_tail_len,
+            })
+        }
+    }
+}
+
+enum NormalizedSource {
+    Bytes(Bytes),
+    Vec(Vec<u8>),
+}
+
+impl AsRef<[u8]> for NormalizedSource {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes.as_ref(),
+            Self::Vec(vec) => vec.as_slice(),
+        }
+    }
+}
+
+enum BoundedSlice {
+    Tight(Bytes),
+    NeedsCopy(NormalizedSource),
+}
+
+fn classify_bounded_slice(bytes: Bytes, expected_len: usize) -> Result<BoundedSlice> {
+    if bytes.len() != expected_len {
+        return Err(corrupt("object store range length mismatch"));
+    }
+    if expected_len == 0 {
+        return Ok(BoundedSlice::Tight(Bytes::new()));
+    }
+    if !bytes.is_unique() {
+        return Ok(BoundedSlice::NeedsCopy(NormalizedSource::Bytes(bytes)));
+    }
+    // `bytes.is_unique()` guarantees `Vec::from(bytes)` reclaims the existing
+    // allocation without allocating and exposes its full original capacity,
+    // including any consumed prefix omitted by `BytesMut::capacity()`.
+    let vec = Vec::from(bytes);
+    if vec.capacity() <= expected_len {
+        Ok(BoundedSlice::Tight(Bytes::from(vec)))
+    } else {
+        Ok(BoundedSlice::NeedsCopy(NormalizedSource::Vec(vec)))
+    }
+}
+
+fn try_acquire_normalization_units(
+    units_sem: &Arc<Semaphore>,
+    unit_limit: usize,
+    copy_bytes: usize,
+) -> std::result::Result<Option<OwnedSemaphorePermit>, ClassifiedRangeError> {
+    if copy_bytes == 0 {
+        return Ok(None);
+    }
+    let copy_units = copy_bytes.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+    if copy_units > unit_limit {
+        return Err(ClassifiedRangeError::Other(Error::Capacity(
+            "decryption range buffer".into(),
+        )));
+    }
+    let units_u32 = u32::try_from(copy_units).unwrap_or(u32::MAX);
+    units_sem
+        .clone()
+        .try_acquire_many_owned(units_u32)
+        .map(Some)
+        .map_err(|_| ClassifiedRangeError::Other(Error::Capacity("decryption range buffer".into())))
+}
+
+// Note: local disk ciphertext backends enforce an independent cancellation-safe buffer
+// budget inside their blocking workers so detached reads remain bounded after future drops.
+async fn execute_planned_physical_read(
+    store: &dyn ::object_store::ObjectStore,
+    path: &::object_store::path::Path,
+    planned: PlannedPhysicalRead,
+    fetched_map: &mut BTreeMap<usize, Bytes>,
+    range_cipher_buffer_units: &Arc<Semaphore>,
+    range_cipher_buffer_unit_limit: usize,
+) -> std::result::Result<(), ClassifiedRangeError> {
+    match planned {
+        PlannedPhysicalRead::Empty => Ok(()),
+        PlannedPhysicalRead::Ranges { missing_chunks, .. } => {
+            let single_ranges: Vec<Range<u64>> = missing_chunks
+                .iter()
+                .map(|(_, range)| range.clone())
+                .collect();
+            let fetched = store.get_ranges(path, &single_ranges).await.map_err(|e| {
+                ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+                    "envelope chunk range read",
+                    e,
+                ))
+            })?;
+            if fetched.len() != missing_chunks.len() {
+                return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                    "object store range count mismatch",
+                )));
+            }
+            let mut classified = Vec::with_capacity(missing_chunks.len());
+            let mut copy_bytes = 0usize;
+            for ((chunk_idx, expected_range), chunk_bytes) in
+                missing_chunks.into_iter().zip(fetched)
+            {
+                let expected_len = usize::try_from(expected_range.end - expected_range.start)
+                    .map_err(|_| {
+                        ClassifiedRangeError::from_ciphertext_io(corrupt(
+                            "chunk range length overflow",
+                        ))
+                    })?;
+                let bounded = classify_bounded_slice(chunk_bytes, expected_len)
+                    .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+                if matches!(bounded, BoundedSlice::NeedsCopy(_)) {
+                    copy_bytes = copy_bytes.saturating_add(expected_len);
+                }
+                classified.push((chunk_idx, bounded));
+            }
+            let norm_permit = try_acquire_normalization_units(
+                range_cipher_buffer_units,
+                range_cipher_buffer_unit_limit,
+                copy_bytes,
+            )?;
+            let mut copied = Vec::with_capacity(classified.len());
+            for (chunk_idx, slice) in classified {
+                let tight = match slice {
+                    BoundedSlice::Tight(b) => b,
+                    BoundedSlice::NeedsCopy(b) => Bytes::copy_from_slice(b.as_ref()),
+                };
+                copied.push((chunk_idx, tight));
+            }
+            drop(norm_permit);
+            for (chunk_idx, tight) in copied {
+                fetched_map.insert(chunk_idx, tight);
+            }
+            Ok(())
+        }
+        PlannedPhysicalRead::MergedSpans { coalesced, .. } => {
+            let span_ranges: Vec<Range<u64>> =
+                coalesced.iter().map(|(span, _)| span.clone()).collect();
+            let fetched = store.get_ranges(path, &span_ranges).await.map_err(|e| {
+                ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+                    "envelope chunk range read",
+                    e,
+                ))
+            })?;
+            if fetched.len() != coalesced.len() {
+                return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                    "object store range count mismatch",
+                )));
+            }
+            let mut classified = Vec::with_capacity(coalesced.len());
+            let mut copy_bytes = 0usize;
+            for ((span, local_chunks), span_bytes) in coalesced.into_iter().zip(fetched) {
+                let expected_len = usize::try_from(span.end - span.start).map_err(|_| {
+                    ClassifiedRangeError::from_ciphertext_io(corrupt(
+                        "coalesced span length overflow",
+                    ))
+                })?;
+                let bounded = classify_bounded_slice(span_bytes, expected_len)
+                    .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+                for (_, local_range) in &local_chunks {
+                    if local_range.end > expected_len {
+                        return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                            "coalesced chunk range out of bounds",
+                        )));
+                    }
+                    if matches!(bounded, BoundedSlice::NeedsCopy(_)) {
+                        copy_bytes = copy_bytes.saturating_add(local_range.len());
+                    }
+                }
+                classified.push((local_chunks, bounded));
+            }
+            let norm_permit = try_acquire_normalization_units(
+                range_cipher_buffer_units,
+                range_cipher_buffer_unit_limit,
+                copy_bytes,
+            )?;
+            let mut copied = Vec::new();
+            for (local_chunks, span_slice) in classified {
+                match span_slice {
+                    BoundedSlice::Tight(span_bytes) => {
+                        for (chunk_idx, local_range) in local_chunks {
+                            copied.push((chunk_idx, span_bytes.slice(local_range)));
+                        }
+                    }
+                    BoundedSlice::NeedsCopy(span_bytes) => {
+                        for (chunk_idx, local_range) in local_chunks {
+                            copied.push((
+                                chunk_idx,
+                                Bytes::copy_from_slice(&span_bytes.as_ref()[local_range]),
+                            ));
+                        }
+                    }
+                }
+            }
+            drop(norm_permit);
+            for (chunk_idx, chunk_bytes) in copied {
+                fetched_map.insert(chunk_idx, chunk_bytes);
+            }
+            Ok(())
+        }
+        PlannedPhysicalRead::FullObject {
+            missing_chunks,
+            first_missing_start,
+            total_object_bytes,
+            expected_tail_len,
+        } => {
+            let tail_span = first_missing_start..total_object_bytes;
             let mut fetched = store
                 .get_ranges(path, std::slice::from_ref(&tail_span))
                 .await
-                .map_err(|e| map_object_store_error("envelope chunk range read", e))?;
+                .map_err(|e| {
+                    ClassifiedRangeError::from_ciphertext_io(map_object_store_error(
+                        "envelope chunk range read",
+                        e,
+                    ))
+                })?;
             if fetched.len() != 1 {
-                return Err(corrupt("object store range count mismatch"));
+                return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                    "object store range count mismatch",
+                )));
             }
-            let tail_bytes = fetched
-                .pop()
-                .ok_or_else(|| corrupt("object store range count mismatch"))?;
-            if tail_bytes.len() != expected_tail_len {
-                return Err(corrupt("object store range length mismatch"));
-            }
+            let tail_bytes = fetched.pop().ok_or_else(|| {
+                ClassifiedRangeError::from_ciphertext_io(corrupt(
+                    "object store range count mismatch",
+                ))
+            })?;
+            let bounded = classify_bounded_slice(tail_bytes, expected_tail_len)
+                .map_err(ClassifiedRangeError::from_ciphertext_io)?;
+            let mut local_slices = Vec::with_capacity(missing_chunks.len());
+            let mut copy_bytes = 0usize;
             for (chunk_idx, byte_range) in missing_chunks {
                 if byte_range.start < first_missing_start || byte_range.end > total_object_bytes {
-                    return Err(corrupt("full object chunk range out of bounds"));
+                    return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                        "full object chunk range out of bounds",
+                    )));
                 }
-                let local_start = usize::try_from(byte_range.start - first_missing_start)
-                    .map_err(|_| corrupt("full object chunk offset overflow"))?;
-                let local_end = usize::try_from(byte_range.end - first_missing_start)
-                    .map_err(|_| corrupt("full object chunk offset overflow"))?;
-                if local_start >= local_end || local_end > tail_bytes.len() {
-                    return Err(corrupt("full object chunk range out of bounds"));
+                let local_start =
+                    usize::try_from(byte_range.start - first_missing_start).map_err(|_| {
+                        ClassifiedRangeError::from_ciphertext_io(corrupt(
+                            "full object chunk offset overflow",
+                        ))
+                    })?;
+                let local_end =
+                    usize::try_from(byte_range.end - first_missing_start).map_err(|_| {
+                        ClassifiedRangeError::from_ciphertext_io(corrupt(
+                            "full object chunk offset overflow",
+                        ))
+                    })?;
+                if local_start >= local_end || local_end > expected_tail_len {
+                    return Err(ClassifiedRangeError::from_ciphertext_io(corrupt(
+                        "full object chunk range out of bounds",
+                    )));
                 }
-                fetched_map.insert(chunk_idx, tail_bytes.slice(local_start..local_end));
+                if matches!(bounded, BoundedSlice::NeedsCopy(_)) {
+                    copy_bytes = copy_bytes.saturating_add(local_end - local_start);
+                }
+                local_slices.push((chunk_idx, local_start..local_end));
             }
+            let norm_permit = try_acquire_normalization_units(
+                range_cipher_buffer_units,
+                range_cipher_buffer_unit_limit,
+                copy_bytes,
+            )?;
+            let copied: Vec<(usize, Bytes)> = match bounded {
+                BoundedSlice::Tight(tail) => local_slices
+                    .into_iter()
+                    .map(|(chunk_idx, range)| (chunk_idx, tail.slice(range)))
+                    .collect(),
+                BoundedSlice::NeedsCopy(tail) => local_slices
+                    .into_iter()
+                    .map(|(chunk_idx, range)| {
+                        (chunk_idx, Bytes::copy_from_slice(&tail.as_ref()[range]))
+                    })
+                    .collect(),
+            };
+            drop(norm_permit);
+            for (chunk_idx, chunk_bytes) in copied {
+                fetched_map.insert(chunk_idx, chunk_bytes);
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 fn validate_plaintext_ranges(context: &KeyContext, ranges: &[Range<u64>]) -> Result<()> {
@@ -7883,5 +9025,3217 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unwrapped_post.as_bytes(), post_dk.plaintext.as_bytes());
+    }
+
+    struct GatedRangeStore {
+        inner: ::object_store::memory::InMemory,
+        range_started: Arc<tokio::sync::Notify>,
+        release_range: Arc<tokio::sync::Notify>,
+        gate_next_range: std::sync::atomic::AtomicBool,
+        get_opts_started: Arc<tokio::sync::Notify>,
+        release_get_opts: Arc<tokio::sync::Notify>,
+        gate_next_get_opts: std::sync::atomic::AtomicBool,
+        range_delay: Duration,
+        get_ranges_calls: std::sync::atomic::AtomicUsize,
+        get_opts_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GatedRangeStore {
+        fn new() -> Self {
+            Self {
+                inner: ::object_store::memory::InMemory::new(),
+                range_started: Arc::new(tokio::sync::Notify::new()),
+                release_range: Arc::new(tokio::sync::Notify::new()),
+                gate_next_range: std::sync::atomic::AtomicBool::new(false),
+                get_opts_started: Arc::new(tokio::sync::Notify::new()),
+                release_get_opts: Arc::new(tokio::sync::Notify::new()),
+                gate_next_get_opts: std::sync::atomic::AtomicBool::new(false),
+                range_delay: Duration::ZERO,
+                get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_opts_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn with_range_delay(mut self, delay: Duration) -> Self {
+            self.range_delay = delay;
+            self
+        }
+    }
+
+    impl std::fmt::Display for GatedRangeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GatedRangeStore")
+        }
+    }
+
+    impl std::fmt::Debug for GatedRangeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("GatedRangeStore").finish()
+        }
+    }
+
+    #[async_trait]
+    impl ::object_store::ObjectStore for GatedRangeStore {
+        async fn put_opts(
+            &self,
+            location: &::object_store::path::Path,
+            payload: ::object_store::PutPayload,
+            opts: ::object_store::PutOptions,
+        ) -> ::object_store::Result<::object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &::object_store::path::Path,
+            opts: ::object_store::PutMultipartOptions,
+        ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &::object_store::path::Path,
+            options: ::object_store::GetOptions,
+        ) -> ::object_store::Result<::object_store::GetResult> {
+            self.get_opts_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .gate_next_get_opts
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.get_opts_started.notify_one();
+                self.release_get_opts.notified().await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &::object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> ::object_store::Result<Vec<Bytes>> {
+            self.get_ranges_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.range_delay.is_zero() {
+                tokio::time::sleep(self.range_delay).await;
+            }
+            if self
+                .gate_next_range
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.range_started.notify_one();
+                self.release_range.notified().await;
+            }
+            let slices = self.inner.get_ranges(location, ranges).await?;
+            Ok(slices
+                .into_iter()
+                .map(|b| Bytes::from(b.to_vec()))
+                .collect())
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> ::object_store::Result<::object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &::object_store::path::Path,
+            to: &::object_store::path::Path,
+            options: ::object_store::CopyOptions,
+        ) -> ::object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_does_not_hold_operation_permit_during_store_io() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([53; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys).with_operation_limit(1));
+        let scoped = scoped_context("tenant", "index", "22222222-2222-4222-8222-222222222222");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 512, 9191);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let small_encoded = codec
+            .encrypt(&key_ctx, b"concurrent decrypt")
+            .await
+            .unwrap();
+
+        let store = Arc::new(GatedRangeStore::new());
+        let range_started = Arc::clone(&store.range_started);
+        let release_range = Arc::clone(&store.release_range);
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+        // Prime header resolution on first read so the next call enters chunk I/O directly.
+        let warm = codec
+            .open_plaintext_ranges(
+                &key_ctx,
+                store.as_ref(),
+                &path,
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm[0].as_ref(), &payload[0..64]);
+
+        store
+            .gate_next_range
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let read_codec = Arc::clone(&codec);
+        let read_store = Arc::clone(&store);
+        let read_path = path.clone();
+        let read_ctx = key_ctx.clone();
+        let target_range = (CHUNK_BYTES as u64 + 17)..(CHUNK_BYTES as u64 + 145);
+        let handle = tokio::spawn(async move {
+            read_codec
+                .open_plaintext_ranges(
+                    &read_ctx,
+                    read_store.as_ref(),
+                    &read_path,
+                    std::slice::from_ref(&target_range),
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), range_started.notified())
+            .await
+            .expect("store range read started within 5s");
+        // Operation permit remains available while the store range read is in flight.
+        assert_eq!(codec.operations.available_permits(), 1);
+        let concurrent = codec.decrypt(&key_ctx, &small_encoded).await.unwrap();
+        assert_eq!(concurrent.as_ref(), b"concurrent decrypt");
+
+        release_range.notify_one();
+        let slices = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("range read finished within 5s")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            slices[0].as_ref(),
+            &payload[(CHUNK_BYTES + 17)..(CHUNK_BYTES + 145)]
+        );
+        assert_eq!(codec.operations.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decrypt_waits_for_operation_permit_when_wait_configured_and_rejects_on_timeout() {
+        let (base_codec, context, _) = bounded_encryption_fixture();
+        let codec = base_codec
+            .with_operation_limit(1)
+            .with_encryption_cpu_wait(Duration::from_millis(20));
+        let encoded = codec.encrypt(&context, b"queued payload").await.unwrap();
+
+        let occupied = codec.operations.clone().try_acquire_owned().unwrap();
+        let mut waiting = Box::pin(codec.decrypt(&context, &encoded));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(occupied);
+        assert_eq!(waiting.await.unwrap().as_ref(), b"queued payload");
+
+        let occupied = codec.operations.clone().try_acquire_owned().unwrap();
+        let err = codec.decrypt(&context, &encoded).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption operations"),
+            "expected operation capacity timeout, got {err:?}"
+        );
+        drop(occupied);
+        assert_eq!(codec.operations.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_plaintext_ranges_preserves_capacity_error_when_admission_hits_remaining_deadline()
+    {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([61; 32])).unwrap(),
+        );
+        let codec = Arc::new(
+            EnvelopeCodec::new(keys)
+                .with_operation_limit(1)
+                .with_encryption_cpu_wait(Duration::from_secs(5)),
+        );
+        let scoped = scoped_context("tenant", "index", "33333333-3333-4333-8333-333333333333");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 512, 7171);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let store = Arc::new(GatedRangeStore::new().with_range_delay(Duration::from_secs(7)));
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+
+        let _occupied = codec.operations.clone().try_acquire_owned().unwrap();
+        let target_range = (CHUNK_BYTES as u64 + 17)..(CHUNK_BYTES as u64 + 145);
+        let started = tokio::time::Instant::now();
+        let err = codec
+            .open_plaintext_ranges(
+                &key_ctx,
+                store.as_ref(),
+                &path,
+                std::slice::from_ref(&target_range),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption operations"),
+            "7s store I/O + 5s wait truncated by 10s deadline must return Capacity, got {err:?}"
+        );
+        assert_eq!(started.elapsed(), DECRYPT_DEADLINE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decrypt_caps_operation_wait_to_deadline_and_preserves_capacity_error() {
+        let (base_codec, context, _) = bounded_encryption_fixture();
+        let codec = base_codec
+            .with_operation_limit(1)
+            .with_encryption_cpu_wait(Duration::from_secs(30));
+        let encoded = codec.encrypt(&context, b"long wait payload").await.unwrap();
+
+        let _occupied = codec.operations.clone().try_acquire_owned().unwrap();
+        let started = tokio::time::Instant::now();
+        let err = codec.decrypt(&context, &encoded).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption operations"),
+            "30s wait capped to 10s decrypt deadline must return Capacity, got {err:?}"
+        );
+        assert_eq!(started.elapsed(), DECRYPT_DEADLINE);
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_bounds_in_flight_ciphertext_buffer_memory() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([67; 32])).unwrap(),
+        );
+        let codec = Arc::new(
+            EnvelopeCodec::new(keys)
+                .with_operation_limit(8)
+                .with_max_in_flight_range_cipher_bytes(CHUNK_BYTES + 8 * 1024),
+        );
+        let scoped = scoped_context("tenant", "index", "44444444-4444-4444-8444-444444444444");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 512, 8181);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let store = Arc::new(GatedRangeStore::new());
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+
+        store
+            .gate_next_range
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let r1 = (CHUNK_BYTES as u64 + 17)..(CHUNK_BYTES as u64 + 145);
+        let handle = tokio::spawn({
+            let codec = Arc::clone(&codec);
+            let store = Arc::clone(&store);
+            let path = path.clone();
+            let key_ctx = key_ctx.clone();
+            let r1 = r1.clone();
+            async move {
+                codec
+                    .open_plaintext_ranges(
+                        &key_ctx,
+                        store.as_ref(),
+                        &path,
+                        std::slice::from_ref(&r1),
+                    )
+                    .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), store.range_started.notified())
+            .await
+            .expect("first range read started within 5s");
+        let calls_before_rejected = store
+            .get_ranges_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let err = codec
+            .open_plaintext_ranges(&key_ctx, store.as_ref(), &path, std::slice::from_ref(&r1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+            "concurrent range read exceeding buffer bound must fail with Capacity, got {err:?}"
+        );
+        assert_eq!(
+            store
+                .get_ranges_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls_before_rejected,
+            "rejected range read must not issue store get_ranges I/O"
+        );
+
+        store.release_range.notify_one();
+        let got1 = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("first range read finished within 5s")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got1[0].as_ref(),
+            &payload[(CHUNK_BYTES + 17)..(CHUNK_BYTES + 145)]
+        );
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+
+        let got2 = codec
+            .open_plaintext_ranges(&key_ctx, store.as_ref(), &path, std::slice::from_ref(&r1))
+            .await
+            .unwrap();
+        assert_eq!(got2[0], got1[0]);
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn header_prefix_read_copies_right_sized_header_and_bounds_prefix_buffer_before_io() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([71; 32])).unwrap(),
+        );
+        let codec = Arc::new(
+            EnvelopeCodec::new(keys)
+                .with_max_in_flight_range_cipher_bytes(HEADER_PLUS_CHUNK0_PREFETCH_BYTES as usize),
+        );
+        let scoped = scoped_context("tenant", "index", "55555555-5555-4555-8555-555555555555");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 512, 9292);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let header_sha256: [u8; 32] = Sha256::digest(&encoded[..info.header_bytes as usize]).into();
+        let target = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(header_sha256),
+        };
+        let target_other = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(header_sha256),
+        };
+
+        let store = Arc::new(GatedRangeStore::new());
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+        let scoped_other =
+            scoped_context("tenant", "index", "66666666-6666-4666-8666-666666666666");
+        let key_ctx_other = KeyContext {
+            index: scoped_other.index.clone(),
+            object_key: scoped_other.object_key.clone(),
+        };
+        let encoded_other = codec.encrypt(&key_ctx_other, &payload).await.unwrap();
+        let info_other = inspect_envelope(&encoded_other).unwrap();
+        let header_sha256_other: [u8; 32] =
+            Sha256::digest(&encoded_other[..info_other.header_bytes as usize]).into();
+        let path_other = ::object_store::path::Path::from(scoped_other.object_key.as_str());
+        store.put(&path_other, encoded_other.into()).await.unwrap();
+        let target_other_valid = VerifiedRangeTarget {
+            expected_bytes: target_other.expected_bytes,
+            expected_header_sha256: Some(header_sha256_other),
+        };
+
+        // 1. Direct fetch_envelope_header_bytes_bounded slices within the 72 KiB prefix buffer,
+        // avoiding a duplicate copy until detached or cached.
+        let fetched_direct = codec
+            .fetch_envelope_header_bytes_bounded(
+                store.as_ref(),
+                &path,
+                Some(target.expected_bytes),
+                HEADER_PLUS_CHUNK0_PREFETCH_BYTES,
+                tokio::time::Instant::now() + DECRYPT_DEADLINE,
+            )
+            .await
+            .map_err(ClassifiedRangeError::into_error)
+            .unwrap();
+        let prefix_start = fetched_direct.prefetched_prefix.as_ptr() as usize;
+        let prefix_end = prefix_start + fetched_direct.prefetched_prefix.len();
+        let header_ptr = fetched_direct.header_bytes.as_ptr() as usize;
+        assert!(
+            (prefix_start..prefix_end).contains(&header_ptr),
+            "header_bytes should alias the admitted prefix buffer before caching"
+        );
+        assert_eq!(
+            fetched_direct.header_bytes.len(),
+            info.header_bytes as usize
+        );
+        drop(fetched_direct);
+
+        // 2. Cold verified header probe reserves prefix buffer units BEFORE get_opts I/O.
+        store
+            .gate_next_get_opts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let handle = tokio::spawn({
+            let codec = Arc::clone(&codec);
+            let store = Arc::clone(&store);
+            let path = path.clone();
+            let scoped = scoped.clone();
+            async move {
+                codec
+                    .open_plaintext_ranges_verified(
+                        &scoped,
+                        store.as_ref(),
+                        &path,
+                        &target,
+                        std::slice::from_ref(&(0..64)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), store.get_opts_started.notified())
+            .await
+            .expect("first get_opts started within 5s");
+
+        let get_opts_before = store
+            .get_opts_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let err = codec
+            .open_plaintext_ranges_verified(
+                &scoped_other,
+                store.as_ref(),
+                &path_other,
+                &target_other_valid,
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+            "second concurrent cold prefix read exceeding buffer bound must return Capacity, got {err:?}"
+        );
+        assert_eq!(
+            store
+                .get_opts_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            get_opts_before,
+            "rejected prefix read must not issue store get_opts I/O"
+        );
+
+        store.release_get_opts.notify_one();
+        let got1 = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("first verified read completed within 5s")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got1[0].as_ref(), &payload[0..64]);
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+
+        let got_other = codec
+            .open_plaintext_ranges_verified(
+                &scoped_other,
+                store.as_ref(),
+                &path_other,
+                &target_other_valid,
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got_other[0].as_ref(), &payload[0..64]);
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn open_plaintext_ranges_accounts_for_default_get_ranges_coalescing_and_rejects_oversized_buffer()
+     {
+        use ::object_store::ObjectStoreExt as _;
+
+        // Does NOT override `get_ranges()`, inheriting `object_store` 0.14.2's default 1 MiB coalescing.
+        #[derive(Debug)]
+        struct DefaultGetRangesStore {
+            inner: ::object_store::memory::InMemory,
+            get_opts_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl std::fmt::Display for DefaultGetRangesStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("DefaultGetRangesStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for DefaultGetRangesStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: ::object_store::PutPayload,
+                opts: ::object_store::PutOptions,
+            ) -> ::object_store::Result<::object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: ::object_store::PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: ::object_store::GetOptions,
+            ) -> ::object_store::Result<::object_store::GetResult> {
+                self.get_opts_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([73; 32])).unwrap(),
+        );
+        // Budget 256 KiB exceeds individual chunk sum (~128 KiB), but default get_ranges() coalesces
+        // the ~1 MiB span between chunks 0 and 15 into one allocation (~1 MiB).
+        let small_budget_codec = Arc::new(
+            EnvelopeCodec::new(Arc::clone(&keys) as Arc<dyn KeyManager>)
+                .with_max_in_flight_range_cipher_bytes(256 * 1024),
+        );
+        let scoped = scoped_context("tenant", "index", "77777777-7777-4777-8777-777777777777");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 16, 1313);
+        let encoded = small_budget_codec
+            .encrypt(&key_ctx, &payload)
+            .await
+            .unwrap();
+        let store = Arc::new(DefaultGetRangesStore {
+            inner: ::object_store::memory::InMemory::new(),
+            get_opts_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+        store
+            .get_opts_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let sparse_ranges = [
+            0..64,
+            (CHUNK_BYTES as u64 * 15)..(CHUNK_BYTES as u64 * 15 + 64),
+        ];
+        let err = small_budget_codec
+            .open_plaintext_ranges(&key_ctx, store.as_ref(), &path, &sparse_ranges)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+            "sparse default get_ranges spanning ~1 MiB must fail under 256 KiB budget, got {err:?}"
+        );
+        // Only the 1 header probe get_opts ran; no chunk get_opts calls were dispatched by default get_ranges().
+        assert_eq!(
+            store
+                .get_opts_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let roomy_codec = Arc::new(
+            EnvelopeCodec::new(keys).with_max_in_flight_range_cipher_bytes(2 * 1024 * 1024),
+        );
+        let got = roomy_codec
+            .open_plaintext_ranges(&key_ctx, store.as_ref(), &path, &sparse_ranges)
+            .await
+            .unwrap();
+        assert_eq!(got[0].as_ref(), &payload[0..64]);
+        assert_eq!(
+            got[1].as_ref(),
+            &payload[(CHUNK_BYTES * 15)..(CHUNK_BYTES * 15 + 64)]
+        );
+        assert_eq!(
+            roomy_codec.range_cipher_buffer_units.available_permits(),
+            roomy_codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn two_synchronized_cold_verified_reads_complete_under_constrained_buffer_budget() {
+        use ::object_store::ObjectStoreExt as _;
+
+        #[derive(Debug)]
+        struct SyncPrefixStore {
+            inner: ::object_store::memory::InMemory,
+            barrier: Arc<tokio::sync::Barrier>,
+            synced: std::sync::atomic::AtomicUsize,
+        }
+
+        impl std::fmt::Display for SyncPrefixStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("SyncPrefixStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for SyncPrefixStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: ::object_store::PutPayload,
+                opts: ::object_store::PutOptions,
+            ) -> ::object_store::Result<::object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: ::object_store::PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: ::object_store::GetOptions,
+            ) -> ::object_store::Result<::object_store::GetResult> {
+                let res = self.inner.get_opts(location, options).await?;
+                if self
+                    .synced
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    < 2
+                {
+                    self.barrier.wait().await;
+                }
+                Ok(res)
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &::object_store::path::Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                self.inner.get_ranges(location, ranges).await.map(|slices| {
+                    slices
+                        .into_iter()
+                        .map(|b| Bytes::from(b.to_vec()))
+                        .collect()
+                })
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([79; 32])).unwrap(),
+        );
+        // 192 KiB budget (48 units): both 72 KiB prefixes (36 units) fit simultaneously, leaving
+        // only 12 units (48 KiB) < 17 units (chunk 1), forcing both reads to release prefixes and
+        // re-reserve their ~132 KiB full read (33 units <= 48 units) sequentially without timing out.
+        let codec = Arc::new(
+            EnvelopeCodec::new(keys)
+                .with_encryption_cpu_wait(Duration::from_secs(5))
+                .with_max_in_flight_range_cipher_bytes(192 * 1024),
+        );
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 512, 5151);
+
+        let s1 = scoped_context("tenant", "index", "88888888-8888-4888-8888-888888888888");
+        let s2 = scoped_context("tenant", "index", "99999999-9999-4999-8999-999999999999");
+        let k1 = KeyContext {
+            index: s1.index.clone(),
+            object_key: s1.object_key.clone(),
+        };
+        let k2 = KeyContext {
+            index: s2.index.clone(),
+            object_key: s2.object_key.clone(),
+        };
+        let e1 = codec.encrypt(&k1, &payload).await.unwrap();
+        let e2 = codec.encrypt(&k2, &payload).await.unwrap();
+        let i1 = inspect_envelope(&e1).unwrap();
+        let i2 = inspect_envelope(&e2).unwrap();
+        let t1 = VerifiedRangeTarget {
+            expected_bytes: e1.len() as u64,
+            expected_header_sha256: Some(Sha256::digest(&e1[..i1.header_bytes as usize]).into()),
+        };
+        let t2 = VerifiedRangeTarget {
+            expected_bytes: e2.len() as u64,
+            expected_header_sha256: Some(Sha256::digest(&e2[..i2.header_bytes as usize]).into()),
+        };
+
+        let store = Arc::new(SyncPrefixStore {
+            inner: ::object_store::memory::InMemory::new(),
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            synced: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let p1 = ::object_store::path::Path::from(s1.object_key.as_str());
+        let p2 = ::object_store::path::Path::from(s2.object_key.as_str());
+        store.put(&p1, e1.into()).await.unwrap();
+        store.put(&p2, e2.into()).await.unwrap();
+
+        let range = (CHUNK_BYTES + 17)..(CHUNK_BYTES + 145);
+        let (res1, res2) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                codec.open_plaintext_ranges_verified(
+                    &s1,
+                    store.as_ref(),
+                    &p1,
+                    &t1,
+                    std::slice::from_ref(&range),
+                ),
+                codec.open_plaintext_ranges_verified(
+                    &s2,
+                    store.as_ref(),
+                    &p2,
+                    &t2,
+                    std::slice::from_ref(&range),
+                ),
+            )
+        })
+        .await
+        .expect("synchronized cold verified reads must finish without stalling for timeout");
+        assert_eq!(
+            res1.unwrap()[0].as_ref(),
+            &payload[(CHUNK_BYTES + 17)..(CHUNK_BYTES + 145)]
+        );
+        assert_eq!(
+            res2.unwrap()[0].as_ref(),
+            &payload[(CHUNK_BYTES + 17)..(CHUNK_BYTES + 145)]
+        );
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decrypt_and_range_decrypt_preserve_cpu_capacity_error_on_deadline_expiry() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let (codec, context, shared_cpu) = bounded_encryption_fixture();
+        let payload = pseudo_random_bytes(CHUNK_BYTES + 256, 6161);
+        let encoded = codec.encrypt(&context, &payload).await.unwrap();
+        let store = Arc::new(GatedRangeStore::new());
+        let path = ::object_store::path::Path::from(context.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+
+        let _cpu_occupied = shared_cpu.clone().try_acquire_owned().unwrap();
+
+        let started_decrypt = tokio::time::Instant::now();
+        let decrypt_err = codec.decrypt(&context, &encoded).await.unwrap_err();
+        assert!(
+            matches!(decrypt_err, Error::Capacity(ref msg) if msg == "decryption CPU tasks"),
+            "decrypt CPU exhaustion must return Capacity, got {decrypt_err:?}"
+        );
+        assert_eq!(started_decrypt.elapsed(), DECRYPT_DEADLINE);
+
+        let range = 0..64;
+        let started_range = tokio::time::Instant::now();
+        let range_err = codec
+            .open_plaintext_ranges(
+                &context,
+                store.as_ref(),
+                &path,
+                std::slice::from_ref(&range),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(range_err, Error::Capacity(ref msg) if msg == "decryption CPU tasks"),
+            "range decrypt CPU exhaustion must return Capacity, got {range_err:?}"
+        );
+        assert_eq!(started_range.elapsed(), DECRYPT_DEADLINE);
+    }
+
+    #[tokio::test]
+    async fn large_header_extension_enforces_peak_ciphertext_buffer_budget() {
+        use ::object_store::ObjectStoreExt as _;
+
+        #[derive(Debug)]
+        struct GatedRecordingHeaderStore {
+            inner: ::object_store::memory::InMemory,
+            get_opts_ranges: parking_lot::Mutex<Vec<Range<u64>>>,
+            get_ranges_calls: std::sync::atomic::AtomicUsize,
+            gate_get_opts_call: std::sync::atomic::AtomicUsize,
+            gate_get_ranges_call: std::sync::atomic::AtomicUsize,
+            gated_started: tokio::sync::Notify,
+            release_gated: tokio::sync::Notify,
+        }
+
+        impl GatedRecordingHeaderStore {
+            fn new() -> Self {
+                Self {
+                    inner: ::object_store::memory::InMemory::new(),
+                    get_opts_ranges: parking_lot::Mutex::new(Vec::new()),
+                    get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
+                    gate_get_opts_call: std::sync::atomic::AtomicUsize::new(0),
+                    gate_get_ranges_call: std::sync::atomic::AtomicUsize::new(0),
+                    gated_started: tokio::sync::Notify::new(),
+                    release_gated: tokio::sync::Notify::new(),
+                }
+            }
+
+            fn reset(&self) {
+                self.get_opts_ranges.lock().clear();
+                self.get_ranges_calls
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                self.gate_get_opts_call
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                self.gate_get_ranges_call
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        impl std::fmt::Display for GatedRecordingHeaderStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("GatedRecordingHeaderStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for GatedRecordingHeaderStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: ::object_store::PutPayload,
+                opts: ::object_store::PutOptions,
+            ) -> ::object_store::Result<::object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: ::object_store::PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: ::object_store::GetOptions,
+            ) -> ::object_store::Result<::object_store::GetResult> {
+                let res = self.inner.get_opts(location, options).await?;
+                let call_num = {
+                    let mut ranges = self.get_opts_ranges.lock();
+                    ranges.push(res.range.clone());
+                    ranges.len()
+                };
+                if self
+                    .gate_get_opts_call
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == call_num
+                {
+                    self.gated_started.notify_one();
+                    self.release_gated.notified().await;
+                }
+                Ok(res)
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &::object_store::path::Path,
+                ranges: &[Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                let call_num = self
+                    .get_ranges_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if self
+                    .gate_get_ranges_call
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == call_num
+                {
+                    self.gated_started.notify_one();
+                    self.release_gated.notified().await;
+                }
+                self.inner.get_ranges(location, ranges).await.map(|slices| {
+                    slices
+                        .into_iter()
+                        .map(|b| Bytes::from(b.to_vec()))
+                        .collect()
+                })
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        let large_keys = Arc::new(LargeWrappedKeyManager {
+            inner: LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([29; 32]))
+                .unwrap(),
+            pad_bytes: 4500,
+        });
+        let base_codec = EnvelopeCodec::new(large_keys.clone());
+        let ctx = range_test_context();
+        let small_payload = pseudo_random_bytes(512, 9191);
+        let small_encoded = base_codec.encrypt(&ctx, &small_payload).await.unwrap();
+        let small_info = inspect_envelope(&small_encoded).unwrap();
+        let header_bytes = small_info.header_bytes as usize;
+        assert!(header_bytes as u64 > HEADER_PREFIX_FAST_BYTES);
+        let retained_units = header_bytes.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        let peak_units = (header_bytes * 2).div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        assert!(retained_units >= 2);
+        assert!(peak_units > retained_units);
+
+        // Larger 8 KiB payload where `retained_header + chunk0` requires more units than either alone.
+        let chunk_payload = pseudo_random_bytes(8192, 9292);
+        let chunk_encoded = base_codec.encrypt(&ctx, &chunk_payload).await.unwrap();
+        let chunk_info = inspect_envelope(&chunk_encoded).unwrap();
+        let chunk0_bytes = chunk_info.chunks[0].ciphertext_bytes as usize;
+        let combined_units = header_bytes
+            .saturating_add(chunk0_bytes)
+            .div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        let chunk0_units = chunk0_bytes.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        assert!(combined_units > chunk0_units && combined_units > retained_units);
+
+        let store = Arc::new(GatedRecordingHeaderStore::new());
+        let small_path = ::object_store::path::Path::from("large-hdr-small");
+        let chunk_path = ::object_store::path::Path::from("large-hdr-chunk");
+        store.put(&small_path, small_encoded.into()).await.unwrap();
+        store.put(&chunk_path, chunk_encoded.into()).await.unwrap();
+
+        // Case 1: budget below single header rejects after initial 4 KiB probe without extension read.
+        {
+            let mut codec = EnvelopeCodec::new(large_keys.clone());
+            codec.range_cipher_buffer_unit_limit = retained_units - 1;
+            codec.range_cipher_buffer_units = Arc::new(Semaphore::new(retained_units - 1));
+            store.reset();
+
+            let err = codec
+                .open_plaintext_ranges(
+                    &ctx,
+                    store.as_ref(),
+                    &small_path,
+                    std::slice::from_ref(&(0..64)),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+                "expected buffer Capacity error, got {err:?}"
+            );
+            assert_eq!(
+                *store.get_opts_ranges.lock(),
+                vec![0..HEADER_PREFIX_FAST_BYTES]
+            );
+            assert_eq!(
+                store
+                    .get_ranges_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                retained_units - 1
+            );
+        }
+
+        // Case 2: budget >= header and < 2x peak forces 0..header_bytes refetch & holds exact permits mid-flight.
+        {
+            let mut codec = EnvelopeCodec::new(large_keys.clone());
+            codec.range_cipher_buffer_unit_limit = retained_units;
+            codec.range_cipher_buffer_units = Arc::new(Semaphore::new(retained_units));
+            let codec = Arc::new(codec);
+            store.reset();
+            store
+                .gate_get_opts_call
+                .store(2, std::sync::atomic::Ordering::SeqCst);
+
+            let task = tokio::spawn({
+                let codec = Arc::clone(&codec);
+                let store = Arc::clone(&store);
+                let path = small_path.clone();
+                let ctx = ctx.clone();
+                async move {
+                    codec
+                        .open_plaintext_ranges(
+                            &ctx,
+                            store.as_ref(),
+                            &path,
+                            std::slice::from_ref(&(0..64)),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), store.gated_started.notified())
+                .await
+                .expect("constrained refetch reached 2nd get_opts");
+            assert_eq!(
+                *store.get_opts_ranges.lock(),
+                vec![0..HEADER_PREFIX_FAST_BYTES, 0..header_bytes as u64]
+            );
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                0,
+                "single-buffer refetch must reserve full retained_units while active"
+            );
+            store.release_gated.notify_one();
+            let slices = task.await.unwrap().unwrap();
+            assert_eq!(slices[0].as_ref(), &small_payload[0..64]);
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                retained_units
+            );
+        }
+
+        // Case 3: budget >= 2x peak takes fast tail extension (HEADER_PREFIX_FAST_BYTES..header_bytes).
+        {
+            let mut codec = EnvelopeCodec::new(large_keys.clone());
+            codec.range_cipher_buffer_unit_limit = peak_units;
+            codec.range_cipher_buffer_units = Arc::new(Semaphore::new(peak_units));
+            let codec = Arc::new(codec);
+            store.reset();
+            store
+                .gate_get_opts_call
+                .store(2, std::sync::atomic::Ordering::SeqCst);
+
+            let task = tokio::spawn({
+                let codec = Arc::clone(&codec);
+                let store = Arc::clone(&store);
+                let path = small_path.clone();
+                let ctx = ctx.clone();
+                async move {
+                    codec
+                        .open_plaintext_ranges(
+                            &ctx,
+                            store.as_ref(),
+                            &path,
+                            std::slice::from_ref(&(0..64)),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), store.gated_started.notified())
+                .await
+                .expect("fast extension reached 2nd get_opts");
+            assert_eq!(
+                *store.get_opts_ranges.lock(),
+                vec![
+                    0..HEADER_PREFIX_FAST_BYTES,
+                    HEADER_PREFIX_FAST_BYTES..header_bytes as u64
+                ]
+            );
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                0,
+                "fast extension must reserve full peak_units while assembling header"
+            );
+            store.release_gated.notify_one();
+            let slices = task.await.unwrap().unwrap();
+            assert_eq!(slices[0].as_ref(), &small_payload[0..64]);
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                peak_units
+            );
+        }
+
+        // Case 4: combined retained header + chunk0 accounting fails below combined_units and holds
+        // full combined_units across get_ranges when admitted.
+        {
+            let mut tight = EnvelopeCodec::new(large_keys.clone());
+            tight.range_cipher_buffer_unit_limit = combined_units - 1;
+            tight.range_cipher_buffer_units = Arc::new(Semaphore::new(combined_units - 1));
+            store.reset();
+
+            let err = tight
+                .open_plaintext_ranges(
+                    &ctx,
+                    store.as_ref(),
+                    &chunk_path,
+                    std::slice::from_ref(&(0..64)),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+                "below retained_header + chunk0 budget must reject before chunk I/O, got {err:?}"
+            );
+            assert_eq!(
+                store
+                    .get_ranges_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert_eq!(
+                tight.range_cipher_buffer_units.available_permits(),
+                combined_units - 1
+            );
+
+            let mut exact = EnvelopeCodec::new(large_keys);
+            exact.range_cipher_buffer_unit_limit = combined_units;
+            exact.range_cipher_buffer_units = Arc::new(Semaphore::new(combined_units));
+            let exact = Arc::new(exact);
+            store.reset();
+            store
+                .gate_get_ranges_call
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+
+            let task = tokio::spawn({
+                let exact = Arc::clone(&exact);
+                let store = Arc::clone(&store);
+                let path = chunk_path.clone();
+                let ctx = ctx.clone();
+                async move {
+                    exact
+                        .open_plaintext_ranges(
+                            &ctx,
+                            store.as_ref(),
+                            &path,
+                            std::slice::from_ref(&(0..64)),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), store.gated_started.notified())
+                .await
+                .expect("chunk fetch started under combined_units");
+            assert_eq!(
+                exact.range_cipher_buffer_units.available_permits(),
+                0,
+                "retained header and chunk0 fetch must both be reserved during get_ranges"
+            );
+            store.release_gated.notify_one();
+            let slices = task.await.unwrap().unwrap();
+            assert_eq!(slices[0].as_ref(), &chunk_payload[0..64]);
+            assert_eq!(
+                exact.range_cipher_buffer_units.available_permits(),
+                combined_units
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn header_reads_reject_oversized_responses_before_buffering_past_bound() {
+        use ::object_store::{
+            GetOptions, GetRange, GetResult, GetResultPayload, MultipartUpload, ObjectMeta,
+            ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use futures::StreamExt as _;
+
+        #[derive(Clone, Copy, Debug)]
+        enum OversizeStage {
+            PrefixRangeMetadata,
+            PrefixStreamBody,
+            ExtensionTailBody,
+            FullRefetchBody,
+        }
+
+        #[derive(Debug)]
+        struct AdversarialHeaderStore {
+            inner: ::object_store::memory::InMemory,
+            stage: OversizeStage,
+            get_opts_calls: std::sync::atomic::AtomicUsize,
+            third_chunk_polled: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::fmt::Display for AdversarialHeaderStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("AdversarialHeaderStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for AdversarialHeaderStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> ::object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: GetOptions,
+            ) -> ::object_store::Result<GetResult> {
+                let requested = match options.range.clone() {
+                    Some(GetRange::Bounded(r)) => r,
+                    _ => return self.inner.get_opts(location, options).await,
+                };
+                let call = self
+                    .get_opts_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let base = self.inner.get_opts(location, options).await?;
+                let trigger = match (self.stage, call) {
+                    (OversizeStage::PrefixRangeMetadata, 1) => {
+                        let meta = base.meta.clone();
+                        let inflated_range = 0..(requested.end + 64);
+                        return Ok(GetResult {
+                            payload: GetResultPayload::Stream(
+                                futures::stream::iter(Vec::new()).boxed(),
+                            ),
+                            meta,
+                            range: inflated_range,
+                            attributes: Default::default(),
+                            extensions: Default::default(),
+                        });
+                    }
+                    (OversizeStage::PrefixStreamBody, 1)
+                    | (OversizeStage::ExtensionTailBody, 2)
+                    | (OversizeStage::FullRefetchBody, 2) => true,
+                    _ => false,
+                };
+                if !trigger {
+                    return Ok(base);
+                }
+                let meta: ObjectMeta = base.meta.clone();
+                let valid = base.bytes().await?;
+                let first = valid.clone();
+                let overshoot = Bytes::from(vec![0xEEu8; 64]);
+                let third_polled = Arc::clone(&self.third_chunk_polled);
+                // Stream exact requested bytes, then an overshoot chunk exceeding the bound;
+                // collect_bounded_get_result must reject on chunk 2 and never poll chunk 3.
+                let stream = futures::stream::iter([Ok(first), Ok(overshoot)])
+                    .chain(futures::stream::once(async move {
+                        third_polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(Bytes::from(vec![0xFFu8; 64]))
+                    }))
+                    .boxed();
+                Ok(GetResult {
+                    payload: GetResultPayload::Stream(stream),
+                    meta,
+                    range: requested,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &::object_store::path::Path,
+                ranges: &[Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        let large_keys = Arc::new(LargeWrappedKeyManager {
+            inner: LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([37; 32]))
+                .unwrap(),
+            pad_bytes: 4500,
+        });
+        let base_codec = EnvelopeCodec::new(large_keys.clone());
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(512, 9393);
+        let encoded = base_codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let header_bytes = info.header_bytes as usize;
+        let retained_units = header_bytes.div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        let peak_units = (header_bytes * 2).div_ceil(RANGE_CIPHER_BUFFER_UNIT_BYTES);
+        let path = ::object_store::path::Path::from("adversarial-hdr");
+
+        for (name, stage, unit_limit) in [
+            (
+                "prefix range metadata overflow",
+                OversizeStage::PrefixRangeMetadata,
+                peak_units,
+            ),
+            (
+                "prefix stream overshoot",
+                OversizeStage::PrefixStreamBody,
+                peak_units,
+            ),
+            (
+                "extension tail stream overshoot",
+                OversizeStage::ExtensionTailBody,
+                peak_units,
+            ),
+            (
+                "full refetch stream overshoot",
+                OversizeStage::FullRefetchBody,
+                retained_units,
+            ),
+        ] {
+            let store = AdversarialHeaderStore {
+                inner: ::object_store::memory::InMemory::new(),
+                stage,
+                get_opts_calls: std::sync::atomic::AtomicUsize::new(0),
+                third_chunk_polled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            store.put(&path, encoded.clone().into()).await.unwrap();
+            let mut codec = EnvelopeCodec::new(large_keys.clone());
+            codec.range_cipher_buffer_unit_limit = unit_limit;
+            codec.range_cipher_buffer_units = Arc::new(Semaphore::new(unit_limit));
+
+            let err = codec
+                .open_plaintext_ranges(&ctx, &store, &path, std::slice::from_ref(&(0..64)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "{name}: expected Corrupt for oversized response, got {err:?}"
+            );
+            assert!(
+                !store
+                    .third_chunk_polled
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                "{name}: oversized response must abort stream before polling trailing chunks"
+            );
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                unit_limit,
+                "{name}: leaked range buffer permits"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_decrypt_cache_transition_retains_permits_across_gate_and_cancellation() {
+        use ::object_store::ObjectStoreExt as _;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([41; 32])).unwrap(),
+        );
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 256, 9494);
+        let scoped = scoped_context("tenant", "index", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+        let other = scoped_context("tenant", "index", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        let other_ctx = KeyContext {
+            index: other.index.clone(),
+            object_key: other.object_key.clone(),
+        };
+
+        let store = Arc::new(GatedRangeStore::new());
+        let prep_codec = EnvelopeCodec::new(keys.clone());
+        let e1 = prep_codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let i1 = inspect_envelope(&e1).unwrap();
+        let t1 = VerifiedRangeTarget {
+            expected_bytes: e1.len() as u64,
+            expected_header_sha256: Some(Sha256::digest(&e1[..i1.header_bytes as usize]).into()),
+        };
+        let e2 = prep_codec.encrypt(&other_ctx, &payload).await.unwrap();
+        let i2 = inspect_envelope(&e2).unwrap();
+        let t2 = VerifiedRangeTarget {
+            expected_bytes: e2.len() as u64,
+            expected_header_sha256: Some(Sha256::digest(&e2[..i2.header_bytes as usize]).into()),
+        };
+        let p1 = ::object_store::path::Path::from(scoped.object_key.as_str());
+        let p2 = ::object_store::path::Path::from(other.object_key.as_str());
+        store.put(&p1, e1.into()).await.unwrap();
+        store.put(&p2, e2.into()).await.unwrap();
+
+        // Sub-case A: exact prefix budget (72 KiB) holds permits across worker completion while
+        // paused at post_decrypt_before_cache_gate, blocks competing reads, and skips cache copy.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let exact_budget = HEADER_PLUS_CHUNK0_PREFETCH_BYTES as usize;
+        let codec = Arc::new({
+            let mut c = EnvelopeCodec::new(keys.clone())
+                .with_max_in_flight_range_cipher_bytes(exact_budget);
+            c.post_decrypt_before_cache_gate = Some((entered.clone(), release.clone()));
+            c
+        });
+        let exact_units = codec.range_cipher_buffer_unit_limit;
+        let range = (CHUNK_BYTES / 2)..(CHUNK_BYTES / 2 + 64);
+
+        let task = tokio::spawn({
+            let codec = Arc::clone(&codec);
+            let store = Arc::clone(&store);
+            let scoped = scoped.clone();
+            let p1 = p1.clone();
+            let range = range.clone();
+            async move {
+                codec
+                    .open_plaintext_ranges_verified(
+                        &scoped,
+                        store.as_ref(),
+                        &p1,
+                        &t1,
+                        std::slice::from_ref(&range),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("reached post-decrypt gate before cache transition");
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            0,
+            "retained header & prefix permits must stay held until cache detachment completes"
+        );
+        let calls_before = store
+            .get_opts_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let competing_err = codec
+            .open_plaintext_ranges_verified(
+                &other,
+                store.as_ref(),
+                &p2,
+                &t2,
+                std::slice::from_ref(&range),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(competing_err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+            "competing read while paused before cache detach must fail with Capacity, got {competing_err:?}"
+        );
+        assert_eq!(
+            store
+                .get_opts_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls_before
+        );
+        release.notify_one();
+        let res = task.await.unwrap().unwrap();
+        assert_eq!(res[0].as_ref(), &payload[range.clone()]);
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            exact_units
+        );
+
+        // Sub-case B: async cancellation while paused before cache transition recovers all permits.
+        let abort_task = tokio::spawn({
+            let codec = Arc::clone(&codec);
+            let store = Arc::clone(&store);
+            let scoped = scoped.clone();
+            let p1 = p1.clone();
+            let range = range.clone();
+            async move {
+                codec
+                    .open_plaintext_ranges_verified(
+                        &scoped,
+                        store.as_ref(),
+                        &p1,
+                        &t1,
+                        std::slice::from_ref(&range),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("reached post-decrypt gate before cancellation");
+        assert_eq!(codec.range_cipher_buffer_units.available_permits(), 0);
+        abort_task.abort();
+        let _ = abort_task.await;
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            exact_units
+        );
+
+        // Sub-case C: 1 extra unit allows detached header caching and cache hits on repeat reads.
+        let roomy_codec = Arc::new(
+            EnvelopeCodec::new(keys).with_max_in_flight_range_cipher_bytes(
+                HEADER_PLUS_CHUNK0_PREFETCH_BYTES as usize + RANGE_CIPHER_BUFFER_UNIT_BYTES,
+            ),
+        );
+        store
+            .get_opts_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let cold = roomy_codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                store.as_ref(),
+                &p1,
+                &t1,
+                std::slice::from_ref(&range),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold[0].as_ref(), &payload[range.clone()]);
+        assert_eq!(
+            store
+                .get_opts_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            roomy_codec.range_cipher_buffer_units.available_permits(),
+            roomy_codec.range_cipher_buffer_unit_limit
+        );
+        let warm = roomy_codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                store.as_ref(),
+                &p1,
+                &t1,
+                std::slice::from_ref(&range),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm[0].as_ref(), &payload[range]);
+        assert_eq!(
+            store
+                .get_opts_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "detached header must be cached when extra buffer unit fits"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_collector_bounds_fragmented_understated_range_and_normalizes_oversized_backing()
+    {
+        use ::object_store::{GetResult, GetResultPayload, ObjectMeta};
+        use futures::StreamExt as _;
+
+        let deadline = tokio::time::Instant::now() + DECRYPT_DEADLINE;
+        let path = ::object_store::path::Path::from("collector-bounds");
+
+        // 1. Fragmented understated range: declared 0..4096 but streamed chunks total 4096 + 64
+        // (even though max_bytes is 72 KiB), must fail closed on chunk 2 before buffering.
+        let third_polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fragmented_stream = futures::stream::iter([
+            Ok(Bytes::from(vec![0x11u8; 4096])),
+            Ok(Bytes::from(vec![0x22u8; 64])),
+        ])
+        .chain(futures::stream::once({
+            let third_polled = Arc::clone(&third_polled);
+            async move {
+                third_polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Bytes::from(vec![0x33u8; 64]))
+            }
+        }))
+        .boxed();
+        let fragmented_res = GetResult {
+            payload: GetResultPayload::Stream(fragmented_stream),
+            meta: ObjectMeta {
+                location: path.clone(),
+                last_modified: Default::default(),
+                size: 8192,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..4096,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        let err = collect_bounded_get_result(
+            fragmented_res,
+            0,
+            HEADER_PLUS_CHUNK0_PREFETCH_BYTES as usize,
+            "fragmented understated test",
+            deadline,
+        )
+        .await
+        .map_err(ClassifiedRangeError::into_error)
+        .unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+        assert!(!third_polled.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Single chunk sliced out of a much larger backing allocation must be normalized so the
+        // large backing Bytes buffer does not stay pinned by a small header slice.
+        let large_backing = Bytes::from(vec![0x5Au8; 256 * 1024]);
+        let backing_start = large_backing.as_ptr() as usize;
+        let backing_end = backing_start + large_backing.len();
+        let sliced_chunk = large_backing.slice(1024..5120);
+        let single_res = GetResult {
+            payload: GetResultPayload::Stream(
+                futures::stream::once(async move { Ok(sliced_chunk) }).boxed(),
+            ),
+            meta: ObjectMeta {
+                location: path,
+                last_modified: Default::default(),
+                size: 8192,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..4096,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        let normalized = collect_bounded_get_result(
+            single_res,
+            0,
+            4096,
+            "oversized backing slice test",
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(normalized.len(), 4096);
+        let norm_ptr = normalized.as_ptr() as usize;
+        assert!(
+            !(backing_start..backing_end).contains(&norm_ptr),
+            "collector must normalize single slice out of larger backing allocation"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn header_collector_terminates_immediately_ready_empty_chunk_stream() {
+        use ::object_store::{
+            GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use futures::StreamExt as _;
+
+        #[derive(Debug)]
+        struct EmptyChunkStore;
+
+        impl std::fmt::Display for EmptyChunkStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("EmptyChunkStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for EmptyChunkStore {
+            async fn put_opts(
+                &self,
+                _: &::object_store::path::Path,
+                _: PutPayload,
+                _: PutOptions,
+            ) -> ::object_store::Result<PutResult> {
+                unreachable!()
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _: &::object_store::path::Path,
+                _: PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn MultipartUpload>> {
+                unreachable!()
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                _: GetOptions,
+            ) -> ::object_store::Result<GetResult> {
+                let empty_stream = futures::stream::repeat_with(|| Ok(Bytes::new())).boxed();
+                Ok(GetResult {
+                    payload: GetResultPayload::Stream(empty_stream),
+                    meta: ObjectMeta {
+                        location: location.clone(),
+                        last_modified: Default::default(),
+                        size: 8192,
+                        e_tag: None,
+                        version: None,
+                    },
+                    range: 0..4096,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+
+            async fn get_ranges(
+                &self,
+                _: &::object_store::path::Path,
+                _: &[Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                unreachable!()
+            }
+
+            fn delete_stream(
+                &self,
+                _: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                unreachable!()
+            }
+
+            fn list(
+                &self,
+                _: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, ::object_store::Result<ObjectMeta>>
+            {
+                unreachable!()
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                _: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<ListResult> {
+                unreachable!()
+            }
+
+            async fn copy_opts(
+                &self,
+                _: &::object_store::path::Path,
+                _: &::object_store::path::Path,
+                _: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                unreachable!()
+            }
+
+            async fn rename_opts(
+                &self,
+                _: &::object_store::path::Path,
+                _: &::object_store::path::Path,
+                _: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let path = ::object_store::path::Path::from("empty-stream");
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guarded_stream = futures::stream::poll_fn({
+            let polls = Arc::clone(&polls);
+            move |_cx| {
+                let count = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                assert!(count <= 1024, "empty chunk stream exceeded poll guard");
+                std::task::Poll::Ready(Some(Ok(Bytes::new())))
+            }
+        })
+        .boxed();
+        let expired_res = GetResult {
+            payload: GetResultPayload::Stream(guarded_stream),
+            meta: ObjectMeta {
+                location: path.clone(),
+                last_modified: Default::default(),
+                size: 8192,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..4096,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        let expired_err = collect_bounded_get_result(
+            expired_res,
+            0,
+            4096,
+            "expired empty stream",
+            tokio::time::Instant::now(),
+        )
+        .await
+        .map_err(ClassifiedRangeError::into_error)
+        .unwrap_err();
+        assert!(
+            matches!(expired_err, Error::Dependency(_)),
+            "{expired_err:?}"
+        );
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([43; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys).with_max_in_flight_range_cipher_bytes(16 * 1024);
+        let err = codec
+            .open_plaintext_ranges(
+                &range_test_context(),
+                &EmptyChunkStore,
+                &path,
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Dependency(_)), "{err:?}");
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    struct TrackedBackingOwner {
+        buf: Vec<u8>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        permits_at_drop: Option<(Arc<Semaphore>, Arc<std::sync::atomic::AtomicUsize>)>,
+    }
+
+    impl AsRef<[u8]> for TrackedBackingOwner {
+        fn as_ref(&self) -> &[u8] {
+            &self.buf
+        }
+    }
+
+    impl Drop for TrackedBackingOwner {
+        fn drop(&mut self) {
+            if let Some((sem, observed)) = &self.permits_at_drop {
+                observed.store(sem.available_permits(), std::sync::atomic::Ordering::SeqCst);
+            }
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn short_header_eof_before_declared_range_is_rejected_without_caching() {
+        use ::object_store::{
+            GetOptions, GetResult, GetResultPayload, MultipartUpload, ObjectStoreExt as _,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use futures::StreamExt as _;
+
+        #[derive(Debug)]
+        struct ShortEofHeaderStore {
+            inner: ::object_store::memory::InMemory,
+            declared_prefix_end: u64,
+        }
+
+        impl std::fmt::Display for ShortEofHeaderStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ShortEofHeaderStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for ShortEofHeaderStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> ::object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: GetOptions,
+            ) -> ::object_store::Result<GetResult> {
+                let base = self.inner.get_opts(location, options).await?;
+                let meta = base.meta.clone();
+                let full = base.bytes().await?;
+                let header_bytes = peek_envelope_header_bytes(&full).unwrap();
+                let short_header = full.slice(..header_bytes);
+                Ok(GetResult {
+                    payload: GetResultPayload::Stream(
+                        futures::stream::once(async move { Ok(short_header) }).boxed(),
+                    ),
+                    meta,
+                    range: 0..self.declared_prefix_end,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &::object_store::path::Path,
+                ranges: &[Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([53; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let scoped = scoped_context("tenant", "index", "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 256, 9595);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let target = VerifiedRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_header_sha256: Some(
+                Sha256::digest(&encoded[..info.header_bytes as usize]).into(),
+            ),
+        };
+
+        let store = ShortEofHeaderStore {
+            inner: ::object_store::memory::InMemory::new(),
+            declared_prefix_end: HEADER_PLUS_CHUNK0_PREFETCH_BYTES,
+        };
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+
+        let err = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(_)),
+            "short EOF before declared range end must be rejected, got {err:?}"
+        );
+        let cache_key = VerifiedHeaderCacheKey {
+            tenant: scoped.index.tenant.clone(),
+            index: scoped.index.index.clone(),
+            object_key: scoped.object_key.clone(),
+            expected_bytes: target.expected_bytes,
+        };
+        assert!(codec.verified_header_cache.get(&cache_key).0.is_none());
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_chunk_reads_normalize_oversized_backings_across_all_strategies_and_default_get_ranges()
+     {
+        use ::object_store::{
+            GetOptions, GetRange, GetResult, GetResultPayload, MultipartUpload, ObjectMeta,
+            ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use futures::StreamExt as _;
+
+        #[derive(Debug)]
+        struct OversizedBackingRangeStore {
+            inner: ::object_store::memory::InMemory,
+            dropped_flags: parking_lot::Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>,
+        }
+
+        impl OversizedBackingRangeStore {
+            fn new() -> Self {
+                Self {
+                    inner: ::object_store::memory::InMemory::new(),
+                    dropped_flags: parking_lot::Mutex::new(Vec::new()),
+                }
+            }
+
+            fn all_source_backings_dropped(&self) -> bool {
+                self.dropped_flags
+                    .lock()
+                    .iter()
+                    .all(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+
+        impl std::fmt::Display for OversizedBackingRangeStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("OversizedBackingRangeStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for OversizedBackingRangeStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> ::object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: GetOptions,
+            ) -> ::object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &::object_store::path::Path,
+                ranges: &[Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                let raw = self.inner.get_ranges(location, ranges).await?;
+                let mut out = Vec::with_capacity(raw.len());
+                for slice in raw {
+                    let mut large = vec![0xAAu8; 256 * 1024];
+                    let len = slice.len();
+                    large[1024..(1024 + len)].copy_from_slice(&slice);
+                    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.dropped_flags.lock().push(Arc::clone(&dropped));
+                    let owner = Bytes::from_owner(TrackedBackingOwner {
+                        buf: large,
+                        dropped,
+                        permits_at_drop: None,
+                    });
+                    out.push(owner.slice(1024..(1024 + len)));
+                }
+                Ok(out)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct FragmentedDefaultGetRangesOvershootStore {
+            inner: ::object_store::memory::InMemory,
+        }
+
+        impl std::fmt::Display for FragmentedDefaultGetRangesOvershootStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("FragmentedDefaultGetRangesOvershootStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for FragmentedDefaultGetRangesOvershootStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> ::object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: GetOptions,
+            ) -> ::object_store::Result<GetResult> {
+                let is_header_probe = matches!(
+                    options.range,
+                    Some(GetRange::Bounded(ref r)) if r == &(0..HEADER_PREFIX_FAST_BYTES)
+                );
+                let base = self.inner.get_opts(location, options).await?;
+                if is_header_probe {
+                    return Ok(base);
+                }
+                let meta: ObjectMeta = base.meta.clone();
+                let range = base.range.clone();
+                let valid = base.bytes().await?;
+                let overshoot = Bytes::from(vec![0xCDu8; 64]);
+                Ok(GetResult {
+                    payload: GetResultPayload::Stream(
+                        futures::stream::iter([Ok(valid), Ok(overshoot)]).boxed(),
+                    ),
+                    meta,
+                    range,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([59; 32])).unwrap(),
+        );
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 3 + 256, 9696);
+        let prep = EnvelopeCodec::new(keys.clone());
+        let encoded = prep.encrypt(&ctx, &payload).await.unwrap();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        let query_ranges = [
+            128..192,
+            (CHUNK_BYTES as u64 * 2 + 16)..(CHUNK_BYTES as u64 * 2 + 80),
+        ];
+
+        for strategy in [
+            PhysicalReadStrategy::Ranges,
+            PhysicalReadStrategy::MergedSpans,
+            PhysicalReadStrategy::FullObject,
+        ] {
+            let store = Arc::new(OversizedBackingRangeStore::new());
+            store.put(&path, encoded.clone().into()).await.unwrap();
+            let codec = Arc::new(
+                EnvelopeCodec::new(keys.clone())
+                    .with_physical_read_policy(PhysicalReadPolicy::Force(strategy))
+                    .with_operation_limit(1)
+                    .with_encryption_cpu_wait(Duration::from_secs(5))
+                    .with_max_in_flight_range_cipher_bytes(1024 * 1024),
+            );
+            let op_permit = codec.operations.clone().try_acquire_owned().unwrap();
+            let query_ranges_owned = query_ranges.clone();
+            let task = tokio::spawn({
+                let codec = Arc::clone(&codec);
+                let store = Arc::clone(&store);
+                let path = path.clone();
+                let ctx = ctx.clone();
+                async move {
+                    codec
+                        .open_plaintext_ranges(&ctx, store.as_ref(), &path, &query_ranges_owned)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if !store.dropped_flags.lock().is_empty() && store.all_source_backings_dropped()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("source backings dropped before decrypt admission");
+            drop(op_permit);
+            let slices = task.await.unwrap().unwrap();
+            assert_eq!(slices[0].as_ref(), &payload[128..192]);
+            assert_eq!(
+                slices[1].as_ref(),
+                &payload[(CHUNK_BYTES * 2 + 16)..(CHUNK_BYTES * 2 + 80)]
+            );
+            assert_eq!(
+                codec.range_cipher_buffer_units.available_permits(),
+                codec.range_cipher_buffer_unit_limit
+            );
+        }
+
+        let fragmented_store = FragmentedDefaultGetRangesOvershootStore {
+            inner: ::object_store::memory::InMemory::new(),
+        };
+        fragmented_store.put(&path, encoded.into()).await.unwrap();
+        // With headroom: default get_ranges() shared/oversized backing is normalized and dropped
+        // before operations admission.
+        let norm_codec = EnvelopeCodec::new(keys.clone())
+            .with_operation_limit(1)
+            .with_max_in_flight_range_cipher_bytes(1024 * 1024);
+        let _op_occupied = norm_codec.operations.clone().try_acquire_owned().unwrap();
+        let err = norm_codec
+            .open_plaintext_ranges(&ctx, &fragmented_store, &path, &query_ranges)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "decryption operations"),
+            "normalized fragmented default get_ranges proceeds cleanly to operations admission, got {err:?}"
+        );
+        assert_eq!(
+            norm_codec.range_cipher_buffer_units.available_permits(),
+            norm_codec.range_cipher_buffer_unit_limit
+        );
+        drop(_op_occupied);
+        let ok = norm_codec
+            .open_plaintext_ranges(&ctx, &fragmented_store, &path, &query_ranges)
+            .await
+            .unwrap();
+        assert_eq!(ok[0].as_ref(), &payload[128..192]);
+        assert_eq!(
+            norm_codec.range_cipher_buffer_units.available_permits(),
+            norm_codec.range_cipher_buffer_unit_limit
+        );
+
+        // Without extra normalization headroom (256 KiB budget leaves ~64 KiB < ~128 KiB copy),
+        // default get_ranges() shared backing rejects with range buffer Capacity before op wait.
+        let tight_norm_codec = EnvelopeCodec::new(keys)
+            .with_operation_limit(1)
+            .with_max_in_flight_range_cipher_bytes(256 * 1024);
+        let _tight_op_occupied = tight_norm_codec
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let tight_err = tight_norm_codec
+            .open_plaintext_ranges(&ctx, &fragmented_store, &path, &query_ranges)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(tight_err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+            "exhausted normalization headroom on default get_ranges must reject before op wait, got {tight_err:?}"
+        );
+        assert_eq!(
+            tight_norm_codec
+                .range_cipher_buffer_units
+                .available_permits(),
+            tight_norm_codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_worker_cancellation_drops_ciphertext_buffers_before_releasing_permits() {
+        use ::object_store::ObjectStoreExt as _;
+
+        {
+            let sem = Arc::new(Semaphore::new(2));
+            let p1 = sem.clone().try_acquire_owned().unwrap();
+            let p2 = sem.clone().try_acquire_owned().unwrap();
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let permits_seen_during_drop =
+                Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let buf = Bytes::from_owner(TrackedBackingOwner {
+                buf: vec![0x7Au8; 1024],
+                dropped: Arc::clone(&dropped),
+                permits_at_drop: Some((Arc::clone(&sem), Arc::clone(&permits_seen_during_drop))),
+            });
+            let mut fetched_map = BTreeMap::new();
+            fetched_map.insert(0usize, buf);
+            let active = ActiveCiphertextBuffers {
+                header_bytes: Bytes::from_static(b"hdr"),
+                fetched_map,
+                _prefix_permit: Some(p1),
+                _cipher_buf_permit: Some(p2),
+            };
+            drop(active);
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                permits_seen_during_drop.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "ciphertext backing must drop while permits are still held"
+            );
+            assert_eq!(sem.available_permits(), 2);
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([63; 32])).unwrap(),
+        );
+        let codec = Arc::new(
+            EnvelopeCodec::new(keys)
+                .with_operation_limit(1)
+                .with_encryption_cpu_wait(Duration::from_secs(5))
+                .with_max_in_flight_range_cipher_bytes(256 * 1024),
+        );
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(CHUNK_BYTES + 256, 9797);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let store = Arc::new(GatedRangeStore::new());
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+
+        let total_units = codec.range_cipher_buffer_unit_limit;
+        let op_permit = codec.operations.clone().try_acquire_owned().unwrap();
+        let task = tokio::spawn({
+            let codec = Arc::clone(&codec);
+            let store = Arc::clone(&store);
+            let path = path.clone();
+            let ctx = ctx.clone();
+            async move {
+                codec
+                    .open_plaintext_ranges(
+                        &ctx,
+                        store.as_ref(),
+                        &path,
+                        std::slice::from_ref(&(0..64)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if codec.range_cipher_buffer_units.available_permits() < total_units {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled task acquired ciphertext buffer permits before op wait");
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            total_units
+        );
+        drop(op_permit);
+
+        let recovered = codec
+            .open_plaintext_ranges(&ctx, store.as_ref(), &path, std::slice::from_ref(&(0..64)))
+            .await
+            .unwrap();
+        assert_eq!(recovered[0].as_ref(), &payload[0..64]);
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            total_units
+        );
+    }
+
+    #[test]
+    fn classify_bounded_slice_rejects_uniquely_owned_oversized_suffixes() {
+        let mut owned_suffix_vec = {
+            let mut b = Bytes::from(vec![0xBBu8; 4096]);
+            bytes::Buf::advance(&mut b, 2048);
+            b
+        };
+        let split_off_suffix = {
+            let mut bm = bytes::BytesMut::with_capacity(4096);
+            bm.extend_from_slice(&[0xCCu8; 4096]);
+            let suffix = bm.split_off(2048).freeze();
+            drop(bm);
+            suffix
+        };
+        let shared_holder = Bytes::from(vec![0xEEu8; 2048]);
+        let shared_clone = shared_holder.clone();
+
+        let cases: Vec<(&str, Bytes, usize, bool)> = vec![
+            (
+                "uniquely owned slice suffix of oversized Vec backing",
+                Bytes::from(vec![0xAAu8; 4096]).slice(2048..4096),
+                2048,
+                false,
+            ),
+            (
+                "uniquely owned Bytes with consumed prefix via Buf::advance",
+                std::mem::take(&mut owned_suffix_vec),
+                2048,
+                false,
+            ),
+            (
+                "uniquely owned BytesMut split_off suffix",
+                split_off_suffix,
+                2048,
+                false,
+            ),
+            (
+                "uniquely owned Vec with spare trailing capacity",
+                Bytes::from({
+                    let mut v = Vec::with_capacity(4096);
+                    v.extend_from_slice(&[0xDDu8; 2048]);
+                    v
+                }),
+                2048,
+                false,
+            ),
+            ("shared multi-ref Bytes", shared_clone, 2048, false),
+            (
+                "static backing",
+                Bytes::from_static(&[0xFFu8; 16]),
+                16,
+                false,
+            ),
+            (
+                "exact tight Vec backing",
+                Bytes::from(vec![0x11u8; 2048]),
+                2048,
+                true,
+            ),
+            (
+                "empty slice",
+                Bytes::from(vec![0x22u8; 64]).slice(64..64),
+                0,
+                true,
+            ),
+        ];
+
+        for (case_name, buf, expected_len, expect_tight) in cases {
+            let expected_content = buf.to_vec();
+            let actual = classify_bounded_slice(buf, expected_len).expect(case_name);
+            match (actual, expect_tight) {
+                (BoundedSlice::Tight(tight), true) => {
+                    assert_eq!(tight.as_ref(), expected_content.as_slice(), "{case_name}");
+                }
+                (BoundedSlice::NeedsCopy(src), false) => {
+                    assert_eq!(src.as_ref(), expected_content.as_slice(), "{case_name}");
+                }
+                (BoundedSlice::Tight(_), false) => {
+                    panic!("{case_name}: oversized/shared backing unexpectedly classified Tight");
+                }
+                (BoundedSlice::NeedsCopy(_), true) => {
+                    panic!("{case_name}: tight backing unexpectedly classified NeedsCopy");
+                }
+            }
+        }
+        drop(shared_holder);
+    }
+
+    #[tokio::test]
+    async fn physical_chunk_reads_normalize_uniquely_owned_oversized_suffixes() {
+        use ::object_store::{
+            GetOptions, GetResult, MultipartUpload, ObjectStoreExt as _, PutMultipartOptions,
+            PutOptions, PutPayload, PutResult,
+        };
+
+        #[derive(Debug)]
+        struct UniqueSuffixRangeStore {
+            inner: ::object_store::memory::InMemory,
+        }
+
+        impl std::fmt::Display for UniqueSuffixRangeStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("UniqueSuffixRangeStore")
+            }
+        }
+
+        #[async_trait]
+        impl ::object_store::ObjectStore for UniqueSuffixRangeStore {
+            async fn put_opts(
+                &self,
+                location: &::object_store::path::Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> ::object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &::object_store::path::Path,
+                opts: PutMultipartOptions,
+            ) -> ::object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &::object_store::path::Path,
+                options: GetOptions,
+            ) -> ::object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &::object_store::path::Path,
+                ranges: &[Range<u64>],
+            ) -> ::object_store::Result<Vec<Bytes>> {
+                let raw = self.inner.get_ranges(location, ranges).await?;
+                Ok(raw
+                    .into_iter()
+                    .map(|slice| {
+                        let backing_len = (1024 * 1024).max(slice.len() + 4096);
+                        let mut backing = vec![0x5Au8; backing_len];
+                        let start = backing_len - slice.len();
+                        backing[start..].copy_from_slice(&slice);
+                        let suffix = Bytes::from(backing).slice(start..backing_len);
+                        debug_assert!(suffix.is_unique());
+                        suffix
+                    })
+                    .collect())
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    ::object_store::Result<::object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&::object_store::path::Path>,
+            ) -> ::object_store::Result<::object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::CopyOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &::object_store::path::Path,
+                to: &::object_store::path::Path,
+                options: ::object_store::RenameOptions,
+            ) -> ::object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([65; 32])).unwrap(),
+        );
+        let ctx = range_test_context();
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 3 + 256, 9898);
+        let encoded = EnvelopeCodec::new(keys.clone())
+            .encrypt(&ctx, &payload)
+            .await
+            .unwrap();
+        let store = UniqueSuffixRangeStore {
+            inner: ::object_store::memory::InMemory::new(),
+        };
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded.into()).await.unwrap();
+        let query_ranges = [
+            128..192,
+            (CHUNK_BYTES as u64 * 2 + 16)..(CHUNK_BYTES as u64 * 2 + 80),
+        ];
+
+        for strategy in [
+            PhysicalReadStrategy::Ranges,
+            PhysicalReadStrategy::MergedSpans,
+            PhysicalReadStrategy::FullObject,
+        ] {
+            // Roomy budget normalizes and succeeds with all buffer permits restored.
+            let roomy = EnvelopeCodec::new(keys.clone())
+                .with_physical_read_policy(PhysicalReadPolicy::Force(strategy))
+                .with_max_in_flight_range_cipher_bytes(1024 * 1024);
+            let out = roomy
+                .open_plaintext_ranges(&ctx, &store, &path, &query_ranges)
+                .await
+                .unwrap();
+            assert_eq!(out[0].as_ref(), &payload[128..192]);
+            assert_eq!(
+                out[1].as_ref(),
+                &payload[(CHUNK_BYTES * 2 + 16)..(CHUNK_BYTES * 2 + 80)]
+            );
+            assert_eq!(
+                roomy.range_cipher_buffer_units.available_permits(),
+                roomy.range_cipher_buffer_unit_limit
+            );
+
+            // Tight budget (< 2x ciphertext headroom) rejects uniquely owned oversized suffixes
+            // with decryption range buffer Capacity before operations admission.
+            let tight = EnvelopeCodec::new(keys.clone())
+                .with_physical_read_policy(PhysicalReadPolicy::Force(strategy))
+                .with_operation_limit(1)
+                .with_max_in_flight_range_cipher_bytes(224 * 1024);
+            let _op_occupied = tight.operations.clone().try_acquire_owned().unwrap();
+            let err = tight
+                .open_plaintext_ranges(&ctx, &store, &path, &query_ranges)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Capacity(ref msg) if msg == "decryption range buffer"),
+                "{strategy:?}: uniquely owned suffix must trigger normalization capacity gate, got {err:?}"
+            );
+            assert_eq!(
+                tight.range_cipher_buffer_units.available_permits(),
+                tight.range_cipher_buffer_unit_limit
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn header_validation_errors_drop_buffers_before_releasing_permits() {
+        use ::object_store::ObjectStoreExt as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        {
+            let sem = Arc::new(Semaphore::new(1));
+            let permit = sem.clone().try_acquire_owned().unwrap();
+            let header_dropped = Arc::new(AtomicBool::new(false));
+            let prefix_dropped = Arc::new(AtomicBool::new(false));
+            let header_seen_permits = Arc::new(AtomicUsize::new(usize::MAX));
+            let prefix_seen_permits = Arc::new(AtomicUsize::new(usize::MAX));
+
+            let header_bytes = Bytes::from_owner(TrackedBackingOwner {
+                buf: vec![0x41u8; 512],
+                dropped: Arc::clone(&header_dropped),
+                permits_at_drop: Some((Arc::clone(&sem), Arc::clone(&header_seen_permits))),
+            });
+            let prefetched_prefix = Bytes::from_owner(TrackedBackingOwner {
+                buf: vec![0x42u8; 4096],
+                dropped: Arc::clone(&prefix_dropped),
+                permits_at_drop: Some((Arc::clone(&sem), Arc::clone(&prefix_seen_permits))),
+            });
+            let fetched = FetchedEnvelopeHeader {
+                header_bytes,
+                prefetched_prefix,
+                object_size: 8192,
+                prefix_permit: Some(permit),
+                prefix_units: 1,
+            };
+            drop(fetched);
+
+            assert!(header_dropped.load(Ordering::SeqCst));
+            assert!(prefix_dropped.load(Ordering::SeqCst));
+            assert_eq!(header_seen_permits.load(Ordering::SeqCst), 0);
+            assert_eq!(prefix_seen_permits.load(Ordering::SeqCst), 0);
+            assert_eq!(sem.available_permits(), 1);
+        }
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([68; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys).with_max_in_flight_range_cipher_bytes(256 * 1024);
+        let scoped = scoped_context("tenant", "index", "55555555-5555-4555-8555-555555555555");
+        let key_ctx = KeyContext {
+            index: scoped.index.clone(),
+            object_key: scoped.object_key.clone(),
+        };
+        let payload = pseudo_random_bytes(CHUNK_BYTES + 128, 9191);
+        let encoded = codec.encrypt(&key_ctx, &payload).await.unwrap();
+        let store = ::object_store::memory::InMemory::new();
+        let path = ::object_store::path::Path::from(scoped.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+
+        // 1. Header SHA-256 mismatch releases all buffer permits cleanly.
+        let bad_sha = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &VerifiedRangeTarget {
+                    expected_bytes: encoded.len() as u64,
+                    expected_header_sha256: Some([0x99; 32]),
+                },
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_sha, Error::Corrupt(_)), "got {bad_sha:?}");
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+
+        // 2. Expected size mismatch and corrupt header both restore permits cleanly.
+        let wrong_size = codec
+            .open_plaintext_ranges_verified(
+                &scoped,
+                &store,
+                &path,
+                &VerifiedRangeTarget {
+                    expected_bytes: encoded.len() as u64 - 1,
+                    expected_header_sha256: None,
+                },
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(wrong_size, Error::Corrupt(_)),
+            "got {wrong_size:?}"
+        );
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+
+        let mut corrupt_header = encoded.to_vec();
+        corrupt_header[20] ^= 0xFF;
+        let corrupt_path = ::object_store::path::Path::from("corrupt-header");
+        store
+            .put(&corrupt_path, Bytes::from(corrupt_header).into())
+            .await
+            .unwrap();
+        let bad_header = codec
+            .open_plaintext_ranges(
+                &key_ctx,
+                &store,
+                &corrupt_path,
+                std::slice::from_ref(&(0..64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bad_header, Error::Corrupt(_)),
+            "got {bad_header:?}"
+        );
+        assert_eq!(
+            codec.range_cipher_buffer_units.available_permits(),
+            codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_decrypt_deadlines_reject_work_and_preserve_capacity_classification() {
+        use ::object_store::ObjectStoreExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingUnwrapKeys {
+            inner: LocalKeyManager,
+            unwraps: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl KeyManager for CountingUnwrapKeys {
+            async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+                self.inner.generate_data_key(context).await
+            }
+
+            async fn unwrap_data_key(
+                &self,
+                context: &KeyContext,
+                wrapped: &WrappedKey,
+            ) -> Result<SecretKey> {
+                self.unwraps.fetch_add(1, Ordering::SeqCst);
+                self.inner.unwrap_data_key(context, wrapped).await
+            }
+        }
+
+        let keys = Arc::new(CountingUnwrapKeys {
+            inner: LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([71; 32]))
+                .unwrap(),
+            unwraps: AtomicUsize::new(0),
+        });
+        let cpu = Arc::new(Semaphore::new(1));
+        let codec = EnvelopeCodec::with_cpu_budget(keys.clone(), cpu.clone())
+            .with_operation_limit(1)
+            .with_encryption_cpu_wait(Duration::from_secs(5))
+            .with_max_in_flight_range_cipher_bytes(256 * 1024);
+        let ctx = range_test_context();
+        let small_encoded = codec.encrypt(&ctx, b"small inline payload").await.unwrap();
+        let large_payload = pseudo_random_bytes(SMALL_PAYLOAD_INLINE_BYTES + CHUNK_BYTES, 9292);
+        let large_encoded = codec.encrypt(&ctx, &large_payload).await.unwrap();
+
+        let store = GatedRangeStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store
+            .put(&path, large_encoded.clone().into())
+            .await
+            .unwrap();
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let expired = tokio::time::Instant::now() - Duration::from_millis(1);
+
+        // 1. Free queues + expired deadline must reject immediately before unwrap or I/O.
+        let small_err = codec
+            .decrypt_bytes_until(&ctx, small_encoded.clone(), expired)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(small_err, Error::Dependency(ref msg) if msg == "decryption deadline exceeded"),
+            "small expired decrypt must fail with deadline exceeded, got {small_err:?}"
+        );
+        let large_err = codec
+            .decrypt_bytes_until(&ctx, large_encoded.clone(), expired)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(large_err, Error::Dependency(ref msg) if msg == "decryption deadline exceeded"),
+            "large expired decrypt must fail with deadline exceeded, got {large_err:?}"
+        );
+        assert_eq!(keys.unwraps.load(Ordering::SeqCst), 0);
+
+        let range_err = codec
+            .open_plaintext_ranges_inner_with_options(
+                &ctx,
+                &store,
+                &path,
+                std::slice::from_ref(&(0..64)),
+                None,
+                false,
+                codec.physical_read_cost_model.max_coalesced_span_bytes,
+                PhysicalReadPolicy::Adaptive,
+                Some(expired),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                range_err,
+                ClassifiedRangeError::Other(Error::Dependency(ref msg)) if msg == "decryption deadline exceeded"
+            ),
+            "expired range decrypt must reject before store reads, got {range_err:?}"
+        );
+        assert_eq!(store.get_opts_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get_ranges_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Direct semaphore helpers reject expired deadlines when permits are free, yet preserve
+        // Capacity classification when local queues are exhausted.
+        let free_sem_err = EnvelopeCodec::acquire_bounded_permits_until(
+            &codec.operations,
+            1,
+            Duration::from_secs(5),
+            expired,
+            "decryption operations",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(free_sem_err, Error::Dependency(ref msg) if msg == "decryption deadline exceeded"),
+            "got {free_sem_err:?}"
+        );
+        let free_cpu_err = codec
+            .acquire_decrypt_cpu_until(expired)
+            .await
+            .err()
+            .expect("expired free CPU must error");
+        assert!(
+            matches!(free_cpu_err, Error::Dependency(ref msg) if msg == "decryption deadline exceeded"),
+            "got {free_cpu_err:?}"
+        );
+
+        let op_occupied = codec.operations.clone().try_acquire_owned().unwrap();
+        let op_cap_err = codec
+            .decrypt_bytes_until(&ctx, small_encoded, expired)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(op_cap_err, Error::Capacity(ref msg) if msg == "decryption operations"),
+            "exhausted operations + expired deadline must preserve Capacity, got {op_cap_err:?}"
+        );
+        drop(op_occupied);
+
+        let cpu_occupied = cpu.clone().try_acquire_owned().unwrap();
+        let cpu_cap_err = codec
+            .acquire_decrypt_cpu_until(expired)
+            .await
+            .err()
+            .expect("expired exhausted CPU must return capacity error");
+        assert!(
+            matches!(cpu_cap_err, Error::Capacity(ref msg) if msg == "decryption CPU tasks"),
+            "exhausted CPU + expired deadline must preserve Capacity, got {cpu_cap_err:?}"
+        );
+        drop(cpu_occupied);
     }
 }

@@ -39,6 +39,20 @@ pub trait ObjectCipher: Send + Sync {
     async fn encrypt(&self, context: &ScopedContext, plaintext: &[u8]) -> Result<Bytes>;
     async fn decrypt(&self, context: &ScopedContext, encoded: Bytes) -> Result<Bytes>;
 
+    /// Authenticate and decrypt an object payload bounded by the caller's deadline.
+    ///
+    /// Compatibility default delegates to [`Self::decrypt`], ignoring `_deadline`, and relies on
+    /// an enclosing caller timeout. Implementations with local queues or admission budgets should
+    /// override this to preserve local capacity error classification at deadline expiry.
+    async fn decrypt_with_deadline(
+        &self,
+        context: &ScopedContext,
+        encoded: Bytes,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Bytes> {
+        self.decrypt(context, encoded).await
+    }
+
     /// Optionally authenticate and decrypt plaintext byte ranges directly from `store`
     /// without downloading the full object. Returns `Ok(None)` to fall back to full `decrypt`.
     async fn decrypt_ranges(
@@ -51,6 +65,33 @@ pub trait ObjectCipher: Send + Sync {
         _ranges: &[std::ops::Range<u64>],
     ) -> std::result::Result<Option<Vec<Bytes>>, RangeDecryptError> {
         Ok(None)
+    }
+
+    /// Authenticate and decrypt plaintext byte ranges bounded by the caller's deadline.
+    ///
+    /// Compatibility default delegates to [`Self::decrypt_ranges`], ignoring `_deadline`, and
+    /// relies on an enclosing caller timeout. Implementations with local queues or admission
+    /// budgets should override this to preserve local capacity error classification.
+    #[allow(clippy::too_many_arguments)]
+    async fn decrypt_ranges_with_deadline(
+        &self,
+        context: &ScopedContext,
+        store: &dyn object_store::ObjectStore,
+        path: &object_store::path::Path,
+        expected_bytes: u64,
+        expected_header_sha256: Option<[u8; 32]>,
+        ranges: &[std::ops::Range<u64>],
+        _deadline: tokio::time::Instant,
+    ) -> std::result::Result<Option<Vec<Bytes>>, RangeDecryptError> {
+        self.decrypt_ranges(
+            context,
+            store,
+            path,
+            expected_bytes,
+            expected_header_sha256,
+            ranges,
+        )
+        .await
     }
 
     /// Compute an authenticated header digest from verified immutable ciphertext bytes

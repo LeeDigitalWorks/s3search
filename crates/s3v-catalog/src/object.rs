@@ -55,6 +55,61 @@ impl ObjectCipher for DynamicCipher {
         self.0.decrypt(context, encoded).await
     }
 
+    async fn decrypt_with_deadline(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        encoded: Bytes,
+        deadline: tokio::time::Instant,
+    ) -> s3v_objstore::Result<Bytes> {
+        self.0
+            .decrypt_with_deadline(context, encoded, deadline)
+            .await
+    }
+
+    async fn decrypt_ranges(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        store: &dyn object_store::ObjectStore,
+        path: &object_store::path::Path,
+        expected_bytes: u64,
+        expected_header_sha256: Option<[u8; 32]>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
+        self.0
+            .decrypt_ranges(
+                context,
+                store,
+                path,
+                expected_bytes,
+                expected_header_sha256,
+                ranges,
+            )
+            .await
+    }
+
+    async fn decrypt_ranges_with_deadline(
+        &self,
+        context: &s3v_format::layout::ScopedContext,
+        store: &dyn object_store::ObjectStore,
+        path: &object_store::path::Path,
+        expected_bytes: u64,
+        expected_header_sha256: Option<[u8; 32]>,
+        ranges: &[std::ops::Range<u64>],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
+        self.0
+            .decrypt_ranges_with_deadline(
+                context,
+                store,
+                path,
+                expected_bytes,
+                expected_header_sha256,
+                ranges,
+                deadline,
+            )
+            .await
+    }
+
     fn inspect(_encoded: &[u8]) -> s3v_objstore::Result<s3v_objstore::CipherIdentity> {
         Err(s3v_objstore::Error::Invalid(
             "dynamic cipher inspection unavailable".into(),

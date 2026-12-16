@@ -144,11 +144,11 @@ Controls [`s3search-native-api`](openapi/native-v1.yaml) only; does not alter S3
 | Field | Default | Valid Range | Env Override | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `max_operations` | `32` | `1..=1024` | `S3SEARCH_MAX_OPERATIONS` | Concurrent engine operations allowed inside a node. |
-| `max_cpu_tasks` | `16` | `1..=256` | `S3SEARCH_MAX_CPU_TASKS` | Foreground compute permit budget (scoring, query execution, WAL decoding). |
+| `max_cpu_tasks` | `16` | `1..=256` | `S3SEARCH_MAX_CPU_TASKS` | Foreground compute permit budget (scoring, query execution, WAL decoding). Eager candidate batch decoding uses a separate bounded semaphore derived from `clamp(max_cpu_tasks / 2, 1, 16)`, giving a combined foreground compute ceiling of `max_cpu_tasks + clamp(max_cpu_tasks / 2, 1, 16)`. |
 | `max_background_operations` | `4` | `1..=256` | `S3SEARCH_MAX_BACKGROUND_OPERATIONS` | Concurrent background checkpoint/compaction workers. When `max_cpu_tasks >= 2`, compaction CPU gets an isolated budget (`max(1, cpu_tasks / 4)`). |
 | `max_immutable_io` | `16` | `1..=1024` | `S3SEARCH_MAX_IMMUTABLE_IO` | Concurrent immutable object GET/PUT permits against object storage. |
 | `max_conditional_operations` | `64` | `2..=1024` | `S3SEARCH_MAX_CONDITIONAL_OPERATIONS` | Concurrent conditional CAS (`If-Match` / `If-None-Match`) metadata/root operations. |
-| `max_crypto_operations` | `null` | `1..=256` | `S3SEARCH_MAX_CRYPTO_OPERATIONS` | Optional bound on concurrent envelope encrypt/decrypt operations. |
+| `max_crypto_operations` | `null` (`clamp(max_cpu_tasks * 8, 128, 512)`) | `1..=512` | `S3SEARCH_MAX_CRYPTO_OPERATIONS` | Concurrent envelope encrypt/decrypt operations (defaults to `clamp(max_cpu_tasks * 8, 128, 512)` when unset). `S3SEARCH_ENCRYPT_CPU_WAIT_MS` also bounds waits for decrypt operation and range-buffer admission within the 10s read deadline. |
 
 ### `memory` — Decode & Build Memory Budgets (MiB)
 

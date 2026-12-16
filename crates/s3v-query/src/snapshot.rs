@@ -175,6 +175,8 @@ pub struct SnapshotCache {
     decoded_centroid_pages: SharedDecodedCentroidPageBudget,
     centroid_reads: Semaphore,
     centroid_read_window: usize,
+    candidate_decode: Arc<Semaphore>,
+    candidate_decode_limit: usize,
     centroid_scoring_cpu_wait: Duration,
     posting_cpu_wait_budget: Option<Duration>,
     #[cfg(test)]

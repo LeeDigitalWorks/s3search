@@ -272,6 +272,16 @@ impl SnapshotCache {
         self.inner.protected_ann_read_permits()
     }
 
+    pub(crate) fn with_candidate_decode_limit(mut self, limit: usize) -> Self {
+        self.inner = self.inner.with_candidate_decode_limit(limit);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidate_decode_limit(&self) -> usize {
+        self.inner.candidate_decode_limit()
+    }
+
     pub(crate) fn set_centroid_page_scratch_budget(
         &mut self,
         bytes: usize,

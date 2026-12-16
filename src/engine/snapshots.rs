@@ -368,13 +368,18 @@ impl Engine {
         self.with_checkpoint_cache_policy(bytes, false)
     }
 
+    pub(crate) fn candidate_decode_limit_for_cpu(cpu_tasks: usize) -> usize {
+        (cpu_tasks / 2).clamp(1, 16)
+    }
+
     pub fn with_checkpoint_cache_policy(mut self, bytes: usize, reuse_replay: bool) -> Self {
         if bytes != 0 {
             let mut cache = query::snapshot::SnapshotCache::new_with_replay_cache(
                 bytes,
                 self.metrics.clone(),
                 reuse_replay,
-            );
+            )
+            .with_candidate_decode_limit(Self::candidate_decode_limit_for_cpu(self.cpu_tasks));
             self.propagate_shared_decoded_value_budget(&mut cache);
             self.propagate_centroid_page_scratch_budget(&mut cache);
             if let Some(per_tenant) = self.per_tenant_cache_budget {
@@ -876,6 +881,13 @@ impl Engine {
             .map(|cache| cache.protected_ann_read_permits())
     }
 
+    #[cfg(test)]
+    pub(crate) fn candidate_decode_limit(&self) -> Option<usize> {
+        self.checkpoint_cache
+            .as_ref()
+            .map(|cache| cache.candidate_decode_limit())
+    }
+
     pub fn snapshot_cache_resident_inventory(
         &self,
     ) -> Vec<s3v_query::snapshot::ResidentCacheEntry> {
@@ -915,7 +927,8 @@ impl Engine {
             live_wal_budget,
             self.metrics.clone(),
         )
-        .with_centroid_read_window(read_window);
+        .with_centroid_read_window(read_window)
+        .with_candidate_decode_limit(Self::candidate_decode_limit_for_cpu(self.cpu_tasks));
         self.propagate_shared_decoded_value_budget(&mut cache);
         self.propagate_centroid_page_scratch_budget(&mut cache);
         if let Some(per_tenant) = self.per_tenant_cache_budget {

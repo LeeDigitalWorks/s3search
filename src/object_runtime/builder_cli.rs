@@ -116,7 +116,7 @@ pub(super) async fn load_optional_codec(tenant: &str) -> Result<Option<Arc<Envel
         let crypto_operations = integer(
             "S3SEARCH_MAX_CRYPTO_OPERATIONS",
             1..=crate::crypto::MAX_ENVELOPE_OPERATIONS,
-            (cpu_tasks * 4).clamp(64, crate::crypto::MAX_ENVELOPE_OPERATIONS),
+            super::default_crypto_operations(cpu_tasks),
         )?;
         let wait = Duration::from_millis(integer(
             "S3SEARCH_ENCRYPT_CPU_WAIT_MS",
@@ -137,7 +137,7 @@ pub(super) async fn load_optional_codec(tenant: &str) -> Result<Option<Arc<Envel
     let crypto_operations = integer(
         "S3SEARCH_MAX_CRYPTO_OPERATIONS",
         1..=crate::crypto::MAX_ENVELOPE_OPERATIONS,
-        (cpu_tasks * 4).clamp(64, crate::crypto::MAX_ENVELOPE_OPERATIONS),
+        super::default_crypto_operations(cpu_tasks),
     )?;
     let wait = Duration::from_millis(integer(
         "S3SEARCH_ENCRYPT_CPU_WAIT_MS",

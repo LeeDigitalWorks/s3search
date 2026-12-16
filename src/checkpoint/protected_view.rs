@@ -978,6 +978,17 @@ macro_rules! impl_protected_view {
                 reference: &ObjectRef,
                 encoding: s3v_index::Encoding,
             ) -> QueryResult<Arc<dyn ProtectedCandidateBatch>> {
+                self.read_candidate_batch_with_cpu(store, reference, encoding, None)
+                    .await
+            }
+
+            async fn read_candidate_batch_with_cpu(
+                &self,
+                store: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                encoding: s3v_index::Encoding,
+                cpu: Option<s3v_query::snapshot::CandidateDecodeBudget>,
+            ) -> QueryResult<Arc<dyn ProtectedCandidateBatch>> {
                 let checkpoint = &self.checkpoint;
                 require_centroid_reference(checkpoint, reference, false)?;
                 if checkpoint.compact_encoding() != Some(encoding) {
@@ -988,7 +999,8 @@ macro_rules! impl_protected_view {
                 let payload = crate::storage::BlobStore::get(&store_adapter, reference)
                     .await
                     .map_err(QueryError::backend)?;
-                let (payload, colocated_rerank) =
+                let full_len = payload.len();
+                let (payload, colocated_rerank, colocated_backing_bytes) =
                     if !bundled && payload.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
                         let (postings_range, rerank_range) =
                             s3v_format::decode_colocated_cluster_block(&payload)
@@ -997,19 +1009,23 @@ macro_rules! impl_protected_view {
                         (
                             payload.slice(postings_range),
                             Some(payload.slice(rerank_range)),
+                            full_len,
                         )
                     } else {
-                        (payload, None)
+                        (payload, None, 0)
                     };
-                Ok(Arc::new(RootCandidateBatch {
+                let batch = decode_candidate_batch_with_cpu_hook(
                     payload,
                     encoding,
-                    dimension: checkpoint.schema.dimension,
+                    checkpoint.schema.dimension,
                     bundled,
                     colocated_rerank,
-                    decoded: std::sync::OnceLock::new(),
-                    decode_lock: parking_lot::Mutex::new(()),
-                }))
+                    colocated_backing_bytes,
+                    cpu,
+                    || {},
+                )
+                .await?;
+                Ok(Arc::new(batch))
             }
         }
     };
@@ -1107,61 +1123,165 @@ fn candidate_frames(payload: &[u8]) -> QueryResult<Vec<(usize, Range<usize>)>> {
         .map_err(QueryError::backend)
 }
 
-type DecodedBatchFrames<'a> = std::result::Result<
-    &'a [(usize, s3v_index::compact_candidates::OwnedPage)],
-    Vec<(usize, Range<usize>)>,
->;
+enum CandidateBatchData {
+    Raw(Bytes),
+    Decoded(Vec<(usize, s3v_index::compact_candidates::OwnedPage)>),
+}
 
 struct RootCandidateBatch {
+    data: CandidateBatchData,
+    encoding: s3v_index::Encoding,
+    dimension: usize,
+    bundled: bool,
+    colocated_rerank: Option<Bytes>,
+    // Full allocation size when `colocated_rerank` aliases a colocated block buffer, so
+    // `resident_bytes_estimate` accounts for retained backing memory after `payload` drops.
+    colocated_backing_bytes: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decode_candidate_batch_with_cpu_hook(
     payload: Bytes,
     encoding: s3v_index::Encoding,
     dimension: usize,
     bundled: bool,
     colocated_rerank: Option<Bytes>,
-    decoded: std::sync::OnceLock<Vec<(usize, s3v_index::compact_candidates::OwnedPage)>>,
-    decode_lock: parking_lot::Mutex<()>,
+    colocated_backing_bytes: usize,
+    cpu: Option<s3v_query::snapshot::CandidateDecodeBudget>,
+    on_decode: impl FnOnce() + Send + 'static,
+) -> QueryResult<RootCandidateBatch> {
+    if dimension == 0 {
+        return Ok(RootCandidateBatch::from_payload(
+            payload,
+            encoding,
+            dimension,
+            bundled,
+            colocated_rerank,
+            colocated_backing_bytes,
+        ));
+    }
+    let Some(budget) = cpu else {
+        on_decode();
+        return Ok(RootCandidateBatch::from_payload(
+            payload,
+            encoding,
+            dimension,
+            bundled,
+            colocated_rerank,
+            colocated_backing_bytes,
+        ));
+    };
+    let query_permit = if let Some(gate) = budget.query_gate {
+        Some(
+            gate.acquire_owned()
+                .await
+                .map_err(|_| QueryError::Capacity("CPU operations".into()))?,
+        )
+    } else {
+        None
+    };
+    let raw_permit = match budget.shared.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) if budget.wait.is_zero() => {
+            return Err(QueryError::Capacity("CPU operations".into()));
+        }
+        Err(_) => tokio::time::timeout(
+            budget.wait,
+            s3v_query::snapshot::checkpoint_cpu_trace::acquire(
+                budget.shared,
+                "candidate_decode",
+                s3v_objstore::cpu_owner_label,
+            ),
+        )
+        .await
+        .map_err(|_| QueryError::Capacity("CPU operations".into()))?
+        .map_err(|_| QueryError::Capacity("CPU operations".into()))?,
+    };
+    let permit = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
+        raw_permit,
+        "candidate_decode",
+        s3v_objstore::cpu_owner_label,
+    );
+    if payload.len() > 64 * 1024 {
+        tokio::task::spawn_blocking(move || {
+            let _query_permit = query_permit;
+            let _permit = permit;
+            on_decode();
+            RootCandidateBatch::from_payload(
+                payload,
+                encoding,
+                dimension,
+                bundled,
+                colocated_rerank,
+                colocated_backing_bytes,
+            )
+        })
+        .await
+        .map_err(|err| {
+            QueryError::backend(std::io::Error::other(format!(
+                "candidate batch decode task failed: {err}"
+            )))
+        })
+    } else {
+        let _query_permit = query_permit;
+        let _permit = permit;
+        on_decode();
+        Ok(RootCandidateBatch::from_payload(
+            payload,
+            encoding,
+            dimension,
+            bundled,
+            colocated_rerank,
+            colocated_backing_bytes,
+        ))
+    }
 }
 
 impl RootCandidateBatch {
-    fn decoded_frames(&self, single_member: usize) -> QueryResult<DecodedBatchFrames<'_>> {
-        // This synchronous entry point runs under the query's existing CPU permit.
-        // Cache decoded & validated OwnedPages after the first load while keeping malformed
-        // compact frames deferred to scoring, preserving the bundle-only framing error boundary.
-        if let Some(cached) = self.decoded.get() {
-            return Ok(Ok(cached.as_slice()));
-        }
-        let _guard = self.decode_lock.lock();
-        if let Some(cached) = self.decoded.get() {
-            return Ok(Ok(cached.as_slice()));
-        }
-        let frames = if self.bundled {
-            candidate_frames(&self.payload)?
+    fn from_payload(
+        payload: Bytes,
+        encoding: s3v_index::Encoding,
+        dimension: usize,
+        bundled: bool,
+        colocated_rerank: Option<Bytes>,
+        colocated_backing_bytes: usize,
+    ) -> Self {
+        let data = if dimension > 0 {
+            let decoded = if bundled {
+                candidate_frames(&payload).ok().and_then(|frames| {
+                    frames
+                        .into_iter()
+                        .map(|(member, range)| {
+                            s3v_index::compact_candidates::decode_owned(
+                                &payload[range],
+                                encoding,
+                                dimension,
+                            )
+                            .ok()
+                            .map(|page| (member, page))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+            } else {
+                s3v_index::compact_candidates::decode_owned(&payload, encoding, dimension)
+                    .ok()
+                    .map(|page| vec![(0, page)])
+            };
+            match decoded {
+                Some(pages) => CandidateBatchData::Decoded(pages),
+                None => CandidateBatchData::Raw(payload),
+            }
         } else {
-            vec![(single_member, 0..self.payload.len())]
+            CandidateBatchData::Raw(payload)
         };
-        if self.dimension > 0 {
-            let mut decoded_pages = Vec::with_capacity(frames.len());
-            let mut all_ok = true;
-            for &(member, ref range) in &frames {
-                if let Ok(page) = s3v_index::compact_candidates::decode_owned(
-                    &self.payload[range.clone()],
-                    self.encoding,
-                    self.dimension,
-                ) {
-                    decoded_pages.push((member, page));
-                } else {
-                    all_ok = false;
-                    break;
-                }
-            }
-            if all_ok {
-                let _ = self.decoded.set(decoded_pages);
-                if let Some(cached) = self.decoded.get() {
-                    return Ok(Ok(cached.as_slice()));
-                }
-            }
+        Self {
+            data,
+            encoding,
+            dimension,
+            bundled,
+            colocated_rerank,
+            colocated_backing_bytes,
         }
-        Ok(Err(frames))
     }
 }
 
@@ -1180,51 +1300,35 @@ impl ProtectedCandidateBatch for RootCandidateBatch {
     }
 
     fn resident_bytes_estimate(&self) -> usize {
-        let base = std::mem::size_of::<Self>()
-            .saturating_add(self.payload.len())
-            .saturating_add(self.colocated_rerank.as_ref().map_or(0, Bytes::len));
-        let decoded_bytes = if let Some(cached) = self.decoded.get() {
-            cached.iter().fold(
+        let rerank_bytes = if self.colocated_backing_bytes > 0 {
+            self.colocated_backing_bytes
+        } else {
+            self.colocated_rerank.as_ref().map_or(0, Bytes::len)
+        };
+        let raw_payload_bytes = match &self.data {
+            CandidateBatchData::Raw(payload) if self.colocated_backing_bytes == 0 => payload.len(),
+            CandidateBatchData::Raw(_) | CandidateBatchData::Decoded(_) => 0,
+        };
+        let decoded_bytes = match &self.data {
+            CandidateBatchData::Decoded(cached) => cached.iter().fold(
                 cached.capacity().saturating_mul(std::mem::size_of::<(
                     usize,
                     s3v_index::compact_candidates::OwnedPage,
                 )>()),
-                |acc, (_, page)| acc.saturating_add(page.resident_bytes()),
-            )
-        } else if self.dimension == 0 {
-            0
-        } else if self.bundled {
-            match candidate_frames(&self.payload) {
-                Ok(frames) => frames.iter().fold(
-                    frames.len().saturating_mul(std::mem::size_of::<(
-                        usize,
-                        s3v_index::compact_candidates::OwnedPage,
-                    )>()),
-                    |acc, (_, range)| {
-                        acc.saturating_add(s3v_index::compact_candidates::estimate_decoded_bytes(
-                            &self.payload[range.clone()],
-                            self.encoding,
-                            self.dimension,
-                        ))
-                    },
-                ),
-                Err(_) => self.payload.len().saturating_mul(4),
-            }
-        } else {
-            std::mem::size_of::<(usize, s3v_index::compact_candidates::OwnedPage)>().saturating_add(
-                s3v_index::compact_candidates::estimate_decoded_bytes(
-                    &self.payload,
-                    self.encoding,
-                    self.dimension,
-                ),
-            )
+                |acc, (_, page)| acc.saturating_add(page.heap_bytes()),
+            ),
+            // Immutable Raw batches never decode later, so charge only retained raw backing.
+            CandidateBatchData::Raw(_) => 0,
         };
-        base.saturating_add(decoded_bytes)
+        std::mem::size_of::<Self>()
+            .saturating_add(rerank_bytes)
+            .saturating_add(raw_payload_bytes)
+            .saturating_add(decoded_bytes)
     }
 
     fn frame_for_member(&self, member: usize) -> QueryResult<Option<CandidateFrame<'_>>> {
-        match self.decoded_frames(member)? {
-            Ok(cached) => Ok(if self.bundled {
+        match &self.data {
+            CandidateBatchData::Decoded(cached) => Ok(if self.bundled {
                 cached
                     .iter()
                     .find(|(frame_member, _)| *frame_member == member)
@@ -1234,18 +1338,25 @@ impl ProtectedCandidateBatch for RootCandidateBatch {
                     .first()
                     .map(|(_, page)| CandidateFrame::from_decoded(page))
             }),
-            Err(frames) => Ok(frames
-                .into_iter()
-                .find(|(frame_member, _)| *frame_member == member)
-                .map(|(_, range)| {
-                    CandidateFrame::from_plaintext(&self.payload[range], self.encoding)
-                })),
+            CandidateBatchData::Raw(payload) => {
+                let frames = if self.bundled {
+                    candidate_frames(payload)?
+                } else {
+                    vec![(member, 0..payload.len())]
+                };
+                Ok(frames
+                    .into_iter()
+                    .find(|(frame_member, _)| *frame_member == member)
+                    .map(|(_, range)| {
+                        CandidateFrame::from_plaintext(&payload[range], self.encoding)
+                    }))
+            }
         }
     }
 
     fn frames(&self, single_member: usize) -> QueryResult<Vec<(usize, CandidateFrame<'_>)>> {
-        match self.decoded_frames(single_member)? {
-            Ok(cached) => Ok(if self.bundled {
+        match &self.data {
+            CandidateBatchData::Decoded(cached) => Ok(if self.bundled {
                 cached
                     .iter()
                     .map(|(member, page)| (*member, CandidateFrame::from_decoded(page)))
@@ -1256,15 +1367,22 @@ impl ProtectedCandidateBatch for RootCandidateBatch {
                     .map(|(_, page)| vec![(single_member, CandidateFrame::from_decoded(page))])
                     .unwrap_or_default()
             }),
-            Err(frames) => Ok(frames
-                .into_iter()
-                .map(|(member, range)| {
-                    (
-                        member,
-                        CandidateFrame::from_plaintext(&self.payload[range], self.encoding),
-                    )
-                })
-                .collect()),
+            CandidateBatchData::Raw(payload) => {
+                let frames = if self.bundled {
+                    candidate_frames(payload)?
+                } else {
+                    vec![(single_member, 0..payload.len())]
+                };
+                Ok(frames
+                    .into_iter()
+                    .map(|(member, range)| {
+                        (
+                            member,
+                            CandidateFrame::from_plaintext(&payload[range], self.encoding),
+                        )
+                    })
+                    .collect())
+            }
         }
     }
 }
@@ -1978,29 +2096,27 @@ mod tests {
 
     #[test]
     fn candidate_frames_defer_bundle_decoding_and_use_selected_single_member() {
-        let unbundled = RootCandidateBatch {
-            payload: Bytes::from_static(b"framed later by the query"),
-            encoding: s3v_index::Encoding::Int8,
-            dimension: 0,
-            bundled: false,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        };
+        let unbundled = RootCandidateBatch::from_payload(
+            Bytes::from_static(b"framed later by the query"),
+            s3v_index::Encoding::Int8,
+            0,
+            false,
+            None,
+            0,
+        );
         let frames = unbundled.frames(41).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].0, 41);
         drop(frames);
 
-        let bundled = RootCandidateBatch {
-            payload: Bytes::from_static(b"S3CB\x01\x00"),
-            encoding: s3v_index::Encoding::Int8,
-            dimension: 0,
-            bundled: true,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        };
+        let bundled = RootCandidateBatch::from_payload(
+            Bytes::from_static(b"S3CB\x01\x00"),
+            s3v_index::Encoding::Int8,
+            0,
+            true,
+            None,
+            0,
+        );
         let Err(error) = bundled.frames(0) else {
             panic!("malformed bundle must fail during synchronous frame decoding");
         };
@@ -2234,29 +2350,21 @@ mod tests {
         );
         let (bundled_payload, _) = bundles.into_iter().next().unwrap().into_parts();
 
-        let bundled = RootCandidateBatch {
-            payload: bundled_payload,
-            encoding: s3v_index::Encoding::Int8,
-            dimension: 2,
-            bundled: true,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        };
+        let bundled = RootCandidateBatch::from_payload(
+            bundled_payload,
+            s3v_index::Encoding::Int8,
+            2,
+            true,
+            None,
+            0,
+        );
         assert!(bundled.frame_for_member(0).unwrap().is_some());
         assert!(bundled.frame_for_member(1).unwrap().is_some());
         assert!(bundled.frame_for_member(99).unwrap().is_none());
         assert_eq!(bundled.frames(0).unwrap().len(), 2);
 
-        let unbundled = RootCandidateBatch {
-            payload: f0,
-            encoding: s3v_index::Encoding::Int8,
-            dimension: 2,
-            bundled: false,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        };
+        let unbundled =
+            RootCandidateBatch::from_payload(f0, s3v_index::Encoding::Int8, 2, false, None, 0);
         assert!(unbundled.frame_for_member(7).unwrap().is_some());
         assert_eq!(unbundled.frames(7).unwrap().len(), 1);
     }
@@ -2292,15 +2400,14 @@ mod tests {
                     .map(|(ordinal, doc)| (ordinal as u32, doc)),
             )
             .unwrap();
-            let batch = RootCandidateBatch {
-                payload: payload.clone(),
+            let batch = RootCandidateBatch::from_payload(
+                payload.clone(),
                 encoding,
-                dimension: dim,
-                bundled: false,
-                colocated_rerank: Some(Bytes::from(vec![0u8; 256])),
-                decoded: std::sync::OnceLock::new(),
-                decode_lock: parking_lot::Mutex::new(()),
-            };
+                dim,
+                false,
+                Some(Bytes::from(vec![0u8; 256])),
+                0,
+            );
             let pre_estimate = batch.resident_bytes_estimate();
             assert_eq!(batch.frames(0).unwrap().len(), 1);
             let actual = batch.resident_bytes_estimate();
@@ -2355,15 +2462,14 @@ mod tests {
             crate::checkpoint::BundleProfile::Standard,
         );
         let (bundled_payload, _) = bundles.into_iter().next().unwrap().into_parts();
-        let bundled = RootCandidateBatch {
-            payload: bundled_payload,
-            encoding: s3v_index::Encoding::ExRaBitQ4,
-            dimension: dim,
-            bundled: true,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        };
+        let bundled = RootCandidateBatch::from_payload(
+            bundled_payload,
+            s3v_index::Encoding::ExRaBitQ4,
+            dim,
+            true,
+            None,
+            0,
+        );
         let pre_bundled = bundled.resident_bytes_estimate();
         assert_eq!(bundled.frames(0).unwrap().len(), 2);
         let actual_bundled = bundled.resident_bytes_estimate();
@@ -2544,7 +2650,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_batch_concurrent_decoded_frames_single_flight() {
+    fn candidate_batch_concurrent_reads_of_eagerly_decoded_and_raw_fallback_frames() {
         let doc = |key: &str, seq: u64, vector: Vec<f32>| VersionedDocument {
             sequence: seq,
             document: Document {
@@ -2594,15 +2700,14 @@ mod tests {
         );
         let (bundled_payload, _) = bundles.into_iter().next().unwrap().into_parts();
 
-        let batch = Arc::new(RootCandidateBatch {
-            payload: bundled_payload,
-            encoding: s3v_index::Encoding::Int8,
-            dimension: 2,
-            bundled: true,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        });
+        let batch = Arc::new(RootCandidateBatch::from_payload(
+            bundled_payload,
+            s3v_index::Encoding::Int8,
+            2,
+            true,
+            None,
+            0,
+        ));
 
         let threads = 8usize;
         let barrier = Arc::new(std::sync::Barrier::new(threads));
@@ -2623,19 +2728,20 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
-        let cached = batch.decoded.get().expect("OnceLock populated");
+        let CandidateBatchData::Decoded(ref cached) = batch.data else {
+            panic!("valid bundled payload must decode eagerly");
+        };
         assert_eq!(cached.len(), 2);
 
-        // Malformed compact frames remain non-sticky under concurrent calls.
-        let malformed = Arc::new(RootCandidateBatch {
-            payload: Bytes::from_static(b"not-a-valid-compact-frame"),
-            encoding: s3v_index::Encoding::Int8,
-            dimension: 2,
-            bundled: false,
-            colocated_rerank: None,
-            decoded: std::sync::OnceLock::new(),
-            decode_lock: parking_lot::Mutex::new(()),
-        });
+        // Malformed compact frames fall back to Raw so scoring preserves the error boundary.
+        let malformed = Arc::new(RootCandidateBatch::from_payload(
+            Bytes::from_static(b"not-a-valid-compact-frame"),
+            s3v_index::Encoding::Int8,
+            2,
+            false,
+            None,
+            0,
+        ));
         let barrier2 = Arc::new(std::sync::Barrier::new(4));
         let mut bad_handles = Vec::with_capacity(4);
         for _ in 0..4 {
@@ -2643,13 +2749,237 @@ mod tests {
             let barrier2 = Arc::clone(&barrier2);
             bad_handles.push(std::thread::spawn(move || {
                 barrier2.wait();
-                let result = malformed.decoded_frames(3).unwrap();
-                assert!(result.is_err());
+                let frames = malformed.frames(3).unwrap();
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].0, 3);
             }));
         }
         for handle in bad_handles {
             handle.join().unwrap();
         }
-        assert!(malformed.decoded.get().is_none());
+        assert!(matches!(malformed.data, CandidateBatchData::Raw(_)));
+    }
+
+    #[test]
+    fn root_candidate_batch_eager_decode_drops_raw_payload_and_tracks_colocated_backing() {
+        let dim = 16usize;
+        let docs: Vec<VersionedDocument> = (0..16u64)
+            .map(|i| VersionedDocument {
+                sequence: i + 1,
+                document: Document {
+                    key: format!("doc-{i:04}"),
+                    vector: vec![(i as f32) * 0.25 + 1.0; dim],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let center = vec![0.5_f64; dim];
+        let payload = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::ExRaBitQ4,
+            Metric::Cosine,
+            &center,
+            dim,
+            docs.iter()
+                .enumerate()
+                .map(|(ordinal, doc)| (ordinal as u32, doc)),
+        )
+        .unwrap();
+        let payload_len = payload.len();
+        let non_colocated = RootCandidateBatch::from_payload(
+            payload.clone(),
+            s3v_index::Encoding::ExRaBitQ4,
+            dim,
+            false,
+            None,
+            0,
+        );
+        let CandidateBatchData::Decoded(ref pages) = non_colocated.data else {
+            panic!("valid compact payload must decode eagerly");
+        };
+        let independent_heap_sum: usize = pages
+            .iter()
+            .map(|(_, p)| {
+                p.resident_bytes() - std::mem::size_of::<s3v_index::compact_candidates::OwnedPage>()
+            })
+            .sum();
+        let expected_decoded_only = std::mem::size_of::<RootCandidateBatch>()
+            + pages.capacity()
+                * std::mem::size_of::<(usize, s3v_index::compact_candidates::OwnedPage)>()
+            + independent_heap_sum;
+        assert_eq!(
+            non_colocated.resident_bytes_estimate(),
+            expected_decoded_only
+        );
+        assert!(
+            non_colocated.resident_bytes_estimate()
+                < std::mem::size_of::<RootCandidateBatch>()
+                    + pages.capacity()
+                        * std::mem::size_of::<(usize, s3v_index::compact_candidates::OwnedPage)>()
+                    + pages.iter().map(|(_, p)| p.resident_bytes()).sum::<usize>(),
+            "must not double-count inline OwnedPage struct size"
+        );
+
+        let raw_fallback = RootCandidateBatch::from_payload(
+            Bytes::from_static(b"invalid-compact-payload"),
+            s3v_index::Encoding::ExRaBitQ4,
+            dim,
+            false,
+            None,
+            0,
+        );
+        assert!(matches!(raw_fallback.data, CandidateBatchData::Raw(_)));
+        assert_eq!(
+            raw_fallback.resident_bytes_estimate(),
+            std::mem::size_of::<RootCandidateBatch>() + b"invalid-compact-payload".len()
+        );
+
+        let full_backing_len = payload_len + 512;
+        let colocated = RootCandidateBatch::from_payload(
+            payload,
+            s3v_index::Encoding::ExRaBitQ4,
+            dim,
+            false,
+            Some(Bytes::from(vec![1u8; 512])),
+            full_backing_len,
+        );
+        assert_eq!(
+            colocated.resident_bytes_estimate(),
+            expected_decoded_only + full_backing_len
+        );
+        assert_eq!(colocated.colocated_rerank_slice().unwrap().len(), 512);
+    }
+
+    #[tokio::test]
+    async fn candidate_batch_decode_holds_cpu_permit_across_async_cancellation_and_rejects_saturation()
+     {
+        let dim = 64usize;
+        let docs: Vec<VersionedDocument> = (0..1536u64)
+            .map(|i| VersionedDocument {
+                sequence: i + 1,
+                document: Document {
+                    key: format!("large-cancel-doc-{i:04}"),
+                    vector: vec![(i as f32) * 0.01 + 1.0; dim],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let center = vec![0.5_f64; dim];
+        let payload = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::ExRaBitQ4,
+            Metric::Cosine,
+            &center,
+            dim,
+            docs.iter()
+                .enumerate()
+                .map(|(ordinal, doc)| (ordinal as u32, doc)),
+        )
+        .unwrap();
+        assert!(
+            payload.len() > 64 * 1024,
+            "payload must exceed inline decode threshold to exercise spawn_blocking permit ownership"
+        );
+
+        let cpu = Arc::new(tokio::sync::Semaphore::new(1));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let blocking_task = tokio::spawn({
+            let payload = payload.clone();
+            let cpu = Arc::clone(&cpu);
+            async move {
+                decode_candidate_batch_with_cpu_hook(
+                    payload,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    dim,
+                    false,
+                    None,
+                    0,
+                    Some(s3v_query::snapshot::CandidateDecodeBudget {
+                        shared: cpu,
+                        wait: std::time::Duration::from_millis(50),
+                        query_gate: None,
+                    }),
+                    move || {
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    },
+                )
+                .await
+            }
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("blocking decode entered worker hook");
+        })
+        .await
+        .unwrap();
+        assert_eq!(cpu.available_permits(), 0);
+
+        blocking_task.abort();
+        let _ = blocking_task.await;
+        // Cancelled async caller dropped its handle, but the worker still owns the CPU permit.
+        assert_eq!(cpu.available_permits(), 0);
+
+        let err = match decode_candidate_batch_with_cpu_hook(
+            payload.clone(),
+            s3v_index::Encoding::ExRaBitQ4,
+            dim,
+            false,
+            None,
+            0,
+            Some(s3v_query::snapshot::CandidateDecodeBudget {
+                shared: Arc::clone(&cpu),
+                wait: std::time::Duration::ZERO,
+                query_gate: None,
+            }),
+            || {},
+        )
+        .await
+        {
+            Ok(_) => panic!("zero-wait saturated decode must fail with CPU capacity"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, QueryError::Capacity(ref msg) if msg == "CPU operations"),
+            "expected QueryError::Capacity(\"CPU operations\"), got {err:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        // Wait for the blocking worker closure (which drops the Permit after on_decode) to return the permit.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if cpu.available_permits() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("CPU permit returned after cancelled worker exited");
+
+        let recovered = decode_candidate_batch_with_cpu_hook(
+            payload,
+            s3v_index::Encoding::ExRaBitQ4,
+            dim,
+            false,
+            None,
+            0,
+            Some(s3v_query::snapshot::CandidateDecodeBudget {
+                shared: Arc::clone(&cpu),
+                wait: std::time::Duration::ZERO,
+                query_gate: None,
+            }),
+            || {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.frames(0).unwrap().len(), 1);
+        assert_eq!(cpu.available_permits(), 1);
     }
 }

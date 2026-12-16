@@ -245,6 +245,7 @@ pub(crate) fn capacity_resource(reason: &str) -> &'static str {
         "decryption CPU tasks" => "decrypt_cpu",
         "encryption CPU tasks" => "encrypt_cpu",
         "decryption operations" => "decrypt_operations",
+        "decryption range buffer" => "decrypt_buffer",
         "storage pending operation limit" => "storage_pending",
         "WAL fetch admission" => "wal_fetch_admission",
         "CPU operations" => "engine_cpu",

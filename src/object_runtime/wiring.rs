@@ -561,6 +561,12 @@ pub(super) fn lease_routing_enabled(
     Ok(!routes_file_configured && lease_ttl_ms > 0 && explicit.unwrap_or(true))
 }
 
+pub(super) fn default_crypto_operations(cpu_tasks: usize) -> usize {
+    cpu_tasks
+        .saturating_mul(8)
+        .clamp(128, crate::crypto::MAX_ENVELOPE_OPERATIONS)
+}
+
 pub(super) fn integer(
     name: &str,
     range: std::ops::RangeInclusive<usize>,
@@ -1758,10 +1764,11 @@ mod tests {
             .unwrap()
         };
 
-        for (cpu_tasks, expected_ram, expected_uncached) in [
-            (2usize, (8usize, 8usize), (4usize, 4usize)),
-            (16, (32, 32), (8, 8)),
-            (64, (64, 32), (16, 16)),
+        for (cpu_tasks, expected_ram, expected_uncached, expected_decode) in [
+            (1usize, (8usize, 8usize), (4usize, 4usize), 1usize),
+            (2, (8, 8), (4, 4), 1),
+            (16, (32, 32), (8, 8), 8),
+            (64, (64, 32), (16, 16), 16),
         ] {
             let ram_engine = configure_serving_reader_cache_with_options(
                 make_engine(cpu_tasks),
@@ -1783,6 +1790,32 @@ mod tests {
                 Some(expected_ram),
                 "RAM default ann_reads for cpu_tasks={cpu_tasks}"
             );
+            assert_eq!(
+                ram_engine.candidate_decode_limit(),
+                Some(expected_decode),
+                "RAM default candidate_decode_limit for cpu_tasks={cpu_tasks}"
+            );
+
+            let overridden_ann = configure_serving_reader_cache_with_options(
+                make_engine(cpu_tasks),
+                &ReaderCacheOptions {
+                    protected: true,
+                    protected_ram_cache: true,
+                    probes: 16,
+                    reuse_replay: false,
+                    verified_reuse: false,
+                    cache_bytes: 64 * 1024 * 1024,
+                    per_tenant_cache_mib: 0,
+                    protected_ann_reads: Some("64"),
+                    share_checkpoint_loads: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                overridden_ann.candidate_decode_limit(),
+                Some(expected_decode),
+                "ANN override must not inflate candidate_decode_limit for cpu_tasks={cpu_tasks}"
+            );
 
             let uncached_engine = configure_serving_reader_cache_with_options(
                 make_engine(cpu_tasks),
@@ -1803,6 +1836,11 @@ mod tests {
                 uncached_engine.protected_ann_read_permits(),
                 Some(expected_uncached),
                 "uncached default ann_reads for cpu_tasks={cpu_tasks}"
+            );
+            assert_eq!(
+                uncached_engine.candidate_decode_limit(),
+                Some(expected_decode),
+                "uncached default candidate_decode_limit for cpu_tasks={cpu_tasks}"
             );
         }
     }

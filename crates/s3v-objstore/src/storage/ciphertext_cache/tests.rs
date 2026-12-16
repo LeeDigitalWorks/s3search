@@ -1805,3 +1805,107 @@ fn legacy_reload_deduplicates_and_bounds_physical_verification_across_manifest_w
         assert!(survivor_path.exists());
     }
 }
+
+#[tokio::test]
+async fn disk_range_buffer_reservation_stays_held_across_cancellation_until_worker_exits() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = CheckpointDiskCacheLimits {
+        capacity_bytes: MIN_ENTRY_CHARGE * 16,
+        minimum_available_bytes: 0,
+    };
+    let mut cache = CiphertextCache::new_with_options(root.path(), limits, None, 2, false).unwrap();
+
+    let payload = |tag: u8, len: usize| -> (ObjectRef, Bytes) {
+        let mut raw = vec![tag; len];
+        raw[..4].copy_from_slice(b"S3SE");
+        let bytes = Bytes::from(raw);
+        let reference = ObjectRef {
+            key: format!("k/disk-range-cancel-{tag}"),
+            bytes: bytes.len() as u64,
+            sha256: checksum(&bytes),
+        };
+        (reference, bytes)
+    };
+    let (ref_a, bytes_a) = payload(0x61, 8192);
+    let (ref_b, bytes_b) = payload(0x62, 8192);
+
+    assert_eq!(
+        cache
+            .start_insert(&ref_a, bytes_a.clone(), Some([0x11; 32]))
+            .unwrap()
+            .await
+            .unwrap(),
+        CacheWriteOutcome::Stored
+    );
+    assert_eq!(
+        cache
+            .start_insert(&ref_b, bytes_b.clone(), Some([0x22; 32]))
+            .unwrap()
+            .await
+            .unwrap(),
+        CacheWriteOutcome::Stored
+    );
+    cache.idle().await;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let cache_mut = Arc::get_mut(&mut cache).expect("sole owner before opening backends");
+        cache_mut.set_range_buffer_unit_limit_for_test(2);
+        cache_mut.gate_reads_for_test(entered_tx, release_rx);
+    }
+
+    let super::OpenRangeReadOutcome::Hit(backend_a) =
+        cache.open_for_range_reads(&ref_a, true).await
+    else {
+        panic!("expected sparse hit for ref_a");
+    };
+    let super::OpenRangeReadOutcome::Hit(backend_b) =
+        cache.open_for_range_reads(&ref_b, true).await
+    else {
+        panic!("expected sparse hit for ref_b");
+    };
+
+    let loc_a = ObjectPath::from("k/disk-range-cancel-a");
+    let loc_b = ObjectPath::from("k/disk-range-cancel-b");
+    let task_a = tokio::spawn({
+        let backend_a = backend_a;
+        let loc_a = loc_a.clone();
+        async move {
+            backend_a
+                .get_ranges(&loc_a, std::slice::from_ref(&(0..8192)))
+                .await
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking disk range read entered read_gate");
+    })
+    .await
+    .unwrap();
+
+    // Cancel task_a while the blocking worker is mid-read; buffer reservation remains held.
+    task_a.abort();
+    let _ = task_a.await;
+    assert_eq!(cache.available_range_buffer_units(), 0);
+
+    let err = backend_b
+        .get_ranges(&loc_b, std::slice::from_ref(&(0..4096)))
+        .await
+        .unwrap_err();
+    assert_eq!(backend_b.failure_kind(), LocalDiskFailure::Busy, "{err:?}");
+
+    drop(release_tx);
+    tokio::time::timeout(Duration::from_secs(2), cache.idle())
+        .await
+        .expect("detached disk worker must exit and release disk permits");
+    assert_eq!(cache.available_range_buffer_units(), 2);
+
+    let slices_b = backend_b
+        .get_ranges(&loc_b, std::slice::from_ref(&(0..4096)))
+        .await
+        .unwrap();
+    assert_eq!(slices_b[0].as_ref(), &bytes_b[..4096]);
+    assert_eq!(cache.available_range_buffer_units(), 2);
+}

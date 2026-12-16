@@ -562,6 +562,18 @@ pub struct SelectedRerankRequest<'a> {
     pub index_cache: &'a super::ColumnarRerankIndexCache,
 }
 
+/// Bounded CPU admission policy for eager candidate-batch decoding.
+#[derive(Clone)]
+pub struct CandidateDecodeBudget {
+    /// Process-wide candidate decode concurrency semaphore.
+    pub shared: Arc<tokio::sync::Semaphore>,
+    /// Maximum time to wait for a permit from `shared`.
+    pub wait: std::time::Duration,
+    /// Optional per-query serializer acquired after storage I/O and before `shared`,
+    /// preserving parallel storage fetches without zero-wait self-rejection.
+    pub query_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
 #[async_trait]
 pub trait ProtectedCheckpointView: Send + Sync {
     fn packed(&self) -> bool;
@@ -723,6 +735,18 @@ pub trait ProtectedCheckpointView: Send + Sync {
         reference: &ObjectRef,
         encoding: Encoding,
     ) -> Result<Arc<dyn ProtectedCandidateBatch>>;
+
+    /// Reads and prepares a candidate batch using an explicit bounded CPU admission budget.
+    async fn read_candidate_batch_with_cpu(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        encoding: Encoding,
+        cpu: Option<CandidateDecodeBudget>,
+    ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+        let _ = cpu;
+        self.read_candidate_batch(store, reference, encoding).await
+    }
 }
 
 pub type ProtectedView = Arc<dyn ProtectedCheckpointView>;

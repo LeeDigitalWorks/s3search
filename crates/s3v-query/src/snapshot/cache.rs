@@ -1105,6 +1105,8 @@ impl SnapshotCache {
             posting_cpu_wait_budget: None,
             centroid_reads: Semaphore::new(if budget == 0 { 4 } else { 8 }),
             centroid_read_window: 4,
+            candidate_decode: Arc::new(Semaphore::new(4)),
+            candidate_decode_limit: 4,
             #[cfg(test)]
             centroid_scoring_gate: None,
             filtered_pages,
@@ -1133,6 +1135,17 @@ impl SnapshotCache {
         self.centroid_read_window = permits.clamp(4, 32);
         self.centroid_reads = Semaphore::new(permits);
         self
+    }
+
+    pub fn with_candidate_decode_limit(mut self, limit: usize) -> Self {
+        let limit = limit.max(1);
+        self.candidate_decode_limit = limit;
+        self.candidate_decode = Arc::new(Semaphore::new(limit));
+        self
+    }
+
+    pub fn candidate_decode_limit(&self) -> usize {
+        self.candidate_decode_limit
     }
 
     pub fn protected_ann_read_permits(&self) -> (usize, usize) {

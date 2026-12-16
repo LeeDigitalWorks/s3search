@@ -1511,14 +1511,11 @@ pub struct OwnedPage {
 }
 
 impl OwnedPage {
-    /// Total struct and heap buffer bytes retained by this decoded page.
-    pub fn resident_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(
-                self.scales
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<f64>()),
-            )
+    /// Heap buffer bytes retained by this decoded page, excluding `size_of::<Self>()`.
+    pub fn heap_bytes(&self) -> usize {
+        self.scales
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
             .saturating_add(self.scales_f32.as_ref().map_or(0, |s| {
                 s.capacity().saturating_mul(std::mem::size_of::<f32>())
             }))
@@ -1570,12 +1567,22 @@ impl OwnedPage {
                     .saturating_mul(std::mem::size_of::<f64>()),
             )
     }
+
+    /// Total struct and heap buffer bytes retained by this decoded page.
+    pub fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.heap_bytes())
+    }
 }
 
-/// Conservatively estimates the heap bytes an `OwnedPage` will allocate if decoded from `payload`.
-pub fn estimate_decoded_bytes(payload: &[u8], encoding: Encoding, dimension: usize) -> usize {
+fn exact_decoded_key_bytes(wire_rest_len: usize, count: usize, code_bytes: usize) -> usize {
+    wire_rest_len.saturating_sub(count.saturating_mul(IDENTITY_BYTES.saturating_add(code_bytes)))
+}
+
+/// Conservatively estimates heap buffer bytes an `OwnedPage` will allocate if decoded from `payload`,
+/// excluding `size_of::<OwnedPage>()`.
+pub fn estimate_decoded_heap_bytes(payload: &[u8], encoding: Encoding, dimension: usize) -> usize {
     let Ok(header) = parse_header(payload, encoding, dimension) else {
-        return std::mem::size_of::<OwnedPage>().saturating_add(payload.len().saturating_mul(4));
+        return payload.len().saturating_mul(4);
     };
     let count = header.count;
     let code_stride = match encoding {
@@ -1615,12 +1622,7 @@ pub fn estimate_decoded_bytes(payload: &[u8], encoding: Encoding, dimension: usi
     let key_offset_bytes = count
         .saturating_add(1)
         .saturating_mul(std::mem::size_of::<u32>());
-    let wire_keys_upper = header
-        .rest
-        .len()
-        .saturating_sub(count.saturating_mul(header.code_bytes));
-    // `keys_buf` starts empty and grows dynamically; reserve 2x upper bound + slack.
-    let keys_buf_cap = wire_keys_upper.saturating_mul(2).max(64);
+    let keys_buf_cap = exact_decoded_key_bytes(header.rest.len(), count, header.code_bytes);
     let codes_bytes = if planes_per_row > 0 {
         count
             .saturating_mul(word_stride)
@@ -1647,12 +1649,17 @@ pub fn estimate_decoded_bytes(payload: &[u8], encoding: Encoding, dimension: usi
             .saturating_mul(code_stride)
             .saturating_add(count.saturating_mul(std::mem::size_of::<f32>()))
     };
-    std::mem::size_of::<OwnedPage>()
-        .saturating_add(scale_bytes)
+    scale_bytes
         .saturating_add(count.saturating_mul(per_row_meta))
         .saturating_add(key_offset_bytes)
         .saturating_add(keys_buf_cap)
         .saturating_add(codes_bytes)
+}
+
+/// Conservatively estimates the total struct and heap bytes an `OwnedPage` will allocate if decoded from `payload`.
+pub fn estimate_decoded_bytes(payload: &[u8], encoding: Encoding, dimension: usize) -> usize {
+    std::mem::size_of::<OwnedPage>()
+        .saturating_add(estimate_decoded_heap_bytes(payload, encoding, dimension))
 }
 
 fn pack_bitplane_into_words(
@@ -1709,9 +1716,10 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
         1.0
     };
 
+    let exact_key_bytes = exact_decoded_key_bytes(rest.len(), count, header.code_bytes);
     let mut pages = Vec::with_capacity(count);
     let mut sequences = Vec::with_capacity(count);
-    let mut keys_buf = String::new();
+    let mut keys_buf = String::with_capacity(exact_key_bytes);
     let mut key_offsets = Vec::with_capacity(count + 1);
     key_offsets.push(0);
     let mut codes_buf = if planes_per_row > 0 {
@@ -1811,6 +1819,7 @@ pub fn decode_owned(payload: &[u8], encoding: Encoding, dimension: usize) -> Res
     if !rest.is_empty() {
         return Err(corrupt("trailing compact candidate bytes"));
     }
+    debug_assert_eq!(keys_buf.len(), exact_key_bytes);
 
     Ok(OwnedPage {
         encoding,
@@ -8521,6 +8530,51 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_owned_tightens_key_buffer_and_bounds_estimate_across_encodings() {
+        for encoding in [
+            Encoding::Int8,
+            Encoding::OneBit,
+            Encoding::RaBitQ,
+            Encoding::ExRaBitQ2,
+            Encoding::ExRaBitQ4,
+        ] {
+            let docs: Vec<(u32, VersionedDocument)> = (0..128u32)
+                .map(|i| {
+                    let key = format!("doc-{i:04}-candidate-key");
+                    let val = (i as f32) * 0.125;
+                    (i, record(&key, vec![val; 64]))
+                })
+                .collect();
+            let refs: Vec<(u32, &VersionedDocument)> =
+                docs.iter().map(|(page, doc)| (*page, doc)).collect();
+            let payload = encode(encoding, &[0.5; 64], 64, refs).unwrap();
+            let decoded = decode_owned(&payload, encoding, 64).unwrap();
+            assert!(
+                decoded.keys_buf.capacity() <= decoded.keys_buf.len().saturating_add(64),
+                "{encoding:?}: keys_buf cap {} exceeded len {} + 64",
+                decoded.keys_buf.capacity(),
+                decoded.keys_buf.len(),
+            );
+            let estimated_heap = estimate_decoded_heap_bytes(&payload, encoding, 64);
+            assert!(
+                estimated_heap >= decoded.heap_bytes(),
+                "{encoding:?}: heap estimate {estimated_heap} < heap_bytes {}",
+                decoded.heap_bytes(),
+            );
+            assert_eq!(
+                decoded.resident_bytes(),
+                std::mem::size_of::<OwnedPage>() + decoded.heap_bytes(),
+            );
+            let estimated = estimate_decoded_bytes(&payload, encoding, 64);
+            assert!(
+                estimated >= decoded.resident_bytes(),
+                "{encoding:?}: estimate {estimated} < resident_bytes {}",
+                decoded.resident_bytes(),
+            );
         }
     }
 }

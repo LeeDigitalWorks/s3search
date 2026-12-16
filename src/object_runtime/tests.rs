@@ -1192,15 +1192,29 @@ async fn production_rejects_heads_before_opening_other_indexes_in_the_namespace(
         )
         .is_err()
     );
+    for (cpu_tasks, expected) in [
+        (1, 128),
+        (4, 128),
+        (8, 128),
+        (16, 128),
+        (32, 256),
+        (64, 512),
+    ] {
+        assert_eq!(
+            super::default_crypto_operations(cpu_tasks),
+            expected,
+            "default_crypto_operations({cpu_tasks})"
+        );
+    }
     assert_eq!(
         integer_or_default(
             "S3SEARCH_MAX_CRYPTO_OPERATIONS",
             None,
             1..=crate::crypto::MAX_ENVELOPE_OPERATIONS,
-            (16 * 4).clamp(64, crate::crypto::MAX_ENVELOPE_OPERATIONS),
+            super::default_crypto_operations(16),
         )
         .unwrap(),
-        64
+        128
     );
     assert_eq!(
         integer_or_default(

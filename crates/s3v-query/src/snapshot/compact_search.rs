@@ -2620,6 +2620,7 @@ async fn load_or_fetch_candidate_batch(
     cache_candidates: bool,
     reference: ObjectRef,
     batch_idx: usize,
+    cpu: Option<crate::snapshot::CandidateDecodeBudget>,
 ) -> Result<(usize, Arc<dyn ProtectedCandidateBatch>)> {
     let page_key = CheckpointPageKey {
         checkpoint: key.clone(),
@@ -2638,7 +2639,7 @@ async fn load_or_fetch_candidate_batch(
                     .await
                     .expect("cache owns semaphore");
                 checkpoint
-                    .read_candidate_batch(blobs, &reference, encoding)
+                    .read_candidate_batch_with_cpu(blobs, &reference, encoding, cpu)
                     .await?
             };
             cache.metrics.observe_compact_page_read("candidate");
@@ -2961,12 +2962,26 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 && (!scratch.batch_items.is_empty()
                     || scratch.misses.len() > COMPACT_PIPELINE_MIN_BATCH)
         };
+        let fetch_window = cache.centroid_read_window.max(1);
+        let decode_budget = crate::snapshot::CandidateDecodeBudget {
+            shared: Arc::clone(&cache.candidate_decode),
+            wait: cpu_wait,
+            query_gate: cpu_wait
+                .is_zero()
+                .then(|| Arc::new(Semaphore::new(cache.candidate_decode_limit.max(1)))),
+        };
 
         if !should_pipeline {
-            let mut ready_batches = if has_misses {
+            let mut ready_batches = {
+                let scratch = scoring_scratch_guard
+                    .scratch
+                    .as_mut()
+                    .expect("compact scratch present");
+                std::mem::take(&mut scratch.batch_items)
+            };
+            if has_misses {
                 let fetch =
                     PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
-                let fetch_window = cache.centroid_read_window.max(1);
                 let misses_owned: Vec<(ObjectRef, usize)> = {
                     let scratch = scoring_scratch_guard
                         .scratch
@@ -2975,30 +2990,28 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     scratch.misses.drain(..).collect()
                 };
                 let fetched = futures::stream::iter(misses_owned)
-                    .map(move |(reference, batch_idx)| {
-                        load_or_fetch_candidate_batch(
-                            blobs,
-                            cache,
-                            key,
-                            checkpoint,
-                            encoding,
-                            cache_candidates,
-                            reference,
-                            batch_idx,
-                        )
+                    .map({
+                        let decode_budget = decode_budget.clone();
+                        move |(reference, batch_idx)| {
+                            load_or_fetch_candidate_batch(
+                                blobs,
+                                cache,
+                                key,
+                                checkpoint,
+                                encoding,
+                                cache_candidates,
+                                reference,
+                                batch_idx,
+                                Some(decode_budget.clone()),
+                            )
+                        }
                     })
                     .buffer_unordered(fetch_window);
                 let items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
                     fetched.try_collect().await?;
                 drop(fetch);
-                items
-            } else {
-                let scratch = scoring_scratch_guard
-                    .scratch
-                    .as_mut()
-                    .expect("compact scratch present");
-                std::mem::take(&mut scratch.batch_items)
-            };
+                ready_batches.extend(items);
+            }
             if !ready_batches.is_empty() {
                 let permit = bounded_read_cpu_permit(
                     cpu.clone(),
@@ -3081,7 +3094,6 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 scoring_scratch_guard.scratch = Some(updated_scratch);
             }
         } else {
-            let fetch_window = cache.centroid_read_window.max(1);
             let microbatch_cap = (fetch_window / 2).clamp(COMPACT_PIPELINE_MIN_BATCH, 8);
             let (mut ready_batches, misses_owned) = {
                 let scratch = scoring_scratch_guard
@@ -3094,17 +3106,21 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             };
             let next_ready_cap = fetch_window.min(misses_owned.len());
             let mut fetched = futures::stream::iter(misses_owned)
-                .map(move |(reference, batch_idx)| {
-                    load_or_fetch_candidate_batch(
-                        blobs,
-                        cache,
-                        key,
-                        checkpoint,
-                        encoding,
-                        cache_candidates,
-                        reference,
-                        batch_idx,
-                    )
+                .map({
+                    let decode_budget = decode_budget.clone();
+                    move |(reference, batch_idx)| {
+                        load_or_fetch_candidate_batch(
+                            blobs,
+                            cache,
+                            key,
+                            checkpoint,
+                            encoding,
+                            cache_candidates,
+                            reference,
+                            batch_idx,
+                            Some(decode_budget.clone()),
+                        )
+                    }
                 })
                 .buffer_unordered(fetch_window);
             let mut next_ready: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
@@ -7489,6 +7505,7 @@ mod colocated_rerank_tests {
                 true,
                 reference,
                 7,
+                None,
             ),
         )
         .await
@@ -7552,6 +7569,7 @@ mod colocated_rerank_tests {
                         true,
                         reference,
                         1,
+                        None,
                     )
                     .await
                 }
@@ -7576,6 +7594,7 @@ mod colocated_rerank_tests {
                         true,
                         reference,
                         2,
+                        None,
                     )
                     .await
                 }
@@ -7652,6 +7671,7 @@ mod colocated_rerank_tests {
                 false,
                 uncached_ref.clone(),
                 call_idx,
+                None,
             )
             .await
             .unwrap();
@@ -7680,6 +7700,7 @@ mod colocated_rerank_tests {
             true,
             err_ref.clone(),
             9,
+            None,
         )
         .await
         {
@@ -9205,5 +9226,511 @@ mod colocated_rerank_tests {
             winners.push(merged[0].key.clone());
         }
         assert_eq!(winners, vec!["doc-a", "doc-a"]);
+    }
+
+    struct DecodeAdmissionView {
+        clusters_list: Vec<Cluster>,
+        batches: BTreeMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        docs: Vec<VersionedDocument>,
+        wait_for_decode_permit: bool,
+        use_blocking_decode: bool,
+        fetch_barrier: Option<Arc<tokio::sync::Barrier>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for DecodeAdmissionView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: &self.clusters_list[0].rerank_pages[0],
+                watermark: self.docs.len() as u64,
+                first: &self.docs[0].document.key,
+                last: &self.docs.last().unwrap().document.key,
+                bytes: 128,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            Some(&self.clusters_list)
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::Int8)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            Ok(self.docs.clone())
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            let map: Records = self
+                .docs
+                .iter()
+                .map(|r| (r.document.key.clone(), r.clone()))
+                .collect();
+            let res = workspace.retain_page_records(
+                s3v_format::checkpoint::PackedRecordsStats {
+                    record_count: map.len(),
+                    header_bytes: 64,
+                },
+                map.len(),
+                crate::snapshot::CompactPageKind::Canonical,
+            )?;
+            Ok(CompactPageRecords::new(map, res))
+        }
+        async fn read_candidate_batch(
+            &self,
+            store: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            encoding: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            self.read_candidate_batch_with_cpu(store, reference, encoding, None)
+                .await
+        }
+        async fn read_candidate_batch_with_cpu(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            _: Encoding,
+            cpu: Option<crate::snapshot::CandidateDecodeBudget>,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            if let Some(barrier) = &self.fetch_barrier {
+                barrier.wait().await;
+            }
+            let (_query_permit, permit) = if let Some(budget) = cpu {
+                let query_permit = if let Some(gate) = budget.query_gate {
+                    Some(
+                        gate.acquire_owned()
+                            .await
+                            .map_err(|_| Error::Capacity("CPU operations".into()))?,
+                    )
+                } else {
+                    None
+                };
+                let permit = if self.wait_for_decode_permit && !budget.wait.is_zero() {
+                    Some(
+                        tokio::time::timeout(budget.wait, budget.shared.acquire_owned())
+                            .await
+                            .map_err(|_| Error::Capacity("CPU operations".into()))?
+                            .map_err(|_| Error::Capacity("CPU operations".into()))?,
+                    )
+                } else {
+                    Some(
+                        budget
+                            .shared
+                            .try_acquire_owned()
+                            .map_err(|_| Error::Capacity("CPU operations".into()))?,
+                    )
+                };
+                (query_permit, permit)
+            } else {
+                (None, None)
+            };
+            let batch = self
+                .batches
+                .get(&reference.key)
+                .cloned()
+                .ok_or_else(|| Error::Corrupt("missing decode admission test batch".into()))?;
+            if self.use_blocking_decode {
+                tokio::task::spawn_blocking(move || {
+                    let _query_permit = _query_permit;
+                    let _permit = permit;
+                    std::thread::yield_now();
+                    batch
+                })
+                .await
+                .map_err(|_| Error::Dependency("decode worker failed".into()))
+            } else {
+                Ok(batch)
+            }
+        }
+    }
+
+    type DecodeAdmissionFixture = (
+        Vec<Cluster>,
+        BTreeMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        Vec<VersionedDocument>,
+    );
+
+    fn make_decode_fixture(count: usize, suffix: &str) -> DecodeAdmissionFixture {
+        let rerank_ref = ObjectRef {
+            key: format!("rerank-{suffix}"),
+            bytes: 512,
+            sha256: String::new(),
+        };
+        let mut clusters = Vec::with_capacity(count);
+        let mut batches: BTreeMap<String, Arc<dyn ProtectedCandidateBatch>> = BTreeMap::new();
+        let mut docs = Vec::with_capacity(count);
+        for i in 0..count {
+            let key = format!("cand-dec-{suffix}-{i}");
+            let doc_i = doc(
+                &format!("doc-{suffix}-{i}"),
+                vec![(i as f32) * 10.0, 0.0],
+                (i + 1) as u64,
+            );
+            let payload = compact_candidates::encode(
+                Encoding::Int8,
+                &[(i as f64) * 10.0, 0.0],
+                2,
+                std::iter::once((0u32, &doc_i)),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+            batches.insert(
+                key.clone(),
+                Arc::new(SizedBatch {
+                    member: i,
+                    page: owned,
+                    resident_bytes: 1024,
+                }),
+            );
+            docs.push(doc_i);
+            clusters.push(Cluster {
+                center: vec![(i as f64) * 10.0, 0.0],
+                pages: vec![ObjectRef {
+                    key,
+                    bytes: 1024,
+                    sha256: String::new(),
+                }],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![rerank_ref.clone()],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+            });
+        }
+        (clusters, batches, docs)
+    }
+
+    #[tokio::test]
+    async fn mixed_cache_hits_and_misses_preserve_cached_winner_with_zero_wait_single_cpu() {
+        let (clusters, batches, docs) = make_decode_fixture(2, "mixed");
+        let key = make_test_checkpoint_key("mixed");
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        )
+        .with_centroid_read_window(4)
+        .with_candidate_decode_limit(1);
+        cache.compact_candidates.remember(
+            CheckpointPageKey {
+                checkpoint: key.clone(),
+                object: clusters[0].pages[0].clone(),
+            },
+            CachedCandidateBatch(Arc::clone(&batches[&clusters[0].pages[0].key])),
+            1024,
+        );
+        let view = DecodeAdmissionView {
+            clusters_list: clusters.clone(),
+            batches,
+            docs,
+            wait_for_decode_permit: false,
+            use_blocking_decode: false,
+            fetch_barrier: None,
+        };
+        let cpu = Arc::new(Semaphore::new(1));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let empty_overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let qvec = [0.0_f32, 0.0];
+        let req = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 2,
+            probes: 2,
+            filter: None,
+        };
+        let cluster_refs: Vec<&Cluster> = clusters.iter().collect();
+        let (hits, _, _, _) = search_compact_pages_timed_with_truncation(
+            &DummyStore,
+            &cache,
+            cpu,
+            &ws,
+            &key,
+            &view,
+            Encoding::Int8,
+            &cluster_refs,
+            &[],
+            &[],
+            &[],
+            req,
+            Some(2),
+            empty_overlay,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].key, "doc-mixed-0",
+            "cached winning hit must be scored"
+        );
+        assert_eq!(hits[1].key, "doc-mixed-1");
+    }
+
+    #[tokio::test]
+    async fn non_pipelined_all_miss_batch_below_pipeline_threshold_scores_with_single_decode_permit()
+     {
+        let (clusters, batches, docs) = make_decode_fixture(2, "nonpipe-allmiss");
+        let key = make_test_checkpoint_key("nonpipe-allmiss");
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        )
+        .with_centroid_read_window(4)
+        .with_candidate_decode_limit(1);
+        let view = DecodeAdmissionView {
+            clusters_list: clusters.clone(),
+            batches,
+            docs,
+            wait_for_decode_permit: false,
+            use_blocking_decode: true,
+            fetch_barrier: None,
+        };
+        let cpu = Arc::new(Semaphore::new(1));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let empty_overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let qvec = [0.0_f32, 0.0];
+        let req = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 2,
+            probes: 2,
+            filter: None,
+        };
+        let cluster_refs: Vec<&Cluster> = clusters.iter().collect();
+        let (hits, _, _, _) = search_compact_pages_timed_with_truncation(
+            &DummyStore,
+            &cache,
+            cpu,
+            &ws,
+            &key,
+            &view,
+            Encoding::Int8,
+            &cluster_refs,
+            &[],
+            &[],
+            &[],
+            req,
+            Some(2),
+            empty_overlay,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].key, "doc-nonpipe-allmiss-0");
+        assert_eq!(hits[1].key, "doc-nonpipe-allmiss-1");
+    }
+
+    #[tokio::test]
+    async fn pipelined_decode_does_not_deadlock_on_single_scoring_cpu_permit() {
+        let (clusters, batches, docs) = make_decode_fixture(6, "pipe-nodeadlock");
+        let key = make_test_checkpoint_key("pipe-nodeadlock");
+        let mut cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        )
+        .with_centroid_read_window(4)
+        .with_candidate_decode_limit(1);
+        cache.set_centroid_scoring_cpu_wait(Duration::from_millis(200));
+        let view = DecodeAdmissionView {
+            clusters_list: clusters.clone(),
+            batches,
+            docs,
+            wait_for_decode_permit: true,
+            use_blocking_decode: true,
+            fetch_barrier: None,
+        };
+        let cpu = Arc::new(Semaphore::new(1));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let empty_overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let qvec = [0.0_f32, 0.0];
+        let req = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 3,
+            probes: 6,
+            filter: None,
+        };
+        let cluster_refs: Vec<&Cluster> = clusters.iter().collect();
+        let (hits, _, _, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            search_compact_pages_timed_with_truncation(
+                &DummyStore,
+                &cache,
+                cpu,
+                &ws,
+                &key,
+                &view,
+                Encoding::Int8,
+                &cluster_refs,
+                &[],
+                &[],
+                &[],
+                req,
+                Some(3),
+                empty_overlay,
+                None,
+            ),
+        )
+        .await
+        .expect("pipelined search with separate decode semaphore must not deadlock")
+        .unwrap();
+        assert_eq!(hits[0].key, "doc-pipe-nodeadlock-0");
+    }
+
+    #[tokio::test]
+    async fn zero_wait_query_keeps_parallel_storage_fetches_while_serializing_decode() {
+        let (clusters, batches, docs) = make_decode_fixture(2, "zero-wait-cap");
+        let key = make_test_checkpoint_key("zero-wait-cap");
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        )
+        .with_centroid_read_window(2)
+        .with_candidate_decode_limit(1);
+        let view = DecodeAdmissionView {
+            clusters_list: clusters.clone(),
+            batches,
+            docs,
+            wait_for_decode_permit: false,
+            use_blocking_decode: true,
+            fetch_barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+        };
+        let cpu = Arc::new(Semaphore::new(1));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let empty_overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let qvec = [0.0_f32, 0.0];
+        let req = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 2,
+            probes: 2,
+            filter: None,
+        };
+        let cluster_refs: Vec<&Cluster> = clusters.iter().collect();
+        let (hits, _, _, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            search_compact_pages_timed_with_truncation(
+                &DummyStore,
+                &cache,
+                cpu.clone(),
+                &ws,
+                &key,
+                &view,
+                Encoding::Int8,
+                &cluster_refs,
+                &[],
+                &[],
+                &[],
+                req,
+                Some(2),
+                empty_overlay.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect("storage fetches must overlap concurrently despite candidate_decode_limit == 1")
+        .unwrap();
+        assert_eq!(hits[0].key, "doc-zero-wait-cap-0");
+
+        // External saturation on candidate_decode still rejects immediately when cpu_wait is zero.
+        let (sat_clusters, sat_batches, sat_docs) = make_decode_fixture(1, "zero-wait-sat");
+        let sat_key = make_test_checkpoint_key("zero-wait-sat");
+        let sat_view = DecodeAdmissionView {
+            clusters_list: sat_clusters.clone(),
+            batches: sat_batches,
+            docs: sat_docs,
+            wait_for_decode_permit: false,
+            use_blocking_decode: false,
+            fetch_barrier: None,
+        };
+        let sat_refs: Vec<&Cluster> = sat_clusters.iter().collect();
+        let _occupied = cache.candidate_decode.clone().try_acquire_owned().unwrap();
+        let err = search_compact_pages_timed_with_truncation(
+            &DummyStore,
+            &cache,
+            cpu,
+            &ws,
+            &sat_key,
+            &sat_view,
+            Encoding::Int8,
+            &sat_refs,
+            &[],
+            &[],
+            &[],
+            req,
+            Some(2),
+            empty_overlay,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(ref msg) if msg == "CPU operations"),
+            "external candidate_decode saturation must reject with CPU capacity, got {err:?}"
+        );
     }
 }
