@@ -4955,3 +4955,164 @@ fn disk_cache_concurrency_one_caps_max_concurrent_range_batches_to_one() {
         .unwrap();
     assert_eq!(store.max_concurrent_range_batches(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn indexing_visit_uses_background_pending_lane_without_starving_foreground_reads() {
+    use crate::storage::budget::{PendingLane, current_pending_lane};
+    with_io_owner(IoOwner::IndexingVisit, async {
+        assert!(matches!(current_pending_lane(), PendingLane::Background));
+    })
+    .await;
+
+    // Concurrency 4 -> active = 4, pending = 8, background_pending = 2, query_pending = 4.
+    let budget = ImmutableIoBudget::with_concurrency(4).unwrap();
+    assert_eq!(budget.capacity(), (4, 8));
+    assert_eq!(
+        budget
+            .background_pending
+            .as_ref()
+            .map(|s| s.available_permits()),
+        Some(2)
+    );
+    assert_eq!(
+        budget.query_pending.as_ref().map(|s| s.available_permits()),
+        Some(4)
+    );
+
+    let backend = Arc::new(InMemory::new());
+    let store = ObjectStoreBlob::new(backend.clone()).with_shared_io_budget(&budget);
+    let bg_ref_1 = store
+        .put("bg-held-1", Bytes::from_static(b"bg-1"))
+        .await
+        .unwrap();
+    let bg_ref_2 = store
+        .put("bg-held-2", Bytes::from_static(b"bg-2"))
+        .await
+        .unwrap();
+    let bg_ref_3 = store
+        .put("bg-held-3", Bytes::from_static(b"bg-3"))
+        .await
+        .unwrap();
+    let fg_hot_ref = store
+        .put("fg-hot", Bytes::from_static(b"hot"))
+        .await
+        .unwrap();
+    let fg_pt_ref = store
+        .put("fg-pt", Bytes::from_static(b"point"))
+        .await
+        .unwrap();
+
+    // Hold all 4 active permits so admitted operations remain parked after pending admission.
+    let active = budget.active_owner().try_acquire_many_owned(4).unwrap();
+
+    // 1. Two IndexingVisit reads saturate background_pending (2/2) and consume 2/8 pending slots.
+    let mut bg_reads = Vec::new();
+    for obj in [&bg_ref_1, &bg_ref_2] {
+        let mut fut = Box::pin(with_io_owner(IoOwner::IndexingVisit, store.get(obj)));
+        assert!(poll!(&mut fut).is_pending());
+        bg_reads.push(fut);
+    }
+    assert_eq!(
+        budget
+            .background_pending
+            .as_ref()
+            .map(|s| s.available_permits()),
+        Some(0)
+    );
+    assert_eq!(budget.available_pending(), 6);
+
+    // 2. A 3rd IndexingVisit read paces on background_pending without touching the 6 remaining slots.
+    let mut third_bg = Box::pin(with_io_owner(IoOwner::IndexingVisit, store.get(&bg_ref_3)));
+    assert!(poll!(&mut third_bg).is_pending());
+    assert_eq!(
+        budget
+            .background_pending
+            .as_ref()
+            .map(|s| s.available_permits()),
+        Some(0)
+    );
+    assert_eq!(budget.available_pending(), 6);
+    bg_reads.push(third_bg);
+
+    // 3. 4 HotQuery and 2 PointRead foreground reads acquire all 6 remaining pending slots immediately.
+    let mut hot_queries = Vec::new();
+    for _ in 0..4 {
+        let mut fut = Box::pin(with_io_owner(IoOwner::HotQuery, store.get(&fg_hot_ref)));
+        assert!(poll!(&mut fut).is_pending());
+        hot_queries.push(fut);
+    }
+    let mut point_reads = Vec::new();
+    for _ in 0..2 {
+        let mut fut = Box::pin(with_io_owner(IoOwner::PointRead, store.get(&fg_pt_ref)));
+        assert!(poll!(&mut fut).is_pending());
+        point_reads.push(fut);
+    }
+    assert_eq!(
+        budget.query_pending.as_ref().map(|s| s.available_permits()),
+        Some(0)
+    );
+    assert_eq!(budget.available_pending(), 0);
+
+    // Drive all admitted/paced futures concurrently so Tokio's FIFO active semaphore drains cleanly.
+    drop(active);
+    let (hot_res, point_res, bg_res) = tokio::join!(
+        futures::future::try_join_all(hot_queries),
+        futures::future::try_join_all(point_reads),
+        futures::future::try_join_all(bg_reads),
+    );
+    for body in hot_res.unwrap() {
+        assert_eq!(body, Bytes::from_static(b"hot"));
+    }
+    for body in point_res.unwrap() {
+        assert_eq!(body, Bytes::from_static(b"point"));
+    }
+    assert_eq!(
+        bg_res.unwrap(),
+        vec![
+            Bytes::from_static(b"bg-1"),
+            Bytes::from_static(b"bg-2"),
+            Bytes::from_static(b"bg-3"),
+        ]
+    );
+    assert_eq!(budget.available_pending(), 8);
+
+    // 4. With background_pending saturated, a short-deadline IndexingVisit read fails with Capacity
+    // when it expires waiting for a local background lane permit, leaving the 6 non-background slots untouched.
+    let active = budget.active_owner().try_acquire_many_owned(4).unwrap();
+    let mut held_bg = Vec::new();
+    for obj in [&bg_ref_1, &bg_ref_2] {
+        let mut fut = Box::pin(with_io_owner(IoOwner::IndexingVisit, store.get(obj)));
+        assert!(poll!(&mut fut).is_pending());
+        held_bg.push(fut);
+    }
+    assert_eq!(
+        budget
+            .background_pending
+            .as_ref()
+            .map(|s| s.available_permits()),
+        Some(0)
+    );
+    assert_eq!(budget.available_pending(), 6);
+
+    let short_timeout_store = ObjectStoreBlob::with_limits(backend, 4, Duration::from_millis(50))
+        .unwrap()
+        .with_shared_io_budget(&budget);
+    let timed_out_bg =
+        with_io_owner(IoOwner::IndexingVisit, short_timeout_store.get(&bg_ref_3)).await;
+    assert!(
+        matches!(
+            timed_out_bg,
+            Err(Error::Capacity(ref msg)) if msg == "storage pending operation limit"
+        ),
+        "3rd IndexingVisit read must fail with local Capacity while background_pending is saturated, got {timed_out_bg:?}"
+    );
+    assert_eq!(budget.available_pending(), 6);
+
+    drop(active);
+    let held_res = futures::future::try_join_all(held_bg).await.unwrap();
+    assert_eq!(
+        held_res,
+        vec![Bytes::from_static(b"bg-1"), Bytes::from_static(b"bg-2")]
+    );
+    assert_eq!(budget.available_pending(), 8);
+}

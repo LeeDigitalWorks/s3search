@@ -307,6 +307,47 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/hint_cache_warm:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    get:
+      tags: [Namespaces]
+      operationId: hintCacheWarm
+      summary: Trigger a non-blocking bounded cache warm hint for a namespace
+      responses:
+        "200":
+          description: Warm hint status
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+            x-s3search-shard-hint:
+              $ref: "#/components/headers/ShardHint"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CacheWarmHintResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
   /v1/namespaces/{namespace}/documents:
     parameters:
       - $ref: "#/components/parameters/NamespacePath"
@@ -833,6 +874,10 @@ components:
       schema:
         type: string
         example: Bearer
+    ShardHint:
+      description: Stable namespace routing hint echoed on successful namespace reads and warm hints.
+      schema:
+        type: string
   responses:
     ValidationError:
       description: ValidationException or ServiceQuotaExceededException (400; malformed JSON or invalid field constraints).
@@ -1053,6 +1098,26 @@ components:
           description: Number of physical shards backing this logical namespace (`1..=1024`).
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
+    CacheWarmStatus:
+      type: string
+      enum: [accepted, already_warm, in_flight, skipped]
+    CacheWarmHintResponse:
+      type: object
+      additionalProperties: false
+      required: [namespace, status, shard_count, shards_scheduled]
+      properties:
+        namespace:
+          type: string
+        status:
+          $ref: "#/components/schemas/CacheWarmStatus"
+        shard_count:
+          type: integer
+          minimum: 1
+          maximum: 1024
+        shards_scheduled:
+          type: integer
+          minimum: 0
+          maximum: 32
     ListNamespacesResponse:
       type: object
       additionalProperties: false

@@ -362,35 +362,14 @@ impl Api {
         Ok((json!({}), Some(id.index)))
     }
 
-    async fn validate_resource(&self, tenant: &str, record: &IndexRecord) -> ApiResult<()> {
-        let key = (
-            tenant.to_owned(),
-            record.bucket.clone(),
-            record.name.clone(),
-        );
-        match self
-            .strong_index_verify_coalescer
-            .coalesce(&key, || async {
-                self.catalog
-                    .get_index(tenant, &record.bucket, &record.name)
-                    .await
-                    .map_err(catalog_error_for_s3vectors)
-            })
+    pub(super) async fn validate_resource(
+        &self,
+        tenant: &str,
+        record: &IndexRecord,
+    ) -> ApiResult<()> {
+        self.verify_index_unchanged_strong(tenant, record)
             .await
-        {
-            Ok(current) if current.id == record.id && current.shard_ids == record.shard_ids => {
-                Ok(())
-            }
-            Ok(_) => {
-                self.invalidate_cached_index(tenant, &record.bucket, &record.name);
-                Err(crate::catalog::CatalogError::NotFound.into())
-            }
-            Err(error @ (Error::AlreadyExists | Error::NotFound)) => {
-                self.invalidate_cached_index(tenant, &record.bucket, &record.name);
-                Err(Failure::from(error))
-            }
-            Err(error) => Err(Failure::from(error)),
-        }
+            .map_err(Failure::from)
     }
 
     async fn read_vectors_for_record(
@@ -2182,24 +2161,6 @@ fn page_end(vectors: &[Value], max_results: usize) -> ApiResult<usize> {
         return Err(invalid("Vector exceeds page byte limit"));
     }
     Ok(end)
-}
-
-fn catalog_error_for_s3vectors(error: crate::catalog::CatalogError) -> Error {
-    use crate::catalog::CatalogError;
-    match error {
-        CatalogError::Invalid(message) => Error::Invalid(message),
-        CatalogError::StalePage | CatalogError::Unsupported => {
-            Error::Invalid("unsupported catalog operation".into())
-        }
-        CatalogError::NotFound => Error::NotFound,
-        CatalogError::Conflict => Error::AlreadyExists,
-        CatalogError::PolicyDenied => Error::PolicyDenied,
-        CatalogError::QuotaExceeded(kind) => Error::QuotaExceeded(kind),
-        CatalogError::Capacity => Error::QuotaExceeded("catalog capacity exceeded"),
-        CatalogError::UnknownOutcome => Error::UnknownOutcome,
-        CatalogError::Dependency(cause) => Error::Dependency(cause.to_string()),
-        CatalogError::Corrupt => Error::Corrupt("catalog state corrupt".into()),
-    }
 }
 
 #[cfg(test)]

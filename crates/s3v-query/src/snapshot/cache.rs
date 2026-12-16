@@ -504,6 +504,13 @@ impl ColumnarRerankIndexCache {
         self.evict_matching(|entry| &entry.header.index == id)
     }
 
+    pub fn evict_indexes(&self, ids: &std::collections::HashSet<&IndexId>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        self.evict_matching(|entry| ids.contains(&&entry.header.index))
+    }
+
     fn evict_matching(&self, mut pred: impl FnMut(&CachedColumnarRerankIndex) -> bool) -> usize {
         let mut guard = self.inner.lock();
         let keys: Vec<String> = guard
@@ -553,6 +560,17 @@ fn centroid_directory_charge(key: &CheckpointKey, directory: &ProtectedView) -> 
         .max(1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes())
 }
 
+/// Outcome reported by [`SnapshotPrewarmer::prewarm_centroid_directory_if`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CentroidPrewarmOutcome {
+    /// Loaded and retained the centroid directory in RAM cache.
+    Warmed,
+    /// The centroid directory was already resident in RAM cache.
+    AlreadyResident,
+    /// Skipped or rejected (budget limit, cache disabled, or invalidated before commit).
+    NotRetained,
+}
+
 /// Non-blocking handle for prewarming a snapshot's centroid directory after commit.
 #[derive(Clone)]
 pub struct SnapshotPrewarmer {
@@ -562,27 +580,40 @@ pub struct SnapshotPrewarmer {
 
 impl SnapshotPrewarmer {
     /// Load and cache `key`'s centroid directory if it is not already cached and
-    /// `should_commit()` still holds when the read completes.
+    /// `should_commit()` still holds atomically with insertion.
     pub async fn prewarm_centroid_directory_if(
         &self,
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
-        should_commit: impl FnOnce() -> bool,
-    ) -> Result<bool> {
-        if self.centroid_directories.budget == 0 || self.centroid_directories.get(key).is_some() {
-            return Ok(false);
+        should_commit: impl Fn() -> bool,
+    ) -> Result<CentroidPrewarmOutcome> {
+        if self.centroid_directories.budget == 0 || !should_commit() {
+            return Ok(CentroidPrewarmOutcome::NotRetained);
+        }
+        if self.centroid_directories.get(key).is_some() {
+            return Ok(if should_commit() {
+                CentroidPrewarmOutcome::AlreadyResident
+            } else {
+                CentroidPrewarmOutcome::NotRetained
+            });
         }
         let directory = self
             .factory
             .open_view(store, &key.index, &key.schema, &key.manifest)
             .await?;
         let charge = centroid_directory_charge(key, &directory);
-        if !should_commit() {
-            return Ok(false);
-        }
-        self.centroid_directories
-            .remember(key.clone(), directory, charge);
-        Ok(true)
+        Ok(
+            if self.centroid_directories.try_remember_if(
+                key.clone(),
+                directory,
+                charge,
+                should_commit,
+            ) {
+                CentroidPrewarmOutcome::Warmed
+            } else {
+                CentroidPrewarmOutcome::NotRetained
+            },
+        )
     }
 }
 
@@ -1623,6 +1654,49 @@ impl SnapshotCache {
         }
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_index(id);
+        }
+        evicted
+    }
+
+    /// Evict all cached entries belonging to any index in `ids` with a single pass per cache.
+    pub fn evict_indexes(&self, ids: &std::collections::HashSet<&IndexId>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut evicted = 0;
+        {
+            let mut guard = self.compact_rerank_two_hit.lock();
+            let keys: Vec<CheckpointPageKey> = guard
+                .iter()
+                .filter(|&(k, _)| ids.contains(&&k.checkpoint.index))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                guard.pop(&k);
+            }
+        }
+        evicted += self.checkpoints.evict_indexes(ids);
+        evicted += self.packed_manifests.evict_indexes(ids);
+        evicted += self.packed_pages.evict_indexes(ids);
+        evicted += self.packed_point_records.evict_indexes(ids);
+        evicted += self.centroids.evict_indexes(ids);
+        evicted += self.centroid_directories.evict_indexes(ids);
+        evicted += self.centroid_pages.evict_indexes(ids);
+        evicted += self.compact_candidates.evict_indexes(ids);
+        evicted += self.compact_rerank_pages.evict_indexes(ids);
+        evicted += self.columnar_rerank_indexes.evict_indexes(ids);
+        evicted += self.hierarchical_l1_partitions.evict_indexes(ids);
+        evicted += self.delta_overlays.evict_indexes(ids);
+        evicted += self.filtered_pages.evict_indexes(ids);
+        evicted += self.wal.evict_indexes(ids);
+        if let Some(summaries) = &self.wal_key_summaries {
+            evicted += summaries.evict_indexes(ids);
+        }
+        if let Some(live_wal) = &self.live_wal {
+            evicted += live_wal.evict_indexes(ids);
+        }
+        if let Some(replayed) = &self.replayed {
+            evicted += replayed.evict_indexes(ids);
         }
         evicted
     }

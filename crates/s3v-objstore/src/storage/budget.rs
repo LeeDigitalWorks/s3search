@@ -138,7 +138,7 @@ pub(super) enum PendingLane {
 
 pub(super) fn current_pending_lane() -> PendingLane {
     match cpu_owner_label() {
-        "checkpoint_build" | "cleanup" => PendingLane::Background,
+        "checkpoint_build" | "cleanup" | "indexing_visit" => PendingLane::Background,
         "hot_query" | "quiet_query" => PendingLane::Query,
         _ => PendingLane::Priority,
     }

@@ -198,6 +198,7 @@ struct Control {
     delete_fault: Option<DeleteFault>,
     consumed_faults: usize,
     stats: StoreStats,
+    tracked_get_substrings: Vec<(String, usize)>,
 }
 
 // Request-local counters on the backing store, below the optional WAL response wrapper.
@@ -282,6 +283,32 @@ impl TestStore {
 
     pub fn reset_stats(&self) {
         self.control.lock().expect("test store lock").stats = StoreStats::default();
+    }
+
+    #[allow(dead_code)]
+    pub fn track_gets_containing(&self, needle: impl Into<String>) {
+        let needle = needle.into();
+        let mut control = self.control.lock().expect("test store lock");
+        if let Some((_, count)) = control
+            .tracked_get_substrings
+            .iter_mut()
+            .find(|(existing, _)| *existing == needle)
+        {
+            *count = 0;
+        } else {
+            control.tracked_get_substrings.push((needle, 0));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn tracked_get_calls(&self, needle: &str) -> usize {
+        self.control
+            .lock()
+            .expect("test store lock")
+            .tracked_get_substrings
+            .iter()
+            .find_map(|(existing, count)| (existing == needle).then_some(*count))
+            .unwrap_or(0)
     }
 
     /// Number of injected PUT failures reached, including unapplied failures.
@@ -731,6 +758,14 @@ impl ObjectStore for TestStore {
         let fail = {
             let mut control = self.control.lock().expect("test store lock");
             control.stats.get_calls += 1;
+            if !head {
+                let loc_str = location.as_ref();
+                for (needle, count) in &mut control.tracked_get_substrings {
+                    if loc_str.contains(needle.as_str()) {
+                        *count += 1;
+                    }
+                }
+            }
             if !head && location.as_ref().contains("/slot-retirements/") {
                 control.stats.retirement_page_get_calls += 1;
             }

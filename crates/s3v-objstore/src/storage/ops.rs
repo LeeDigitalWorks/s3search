@@ -1662,9 +1662,7 @@ impl ObjectStoreBlob {
             .filter(|w| !w.is_zero())
             .map(|w| deadline.min(tokio::time::Instant::now() + w));
         let lane = self
-            .acquire_lane_at(deadline, query_wait_until, || {
-                Error::Dependency("object read deadline exceeded".into())
-            })
+            .acquire_lane_at(deadline, query_wait_until, capacity)
             .await?;
         if let Some(reserved) = &self.checkpoint_pending
             && with_active_io_context(|ctx| {

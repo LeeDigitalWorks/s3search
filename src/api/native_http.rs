@@ -535,6 +535,7 @@ enum NativeRoute {
     CreateNamespace(String),
     GetNamespace(String),
     DeleteNamespace(String),
+    HintCacheWarm(String),
     UpsertDocuments(String),
     DeleteDocuments(String),
     FetchDocuments(String),
@@ -553,6 +554,7 @@ impl NativeRoute {
             self,
             Self::ListNamespaces { .. }
                 | Self::GetNamespace(_)
+                | Self::HintCacheWarm(_)
                 | Self::FetchDocuments(_)
                 | Self::QueryNamespace(_)
                 | Self::QueryBatchNamespace(_)
@@ -567,9 +569,10 @@ impl NativeRoute {
             Self::GetNamespace(_) => BearerAction::NamespaceRead,
             Self::CreateNamespace(_) => BearerAction::NamespaceCreate,
             Self::DeleteNamespace(_) => BearerAction::NamespaceDelete,
-            Self::QueryNamespace(_) | Self::QueryBatchNamespace(_) | Self::RecallMemories(_) => {
-                BearerAction::Query
-            }
+            Self::QueryNamespace(_)
+            | Self::QueryBatchNamespace(_)
+            | Self::RecallMemories(_)
+            | Self::HintCacheWarm(_) => BearerAction::Query,
             Self::FetchDocuments(_) | Self::FetchMemories(_) => BearerAction::Fetch,
             Self::UpsertDocuments(_) | Self::UpsertMemories(_) | Self::SupersedeMemory(_) => {
                 BearerAction::Upsert
@@ -583,6 +586,7 @@ impl NativeRoute {
         match self {
             Self::ListNamespaces { .. }
             | Self::GetNamespace(_)
+            | Self::HintCacheWarm(_)
             | Self::FetchDocuments(_)
             | Self::QueryNamespace(_)
             | Self::QueryBatchNamespace(_)
@@ -600,7 +604,8 @@ impl NativeRoute {
     fn namespace(&self) -> Option<&str> {
         match self {
             Self::ListNamespaces { .. } => None,
-            Self::CreateNamespace(ns)
+            Self::HintCacheWarm(ns)
+            | Self::CreateNamespace(ns)
             | Self::GetNamespace(ns)
             | Self::DeleteNamespace(ns)
             | Self::UpsertDocuments(ns)
@@ -693,6 +698,16 @@ fn parse_native_route(
             }),
         },
         [namespace, action] => match action.as_str() {
+            "hint_cache_warm" => {
+                if method != Method::GET {
+                    return Err(RouteFailure {
+                        status: 405,
+                        code: "MethodNotAllowedException",
+                        message: Cow::Borrowed("GET required for hint_cache_warm"),
+                    });
+                }
+                Ok(NativeRoute::HintCacheWarm(namespace.clone()))
+            }
             "documents" | "documents:delete" | "documents:fetch" | "query" | "queries"
             | "memories" | "memories:recall" | "memories:supersede" | "memories:fetch"
             | "memories:delete" => {
@@ -2228,6 +2243,7 @@ fn classify_native_workload(
     match route {
         NativeRoute::ListNamespaces { .. }
         | NativeRoute::GetNamespace(_)
+        | NativeRoute::HintCacheWarm(_)
         | NativeRoute::FetchDocuments(_)
         | NativeRoute::FetchMemories(_) => AdmissionWorkloadClass::PointRead,
         NativeRoute::QueryNamespace(_) => {
@@ -2881,6 +2897,22 @@ async fn execute_route(
                 Err(error) => native_error_response(error, request_id, false),
             }
         }
+        NativeRoute::HintCacheWarm(namespace) => {
+            if !body.is_empty() {
+                return route_error_response(
+                    route_invalid("GET request body must be empty"),
+                    request_id,
+                );
+            }
+            let ns_ref = namespace_ref(namespace);
+            match native.hint_cache_warm(&principal, &ns_ref).await {
+                Ok(result) => {
+                    let capacity_hint = 96usize.saturating_add(result.namespace.len());
+                    ok_response(200, &result, capacity_hint, request_id)
+                }
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
         NativeRoute::DeleteNamespace(namespace) => {
             if !body.is_empty() {
                 return route_error_response(
@@ -3324,6 +3356,17 @@ mod tests {
         );
         assert_eq!(storage.status, 503);
         assert_eq!(storage.error_code, Some("ServiceUnavailableException"));
+
+        let durable_quota = native_error_response(
+            Error::QuotaExceeded("catalog capacity exceeded"),
+            "req-quota".into(),
+            false,
+        );
+        assert_eq!(durable_quota.status, 400);
+        assert_eq!(
+            durable_quota.error_code,
+            Some("ServiceQuotaExceededException")
+        );
     }
 
     #[test]
@@ -5066,6 +5109,14 @@ mod tests {
             Case {
                 name: "get_namespace_point_read",
                 route: NativeRoute::GetNamespace(ns.clone()),
+                content_type: None,
+                body: b"",
+                expected_class: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "hint_cache_warm_point_read",
+                route: NativeRoute::HintCacheWarm(ns.clone()),
                 content_type: None,
                 body: b"",
                 expected_class: AdmissionWorkloadClass::PointRead,

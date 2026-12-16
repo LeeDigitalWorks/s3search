@@ -1289,3 +1289,218 @@ async fn eviction_epoch_fence_blocks_stale_eventual_and_lexical_cache_fills() {
         assert_eq!(lex_engine.text_index_cache.len(), 1);
     }
 }
+
+#[cfg(feature = "lexical-search")]
+#[tokio::test]
+async fn timed_out_prewarm_index_from_storage_aborts_lexical_staging_before_rename() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let obj_meta = Arc::new(
+        crate::metadata::object::ObjectMetadata::new(store.clone(), "prewarm-timeout-lex", None)
+            .unwrap(),
+    );
+    let blobs: Arc<dyn BlobStore> = Arc::new(crate::storage::ObjectStoreBlob::new(store));
+    let lex_engine = Arc::new(
+        Engine::new(obj_meta, blobs)
+            .with_vector_only_checkpoints(true)
+            .with_prewarm_on_publish(false)
+            .with_checkpoint_cache(8 * 1024 * 1024)
+            .with_lexical_cache_dir(tmp.path()),
+    );
+    let lex_id = IndexId {
+        tenant: "tenant-prewarm-timeout-bounded".into(),
+        index: "idx-lex".into(),
+    };
+    let principal = Principal::local(lex_id.tenant.clone()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+    lex_engine
+        .create_index(&principal, &lex_id, &schema)
+        .await
+        .unwrap();
+    let writer = lex_engine
+        .claim_writer(&principal, &lex_id, "writer")
+        .await
+        .unwrap();
+    lex_engine
+        .apply(
+            &principal,
+            &lex_id,
+            &writer,
+            "seed-lex",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "doc-1".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: Some("prewarm timeout lexical staging".into()),
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    lex_engine
+        .checkpoint(&principal, &lex_id, &writer, 0)
+        .await
+        .unwrap();
+    lex_engine.evict_tenant_cache(&lex_id.tenant);
+    crate::text::wait_for_lexical_cache_purges_for_test().await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let _hook_guard =
+        crate::text::install_stage_before_rename_hook_for_test(lex_id.tenant.clone(), move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+    let expected_epoch = lex_engine.current_index_eviction_epoch(&lex_id);
+    let mut prewarm_fut = std::pin::pin!(
+        lex_engine.prewarm_index_from_storage_bounded(&lex_id, Some(expected_epoch))
+    );
+    tokio::select! {
+        warmed = &mut prewarm_fut => panic!("prewarm finished before staging hook: {warmed}"),
+        res = entered_rx => res.unwrap(),
+    }
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(
+        !prewarm_fut.await,
+        "timed-out prewarm_index_from_storage_bounded must return false"
+    );
+
+    let _ = release_tx.send(());
+    crate::text::wait_for_staging_workers_idle_for_test().await;
+    assert_eq!(lex_engine.base_text_index_cache.len(), 0);
+    assert_eq!(
+        std::fs::read_dir(tmp.path()).unwrap().count(),
+        0,
+        "timed-out production prewarm must abort lexical staging before rename"
+    );
+}
+
+#[cfg(feature = "lexical-search")]
+#[tokio::test]
+async fn dropped_run_prewarm_for_manifest_cancels_lexical_staging_while_flight_guard_held() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let obj_meta = Arc::new(
+        crate::metadata::object::ObjectMetadata::new(
+            store.clone(),
+            "prewarm-drop-cancel-lex",
+            None,
+        )
+        .unwrap(),
+    );
+    let blobs: Arc<dyn BlobStore> = Arc::new(crate::storage::ObjectStoreBlob::new(store));
+    let lex_engine = Arc::new(
+        Engine::new(obj_meta, blobs)
+            .with_vector_only_checkpoints(true)
+            .with_prewarm_on_publish(false)
+            .with_checkpoint_cache(8 * 1024 * 1024)
+            .with_lexical_cache_dir(tmp.path()),
+    );
+    let lex_id = IndexId {
+        tenant: "tenant-prewarm-cancel-guard".into(),
+        index: "idx-lex".into(),
+    };
+    let principal = Principal::local(lex_id.tenant.clone()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Cosine,
+    };
+    lex_engine
+        .create_index(&principal, &lex_id, &schema)
+        .await
+        .unwrap();
+    let writer = lex_engine
+        .claim_writer(&principal, &lex_id, "writer")
+        .await
+        .unwrap();
+    lex_engine
+        .apply(
+            &principal,
+            &lex_id,
+            &writer,
+            "seed-lex",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "doc-1".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: Some("prewarm drop cancellation lexical staging".into()),
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    lex_engine
+        .checkpoint(&principal, &lex_id, &writer, 0)
+        .await
+        .unwrap();
+    lex_engine.evict_tenant_cache(&lex_id.tenant);
+    crate::text::wait_for_lexical_cache_purges_for_test().await;
+
+    let snapshot = lex_engine.metadata.snapshot(&lex_id).await.unwrap();
+    let manifest = snapshot.manifest.unwrap();
+    let prewarmer = lex_engine
+        .checkpoint_cache
+        .as_ref()
+        .unwrap()
+        .prewarmer()
+        .unwrap();
+    let expected_epoch = lex_engine.current_index_eviction_epoch(&lex_id);
+    let (epoch, _flight_guard) = lex_engine
+        .prewarm_tracker
+        .begin(&lex_id, manifest.generation)
+        .unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let _hook_guard =
+        crate::text::install_stage_before_rename_hook_for_test(lex_id.tenant.clone(), move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+    {
+        let mut fut = std::pin::pin!(super::snapshots::run_prewarm_for_manifest(
+            &prewarmer,
+            lex_engine.blobs.as_ref(),
+            Arc::clone(&lex_engine.prewarm_tracker),
+            super::snapshots::PrewarmTarget {
+                index: &lex_id,
+                epoch,
+                schema: &snapshot.schema,
+                manifest: &manifest,
+                expected_eviction: (lex_engine.eviction_epochs.clone(), expected_epoch),
+            },
+            (
+                &lex_engine.background_cpu,
+                &lex_engine.base_text_index_cache,
+                lex_engine.active_lexical_cache_dir(),
+            ),
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("run_prewarm_for_manifest finished before staging hook"),
+            res = entered_rx => res.unwrap(),
+        }
+    }
+    assert!(
+        lex_engine.prewarm_tracker.is_flight_active(&lex_id, epoch),
+        "PrewarmFlightGuard should remain held so cancellation is driven solely by CancelOnDrop"
+    );
+
+    let _ = release_tx.send(());
+    crate::text::wait_for_staging_workers_idle_for_test().await;
+    assert_eq!(lex_engine.base_text_index_cache.len(), 0);
+    assert_eq!(
+        std::fs::read_dir(tmp.path()).unwrap().count(),
+        0,
+        "dropping run_prewarm_for_manifest must cancel lexical staging even while PrewarmFlightGuard is held"
+    );
+}

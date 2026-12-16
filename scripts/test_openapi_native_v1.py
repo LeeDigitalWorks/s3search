@@ -56,6 +56,7 @@ class NativeOpenApiContractTests(unittest.TestCase):
             "/readyz": {"get"},
             "/v1/namespaces": {"get"},
             "/v1/namespaces/{namespace}": {"put", "get", "delete"},
+            "/v1/namespaces/{namespace}/hint_cache_warm": {"get"},
             "/v1/namespaces/{namespace}/documents": {"post"},
             "/v1/namespaces/{namespace}/documents:delete": {"post"},
             "/v1/namespaces/{namespace}/documents:fetch": {"post"},
@@ -180,6 +181,26 @@ class NativeOpenApiContractTests(unittest.TestCase):
             self.assertIn(field, resp_props)
         self.assertEqual(resp_props["facets"]["additionalProperties"]["maxItems"], 256)
         self.assertEqual(set(schemas["FacetBucket"]["required"]), {"value", "count"})
+
+        warm_op = self.spec["paths"]["/v1/namespaces/{namespace}/hint_cache_warm"]["get"]
+        warm_200 = warm_op["responses"]["200"]
+        self.assertIn("x-s3search-shard-hint", warm_200["headers"])
+        self.assertIn("409", warm_op["responses"])
+        self.assertIn("413", warm_op["responses"])
+        warm_schema = schemas["CacheWarmHintResponse"]
+        self.assertIs(warm_schema["additionalProperties"], False)
+        self.assertEqual(
+            set(warm_schema["required"]),
+            {"namespace", "status", "shard_count", "shards_scheduled"},
+        )
+        self.assertEqual(
+            schemas["CacheWarmStatus"]["enum"],
+            ["accepted", "already_warm", "in_flight", "skipped"],
+        )
+        shard_cnt = warm_schema["properties"]["shard_count"]
+        self.assertEqual((shard_cnt["minimum"], shard_cnt["maximum"]), (1, 1024))
+        shards_sched = warm_schema["properties"]["shards_scheduled"]
+        self.assertEqual((shards_sched["minimum"], shards_sched["maximum"]), (0, 32))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+pub(crate) use text_cache::PinnedIndexEpochGuard;
 use text_cache::TenantEvictionEpochs;
 #[cfg(feature = "lexical-search")]
 use text_cache::{BaseTextIndexCacheKey, TextIndexCache, TextIndexCacheKey};

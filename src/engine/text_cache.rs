@@ -1,21 +1,55 @@
 use super::Engine;
+use crate::model::IndexId;
 #[cfg(feature = "lexical-search")]
 use crate::{
-    model::{IndexId, IndexSchema, ManifestRef, ObjectRef, Snapshot},
+    model::{IndexSchema, ManifestRef, ObjectRef, Snapshot},
     text::TextIndex,
 };
 #[cfg(feature = "lexical-search")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "lexical-search")]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-const EVICTION_EPOCH_CACHE_ENTRIES: usize = 4_096;
+const EVICTION_EPOCH_CACHE_ENTRIES: usize = 8_192;
 
 struct EvictionEpochState {
     by_tenant: lru::LruCache<String, u64>,
+    pinned_by_tenant: HashMap<String, (usize, u64)>,
     floor: u64,
     next: u64,
+    by_index: lru::LruCache<IndexId, u64>,
+    pinned_by_index: HashMap<IndexId, (usize, u64)>,
+    index_floor: u64,
+    next_index: u64,
+}
+
+impl EvictionEpochState {
+    fn tenant_epoch_locked(&self, tenant: &str) -> u64 {
+        self.pinned_by_tenant
+            .get(tenant)
+            .map(|(_, epoch)| *epoch)
+            .or_else(|| self.by_tenant.peek(tenant).copied())
+            .unwrap_or(self.floor)
+    }
+
+    fn index_epoch_locked(&self, id: &IndexId) -> u64 {
+        self.pinned_by_index
+            .get(id)
+            .map(|(_, epoch)| *epoch)
+            .or_else(|| self.by_index.peek(id).copied())
+            .unwrap_or(self.index_floor)
+    }
+}
+
+pub(crate) struct PinnedIndexEpochGuard {
+    epochs: TenantEvictionEpochs,
+    id: IndexId,
+}
+
+impl Drop for PinnedIndexEpochGuard {
+    fn drop(&mut self) {
+        self.epochs.unpin_index_epoch(&self.id);
+    }
 }
 
 #[derive(Clone)]
@@ -25,31 +59,154 @@ pub(super) struct TenantEvictionEpochs {
 
 impl TenantEvictionEpochs {
     pub(super) fn new() -> Self {
+        let cap = std::num::NonZeroUsize::new(EVICTION_EPOCH_CACHE_ENTRIES)
+            .expect("eviction epoch cache entry cap must be non-zero");
         Self {
             state: Arc::new(parking_lot::Mutex::new(EvictionEpochState {
-                by_tenant: lru::LruCache::new(
-                    std::num::NonZeroUsize::new(EVICTION_EPOCH_CACHE_ENTRIES)
-                        .expect("eviction epoch cache entry cap must be non-zero"),
-                ),
+                by_tenant: lru::LruCache::new(cap),
+                pinned_by_tenant: HashMap::new(),
                 floor: 0,
                 next: 1,
+                by_index: lru::LruCache::new(cap),
+                pinned_by_index: HashMap::new(),
+                index_floor: 0,
+                next_index: 1,
             })),
         }
     }
 
     pub(super) fn epoch_of(&self, tenant: &str) -> u64 {
         let state = self.state.lock();
-        state.by_tenant.peek(tenant).copied().unwrap_or(state.floor)
+        state.tenant_epoch_locked(tenant)
+    }
+
+    pub(super) fn epoch_of_index(&self, id: &IndexId) -> (u64, u64) {
+        let state = self.state.lock();
+        (
+            state.tenant_epoch_locked(&id.tenant),
+            state.index_epoch_locked(id),
+        )
+    }
+
+    pub(super) fn pin_index_epoch(&self, id: &IndexId) -> (PinnedIndexEpochGuard, (u64, u64)) {
+        let mut state = self.state.lock();
+        let tenant_ep = state.tenant_epoch_locked(&id.tenant);
+        match state.pinned_by_tenant.get_mut(&id.tenant) {
+            Some((count, _)) => *count += 1,
+            None => {
+                state
+                    .pinned_by_tenant
+                    .insert(id.tenant.clone(), (1, tenant_ep));
+            }
+        }
+        let index_ep = state.index_epoch_locked(id);
+        match state.pinned_by_index.get_mut(id) {
+            Some((count, _)) => *count += 1,
+            None => {
+                state.pinned_by_index.insert(id.clone(), (1, index_ep));
+            }
+        }
+        let pair = (
+            state.tenant_epoch_locked(&id.tenant),
+            state.index_epoch_locked(id),
+        );
+        drop(state);
+        (
+            PinnedIndexEpochGuard {
+                epochs: self.clone(),
+                id: id.clone(),
+            },
+            pair,
+        )
+    }
+
+    fn unpin_index_epoch(&self, id: &IndexId) {
+        let mut state = self.state.lock();
+        if let Some((count, _)) = state.pinned_by_tenant.get_mut(&id.tenant) {
+            *count -= 1;
+            if *count == 0 {
+                let (_, final_ep) = state
+                    .pinned_by_tenant
+                    .remove(&id.tenant)
+                    .expect("checked pinned tenant epoch");
+                if final_ep > state.floor
+                    && state.by_tenant.peek(&id.tenant).is_none()
+                    && let Some((evicted_tenant, evicted_epoch)) =
+                        state.by_tenant.push(id.tenant.clone(), final_ep)
+                    && evicted_tenant != id.tenant
+                {
+                    state.floor = state.floor.max(evicted_epoch);
+                }
+            }
+        }
+        if let Some((count, _)) = state.pinned_by_index.get_mut(id) {
+            *count -= 1;
+            if *count == 0 {
+                let (_, final_ep) = state
+                    .pinned_by_index
+                    .remove(id)
+                    .expect("checked pinned index epoch");
+                if final_ep > state.index_floor
+                    && state.by_index.peek(id).is_none()
+                    && let Some((evicted_id, evicted_epoch)) =
+                        state.by_index.push(id.clone(), final_ep)
+                    && evicted_id != *id
+                {
+                    state.index_floor = state.index_floor.max(evicted_epoch);
+                }
+            }
+        }
     }
 
     pub(super) fn bump_tenant(&self, tenant: &str) -> u64 {
         let mut state = self.state.lock();
         let epoch = state.next;
         state.next = state.next.saturating_add(1);
-        if let Some((_, evicted_epoch)) = state.by_tenant.push(tenant.to_owned(), epoch) {
+        if let Some((_, pinned)) = state.pinned_by_tenant.get_mut(tenant) {
+            *pinned = epoch;
+        }
+        if let Some((evicted_tenant, evicted_epoch)) =
+            state.by_tenant.push(tenant.to_owned(), epoch)
+            && evicted_tenant != tenant
+        {
             state.floor = state.floor.max(evicted_epoch);
         }
         epoch
+    }
+
+    pub(super) fn bump_indexes_preserving(&self, retired: &[&IndexId], preserved: &[&IndexId]) {
+        if retired.is_empty() {
+            return;
+        }
+        let retired_set: HashSet<&IndexId> = retired.iter().copied().collect();
+        let mut seen_preserved: HashSet<&IndexId> = HashSet::with_capacity(preserved.len());
+        let mut state = self.state.lock();
+        let mut preserved_epochs: Vec<(IndexId, u64)> = Vec::with_capacity(preserved.len());
+        for &p in preserved {
+            if !retired_set.contains(p) && seen_preserved.insert(p) {
+                let p_epoch = state.index_epoch_locked(p);
+                preserved_epochs.push((p.clone(), p_epoch));
+            }
+        }
+        for &id in &retired_set {
+            let epoch = state.next_index;
+            state.next_index = state.next_index.saturating_add(1);
+            if let Some((_, pinned)) = state.pinned_by_index.get_mut(id) {
+                *pinned = epoch;
+            }
+            if let Some((evicted_id, evicted_epoch)) = state.by_index.push(id.clone(), epoch)
+                && evicted_id != *id
+            {
+                state.index_floor = state.index_floor.max(evicted_epoch);
+            }
+        }
+        for (p_id, p_epoch) in preserved_epochs {
+            if let Some((evicted_id, evicted_epoch)) = state.by_index.push(p_id.clone(), p_epoch)
+                && evicted_id != p_id
+            {
+                state.index_floor = state.index_floor.max(evicted_epoch);
+            }
+        }
     }
 
     pub(super) fn bump_all(&self) -> u64 {
@@ -58,6 +215,16 @@ impl TenantEvictionEpochs {
         state.next = state.next.saturating_add(1);
         state.by_tenant.clear();
         state.floor = epoch;
+        for (_, pinned) in state.pinned_by_tenant.values_mut() {
+            *pinned = epoch;
+        }
+        let idx_epoch = state.next_index;
+        state.next_index = state.next_index.saturating_add(1);
+        state.by_index.clear();
+        state.index_floor = idx_epoch;
+        for (_, pinned) in state.pinned_by_index.values_mut() {
+            *pinned = idx_epoch;
+        }
         epoch
     }
 }
@@ -194,12 +361,12 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
         }
     }
 
-    pub(crate) fn epoch_of(&self, tenant: &str) -> u64 {
-        self.epochs.epoch_of(tenant)
+    pub(crate) fn pin_index_epoch(&self, id: &IndexId) -> (PinnedIndexEpochGuard, (u64, u64)) {
+        self.epochs.pin_index_epoch(id)
     }
 
-    pub(crate) fn is_epoch_current(&self, tenant: &str, expected_epoch: u64) -> bool {
-        self.epochs.epoch_of(tenant) == expected_epoch
+    pub(crate) fn is_epoch_current(&self, id: &IndexId, expected_epoch: (u64, u64)) -> bool {
+        self.epochs.epoch_of_index(id) == expected_epoch
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<Arc<TextIndex>> {
@@ -238,14 +405,24 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
         &self,
         key: K,
         index: Arc<TextIndex>,
-        expected_epoch: u64,
+        expected_epoch: (u64, u64),
+    ) -> bool {
+        self.insert_if_epoch_and(key, index, expected_epoch, || true)
+    }
+
+    pub(crate) fn insert_if_epoch_and(
+        &self,
+        key: K,
+        index: Arc<TextIndex>,
+        expected_epoch: (u64, u64),
+        should_commit: impl FnOnce() -> bool,
     ) -> bool {
         let bytes = index.estimated_bytes();
         let mut state = self.state.lock();
         if bytes > state.max_bytes {
             return false;
         }
-        if self.epochs.epoch_of(key.tenant()) != expected_epoch {
+        if self.epochs.epoch_of_index(key.index_id()) != expected_epoch || !should_commit() {
             return false;
         }
         if let Some(old) = state.entries.pop(&key) {
@@ -287,8 +464,11 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
         self.evict_matching(|key| key.tenant() == tenant)
     }
 
-    pub(super) fn evict_index(&self, id: &IndexId) -> usize {
-        self.evict_matching(|key| key.index_id() == id)
+    pub(super) fn evict_indexes(&self, ids: &HashSet<&IndexId>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        self.evict_matching(|key| ids.contains(&key.index_id()))
     }
 
     pub(super) fn clear(&self) {
@@ -353,8 +533,7 @@ mod tests {
     #[test]
     fn set_max_bytes_scales_above_16_entries_and_evicts_lru_when_lowered() {
         let epochs = TenantEvictionEpochs::new();
-        let epoch = epochs.epoch_of("tenant-a");
-        let cache: TextIndexCache<TextIndexCacheKey> = TextIndexCache::with_epochs(epochs);
+        let cache: TextIndexCache<TextIndexCacheKey> = TextIndexCache::with_epochs(epochs.clone());
         let schema = IndexSchema {
             version: FORMAT_VERSION,
             dimension: 2,
@@ -381,6 +560,7 @@ mod tests {
                 wal: Vec::new(),
                 schema: schema.clone(),
             };
+            let epoch = epochs.epoch_of_index(&id);
             let key = TextIndexCacheKey::for_snapshot(&id, &snap);
             assert!(cache.insert_if_epoch(key.clone(), tiny_text_index(shard), epoch));
             keys.push(key);

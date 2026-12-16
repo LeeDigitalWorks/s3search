@@ -347,7 +347,7 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone + Send + Sync + 'static>
     }
 
     #[cfg(test)]
-    pub(super) fn pending_waiters(&self, id: &K) -> usize {
+    pub(crate) fn pending_waiters(&self, id: &K) -> usize {
         self.flights
             .lock()
             .get(id)
@@ -424,21 +424,21 @@ impl Engine {
     }
 
     pub fn evict_tenant_cache(&self, tenant: &str) -> usize {
-        self.eviction_epochs.bump_tenant(tenant);
+        // Lock order: eventual_snapshot_cache -> eventual_snapshot_flights -> eviction_epochs.
+        let mut evicted = {
+            let mut cache = self.eventual_snapshot_cache.write();
+            let mut flights = self.eventual_snapshot_flights.lock();
+            let removed = cache.retain_evict_tenant(tenant);
+            self.eviction_epochs.bump_tenant(tenant);
+            flights.retain(|id, _| id.tenant != tenant);
+            removed
+        };
         self.prewarm_tracker.invalidate_tenant(tenant);
         self.blobs.evict_tenant_cipher_cache(tenant);
-        {
-            let mut flights = self.eventual_snapshot_flights.lock();
-            flights.retain(|id, _| id.tenant != tenant);
-        }
-        let mut evicted = self
+        evicted += self
             .checkpoint_cache
             .as_ref()
             .map_or(0, |cache| cache.evict_tenant(tenant));
-        evicted += self
-            .eventual_snapshot_cache
-            .write()
-            .retain_evict_tenant(tenant);
         if let Some(dir) = &self.lexical_cache_dir {
             crate::text::purge_tenant_lexical_cache(dir, tenant);
         }
@@ -459,30 +459,92 @@ impl Engine {
         self.eviction_epochs.epoch_of(tenant)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_cached_eventual_snapshot(&self, id: &IndexId) -> bool {
+        self.eventual_snapshot_cache.read().peek(id).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eventual_snapshot_flight_strong_count(&self, id: &IndexId) -> usize {
+        self.eventual_snapshot_flights
+            .lock()
+            .get(id)
+            .map_or(0, std::sync::Weak::strong_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_locked_eventual_snapshot_flights_for_test<R>(
+        &self,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let _guard = self.eventual_snapshot_flights.lock();
+        f()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_eventual_snapshot_cache_write_locked_for_test(&self) -> bool {
+        self.eventual_snapshot_cache.try_read().is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn schedule_eventual_bg_refresh_with_epoch_for_test(
+        &self,
+        id: &IndexId,
+        fill_epoch: (u64, u64),
+    ) {
+        self.maybe_schedule_eventual_bg_refresh(
+            id,
+            Duration::from_secs(20),
+            Duration::from_secs(30),
+            fill_epoch,
+        );
+    }
+
     pub fn evict_index_cache(&self, id: &IndexId) -> usize {
         self.eviction_epochs.bump_tenant(&id.tenant);
-        self.prewarm_tracker.invalidate_index(id);
-        {
-            let mut flights = self.eventual_snapshot_flights.lock();
-            flights.remove(id);
+        self.evict_retired_physical_index_cache(id)
+    }
+
+    pub(crate) fn evict_retired_physical_index_cache(&self, id: &IndexId) -> usize {
+        self.evict_retired_physical_index_caches_preserving(&[id], &[])
+    }
+
+    pub(crate) fn evict_retired_physical_index_caches_preserving(
+        &self,
+        retired: &[&IndexId],
+        preserved: &[&IndexId],
+    ) -> usize {
+        if retired.is_empty() {
+            return 0;
         }
-        let mut evicted = self
+        let retired_set: HashSet<&IndexId> = retired.iter().copied().collect();
+        // Lock order: eventual_snapshot_cache -> eventual_snapshot_flights -> eviction_epochs.
+        let mut evicted = {
+            let mut cache = self.eventual_snapshot_cache.write();
+            let mut flights = self.eventual_snapshot_flights.lock();
+            let mut removed = 0;
+            for &id in &retired_set {
+                removed += usize::from(cache.pop(id).is_some());
+                flights.remove(id);
+            }
+            self.eviction_epochs
+                .bump_indexes_preserving(retired, preserved);
+            removed
+        };
+        self.prewarm_tracker.invalidate_indexes(retired);
+        evicted += self
             .checkpoint_cache
             .as_ref()
-            .map_or(0, |cache| cache.evict_index(id));
-        if self.eventual_snapshot_cache.write().pop(id).is_some() {
-            evicted += 1;
-        }
+            .map_or(0, |cache| cache.evict_indexes(&retired_set));
         #[cfg(feature = "lexical-search")]
         {
-            evicted
-                + self.text_index_cache.evict_index(id)
-                + self.base_text_index_cache.evict_index(id)
+            evicted += self.text_index_cache.evict_indexes(&retired_set)
+                + self.base_text_index_cache.evict_indexes(&retired_set);
         }
-        #[cfg(not(feature = "lexical-search"))]
-        {
-            evicted
+        if self.lexical_cache_dir.is_some() {
+            crate::text::schedule_lexical_cache_fence();
         }
+        evicted
     }
 
     /// Replace the full-precision query scratch budget after enabling centroid reads.
@@ -874,7 +936,7 @@ impl Engine {
         self.with_centroid_probes(probes)
     }
 
-    pub(super) fn background_prewarm_read_context(&self) -> crate::storage::query::ReadContext {
+    pub(crate) fn background_prewarm_read_context(&self) -> crate::storage::query::ReadContext {
         crate::storage::query::ReadContext {
             deadline: None,
             io: s3v_objstore::IoContext {
@@ -890,6 +952,35 @@ impl Engine {
         schema: &IndexSchema,
         manifest: &ManifestRef,
     ) {
+        self.maybe_prewarm_published_inner(id, schema, manifest, || {}, || {});
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_prewarm_published_with_hooks_for_test(
+        &self,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+        after_admission: impl FnOnce(),
+        after_tracker_begin: impl FnOnce(),
+    ) {
+        self.maybe_prewarm_published_inner(
+            id,
+            schema,
+            manifest,
+            after_admission,
+            after_tracker_begin,
+        );
+    }
+
+    fn maybe_prewarm_published_inner(
+        &self,
+        id: &IndexId,
+        schema: &IndexSchema,
+        manifest: &ManifestRef,
+        after_admission: impl FnOnce(),
+        after_tracker_begin: impl FnOnce(),
+    ) {
         if !self.prewarm_on_publish || !self.ram_cache_enabled {
             return;
         }
@@ -903,14 +994,24 @@ impl Engine {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
+        let (epoch_pin, start_index_epoch) = self.eviction_epochs.pin_index_epoch(id);
         let Ok(permit) = self.background.clone().try_acquire_owned() else {
             return;
         };
+        after_admission();
+        if self.eviction_epochs.epoch_of_index(id) != start_index_epoch {
+            return;
+        }
         let Some((epoch, guard)) = self.prewarm_tracker.begin(id, manifest.generation) else {
             return;
         };
+        after_tracker_begin();
+        if self.eviction_epochs.epoch_of_index(id) != start_index_epoch {
+            return;
+        }
         let blobs = Arc::clone(&self.blobs);
         let tracker = Arc::clone(&self.prewarm_tracker);
+        let eviction_epochs = self.eviction_epochs.clone();
         let index = id.clone();
         let schema = schema.clone();
         let manifest = manifest.clone();
@@ -926,16 +1027,18 @@ impl Engine {
         let handle = tokio::spawn(async move {
             let _permit = permit;
             let _guard = guard;
+            let _epoch_pin = epoch_pin;
             let _ = bg_ctx
                 .scope(run_prewarm_for_manifest(
                     &prewarmer,
                     blobs.as_ref(),
-                    tracker.as_ref(),
+                    tracker,
                     PrewarmTarget {
                         index: &index,
                         epoch,
                         schema: &schema,
                         manifest: &manifest,
+                        expected_eviction: (eviction_epochs, start_index_epoch),
                     },
                     #[cfg(feature = "lexical-search")]
                     (&cpu, &base_text_index_cache, lexical_cache_dir.as_deref()),
@@ -949,53 +1052,132 @@ impl Engine {
     /// Best-effort startup warm path loading an index's published centroid directory
     /// and base lexical pack into local caches from object storage.
     pub async fn prewarm_index_from_storage(&self, id: &IndexId) -> bool {
-        if !self.ram_cache_enabled {
-            return false;
+        let (_epoch_pin, expected_index_epoch) = self.eviction_epochs.pin_index_epoch(id);
+        self.prewarm_index_from_storage_inner(id, expected_index_epoch)
+            .await
+            .warmed
+    }
+
+    async fn prewarm_index_from_storage_inner(
+        &self,
+        id: &IndexId,
+        expected_index_epoch: (u64, u64),
+    ) -> PrewarmOutcome {
+        let eviction_current = || self.eviction_epochs.epoch_of_index(id) == expected_index_epoch;
+        if !self.ram_cache_enabled || !eviction_current() {
+            return PrewarmOutcome::failed();
         }
         let Some(prewarmer) = self
             .checkpoint_cache
             .as_ref()
             .and_then(|cache| cache.prewarmer())
         else {
-            return false;
+            return PrewarmOutcome::failed();
         };
-        let Ok(Ok(snapshot)) =
-            tokio::time::timeout(Duration::from_secs(5), self.metadata.snapshot(id)).await
+        let bg_ctx = self.background_prewarm_read_context();
+        let Ok(Ok(snapshot)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            bg_ctx.clone().scope(self.metadata.snapshot(id)),
+        )
+        .await
+        else {
+            return PrewarmOutcome::failed();
+        };
+        if !eviction_current() {
+            return PrewarmOutcome::failed();
+        }
+        let Some(manifest) = snapshot.manifest else {
+            return PrewarmOutcome::completed(false);
+        };
+        let Some((epoch, guard)) = self.prewarm_tracker.begin(id, manifest.generation) else {
+            return PrewarmOutcome::failed();
+        };
+        let _guard = guard;
+        if !eviction_current() {
+            return PrewarmOutcome::failed();
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            bg_ctx.scope(run_prewarm_for_manifest(
+                &prewarmer,
+                self.blobs.as_ref(),
+                Arc::clone(&self.prewarm_tracker),
+                PrewarmTarget {
+                    index: id,
+                    epoch,
+                    schema: &snapshot.schema,
+                    manifest: &manifest,
+                    expected_eviction: (self.eviction_epochs.clone(), expected_index_epoch),
+                },
+                #[cfg(feature = "lexical-search")]
+                (
+                    &self.background_cpu,
+                    &self.base_text_index_cache,
+                    self.active_lexical_cache_dir(),
+                ),
+            )),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => PrewarmOutcome::failed(),
+        }
+    }
+
+    /// Returns whether RAM checkpoint prewarming is enabled and configured.
+    pub(crate) fn cache_prewarm_available(&self) -> bool {
+        self.ram_cache_enabled
+            && self
+                .checkpoint_cache
+                .as_ref()
+                .and_then(|cache| cache.prewarmer())
+                .is_some()
+    }
+
+    /// Returns the monotonic eviction epoch for `tenant`.
+    pub(crate) fn current_tenant_eviction_epoch(&self, tenant: &str) -> u64 {
+        self.eviction_epochs.epoch_of(tenant)
+    }
+
+    /// Returns the monotonic `(tenant, physical_index)` eviction epoch pair for `id`.
+    #[cfg(test)]
+    pub(crate) fn current_index_eviction_epoch(&self, id: &IndexId) -> (u64, u64) {
+        self.eviction_epochs.epoch_of_index(id)
+    }
+
+    /// Pins `(tenant, physical_index)` eviction epochs against LRU floor rollover while an
+    /// active operation is in flight.
+    pub(crate) fn pin_index_epoch(
+        &self,
+        id: &IndexId,
+    ) -> (super::text_cache::PinnedIndexEpochGuard, (u64, u64)) {
+        self.eviction_epochs.pin_index_epoch(id)
+    }
+
+    /// Bounded background-admitted prewarm of one shard/index from object storage.
+    pub(crate) async fn prewarm_index_from_storage_bounded(
+        &self,
+        id: &IndexId,
+        expected_index_epoch: Option<(u64, u64)>,
+    ) -> bool {
+        let (_epoch_pin, pinned_index_epoch) = self.eviction_epochs.pin_index_epoch(id);
+        let expected_index_epoch = expected_index_epoch.unwrap_or(pinned_index_epoch);
+        if !self.cache_prewarm_available()
+            || self.eviction_epochs.epoch_of_index(id) != expected_index_epoch
+        {
+            return false;
+        }
+        let Ok(Ok(_permit)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.background.clone().acquire_owned(),
+        )
+        .await
         else {
             return false;
         };
-        let Some(manifest) = snapshot.manifest else {
-            return false;
-        };
-        let Some((epoch, guard)) = self.prewarm_tracker.begin(id, manifest.generation) else {
-            return false;
-        };
-        let _guard = guard;
-        let bg_ctx = self.background_prewarm_read_context();
-        matches!(
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                bg_ctx.scope(run_prewarm_for_manifest(
-                    &prewarmer,
-                    self.blobs.as_ref(),
-                    self.prewarm_tracker.as_ref(),
-                    PrewarmTarget {
-                        index: id,
-                        epoch,
-                        schema: &snapshot.schema,
-                        manifest: &manifest,
-                    },
-                    #[cfg(feature = "lexical-search")]
-                    (
-                        &self.background_cpu,
-                        &self.base_text_index_cache,
-                        self.active_lexical_cache_dir(),
-                    ),
-                )),
-            )
-            .await,
-            Ok(true)
-        )
+        self.prewarm_index_from_storage_inner(id, expected_index_epoch)
+            .await
+            .ok
     }
 
     #[cfg(test)]
@@ -1003,6 +1185,23 @@ impl Engine {
         while let Some(mut rx) = self.prewarm_tracker.flight_done(id) {
             let _ = rx.wait_for(|done| *done).await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn acquire_all_background_permits_for_test(
+        &self,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        let count = u32::try_from(self.background.available_permits()).expect("permits fit in u32");
+        self.background
+            .clone()
+            .acquire_many_owned(count)
+            .await
+            .expect("background semaphore open")
+    }
+
+    #[cfg(all(test, feature = "lexical-search"))]
+    pub(crate) fn set_base_text_index_cache_max_bytes_for_test(&self, max_bytes: usize) {
+        self.base_text_index_cache.set_max_bytes(max_bytes);
     }
 
     pub(super) async fn validate_recovery_capture(
@@ -1159,29 +1358,36 @@ impl Engine {
                         let cache = self.eventual_snapshot_cache.read();
                         cache.get(id).and_then(|(fetched_at, snapshot)| {
                             let elapsed = fetched_at.elapsed();
-                            (elapsed <= max_age).then(|| (elapsed, snapshot.clone()))
+                            (elapsed <= max_age).then(|| {
+                                (
+                                    elapsed,
+                                    snapshot.clone(),
+                                    self.eviction_epochs.epoch_of_index(id),
+                                )
+                            })
                         })
                     };
-                    if let Some((elapsed, snapshot)) = hit {
-                        self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age);
+                    if let Some((elapsed, snapshot, hit_epoch)) = hit {
+                        self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age, hit_epoch);
                         return Ok((snapshot.into_snapshot(), elapsed.as_millis() as u64));
                     }
                 }
-                let flight = {
+                let (_epoch_pin, fill_epoch, flight) = {
                     let mut flights = self.eventual_snapshot_flights.lock();
+                    let (epoch_pin, fill_epoch) = self.eviction_epochs.pin_index_epoch(id);
                     flights.retain(|_, weak| weak.strong_count() != 0);
                     let entry = flights.entry(id.clone()).or_default();
-                    if let Some(flight) = entry.upgrade() {
+                    let flight = if let Some(flight) = entry.upgrade() {
                         flight
                     } else {
                         let flight = Arc::new(OnceCell::new());
                         *entry = Arc::downgrade(&flight);
                         flight
-                    }
+                    };
+                    (epoch_pin, fill_epoch, flight)
                 };
                 let (fetched_at, snapshot) = flight
                     .get_or_try_init(|| async {
-                        let fill_epoch = self.eviction_epochs.epoch_of(&id.tenant);
                         let selection = crate::read_trace::phase("bounded_snapshot_select");
                         let snapshot = s3v_objstore::with_snapshot_pending_wait(
                             self.snapshot_pending_wait,
@@ -1194,7 +1400,7 @@ impl Engine {
                         if self.ram_cache_enabled {
                             let mut cache = self.eventual_snapshot_cache.write();
                             let epoch_current =
-                                self.eviction_epochs.epoch_of(&id.tenant) == fill_epoch;
+                                self.eviction_epochs.epoch_of_index(id) == fill_epoch;
                             let should_store = epoch_current
                                 && cache
                                     .peek(id)
@@ -1273,8 +1479,28 @@ impl Engine {
         id: &IndexId,
         elapsed: Duration,
         max_age: Duration,
+        fill_epoch: (u64, u64),
     ) {
-        if max_age < Duration::from_millis(200) || elapsed < max_age / 2 {
+        self.maybe_schedule_eventual_bg_refresh_with_hook(id, elapsed, max_age, fill_epoch, || {});
+    }
+
+    fn maybe_schedule_eventual_bg_refresh_with_hook(
+        &self,
+        id: &IndexId,
+        elapsed: Duration,
+        max_age: Duration,
+        fill_epoch: (u64, u64),
+        after_initial_check: impl FnOnce(),
+    ) {
+        if max_age < Duration::from_millis(200)
+            || elapsed < max_age / 2
+            || self.eviction_epochs.epoch_of_index(id) != fill_epoch
+        {
+            return;
+        }
+        after_initial_check();
+        let (epoch_pin, _) = self.eviction_epochs.pin_index_epoch(id);
+        if self.eviction_epochs.epoch_of_index(id) != fill_epoch {
             return;
         }
         let Ok(permit) = self.eventual_snapshot_bg_sem.clone().try_acquire_owned() else {
@@ -1287,20 +1513,22 @@ impl Engine {
         if !inserted {
             return;
         }
+        let guard = EventualBgRefreshGuard {
+            inflight: self.eventual_snapshot_bg_inflight.clone(),
+            id: id.clone(),
+        };
         let metadata = self.metadata.clone();
         let cache = self.eventual_snapshot_cache.clone();
         let eviction_epochs = self.eviction_epochs.clone();
-        let bg_inflight = self.eventual_snapshot_bg_inflight.clone();
         let snapshot_pending_wait = self.snapshot_pending_wait;
         let id = id.clone();
-        let fill_epoch = eviction_epochs.epoch_of(&id.tenant);
-        let guard = EventualBgRefreshGuard {
-            inflight: bg_inflight,
-            id: id.clone(),
-        };
         tokio::spawn(async move {
             let _permit = permit;
             let _guard = guard;
+            let _epoch_pin = epoch_pin;
+            if eviction_epochs.epoch_of_index(&id) != fill_epoch {
+                return;
+            }
             if let Ok(fresh) = s3v_objstore::with_snapshot_pending_wait(
                 snapshot_pending_wait,
                 metadata.snapshot(&id),
@@ -1309,7 +1537,7 @@ impl Engine {
             {
                 let fresh = CachedSnapshot::new(fresh);
                 let mut cache = cache.write();
-                if eviction_epochs.epoch_of(&id.tenant) == fill_epoch
+                if eviction_epochs.epoch_of_index(&id) == fill_epoch
                     && cache
                         .peek(&id)
                         .is_none_or(|(_, existing)| fresh.cursor >= existing.cursor)
@@ -1358,11 +1586,17 @@ impl Engine {
             let cache = self.eventual_snapshot_cache.read();
             cache.peek(id).and_then(|(fetched_at, snapshot)| {
                 let elapsed = fetched_at.elapsed();
-                (elapsed <= max_age).then(|| (elapsed, Arc::clone(&snapshot.0)))
+                (elapsed <= max_age).then(|| {
+                    (
+                        elapsed,
+                        Arc::clone(&snapshot.0),
+                        self.eviction_epochs.epoch_of_index(id),
+                    )
+                })
             })
         };
-        if let Some((elapsed, snapshot)) = hit {
-            self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age);
+        if let Some((elapsed, snapshot, hit_epoch)) = hit {
+            self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age, hit_epoch);
             if self.shard_filter_definitely_empty_on_snapshot_compiled(
                 id,
                 snapshot.as_ref(),
@@ -1396,41 +1630,117 @@ impl Engine {
             *ts = ts.checked_sub(age).unwrap_or(*ts);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn seed_cached_eventual_snapshot_for_test(&self, id: &IndexId, snapshot: Snapshot) {
+        self.eventual_snapshot_cache.write().put(
+            id.clone(),
+            (std::time::Instant::now(), CachedSnapshot::new(snapshot)),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_eventual_snapshot_for_test(&self, id: &IndexId) -> bool {
+        self.eventual_snapshot_cache.read().peek(id).is_some()
+    }
+
+    #[cfg(all(test, feature = "lexical-search"))]
+    pub(crate) fn seed_text_cache_for_test(
+        &self,
+        id: &IndexId,
+        snapshot: &Snapshot,
+        text_index: Arc<crate::text::TextIndex>,
+    ) {
+        let epoch = self.eviction_epochs.epoch_of_index(id);
+        let key = super::text_cache::TextIndexCacheKey::for_snapshot(id, snapshot);
+        self.text_index_cache
+            .insert_if_epoch(key, text_index, epoch);
+    }
+
+    #[cfg(all(test, feature = "lexical-search"))]
+    pub(crate) fn has_cached_text_index_for_test(&self, id: &IndexId, snapshot: &Snapshot) -> bool {
+        let key = super::text_cache::TextIndexCacheKey::for_snapshot(id, snapshot);
+        self.text_index_cache.get(&key).is_some()
+    }
 }
 
-struct PrewarmTarget<'a> {
-    index: &'a IndexId,
-    epoch: u64,
-    schema: &'a IndexSchema,
-    manifest: &'a ManifestRef,
+pub(super) struct PrewarmTarget<'a> {
+    pub(super) index: &'a IndexId,
+    pub(super) epoch: u64,
+    pub(super) schema: &'a IndexSchema,
+    pub(super) manifest: &'a ManifestRef,
+    pub(super) expected_eviction: (crate::engine::TenantEvictionEpochs, (u64, u64)),
 }
 
-async fn run_prewarm_for_manifest(
+pub(super) struct PrewarmOutcome {
+    pub(super) warmed: bool,
+    pub(super) ok: bool,
+}
+
+impl PrewarmOutcome {
+    fn completed(warmed: bool) -> Self {
+        Self { warmed, ok: true }
+    }
+
+    fn failed() -> Self {
+        Self {
+            warmed: false,
+            ok: false,
+        }
+    }
+}
+
+pub(super) async fn run_prewarm_for_manifest(
     prewarmer: &query::snapshot::SnapshotPrewarmer,
     blobs: &dyn BlobStore,
-    tracker: &PrewarmTracker,
+    tracker: Arc<PrewarmTracker>,
     target: PrewarmTarget<'_>,
     #[cfg(feature = "lexical-search")] lexical: (
         &Arc<Semaphore>,
         &TextIndexCache<BaseTextIndexCacheKey>,
         Option<&std::path::Path>,
     ),
-) -> bool {
+) -> PrewarmOutcome {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    let still_valid_fn: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let tracker = Arc::clone(&tracker);
+        let index = target.index.clone();
+        let epoch = target.epoch;
+        let expected_eviction = target.expected_eviction.clone();
+        let cancelled = Arc::clone(&cancelled);
+        Arc::new(move || {
+            !cancelled.load(Ordering::Acquire)
+                && tracker.is_flight_active(&index, epoch)
+                && expected_eviction.0.epoch_of_index(&index) == expected_eviction.1
+        })
+    };
+    if !still_valid_fn() {
+        return PrewarmOutcome::failed();
+    }
     let key = query::snapshot::CheckpointKey::new(
         target.index.clone(),
         target.schema.clone(),
         target.manifest.clone(),
     );
     let store = crate::storage::query::RootQueryStore::new(blobs);
-    let centroid_warmed = prewarmer
-        .prewarm_centroid_directory_if(&store, &key, || {
-            tracker.is_current(target.index, target.epoch)
-        })
+    let (centroid_warmed, centroid_ok) = match prewarmer
+        .prewarm_centroid_directory_if(&store, &key, || still_valid_fn())
         .await
-        .unwrap_or(false);
+    {
+        Ok(query::snapshot::CentroidPrewarmOutcome::Warmed) => (true, still_valid_fn()),
+        Ok(query::snapshot::CentroidPrewarmOutcome::AlreadyResident) => (false, still_valid_fn()),
+        Ok(query::snapshot::CentroidPrewarmOutcome::NotRetained) | Err(_) => (false, false),
+    };
     #[cfg(feature = "lexical-search")]
-    let lexical_warmed = if tracker.is_current(target.index, target.epoch) {
-        text_search::prewarm_base_text_index_pack(
+    let (lexical_warmed, lexical_ok) = if still_valid_fn() {
+        match text_search::prewarm_base_text_index_pack(
             blobs,
             lexical.0,
             lexical.1,
@@ -1440,18 +1750,23 @@ async fn run_prewarm_for_manifest(
                 schema: target.schema,
                 manifest: target.manifest,
             },
-            || tracker.is_current(target.index, target.epoch),
+            Arc::clone(&still_valid_fn),
         )
         .await
-        .ok()
-        .flatten()
-        .is_some()
+        {
+            Ok(text_search::BaseTextPackPrewarm::Warmed) => (true, still_valid_fn()),
+            Ok(text_search::BaseTextPackPrewarm::NotPresent) => (false, still_valid_fn()),
+            Ok(text_search::BaseTextPackPrewarm::SkippedTransient) | Err(_) => (false, false),
+        }
     } else {
-        false
+        (false, false)
     };
     #[cfg(not(feature = "lexical-search"))]
-    let lexical_warmed = false;
-    centroid_warmed || lexical_warmed
+    let (lexical_warmed, lexical_ok) = (false, true);
+    PrewarmOutcome {
+        warmed: centroid_warmed || lexical_warmed,
+        ok: centroid_ok && lexical_ok,
+    }
 }
 
 #[cfg(test)]
@@ -2076,5 +2391,70 @@ mod tests {
         };
         drop(waiter);
         assert!(!coalescer.flights.lock().contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn eventual_bg_refresh_epoch_mismatch_does_not_leak_inflight_registration() {
+        use crate::metadata::Metadata as _;
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::new(metadata.clone(), blobs);
+        let id = IndexId {
+            tenant: "t-bg-leak".into(),
+            index: "i-bg-leak".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        metadata.create_index(&id, &schema).await.unwrap();
+
+        let initial_epoch = engine.current_index_eviction_epoch(&id);
+        engine.maybe_schedule_eventual_bg_refresh_with_hook(
+            &id,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            initial_epoch,
+            || {
+                engine.evict_retired_physical_index_cache(&id);
+            },
+        );
+        assert!(
+            engine.eventual_snapshot_bg_inflight.lock().is_empty(),
+            "race eviction after initial validation must never leak eventual_snapshot_bg_inflight registration"
+        );
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !engine.has_cached_eventual_snapshot_for_test(&id),
+            "fenced background refresh must not populate eventual_snapshot_cache"
+        );
+
+        let current_epoch = engine.current_index_eviction_epoch(&id);
+        assert_ne!(initial_epoch, current_epoch);
+        engine.maybe_schedule_eventual_bg_refresh(
+            &id,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            current_epoch,
+        );
+        for _ in 0..256 {
+            if engine.has_cached_eventual_snapshot_for_test(&id)
+                && engine.eventual_snapshot_bg_inflight.lock().is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            engine.has_cached_eventual_snapshot_for_test(&id),
+            "subsequent valid-epoch background refresh must execute snapshot() and populate cache"
+        );
+        assert!(
+            engine.eventual_snapshot_bg_inflight.lock().is_empty(),
+            "subsequent valid-epoch background refresh must unregister cleanly"
+        );
     }
 }

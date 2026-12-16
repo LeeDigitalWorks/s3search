@@ -6,9 +6,12 @@
 //! strictly local to the serving reader.
 
 use crate::{Error, Result};
+use lru::LruCache;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -89,6 +92,15 @@ pub struct ReaderNodeSnapshot {
     pub inflight: usize,
 }
 
+/// Cached data tier tracked per namespace on each eligible reader node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ResidencyTier {
+    #[default]
+    Cold = 0,
+    Nvme = 1,
+    Ram = 2,
+}
+
 /// Aggregate routing decision counters for [`ReaderPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReaderAffinityMetrics {
@@ -97,12 +109,14 @@ pub struct ReaderAffinityMetrics {
     pub unhealthy_fallbacks: u64,
     pub no_eligible: u64,
     pub round_robin_dispatches: u64,
+    pub residency_hits: u64,
 }
 
 const HEALTHY_BIT: u64 = 1 << 63;
 const DRAINING_BIT: u64 = 1 << 62;
 const INFLIGHT_MASK: u64 = (1 << 62) - 1;
 const MAX_OVERFLOW_RETRIES: usize = 8;
+const MAX_RESIDENCY_HINTS_PER_NODE: usize = 4_096;
 
 #[inline]
 fn is_eligible_bits(bits: u64) -> bool {
@@ -118,6 +132,7 @@ struct NodeSlot {
     id: String,
     endpoint: String,
     state: AtomicU64,
+    residency: Mutex<LruCache<[u8; 16], ResidencyTier>>,
 }
 
 struct PoolCounters {
@@ -126,6 +141,7 @@ struct PoolCounters {
     unhealthy_fallbacks: AtomicU64,
     no_eligible: AtomicU64,
     round_robin_dispatches: AtomicU64,
+    residency_hits: AtomicU64,
 }
 
 impl Default for PoolCounters {
@@ -136,6 +152,7 @@ impl Default for PoolCounters {
             unhealthy_fallbacks: AtomicU64::new(0),
             no_eligible: AtomicU64::new(0),
             round_robin_dispatches: AtomicU64::new(0),
+            residency_hits: AtomicU64::new(0),
         }
     }
 }
@@ -206,6 +223,10 @@ impl ReaderPool {
                 id: spec.id,
                 endpoint: spec.endpoint,
                 state: AtomicU64::new(HEALTHY_BIT),
+                residency: Mutex::new(LruCache::new(
+                    NonZeroUsize::new(MAX_RESIDENCY_HINTS_PER_NODE)
+                        .expect("residency cache capacity must be > 0"),
+                )),
             });
         }
         Ok(Self {
@@ -278,7 +299,251 @@ impl ReaderPool {
                 .counters
                 .round_robin_dispatches
                 .load(Ordering::Relaxed),
+            residency_hits: self.inner.counters.residency_hits.load(Ordering::Relaxed),
         }
+    }
+
+    /// Records the known cache residency tier of `key` on reader `reader_index`.
+    pub fn record_residency(
+        &self,
+        reader_index: usize,
+        key: &AffinityKey<'_>,
+        tier: ResidencyTier,
+    ) -> Result<()> {
+        let slot = self
+            .inner
+            .nodes
+            .get(reader_index)
+            .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
+        let key_hash = residency_key_hash(key);
+        let mut cache = slot.residency.lock();
+        if tier == ResidencyTier::Cold {
+            cache.pop(&key_hash);
+        } else {
+            cache.put(key_hash, tier);
+        }
+        Ok(())
+    }
+
+    /// Clears all residency hints cached for reader `reader_index`.
+    pub fn clear_node_residency(&self, reader_index: usize) -> Result<()> {
+        let slot = self
+            .inner
+            .nodes
+            .get(reader_index)
+            .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
+        slot.residency.lock().clear();
+        Ok(())
+    }
+
+    /// Peeks the cached residency tier of `key` on reader `reader_index` without mutating LRU order.
+    pub fn residency_tier(
+        &self,
+        reader_index: usize,
+        key: &AffinityKey<'_>,
+    ) -> Result<ResidencyTier> {
+        let slot = self
+            .inner
+            .nodes
+            .get(reader_index)
+            .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
+        let key_hash = residency_key_hash(key);
+        Ok(slot
+            .residency
+            .lock()
+            .peek(&key_hash)
+            .copied()
+            .unwrap_or(ResidencyTier::Cold))
+    }
+
+    /// Returns the deterministic HRW-primary eligible reader target `(reader_index, id, endpoint)`
+    /// without acquiring an active request lease.
+    pub fn preferred_warm_target(&self, key: &AffinityKey<'_>) -> Option<(usize, String, String)> {
+        let mut best: Option<(u64, usize)> = None;
+        for (idx, slot) in self.inner.nodes.iter().enumerate() {
+            if !is_eligible_bits(slot.state.load(Ordering::Acquire)) {
+                continue;
+            }
+            let w = hrw_weight(&slot.id, key);
+            if best.is_none_or(|(best_w, best_idx)| {
+                w > best_w || (w == best_w && slot.id < self.inner.nodes[best_idx].id)
+            }) {
+                best = Some((w, idx));
+            }
+        }
+        best.map(|(_, idx)| {
+            let slot = &self.inner.nodes[idx];
+            (idx, slot.id.clone(), slot.endpoint.clone())
+        })
+    }
+
+    /// Routes using known cache residency first (`Ram` > `Nvme` > `Cold`), breaking ties by
+    /// Rendezvous (HRW) affinity and falling back under saturation or unhealthy/draining state.
+    pub fn route_residency_aware(&self, key: &AffinityKey<'_>) -> Option<RoutingDecision> {
+        self.route_residency_aware_inner(key, || {}, || {})
+    }
+
+    #[cfg(test)]
+    fn route_residency_aware_with_hook(
+        &self,
+        key: &AffinityKey<'_>,
+        before_acquire: impl FnOnce(),
+    ) -> Option<RoutingDecision> {
+        self.route_residency_aware_inner(key, before_acquire, || {})
+    }
+
+    #[cfg(test)]
+    fn route_residency_aware_with_hooks(
+        &self,
+        key: &AffinityKey<'_>,
+        before_acquire: impl FnOnce(),
+        before_metrics: impl FnOnce(),
+    ) -> Option<RoutingDecision> {
+        self.route_residency_aware_inner(key, before_acquire, before_metrics)
+    }
+
+    fn route_residency_aware_inner(
+        &self,
+        key: &AffinityKey<'_>,
+        before_acquire: impl FnOnce(),
+        before_metrics: impl FnOnce(),
+    ) -> Option<RoutingDecision> {
+        if self.inner.config.mode == ReaderRoutingMode::RoundRobin {
+            return self.route(key);
+        }
+        let key_hash = residency_key_hash(key);
+        let n = self.inner.nodes.len();
+        let mut primary_idx = 0usize;
+        let mut best_global_weight = 0u64;
+        let mut primary_eligible = false;
+        let mut eligible: Vec<(ResidencyTier, u64, usize)> = Vec::with_capacity(n);
+
+        for (idx, slot) in self.inner.nodes.iter().enumerate() {
+            let w = hrw_weight(&slot.id, key);
+            let is_eligible = is_eligible_bits(slot.state.load(Ordering::Acquire));
+            let tier = if is_eligible {
+                slot.residency
+                    .lock()
+                    .peek(&key_hash)
+                    .copied()
+                    .unwrap_or(ResidencyTier::Cold)
+            } else {
+                ResidencyTier::Cold
+            };
+            if idx == 0
+                || w > best_global_weight
+                || (w == best_global_weight && slot.id < self.inner.nodes[primary_idx].id)
+            {
+                best_global_weight = w;
+                primary_idx = idx;
+                primary_eligible = is_eligible;
+            }
+            if is_eligible {
+                eligible.push((tier, w, idx));
+            }
+        }
+
+        if eligible.is_empty() {
+            self.inner
+                .counters
+                .no_eligible
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        eligible.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| self.inner.nodes[a.2].id.cmp(&self.inner.nodes[b.2].id))
+        });
+
+        before_acquire();
+
+        let best_eligible_idx = eligible[0].2;
+        let cap = self.inner.config.max_primary_inflight;
+        let mut chosen = None;
+        let mut best_failure = None;
+        for &(tier, _, idx) in &eligible {
+            match try_acquire_lease_status(&self.inner.nodes[idx], Some(cap)) {
+                LeaseAttempt::Acquired => {
+                    chosen = Some((tier, idx));
+                    break;
+                }
+                status @ (LeaseAttempt::Ineligible | LeaseAttempt::Saturated) => {
+                    if idx == best_eligible_idx {
+                        best_failure = Some(status);
+                    }
+                }
+            }
+        }
+
+        let (chosen_tier, chosen_idx) = match chosen {
+            Some(selected) => selected,
+            None => {
+                let overflow_candidates: Vec<(u64, usize)> =
+                    eligible.iter().map(|&(_, w, idx)| (w, idx)).collect();
+                match self.acquire_saturated_least_loaded(&overflow_candidates) {
+                    Some(idx) => {
+                        let tier = eligible
+                            .iter()
+                            .find_map(|&(tier, _, e_idx)| (e_idx == idx).then_some(tier))
+                            .unwrap_or(ResidencyTier::Cold);
+                        (tier, idx)
+                    }
+                    None => {
+                        self.inner
+                            .counters
+                            .no_eligible
+                            .fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+        };
+
+        before_metrics();
+
+        if chosen_tier != ResidencyTier::Cold {
+            self.inner
+                .counters
+                .residency_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let mut recorded_unhealthy = false;
+        if chosen_idx != best_eligible_idx {
+            match best_failure {
+                Some(LeaseAttempt::Ineligible) => {
+                    self.inner
+                        .counters
+                        .unhealthy_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    recorded_unhealthy = true;
+                }
+                Some(LeaseAttempt::Saturated) | Some(LeaseAttempt::Acquired) | None => {
+                    self.inner
+                        .counters
+                        .load_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let used_fallback = chosen_idx != primary_idx;
+        if !used_fallback {
+            self.inner
+                .counters
+                .primary_hits
+                .fetch_add(1, Ordering::Relaxed);
+        } else if !recorded_unhealthy
+            && best_eligible_idx != primary_idx
+            && (!is_eligible_bits(self.inner.nodes[primary_idx].state.load(Ordering::Acquire))
+                || !primary_eligible)
+        {
+            self.inner
+                .counters
+                .unhealthy_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Some(self.build_decision(chosen_idx, used_fallback))
     }
 
     pub fn route(&self, key: &AffinityKey<'_>) -> Option<RoutingDecision> {
@@ -452,27 +717,38 @@ impl ReaderPool {
     }
 }
 
-fn try_acquire_lease(slot: &NodeSlot, cap: Option<usize>) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseAttempt {
+    Acquired,
+    Ineligible,
+    Saturated,
+}
+
+fn try_acquire_lease_status(slot: &NodeSlot, cap: Option<usize>) -> LeaseAttempt {
     let mut cur = slot.state.load(Ordering::Acquire);
     loop {
         if !is_eligible_bits(cur) {
-            return false;
+            return LeaseAttempt::Ineligible;
         }
         let inflight = cur & INFLIGHT_MASK;
         if inflight >= INFLIGHT_MASK {
-            return false;
+            return LeaseAttempt::Saturated;
         }
         if cap.is_some_and(|limit| inflight >= limit as u64) {
-            return false;
+            return LeaseAttempt::Saturated;
         }
         match slot
             .state
             .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => return true,
+            Ok(_) => return LeaseAttempt::Acquired,
             Err(observed) => cur = observed,
         }
     }
+}
+
+fn try_acquire_lease(slot: &NodeSlot, cap: Option<usize>) -> bool {
+    try_acquire_lease_status(slot, cap) == LeaseAttempt::Acquired
 }
 
 fn hrw_weight(node_id: &str, key: &AffinityKey<'_>) -> u64 {
@@ -488,6 +764,21 @@ fn hrw_weight(node_id: &str, key: &AffinityKey<'_>) -> u64 {
     }
     let digest = hasher.finalize();
     u64::from_le_bytes(digest[..8].try_into().expect("sha256 has >= 8 bytes"))
+}
+
+fn residency_key_hash(key: &AffinityKey<'_>) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"s3search.reader_residency.v1");
+    hasher.update([0xff]);
+    hasher.update(key.tenant.as_bytes());
+    hasher.update([0xff]);
+    hasher.update(key.namespace.as_bytes());
+    if let Some(hint) = key.cluster_hint {
+        hasher.update([0xfe]);
+        hasher.update(hint.as_bytes());
+    }
+    let digest = hasher.finalize();
+    digest[..16].try_into().expect("sha256 has >= 16 bytes")
 }
 
 #[cfg(test)]
@@ -731,5 +1022,203 @@ mod tests {
         );
         drop(held);
         assert!(pool.snapshot().iter().all(|n| n.inflight == 0));
+    }
+
+    #[test]
+    fn residency_aware_routing_prefers_ram_then_nvme_then_hrw_with_load_and_health_fallback() {
+        let pool = ReaderPool::new(
+            sample_nodes(4),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::SoftNamespaceAffinity,
+                max_primary_inflight: 2,
+            },
+        )
+        .unwrap();
+
+        let key = AffinityKey::new("tenant-res", "ns-hot").with_cluster_hint(Some("shard-1"));
+        assert!(pool.record_residency(99, &key, ResidencyTier::Ram).is_err());
+        assert!(pool.clear_node_residency(99).is_err());
+        assert!(pool.residency_tier(99, &key).is_err());
+
+        let (primary_idx, primary_id, _) = pool.preferred_warm_target(&key).unwrap();
+        let baseline = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(baseline.reader_index, primary_idx);
+        assert_eq!(baseline.reader_id, primary_id);
+        assert!(!baseline.used_fallback);
+        drop(baseline);
+
+        // Cold -> primary HRW hit, no residency_hits yet.
+        assert_eq!(pool.metrics_snapshot().primary_hits, 1);
+        assert_eq!(pool.metrics_snapshot().residency_hits, 0);
+
+        let nvme_idx = (primary_idx + 1) % 4;
+        let ram_idx = (primary_idx + 2) % 4;
+        pool.record_residency(nvme_idx, &key, ResidencyTier::Nvme)
+            .unwrap();
+        assert_eq!(
+            pool.residency_tier(nvme_idx, &key).unwrap(),
+            ResidencyTier::Nvme
+        );
+
+        // Nvme on secondary beats Cold on primary, counted as residency_hit without load_fallback.
+        let via_nvme = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(via_nvme.reader_index, nvme_idx);
+        assert!(via_nvme.used_fallback);
+        assert_eq!(pool.metrics_snapshot().residency_hits, 1);
+        assert_eq!(pool.metrics_snapshot().load_fallbacks, 0);
+        drop(via_nvme);
+
+        // Ram on third node beats Nvme on second node.
+        pool.record_residency(ram_idx, &key, ResidencyTier::Ram)
+            .unwrap();
+        let r1 = pool.route_residency_aware(&key).unwrap();
+        let r2 = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(r1.reader_index, ram_idx);
+        assert_eq!(r2.reader_index, ram_idx);
+        assert_eq!(pool.metrics_snapshot().residency_hits, 3);
+        assert_eq!(pool.metrics_snapshot().load_fallbacks, 0);
+
+        // Saturate ram_idx (cap=2) -> falls back to Nvme node next, NOT Cold node!
+        let r3 = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(r3.reader_index, nvme_idx);
+        assert_eq!(pool.metrics_snapshot().residency_hits, 4);
+        assert_eq!(pool.metrics_snapshot().load_fallbacks, 1);
+        drop((r1, r2, r3));
+
+        // Clear Ram node residency + downgrade Nvme back to Cold -> restores HRW primary.
+        pool.clear_node_residency(ram_idx).unwrap();
+        pool.record_residency(nvme_idx, &key, ResidencyTier::Cold)
+            .unwrap();
+        assert_eq!(
+            pool.residency_tier(ram_idx, &key).unwrap(),
+            ResidencyTier::Cold
+        );
+        assert_eq!(
+            pool.residency_tier(nvme_idx, &key).unwrap(),
+            ResidencyTier::Cold
+        );
+        // Saturate a Ram-resident secondary while primary is Cold -> falls back to Cold primary
+        // and counts both primary_hits and load_fallbacks.
+        pool.record_residency(ram_idx, &key, ResidencyTier::Ram)
+            .unwrap();
+        let before_sat_primary = pool.metrics_snapshot();
+        let s1 = pool.route_residency_aware(&key).unwrap();
+        let s2 = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(s1.reader_index, ram_idx);
+        assert_eq!(s2.reader_index, ram_idx);
+        let fallback_primary = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(fallback_primary.reader_index, primary_idx);
+        assert!(!fallback_primary.used_fallback);
+        let after_sat_primary = pool.metrics_snapshot();
+        assert_eq!(
+            after_sat_primary.primary_hits - before_sat_primary.primary_hits,
+            1
+        );
+        assert_eq!(
+            after_sat_primary.load_fallbacks - before_sat_primary.load_fallbacks,
+            1
+        );
+        drop((s1, s2, fallback_primary));
+        pool.clear_node_residency(ram_idx).unwrap();
+        let restored = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(restored.reader_index, primary_idx);
+        drop(restored);
+
+        // preferred_warm_target skips draining/unhealthy nodes; route_residency_aware records unhealthy_fallbacks.
+        pool.record_residency(ram_idx, &key, ResidencyTier::Ram)
+            .unwrap();
+        pool.set_node_draining(primary_idx, true).unwrap();
+        let warm_target = pool.preferred_warm_target(&key).unwrap();
+        assert_ne!(warm_target.0, primary_idx);
+        let failover = pool.route_residency_aware(&key).unwrap();
+        assert_eq!(failover.reader_index, ram_idx);
+        assert_eq!(pool.metrics_snapshot().unhealthy_fallbacks, 1);
+        drop(failover);
+
+        // Bounded LRU eviction per node (cap = MAX_RESIDENCY_HINTS_PER_NODE).
+        let oldest = AffinityKey::new("tenant-lru", "ns-0");
+        pool.record_residency(0, &oldest, ResidencyTier::Ram)
+            .unwrap();
+        for i in 1..=MAX_RESIDENCY_HINTS_PER_NODE {
+            let ns = format!("ns-{i}");
+            let k = AffinityKey::new("tenant-lru", &ns);
+            pool.record_residency(0, &k, ResidencyTier::Nvme).unwrap();
+        }
+        assert_eq!(
+            pool.residency_tier(0, &oldest).unwrap(),
+            ResidencyTier::Cold
+        );
+        let newest_ns = format!("ns-{MAX_RESIDENCY_HINTS_PER_NODE}");
+        let newest = AffinityKey::new("tenant-lru", &newest_ns);
+        assert_eq!(
+            pool.residency_tier(0, &newest).unwrap(),
+            ResidencyTier::Nvme
+        );
+
+        // Concurrent draining transition between eligible scan and lease acquisition on a
+        // Ram-resident secondary classifies fallback to Cold primary as unhealthy, not load.
+        let pool_race = ReaderPool::new(
+            sample_nodes(3),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::SoftNamespaceAffinity,
+                max_primary_inflight: 2,
+            },
+        )
+        .unwrap();
+        let race_key = AffinityKey::new("tenant-res", "ns-race-drain");
+        let race_primary = pool_race.route(&race_key).unwrap().reader_index;
+        let race_secondary = (race_primary + 1) % 3;
+        pool_race
+            .record_residency(race_secondary, &race_key, ResidencyTier::Ram)
+            .unwrap();
+        let before_drain = pool_race.metrics_snapshot();
+        let drain_decision = pool_race
+            .route_residency_aware_with_hook(&race_key, || {
+                pool_race.set_node_draining(race_secondary, true).unwrap();
+            })
+            .unwrap();
+        assert_eq!(drain_decision.reader_index, race_primary);
+        assert!(!drain_decision.used_fallback);
+        let after_drain = pool_race.metrics_snapshot();
+        assert_eq!(after_drain.primary_hits - before_drain.primary_hits, 1);
+        assert_eq!(
+            after_drain.unhealthy_fallbacks - before_drain.unhealthy_fallbacks,
+            1
+        );
+        assert_eq!(after_drain.load_fallbacks - before_drain.load_fallbacks, 0);
+        assert_eq!(after_drain.residency_hits - before_drain.residency_hits, 0);
+
+        // When preferred == HRW primary fails due to Saturation and transitions to draining
+        // before metric accounting, attribute only to load_fallbacks (no double-count).
+        let pool_dbl = ReaderPool::new(
+            sample_nodes(3),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::SoftNamespaceAffinity,
+                max_primary_inflight: 1,
+            },
+        )
+        .unwrap();
+        let dbl_key = AffinityKey::new("tenant-res", "ns-dbl-race");
+        let hold_primary = pool_dbl.route(&dbl_key).unwrap();
+        let dbl_primary = hold_primary.reader_index;
+        let before_dbl = pool_dbl.metrics_snapshot();
+        let dbl_decision = pool_dbl
+            .route_residency_aware_with_hooks(
+                &dbl_key,
+                || {},
+                || {
+                    pool_dbl.set_node_draining(dbl_primary, true).unwrap();
+                },
+            )
+            .unwrap();
+        assert_ne!(dbl_decision.reader_index, dbl_primary);
+        assert!(dbl_decision.used_fallback);
+        let after_dbl = pool_dbl.metrics_snapshot();
+        assert_eq!(after_dbl.load_fallbacks - before_dbl.load_fallbacks, 1);
+        assert_eq!(
+            after_dbl.unhealthy_fallbacks - before_dbl.unhealthy_fallbacks,
+            0
+        );
+        drop((hold_primary, dbl_decision));
     }
 }

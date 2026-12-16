@@ -3806,6 +3806,19 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         removed
     }
 
+    pub(super) fn evict_indexes(&self, ids: &std::collections::HashSet<&IndexId>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut evicted_entries = Vec::new();
+        let removed = {
+            let _evict = self.evict_lock.acquire();
+            self.remove_matching_locked(|k| ids.contains(&k.index_id()), &mut evicted_entries)
+        };
+        drop(evicted_entries);
+        removed
+    }
+
     fn remove_matching_locked(
         &self,
         mut predicate: impl FnMut(&K) -> bool,
@@ -3817,22 +3830,20 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if stripe_slot.is_empty_hint() {
                 continue;
             }
-            let has_match = {
-                let stripe = stripe_slot.read();
-                !stripe.entries.is_empty()
-                    && stripe.entries.iter().any(|(k, _)| predicate(k.as_ref()))
-            };
-            if !has_match {
-                continue;
-            }
             let (keys, removed_from_stripe) = {
                 let mut stripe = stripe_slot.write();
+                if stripe.entries.is_empty() {
+                    continue;
+                }
                 let keys: Vec<Arc<K>> = stripe
                     .entries
                     .iter()
                     .filter(|(k, _)| predicate(k.as_ref()))
                     .map(|(k, _)| Arc::clone(k))
                     .collect();
+                if keys.is_empty() {
+                    continue;
+                }
                 let mut removed_from_stripe = Vec::with_capacity(keys.len());
                 for key in &keys {
                     if let Some(entry) = stripe.remove_key(key.as_ref()) {
@@ -4247,6 +4258,76 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             t.bypassed += 1;
         }
         pending_value
+    }
+
+    pub(super) fn try_remember_if(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        should_commit: impl Fn() -> bool,
+    ) -> bool {
+        if charge > self.budget
+            || self.budget == 0
+            || self
+                .byte_pool
+                .as_ref()
+                .is_some_and(|pool| charge > pool.limit())
+            || self
+                .per_tenant_budget
+                .is_some_and(|cap| charge > cap || cap == 0)
+            || !should_commit()
+        {
+            return false;
+        }
+        if let Some(pool) = &self.byte_pool
+            && !pool.has_room(charge)
+        {
+            if !should_commit() {
+                return false;
+            }
+            pool.evict_to_make_room(charge, self.pool_tier);
+        }
+        let mut pending_key = key;
+        let mut pending_value = Arc::new(value);
+        for attempt in 0..8 {
+            let mut evicted_entries = Vec::new();
+            let outcome = {
+                let _evict = self.evict_lock.acquire();
+                if !should_commit() {
+                    return false;
+                }
+                self.evicting.store(true, SeqCst);
+                let _reset = ResetEvictingFlag(&self.evicting);
+                self.remember_with_budget_collecting(
+                    pending_key,
+                    pending_value,
+                    charge,
+                    self.budget,
+                    None,
+                    &mut evicted_entries,
+                )
+            };
+            drop(evicted_entries);
+            match outcome {
+                Ok(_) => return true,
+                Err((ret_key, ret_val)) => {
+                    pending_key = ret_key;
+                    pending_value = ret_val;
+                    if !should_commit() {
+                        return false;
+                    }
+                    let made_room = self
+                        .byte_pool
+                        .as_ref()
+                        .is_some_and(|pool| pool.evict_to_make_room(charge, self.pool_tier));
+                    if !made_room && attempt >= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn remember_with_budget_locked(
@@ -5283,6 +5364,167 @@ mod tests {
             assert_eq!(live_victims.load(SeqCst), 0);
             assert_eq!(meta_calls.load(SeqCst), 1);
             assert!(pool.used_bytes() <= 850);
+        }
+    }
+
+    #[test]
+    fn try_remember_if_synchronizes_with_evict_tenant_and_reports_budget_rejection() {
+        #[derive(Clone, Eq, PartialEq, Hash)]
+        struct ScopeKey(IndexId);
+        impl CacheScope for ScopeKey {
+            fn tenant(&self) -> &str {
+                &self.0.tenant
+            }
+
+            fn index_id(&self) -> &IndexId {
+                &self.0
+            }
+        }
+
+        let key = ScopeKey(IndexId {
+            tenant: "tenant-sync".into(),
+            index: "idx-1".into(),
+        });
+
+        // 1. Rejection when charge exceeds cache budget or per-tenant budget.
+        let mut tiny = ReadCache::<ScopeKey, usize>::with_capacity(64, 16);
+        tiny.set_per_tenant_budget(Some(64));
+        assert!(!tiny.try_remember_if(key.clone(), 1, 128, || true));
+        assert!(tiny.get(&key).is_none());
+
+        let mut capped_tenant = ReadCache::<ScopeKey, usize>::with_capacity(1024, 16);
+        capped_tenant.set_per_tenant_budget(Some(64));
+        assert!(!capped_tenant.try_remember_if(key.clone(), 1, 128, || true));
+        assert!(capped_tenant.get(&key).is_none());
+
+        // 2. Eviction runs before `try_remember_if` acquires `evict_lock` -> aborted via fence.
+        let cache = Arc::new(ReadCache::<ScopeKey, usize>::with_capacity(1024, 16));
+        let epoch = Arc::new(AtomicU64::new(1));
+        epoch.fetch_add(1, SeqCst);
+        cache.evict_tenant("tenant-sync");
+        assert!(!cache.try_remember_if(key.clone(), 42, 64, || epoch.load(SeqCst) == 1));
+        assert!(cache.get(&key).is_none());
+
+        // 3. `try_remember_if` holds `evict_lock` inside `should_commit` while another thread
+        //    bumps the epoch and blocks in `evict_tenant` -> `evict_tenant` removes the entry
+        //    immediately upon `try_remember_if` releasing `evict_lock`.
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cache_evict = Arc::clone(&cache);
+        let epoch_evict = Arc::clone(&epoch);
+        let entered_commit = Arc::new(std::sync::Barrier::new(2));
+        let entered_c = Arc::clone(&entered_commit);
+        let evict_started = Arc::new(AtomicBool::new(false));
+        let evict_started_c = Arc::clone(&evict_started);
+
+        let handle = std::thread::spawn(move || {
+            entered_c.wait();
+            epoch_evict.fetch_add(1, SeqCst);
+            evict_started_c.store(true, SeqCst);
+            cache_evict.evict_tenant("tenant-sync");
+        });
+
+        let commit_calls = AtomicUsize::new(0);
+        let inserted = cache.try_remember_if(key.clone(), 99, 64, || {
+            let call_idx = commit_calls.fetch_add(1, SeqCst);
+            if call_idx == 0 {
+                epoch.load(SeqCst) == 1
+            } else if epoch.load(SeqCst) == 1 {
+                entered_commit.wait();
+                // Wait briefly on a spin loop until the evictor thread has bumped epoch and is
+                // about to block on `evict_lock`, proving `evict_lock` serializes the two.
+                while !evict_started.load(SeqCst) {
+                    std::hint::spin_loop();
+                }
+                std::thread::yield_now();
+                true
+            } else {
+                false
+            }
+        });
+        assert!(inserted);
+        assert_eq!(commit_calls.load(SeqCst), 2);
+        handle.join().unwrap();
+        assert!(
+            cache.get(&key).is_none(),
+            "concurrent evict_tenant serialized behind evict_lock must remove the entry"
+        );
+
+        // 4. Full shared byte pool: an already-invalidated `try_remember_if` must NOT call
+        //    `evict_to_make_room` or disturb existing resident entries.
+        let pool = SharedSnapshotBytePool::new(100);
+        let mut pool_cache = ReadCache::<ScopeKey, usize>::with_capacity(100, 16);
+        pool_cache.attach_byte_pool(Arc::clone(&pool), PoolEvictionTier::Metadata);
+        let trim_calls = Arc::new(AtomicUsize::new(0));
+        let trim_calls_c = Arc::clone(&trim_calls);
+        let pool_c = Arc::clone(&pool);
+        pool.register_trimmer(
+            PoolEvictionTier::Bulk,
+            Box::new(move |_, _, _| {
+                trim_calls_c.fetch_add(1, SeqCst);
+                pool_c.release(PoolEvictionTier::Bulk, 50);
+                TrimOutcome::Freed(50)
+            }),
+        );
+        assert!(pool.try_reserve(PoolEvictionTier::Bulk, 50));
+        assert!(pool_cache.try_remember_if(key.clone(), 7, 40, || true));
+        let other_key = ScopeKey(IndexId {
+            tenant: "other-tenant".into(),
+            index: "idx-2".into(),
+        });
+        assert!(!pool_cache.try_remember_if(other_key.clone(), 9, 40, || false));
+        assert_eq!(trim_calls.load(SeqCst), 0);
+        assert!(pool_cache.get(&key).is_some());
+        assert!(pool_cache.get(&other_key).is_none());
+    }
+
+    #[test]
+    fn remove_matching_scans_each_resident_entry_exactly_once() {
+        #[derive(Clone, Eq, PartialEq, Hash)]
+        struct ScopeKey(IndexId);
+        impl CacheScope for ScopeKey {
+            fn tenant(&self) -> &str {
+                &self.0.tenant
+            }
+
+            fn index_id(&self) -> &IndexId {
+                &self.0
+            }
+        }
+
+        let cache = ReadCache::<ScopeKey, usize>::with_capacity(1024 * 1024, 1024);
+        let keys: Vec<ScopeKey> = (0..64usize)
+            .map(|i| {
+                ScopeKey(IndexId {
+                    tenant: format!("t-{}", i % 4),
+                    index: format!("idx-{i:02}"),
+                })
+            })
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            cache.remember(key.clone(), i, 64);
+        }
+
+        let predicate_calls = AtomicUsize::new(0);
+        let mut evicted = Vec::new();
+        let removed = {
+            let _evict = cache.evict_lock.acquire();
+            cache.remove_matching_locked(
+                |k| {
+                    predicate_calls.fetch_add(1, SeqCst);
+                    k.index_id().tenant == "t-3"
+                },
+                &mut evicted,
+            )
+        };
+        assert_eq!(removed, 16);
+        assert_eq!(evicted.len(), 16);
+        assert_eq!(
+            predicate_calls.load(SeqCst),
+            64,
+            "remove_matching_locked must evaluate each resident entry at most once"
+        );
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(cache.get(key).is_some(), i % 4 != 3);
         }
     }
 }

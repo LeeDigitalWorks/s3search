@@ -71,13 +71,18 @@ async fn open_lexical_pack_shards(
     packs: Vec<(Vec<crate::text::LexicalMember>, u64, TextArchive)>,
     cache_dir: Option<std::path::PathBuf>,
     tenant: String,
-) -> Result<Arc<TextIndex>> {
+    should_stage: Arc<dyn Fn() -> bool + Send + Sync>,
+    should_commit: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<Arc<TextIndex>>> {
     let schema = schema.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = cpu;
+        if !should_commit() {
+            return Ok(None);
+        }
         let mut opened = Vec::with_capacity(packs.len());
         for (members, total_tokens, archive) in packs {
-            opened.push(TextIndex::open_from_members_for_tenant(
+            let Some(shard) = TextIndex::open_from_members_for_tenant_if(
                 &schema,
                 members,
                 total_tokens,
@@ -85,9 +90,18 @@ async fn open_lexical_pack_shards(
                 cache_dir.as_deref(),
                 &tenant,
                 crate::text::DEFAULT_LEXICAL_CACHE_MAX_BYTES,
-            )?);
+                should_stage.as_ref(),
+                should_commit.as_ref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            opened.push(shard);
         }
-        Ok::<_, Error>(Arc::new(TextIndex::from_packs(opened)?))
+        if !should_commit() {
+            return Ok(None);
+        }
+        Ok::<_, Error>(Some(Arc::new(TextIndex::from_packs(opened)?)))
     })
     .await
     .map_err(|_| Error::Dependency("lexical worker failed".into()))?
@@ -99,25 +113,39 @@ pub(super) struct BaseTextPackPrewarmTarget<'a> {
     pub manifest: &'a ManifestRef,
 }
 
+pub(super) enum BaseTextPackPrewarm {
+    Warmed,
+    NotPresent,
+    SkippedTransient,
+}
+
 pub(super) async fn prewarm_base_text_index_pack(
     blobs: &dyn crate::storage::BlobStore,
     cpu: &Arc<tokio::sync::Semaphore>,
     cache: &TextIndexCache<BaseTextIndexCacheKey>,
     cache_dir: Option<&std::path::Path>,
     target: BaseTextPackPrewarmTarget<'_>,
-    should_commit: impl FnOnce() -> bool,
-) -> Result<Option<Arc<TextIndex>>> {
-    let fill_epoch = cache.epoch_of(&target.index.tenant);
+    should_commit: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<BaseTextPackPrewarm> {
+    if !should_commit() {
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
+    }
+    let (_epoch_pin, fill_epoch) = cache.pin_index_epoch(target.index);
     let base_key = BaseTextIndexCacheKey {
         index: target.index.clone(),
         schema: target.schema.clone(),
         manifest: target.manifest.clone(),
     };
     if let Some(cached) = cache.get(&base_key) {
-        return Ok(Some(cached));
+        let _ = cached;
+        return Ok(if should_commit() {
+            BaseTextPackPrewarm::Warmed
+        } else {
+            BaseTextPackPrewarm::SkippedTransient
+        });
     }
     if cache.has_inflight(&base_key) {
-        return Ok(None);
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
     }
     let Some(packs) = crate::checkpoint::load_lexical_checkpoint_packs(
         blobs,
@@ -128,26 +156,37 @@ pub(super) async fn prewarm_base_text_index_pack(
     )
     .await?
     .filter(|packs| !packs.is_empty()) else {
-        return Ok(None);
+        return Ok(BaseTextPackPrewarm::NotPresent);
     };
-    if !cache.is_epoch_current(&target.index.tenant, fill_epoch) {
-        return Ok(None);
+    if !cache.is_epoch_current(target.index, fill_epoch) || !should_commit() {
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
     }
     let Ok(permit) = cpu.clone().try_acquire_owned() else {
-        return Ok(None);
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
     };
-    let base_index = open_lexical_pack_shards(
+    let prewarm_fence: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let cache = cache.clone();
+        let index_id = target.index.clone();
+        let should_commit = Arc::clone(&should_commit);
+        Arc::new(move || cache.is_epoch_current(&index_id, fill_epoch) && should_commit())
+    };
+    let Some(base_index) = open_lexical_pack_shards(
         permit,
         target.schema,
         packs,
         cache_dir.map(std::path::Path::to_path_buf),
         target.index.tenant.clone(),
+        Arc::clone(&prewarm_fence),
+        prewarm_fence,
     )
-    .await?;
-    if should_commit() {
-        cache.insert_if_epoch(base_key, base_index.clone(), fill_epoch);
+    .await?
+    else {
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
+    };
+    if !cache.insert_if_epoch_and(base_key, base_index, fill_epoch, || should_commit()) {
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
     }
-    Ok(Some(base_index))
+    Ok(BaseTextPackPrewarm::Warmed)
 }
 
 impl Engine {
@@ -157,7 +196,7 @@ impl Engine {
         schema: &IndexSchema,
         manifest: &ManifestRef,
     ) -> Result<(Arc<TextIndex>, Option<BTreeMap<String, VersionedDocument>>)> {
-        let fill_epoch = self.base_text_index_cache.epoch_of(&id.tenant);
+        let (_epoch_pin, fill_epoch) = self.base_text_index_cache.pin_index_epoch(id);
         let base_key = BaseTextIndexCacheKey {
             index: id.clone(),
             schema: schema.clone(),
@@ -184,12 +223,26 @@ impl Engine {
             let cpu = self.acquire_cpu_permit().await?;
             let cache_dir = self
                 .base_text_index_cache
-                .is_epoch_current(&id.tenant, fill_epoch)
+                .is_epoch_current(id, fill_epoch)
                 .then(|| self.active_lexical_cache_dir())
                 .flatten()
                 .map(std::path::Path::to_path_buf);
-            let base_index =
-                open_lexical_pack_shards(cpu, schema, packs, cache_dir, id.tenant.clone()).await?;
+            let should_stage: Arc<dyn Fn() -> bool + Send + Sync> = {
+                let epochs = self.eviction_epochs.clone();
+                let index_id = id.clone();
+                Arc::new(move || epochs.epoch_of_index(&index_id) == fill_epoch)
+            };
+            let base_index = open_lexical_pack_shards(
+                cpu,
+                schema,
+                packs,
+                cache_dir,
+                id.tenant.clone(),
+                should_stage,
+                Arc::new(|| true),
+            )
+            .await?
+            .ok_or_else(|| Error::Dependency("lexical worker unexpectedly aborted".into()))?;
             self.base_text_index_cache
                 .insert_if_epoch(base_key, base_index.clone(), fill_epoch);
             return Ok((base_index, None));
@@ -222,7 +275,7 @@ impl Engine {
         manifest: &ManifestRef,
         cached: Option<Arc<TextIndex>>,
         cache_key: Option<TextIndexCacheKey>,
-        fill_epoch: u64,
+        fill_epoch: (u64, u64),
         query: String,
         top_k: usize,
         filter_owned: Option<Filter>,
@@ -363,7 +416,7 @@ impl Engine {
         if let Some(fields) = text_fields {
             text::validate_text_fields(fields)?;
         }
-        let fill_epoch = self.text_index_cache.epoch_of(&id.tenant);
+        let (_epoch_pin, fill_epoch) = self.text_index_cache.pin_index_epoch(id);
         let cache_key = self
             .ram_cache_enabled
             .then(|| TextIndexCacheKey::for_snapshot(id, &snapshot));
@@ -598,7 +651,7 @@ impl Engine {
         let text_fields_owned = options.text_fields.cloned();
         let fusion = options.fusion;
 
-        let fill_epoch = self.text_index_cache.epoch_of(&id.tenant);
+        let (_epoch_pin, fill_epoch) = self.text_index_cache.pin_index_epoch(id);
         let cache_key = self
             .ram_cache_enabled
             .then(|| TextIndexCacheKey::for_snapshot(id, &snapshot));

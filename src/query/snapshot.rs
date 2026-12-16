@@ -19,7 +19,9 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-pub(crate) use s3v_query::snapshot::{CheckpointKey, MaterializationTiming, SnapshotPrewarmer};
+pub(crate) use s3v_query::snapshot::{
+    CentroidPrewarmOutcome, CheckpointKey, MaterializationTiming, SnapshotPrewarmer,
+};
 pub use s3v_query::snapshot::{
     DEFAULT_CENTROID_PAGE_SCRATCH_BYTES, DEFAULT_COMPACT_WORKSPACE_BYTES,
     DEFAULT_DECODED_CENTROID_PAGE_BYTES, DEFAULT_WAL_BATCH_BUDGET_BYTES,
@@ -164,8 +166,8 @@ impl SnapshotCache {
         self.inner.evict_tenant(tenant)
     }
 
-    pub(crate) fn evict_index(&self, id: &IndexId) -> usize {
-        self.inner.evict_index(id)
+    pub(crate) fn evict_indexes(&self, ids: &std::collections::HashSet<&IndexId>) -> usize {
+        self.inner.evict_indexes(ids)
     }
 
     #[cfg(test)]

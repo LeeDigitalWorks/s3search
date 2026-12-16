@@ -531,3 +531,110 @@ fn evict_index_clears_only_target_index_entries() {
     assert_eq!(cache.checkpoints.tenant_bytes("tenant-a"), 1024);
     assert_eq!(cache.checkpoints.tenant_bytes("tenant-b"), 1024);
 }
+
+#[test]
+fn evict_indexes_removes_large_retired_batch_preserving_survivors() {
+    let mut cache = SnapshotCache::new_with_replay_cache(
+        64 * 1024 * 1024,
+        Arc::new(DummyFactory),
+        Arc::new(UnitObserver),
+        true,
+    );
+    cache.enable_wal_key_summaries();
+    cache.enable_verified_wal_decode_reuse();
+    cache.share_checkpoint_loads(true);
+
+    let wal_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+    let centroids = build_centroids();
+    let retired_ids: Vec<IndexId> = (0..512usize)
+        .map(|i| idx("tenant-batch", &format!("retired-{i}")))
+        .collect();
+    let survivor_ids: Vec<IndexId> = (0..32usize)
+        .map(|i| idx("tenant-batch", &format!("survivor-{i}")))
+        .collect();
+
+    let mut retired_keys = Vec::with_capacity(retired_ids.len());
+    for (i, id) in retired_ids.iter().enumerate() {
+        retired_keys.push(populate_all_caches(
+            &cache,
+            &wal_budget,
+            &centroids,
+            id,
+            i as u64 + 1,
+            256,
+        ));
+    }
+    let mut survivor_keys = Vec::with_capacity(survivor_ids.len());
+    for (i, id) in survivor_ids.iter().enumerate() {
+        survivor_keys.push(populate_all_caches(
+            &cache,
+            &wal_budget,
+            &centroids,
+            id,
+            1_000 + i as u64,
+            256,
+        ));
+    }
+
+    let count_present = |keys: &[(
+        CheckpointKey,
+        CheckpointPageKey,
+        WalKey,
+        FilteredPageKey,
+        replay_cache::ReplayKey,
+    )]|
+     -> usize {
+        keys.iter()
+            .map(|(cp, pk, wk, fk, rk)| {
+                usize::from(cache.checkpoints.get(cp).is_some())
+                    + usize::from(cache.packed_manifests.get(cp).is_some())
+                    + usize::from(cache.packed_pages.get(pk).is_some())
+                    + usize::from(cache.centroids.get(cp).is_some())
+                    + usize::from(cache.centroid_directories.get(cp).is_some())
+                    + usize::from(cache.centroid_pages.get(pk).is_some())
+                    + usize::from(cache.compact_candidates.get(pk).is_some())
+                    + usize::from(cache.compact_rerank_pages.get(pk).is_some())
+                    + usize::from(cache.filtered_pages.get(fk).is_some())
+                    + usize::from(cache.wal.get(wk).is_some())
+                    + usize::from(cache.wal_key_summaries.as_ref().unwrap().get(wk).is_some())
+                    + usize::from(cache.live_wal.as_ref().unwrap().get(wk).is_some())
+                    + usize::from(cache.replayed.as_ref().unwrap().get(rk).is_some())
+            })
+            .sum()
+    };
+
+    let retired_present_before = count_present(&retired_keys);
+    let survivor_present_before = count_present(&survivor_keys);
+    assert!(
+        retired_present_before >= 4_000,
+        "expected thousands of populated retired cache entries before eviction, got {retired_present_before}"
+    );
+    assert_eq!(survivor_present_before, 32 * 13);
+
+    let retired_set: std::collections::HashSet<&IndexId> = retired_ids.iter().collect();
+    let evicted = cache.evict_indexes(&retired_set);
+    assert_eq!(evicted, retired_present_before);
+    assert_eq!(count_present(&retired_keys), 0);
+    assert_eq!(count_present(&survivor_keys), 32 * 13);
+
+    for (cp, pk, wk, fk, rk) in &retired_keys {
+        assert!(cache.checkpoints.get(cp).is_none());
+        assert!(cache.packed_pages.get(pk).is_none());
+        assert!(cache.compact_candidates.get(pk).is_none());
+        assert!(cache.compact_rerank_pages.get(pk).is_none());
+        assert!(cache.filtered_pages.get(fk).is_none());
+        assert!(cache.wal.get(wk).is_none());
+        assert!(cache.replayed.as_ref().unwrap().get(rk).is_none());
+    }
+    for (cp, pk, wk, fk, rk) in &survivor_keys {
+        assert!(cache.checkpoints.get(cp).is_some());
+        assert!(cache.packed_pages.get(pk).is_some());
+        assert!(cache.compact_candidates.get(pk).is_some());
+        assert!(cache.compact_rerank_pages.get(pk).is_some());
+        assert!(cache.filtered_pages.get(fk).is_some());
+        assert!(cache.wal.get(wk).is_some());
+        assert!(cache.replayed.as_ref().unwrap().get(rk).is_some());
+    }
+    assert_eq!(cache.checkpoints.bytes(), 32 * 256);
+    assert_eq!(cache.checkpoints.tenant_bytes("tenant-batch"), 32 * 256);
+}

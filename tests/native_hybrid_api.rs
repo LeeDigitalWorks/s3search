@@ -4366,3 +4366,790 @@ fn native_http_query_batch_and_cancellation_fit_within_2mib_thread_stack() {
         .join()
         .expect("native query batch and cancellation overflowed or panicked on 2 MiB stack");
 }
+
+#[tokio::test]
+async fn native_http_hint_cache_warm_contracts_and_scoped_bearer_auth() {
+    use s3search::auth::{BearerAction, BearerRole};
+
+    let tenant = "warm-hint-tenant";
+    let (api, base_verifier) = setup_api(tenant).await;
+    let admin_tok = "s3s_live_warmadmin_secret_0001";
+    let read_meta_only_tok = "s3s_live_warmmeta_secret_0002";
+    let query_other_prefix_tok = "s3s_live_warmother_secret_0003";
+    let query_warm_prefix_tok = "s3s_live_warmok_secret_0004";
+    let other_tenant_tok = "s3s_live_warmalien_secret_0005";
+
+    let mut meta_only =
+        BearerCredential::new("warmmeta".into(), read_meta_only_tok.into(), tenant.into());
+    meta_only.role = BearerRole::Read;
+    meta_only.actions = Some(vec![BearerAction::NamespaceRead]);
+
+    let mut other_prefix = BearerCredential::new(
+        "warmother".into(),
+        query_other_prefix_tok.into(),
+        tenant.into(),
+    );
+    other_prefix.role = BearerRole::Read;
+    other_prefix.actions = Some(vec![BearerAction::Query]);
+    other_prefix.namespace_prefixes = vec!["other-".into()];
+
+    let mut warm_prefix =
+        BearerCredential::new("warmok".into(), query_warm_prefix_tok.into(), tenant.into());
+    warm_prefix.role = BearerRole::Read;
+    warm_prefix.actions = Some(vec![BearerAction::Query]);
+    warm_prefix.namespace_prefixes = vec!["warm-".into()];
+
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new("warmadmin".into(), admin_tok.into(), tenant.into()),
+                meta_only,
+                other_prefix,
+                warm_prefix,
+                BearerCredential::new(
+                    "warmalien".into(),
+                    other_tenant_tok.into(),
+                    "other-warm-tenant".into(),
+                ),
+            ])
+            .unwrap(),
+    );
+
+    let rw_server = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        Arc::clone(&api),
+        Arc::clone(&verifier),
+    )
+    .await
+    .unwrap();
+    let rw_addr = rw_server.local_addr();
+    let client = reqwest::Client::new();
+
+    for (ns, shard_count) in [("warm-single", 1usize), ("warm-sharded", 4usize)] {
+        let body = serde_json::to_vec(&json!({
+            "vector": { "dimension": 4, "metric": "cosine" },
+            "shard_count": shard_count
+        }))
+        .unwrap();
+        let (status, err, _) = send_bearer(
+            &client,
+            rw_addr,
+            admin_tok,
+            "PUT",
+            &format!("/v1/namespaces/{ns}"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 201, "create {ns}: {err:?}");
+    }
+    rw_server.shutdown().await.unwrap();
+
+    // Verify hint_cache_warm works on a read-only reader listener (`bind_read_only`) and
+    // verify all HTTP method/validation/authorization error contracts.
+    let ro_server = NativeApiServer::bind_read_only(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        Arc::clone(&api),
+        verifier,
+    )
+    .await
+    .unwrap();
+    let ro_addr = ro_server.local_addr();
+
+    // Missing RAM cache on `setup_api` returns `skipped`, while sharded metadata is accurate
+    // and `x-s3search-shard-hint` is emitted.
+    for (ns, expected_shards) in [("warm-single", 1usize), ("warm-sharded", 4usize)] {
+        let resp = client
+            .get(format!(
+                "http://{ro_addr}/v1/namespaces/{ns}/hint_cache_warm"
+            ))
+            .header("authorization", format!("Bearer {admin_tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-s3search-shard-hint")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("{tenant}:{ns}").as_str())
+        );
+        let body_bytes = resp.bytes().await.unwrap();
+        let json: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["namespace"], ns);
+        assert_eq!(json["status"], "skipped");
+        assert_eq!(json["shard_count"], expected_shards);
+        assert_eq!(json["shards_scheduled"], 0);
+    }
+
+    // Table-driven error & auth scope cases.
+    struct ContractCase<'a> {
+        name: &'static str,
+        token: &'a str,
+        method: &'a str,
+        target: &'a str,
+        body: Option<&'a [u8]>,
+        expected_status: u16,
+        expected_err: Option<&'static str>,
+    }
+
+    let cases = [
+        ContractCase {
+            name: "missing_namespace_returns_404",
+            token: admin_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-missing/hint_cache_warm",
+            body: None,
+            expected_status: 404,
+            expected_err: Some("NotFoundException"),
+        },
+        ContractCase {
+            name: "cross_tenant_isolation_returns_404",
+            token: other_tenant_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 404,
+            expected_err: Some("NotFoundException"),
+        },
+        ContractCase {
+            name: "post_method_not_allowed",
+            token: admin_tok,
+            method: "POST",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 405,
+            expected_err: Some("MethodNotAllowedException"),
+        },
+        ContractCase {
+            name: "put_method_not_allowed",
+            token: admin_tok,
+            method: "PUT",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 405,
+            expected_err: Some("MethodNotAllowedException"),
+        },
+        ContractCase {
+            name: "delete_method_not_allowed",
+            token: admin_tok,
+            method: "DELETE",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 405,
+            expected_err: Some("MethodNotAllowedException"),
+        },
+        ContractCase {
+            name: "non_empty_get_body_rejected",
+            token: admin_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: Some(b"{}"),
+            expected_status: 400,
+            expected_err: Some("ValidationException"),
+        },
+        ContractCase {
+            name: "unexpected_query_string_rejected",
+            token: admin_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-single/hint_cache_warm?foo=bar",
+            body: None,
+            expected_status: 400,
+            expected_err: Some("ValidationException"),
+        },
+        ContractCase {
+            name: "namespace_read_only_token_denied_query_action",
+            token: read_meta_only_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 403,
+            expected_err: Some("AccessDeniedException"),
+        },
+        ContractCase {
+            name: "query_token_disallowed_prefix_denied",
+            token: query_other_prefix_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 403,
+            expected_err: Some("AccessDeniedException"),
+        },
+        ContractCase {
+            name: "query_token_matching_prefix_allowed",
+            token: query_warm_prefix_tok,
+            method: "GET",
+            target: "/v1/namespaces/warm-single/hint_cache_warm",
+            body: None,
+            expected_status: 200,
+            expected_err: None,
+        },
+    ];
+
+    for case in cases {
+        let (status, err, resp) = send_bearer(
+            &client,
+            ro_addr,
+            case.token,
+            case.method,
+            case.target,
+            case.body,
+        )
+        .await;
+        assert_eq!(
+            status, case.expected_status,
+            "case {}: unexpected status {status} (err={err:?}, body={resp})",
+            case.name
+        );
+        if let Some(expected_err) = case.expected_err {
+            assert_eq!(
+                err.as_deref(),
+                Some(expected_err),
+                "case {}: unexpected err header",
+                case.name
+            );
+        }
+    }
+
+    ro_server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_http_hint_cache_warm_cuts_first_query_gets_dedups_and_handles_saturation() {
+    use s3search::{
+        catalog::Catalog,
+        engine::Principal,
+        model::{Document, Mutation},
+    };
+
+    let tenant = "warm-effect-tenant";
+    let backing = Arc::new(TestStore::wrapping(Arc::new(InMemory::new())));
+    let shared_io_budget = s3search::storage::ImmutableIoBudget::with_concurrency(16).unwrap();
+    let build_api = |with_ram_cache: bool| {
+        let store: Arc<dyn object_store::ObjectStore> = backing.clone();
+        let metadata = Arc::new(
+            ObjectMetadata::new(store.clone(), "warm-effect-test", None)
+                .unwrap()
+                .with_collapsed_direct_wal(true),
+        );
+        let catalog = Arc::new(
+            ObjectCatalog::new(store.clone(), "warm-effect-test", None, metadata.clone()).unwrap(),
+        );
+        let blobs = Arc::new(
+            ObjectStoreBlob::new(store)
+                .with_conditional_blobs()
+                .with_shared_io_budget(&shared_io_budget),
+        );
+        let mut engine = Engine::with_limits(
+            metadata,
+            blobs,
+            s3search::engine::EngineLimits {
+                background_operations: 4,
+                ..s3search::engine::EngineLimits::default()
+            },
+        )
+        .unwrap();
+        if with_ram_cache {
+            engine = engine
+                .with_checkpoint_cache(32 * 1024 * 1024)
+                .with_centroid_blocks(true);
+        }
+        let engine = Arc::new(engine);
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: REGION.into(),
+                    account_id: ACCOUNT_ID.into(),
+                    writer_owner: "warm-effect-writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        (engine, catalog, api)
+    };
+
+    let tok = "s3s_live_warmeff_secret_0001";
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory(REGION.into())
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "warmeff".into(),
+                tok.into(),
+                tenant.into(),
+            )])
+            .unwrap(),
+    );
+
+    let (seed_engine, seed_catalog, _seed_api) = {
+        let store: Arc<dyn object_store::ObjectStore> = backing.clone();
+        let metadata = Arc::new(
+            ObjectMetadata::new(store.clone(), "warm-effect-test", None)
+                .unwrap()
+                .with_collapsed_direct_wal(true),
+        );
+        let catalog = Arc::new(
+            ObjectCatalog::new(store.clone(), "warm-effect-test", None, metadata.clone()).unwrap(),
+        );
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let engine = Arc::new(Engine::new(metadata, blobs));
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: REGION.into(),
+                    account_id: ACCOUNT_ID.into(),
+                    writer_owner: "warm-effect-writer".into(),
+                },
+            )
+            .unwrap(),
+        );
+        (engine, catalog, api)
+    };
+    let seed_srv = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        Arc::clone(&_seed_api),
+        Arc::clone(&verifier),
+    )
+    .await
+    .unwrap();
+    let seed_addr = seed_srv.local_addr();
+    let client = reqwest::Client::new();
+    let principal = Principal::local(tenant.into()).unwrap();
+
+    // Seed: 1-shard (MIN_RECORDS for IVF centroids), 4-shard, a cold foreground control namespace,
+    // plus 5 saturation namespaces.
+    let specs: [(&str, usize, usize); 3] = [
+        ("ns-warm-1", 1, s3v_index::MIN_RECORDS),
+        ("ns-warm-4", 4, 16),
+        ("ns-cold-fg", 1, 8),
+    ];
+    let seed_namespace = |ns: &str, shard_count: usize, docs_per_shard: usize| {
+        let client = &client;
+        let seed_catalog = &seed_catalog;
+        let seed_engine = &seed_engine;
+        let principal = &principal;
+        let ns = ns.to_owned();
+        async move {
+            let create_body = serde_json::to_vec(&json!({
+                "vector": { "dimension": 4, "metric": "cosine" },
+                "shard_count": shard_count
+            }))
+            .unwrap();
+            let (status, err, _) = send_bearer(
+                client,
+                seed_addr,
+                tok,
+                "PUT",
+                &format!("/v1/namespaces/{ns}"),
+                Some(&create_body),
+            )
+            .await;
+            assert_eq!(status, 201, "create {ns}: {err:?}");
+
+            let record = seed_catalog
+                .get_index(tenant, &ns, "default")
+                .await
+                .unwrap();
+            for (s_idx, shard_id) in record.effective_shards().iter().enumerate() {
+                let writer = seed_engine
+                    .claim_writer(principal, shard_id, "seed-w")
+                    .await
+                    .unwrap();
+                let mut offset = 0usize;
+                while offset < docs_per_shard {
+                    let batch_end = (offset + s3search::model::MAX_MUTATIONS).min(docs_per_shard);
+                    let mutations: Vec<Mutation> = (offset..batch_end)
+                        .map(|i| {
+                            let angle = (i as f32) * 0.01 + (s_idx as f32) * 0.25;
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("s{s_idx}-d{i:04}"),
+                                    vector: vec![angle.cos(), angle.sin(), 0.0, 0.0],
+                                    metadata: BTreeMap::from([(
+                                        "tag".into(),
+                                        json!(if i % 2 == 0 { "even" } else { "odd" }),
+                                    )]),
+                                    text: None,
+                                },
+                            }
+                        })
+                        .collect();
+                    seed_engine
+                        .apply(
+                            principal,
+                            shard_id,
+                            &writer,
+                            &format!("seed-{ns}-{s_idx}-{offset}"),
+                            mutations,
+                        )
+                        .await
+                        .unwrap();
+                    offset = batch_end;
+                }
+                let manifest = seed_engine
+                    .checkpoint(principal, shard_id, &writer, 0)
+                    .await
+                    .unwrap();
+                assert_eq!(manifest.generation, 1);
+            }
+        }
+    };
+
+    for &(ns, shard_count, docs_per_shard) in &specs {
+        seed_namespace(ns, shard_count, docs_per_shard).await;
+    }
+    let sat_names = ["sat-0", "sat-1", "sat-2", "sat-3", "sat-4"];
+    for ns in sat_names {
+        seed_namespace(ns, 1, 8).await;
+    }
+    seed_srv.shutdown().await.unwrap();
+
+    let query_body = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0, 0.0, 0.0],
+        "top_k": 5,
+        "consistency": "eventual"
+    }))
+    .unwrap();
+
+    // 1. Control unwarmed reader: measure cold GETs on first query for 1-shard & 4-shard.
+    let (_, _, ctrl_api) = build_api(true);
+    let ctrl_srv = NativeApiServer::bind_read_only(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        Arc::clone(&ctrl_api),
+        Arc::clone(&verifier),
+    )
+    .await
+    .unwrap();
+    let ctrl_addr = ctrl_srv.local_addr();
+    let mut unwarmed_query_gets = BTreeMap::new();
+    for ns in ["ns-warm-1", "ns-warm-4"] {
+        let before = backing.stats().get_calls;
+        let (status, err, resp) = send_bearer(
+            &client,
+            ctrl_addr,
+            tok,
+            "POST",
+            &format!("/v1/namespaces/{ns}/query"),
+            Some(&query_body),
+        )
+        .await;
+        assert_eq!(status, 200, "control query {ns}: {err:?}");
+        assert!(!resp["hits"].as_array().unwrap().is_empty());
+        unwarmed_query_gets.insert(ns, backing.stats().get_calls - before);
+    }
+    ctrl_srv.shutdown().await.unwrap();
+
+    // 2. Warmed reader: hint_cache_warm cuts first query GETs, deduplicates via already_warm,
+    //    and resets cooldown on evict_tenant_cache.
+    let (warm_engine, _, warm_api) = build_api(true);
+    let warm_srv = NativeApiServer::bind_read_only(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        Arc::clone(&warm_api),
+        Arc::clone(&verifier),
+    )
+    .await
+    .unwrap();
+    let warm_addr = warm_srv.local_addr();
+
+    for (ns, expected_shards) in [("ns-warm-1", 1usize), ("ns-warm-4", 4usize)] {
+        let (status, err, resp) = send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "GET",
+            &format!("/v1/namespaces/{ns}/hint_cache_warm"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "hint {ns}: {err:?}");
+        assert_eq!(resp["status"], "accepted");
+        assert_eq!(resp["shard_count"], expected_shards);
+        assert_eq!(resp["shards_scheduled"], expected_shards);
+
+        warm_api.wait_for_warm_hint(tenant, ns, "default").await;
+
+        // Immediate repeat hint returns already_warm with 0 extra storage GETs.
+        let gets_before_dedup = backing.stats().get_calls;
+        let (status2, err2, resp2) = send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "GET",
+            &format!("/v1/namespaces/{ns}/hint_cache_warm"),
+            None,
+        )
+        .await;
+        assert_eq!(status2, 200, "repeat hint {ns}: {err2:?}");
+        assert_eq!(resp2["status"], "already_warm");
+        assert_eq!(resp2["shards_scheduled"], 0);
+        assert_eq!(
+            backing.stats().get_calls,
+            gets_before_dedup,
+            "already_warm hint must perform zero storage GETs"
+        );
+
+        // First subsequent query performs strictly fewer GETs than the unwarmed control reader.
+        let before_q = backing.stats().get_calls;
+        let (q_status, q_err, q_resp) = send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "POST",
+            &format!("/v1/namespaces/{ns}/query"),
+            Some(&query_body),
+        )
+        .await;
+        assert_eq!(q_status, 200, "warmed query {ns}: {q_err:?}");
+        assert!(!q_resp["hits"].as_array().unwrap().is_empty());
+        let warmed_gets = backing.stats().get_calls - before_q;
+        let cold_gets = unwarmed_query_gets[ns];
+        assert!(
+            warmed_gets < cold_gets,
+            "{ns}: expected warmed first query GETs ({warmed_gets}) < unwarmed ({cold_gets})"
+        );
+    }
+
+    // Tenant cache eviction clears cooldown so hint_cache_warm is accepted again.
+    warm_api.evict_tenant_cache(tenant);
+    let (status_ev, err_ev, resp_ev) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "GET",
+        "/v1/namespaces/ns-warm-1/hint_cache_warm",
+        None,
+    )
+    .await;
+    assert_eq!(status_ev, 200, "post-evict hint: {err_ev:?}");
+    assert_eq!(resp_ev["status"], "accepted");
+    warm_api
+        .wait_for_warm_hint(tenant, "ns-warm-1", "default")
+        .await;
+
+    // Warm query again to ensure ns-warm-1 is resident before saturation hold test.
+    let (q_status, _, _) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "POST",
+        "/v1/namespaces/ns-warm-1/query",
+        Some(&query_body),
+    )
+    .await;
+    assert_eq!(q_status, 200);
+
+    // 3. Concurrent HTTP warm hints across `sat-0..3` plus foreground warm & cold storage-miss
+    //    queries all succeed without starving foreground reads under shared ImmutableIoBudget
+    //    (deterministic 4-permit saturation & skipped checks run under virtual time in unit tests).
+    let cold_shard_index_id = seed_catalog
+        .get_index(tenant, "ns-cold-fg", "default")
+        .await
+        .unwrap()
+        .effective_shards()[0]
+        .index
+        .clone();
+    backing.track_gets_containing(cold_shard_index_id.clone());
+    let cold_gets_before = backing.stats().get_calls;
+    let (hint_0, hint_1, hint_2, hint_3, fg_res, cold_res) = tokio::join!(
+        send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "GET",
+            "/v1/namespaces/sat-0/hint_cache_warm",
+            None
+        ),
+        send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "GET",
+            "/v1/namespaces/sat-1/hint_cache_warm",
+            None
+        ),
+        send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "GET",
+            "/v1/namespaces/sat-2/hint_cache_warm",
+            None
+        ),
+        send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "GET",
+            "/v1/namespaces/sat-3/hint_cache_warm",
+            None
+        ),
+        send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "POST",
+            "/v1/namespaces/ns-warm-1/query",
+            Some(&query_body)
+        ),
+        send_bearer(
+            &client,
+            warm_addr,
+            tok,
+            "POST",
+            "/v1/namespaces/ns-cold-fg/query",
+            Some(&query_body)
+        ),
+    );
+    for (ns, (st, er, rp)) in [
+        ("sat-0", hint_0),
+        ("sat-1", hint_1),
+        ("sat-2", hint_2),
+        ("sat-3", hint_3),
+    ] {
+        assert_eq!(st, 200, "concurrent sat accept {ns}: {er:?}");
+        assert_eq!(rp["status"], "accepted");
+    }
+    let (fg_st, fg_er, _) = fg_res;
+    assert_eq!(
+        fg_st, 200,
+        "foreground warm query during warm hints: {fg_er:?}"
+    );
+    let (cold_st, cold_er, cold_rp) = cold_res;
+    assert_eq!(
+        cold_st, 200,
+        "foreground cold storage-miss query during warm hints: {cold_er:?}"
+    );
+    assert!(!cold_rp["hits"].as_array().unwrap().is_empty());
+    assert!(
+        backing.stats().get_calls > cold_gets_before,
+        "ns-cold-fg query must exercise a real cold storage miss alongside concurrent warm hints"
+    );
+    assert!(
+        backing.tracked_get_calls(&cold_shard_index_id) > 0,
+        "ns-cold-fg query must perform backing-store GETs on its own physical index {cold_shard_index_id} independently of concurrent warm hints"
+    );
+
+    for ns in ["sat-0", "sat-1", "sat-2", "sat-3"] {
+        warm_api.wait_for_warm_hint(tenant, ns, "default").await;
+    }
+
+    let (st_after, er_after, rp_after) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "GET",
+        "/v1/namespaces/sat-4/hint_cache_warm",
+        None,
+    )
+    .await;
+    assert_eq!(st_after, 200, "sat-4 hint: {er_after:?}");
+    assert_eq!(rp_after["status"], "accepted");
+    warm_api
+        .wait_for_warm_hint(tenant, "sat-4", "default")
+        .await;
+
+    // 4. Direct engine-level eviction resets `already_warm` without touching `Api`.
+    let (st_pre_eng, _, rp_pre_eng) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "GET",
+        "/v1/namespaces/sat-4/hint_cache_warm",
+        None,
+    )
+    .await;
+    assert_eq!(st_pre_eng, 200);
+    assert_eq!(rp_pre_eng["status"], "already_warm");
+    warm_engine.evict_tenant_cache(tenant);
+    let (st_post_eng, _, rp_post_eng) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "GET",
+        "/v1/namespaces/sat-4/hint_cache_warm",
+        None,
+    )
+    .await;
+    assert_eq!(st_post_eng, 200);
+    assert_eq!(rp_post_eng["status"], "accepted");
+    warm_api
+        .wait_for_warm_hint(tenant, "sat-4", "default")
+        .await;
+
+    // 5. Failed shard read prevents cooldown (`accepted` again immediately after failure).
+    warm_api.evict_tenant_cache(tenant);
+    backing.fail_next_get_at("checkpoints");
+    let (st_fail, _, rp_fail) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "GET",
+        "/v1/namespaces/sat-4/hint_cache_warm",
+        None,
+    )
+    .await;
+    assert_eq!(st_fail, 200);
+    assert_eq!(rp_fail["status"], "accepted");
+    warm_api
+        .wait_for_warm_hint(tenant, "sat-4", "default")
+        .await;
+    backing.clear_read_faults();
+    let (st_retry, _, rp_retry) = send_bearer(
+        &client,
+        warm_addr,
+        tok,
+        "GET",
+        "/v1/namespaces/sat-4/hint_cache_warm",
+        None,
+    )
+    .await;
+    assert_eq!(st_retry, 200);
+    assert_eq!(
+        rp_retry["status"], "accepted",
+        "failed prewarm must not establish already_warm cooldown"
+    );
+    warm_api
+        .wait_for_warm_hint(tenant, "sat-4", "default")
+        .await;
+
+    warm_srv.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_store_tracked_get_calls_excludes_head_requests() {
+    use object_store::{ObjectStoreExt, PutPayload, path::Path};
+
+    let store = TestStore::new();
+    let path = Path::from("indexes/probe-idx/manifest");
+    store
+        .put(&path, PutPayload::from_static(b"manifest-bytes"))
+        .await
+        .unwrap();
+    store.track_gets_containing("probe-idx");
+
+    let meta = store.head(&path).await.unwrap();
+    assert_eq!(meta.size, b"manifest-bytes".len() as u64);
+    assert_eq!(
+        store.tracked_get_calls("probe-idx"),
+        0,
+        "HEAD requests must not increment tracked_get_calls"
+    );
+
+    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(bytes.as_ref(), b"manifest-bytes");
+    assert_eq!(
+        store.tracked_get_calls("probe-idx"),
+        1,
+        "non-HEAD GET requests must increment tracked_get_calls"
+    );
+}

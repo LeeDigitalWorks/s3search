@@ -1,7 +1,10 @@
 //! Typed Native Namespace / Search API boundary built over shared [`Api`] plumbing.
 //!
 //! Kept independent of AWS S3 Vectors HTTP/JSON wire shapes, ARN prefixes, and field names.
-use super::{Api, Failure, validate_idempotency_token, write_request_identity};
+use super::{
+    Api, Failure, catalog_error_to_engine_error as catalog_error, validate_idempotency_token,
+    write_request_identity,
+};
 use crate::{
     Error, Result,
     catalog::{
@@ -268,6 +271,23 @@ pub struct NativeSearchResponse {
     pub metric: Metric,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheWarmStatus {
+    Accepted,
+    AlreadyWarm,
+    InFlight,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheWarmHintResult {
+    pub namespace: String,
+    pub status: CacheWarmStatus,
+    pub shard_count: usize,
+    pub shards_scheduled: usize,
+}
+
 pub(super) struct QueryMeterStats {
     pub(super) scanned_vectors: u64,
     pub(super) lexical_docs_scored: u64,
@@ -428,6 +448,27 @@ impl NativeApi {
         validate_namespace(namespace)?;
         self.catalog
             .get_index(principal.tenant(), &namespace.namespace, &namespace.index)
+            .await
+            .map_err(catalog_error)
+    }
+
+    pub async fn hint_cache_warm(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+    ) -> Result<CacheWarmHintResult> {
+        let _permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
+        validate_namespace(namespace)?;
+        self.api
+            .hint_cache_warm_lookup_and_trigger_catalog(
+                principal.tenant(),
+                &namespace.namespace,
+                &namespace.index,
+            )
             .await
             .map_err(catalog_error)
     }
@@ -1882,9 +1923,9 @@ impl NativeApi {
         namespace: &NamespaceRef,
     ) -> Result<(Arc<IndexRecord>, bool)> {
         self.api
-            .lookup_read_index_with_hit(tenant, &namespace.namespace, &namespace.index)
+            .lookup_read_index_with_hit_catalog(tenant, &namespace.namespace, &namespace.index)
             .await
-            .map_err(api_failure_to_error)
+            .map_err(catalog_error)
     }
 
     async fn refresh_read_index(
@@ -1894,42 +1935,18 @@ impl NativeApi {
         stale: &IndexRecord,
     ) -> Result<(Arc<IndexRecord>, bool)> {
         self.api
-            .refresh_cached_read_index(tenant, &namespace.namespace, &namespace.index, stale)
+            .refresh_cached_read_index_catalog(
+                tenant,
+                &namespace.namespace,
+                &namespace.index,
+                stale,
+            )
             .await
-            .map_err(api_failure_to_error)
+            .map_err(catalog_error)
     }
 
     async fn verify_index_unchanged(&self, tenant: &str, record: &IndexRecord) -> Result<()> {
-        let key = (
-            tenant.to_owned(),
-            record.bucket.clone(),
-            record.name.clone(),
-        );
-        let current = match self
-            .api
-            .strong_index_verify_coalescer
-            .coalesce(&key, || async {
-                self.catalog
-                    .get_index(tenant, &record.bucket, &record.name)
-                    .await
-                    .map_err(catalog_error)
-            })
-            .await
-        {
-            Ok(current) => current,
-            Err(error @ (Error::AlreadyExists | Error::NotFound)) => {
-                self.api
-                    .invalidate_cached_index(tenant, &record.bucket, &record.name);
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        if current.id != record.id || current.shard_ids != record.shard_ids {
-            self.api
-                .invalidate_cached_index(tenant, &record.bucket, &record.name);
-            return Err(Error::NotFound);
-        }
-        Ok(())
+        self.api.verify_index_unchanged_strong(tenant, record).await
     }
 }
 
@@ -2117,19 +2134,6 @@ fn validate_query_against_record(
     Ok(())
 }
 
-fn api_failure_to_error(failure: Failure) -> Error {
-    match failure.status {
-        400 => Error::Invalid(failure.message.into()),
-        403 => Error::PolicyDenied,
-        404 => Error::NotFound,
-        409 => Error::AlreadyExists,
-        429 => Error::Capacity(failure.message.into()),
-        500 => Error::Corrupt(failure.message.into()),
-        504 => Error::UnknownOutcome,
-        _ => Error::Dependency(failure.message.into()),
-    }
-}
-
 fn validate_non_filterable_keys(keys: &[String]) -> Result<()> {
     if keys.len() > MAX_NON_FILTERABLE_METADATA_KEYS {
         return Err(Error::Invalid(
@@ -2169,23 +2173,6 @@ fn validate_unique_keys(keys: &[String], limit: usize) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn catalog_error(error: CatalogError) -> Error {
-    match error {
-        CatalogError::Invalid(message) => Error::Invalid(message),
-        CatalogError::StalePage | CatalogError::Unsupported => {
-            Error::Invalid("unsupported catalog operation".into())
-        }
-        CatalogError::NotFound => Error::NotFound,
-        CatalogError::Conflict => Error::AlreadyExists,
-        CatalogError::PolicyDenied => Error::PolicyDenied,
-        CatalogError::QuotaExceeded(kind) => Error::QuotaExceeded(kind),
-        CatalogError::Capacity => Error::Capacity("catalog capacity exceeded".into()),
-        CatalogError::UnknownOutcome => Error::UnknownOutcome,
-        CatalogError::Dependency(cause) => Error::Dependency(cause.to_string()),
-        CatalogError::Corrupt => Error::Corrupt("catalog state corrupt".into()),
-    }
 }
 
 fn failure_to_error(failure: Failure) -> Error {

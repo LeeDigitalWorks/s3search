@@ -472,6 +472,8 @@ fn disk_directory_stages_reuses_recovers_corruption_and_falls_back() {
         Some(tmp.path()),
     )
     .unwrap();
+    // Non-Unix platforms skip destructive detach on corrupt directories and fall back to RAM.
+    #[cfg(unix)]
     assert!(recovered.is_disk_backed());
     assert_eq!(
         recovered.search("alpha vector", 5, None).unwrap(),
@@ -537,8 +539,48 @@ fn disk_directory_stages_reuses_recovers_corruption_and_falls_back() {
             .count(),
         1
     );
+    #[cfg(unix)]
+    assert_eq!(
+        t1.search("alpha vector", 5, None).unwrap(),
+        built.search("alpha vector", 5, None).unwrap()
+    );
     purge_tenant_lexical_cache(bounded_tmp.path(), "tenant-b");
     assert!(!tenant_lexical_dir(bounded_tmp.path(), "tenant-b").exists());
+
+    let fenced_tmp = tempfile::TempDir::new().unwrap();
+    let fg_fenced = TextIndex::open_from_members_for_tenant_if(
+        &schema,
+        second_built.members().to_vec(),
+        second_built.total_tokens(),
+        &second_archive,
+        Some(fenced_tmp.path()),
+        "tenant-fenced",
+        cap,
+        &|| false,
+        &|| true,
+    )
+    .unwrap()
+    .expect("foreground lexical open must fall back to RAM when staging fence denies disk write");
+    assert!(!fg_fenced.is_disk_backed());
+    assert!(!tenant_lexical_dir(fenced_tmp.path(), "tenant-fenced").exists());
+    let hits = fg_fenced.search("gamma", 5, None).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, "doc-9");
+
+    let bg_fenced = TextIndex::open_from_members_for_tenant_if(
+        &schema,
+        second_built.members().to_vec(),
+        second_built.total_tokens(),
+        &second_archive,
+        Some(fenced_tmp.path()),
+        "tenant-fenced",
+        cap,
+        &|| false,
+        &|| false,
+    )
+    .unwrap();
+    assert!(bg_fenced.is_none());
+    assert!(!tenant_lexical_dir(fenced_tmp.path(), "tenant-fenced").exists());
 }
 
 #[cfg(feature = "lexical-search")]
@@ -570,11 +612,15 @@ fn marker_mtime_controls_lexical_lru_eviction_order() {
     let arch_a = make_archive("doc-a", "alpha marker cache");
     let arch_b = make_archive("doc-b", "beta marker cache");
     let arch_c = make_archive("doc-c", "gamma marker cache");
-    let pack_bytes =
-        |arch: &TextArchive| -> u64 { arch.files.iter().map(|f| f.bytes.len() as u64).sum() };
-    let bytes_a = pack_bytes(&arch_a);
-    let bytes_b = pack_bytes(&arch_b);
-    let bytes_c = pack_bytes(&arch_c);
+    let measure_root = tempfile::TempDir::new().unwrap();
+    let measure_pack_bytes = |tenant: &str, arch: &TextArchive| -> u64 {
+        let dir =
+            ensure_staged_pack_dir_with_limit(measure_root.path(), tenant, arch, u64::MAX).unwrap();
+        dir_total_bytes(&dir).unwrap()
+    };
+    let bytes_a = measure_pack_bytes("m-a", &arch_a);
+    let bytes_b = measure_pack_bytes("m-b", &arch_b);
+    let bytes_c = measure_pack_bytes("m-c", &arch_c);
     // Budget fits any two packs (including marker overhead) while excluding all three together.
     let sum_ab = bytes_a + bytes_b;
     let sum_ac = bytes_a + bytes_c;
@@ -647,10 +693,12 @@ fn concurrent_staging_respects_lexical_cache_budget() {
     let cap = max_pack_bytes * 2 + 4096;
     let root = std::sync::Arc::new(tempfile::TempDir::new().unwrap());
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(archives.len()));
+    let staged_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for (i, arch) in archives.iter().enumerate() {
             let root = std::sync::Arc::clone(&root);
             let barrier = std::sync::Arc::clone(&barrier);
+            let staged_paths = std::sync::Arc::clone(&staged_paths);
             scope.spawn(move || {
                 barrier.wait();
                 let staged = ensure_staged_pack_dir_with_limit(
@@ -660,25 +708,21 @@ fn concurrent_staging_respects_lexical_cache_budget() {
                     cap,
                 )
                 .unwrap();
-                assert!(staged.exists());
+                assert!(staged.starts_with(root.path()));
+                staged_paths.lock().unwrap().push(staged);
             });
         }
     });
-    let total_file_bytes: u64 = std::fs::read_dir(root.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .flat_map(|t| {
-            std::fs::read_dir(t.path())
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p.ok())
-                .filter(|p| p.path().is_dir())
-                .map(|p| dir_total_bytes(&p.path()).unwrap_or(0))
-        })
-        .sum();
+    let staged_paths = staged_paths.lock().unwrap();
+    assert_eq!(staged_paths.len(), archives.len());
     assert!(
-        total_file_bytes <= cap + 4096,
-        "staged disk bytes {total_file_bytes} exceeded cap {cap}"
+        staged_paths.iter().any(|p| p.exists()),
+        "at least one staged pack must remain resident on disk"
+    );
+    let total_dir_bytes = dir_tree_bytes(root.path()).unwrap();
+    assert!(
+        total_dir_bytes <= cap,
+        "staged cache-directory bytes {total_dir_bytes} exceeded cap {cap}"
     );
 }
 

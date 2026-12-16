@@ -6,10 +6,22 @@ use crate::query::{self, Filter};
 use crate::{Error, Result};
 #[cfg(feature = "lexical-search")]
 use disk_directory::{
-    DEFAULT_LEXICAL_TENANT, DiskDirectory, TextDirectory, ensure_staged_pack_dir_with_limit,
+    DEFAULT_LEXICAL_TENANT, DiskDirectory, StagePackOutcome, TextDirectory,
+    detach_failed_pack_if_unchanged, ensure_staged_pack_dir_with_limit_if,
 };
 #[cfg(all(test, feature = "lexical-search"))]
-use disk_directory::{LEXICAL_PACK_MARKER_FILE, dir_total_bytes, tenant_lexical_dir};
+use disk_directory::{
+    LEXICAL_PACK_MARKER_FILE, dir_total_bytes, dir_tree_bytes, ensure_staged_pack_dir_with_limit,
+    tenant_lexical_dir,
+};
+#[cfg(feature = "lexical-search")]
+type OpenedValidatedTextIndex = (
+    Index,
+    TextDirectory,
+    IndexReader,
+    TextFields,
+    BaseFieldPostings,
+);
 #[cfg(feature = "lexical-search")]
 use field_postings::{BaseFieldPostings, FIELD_POSTINGS_FILE, FieldPostings, index_field_tokens};
 #[cfg(feature = "lexical-search")]
@@ -46,7 +58,12 @@ mod tests;
 
 #[cfg(feature = "lexical-search")]
 pub use disk_directory::DEFAULT_LEXICAL_CACHE_MAX_BYTES;
-pub(crate) use disk_directory::purge_tenant_lexical_cache;
+#[cfg(all(test, feature = "lexical-search"))]
+pub(crate) use disk_directory::{
+    install_stage_before_rename_hook_for_test, wait_for_lexical_cache_purges_for_test,
+    wait_for_staging_workers_idle_for_test,
+};
+pub(crate) use disk_directory::{purge_tenant_lexical_cache, schedule_lexical_cache_fence};
 pub use search::{
     FusionStrategy, HybridSearchOptions, ShardLexicalStats, fuse, fuse_with_strategy,
     merge_sharded_lexical_hits, validate_fusion_strategy, validate_text_fields,
@@ -714,31 +731,53 @@ impl TextIndex {
         Ok((index, text_dir, reader, text_fields, field_postings))
     }
 
-    fn open_validated_index_with_cache_dir(
+    fn open_validated_index_with_cache_dir_if(
         schema: &IndexSchema,
         archive: &TextArchive,
         cache_dir: Option<&Path>,
         tenant: &str,
         max_cache_bytes: u64,
-    ) -> Result<(
-        Index,
-        TextDirectory,
-        IndexReader,
-        TextFields,
-        BaseFieldPostings,
-    )> {
+        should_stage: &dyn Fn() -> bool,
+        should_commit: &dyn Fn() -> bool,
+    ) -> Result<Option<OpenedValidatedTextIndex>> {
+        if !should_commit() {
+            return Ok(None);
+        }
         validate_archive(archive)?;
-        if let Some(root) = cache_dir
-            && let Some(pack_dir) =
-                ensure_staged_pack_dir_with_limit(root, tenant, archive, max_cache_bytes)
-        {
-            let disk = DiskDirectory::open(pack_dir.clone());
-            match Self::open_index_on_directory(schema, disk.clone(), TextDirectory::Disk(disk)) {
-                Ok(opened) => return Ok(opened),
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&pack_dir);
+        if let Some(root) = cache_dir {
+            match ensure_staged_pack_dir_with_limit_if(
+                root,
+                tenant,
+                archive,
+                max_cache_bytes,
+                should_stage,
+            ) {
+                StagePackOutcome::Staged(staged) => {
+                    if !should_commit() {
+                        return Ok(None);
+                    }
+                    let disk = DiskDirectory::open(staged.path.clone());
+                    match Self::open_index_on_directory(
+                        schema,
+                        disk.clone(),
+                        TextDirectory::Disk(disk),
+                    ) {
+                        Ok(opened) => return Ok(Some(opened)),
+                        Err(_) => {
+                            detach_failed_pack_if_unchanged(root, staged);
+                        }
+                    }
                 }
+                StagePackOutcome::AbortedByFence => {
+                    if !should_commit() {
+                        return Ok(None);
+                    }
+                }
+                StagePackOutcome::SkippedBudgetOrIo => {}
             }
+        }
+        if !should_commit() {
+            return Ok(None);
         }
         let directory = RamDirectory::create();
         for file in &archive.files {
@@ -747,6 +786,26 @@ impl TextIndex {
                 .map_err(|_| corrupt("cannot restore Tantivy file"))?;
         }
         Self::open_index_on_directory(schema, directory.clone(), TextDirectory::Ram(directory))
+            .map(Some)
+    }
+
+    fn open_validated_index_with_cache_dir(
+        schema: &IndexSchema,
+        archive: &TextArchive,
+        cache_dir: Option<&Path>,
+        tenant: &str,
+        max_cache_bytes: u64,
+    ) -> Result<OpenedValidatedTextIndex> {
+        Self::open_validated_index_with_cache_dir_if(
+            schema,
+            archive,
+            cache_dir,
+            tenant,
+            max_cache_bytes,
+            &|| true,
+            &|| true,
+        )?
+        .ok_or_else(|| corrupt("unconditional text index open aborted"))
     }
 
     pub fn open(
@@ -803,7 +862,8 @@ impl TextIndex {
         )
     }
 
-    pub fn open_from_members_for_tenant(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_from_members_for_tenant_if(
         schema: &IndexSchema,
         members: Vec<LexicalMember>,
         total_tokens: u64,
@@ -811,7 +871,12 @@ impl TextIndex {
         cache_dir: Option<&Path>,
         tenant: &str,
         max_cache_bytes: u64,
-    ) -> Result<Self> {
+        should_stage: &dyn Fn() -> bool,
+        should_commit: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>> {
+        if !should_commit() {
+            return Ok(None);
+        }
         query::validate_schema(schema)?;
         if members.len() > MAX_CORPUS_RECORDS {
             return Err(Error::Capacity("text corpus exceeds record limit".into()));
@@ -827,14 +892,22 @@ impl TextIndex {
             }
             previous = Some(member.key.as_str());
         }
-        let (index, directory, reader, text_fields, field_postings) =
-            Self::open_validated_index_with_cache_dir(
+        let Some((index, directory, reader, text_fields, field_postings)) =
+            Self::open_validated_index_with_cache_dir_if(
                 schema,
                 archive,
                 cache_dir,
                 tenant,
                 max_cache_bytes,
-            )?;
+                should_stage,
+                should_commit,
+            )?
+        else {
+            return Ok(None);
+        };
+        if !should_commit() {
+            return Ok(None);
+        }
         let searcher = reader.searcher();
         if searcher.num_docs() != members.len() as u64 {
             return Err(corrupt("Tantivy corpus membership count mismatch"));
@@ -881,7 +954,7 @@ impl TextIndex {
                 seen[idx] = true;
             }
         }
-        Ok(Self {
+        Ok(Some(Self {
             index,
             reader,
             directory,
@@ -892,7 +965,30 @@ impl TextIndex {
             single_sorted_segment,
             field_postings,
             extra_shards: Vec::new(),
-        })
+        }))
+    }
+
+    pub fn open_from_members_for_tenant(
+        schema: &IndexSchema,
+        members: Vec<LexicalMember>,
+        total_tokens: u64,
+        archive: &TextArchive,
+        cache_dir: Option<&Path>,
+        tenant: &str,
+        max_cache_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_from_members_for_tenant_if(
+            schema,
+            members,
+            total_tokens,
+            archive,
+            cache_dir,
+            tenant,
+            max_cache_bytes,
+            &|| true,
+            &|| true,
+        )?
+        .ok_or_else(|| corrupt("unconditional text index open aborted"))
     }
     fn from_index(
         index: Index,

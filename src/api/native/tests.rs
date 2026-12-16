@@ -2047,3 +2047,356 @@ async fn catalog_verification_skips_cold_miss_coalesces_s3vectors_and_invalidate
         Err(Error::NotFound)
     ));
 }
+
+#[tokio::test]
+async fn native_catalog_local_capacity_maps_to_429_while_durable_capacity_stays_400() {
+    use crate::catalog::CatalogError;
+
+    struct ScriptedErrorCatalog {
+        next_error: std::sync::Mutex<Option<CatalogError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for ScriptedErrorCatalog {
+        async fn create_bucket(
+            &self,
+            _tenant: &str,
+            _name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn get_bucket(
+            &self,
+            _tenant: &str,
+            _name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn list_buckets(
+            &self,
+            _tenant: &str,
+            _request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+        {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn create_index(
+            &self,
+            _tenant: &str,
+            _bucket: &str,
+            _name: &str,
+            _schema: &IndexSchema,
+        ) -> crate::catalog::CatalogResult<IndexRecord> {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn get_index(
+            &self,
+            _tenant: &str,
+            _bucket: &str,
+            _name: &str,
+        ) -> crate::catalog::CatalogResult<IndexRecord> {
+            Err(self
+                .next_error
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(CatalogError::NotFound))
+        }
+
+        async fn list_indexes(
+            &self,
+            _tenant: &str,
+            _bucket: &str,
+            _request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+            Err(CatalogError::Unsupported)
+        }
+    }
+
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+    let catalog = Arc::new(ScriptedErrorCatalog {
+        next_error: std::sync::Mutex::new(None),
+    });
+    let blobs: Arc<dyn crate::storage::BlobStore> = Arc::new(ObjectStoreBlob::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let engine = Arc::new(
+        Engine::new(metadata, blobs)
+            .with_checkpoint_cache(1024 * 1024)
+            .with_centroid_blocks(true),
+    );
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "cap-classify-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let native = NativeApi::new(Arc::clone(&api));
+    let principal = Principal::local("tenant-cap-err".into()).unwrap();
+    let ns = NamespaceRef {
+        namespace: "ns-cap".into(),
+        index: DEFAULT_INDEX_NAME.into(),
+    };
+
+    // Local coordination permit exhaustion through CatalogError::Dependency maps to Error::Capacity (HTTP 429).
+    *catalog.next_error.lock().unwrap() = Some(CatalogError::Dependency(Box::new(
+        s3v_objstore::Error::Capacity("shared operation permits".into()),
+    )));
+    let obj_cap_err = native.hint_cache_warm(&principal, &ns).await.unwrap_err();
+    assert!(matches!(obj_cap_err, Error::Capacity(_)), "{obj_cap_err:?}");
+
+    *catalog.next_error.lock().unwrap() = Some(CatalogError::Dependency(Box::new(
+        s3v_commit::CommitError::Object(s3v_objstore::Error::Capacity(
+            "shared operation permits".into(),
+        )),
+    )));
+    let commit_cap_err = native.hint_cache_warm(&principal, &ns).await.unwrap_err();
+    assert!(
+        matches!(commit_cap_err, Error::Capacity(_)),
+        "{commit_cap_err:?}"
+    );
+
+    // Genuine upstream failure remains Error::Dependency (HTTP 503).
+    *catalog.next_error.lock().unwrap() = Some(CatalogError::Dependency(Box::new(
+        std::io::Error::other("upstream 503"),
+    )));
+    let dep_err = native.hint_cache_warm(&principal, &ns).await.unwrap_err();
+    assert!(matches!(dep_err, Error::Dependency(_)), "{dep_err:?}");
+
+    // Durable catalog capacity / quota errors map to Error::QuotaExceeded (HTTP 400).
+    *catalog.next_error.lock().unwrap() = Some(CatalogError::Capacity);
+    let durable_cap = native.hint_cache_warm(&principal, &ns).await.unwrap_err();
+    assert!(
+        matches!(durable_cap, Error::QuotaExceeded(_)),
+        "{durable_cap:?}"
+    );
+
+    *catalog.next_error.lock().unwrap() = Some(CatalogError::QuotaExceeded("namespace_count"));
+    let quota_err = native.hint_cache_warm(&principal, &ns).await.unwrap_err();
+    assert!(
+        matches!(quota_err, Error::QuotaExceeded(_)),
+        "{quota_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mixed_protocol_coalesced_validation_preserves_native_429_and_s3vectors_503() {
+    use crate::catalog::CatalogError;
+    use tokio::sync::oneshot;
+
+    type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    struct MixedCoalesceCatalog {
+        calls: std::sync::atomic::AtomicUsize,
+        batch1_gate: std::sync::Mutex<Option<Gate>>,
+        batch2_error: std::sync::Mutex<Option<CatalogError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for MixedCoalesceCatalog {
+        async fn create_bucket(
+            &self,
+            _tenant: &str,
+            _name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn get_bucket(
+            &self,
+            _tenant: &str,
+            _name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn list_buckets(
+            &self,
+            _tenant: &str,
+            _request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+        {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn create_index(
+            &self,
+            _tenant: &str,
+            _bucket: &str,
+            _name: &str,
+            _schema: &IndexSchema,
+        ) -> crate::catalog::CatalogResult<IndexRecord> {
+            Err(CatalogError::Unsupported)
+        }
+
+        async fn get_index(
+            &self,
+            _tenant: &str,
+            _bucket: &str,
+            _name: &str,
+        ) -> crate::catalog::CatalogResult<IndexRecord> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.batch1_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                return Err(CatalogError::NotFound);
+            }
+            if let Some(err) = self.batch2_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Err(CatalogError::NotFound)
+        }
+
+        async fn list_indexes(
+            &self,
+            _tenant: &str,
+            _bucket: &str,
+            _request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+            Err(CatalogError::Unsupported)
+        }
+    }
+
+    let tenant = "tenant-mixed-verify";
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+    let catalog = Arc::new(MixedCoalesceCatalog {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        batch1_gate: std::sync::Mutex::new(None),
+        batch2_error: std::sync::Mutex::new(None),
+    });
+    let blobs: Arc<dyn crate::storage::BlobStore> = Arc::new(ObjectStoreBlob::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let engine = Arc::new(Engine::new(metadata, blobs));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "mixed-verify-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let native = Arc::new(NativeApi::new(Arc::clone(&api)));
+    let record = IndexRecord {
+        id: crate::model::IndexId {
+            tenant: tenant.into(),
+            index: "idx-mixed".into(),
+        },
+        bucket: "ns-mixed".into(),
+        name: DEFAULT_INDEX_NAME.into(),
+        schema: IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        },
+        non_filterable_metadata_keys: Vec::new(),
+        shard_ids: Vec::new(),
+        shard_buckets: Vec::new(),
+        shard_routing: Default::default(),
+        tags: Default::default(),
+        created_at_ms: 0,
+    };
+    let key = (
+        tenant.to_owned(),
+        record.bucket.clone(),
+        record.name.clone(),
+    );
+
+    for s3v_first in [true, false] {
+        catalog.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *catalog.batch1_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        *catalog.batch2_error.lock().unwrap() = Some(CatalogError::Dependency(Box::new(
+            s3v_objstore::Error::Capacity("shared operation permits".into()),
+        )));
+
+        // Batch 1 leader blocks inside catalog.get_index.
+        let leader = tokio::spawn({
+            let api = Arc::clone(&api);
+            let record = record.clone();
+            async move { api.verify_index_unchanged_strong(tenant, &record).await }
+        });
+        entered_rx.await.unwrap();
+
+        // Enqueue both protocols onto Batch 2 in the chosen order while Batch 1 is active.
+        let (s3v_task, native_task) = if s3v_first {
+            let s3v_task = tokio::spawn({
+                let api = Arc::clone(&api);
+                let record = record.clone();
+                async move { api.validate_resource(tenant, &record).await }
+            });
+            while api.pending_strong_verify_waiters(&key) < 1 {
+                tokio::task::yield_now().await;
+            }
+            let native_task = tokio::spawn({
+                let native = Arc::clone(&native);
+                let record = record.clone();
+                async move { native.verify_index_unchanged(tenant, &record).await }
+            });
+            while api.pending_strong_verify_waiters(&key) < 2 {
+                tokio::task::yield_now().await;
+            }
+            (s3v_task, native_task)
+        } else {
+            let native_task = tokio::spawn({
+                let native = Arc::clone(&native);
+                let record = record.clone();
+                async move { native.verify_index_unchanged(tenant, &record).await }
+            });
+            while api.pending_strong_verify_waiters(&key) < 1 {
+                tokio::task::yield_now().await;
+            }
+            let s3v_task = tokio::spawn({
+                let api = Arc::clone(&api);
+                let record = record.clone();
+                async move { api.validate_resource(tenant, &record).await }
+            });
+            while api.pending_strong_verify_waiters(&key) < 2 {
+                tokio::task::yield_now().await;
+            }
+            (s3v_task, native_task)
+        };
+
+        let _ = release_tx.send(());
+        let _ = leader.await.unwrap();
+        let s3v_res = s3v_task.await.unwrap();
+        let native_res = native_task.await.unwrap();
+
+        assert_eq!(
+            catalog.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "s3v_first={s3v_first}: mixed waiters must share single second-batch catalog call"
+        );
+        assert!(
+            matches!(native_res, Err(Error::Capacity(_))),
+            "s3v_first={s3v_first}: Native must classify shared local capacity as Error::Capacity (429), got {native_res:?}"
+        );
+        assert!(
+            matches!(
+                s3v_res,
+                Err(crate::api::Failure {
+                    status: 503,
+                    code: "ServiceUnavailableException",
+                    ..
+                })
+            ),
+            "s3v_first={s3v_first}: S3 Vectors must preserve 503 ServiceUnavailableException, got {s3v_res:?}"
+        );
+    }
+}

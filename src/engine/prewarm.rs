@@ -70,11 +70,11 @@ impl PrewarmState {
 }
 
 #[derive(Default)]
-pub(super) struct PrewarmTracker {
+pub(crate) struct PrewarmTracker {
     state: parking_lot::Mutex<PrewarmState>,
 }
 
-pub(super) struct PrewarmFlightGuard {
+pub(crate) struct PrewarmFlightGuard {
     tracker: Arc<PrewarmTracker>,
     id: IndexId,
     epoch: u64,
@@ -91,7 +91,7 @@ impl Drop for PrewarmFlightGuard {
 }
 
 impl PrewarmTracker {
-    pub(super) fn begin(
+    pub(crate) fn begin(
         self: &Arc<Self>,
         id: &IndexId,
         generation: u64,
@@ -145,8 +145,18 @@ impl PrewarmTracker {
         }
     }
 
-    pub(super) fn is_current(&self, id: &IndexId, epoch: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_current(&self, id: &IndexId, epoch: u64) -> bool {
         self.state.lock().epoch_of(id) == epoch
+    }
+
+    pub(crate) fn is_flight_active(&self, id: &IndexId, epoch: u64) -> bool {
+        let state = self.state.lock();
+        state.epoch_of(id) == epoch
+            && state
+                .in_flight
+                .get(id)
+                .is_some_and(|flight| flight.epoch == epoch)
     }
 
     pub(super) fn finish(&self, id: &IndexId, epoch: u64) {
@@ -160,13 +170,23 @@ impl PrewarmTracker {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn invalidate_index(&self, id: &IndexId) {
+        self.invalidate_indexes(&[id]);
+    }
+
+    pub(super) fn invalidate_indexes(&self, ids: &[&IndexId]) {
+        if ids.is_empty() {
+            return;
+        }
         let mut state = self.state.lock();
-        state.bump_index(id);
-        if let Some(flight) = state.in_flight.remove(id)
-            && let Some(abort) = flight.abort
-        {
-            abort.abort();
+        for &id in ids {
+            state.bump_index(id);
+            if let Some(flight) = state.in_flight.remove(id)
+                && let Some(abort) = flight.abort
+            {
+                abort.abort();
+            }
         }
     }
 
@@ -242,8 +262,10 @@ mod tests {
             index: "idx-first".into(),
         };
         let (first_epoch, first_guard) = tracker.begin(&first_id, 1).unwrap();
+        assert!(tracker.is_flight_active(&first_id, first_epoch));
         drop(first_guard);
         assert!(tracker.is_current(&first_id, first_epoch));
+        assert!(!tracker.is_flight_active(&first_id, first_epoch));
 
         let survivor_id = IndexId {
             tenant: "tenant-b".into(),

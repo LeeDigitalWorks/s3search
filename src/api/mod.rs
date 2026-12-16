@@ -10,10 +10,10 @@ pub mod native_http;
 pub mod reader_affinity;
 pub use directory::{TenantDirectoryCursor, TenantDirectoryPage, TenantRoster};
 pub use memory::MemoryApi;
-pub use native::NativeApi;
+pub use native::{CacheWarmHintResult, CacheWarmStatus, NativeApi};
 pub use reader_affinity::{
     AffinityKey, ReaderAffinityConfig, ReaderAffinityMetrics, ReaderLease, ReaderNodeSnapshot,
-    ReaderNodeSpec, ReaderPool, ReaderRoutingMode, RoutingDecision,
+    ReaderNodeSpec, ReaderPool, ReaderRoutingMode, ResidencyTier, RoutingDecision,
 };
 pub mod resolver;
 pub use resolver::{
@@ -31,7 +31,9 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use futures::stream::{self, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
+use lru::LruCache;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -40,9 +42,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     hash::{Hash, Hasher},
+    num::NonZeroUsize,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -68,13 +71,20 @@ pub(super) const INDEX_RECORD_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_CACHED_GLOBAL_TREES: usize = 256;
 const GLOBAL_TREE_CACHE_TTL: Duration = Duration::from_secs(60);
 const BG_REFRESH_CONCURRENCY: usize = 16;
+const WARM_HINT_COOLDOWN: Duration = Duration::from_secs(30);
+const WARM_HINT_CACHE_CAP: usize = 4_096;
+const MAX_CONCURRENT_WARM_HINTS: usize = 4;
+const MAX_WARM_HINT_SHARDS: usize = 32;
+const WARM_HINT_SHARD_CONCURRENCY: usize = 4;
+const WARM_HINT_TASK_DEADLINE: Duration = Duration::from_secs(30);
 type HmacSha256 = Hmac<Sha256>;
-type GlobalTreeCacheValue = (
-    tokio::time::Instant,
-    Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
-);
+struct CachedGlobalTreeEntry {
+    cached_at: tokio::time::Instant,
+    eviction_epoch: u64,
+    tree: Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
+}
 type GlobalTreeInflightMap =
-    std::sync::Mutex<HashMap<GlobalTreeKey, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+    Arc<std::sync::Mutex<HashMap<GlobalTreeKey, std::sync::Weak<tokio::sync::Mutex<()>>>>>;
 
 trait IndexKeyRef {
     fn parts(&self) -> (&str, &str, &str);
@@ -121,13 +131,150 @@ impl<'a> Borrow<dyn IndexKeyRef + 'a> for IndexCacheKey {
     }
 }
 
-#[derive(Default)]
+fn same_physical_record(a: &IndexRecord, b: &IndexRecord) -> bool {
+    a.id == b.id && a.shard_ids == b.shard_ids
+}
+
 struct IndexRecordCache {
     records: HashMap<IndexCacheKey, (tokio::time::Instant, Arc<IndexRecord>)>,
     order: VecDeque<IndexCacheKey>,
+    versions: LruCache<IndexCacheKey, u64>,
+    version_floor: u64,
+    next_version: u64,
+    auth_versions: LruCache<IndexCacheKey, u64>,
+    auth_version_floor: u64,
+    next_auth_version: u64,
+    pinned_auth_versions: HashMap<IndexCacheKey, (usize, u64)>,
+}
+
+struct PinnedAuthVersionGuard {
+    cache: Arc<RwLock<IndexRecordCache>>,
+    key: IndexCacheKey,
+}
+
+impl Drop for PinnedAuthVersionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.cache.write() {
+            guard.unpin_authoritative_version(&self.key);
+        }
+    }
+}
+
+impl Default for IndexRecordCache {
+    fn default() -> Self {
+        let cap = NonZeroUsize::new(MAX_CACHED_INDEX_RECORDS * 2)
+            .expect("index cache version cap must be > 0");
+        Self {
+            records: HashMap::new(),
+            order: VecDeque::new(),
+            versions: LruCache::new(cap),
+            version_floor: 0,
+            next_version: 1,
+            auth_versions: LruCache::new(cap),
+            auth_version_floor: 0,
+            next_auth_version: 1,
+            pinned_auth_versions: HashMap::new(),
+        }
+    }
 }
 
 impl IndexRecordCache {
+    fn slot_version(&self, key: &dyn IndexKeyRef) -> u64 {
+        self.versions
+            .peek(key)
+            .copied()
+            .unwrap_or(self.version_floor)
+    }
+
+    fn authoritative_version(&self, key: &dyn IndexKeyRef) -> u64 {
+        self.pinned_auth_versions
+            .get(key)
+            .map(|(_, ver)| *ver)
+            .unwrap_or_else(|| {
+                self.auth_versions
+                    .peek(key)
+                    .copied()
+                    .unwrap_or(self.auth_version_floor)
+            })
+    }
+
+    fn pin_authoritative_version(&mut self, key: &IndexCacheKey) -> u64 {
+        if let Some((count, ver)) = self.pinned_auth_versions.get_mut(key) {
+            *count += 1;
+            return *ver;
+        }
+        let ver = self.authoritative_version(key as &dyn IndexKeyRef);
+        self.pinned_auth_versions.insert(key.clone(), (1, ver));
+        ver
+    }
+
+    fn unpin_authoritative_version(&mut self, key: &IndexCacheKey) {
+        let Some((count, _)) = self.pinned_auth_versions.get_mut(key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            let (_, final_ver) = self
+                .pinned_auth_versions
+                .remove(key)
+                .expect("checked pinned authoritative version");
+            if final_ver > self.auth_version_floor
+                && self.auth_versions.peek(key).is_none()
+                && let Some((evicted_key, evicted)) =
+                    self.auth_versions.push(key.clone(), final_ver)
+                && evicted_key != *key
+            {
+                self.auth_version_floor = self.auth_version_floor.max(evicted);
+            }
+        }
+    }
+
+    fn bump_prune_version(&mut self, key: &IndexCacheKey) {
+        let ver = self.next_version;
+        self.next_version = self.next_version.saturating_add(1);
+        if let Some((evicted_key, evicted)) = self.versions.push(key.clone(), ver)
+            && evicted_key != *key
+        {
+            self.version_floor = self.version_floor.max(evicted);
+        }
+    }
+
+    fn bump_authoritative_version(&mut self, key: &IndexCacheKey) {
+        let ver = self.next_auth_version;
+        self.next_auth_version = self.next_auth_version.saturating_add(1);
+        if let Some((_, pinned_ver)) = self.pinned_auth_versions.get_mut(key) {
+            *pinned_ver = ver;
+        }
+        if let Some((evicted_key, evicted)) = self.auth_versions.push(key.clone(), ver)
+            && evicted_key != *key
+        {
+            self.auth_version_floor = self.auth_version_floor.max(evicted);
+        }
+    }
+
+    fn bump_version(&mut self, key: &IndexCacheKey) {
+        self.bump_prune_version(key);
+        self.bump_authoritative_version(key);
+    }
+
+    fn bump_floor_scoped(&mut self, tenant: &str, bucket: Option<&str>) {
+        let floor = self.next_version;
+        self.next_version = self.next_version.saturating_add(1);
+        self.version_floor = self.version_floor.max(floor);
+        self.versions.clear();
+
+        let auth_floor = self.next_auth_version;
+        self.next_auth_version = self.next_auth_version.saturating_add(1);
+        self.auth_version_floor = self.auth_version_floor.max(auth_floor);
+        self.auth_versions.clear();
+
+        for (key, (_, pinned_ver)) in &mut self.pinned_auth_versions {
+            if key.0 == tenant && bucket.is_none_or(|target_bucket| key.1 == target_bucket) {
+                *pinned_ver = self.auth_version_floor;
+            }
+        }
+    }
+
     fn get(
         &self,
         key: &(&str, &str, &str),
@@ -147,20 +294,34 @@ impl IndexRecordCache {
     fn insert(&mut self, key: IndexCacheKey, record: Arc<IndexRecord>, now: tokio::time::Instant) {
         if let Some(existing) = self.records.get_mut(&key) {
             *existing = (now, record);
+            self.bump_version(&key);
             return;
         }
-        self.records.retain(|_, (cached_at, _)| {
-            now.saturating_duration_since(*cached_at) < INDEX_RECORD_CACHE_TTL
-        });
+        let expired: Vec<IndexCacheKey> = self
+            .records
+            .iter()
+            .filter(|(_, (cached_at, _))| {
+                now.saturating_duration_since(*cached_at) >= INDEX_RECORD_CACHE_TTL
+            })
+            .map(|(entry_key, _)| entry_key.clone())
+            .collect();
+        for expired_key in expired {
+            if self.records.remove(&expired_key).is_some() {
+                self.bump_prune_version(&expired_key);
+            }
+        }
         while self.records.len() >= MAX_CACHED_INDEX_RECORDS {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.records.remove(&oldest);
+            if self.records.remove(&oldest).is_some() {
+                self.bump_prune_version(&oldest);
+            }
         }
         self.order.retain(|entry| self.records.contains_key(entry));
         self.order.push_back(key.clone());
-        self.records.insert(key, (now, record));
+        self.records.insert(key.clone(), (now, record));
+        self.bump_version(&key);
     }
 
     fn invalidate(&mut self, tenant: &str, bucket: &str, name: &str) -> Option<Arc<IndexRecord>> {
@@ -170,6 +331,11 @@ impl IndexRecordCache {
         if removed.is_some() {
             self.order.retain(|entry| entry.parts() != key);
         }
+        self.bump_version(&IndexCacheKey(
+            tenant.to_owned(),
+            bucket.to_owned(),
+            name.to_owned(),
+        ));
         removed
     }
 
@@ -185,12 +351,14 @@ impl IndexRecordCache {
         });
         self.order
             .retain(|key| !(key.0 == tenant && key.1 == bucket));
+        self.bump_floor_scoped(tenant, Some(bucket));
         removed
     }
 
     fn invalidate_tenant(&mut self, tenant: &str) {
         self.records.retain(|key, _| key.0 != tenant);
         self.order.retain(|key| key.0 != tenant);
+        self.bump_floor_scoped(tenant, None);
     }
 }
 
@@ -239,22 +407,558 @@ impl<'a> Borrow<dyn GlobalTreeKeyRef + 'a> for GlobalTreeKey {
     }
 }
 
+struct WarmHintFlight {
+    epoch: u64,
+    eviction_epoch: u64,
+    physical_index_id: String,
+    record: Arc<IndexRecord>,
+    abort: Option<tokio::task::AbortHandle>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+struct WarmHintStarted {
+    epoch: u64,
+    permit: OwnedSemaphorePermit,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+enum WarmHintBegin {
+    InFlight,
+    AlreadyWarm,
+    Skipped,
+    Started(WarmHintStarted),
+}
+
+struct WarmHintRecentEntry {
+    cached_at: tokio::time::Instant,
+    flight_epoch: u64,
+    eviction_epoch: u64,
+    physical_index_id: String,
+    record: Arc<IndexRecord>,
+}
+
+struct WarmHintSnapshot {
+    flight: Option<(u64, String, Arc<IndexRecord>)>,
+    recent: Option<(tokio::time::Instant, u64, u64, String, Arc<IndexRecord>)>,
+}
+
+impl WarmHintSnapshot {
+    fn has_mismatched(&self, replacement: &IndexRecord) -> bool {
+        self.flight
+            .as_ref()
+            .is_some_and(|(_, _, rec)| !same_physical_record(rec, replacement))
+            || self
+                .recent
+                .as_ref()
+                .is_some_and(|(_, _, _, _, rec)| !same_physical_record(rec, replacement))
+    }
+}
+
+struct WarmHintTracker {
+    in_flight: HashMap<IndexCacheKey, WarmHintFlight>,
+    recent: LruCache<IndexCacheKey, WarmHintRecentEntry>,
+    next_epoch: u64,
+}
+
+impl Default for WarmHintTracker {
+    fn default() -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            recent: LruCache::new(
+                NonZeroUsize::new(WARM_HINT_CACHE_CAP).expect("warm hint cache cap must be > 0"),
+            ),
+            next_epoch: 1,
+        }
+    }
+}
+
+impl WarmHintTracker {
+    fn begin(
+        &mut self,
+        key: &IndexCacheKey,
+        cooldown: Duration,
+        eviction_epoch: u64,
+        record: &Arc<IndexRecord>,
+        acquire_permit: impl FnOnce() -> Option<OwnedSemaphorePermit>,
+    ) -> WarmHintBegin {
+        let physical_index_id = record.id.index.as_str();
+        let now = tokio::time::Instant::now();
+        if let Some(existing) = self.in_flight.get(key) {
+            if existing.eviction_epoch == eviction_epoch
+                && same_physical_record(&existing.record, record)
+            {
+                return WarmHintBegin::InFlight;
+            }
+            if let Some(stale) = self.in_flight.remove(key)
+                && let Some(abort) = stale.abort
+            {
+                abort.abort();
+            }
+        }
+        if self.recent.peek(key).is_some_and(|entry| {
+            entry.eviction_epoch == eviction_epoch
+                && same_physical_record(&entry.record, record)
+                && now.saturating_duration_since(entry.cached_at) < cooldown
+        }) {
+            return WarmHintBegin::AlreadyWarm;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return WarmHintBegin::Skipped;
+        }
+        let Some(permit) = acquire_permit() else {
+            return WarmHintBegin::Skipped;
+        };
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        let (done_tx, done) = tokio::sync::watch::channel(false);
+        self.in_flight.insert(
+            key.clone(),
+            WarmHintFlight {
+                epoch,
+                eviction_epoch,
+                physical_index_id: physical_index_id.to_owned(),
+                record: Arc::clone(record),
+                abort: None,
+                done,
+            },
+        );
+        WarmHintBegin::Started(WarmHintStarted {
+            epoch,
+            permit,
+            done_tx,
+        })
+    }
+
+    fn attach_abort(&mut self, key: &IndexCacheKey, epoch: u64, abort: tokio::task::AbortHandle) {
+        if let Some(flight) = self.in_flight.get_mut(key)
+            && flight.epoch == epoch
+        {
+            flight.abort = Some(abort);
+        } else {
+            abort.abort();
+        }
+    }
+
+    fn is_flight_current(&self, key: &IndexCacheKey, epoch: u64) -> bool {
+        self.in_flight
+            .get(key)
+            .is_some_and(|flight| flight.epoch == epoch)
+    }
+
+    fn invalidate_key(&mut self, tenant: &str, bucket: &str, name: &str) {
+        let key = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &key;
+        self.recent.pop(key_ref);
+        if let Some(flight) = self.in_flight.remove(key_ref)
+            && let Some(abort) = flight.abort
+        {
+            abort.abort();
+        }
+    }
+
+    fn invalidate_key_for_record(
+        &mut self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        stale: &IndexRecord,
+    ) {
+        let key = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &key;
+        if self
+            .recent
+            .peek(key_ref)
+            .is_some_and(|entry| same_physical_record(&entry.record, stale))
+        {
+            self.recent.pop(key_ref);
+        }
+        if self
+            .in_flight
+            .get(key_ref)
+            .is_some_and(|flight| same_physical_record(&flight.record, stale))
+            && let Some(flight) = self.in_flight.remove(key_ref)
+            && let Some(abort) = flight.abort
+        {
+            abort.abort();
+        }
+    }
+
+    fn invalidate_bucket(&mut self, tenant: &str, bucket: &str) {
+        let recent_keys: Vec<IndexCacheKey> = self
+            .recent
+            .iter()
+            .filter(|(k, _)| k.0 == tenant && k.1 == bucket)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in recent_keys {
+            self.recent.pop(&key);
+        }
+        let flight_keys: Vec<IndexCacheKey> = self
+            .in_flight
+            .keys()
+            .filter(|k| k.0 == tenant && k.1 == bucket)
+            .cloned()
+            .collect();
+        for key in flight_keys {
+            if let Some(flight) = self.in_flight.remove(&key)
+                && let Some(abort) = flight.abort
+            {
+                abort.abort();
+            }
+        }
+    }
+
+    fn invalidate_tenant(&mut self, tenant: &str) {
+        let recent_keys: Vec<IndexCacheKey> = self
+            .recent
+            .iter()
+            .filter(|(k, _)| k.0 == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in recent_keys {
+            self.recent.pop(&key);
+        }
+        let flight_keys: Vec<IndexCacheKey> = self
+            .in_flight
+            .keys()
+            .filter(|k| k.0 == tenant)
+            .cloned()
+            .collect();
+        for key in flight_keys {
+            if let Some(flight) = self.in_flight.remove(&key)
+                && let Some(abort) = flight.abort
+            {
+                abort.abort();
+            }
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.recent.clear();
+        for (_, flight) in self.in_flight.drain() {
+            if let Some(abort) = flight.abort {
+                abort.abort();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
+struct WarmHintLifecycle(Arc<std::sync::Mutex<WarmHintTracker>>);
+
+impl std::ops::Deref for WarmHintLifecycle {
+    type Target = Arc<std::sync::Mutex<WarmHintTracker>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for WarmHintLifecycle {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_all();
+    }
+}
+
+struct WarmHintFlightGuard {
+    tracker: Arc<std::sync::Mutex<WarmHintTracker>>,
+    engine: Arc<Engine>,
+    key: IndexCacheKey,
+    epoch: u64,
+    start_eviction_epoch: u64,
+    physical_index_id: String,
+    permit: Option<OwnedSemaphorePermit>,
+    completed_cleanly: bool,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for WarmHintFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|flight| flight.epoch == self.epoch)
+            {
+                let removed = state.in_flight.remove(&self.key);
+                if self.completed_cleanly
+                    && self.engine.current_tenant_eviction_epoch(&self.key.0)
+                        == self.start_eviction_epoch
+                    && let Some(flight) = removed
+                {
+                    state.recent.put(
+                        self.key.clone(),
+                        WarmHintRecentEntry {
+                            cached_at: tokio::time::Instant::now(),
+                            flight_epoch: flight.epoch,
+                            eviction_epoch: self.start_eviction_epoch,
+                            physical_index_id: self.physical_index_id.clone(),
+                            record: flight.record,
+                        },
+                    );
+                }
+            }
+            // Drop permit under the tracker mutex so any observer waiting on `in_flight` removal
+            // or `wait_for_warm_hint` cannot race ahead of permit release.
+            drop(self.permit.take());
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+const GLOBAL_TREE_VERSION_CACHE_ENTRIES: usize = 8_192;
+const MAX_ACTIVE_LOAD_RETIRED_SHARD_SETS: usize = 16;
+
+struct ActiveGlobalTreeLoad {
+    key: GlobalTreeKey,
+    retired_shard_sets: Vec<Arc<[IndexId]>>,
+    overflowed: bool,
+}
+
 struct GlobalTreeCache {
-    entries: HashMap<GlobalTreeKey, GlobalTreeCacheValue>,
+    entries: HashMap<GlobalTreeKey, CachedGlobalTreeEntry>,
+    versions: LruCache<GlobalTreeKey, u64>,
+    pinned_versions: HashMap<GlobalTreeKey, (usize, u64)>,
+    active_load_retired_shards: HashMap<u64, ActiveGlobalTreeLoad>,
+    next_load_id: u64,
+    retired_shard_sets: LruCache<(GlobalTreeKey, Arc<[IndexId]>), u64>,
+    shard_retire_seq: u64,
+    version_floor: u64,
+    next_version: u64,
+}
+
+impl Default for GlobalTreeCache {
+    fn default() -> Self {
+        let cap = MAX_CACHED_GLOBAL_TREES.max(256);
+        Self {
+            entries: HashMap::new(),
+            versions: LruCache::new(
+                NonZeroUsize::new(GLOBAL_TREE_VERSION_CACHE_ENTRIES)
+                    .expect("global tree version cap must be > 0"),
+            ),
+            pinned_versions: HashMap::new(),
+            active_load_retired_shards: HashMap::new(),
+            next_load_id: 1,
+            retired_shard_sets: LruCache::new(
+                NonZeroUsize::new(cap * 4).expect("retired shard set cap must be > 0"),
+            ),
+            shard_retire_seq: 0,
+            version_floor: 0,
+            next_version: 1,
+        }
+    }
+}
+
+struct OwnedGlobalTreeLoadGuard {
+    cache: Arc<RwLock<GlobalTreeCache>>,
+    load_id: u64,
+}
+
+impl Drop for OwnedGlobalTreeLoadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.cache.write() {
+            guard.unpin_load(self.load_id);
+        }
+    }
 }
 
 impl GlobalTreeCache {
+    fn slot_version(&self, key: &dyn GlobalTreeKeyRef) -> u64 {
+        self.pinned_versions
+            .get(key)
+            .map(|(_, ver)| *ver)
+            .or_else(|| self.versions.peek(key).copied())
+            .unwrap_or(self.version_floor)
+    }
+
+    fn current_shard_retire_seq(&self) -> u64 {
+        self.shard_retire_seq
+    }
+
+    fn pin_load(&mut self, key: GlobalTreeKey) -> (u64, u64) {
+        let current = self.slot_version(&key as &dyn GlobalTreeKeyRef);
+        let pinned_ver = match self.pinned_versions.get_mut(&key) {
+            Some((count, ver)) => {
+                *count += 1;
+                *ver
+            }
+            None => {
+                self.pinned_versions.insert(key.clone(), (1, current));
+                current
+            }
+        };
+        let load_id = self.next_load_id;
+        self.next_load_id = self.next_load_id.wrapping_add(1);
+        self.active_load_retired_shards.insert(
+            load_id,
+            ActiveGlobalTreeLoad {
+                key,
+                retired_shard_sets: Vec::new(),
+                overflowed: false,
+            },
+        );
+        (load_id, pinned_ver)
+    }
+
+    fn unpin_load(&mut self, load_id: u64) {
+        let Some(load) = self.active_load_retired_shards.remove(&load_id) else {
+            return;
+        };
+        let key = load.key;
+        let Some((count, _)) = self.pinned_versions.get_mut(&key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            let (_, final_ver) = self
+                .pinned_versions
+                .remove(&key)
+                .expect("checked pinned global tree version");
+            if final_ver > self.version_floor
+                && self.versions.peek(&key).is_none()
+                && let Some((evicted_key, evicted)) = self.versions.push(key.clone(), final_ver)
+                && evicted_key != key
+            {
+                self.version_floor = self.version_floor.max(evicted);
+            }
+        }
+    }
+
+    fn is_shard_set_retired_for_load(
+        &self,
+        load_id: u64,
+        tenant: &str,
+        logical_index: &str,
+        shard_ids: &[IndexId],
+        start_retire_seq: u64,
+    ) -> bool {
+        if let Some(load) = self.active_load_retired_shards.get(&load_id)
+            && load.key.0 == tenant
+            && load.key.1 == logical_index
+            && (load.overflowed
+                || load
+                    .retired_shard_sets
+                    .iter()
+                    .any(|shards| shards.as_ref() == shard_ids))
+        {
+            return true;
+        }
+        let lookup = (
+            GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()),
+            Arc::from(shard_ids),
+        );
+        self.retired_shard_sets
+            .peek(&lookup)
+            .is_some_and(|&seq| seq > start_retire_seq)
+    }
+
+    fn bump_version(&mut self, key: GlobalTreeKey) -> u64 {
+        let ver = self.next_version;
+        self.next_version = self.next_version.saturating_add(1);
+        if let Some((_, pinned)) = self.pinned_versions.get_mut(&key) {
+            *pinned = ver;
+        }
+        if let Some((evicted_key, evicted)) = self.versions.push(key.clone(), ver)
+            && evicted_key != key
+        {
+            self.version_floor = self.version_floor.max(evicted);
+        }
+        ver
+    }
+
+    fn retire_batch_preserving(
+        &mut self,
+        retired_keys: &[(&str, &str)],
+        exclusive_root: Option<(&str, &str, &[IndexId])>,
+        preserved_keys: &[(&str, &str)],
+    ) -> bool {
+        let mut owned_exclusively = false;
+        if let Some((tenant, logical_index, stale_shards)) = exclusive_root {
+            self.shard_retire_seq = self.shard_retire_seq.saturating_add(1);
+            let stale_arc: Arc<[IndexId]> = Arc::from(stale_shards);
+            let key_owned = GlobalTreeKey(tenant.to_owned(), logical_index.to_owned());
+            self.retired_shard_sets
+                .push((key_owned, Arc::clone(&stale_arc)), self.shard_retire_seq);
+            for load in self.active_load_retired_shards.values_mut() {
+                if load.key.0 == tenant
+                    && load.key.1 == logical_index
+                    && !load.overflowed
+                    && !load
+                        .retired_shard_sets
+                        .iter()
+                        .any(|existing| existing.as_ref() == stale_shards)
+                {
+                    if load.retired_shard_sets.len() >= MAX_ACTIVE_LOAD_RETIRED_SHARD_SETS {
+                        load.retired_shard_sets.clear();
+                        load.overflowed = true;
+                    } else {
+                        load.retired_shard_sets.push(Arc::clone(&stale_arc));
+                    }
+                }
+            }
+            let root_key = (tenant, logical_index);
+            let root_ref: &dyn GlobalTreeKeyRef = &root_key;
+            owned_exclusively = self.entries.get(root_ref).is_some_and(|entry| {
+                entry.tree.as_ref().is_some_and(|tree| {
+                    tree.manifest.shard_count == stale_shards.len()
+                        && tree.manifest.shard_ids.iter().eq(stale_shards.iter())
+                })
+            });
+        }
+        if retired_keys.is_empty() && !owned_exclusively {
+            return false;
+        }
+        let mut retired_set: HashSet<(&str, &str)> =
+            HashSet::with_capacity(retired_keys.len() + usize::from(owned_exclusively));
+        for &k in retired_keys {
+            retired_set.insert(k);
+        }
+        if let Some((tenant, logical_index, _)) = exclusive_root
+            && owned_exclusively
+        {
+            retired_set.insert((tenant, logical_index));
+        }
+        let mut seen_preserved: HashSet<(&str, &str)> =
+            HashSet::with_capacity(preserved_keys.len());
+        let mut preserved_versions: Vec<(GlobalTreeKey, u64)> =
+            Vec::with_capacity(preserved_keys.len());
+        for &(tenant, logical_index) in preserved_keys {
+            if !retired_set.contains(&(tenant, logical_index))
+                && seen_preserved.insert((tenant, logical_index))
+            {
+                let key = GlobalTreeKey(tenant.to_owned(), logical_index.to_owned());
+                let ver = self.slot_version(&key as &dyn GlobalTreeKeyRef);
+                preserved_versions.push((key, ver));
+            }
+        }
+        for &(tenant, logical_index) in &retired_set {
+            self.invalidate(tenant, logical_index);
+        }
+        for (p_key, p_ver) in preserved_versions {
+            if let Some((evicted_key, evicted)) = self.versions.push(p_key.clone(), p_ver)
+                && evicted_key != p_key
+            {
+                self.version_floor = self.version_floor.max(evicted);
+            }
+        }
+        owned_exclusively
+    }
+
     fn get(
         &self,
         key: &(&str, &str),
         now: tokio::time::Instant,
+        current_eviction_epoch: u64,
     ) -> Option<(Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>, bool)> {
         let key_ref: &dyn GlobalTreeKeyRef = key;
-        self.entries.get(key_ref).and_then(|(cached_at, tree)| {
-            let age = now.saturating_duration_since(*cached_at);
-            if age < GLOBAL_TREE_CACHE_TTL {
-                Some((tree.clone(), age >= GLOBAL_TREE_CACHE_TTL / 2))
+        self.entries.get(key_ref).and_then(|entry| {
+            let age = now.saturating_duration_since(entry.cached_at);
+            if entry.eviction_epoch == current_eviction_epoch && age < GLOBAL_TREE_CACHE_TTL {
+                Some((entry.tree.clone(), age >= GLOBAL_TREE_CACHE_TTL / 2))
             } else {
                 None
             }
@@ -266,36 +970,196 @@ impl GlobalTreeCache {
         key: GlobalTreeKey,
         tree: Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
         now: tokio::time::Instant,
+        eviction_epoch: u64,
     ) {
+        let new_entry = CachedGlobalTreeEntry {
+            cached_at: now,
+            eviction_epoch,
+            tree,
+        };
         if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = (now, tree);
+            *existing = new_entry;
+            self.bump_version(key);
             return;
         }
-        self.entries.retain(|_, (cached_at, _)| {
-            now.saturating_duration_since(*cached_at) < GLOBAL_TREE_CACHE_TTL
-        });
+        let expired: Vec<GlobalTreeKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                now.saturating_duration_since(entry.cached_at) >= GLOBAL_TREE_CACHE_TTL
+            })
+            .map(|(entry_key, _)| entry_key.clone())
+            .collect();
+        for expired_key in expired {
+            if self.entries.remove(&expired_key).is_some() {
+                self.bump_version(expired_key);
+            }
+        }
         while self.entries.len() >= MAX_CACHED_GLOBAL_TREES {
             let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (cached_at, _))| *cached_at)
+                .min_by_key(|(_, entry)| entry.cached_at)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            self.entries.remove(&oldest_key);
+            if self.entries.remove(&oldest_key).is_some() {
+                self.bump_version(oldest_key);
+            }
         }
-        self.entries.insert(key, (now, tree));
+        self.entries.insert(key.clone(), new_entry);
+        self.bump_version(key);
     }
 
     fn invalidate(&mut self, tenant: &str, logical_index: &str) {
         let key = (tenant, logical_index);
         let key_ref: &dyn GlobalTreeKeyRef = &key;
         self.entries.remove(key_ref);
+        self.bump_version(GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()));
     }
 
     fn invalidate_tenant(&mut self, tenant: &str) {
         self.entries.retain(|key, _| key.0 != tenant);
+        let floor = self.next_version;
+        self.next_version = self.next_version.saturating_add(1);
+        let matching: Vec<GlobalTreeKey> = self
+            .versions
+            .iter()
+            .filter(|(key, _)| key.0 == tenant)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in matching {
+            self.versions.pop(&key);
+        }
+        self.version_floor = self.version_floor.max(floor);
+        for (key, (_, pinned_ver)) in &mut self.pinned_versions {
+            if key.0 == tenant {
+                *pinned_ver = self.version_floor;
+            }
+        }
+    }
+}
+
+struct WarmFlightFence<'a> {
+    tracker: &'a std::sync::Mutex<WarmHintTracker>,
+    key: &'a IndexCacheKey,
+    epoch: u64,
+    cancelled: &'a AtomicBool,
+}
+
+struct GlobalTreeRefreshFence<'a> {
+    cache: &'a RwLock<GlobalTreeCache>,
+    cache_epoch: &'a AtomicU64,
+    fg_inflight:
+        &'a std::sync::Mutex<HashMap<GlobalTreeKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    expected_epochs: (u64, u64, u64),
+    load_id: u64,
+    start_retire_seq: u64,
+    require_fresh_existing: bool,
+    warm_flight: Option<WarmFlightFence<'a>>,
+}
+
+async fn refresh_global_tree_entry(
+    engine: &Engine,
+    fence: GlobalTreeRefreshFence<'_>,
+    tenant: &str,
+    logical_index: &str,
+    should_commit: impl Fn() -> bool,
+) -> bool {
+    let (expected_epoch, expected_eviction_epoch, expected_version) = fence.expected_epochs;
+    let key_ref = (tenant, logical_index);
+    {
+        // Always follow global lock order: warm_hint_tracker -> global_tree_cache -> global_tree_inflight.
+        let _warm_guard = match &fence.warm_flight {
+            Some(wf) => {
+                if wf.cancelled.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let guard = wf.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.is_flight_current(wf.key, wf.epoch) {
+                    return false;
+                }
+                Some(guard)
+            }
+            None => None,
+        };
+        let now = tokio::time::Instant::now();
+        let guard = fence.cache.read().expect("global tree cache lock");
+        let fg_active = fence
+            .fg_inflight
+            .lock()
+            .expect("global tree inflight lock")
+            .get(&key_ref as &dyn GlobalTreeKeyRef)
+            .is_some_and(|w| w.strong_count() > 0);
+        let entry_ok = !fence.require_fresh_existing
+            || guard.get(&key_ref, now, expected_eviction_epoch).is_some();
+        if fence.cache_epoch.load(Ordering::Acquire) != expected_epoch
+            || engine.current_tenant_eviction_epoch(tenant) != expected_eviction_epoch
+            || guard.slot_version(&key_ref as &dyn GlobalTreeKeyRef) != expected_version
+            || fg_active
+            || !entry_ok
+            || !should_commit()
+        {
+            return false;
+        }
+    }
+    let Ok(loaded) =
+        crate::checkpoint::load_global_read_tree(engine.blobs(), tenant, logical_index).await
+    else {
+        return false;
+    };
+    let loaded = loaded.map(Arc::new);
+    // Keep global lock order: acquire warm_hint_tracker before global_tree_cache write lock.
+    let _warm_guard = match &fence.warm_flight {
+        Some(wf) => {
+            if wf.cancelled.load(Ordering::Relaxed) {
+                return false;
+            }
+            let guard = wf.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.is_flight_current(wf.key, wf.epoch) {
+                return false;
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+    let now = tokio::time::Instant::now();
+    let mut guard = fence.cache.write().expect("global tree cache lock");
+    let fg_active = fence
+        .fg_inflight
+        .lock()
+        .expect("global tree inflight lock")
+        .get(&key_ref as &dyn GlobalTreeKeyRef)
+        .is_some_and(|w| w.strong_count() > 0);
+    let entry_ok = !fence.require_fresh_existing
+        || guard.get(&key_ref, now, expected_eviction_epoch).is_some();
+    let retired_tree = loaded.as_ref().is_some_and(|tree| {
+        guard.is_shard_set_retired_for_load(
+            fence.load_id,
+            tenant,
+            logical_index,
+            &tree.manifest.shard_ids,
+            fence.start_retire_seq,
+        )
+    });
+    if !retired_tree
+        && fence.cache_epoch.load(Ordering::Acquire) == expected_epoch
+        && engine.current_tenant_eviction_epoch(tenant) == expected_eviction_epoch
+        && guard.slot_version(&key_ref as &dyn GlobalTreeKeyRef) == expected_version
+        && !fg_active
+        && entry_ok
+        && should_commit()
+    {
+        guard.insert(
+            GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()),
+            loaded,
+            now,
+            expected_eviction_epoch,
+        );
+        true
+    } else {
+        false
     }
 }
 
@@ -353,19 +1217,26 @@ pub struct Api {
     pub(super) admission: Option<Arc<crate::admission::LocalAdmission>>,
     pub(super) engine: Arc<Engine>,
     pub(super) catalog: Arc<dyn Catalog>,
+    // Lock ordering: always acquire `warm_hint_tracker` before `index_cache`, and `index_cache`
+    // before `{ index_cache_inflight, global_tree_cache -> global_tree_inflight, Engine }`.
     index_cache: Arc<RwLock<IndexRecordCache>>,
     index_cache_epoch: Arc<AtomicU64>,
+    // Lock ordering: always acquire `index_cache` before `index_cache_inflight`.
     index_cache_inflight:
-        std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+        Arc<std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     index_cache_bg_inflight: Arc<std::sync::Mutex<HashSet<IndexCacheKey>>>,
     index_cache_bg_sem: Arc<Semaphore>,
     pub(super) strong_index_verify_coalescer:
         crate::engine::LinearizableKeyCoalescer<(String, String, String), IndexRecord>,
     global_tree_cache: Arc<RwLock<GlobalTreeCache>>,
     global_tree_epoch: Arc<AtomicU64>,
+    // Lock ordering: always acquire `global_tree_cache` before `global_tree_inflight`.
     global_tree_inflight: GlobalTreeInflightMap,
     global_tree_bg_inflight: Arc<std::sync::Mutex<HashSet<GlobalTreeKey>>>,
     global_tree_bg_sem: Arc<Semaphore>,
+    warm_hint_tracker: WarmHintLifecycle,
+    warm_hint_sem: Arc<Semaphore>,
+    warm_hint_cooldown: Duration,
     pub(super) config: ApiConfig,
     operations: Semaphore,
     writes: write_admission::WriteAdmission,
@@ -566,6 +1437,8 @@ impl From<Error> for Failure {
                 code: "RequestTimeoutException",
                 message: "Request outcome unknown; reconcile current state before retrying",
             },
+            // S3 Vectors intentionally surfaces internal capacity exhaustion as 503
+            // ServiceUnavailableException; native endpoints use `Error::Capacity` directly (429).
             Error::LeaseExpired
             | Error::Dependency(_)
             | Error::ObjectStorage { .. }
@@ -625,6 +1498,218 @@ impl From<CatalogError> for Failure {
         }
     }
 }
+fn local_admission_capacity_message(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut current = Some(err);
+    while let Some(source) = current {
+        if let Some(s3v_objstore::Error::Capacity(msg)) =
+            source.downcast_ref::<s3v_objstore::Error>()
+        {
+            return Some(msg.clone());
+        }
+        if let Some(
+            s3v_commit::CommitError::Capacity(msg)
+            | s3v_commit::CommitError::Object(s3v_objstore::Error::Capacity(msg)),
+        ) = source.downcast_ref::<s3v_commit::CommitError>()
+        {
+            return Some(msg.clone());
+        }
+        if let Some(Error::Capacity(msg)) = source.downcast_ref::<Error>() {
+            return Some(msg.clone());
+        }
+        current = source.source();
+    }
+    None
+}
+
+/// Converts [`CatalogError`] to internal [`Error`], preserving nested local admission
+/// capacity signals as [`Error::Capacity`] (HTTP 429 on native routes; mapped via [`Failure`]
+/// to 503 on S3 Vectors routes) while durable catalog quotas map to [`Error::QuotaExceeded`].
+pub(super) fn catalog_error_to_engine_error(error: CatalogError) -> Error {
+    match error {
+        CatalogError::Invalid(message) => Error::Invalid(message),
+        CatalogError::StalePage | CatalogError::Unsupported => {
+            Error::Invalid("unsupported catalog operation".into())
+        }
+        CatalogError::NotFound => Error::NotFound,
+        CatalogError::Conflict => Error::AlreadyExists,
+        CatalogError::PolicyDenied => Error::PolicyDenied,
+        CatalogError::QuotaExceeded(kind) => Error::QuotaExceeded(kind),
+        CatalogError::Capacity => Error::QuotaExceeded("catalog capacity exceeded"),
+        CatalogError::UnknownOutcome => Error::UnknownOutcome,
+        CatalogError::Dependency(cause) => {
+            if let Some(msg) = local_admission_capacity_message(cause.as_ref()) {
+                Error::Capacity(msg)
+            } else {
+                Error::Dependency(cause.to_string())
+            }
+        }
+        CatalogError::Corrupt => Error::Corrupt("catalog state corrupt".into()),
+    }
+}
+
+#[cfg(test)]
+fn retire_global_tree_entry(
+    global_tree_cache: &RwLock<GlobalTreeCache>,
+    global_tree_inflight: &GlobalTreeInflightMap,
+    tenant: &str,
+    logical_index: &str,
+) {
+    let mut trees = global_tree_cache.write().expect("global tree cache lock");
+    let retired = trees.retire_batch_preserving(&[(tenant, logical_index)], None, &[]);
+    let _ = retired;
+    global_tree_inflight
+        .lock()
+        .expect("global tree inflight lock")
+        .remove(&(tenant, logical_index) as &dyn GlobalTreeKeyRef);
+}
+
+fn retire_physical_index_caches_with(
+    engine: &Engine,
+    global_tree_cache: &RwLock<GlobalTreeCache>,
+    global_tree_inflight: &GlobalTreeInflightMap,
+    tenant: &str,
+    stale: &IndexRecord,
+    preserved: &[&IndexRecord],
+) {
+    let total_preserved_shards: usize = preserved
+        .iter()
+        .map(|cur| 1 + cur.effective_shards().len())
+        .sum();
+    let mut preserved_shard_set: HashSet<&IndexId> = HashSet::with_capacity(total_preserved_shards);
+    let mut preserved_shards: Vec<&IndexId> = Vec::with_capacity(total_preserved_shards);
+    let mut preserved_tree_set: HashSet<(&str, &str)> =
+        HashSet::with_capacity(total_preserved_shards);
+    let mut preserved_tree_keys: Vec<(&str, &str)> = Vec::with_capacity(total_preserved_shards);
+
+    for cur in preserved {
+        if preserved_shard_set.insert(&cur.id) {
+            preserved_shards.push(&cur.id);
+        }
+        let cur_root_key = (cur.id.tenant.as_str(), cur.id.index.as_str());
+        if preserved_tree_set.insert(cur_root_key) {
+            preserved_tree_keys.push(cur_root_key);
+        }
+        for shard_id in cur.effective_shards() {
+            if preserved_shard_set.insert(shard_id) {
+                preserved_shards.push(shard_id);
+            }
+            let shard_key = (shard_id.tenant.as_str(), shard_id.index.as_str());
+            if preserved_tree_set.insert(shard_key) {
+                preserved_tree_keys.push(shard_key);
+            }
+        }
+    }
+
+    let root_shared = preserved_shard_set.contains(&stale.id);
+    let same_shard_layout = preserved
+        .iter()
+        .any(|cur| cur.effective_shards() == stale.effective_shards());
+    let stale_shards = stale.effective_shards();
+    let mut retired_shard_set: HashSet<&IndexId> = HashSet::with_capacity(stale_shards.len());
+    let mut retired_shards: Vec<&IndexId> = Vec::with_capacity(stale_shards.len());
+    let mut retired_tree_set: HashSet<(&str, &str)> =
+        HashSet::with_capacity(stale_shards.len() + 1);
+    let mut retired_tree_keys: Vec<(&str, &str)> = Vec::with_capacity(stale_shards.len() + 1);
+
+    if !root_shared {
+        let root_tree = (tenant, stale.id.index.as_str());
+        if retired_tree_set.insert(root_tree) {
+            retired_tree_keys.push(root_tree);
+        }
+    }
+    for shard_id in stale_shards {
+        if !preserved_shard_set.contains(shard_id) && retired_shard_set.insert(shard_id) {
+            retired_shards.push(shard_id);
+            let shard_tree = (shard_id.tenant.as_str(), shard_id.index.as_str());
+            if retired_tree_set.insert(shard_tree) {
+                retired_tree_keys.push(shard_tree);
+            }
+        }
+    }
+    let exclusive_root = (root_shared && !same_shard_layout).then_some((
+        tenant,
+        stale.id.index.as_str(),
+        stale_shards,
+    ));
+
+    if !retired_tree_keys.is_empty() || exclusive_root.is_some() {
+        let mut trees = global_tree_cache.write().expect("global tree cache lock");
+        let root_retired =
+            trees.retire_batch_preserving(&retired_tree_keys, exclusive_root, &preserved_tree_keys);
+        if !retired_tree_keys.is_empty() || root_retired {
+            let mut inflight = global_tree_inflight
+                .lock()
+                .expect("global tree inflight lock");
+            for &(t, idx) in &retired_tree_keys {
+                inflight.remove(&(t, idx) as &dyn GlobalTreeKeyRef);
+            }
+            if root_retired {
+                inflight.remove(&(tenant, stale.id.index.as_str()) as &dyn GlobalTreeKeyRef);
+            }
+        }
+    }
+    if !retired_shards.is_empty() {
+        engine.evict_retired_physical_index_caches_preserving(&retired_shards, &preserved_shards);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retire_physical_index_caches_for_key(
+    engine: &Engine,
+    warm_hint_tracker: &std::sync::Mutex<WarmHintTracker>,
+    index_cache: &RwLock<IndexRecordCache>,
+    global_tree_cache: &RwLock<GlobalTreeCache>,
+    global_tree_inflight: &GlobalTreeInflightMap,
+    key: (&str, &str, &str),
+    stale: &IndexRecord,
+    known_preserved: &[&IndexRecord],
+    invalidate_stale_warm: bool,
+) {
+    // Keep global lock order: warm_hint_tracker -> index_cache -> global_tree_cache / Engine.
+    let mut warm_state = warm_hint_tracker.lock().unwrap_or_else(|e| e.into_inner());
+    if invalidate_stale_warm {
+        warm_state.invalidate_key_for_record(key.0, key.1, key.2, stale);
+    }
+    let index_guard = index_cache.read().expect("index cache lock");
+    let key_ref: &dyn IndexKeyRef = &key;
+    let mut live_records: Vec<Arc<IndexRecord>> = Vec::with_capacity(3);
+    let mut push_live = |candidate: &Arc<IndexRecord>| {
+        if !same_physical_record(candidate, stale)
+            && !known_preserved
+                .iter()
+                .any(|existing| same_physical_record(existing, candidate))
+            && !live_records
+                .iter()
+                .any(|existing| same_physical_record(existing, candidate))
+        {
+            live_records.push(Arc::clone(candidate));
+        }
+    };
+    if let Some((_, current)) = index_guard.records.get(key_ref) {
+        push_live(current);
+    }
+    if let Some(flight) = warm_state.in_flight.get(key_ref) {
+        push_live(&flight.record);
+    }
+    if let Some(recent) = warm_state.recent.peek(key_ref) {
+        push_live(&recent.record);
+    }
+    let mut preserved: Vec<&IndexRecord> =
+        Vec::with_capacity(known_preserved.len() + live_records.len());
+    preserved.extend_from_slice(known_preserved);
+    for rec in &live_records {
+        preserved.push(rec.as_ref());
+    }
+    retire_physical_index_caches_with(
+        engine,
+        global_tree_cache,
+        global_tree_inflight,
+        key.0,
+        stale,
+        &preserved,
+    );
+}
+
 impl Api {
     pub fn with_admission(mut self, admission: Arc<crate::admission::LocalAdmission>) -> Self {
         self.metrics().set_admission_enforced(true);
@@ -791,25 +1876,51 @@ impl Api {
 
     /// Evicts tenant-resident index, snapshot, checkpoint, and lexical caches.
     pub fn evict_tenant_cache(&self, tenant: &str) -> usize {
-        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        self.index_cache
-            .write()
-            .expect("index cache lock")
-            .invalidate_tenant(tenant);
-        self.index_cache_inflight
+        self.evict_tenant_cache_inner(tenant, || {})
+    }
+
+    #[cfg(test)]
+    fn evict_tenant_cache_with_hook(
+        &self,
+        tenant: &str,
+        after_index_invalidate: impl FnOnce(),
+    ) -> usize {
+        self.evict_tenant_cache_inner(tenant, after_index_invalidate)
+    }
+
+    fn evict_tenant_cache_inner(
+        &self,
+        tenant: &str,
+        after_index_invalidate: impl FnOnce(),
+    ) -> usize {
+        {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            guard.invalidate_tenant(tenant);
+            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            self.index_cache_inflight
+                .lock()
+                .expect("index cache inflight lock")
+                .retain(|k, _| k.0 != tenant);
+        }
+        after_index_invalidate();
+        let removed = self.engine.evict_tenant_cache(tenant);
+        self.warm_hint_tracker
             .lock()
-            .expect("index cache inflight lock")
-            .retain(|k, _| k.0 != tenant);
-        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
-        self.global_tree_cache
-            .write()
-            .expect("global tree cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .invalidate_tenant(tenant);
-        self.global_tree_inflight
-            .lock()
-            .expect("global tree inflight lock")
-            .retain(|k, _| k.0 != tenant);
-        self.engine.evict_tenant_cache(tenant)
+        {
+            let mut trees = self
+                .global_tree_cache
+                .write()
+                .expect("global tree cache lock");
+            trees.invalidate_tenant(tenant);
+            self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+            self.global_tree_inflight
+                .lock()
+                .expect("global tree inflight lock")
+                .retain(|k, _| k.0 != tenant);
+        }
+        removed
     }
     pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
         self.engine.metrics()
@@ -865,15 +1976,18 @@ impl Api {
             catalog,
             index_cache: Arc::default(),
             index_cache_epoch: Arc::new(AtomicU64::new(0)),
-            index_cache_inflight: std::sync::Mutex::default(),
+            index_cache_inflight: Arc::default(),
             index_cache_bg_inflight: Arc::default(),
             index_cache_bg_sem: Arc::new(Semaphore::new(BG_REFRESH_CONCURRENCY)),
             strong_index_verify_coalescer: crate::engine::LinearizableKeyCoalescer::default(),
             global_tree_cache: Arc::default(),
             global_tree_epoch: Arc::new(AtomicU64::new(0)),
-            global_tree_inflight: std::sync::Mutex::default(),
+            global_tree_inflight: Arc::default(),
             global_tree_bg_inflight: Arc::default(),
             global_tree_bg_sem: Arc::new(Semaphore::new(BG_REFRESH_CONCURRENCY)),
+            warm_hint_tracker: WarmHintLifecycle::default(),
+            warm_hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_HINTS)),
+            warm_hint_cooldown: WARM_HINT_COOLDOWN,
             config,
             operations: Semaphore::new(http::DEFAULT_REQUESTS),
             writes: write_admission::WriteAdmission::default(),
@@ -1213,7 +2327,15 @@ impl Api {
             retry_after_ms: None,
         }
     }
-    fn maybe_spawn_index_refresh(&self, tenant: &str, bucket: &str, name: &str) {
+    fn maybe_spawn_index_refresh(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        expected: &IndexRecord,
+        epoch: u64,
+        start_version: u64,
+    ) {
         let Ok(permit) = self.index_cache_bg_sem.clone().try_acquire_owned() else {
             return;
         };
@@ -1230,87 +2352,164 @@ impl Api {
             inflight.insert(key.clone());
             key
         };
-        let epoch = self.index_cache_epoch.load(Ordering::Acquire);
+        let expected_id = expected.id.clone();
+        let expected_shards = expected.shard_ids.clone();
         let catalog = self.catalog.clone();
         let engine = self.engine.clone();
         let cache = self.index_cache.clone();
         let cache_epoch = self.index_cache_epoch.clone();
+        let fg_inflight = Arc::clone(&self.index_cache_inflight);
         let bg_inflight = self.index_cache_bg_inflight.clone();
         let global_tree_cache = self.global_tree_cache.clone();
-        let global_tree_epoch = self.global_tree_epoch.clone();
+        let global_tree_inflight = self.global_tree_inflight.clone();
+        let warm_hint_tracker = Arc::clone(&self.warm_hint_tracker.0);
         tokio::spawn(async move {
             let _guard = BgInflightGuard {
                 inflight: bg_inflight,
                 key: Some(key.clone()),
                 _permit: permit,
             };
-            if cache_epoch.load(Ordering::Acquire) != epoch {
+            let version_current = cache_epoch.load(Ordering::Acquire) == epoch
+                && cache
+                    .read()
+                    .expect("index cache lock")
+                    .slot_version(&key as &dyn IndexKeyRef)
+                    == start_version;
+            if !version_current {
                 return;
             }
+            let fetch_started = tokio::time::Instant::now();
             match catalog.get_index(&key.0, &key.1, &key.2).await {
                 Ok(fresh) => {
                     let fresh = Arc::new(fresh);
-                    let stale_to_evict = {
+                    let (stale_to_evict, pending_insert_epoch) = {
                         let mut guard = cache.write().expect("index cache lock");
-                        if cache_epoch.load(Ordering::Acquire) != epoch {
+                        let now = tokio::time::Instant::now();
+                        if cache_epoch.load(Ordering::Acquire) != epoch
+                            || guard.slot_version(&key as &dyn IndexKeyRef) != start_version
+                        {
                             return;
                         }
-                        let stale = guard
-                            .records
-                            .get(&key)
-                            .filter(|(_, existing)| {
-                                existing.id != fresh.id || existing.shard_ids != fresh.shard_ids
-                            })
-                            .map(|(_, existing)| existing.clone());
-                        if stale.is_some() {
-                            let prev = cache_epoch.fetch_add(1, Ordering::AcqRel);
-                            if prev == epoch {
-                                guard.insert(key, fresh, tokio::time::Instant::now());
-                            } else {
-                                guard.invalidate(&key.0, &key.1, &key.2);
-                            }
-                        } else {
-                            guard.insert(key, fresh, tokio::time::Instant::now());
+                        let Some((cached_at, current)) = guard.records.get(&key) else {
+                            return;
+                        };
+                        let cached_at = *cached_at;
+                        let current = current.clone();
+                        if current.id != expected_id || current.shard_ids != expected_shards {
+                            return;
                         }
-                        stale
+                        let mut inflight = fg_inflight.lock().expect("index cache inflight lock");
+                        if inflight
+                            .get(&key as &dyn IndexKeyRef)
+                            .is_some_and(|w| w.strong_count() > 0)
+                        {
+                            return;
+                        }
+                        let fresh_within_ttl = now.saturating_duration_since(cached_at)
+                            < INDEX_RECORD_CACHE_TTL
+                            && now.saturating_duration_since(fetch_started)
+                                < INDEX_RECORD_CACHE_TTL;
+                        if current.id != fresh.id || current.shard_ids != fresh.shard_ids {
+                            let stale = current;
+                            let prev = cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            if prev != epoch {
+                                return;
+                            }
+                            guard.invalidate(&key.0, &key.1, &key.2);
+                            inflight.remove(&key);
+                            let expected_version = guard.slot_version(&key as &dyn IndexKeyRef);
+                            (
+                                Some(stale),
+                                fresh_within_ttl.then_some((
+                                    epoch.wrapping_add(1),
+                                    expected_version,
+                                    cached_at,
+                                )),
+                            )
+                        } else {
+                            if !fresh_within_ttl {
+                                return;
+                            }
+                            guard.insert(key.clone(), fresh.clone(), fetch_started);
+                            (None, None)
+                        }
                     };
                     if let Some(stale) = stale_to_evict {
-                        global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+                        retire_physical_index_caches_for_key(
+                            &engine,
+                            &warm_hint_tracker,
+                            &cache,
+                            &global_tree_cache,
+                            &global_tree_inflight,
+                            (&stale.id.tenant, &stale.bucket, &stale.name),
+                            &stale,
+                            &[fresh.as_ref()],
+                            true,
+                        );
+                        if let Some((expected_epoch, expected_version, original_cached_at)) =
+                            pending_insert_epoch
                         {
-                            let mut trees =
-                                global_tree_cache.write().expect("global tree cache lock");
-                            trees.invalidate(&stale.id.tenant, &stale.id.index);
-                            for shard_id in stale.effective_shards() {
-                                trees.invalidate(&shard_id.tenant, &shard_id.index);
+                            let mut guard = cache.write().expect("index cache lock");
+                            let now = tokio::time::Instant::now();
+                            let fg_active = fg_inflight
+                                .lock()
+                                .expect("index cache inflight lock")
+                                .get(&key as &dyn IndexKeyRef)
+                                .is_some_and(|w| w.strong_count() > 0);
+                            if !fg_active
+                                && now.saturating_duration_since(original_cached_at)
+                                    < INDEX_RECORD_CACHE_TTL
+                                && now.saturating_duration_since(fetch_started)
+                                    < INDEX_RECORD_CACHE_TTL
+                                && cache_epoch.load(Ordering::Acquire) == expected_epoch
+                                && guard.slot_version(&key as &dyn IndexKeyRef) == expected_version
+                                && !guard.records.contains_key(&key)
+                            {
+                                guard.insert(key, fresh, fetch_started);
                             }
-                        }
-                        for shard_id in stale.effective_shards() {
-                            engine.evict_index_cache(shard_id);
                         }
                     }
                 }
                 Err(CatalogError::NotFound | CatalogError::Conflict) => {
                     let stale_to_evict = {
                         let mut guard = cache.write().expect("index cache lock");
-                        if cache_epoch.load(Ordering::Acquire) != epoch {
+                        if cache_epoch.load(Ordering::Acquire) != epoch
+                            || guard.slot_version(&key as &dyn IndexKeyRef) != start_version
+                        {
                             return;
                         }
-                        cache_epoch.fetch_add(1, Ordering::AcqRel);
+                        let Some((_, current)) = guard.records.get(&key) else {
+                            return;
+                        };
+                        if current.id != expected_id || current.shard_ids != expected_shards {
+                            return;
+                        }
+                        let mut inflight = fg_inflight.lock().expect("index cache inflight lock");
+                        if inflight
+                            .get(&key as &dyn IndexKeyRef)
+                            .is_some_and(|w| w.strong_count() > 0)
+                        {
+                            return;
+                        }
+                        let prev = cache_epoch.fetch_add(1, Ordering::AcqRel);
+                        if prev != epoch {
+                            return;
+                        }
+                        inflight.remove(&key);
                         guard.invalidate(&key.0, &key.1, &key.2)
                     };
                     if let Some(stale) = stale_to_evict {
-                        global_tree_epoch.fetch_add(1, Ordering::AcqRel);
-                        {
-                            let mut trees =
-                                global_tree_cache.write().expect("global tree cache lock");
-                            trees.invalidate(&stale.id.tenant, &stale.id.index);
-                            for shard_id in stale.effective_shards() {
-                                trees.invalidate(&shard_id.tenant, &shard_id.index);
-                            }
-                        }
-                        for shard_id in stale.effective_shards() {
-                            engine.evict_index_cache(shard_id);
-                        }
+                        retire_physical_index_caches_for_key(
+                            &engine,
+                            &warm_hint_tracker,
+                            &cache,
+                            &global_tree_cache,
+                            &global_tree_inflight,
+                            (&stale.id.tenant, &stale.bucket, &stale.name),
+                            &stale,
+                            &[],
+                            true,
+                        );
                     }
                 }
                 Err(_) => {}
@@ -1318,23 +2517,186 @@ impl Api {
         });
     }
 
-    pub(super) async fn lookup_read_index_with_hit(
+    fn retire_physical_index_caches(
+        &self,
+        key: (&str, &str, &str),
+        stale: &IndexRecord,
+        preserved: &[&IndexRecord],
+    ) {
+        retire_physical_index_caches_for_key(
+            &self.engine,
+            &self.warm_hint_tracker.0,
+            &self.index_cache,
+            &self.global_tree_cache,
+            &self.global_tree_inflight,
+            key,
+            stale,
+            preserved,
+            false,
+        );
+    }
+
+    fn evict_replaced_index_preserving(
+        &self,
+        stale: &IndexRecord,
+        preserved: &[&IndexRecord],
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) {
+        retire_physical_index_caches_for_key(
+            &self.engine,
+            &self.warm_hint_tracker.0,
+            &self.index_cache,
+            &self.global_tree_cache,
+            &self.global_tree_inflight,
+            (tenant, bucket, name),
+            stale,
+            preserved,
+            true,
+        );
+    }
+
+    fn evict_replaced_index(&self, stale: &IndexRecord, tenant: &str, bucket: &str, name: &str) {
+        self.evict_replaced_index_preserving(stale, &[], tenant, bucket, name);
+    }
+
+    fn retire_matching_warm_state(
+        &self,
+        key_owned: &IndexCacheKey,
+        before_warm: &WarmHintSnapshot,
+        replacement: Option<&IndexRecord>,
+        already_retired: Option<&IndexRecord>,
+    ) {
+        let should_retire = |rec: &IndexRecord| {
+            replacement.is_none_or(|new_rec| !same_physical_record(rec, new_rec))
+                && already_retired.is_none_or(|done| !same_physical_record(rec, done))
+        };
+        let push_unique = |retired: &mut Vec<Arc<IndexRecord>>, rec: Arc<IndexRecord>| {
+            if !retired
+                .iter()
+                .any(|existing| same_physical_record(existing, &rec))
+            {
+                retired.push(rec);
+            }
+        };
+        let mut retired = Vec::new();
+        {
+            let mut state = self
+                .warm_hint_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let key_ref: &dyn IndexKeyRef = key_owned;
+            if let Some((exp_epoch, _, exp_rec)) = &before_warm.flight
+                && should_retire(exp_rec)
+            {
+                if state.in_flight.get(key_ref).is_some_and(|f| {
+                    f.epoch == *exp_epoch && same_physical_record(&f.record, exp_rec)
+                }) && let Some(flight) = state.in_flight.remove(key_ref)
+                {
+                    if let Some(abort) = flight.abort {
+                        abort.abort();
+                    }
+                    push_unique(&mut retired, flight.record);
+                } else if state.recent.peek(key_ref).is_some_and(|e| {
+                    e.flight_epoch == *exp_epoch && same_physical_record(&e.record, exp_rec)
+                }) && let Some(entry) = state.recent.pop(key_ref)
+                {
+                    push_unique(&mut retired, entry.record);
+                } else {
+                    push_unique(&mut retired, Arc::clone(exp_rec));
+                }
+            }
+            if let Some((exp_cached_at, exp_flight_epoch, exp_ev_ep, _, exp_rec)) =
+                &before_warm.recent
+                && should_retire(exp_rec)
+            {
+                if state.recent.peek(key_ref).is_some_and(|e| {
+                    e.cached_at == *exp_cached_at
+                        && e.flight_epoch == *exp_flight_epoch
+                        && e.eviction_epoch == *exp_ev_ep
+                        && same_physical_record(&e.record, exp_rec)
+                }) && let Some(entry) = state.recent.pop(key_ref)
+                {
+                    push_unique(&mut retired, entry.record);
+                } else {
+                    push_unique(&mut retired, Arc::clone(exp_rec));
+                }
+            }
+            for rec in &retired {
+                if replacement.is_none_or(|new_rec| !same_physical_record(rec, new_rec)) {
+                    state.invalidate_key_for_record(&key_owned.0, &key_owned.1, &key_owned.2, rec);
+                }
+            }
+        }
+        let preserved: [&IndexRecord; 1] = match replacement {
+            Some(new_rec) => [new_rec],
+            None => {
+                for rec in retired {
+                    self.retire_physical_index_caches(
+                        (&key_owned.0, &key_owned.1, &key_owned.2),
+                        &rec,
+                        &[],
+                    );
+                }
+                return;
+            }
+        };
+        for rec in retired {
+            self.retire_physical_index_caches(
+                (&key_owned.0, &key_owned.1, &key_owned.2),
+                &rec,
+                &preserved,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    async fn lookup_read_index_with_epoch(
         &self,
         tenant: &str,
         bucket: &str,
         name: &str,
-    ) -> ApiResult<(Arc<IndexRecord>, bool)> {
+    ) -> ApiResult<(Arc<IndexRecord>, bool, (u64, u64, u64))> {
+        self.lookup_read_index_with_epoch_catalog(tenant, bucket, name)
+            .await
+            .map_err(Failure::from)
+    }
+
+    pub(super) async fn lookup_read_index_with_epoch_catalog(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> crate::catalog::CatalogResult<(Arc<IndexRecord>, bool, (u64, u64, u64))> {
         let now = tokio::time::Instant::now();
         let key_ref = (tenant, bucket, name);
-        let hit = {
+        let hit_eviction_epoch = self.engine.current_tenant_eviction_epoch(tenant);
+        let (hit, start_epoch, start_version, start_auth_version) = {
             let guard = self.index_cache.read().expect("index cache lock");
-            guard.get(&key_ref, now)
+            (
+                guard.get(&key_ref, now),
+                self.index_cache_epoch.load(Ordering::Acquire),
+                guard.slot_version(&key_ref as &dyn IndexKeyRef),
+                guard.authoritative_version(&key_ref as &dyn IndexKeyRef),
+            )
         };
         if let Some((record, should_soft_refresh)) = hit {
             if should_soft_refresh {
-                self.maybe_spawn_index_refresh(tenant, bucket, name);
+                self.maybe_spawn_index_refresh(
+                    tenant,
+                    bucket,
+                    name,
+                    &record,
+                    start_epoch,
+                    start_version,
+                );
             }
-            return Ok((record, true));
+            return Ok((
+                record,
+                true,
+                (start_epoch, hit_eviction_epoch, start_auth_version),
+            ));
         }
         let flight = acquire_flight_gate(
             &self.index_cache_inflight,
@@ -1343,29 +2705,292 @@ impl Api {
         );
         let _flight_guard = flight.lock().await;
         let now = tokio::time::Instant::now();
-        let recheck = {
-            let guard = self.index_cache.read().expect("index cache lock");
-            guard.get(&key_ref, now)
+        let recheck_eviction_epoch = self.engine.current_tenant_eviction_epoch(tenant);
+        let key_owned = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        let (recheck, expected_before, before_version, before_auth_version, epoch) = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let cur_epoch = self.index_cache_epoch.load(Ordering::Acquire);
+            let before_version = guard.slot_version(&key_ref as &dyn IndexKeyRef);
+            let hit = guard.get(&key_ref, now);
+            if hit.is_some() {
+                let before_auth_version = guard.authoritative_version(&key_ref as &dyn IndexKeyRef);
+                (hit, None, before_version, before_auth_version, cur_epoch)
+            } else {
+                let before_auth_version = guard.pin_authoritative_version(&key_owned);
+                let before = guard
+                    .records
+                    .get(&key_ref as &dyn IndexKeyRef)
+                    .map(|(_, existing)| Arc::clone(existing));
+                (None, before, before_version, before_auth_version, cur_epoch)
+            }
         };
         if let Some((record, should_soft_refresh)) = recheck {
             if should_soft_refresh {
-                self.maybe_spawn_index_refresh(tenant, bucket, name);
-            }
-            return Ok((record, true));
-        }
-        let epoch = self.index_cache_epoch.load(Ordering::Acquire);
-        let record = Arc::new(self.catalog.get_index(tenant, bucket, name).await?);
-        {
-            let mut guard = self.index_cache.write().expect("index cache lock");
-            if self.index_cache_epoch.load(Ordering::Acquire) == epoch {
-                guard.insert(
-                    IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
-                    record.clone(),
-                    tokio::time::Instant::now(),
+                self.maybe_spawn_index_refresh(
+                    tenant,
+                    bucket,
+                    name,
+                    &record,
+                    epoch,
+                    before_version,
                 );
             }
+            return Ok((
+                record,
+                true,
+                (epoch, recheck_eviction_epoch, before_auth_version),
+            ));
         }
-        Ok((record, false))
+        let _pin_guard = PinnedAuthVersionGuard {
+            cache: Arc::clone(&self.index_cache),
+            key: key_owned.clone(),
+        };
+        let miss_eviction_epoch = recheck_eviction_epoch;
+        let fetch_started = tokio::time::Instant::now();
+        let before_warm = {
+            let state = self
+                .warm_hint_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let flight = state
+                .in_flight
+                .get(&key_owned as &dyn IndexKeyRef)
+                .map(|flight| {
+                    (
+                        flight.epoch,
+                        flight.physical_index_id.clone(),
+                        Arc::clone(&flight.record),
+                    )
+                });
+            let recent = state
+                .recent
+                .peek(&key_owned as &dyn IndexKeyRef)
+                .map(|entry| {
+                    (
+                        entry.cached_at,
+                        entry.flight_epoch,
+                        entry.eviction_epoch,
+                        entry.physical_index_id.clone(),
+                        Arc::clone(&entry.record),
+                    )
+                });
+            WarmHintSnapshot { flight, recent }
+        };
+        let record = match self.catalog.get_index(tenant, bucket, name).await {
+            Ok(rec) => Arc::new(rec),
+            Err(err @ (CatalogError::NotFound | CatalogError::Conflict)) => {
+                let (stale_to_evict, retire_warm) = {
+                    let mut guard = self.index_cache.write().expect("index cache lock");
+                    let same_auth_version = guard
+                        .authoritative_version(&key_owned as &dyn IndexKeyRef)
+                        == before_auth_version;
+                    let current_record =
+                        guard.records.get(&key_owned).map(|(_, existing)| existing);
+                    match (same_auth_version, &expected_before, current_record) {
+                        (true, Some(exp), Some(existing))
+                            if same_physical_record(existing, exp) =>
+                        {
+                            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            (guard.invalidate(tenant, bucket, name), false)
+                        }
+                        (true, Some(exp), None) => {
+                            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            guard.bump_version(&key_owned);
+                            (Some(Arc::clone(exp)), true)
+                        }
+                        (true, None, None) => {
+                            guard.bump_version(&key_owned);
+                            (None, true)
+                        }
+                        _ => (None, false),
+                    }
+                };
+                if let Some(ref stale) = stale_to_evict {
+                    self.evict_replaced_index(stale, tenant, bucket, name);
+                }
+                if retire_warm {
+                    self.retire_matching_warm_state(
+                        &key_owned,
+                        &before_warm,
+                        None,
+                        stale_to_evict.as_deref(),
+                    );
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let (
+            stale_to_evict,
+            retire_warm,
+            pending_insert_auth_version,
+            mut inserted_epoch,
+            mut inserted_auth_version,
+        ) = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let now = tokio::time::Instant::now();
+            let same_auth_version =
+                guard.authoritative_version(&key_owned as &dyn IndexKeyRef) == before_auth_version;
+            if !same_auth_version {
+                (None, false, None, None, None)
+            } else {
+                let current_entry = guard
+                    .records
+                    .get(&key_owned)
+                    .map(|(_, existing)| existing.clone());
+                let within_ttl =
+                    now.saturating_duration_since(fetch_started) < INDEX_RECORD_CACHE_TTL;
+                match (&expected_before, current_entry) {
+                    (Some(exp), Some(existing)) if same_physical_record(&existing, exp) => {
+                        if !same_physical_record(&existing, &record) {
+                            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            guard.invalidate(tenant, bucket, name);
+                            let expected_auth =
+                                guard.authoritative_version(&key_owned as &dyn IndexKeyRef);
+                            (
+                                Some(existing),
+                                false,
+                                within_ttl.then_some(expected_auth),
+                                None,
+                                None,
+                            )
+                        } else if within_ttl {
+                            guard.insert(key_owned.clone(), record.clone(), fetch_started);
+                            (
+                                None,
+                                false,
+                                None,
+                                Some(self.index_cache_epoch.load(Ordering::Acquire)),
+                                Some(guard.authoritative_version(&key_owned as &dyn IndexKeyRef)),
+                            )
+                        } else {
+                            (None, false, None, None, None)
+                        }
+                    }
+                    (Some(exp), None) => {
+                        if !same_physical_record(exp, &record) {
+                            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            guard.bump_version(&key_owned);
+                            let expected_auth =
+                                guard.authoritative_version(&key_owned as &dyn IndexKeyRef);
+                            (
+                                Some(Arc::clone(exp)),
+                                before_warm.has_mismatched(&record),
+                                within_ttl.then_some(expected_auth),
+                                None,
+                                None,
+                            )
+                        } else if before_warm.has_mismatched(&record) {
+                            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            guard.bump_version(&key_owned);
+                            let expected_auth =
+                                guard.authoritative_version(&key_owned as &dyn IndexKeyRef);
+                            (None, true, within_ttl.then_some(expected_auth), None, None)
+                        } else if within_ttl {
+                            guard.insert(key_owned.clone(), record.clone(), fetch_started);
+                            (
+                                None,
+                                false,
+                                None,
+                                Some(self.index_cache_epoch.load(Ordering::Acquire)),
+                                Some(guard.authoritative_version(&key_owned as &dyn IndexKeyRef)),
+                            )
+                        } else {
+                            (None, false, None, None, None)
+                        }
+                    }
+                    (None, None) => {
+                        if before_warm.has_mismatched(&record) {
+                            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                            guard.bump_version(&key_owned);
+                            let expected_auth =
+                                guard.authoritative_version(&key_owned as &dyn IndexKeyRef);
+                            (None, true, within_ttl.then_some(expected_auth), None, None)
+                        } else if within_ttl {
+                            guard.insert(key_owned.clone(), record.clone(), fetch_started);
+                            (
+                                None,
+                                false,
+                                None,
+                                Some(self.index_cache_epoch.load(Ordering::Acquire)),
+                                Some(guard.authoritative_version(&key_owned as &dyn IndexKeyRef)),
+                            )
+                        } else {
+                            (None, false, None, None, None)
+                        }
+                    }
+                    _ => (None, false, None, None, None),
+                }
+            }
+        };
+        if let Some(ref stale) = stale_to_evict {
+            self.evict_replaced_index_preserving(stale, &[record.as_ref()], tenant, bucket, name);
+        }
+        if retire_warm {
+            self.retire_matching_warm_state(
+                &key_owned,
+                &before_warm,
+                Some(&record),
+                stale_to_evict.as_deref(),
+            );
+        }
+        if let Some(expected_auth) = pending_insert_auth_version {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let now = tokio::time::Instant::now();
+            if now.saturating_duration_since(fetch_started) < INDEX_RECORD_CACHE_TTL
+                && guard.authoritative_version(&key_owned as &dyn IndexKeyRef) == expected_auth
+                && !guard.records.contains_key(&key_owned)
+            {
+                guard.insert(key_owned.clone(), record.clone(), fetch_started);
+                inserted_epoch = Some(self.index_cache_epoch.load(Ordering::Acquire));
+                inserted_auth_version =
+                    Some(guard.authoritative_version(&key_owned as &dyn IndexKeyRef));
+            }
+        }
+        let effective_index_epoch = inserted_epoch.unwrap_or(epoch);
+        let effective_auth_version = inserted_auth_version.unwrap_or(before_auth_version);
+        Ok((
+            record,
+            false,
+            (
+                effective_index_epoch,
+                miss_eviction_epoch,
+                effective_auth_version,
+            ),
+        ))
+    }
+
+    pub(super) async fn lookup_read_index_with_hit_catalog(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> crate::catalog::CatalogResult<(Arc<IndexRecord>, bool)> {
+        self.lookup_read_index_with_epoch_catalog(tenant, bucket, name)
+            .await
+            .map(|(record, hit, _)| (record, hit))
+    }
+
+    pub(super) async fn lookup_read_index_with_hit(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> ApiResult<(Arc<IndexRecord>, bool)> {
+        self.lookup_read_index_with_hit_catalog(tenant, bucket, name)
+            .await
+            .map_err(Failure::from)
+    }
+
+    pub(super) async fn refresh_cached_read_index_catalog(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        stale: &IndexRecord,
+    ) -> crate::catalog::CatalogResult<(Arc<IndexRecord>, bool)> {
+        self.refresh_cached_read_index_inner(tenant, bucket, name, stale, async {})
+            .await
     }
 
     pub(super) async fn refresh_cached_read_index(
@@ -1375,54 +3000,203 @@ impl Api {
         name: &str,
         stale: &IndexRecord,
     ) -> ApiResult<(Arc<IndexRecord>, bool)> {
-        let epoch = self.index_cache_epoch.load(Ordering::Acquire);
+        self.refresh_cached_read_index_catalog(tenant, bucket, name, stale)
+            .await
+            .map_err(Failure::from)
+    }
+
+    #[cfg(test)]
+    async fn refresh_cached_read_index_with_hook(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        stale: &IndexRecord,
+        after_epoch_bump: impl FnOnce(),
+    ) -> ApiResult<(Arc<IndexRecord>, bool)> {
+        self.refresh_cached_read_index_inner(tenant, bucket, name, stale, async move {
+            after_epoch_bump();
+        })
+        .await
+        .map_err(Failure::from)
+    }
+
+    #[cfg(test)]
+    async fn refresh_cached_read_index_with_async_hook(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        stale: &IndexRecord,
+        after_epoch_bump: impl std::future::Future<Output = ()>,
+    ) -> ApiResult<(Arc<IndexRecord>, bool)> {
+        self.refresh_cached_read_index_inner(tenant, bucket, name, stale, after_epoch_bump)
+            .await
+            .map_err(Failure::from)
+    }
+
+    async fn refresh_cached_read_index_inner(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        stale: &IndexRecord,
+        after_epoch_bump: impl std::future::Future<Output = ()>,
+    ) -> crate::catalog::CatalogResult<(Arc<IndexRecord>, bool)> {
+        let key_owned = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        let (epoch, before_version, before_auth_version) = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            (
+                self.index_cache_epoch.load(Ordering::Acquire),
+                guard.slot_version(&key_owned as &dyn IndexKeyRef),
+                guard.pin_authoritative_version(&key_owned),
+            )
+        };
+        let _pin_guard = PinnedAuthVersionGuard {
+            cache: Arc::clone(&self.index_cache),
+            key: key_owned.clone(),
+        };
+        let fetch_started = tokio::time::Instant::now();
         let fresh = match self.catalog.get_index(tenant, bucket, name).await {
             Ok(fresh) => Arc::new(fresh),
             Err(error @ (CatalogError::NotFound | CatalogError::Conflict)) => {
-                self.invalidate_cached_index(tenant, bucket, name);
-                self.invalidate_cached_global_tree(tenant, &stale.id.index);
-                for shard_id in stale.effective_shards() {
-                    self.invalidate_cached_global_tree(tenant, &shard_id.index);
-                    self.engine.evict_index_cache(shard_id);
+                let should_evict = {
+                    let mut guard = self.index_cache.write().expect("index cache lock");
+                    let mut inflight = self
+                        .index_cache_inflight
+                        .lock()
+                        .expect("index cache inflight lock");
+                    let fg_active = inflight
+                        .get(&key_owned as &dyn IndexKeyRef)
+                        .is_some_and(|w| w.strong_count() > 0);
+                    let can_invalidate = !fg_active
+                        && guard.authoritative_version(&key_owned as &dyn IndexKeyRef)
+                            == before_auth_version
+                        && guard
+                            .records
+                            .get(&key_owned)
+                            .is_none_or(|(_, existing)| same_physical_record(existing, stale));
+                    if can_invalidate {
+                        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                        guard.invalidate(tenant, bucket, name);
+                        inflight.remove(&key_owned);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_evict {
+                    self.evict_replaced_index(stale, tenant, bucket, name);
                 }
-                return Err(error.into());
+                return Err(error);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
-        let changed = fresh.id != stale.id || fresh.shard_ids != stale.shard_ids;
+        let changed = !same_physical_record(&fresh, stale);
         if changed {
-            self.invalidate_cached_global_tree(tenant, &stale.id.index);
-            for shard_id in stale.effective_shards() {
-                self.invalidate_cached_global_tree(tenant, &shard_id.index);
-                self.engine.evict_index_cache(shard_id);
-            }
-            let key_ref = (tenant, bucket, name);
-            self.index_cache_inflight
-                .lock()
-                .expect("index cache inflight lock")
-                .remove(&key_ref as &dyn IndexKeyRef);
-            let prev_epoch = self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
-            let expected_epoch = epoch.wrapping_add(1);
-            let mut guard = self.index_cache.write().expect("index cache lock");
-            if prev_epoch == epoch
-                && self.index_cache_epoch.load(Ordering::Acquire) == expected_epoch
-            {
-                guard.insert(
-                    IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
-                    fresh.clone(),
-                    tokio::time::Instant::now(),
+            let (should_evict, pending_insert) = {
+                let mut guard = self.index_cache.write().expect("index cache lock");
+                let now = tokio::time::Instant::now();
+                let mut inflight = self
+                    .index_cache_inflight
+                    .lock()
+                    .expect("index cache inflight lock");
+                let fg_active = inflight
+                    .get(&key_owned as &dyn IndexKeyRef)
+                    .is_some_and(|w| w.strong_count() > 0);
+                let can_retire = !fg_active
+                    && guard.authoritative_version(&key_owned as &dyn IndexKeyRef)
+                        == before_auth_version
+                    && guard
+                        .records
+                        .get(&key_owned)
+                        .is_none_or(|(_, existing)| same_physical_record(existing, stale));
+                let original_cached_at = guard
+                    .records
+                    .get(&key_owned)
+                    .map(|(cached_at, _)| *cached_at);
+                let original_unexpired = original_cached_at
+                    .is_none_or(|ts| now.saturating_duration_since(ts) < INDEX_RECORD_CACHE_TTL);
+                let can_publish_fresh = self.index_cache_epoch.load(Ordering::Acquire) == epoch
+                    && guard.slot_version(&key_owned as &dyn IndexKeyRef) == before_version
+                    && original_unexpired
+                    && now.saturating_duration_since(fetch_started) < INDEX_RECORD_CACHE_TTL;
+                if can_retire {
+                    let next_epoch = self
+                        .index_cache_epoch
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    guard.invalidate(tenant, bucket, name);
+                    inflight.remove(&key_owned);
+                    let expected_version = guard.slot_version(&key_owned as &dyn IndexKeyRef);
+                    (
+                        true,
+                        can_publish_fresh.then_some((
+                            next_epoch,
+                            expected_version,
+                            original_cached_at,
+                        )),
+                    )
+                } else {
+                    (false, None)
+                }
+            };
+            if should_evict {
+                after_epoch_bump.await;
+                self.evict_replaced_index_preserving(
+                    stale,
+                    &[fresh.as_ref()],
+                    tenant,
+                    bucket,
+                    name,
                 );
-            } else {
-                guard.invalidate(tenant, bucket, name);
+                if let Some((expected_epoch, expected_version, original_cached_at)) = pending_insert
+                {
+                    let mut guard = self.index_cache.write().expect("index cache lock");
+                    let now = tokio::time::Instant::now();
+                    let fg_active = self
+                        .index_cache_inflight
+                        .lock()
+                        .expect("index cache inflight lock")
+                        .get(&key_owned as &dyn IndexKeyRef)
+                        .is_some_and(|w| w.strong_count() > 0);
+                    let original_still_unexpired = original_cached_at.is_none_or(|ts| {
+                        now.saturating_duration_since(ts) < INDEX_RECORD_CACHE_TTL
+                    });
+                    if !fg_active
+                        && original_still_unexpired
+                        && now.saturating_duration_since(fetch_started) < INDEX_RECORD_CACHE_TTL
+                        && self.index_cache_epoch.load(Ordering::Acquire) == expected_epoch
+                        && guard.slot_version(&key_owned as &dyn IndexKeyRef) == expected_version
+                        && !guard.records.contains_key(&key_owned)
+                    {
+                        guard.insert(key_owned, fresh.clone(), fetch_started);
+                    }
+                }
             }
         } else {
             let mut guard = self.index_cache.write().expect("index cache lock");
-            if self.index_cache_epoch.load(Ordering::Acquire) == epoch {
-                guard.insert(
-                    IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned()),
-                    fresh.clone(),
-                    tokio::time::Instant::now(),
-                );
+            let now = tokio::time::Instant::now();
+            let fg_active = self
+                .index_cache_inflight
+                .lock()
+                .expect("index cache inflight lock")
+                .get(&key_owned as &dyn IndexKeyRef)
+                .is_some_and(|w| w.strong_count() > 0);
+            if !fg_active
+                && self.index_cache_epoch.load(Ordering::Acquire) == epoch
+                && guard.slot_version(&key_owned as &dyn IndexKeyRef) == before_version
+                && now.saturating_duration_since(fetch_started) < INDEX_RECORD_CACHE_TTL
+                && guard
+                    .records
+                    .get(&key_owned)
+                    .is_some_and(|(cached_at, existing)| {
+                        existing.id == stale.id
+                            && existing.shard_ids == stale.shard_ids
+                            && now.saturating_duration_since(*cached_at) < INDEX_RECORD_CACHE_TTL
+                    })
+            {
+                guard.insert(key_owned, fresh.clone(), fetch_started);
             }
         }
         Ok((fresh, changed))
@@ -1434,66 +3208,242 @@ impl Api {
         bucket: &str,
         name: &str,
     ) -> ApiResult<Arc<IndexRecord>> {
-        self.lookup_read_index_with_hit(tenant, bucket, name)
+        self.lookup_read_index_with_hit_catalog(tenant, bucket, name)
             .await
             .map(|(record, _)| record)
+            .map_err(Failure::from)
     }
 
     pub(super) fn invalidate_cached_index(&self, tenant: &str, bucket: &str, name: &str) {
-        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        let removed = self
-            .index_cache
-            .write()
-            .expect("index cache lock")
-            .invalidate(tenant, bucket, name);
         let key = (tenant, bucket, name);
         let key_ref: &dyn IndexKeyRef = &key;
-        self.index_cache_inflight
+        let removed = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let removed = guard.invalidate(tenant, bucket, name);
+            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            self.index_cache_inflight
+                .lock()
+                .expect("index cache inflight lock")
+                .remove(key_ref);
+            removed
+        };
+        self.warm_hint_tracker
             .lock()
-            .expect("index cache inflight lock")
-            .remove(key_ref);
-        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_key(tenant, bucket, name);
         if let Some(record) = removed {
             self.invalidate_cached_global_tree(tenant, &record.id.index);
+        } else {
+            let _trees = self
+                .global_tree_cache
+                .write()
+                .expect("global tree cache lock");
+            self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    pub(super) fn invalidate_cached_bucket(&self, tenant: &str, bucket: &str) {
-        self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        let removed = self
-            .index_cache
-            .write()
-            .expect("index cache lock")
-            .invalidate_bucket(tenant, bucket);
-        self.index_cache_inflight
+    #[cfg(test)]
+    pub(super) fn invalidate_cached_index_if_matches(&self, tenant: &str, expected: &IndexRecord) {
+        self.invalidate_cached_index_if_matches_with_replacement(tenant, expected, None);
+    }
+
+    pub(super) fn invalidate_cached_index_if_matches_with_replacement(
+        &self,
+        tenant: &str,
+        expected: &IndexRecord,
+        replacement: Option<&IndexRecord>,
+    ) {
+        let key = (tenant, expected.bucket.as_str(), expected.name.as_str());
+        let key_ref: &dyn IndexKeyRef = &key;
+        // Keep global lock order: warm_hint_tracker -> index_cache -> index_cache_inflight / global_tree_cache / Engine.
+        let mut warm_state = self
+            .warm_hint_tracker
             .lock()
-            .expect("index cache inflight lock")
-            .retain(|k, _| !(k.0 == tenant && k.1 == bucket));
-        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
-        for record in removed {
-            self.invalidate_cached_global_tree(tenant, &record.id.index);
+            .unwrap_or_else(|e| e.into_inner());
+        let guard = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            match guard.records.get(key_ref) {
+                Some((_, current)) if same_physical_record(current, expected) => {
+                    let removed = guard.invalidate(tenant, &expected.bucket, &expected.name);
+                    self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                    if removed.is_some() {
+                        self.index_cache_inflight
+                            .lock()
+                            .expect("index cache inflight lock")
+                            .remove(key_ref);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    // Fence outstanding lookups/refreshes that observed this empty slot before
+                    // validation detected `expected` was retired, without perturbing a
+                    // replacement's global epoch or active inflight gate.
+                    guard.bump_version(&IndexCacheKey(
+                        tenant.to_owned(),
+                        expected.bucket.clone(),
+                        expected.name.clone(),
+                    ));
+                }
+            }
+            guard
+        };
+        warm_state.invalidate_key_for_record(tenant, &expected.bucket, &expected.name, expected);
+        let mut local_preserved: Vec<Arc<IndexRecord>> = Vec::with_capacity(3);
+        let mut push_live = |candidate: &Arc<IndexRecord>| {
+            if !same_physical_record(candidate, expected)
+                && replacement.is_none_or(|rep| !same_physical_record(candidate, rep))
+                && !local_preserved
+                    .iter()
+                    .any(|seen| same_physical_record(seen, candidate))
+            {
+                local_preserved.push(Arc::clone(candidate));
+            }
+        };
+        if let Some((_, current)) = guard.records.get(key_ref) {
+            push_live(current);
+        }
+        if let Some(flight) = warm_state.in_flight.get(key_ref) {
+            push_live(&flight.record);
+        }
+        if let Some(recent) = warm_state.recent.peek(key_ref) {
+            push_live(&recent.record);
+        }
+        let mut preserved: Vec<&IndexRecord> =
+            Vec::with_capacity(local_preserved.len() + usize::from(replacement.is_some()));
+        for cur in &local_preserved {
+            preserved.push(cur.as_ref());
+        }
+        if let Some(cur) = replacement {
+            preserved.push(cur);
+        }
+        retire_physical_index_caches_with(
+            &self.engine,
+            &self.global_tree_cache,
+            &self.global_tree_inflight,
+            tenant,
+            expected,
+            &preserved,
+        );
+    }
+
+    pub(super) async fn verify_index_unchanged_strong(
+        &self,
+        tenant: &str,
+        record: &IndexRecord,
+    ) -> crate::Result<()> {
+        let key = (
+            tenant.to_owned(),
+            record.bucket.clone(),
+            record.name.clone(),
+        );
+        let current = match self
+            .strong_index_verify_coalescer
+            .coalesce(&key, || async {
+                self.catalog
+                    .get_index(tenant, &record.bucket, &record.name)
+                    .await
+                    .map_err(catalog_error_to_engine_error)
+            })
+            .await
+        {
+            Ok(current) => current,
+            Err(error @ (Error::AlreadyExists | Error::NotFound)) => {
+                self.invalidate_cached_index_if_matches_with_replacement(tenant, record, None);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if !same_physical_record(&current, record) {
+            self.invalidate_cached_index_if_matches_with_replacement(
+                tenant,
+                record,
+                Some(&current),
+            );
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    pub(super) fn invalidate_cached_bucket(&self, tenant: &str, bucket: &str) {
+        let removed = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let removed = guard.invalidate_bucket(tenant, bucket);
+            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            self.index_cache_inflight
+                .lock()
+                .expect("index cache inflight lock")
+                .retain(|k, _| !(k.0 == tenant && k.1 == bucket));
+            removed
+        };
+        self.warm_hint_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_bucket(tenant, bucket);
+        if removed.is_empty() {
+            let _trees = self
+                .global_tree_cache
+                .write()
+                .expect("global tree cache lock");
+            self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
+        } else {
+            for record in removed {
+                self.invalidate_cached_global_tree(tenant, &record.id.index);
+            }
         }
     }
 
     pub(super) fn invalidate_cached_global_tree(&self, tenant: &str, logical_index: &str) {
-        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
-        self.global_tree_cache
-            .write()
-            .expect("global tree cache lock")
-            .invalidate(tenant, logical_index);
         let key = (tenant, logical_index);
         let key_ref: &dyn GlobalTreeKeyRef = &key;
+        let mut trees = self
+            .global_tree_cache
+            .write()
+            .expect("global tree cache lock");
+        trees.invalidate(tenant, logical_index);
+        self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
         self.global_tree_inflight
             .lock()
             .expect("global tree inflight lock")
             .remove(key_ref);
     }
 
-    fn maybe_spawn_global_tree_refresh(&self, tenant: &str, logical_index: &str) {
+    #[cfg(test)]
+    fn evict_retired_global_tree(&self, tenant: &str, logical_index: &str) {
+        retire_global_tree_entry(
+            &self.global_tree_cache,
+            &self.global_tree_inflight,
+            tenant,
+            logical_index,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_strong_verify_waiters(&self, id: &(String, String, String)) -> usize {
+        self.strong_index_verify_coalescer.pending_waiters(id)
+    }
+
+    fn maybe_spawn_global_tree_refresh(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        expected_epochs: (u64, u64, u64, u64),
+    ) {
+        let (epoch, start_eviction_epoch, start_version, start_retire_seq) = expected_epochs;
+        let key_ref = (tenant, logical_index);
+        if self.global_tree_epoch.load(Ordering::Acquire) != epoch
+            || self.engine.current_tenant_eviction_epoch(tenant) != start_eviction_epoch
+            || self
+                .global_tree_cache
+                .read()
+                .expect("global tree cache lock")
+                .slot_version(&key_ref as &dyn GlobalTreeKeyRef)
+                != start_version
+        {
+            return;
+        }
         let Ok(permit) = self.global_tree_bg_sem.clone().try_acquire_owned() else {
             return;
         };
-        let key_ref = (tenant, logical_index);
         let key = {
             let mut inflight = self
                 .global_tree_bg_inflight
@@ -1506,30 +3456,404 @@ impl Api {
             inflight.insert(key.clone());
             key
         };
-        let epoch = self.global_tree_epoch.load(Ordering::Acquire);
         let engine = self.engine.clone();
         let cache = self.global_tree_cache.clone();
         let cache_epoch = self.global_tree_epoch.clone();
+        let fg_inflight = Arc::clone(&self.global_tree_inflight);
         let bg_inflight = self.global_tree_bg_inflight.clone();
-        tokio::spawn(async move {
-            let _guard = BgInflightGuard {
-                inflight: bg_inflight,
-                key: Some(key.clone()),
-                _permit: permit,
-            };
-            if cache_epoch.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            if let Ok(loaded) =
-                crate::checkpoint::load_global_read_tree(engine.blobs(), &key.0, &key.1).await
+        let pin_result = {
+            let mut trees = cache.write().expect("global tree cache lock");
+            if cache_epoch.load(Ordering::Acquire) != epoch
+                || engine.current_tenant_eviction_epoch(tenant) != start_eviction_epoch
+                || trees.slot_version(&key_ref as &dyn GlobalTreeKeyRef) != start_version
             {
-                let loaded = loaded.map(Arc::new);
-                let mut guard = cache.write().expect("global tree cache lock");
-                if cache_epoch.load(Ordering::Acquire) == epoch {
-                    guard.insert(key, loaded, tokio::time::Instant::now());
-                }
+                None
+            } else {
+                Some(trees.pin_load(key.clone()))
             }
+        };
+        let _bg_guard = BgInflightGuard {
+            inflight: bg_inflight,
+            key: Some(key.clone()),
+            _permit: permit,
+        };
+        let Some((load_id, pinned_version)) = pin_result else {
+            return;
+        };
+        let load_guard = OwnedGlobalTreeLoadGuard {
+            cache: Arc::clone(&cache),
+            load_id,
+        };
+        tokio::spawn(async move {
+            let _bg_guard = _bg_guard;
+            let _load_guard = load_guard;
+            let _ = refresh_global_tree_entry(
+                engine.as_ref(),
+                GlobalTreeRefreshFence {
+                    cache: cache.as_ref(),
+                    cache_epoch: cache_epoch.as_ref(),
+                    fg_inflight: fg_inflight.as_ref(),
+                    expected_epochs: (epoch, start_eviction_epoch, pinned_version),
+                    load_id,
+                    start_retire_seq,
+                    require_fresh_existing: true,
+                    warm_flight: None,
+                },
+                &key.0,
+                &key.1,
+                || engine.current_tenant_eviction_epoch(&key.0) == start_eviction_epoch,
+            )
+            .await;
         });
+    }
+
+    pub(super) async fn hint_cache_warm_lookup_and_trigger_catalog(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> crate::catalog::CatalogResult<CacheWarmHintResult> {
+        let (record, _, (idx_ep, ev_ep, auth_ver)) = self
+            .lookup_read_index_with_epoch_catalog(tenant, bucket, name)
+            .await?;
+        Ok(self.trigger_cache_warm_hint_with_fence(record, Some((idx_ep, ev_ep)), Some(auth_ver)))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hint_cache_warm_lookup_and_trigger(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> ApiResult<CacheWarmHintResult> {
+        self.hint_cache_warm_lookup_and_trigger_catalog(tenant, bucket, name)
+            .await
+            .map_err(Failure::from)
+    }
+
+    #[cfg(test)]
+    pub(super) fn trigger_cache_warm_hint_fenced(
+        &self,
+        record: Arc<IndexRecord>,
+        expected_epochs: Option<(u64, u64)>,
+    ) -> CacheWarmHintResult {
+        self.trigger_cache_warm_hint_with_fence(record, expected_epochs, None)
+    }
+
+    fn trigger_cache_warm_hint_with_fence(
+        &self,
+        record: Arc<IndexRecord>,
+        expected_epochs: Option<(u64, u64)>,
+        expected_auth_version: Option<u64>,
+    ) -> CacheWarmHintResult {
+        let shard_count = record.shard_count();
+        if !self.engine.cache_prewarm_available() {
+            return CacheWarmHintResult {
+                namespace: record.bucket.clone(),
+                status: CacheWarmStatus::Skipped,
+                shard_count,
+                shards_scheduled: 0,
+            };
+        }
+        let key = IndexCacheKey(
+            record.id.tenant.clone(),
+            record.bucket.clone(),
+            record.name.clone(),
+        );
+        let physical_index_id = record.id.index.clone();
+        let (begin, start_eviction_epoch) = {
+            let mut state = self
+                .warm_hint_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_eviction_epoch = self.engine.current_tenant_eviction_epoch(&key.0);
+            let (cur_index_epoch, cur_auth_version, cache_fence_failed) = {
+                let key_ref: &dyn IndexKeyRef = &(key.0.as_str(), key.1.as_str(), key.2.as_str());
+                let guard = self.index_cache.read().expect("index cache lock");
+                let cur_index_epoch = self.index_cache_epoch.load(Ordering::Acquire);
+                let cur_auth_version = guard.authoritative_version(key_ref);
+                let mismatch = match guard.records.get(key_ref) {
+                    Some((_, current)) => !same_physical_record(current, &record),
+                    None => expected_epochs.is_some() || expected_auth_version.is_some(),
+                };
+                (cur_index_epoch, cur_auth_version, mismatch)
+            };
+            if cache_fence_failed
+                || expected_epochs.is_some_and(|(idx_ep, ev_ep)| {
+                    cur_index_epoch != idx_ep || cur_eviction_epoch != ev_ep
+                })
+                || expected_auth_version.is_some_and(|auth_ver| cur_auth_version != auth_ver)
+            {
+                (WarmHintBegin::Skipped, cur_eviction_epoch)
+            } else {
+                let outcome = state.begin(
+                    &key,
+                    self.warm_hint_cooldown,
+                    cur_eviction_epoch,
+                    &record,
+                    || self.warm_hint_sem.clone().try_acquire_owned().ok(),
+                );
+                (outcome, cur_eviction_epoch)
+            }
+        };
+        let started = match begin {
+            WarmHintBegin::InFlight => {
+                return CacheWarmHintResult {
+                    namespace: record.bucket.clone(),
+                    status: CacheWarmStatus::InFlight,
+                    shard_count,
+                    shards_scheduled: 0,
+                };
+            }
+            WarmHintBegin::AlreadyWarm => {
+                return CacheWarmHintResult {
+                    namespace: record.bucket.clone(),
+                    status: CacheWarmStatus::AlreadyWarm,
+                    shard_count,
+                    shards_scheduled: 0,
+                };
+            }
+            WarmHintBegin::Skipped => {
+                return CacheWarmHintResult {
+                    namespace: record.bucket.clone(),
+                    status: CacheWarmStatus::Skipped,
+                    shard_count,
+                    shards_scheduled: 0,
+                };
+            }
+            WarmHintBegin::Started(started) => started,
+        };
+        let epoch = started.epoch;
+        let permit = started.permit;
+        let done_tx = started.done_tx;
+
+        let target_shards: Vec<(IndexId, (u64, u64), crate::engine::PinnedIndexEpochGuard)> =
+            record
+                .effective_shards()
+                .iter()
+                .take(MAX_WARM_HINT_SHARDS)
+                .cloned()
+                .map(|shard_id| {
+                    let (shard_pin, shard_idx_ep) = self.engine.pin_index_epoch(&shard_id);
+                    (shard_id, (start_eviction_epoch, shard_idx_ep.1), shard_pin)
+                })
+                .collect();
+        let shards_scheduled = target_shards.len();
+        let tracker = Arc::clone(&self.warm_hint_tracker.0);
+        let engine = Arc::clone(&self.engine);
+        let global_tree_cache = Arc::clone(&self.global_tree_cache);
+        let global_tree_epoch = Arc::clone(&self.global_tree_epoch);
+        let global_tree_inflight = Arc::clone(&self.global_tree_inflight);
+        let is_sharded = record.is_sharded();
+        let logical_index = record.id.index.clone();
+        let global_tree_pin = is_sharded.then(|| {
+            let (epoch, load_id, version, retire_seq) = {
+                let mut guard = global_tree_cache.write().expect("global tree cache lock");
+                let retire_seq = guard.current_shard_retire_seq();
+                let (load_id, version) =
+                    guard.pin_load(GlobalTreeKey(key.0.clone(), logical_index.clone()));
+                (
+                    global_tree_epoch.load(Ordering::Acquire),
+                    load_id,
+                    version,
+                    retire_seq,
+                )
+            };
+            (
+                OwnedGlobalTreeLoadGuard {
+                    cache: Arc::clone(&global_tree_cache),
+                    load_id,
+                },
+                epoch,
+                load_id,
+                version,
+                retire_seq,
+            )
+        });
+        // Construct the guard prior to spawning so dropping an unpolled future still cleans up.
+        let guard = WarmHintFlightGuard {
+            tracker: Arc::clone(&tracker),
+            engine: Arc::clone(&engine),
+            key: key.clone(),
+            epoch,
+            start_eviction_epoch,
+            physical_index_id,
+            permit: Some(permit),
+            completed_cleanly: false,
+            done_tx,
+        };
+        let handle = tokio::spawn(async move {
+            let mut guard = guard;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let any_shard_incomplete = Arc::new(AtomicBool::new(false));
+            let flight_valid = {
+                let engine = Arc::clone(&engine);
+                let tracker = Arc::clone(&tracker);
+                let key = guard.key.clone();
+                let cancelled = Arc::clone(&cancelled);
+                move || -> bool {
+                    !cancelled.load(Ordering::Relaxed)
+                        && engine.current_tenant_eviction_epoch(&key.0) == start_eviction_epoch
+                        && tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_flight_current(&key, epoch)
+                }
+            };
+            let body = async {
+                if !flight_valid() {
+                    drop(global_tree_pin);
+                    cancelled.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if let Some((
+                    _tree_load_guard,
+                    start_global_tree_epoch,
+                    tree_load_id,
+                    start_global_tree_version,
+                    start_retire_seq,
+                )) = global_tree_pin
+                {
+                    let warm_commit_valid = || -> bool { !cancelled.load(Ordering::Relaxed) };
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        engine
+                            .background_prewarm_read_context()
+                            .scope(refresh_global_tree_entry(
+                                engine.as_ref(),
+                                GlobalTreeRefreshFence {
+                                    cache: global_tree_cache.as_ref(),
+                                    cache_epoch: global_tree_epoch.as_ref(),
+                                    fg_inflight: global_tree_inflight.as_ref(),
+                                    expected_epochs: (
+                                        start_global_tree_epoch,
+                                        start_eviction_epoch,
+                                        start_global_tree_version,
+                                    ),
+                                    load_id: tree_load_id,
+                                    start_retire_seq,
+                                    require_fresh_existing: false,
+                                    warm_flight: Some(WarmFlightFence {
+                                        tracker: tracker.as_ref(),
+                                        key: &guard.key,
+                                        epoch,
+                                        cancelled: cancelled.as_ref(),
+                                    }),
+                                },
+                                &guard.key.0,
+                                &logical_index,
+                                warm_commit_valid,
+                            )),
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => {
+                            if !flight_valid() {
+                                cancelled.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            any_shard_incomplete.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                stream::iter(target_shards)
+                    .for_each_concurrent(
+                        WARM_HINT_SHARD_CONCURRENCY,
+                        |(shard_id, shard_expected_epoch, _shard_pin)| {
+                            let engine = Arc::clone(&engine);
+                            let cancelled = Arc::clone(&cancelled);
+                            let any_shard_incomplete = Arc::clone(&any_shard_incomplete);
+                            let flight_valid = &flight_valid;
+                            async move {
+                                let _shard_pin = _shard_pin;
+                                if !flight_valid() {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                if !engine
+                                    .prewarm_index_from_storage_bounded(
+                                        &shard_id,
+                                        Some(shard_expected_epoch),
+                                    )
+                                    .await
+                                {
+                                    any_shard_incomplete.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        },
+                    )
+                    .await;
+            };
+            let timed_ok = tokio::time::timeout(WARM_HINT_TASK_DEADLINE, body)
+                .await
+                .is_ok();
+            let current = tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_flight_current(&guard.key, epoch);
+            guard.completed_cleanly = timed_ok
+                && !cancelled.load(Ordering::Relaxed)
+                && !any_shard_incomplete.load(Ordering::Relaxed)
+                && current
+                && engine.current_tenant_eviction_epoch(&guard.key.0) == start_eviction_epoch;
+        });
+        self.warm_hint_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_abort(&key, epoch, handle.abort_handle());
+        CacheWarmHintResult {
+            namespace: record.bucket.clone(),
+            status: CacheWarmStatus::Accepted,
+            shard_count,
+            shards_scheduled,
+        }
+    }
+
+    /// Subscribes to the active `hint_cache_warm` flight's completion receiver if one exists.
+    #[doc(hidden)]
+    pub fn subscribe_warm_hint_done(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let state = self
+            .warm_hint_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &key;
+        state
+            .in_flight
+            .get(key_ref)
+            .map(|flight| flight.done.clone())
+    }
+
+    /// Waits for any in-flight `hint_cache_warm` background task for `(tenant, bucket, name)`
+    /// to complete.
+    #[doc(hidden)]
+    pub async fn wait_for_warm_hint(&self, tenant: &str, bucket: &str, name: &str) {
+        loop {
+            let rx = {
+                let state = self
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let key = (tenant, bucket, name);
+                let key_ref: &dyn IndexKeyRef = &key;
+                state
+                    .in_flight
+                    .get(key_ref)
+                    .map(|flight| flight.done.clone())
+            };
+            match rx {
+                Some(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+                None => break,
+            }
+        }
     }
 
     pub(super) async fn load_cached_global_tree(
@@ -1538,20 +3862,81 @@ impl Api {
         logical_index: &str,
     ) -> crate::Result<Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>> {
         let now = tokio::time::Instant::now();
+        let start_eviction_epoch = self.engine.current_tenant_eviction_epoch(tenant);
         let key_ref = (tenant, logical_index);
-        let hit = {
+        let (hit, start_epoch, start_version, start_retire_seq) = {
             let guard = self
                 .global_tree_cache
                 .read()
                 .expect("global tree cache lock");
-            guard.get(&key_ref, now)
+            (
+                guard.get(&key_ref, now, start_eviction_epoch),
+                self.global_tree_epoch.load(Ordering::Acquire),
+                guard.slot_version(&key_ref as &dyn GlobalTreeKeyRef),
+                guard.current_shard_retire_seq(),
+            )
         };
         if let Some((tree, should_soft_refresh)) = hit {
             if should_soft_refresh {
-                self.maybe_spawn_global_tree_refresh(tenant, logical_index);
+                self.maybe_spawn_global_tree_refresh(
+                    tenant,
+                    logical_index,
+                    (
+                        start_epoch,
+                        start_eviction_epoch,
+                        start_version,
+                        start_retire_seq,
+                    ),
+                );
             }
             return Ok(tree);
         }
+        enum MissPin {
+            Hit(
+                Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
+                bool,
+                (u64, u64, u64, u64),
+            ),
+            Miss(u64, u64, u64, u64),
+        }
+        let pin = {
+            let now = tokio::time::Instant::now();
+            let mut guard = self
+                .global_tree_cache
+                .write()
+                .expect("global tree cache lock");
+            let epoch = self.global_tree_epoch.load(Ordering::Acquire);
+            let retire_seq = guard.current_shard_retire_seq();
+            if let Some((tree, should_soft_refresh)) =
+                guard.get(&key_ref, now, start_eviction_epoch)
+            {
+                let version = guard.slot_version(&key_ref as &dyn GlobalTreeKeyRef);
+                MissPin::Hit(
+                    tree,
+                    should_soft_refresh,
+                    (epoch, start_eviction_epoch, version, retire_seq),
+                )
+            } else {
+                let (load_id, version) =
+                    guard.pin_load(GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()));
+                MissPin::Miss(epoch, version, retire_seq, load_id)
+            }
+        };
+        let (start_epoch, start_version, start_retire_seq, load_id) = match pin {
+            MissPin::Hit(tree, should_soft_refresh, epochs) => {
+                if should_soft_refresh {
+                    self.maybe_spawn_global_tree_refresh(tenant, logical_index, epochs);
+                }
+                return Ok(tree);
+            }
+            MissPin::Miss(epoch, version, retire_seq, load_id) => {
+                (epoch, version, retire_seq, load_id)
+            }
+        };
+        let _load_guard = OwnedGlobalTreeLoadGuard {
+            cache: Arc::clone(&self.global_tree_cache),
+            load_id,
+        };
         let flight = acquire_flight_gate(
             &self.global_tree_inflight,
             &key_ref as &dyn GlobalTreeKeyRef,
@@ -1559,38 +3944,67 @@ impl Api {
         );
         let _flight_guard = flight.lock().await;
         let now = tokio::time::Instant::now();
-        let recheck = {
+        let recheck_eviction_epoch = self.engine.current_tenant_eviction_epoch(tenant);
+        let (recheck, recheck_epoch, recheck_version, recheck_retire_seq) = {
             let guard = self
                 .global_tree_cache
                 .read()
                 .expect("global tree cache lock");
-            guard.get(&key_ref, now)
+            (
+                guard.get(&key_ref, now, recheck_eviction_epoch),
+                self.global_tree_epoch.load(Ordering::Acquire),
+                guard.slot_version(&key_ref as &dyn GlobalTreeKeyRef),
+                guard.current_shard_retire_seq(),
+            )
         };
         if let Some((tree, should_soft_refresh)) = recheck {
             if should_soft_refresh {
-                self.maybe_spawn_global_tree_refresh(tenant, logical_index);
+                self.maybe_spawn_global_tree_refresh(
+                    tenant,
+                    logical_index,
+                    (
+                        recheck_epoch,
+                        recheck_eviction_epoch,
+                        recheck_version,
+                        recheck_retire_seq,
+                    ),
+                );
             }
             return Ok(tree);
         }
-        let epoch = self.global_tree_epoch.load(Ordering::Acquire);
         let loaded =
             crate::checkpoint::load_global_read_tree(self.engine.blobs(), tenant, logical_index)
                 .await?
                 .map(Arc::new);
-        {
+        let retired_tree = {
             let mut guard = self
                 .global_tree_cache
                 .write()
                 .expect("global tree cache lock");
-            if self.global_tree_epoch.load(Ordering::Acquire) == epoch {
+            let retired_tree = loaded.as_ref().is_some_and(|tree| {
+                guard.is_shard_set_retired_for_load(
+                    load_id,
+                    tenant,
+                    logical_index,
+                    &tree.manifest.shard_ids,
+                    start_retire_seq,
+                )
+            });
+            if !retired_tree
+                && self.global_tree_epoch.load(Ordering::Acquire) == start_epoch
+                && self.engine.current_tenant_eviction_epoch(tenant) == start_eviction_epoch
+                && guard.slot_version(&key_ref as &dyn GlobalTreeKeyRef) == start_version
+            {
                 guard.insert(
                     GlobalTreeKey(tenant.to_owned(), logical_index.to_owned()),
                     loaded.clone(),
                     tokio::time::Instant::now(),
+                    start_eviction_epoch,
                 );
             }
-        }
-        Ok(loaded)
+            retired_tree
+        };
+        if retired_tree { Ok(None) } else { Ok(loaded) }
     }
 
     pub(super) async fn write_index(
@@ -2386,90 +4800,99 @@ mod query_capacity_tests {
         );
     }
 
+    pub(super) type CatalogGate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
+    pub(super) struct GatedCountingCatalog {
+        pub(super) inner: crate::catalog::MemoryCatalog,
+        pub(super) get_calls: std::sync::atomic::AtomicUsize,
+        pub(super) pending_gate: std::sync::Mutex<Option<CatalogGate>>,
+        pub(super) next_get_error: std::sync::Mutex<Option<CatalogError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for GatedCountingCatalog {
+        async fn create_bucket(
+            &self,
+            tenant: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            self.inner.create_bucket(tenant, name).await
+        }
+
+        async fn get_bucket(
+            &self,
+            tenant: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+            self.inner.get_bucket(tenant, name).await
+        }
+
+        async fn list_buckets(
+            &self,
+            tenant: &str,
+            request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+        {
+            self.inner.list_buckets(tenant, request).await
+        }
+
+        async fn create_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+            schema: &crate::model::IndexSchema,
+        ) -> crate::catalog::CatalogResult<IndexRecord> {
+            self.inner.create_index(tenant, bucket, name, schema).await
+        }
+
+        async fn get_index(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+        ) -> crate::catalog::CatalogResult<IndexRecord> {
+            self.get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.pending_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+            if let Some(err) = self.next_get_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.inner.get_index(tenant, bucket, name).await
+        }
+
+        async fn list_indexes(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            request: crate::catalog::ListRequest<'_>,
+        ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+            self.inner.list_indexes(tenant, bucket, request).await
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn index_record_cache_shares_arc_coalesces_misses_and_soft_refreshes_with_epoch_fencing()
     {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use tokio::sync::oneshot;
 
-        type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
-
-        struct CountingCatalog {
-            inner: crate::catalog::MemoryCatalog,
-            get_calls: AtomicUsize,
-            pending_gate: std::sync::Mutex<Option<Gate>>,
-        }
-
-        #[async_trait::async_trait]
-        impl Catalog for CountingCatalog {
-            async fn create_bucket(
-                &self,
-                tenant: &str,
-                name: &str,
-            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
-                self.inner.create_bucket(tenant, name).await
-            }
-
-            async fn get_bucket(
-                &self,
-                tenant: &str,
-                name: &str,
-            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
-                self.inner.get_bucket(tenant, name).await
-            }
-
-            async fn list_buckets(
-                &self,
-                tenant: &str,
-                request: crate::catalog::ListRequest<'_>,
-            ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
-            {
-                self.inner.list_buckets(tenant, request).await
-            }
-
-            async fn create_index(
-                &self,
-                tenant: &str,
-                bucket: &str,
-                name: &str,
-                schema: &crate::model::IndexSchema,
-            ) -> crate::catalog::CatalogResult<IndexRecord> {
-                self.inner.create_index(tenant, bucket, name, schema).await
-            }
-
-            async fn get_index(
-                &self,
-                tenant: &str,
-                bucket: &str,
-                name: &str,
-            ) -> crate::catalog::CatalogResult<IndexRecord> {
-                self.get_calls.fetch_add(1, AtomicOrdering::SeqCst);
-                let gate = self.pending_gate.lock().unwrap().take();
-                if let Some((entered_tx, release_rx)) = gate {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.await;
-                } else {
-                    tokio::task::yield_now().await;
-                }
-                self.inner.get_index(tenant, bucket, name).await
-            }
-
-            async fn list_indexes(
-                &self,
-                tenant: &str,
-                bucket: &str,
-                request: crate::catalog::ListRequest<'_>,
-            ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
-                self.inner.list_indexes(tenant, bucket, request).await
-            }
-        }
-
         let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
         let inner = crate::catalog::MemoryCatalog::new(metadata.clone());
-        let catalog = Arc::new(CountingCatalog {
+        let catalog = Arc::new(super::query_capacity_tests::GatedCountingCatalog {
             inner,
             get_calls: AtomicUsize::new(0),
             pending_gate: std::sync::Mutex::new(None),
+            next_get_error: std::sync::Mutex::new(None),
         });
         let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
             object_store::memory::InMemory::new(),
@@ -3244,6 +5667,8656 @@ mod tests {
             assert_eq!(budget, case.expected_budget, "case {}", case.name);
             assert_eq!(workload, case.expected_workload, "case {}", case.name);
             assert_eq!(workload.units(), case.expected_units, "case {}", case.name);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_hint_fencing_guards_lookup_race_eviction_deadline_and_panic_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::oneshot;
+
+        let tenant = "tenant-warm-fence";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(super::query_capacity_tests::GatedCountingCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            get_calls: AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+            next_get_error: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "warm-fence-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        catalog.create_bucket(tenant, "ns-race").await.unwrap();
+        let rec = Arc::new(
+            catalog
+                .create_index(
+                    tenant,
+                    "ns-race",
+                    "default",
+                    &crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+
+        // 1. Eviction while catalog lookup is blocked fences registration (`Skipped`).
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let api_lookup = Arc::clone(&api);
+        let task = tokio::spawn(async move {
+            api_lookup
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-race", "default")
+                .await
+        });
+        entered_rx.await.unwrap();
+        api.evict_tenant_cache(tenant);
+        let _ = release_tx.send(());
+        let raced = task.await.unwrap().unwrap();
+        assert_eq!(raced.status, CacheWarmStatus::Skipped);
+        assert_eq!(raced.shards_scheduled, 0);
+        assert!(api.warm_hint_tracker.lock().unwrap().in_flight.is_empty());
+        assert!(api.warm_hint_tracker.lock().unwrap().recent.is_empty());
+
+        // 2. Direct `engine.evict_tenant_cache` and physical index replacement invalidate cooldown.
+        let r1 = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec), None);
+        assert_eq!(r1.status, CacheWarmStatus::Accepted);
+        api.wait_for_warm_hint(tenant, "ns-race", "default").await;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec), None)
+                .status,
+            CacheWarmStatus::AlreadyWarm
+        );
+
+        // Direct engine eviction bypasses `Api` hooks, yet invalidates `recent` via eviction_epoch.
+        engine.evict_tenant_cache(tenant);
+        let r2 = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec), None);
+        assert_eq!(r2.status, CacheWarmStatus::Accepted);
+        api.wait_for_warm_hint(tenant, "ns-race", "default").await;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec), None)
+                .status,
+            CacheWarmStatus::AlreadyWarm
+        );
+
+        // Physical index ID change under same logical namespace also invalidates `recent`.
+        let mut replaced_rec = (*rec).clone();
+        replaced_rec.id.index = format!("{}-v2", rec.id.index);
+        let replaced_rec = Arc::new(replaced_rec);
+        let r3 = api.trigger_cache_warm_hint_fenced(Arc::clone(&replaced_rec), None);
+        assert_eq!(r3.status, CacheWarmStatus::Accepted);
+        api.wait_for_warm_hint(tenant, "ns-race", "default").await;
+
+        // 3. Direct eviction while waiting on `background.acquire_owned()`, real spawned task
+        //    panic cleanup, production `WARM_HINT_TASK_DEADLINE` expiry, global-tree fencing/error
+        //    propagation, and small-budget retention rejection.
+        struct PausedSnapshotMetadata {
+            inner: crate::metadata::memory::MemoryMetadata,
+            snapshot_calls: std::sync::atomic::AtomicUsize,
+            snapshot_entered: std::sync::atomic::AtomicUsize,
+            pause_snapshot: std::sync::atomic::AtomicBool,
+            panic_on_snapshot: std::sync::atomic::AtomicBool,
+            snapshot_release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::metadata::Metadata for PausedSnapshotMetadata {
+            async fn create_index(
+                &self,
+                id: &IndexId,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::Result<()> {
+                self.inner.create_index(id, schema).await
+            }
+
+            async fn schema(&self, id: &IndexId) -> crate::Result<crate::model::IndexSchema> {
+                self.inner.schema(id).await
+            }
+
+            async fn claim_writer(&self, id: &IndexId, owner: &str) -> crate::Result<WriterToken> {
+                self.inner.claim_writer(id, owner).await
+            }
+
+            async fn lookup_request(
+                &self,
+                id: &IndexId,
+                request_id: &str,
+                digest: &str,
+            ) -> crate::Result<Option<crate::model::CommitToken>> {
+                self.inner.lookup_request(id, request_id, digest).await
+            }
+
+            async fn commit(
+                &self,
+                request: crate::metadata::CommitRequest<'_>,
+            ) -> crate::Result<crate::model::CommitToken> {
+                self.inner.commit(request).await
+            }
+
+            async fn publish_manifest(
+                &self,
+                request: crate::metadata::PublishManifestRequest<'_>,
+            ) -> crate::Result<crate::model::ManifestRef> {
+                self.inner.publish_manifest(request).await
+            }
+
+            fn supports_lifecycle(&self) -> bool {
+                self.inner.supports_lifecycle()
+            }
+
+            async fn retire_resource(
+                &self,
+                id: &IndexId,
+            ) -> crate::Result<crate::model::ResourceRetirement> {
+                self.inner.retire_resource(id).await
+            }
+
+            async fn resource_retirement(
+                &self,
+                id: &IndexId,
+            ) -> crate::Result<Option<crate::model::ResourceRetirement>> {
+                self.inner.resource_retirement(id).await
+            }
+
+            async fn lifecycle_view(
+                &self,
+                id: &IndexId,
+            ) -> crate::Result<crate::model::LifecycleView> {
+                self.inner.lifecycle_view(id).await
+            }
+
+            async fn acquire_pin(
+                &self,
+                id: &IndexId,
+                pin_id: &str,
+                kind: crate::model::PinKind,
+                ttl: std::time::Duration,
+            ) -> crate::Result<crate::model::SnapshotPin> {
+                self.inner.acquire_pin(id, pin_id, kind, ttl).await
+            }
+
+            async fn release_pin(&self, token: &crate::model::PinToken) -> crate::Result<()> {
+                self.inner.release_pin(token).await
+            }
+
+            async fn reserve_upload(
+                &self,
+                id: &IndexId,
+                object: &crate::model::ObjectRef,
+                class: crate::quota::UploadClass,
+            ) -> crate::Result<()> {
+                self.inner.reserve_upload(id, object, class).await
+            }
+
+            async fn validate_upload_reservation(
+                &self,
+                id: &IndexId,
+                object: &crate::model::ObjectRef,
+                class: crate::quota::UploadClass,
+            ) -> crate::Result<()> {
+                self.inner
+                    .validate_upload_reservation(id, object, class)
+                    .await
+            }
+
+            async fn snapshot(&self, id: &IndexId) -> crate::Result<Snapshot> {
+                self.snapshot_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .panic_on_snapshot
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    panic!("simulated snapshot panic inside warm hint worker");
+                }
+                if self
+                    .pause_snapshot
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.snapshot_entered
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    while self
+                        .pause_snapshot
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let notified = self.snapshot_release.notified();
+                        if !self
+                            .pause_snapshot
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        notified.await;
+                    }
+                }
+                self.inner.snapshot(id).await
+            }
+        }
+
+        struct CountingBlobStore {
+            inner: Arc<dyn crate::storage::BlobStore>,
+            gets: std::sync::atomic::AtomicUsize,
+            pause_global_tree_head: std::sync::atomic::AtomicBool,
+            fail_global_tree_head: std::sync::atomic::AtomicBool,
+            global_tree_head_entered: std::sync::atomic::AtomicUsize,
+            global_tree_head_release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::storage::BlobStore for CountingBlobStore {
+            async fn put(
+                &self,
+                prefix: &str,
+                data: bytes::Bytes,
+            ) -> crate::Result<crate::model::ObjectRef> {
+                self.inner.put(prefix, data).await
+            }
+
+            async fn get(
+                &self,
+                reference: &crate::model::ObjectRef,
+            ) -> crate::Result<bytes::Bytes> {
+                self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.get(reference).await
+            }
+
+            async fn get_plaintext_ranges(
+                &self,
+                reference: &crate::model::ObjectRef,
+                ranges: &[std::ops::Range<u64>],
+            ) -> crate::Result<Vec<bytes::Bytes>> {
+                self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.get_plaintext_ranges(reference, ranges).await
+            }
+
+            async fn delete(
+                &self,
+                id: &IndexId,
+                reference: &crate::model::ObjectRef,
+            ) -> crate::Result<()> {
+                self.inner.delete(id, reference).await
+            }
+
+            async fn read_global_tree_head(
+                &self,
+                key: &str,
+            ) -> crate::Result<Option<(bytes::Bytes, Option<String>)>> {
+                self.global_tree_head_entered
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .pause_global_tree_head
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    while self
+                        .pause_global_tree_head
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let notified = self.global_tree_head_release.notified();
+                        if !self
+                            .pause_global_tree_head
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        notified.await;
+                    }
+                }
+                if self
+                    .fail_global_tree_head
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::Error::Dependency(
+                        "injected global tree head error".into(),
+                    ));
+                }
+                self.inner.read_global_tree_head(key).await
+            }
+        }
+
+        let paused_meta = Arc::new(PausedSnapshotMetadata {
+            inner: crate::metadata::memory::MemoryMetadata::default(),
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+            pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+            panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+            snapshot_release: tokio::sync::Notify::new(),
+        });
+        let counting_blobs = Arc::new(CountingBlobStore {
+            inner: Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            ))),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            pause_global_tree_head: std::sync::atomic::AtomicBool::new(false),
+            fail_global_tree_head: std::sync::atomic::AtomicBool::new(false),
+            global_tree_head_entered: std::sync::atomic::AtomicUsize::new(0),
+            global_tree_head_release: tokio::sync::Notify::new(),
+        });
+        let dl_engine = Arc::new(
+            Engine::with_limits(
+                paused_meta.clone(),
+                counting_blobs.clone(),
+                crate::engine::EngineLimits {
+                    background_operations: 4,
+                    ..crate::engine::EngineLimits::default()
+                },
+            )
+            .unwrap()
+            .with_checkpoint_cache(8 * 1024 * 1024)
+            .with_centroid_blocks(true),
+        );
+        let dl_catalog = Arc::new(crate::catalog::MemoryCatalog::new(paused_meta.clone()));
+        let dl_api = Arc::new(
+            Api::new(
+                Arc::clone(&dl_engine),
+                dl_catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "warm-deadline-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        dl_catalog
+            .create_bucket(tenant, "ns-deadline")
+            .await
+            .unwrap();
+        let sharded_rec = Arc::new(
+            dl_catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    "ns-deadline",
+                    "default",
+                    &crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                    Vec::new(),
+                    MAX_WARM_HINT_SHARDS,
+                    crate::catalog::ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap(),
+        );
+        let dl_principal = Principal::local(tenant.into()).unwrap();
+        let shard0 = sharded_rec.effective_shards()[0].clone();
+        let w = dl_engine
+            .claim_writer(&dl_principal, &shard0, "dl-w")
+            .await
+            .unwrap();
+        dl_engine
+            .apply(
+                &dl_principal,
+                &shard0,
+                &w,
+                "dl-put",
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: "k-dl".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        dl_engine
+            .checkpoint(&dl_principal, &shard0, &w, 0)
+            .await
+            .unwrap();
+        dl_engine.evict_tenant_cache(tenant);
+        counting_blobs
+            .gets
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // 3a. Direct eviction while waiting on `background.acquire_owned()` skips metadata & blob reads.
+        paused_meta
+            .snapshot_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let held_bg_permits = dl_engine.acquire_all_background_permits_for_test().await;
+        let ev_bg = dl_engine.current_index_eviction_epoch(&shard0);
+        let blocked_prewarm = dl_engine.prewarm_index_from_storage_bounded(&shard0, Some(ev_bg));
+        let mut blocked_prewarm = std::pin::pin!(blocked_prewarm);
+        assert!(
+            futures::poll!(blocked_prewarm.as_mut()).is_pending(),
+            "bounded prewarm must wait while background semaphore permits are held"
+        );
+        dl_engine.evict_tenant_cache(tenant);
+        drop(held_bg_permits);
+        assert!(!blocked_prewarm.await);
+        assert_eq!(
+            paused_meta
+                .snapshot_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "evicted prewarm unblocked from background queue must not call metadata.snapshot"
+        );
+        assert_eq!(
+            counting_blobs
+                .gets
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // 3b. Direct engine eviction during blocked `Metadata::snapshot` prevents cache fill.
+        paused_meta
+            .snapshot_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        paused_meta
+            .pause_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let ev_before = dl_engine.current_index_eviction_epoch(&shard0);
+        let prewarm_engine = Arc::clone(&dl_engine);
+        let prewarm_shard = shard0.clone();
+        let prewarm_task = tokio::spawn(async move {
+            prewarm_engine
+                .prewarm_index_from_storage_bounded(&prewarm_shard, Some(ev_before))
+                .await
+        });
+        while paused_meta
+            .snapshot_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        dl_engine.evict_tenant_cache(tenant);
+        paused_meta
+            .pause_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        paused_meta.snapshot_release.notify_waiters();
+        assert!(!prewarm_task.await.unwrap());
+        assert_eq!(
+            counting_blobs
+                .gets
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "evicted prewarm must exit before reading or caching checkpoint blobs"
+        );
+
+        // 3c. Physical index retirement during blocked `Metadata::snapshot` fences both
+        //     startup (`prewarm_index_from_storage`) and bounded prewarm without bumping tenant epoch.
+        paused_meta
+            .snapshot_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        paused_meta
+            .pause_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs
+            .gets
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let idx_ep_3c = dl_engine.current_index_eviction_epoch(&shard0);
+        let startup_prewarm_task = tokio::spawn({
+            let engine = Arc::clone(&dl_engine);
+            let shard = shard0.clone();
+            async move { engine.prewarm_index_from_storage(&shard).await }
+        });
+        let bounded_prewarm_task = tokio::spawn({
+            let engine = Arc::clone(&dl_engine);
+            let shard = shard0.clone();
+            async move {
+                engine
+                    .prewarm_index_from_storage_bounded(&shard, Some(idx_ep_3c))
+                    .await
+            }
+        });
+        for _ in 0..1024 {
+            if paused_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            paused_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2,
+            "both startup and bounded prewarms must enter metadata.snapshot gate"
+        );
+        let tenant_ep_3c = dl_engine.current_tenant_eviction_epoch(tenant);
+        dl_engine.evict_retired_physical_index_cache(&shard0);
+        assert_eq!(
+            dl_engine.current_tenant_eviction_epoch(tenant),
+            tenant_ep_3c,
+            "physical prewarm retirement must not bump tenant eviction epoch"
+        );
+        paused_meta
+            .pause_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        paused_meta.snapshot_release.notify_waiters();
+        assert!(!startup_prewarm_task.await.unwrap());
+        assert!(!bounded_prewarm_task.await.unwrap());
+        assert_eq!(
+            counting_blobs
+                .gets
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "physically retired startup and bounded prewarms must abort before reading blobs"
+        );
+
+        // 3d. Publish-triggered prewarm captures physical index epoch before background
+        //     admission and aborts if retired between admission and tracker registration or
+        //     between tracker registration and spawn.
+        {
+            let pub_engine = Arc::new(
+                Engine::with_limits(
+                    paused_meta.clone(),
+                    counting_blobs.clone(),
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true)
+                .with_prewarm_on_publish(true),
+            );
+            let snap = crate::metadata::Metadata::snapshot(paused_meta.as_ref(), &shard0)
+                .await
+                .unwrap();
+            let pub_manifest = snap
+                .manifest
+                .expect("shard0 checkpoint manifest must exist");
+            counting_blobs
+                .gets
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+
+            let tenant_ep_before_adm = pub_engine.current_tenant_eviction_epoch(tenant);
+            let mut adm_retired = false;
+            pub_engine.maybe_prewarm_published_with_hooks_for_test(
+                &shard0,
+                &snap.schema,
+                &pub_manifest,
+                || {
+                    pub_engine.evict_retired_physical_index_cache(&shard0);
+                    adm_retired = true;
+                },
+                || {
+                    panic!("tracker registration must not run after pre-tracker retirement");
+                },
+            );
+            assert!(adm_retired);
+            assert_eq!(
+                pub_engine.current_tenant_eviction_epoch(tenant),
+                tenant_ep_before_adm
+            );
+            pub_engine.wait_for_prewarm_for_test(&shard0).await;
+            assert_eq!(
+                counting_blobs
+                    .gets
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+
+            let tenant_ep_before_trk = pub_engine.current_tenant_eviction_epoch(tenant);
+            let mut trk_retired = false;
+            pub_engine.maybe_prewarm_published_with_hooks_for_test(
+                &shard0,
+                &snap.schema,
+                &pub_manifest,
+                || {},
+                || {
+                    pub_engine.evict_retired_physical_index_cache(&shard0);
+                    trk_retired = true;
+                },
+            );
+            assert!(trk_retired);
+            assert_eq!(
+                pub_engine.current_tenant_eviction_epoch(tenant),
+                tenant_ep_before_trk
+            );
+            pub_engine.wait_for_prewarm_for_test(&shard0).await;
+            assert_eq!(
+                counting_blobs
+                    .gets
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+        }
+
+        // 4a. Real production panic inside spawned warm hint cleans up guard, releases permit, and retries cleanly.
+        let key_dl = IndexCacheKey(tenant.into(), "ns-deadline".into(), "default".into());
+        paused_meta
+            .panic_on_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let panic_outcome = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(panic_outcome.status, CacheWarmStatus::Accepted);
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .is_empty()
+        );
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&key_dl)
+                .is_none(),
+            "panicked warm hint task must not establish already_warm cooldown"
+        );
+        assert_eq!(
+            dl_api.warm_hint_sem.available_permits(),
+            MAX_CONCURRENT_WARM_HINTS
+        );
+        paused_meta
+            .panic_on_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // 4b. Production `WARM_HINT_TASK_DEADLINE` (30s < 8 batches x 5s = 40s) expires at ~30s
+        //     before all 32 shards can start and avoids cooldown.
+        paused_meta
+            .snapshot_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        paused_meta
+            .pause_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline_start = tokio::time::Instant::now();
+        let dl_outcome = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(dl_outcome.status, CacheWarmStatus::Accepted);
+        assert_eq!(dl_outcome.shards_scheduled, MAX_WARM_HINT_SHARDS);
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        let deadline_elapsed = deadline_start.elapsed();
+        let entered = paused_meta
+            .snapshot_entered
+            .load(std::sync::atomic::Ordering::SeqCst);
+        paused_meta
+            .pause_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        paused_meta.snapshot_release.notify_waiters();
+        assert!(
+            deadline_elapsed >= WARM_HINT_TASK_DEADLINE
+                && deadline_elapsed < WARM_HINT_TASK_DEADLINE + std::time::Duration::from_secs(2),
+            "expected expiry at production WARM_HINT_TASK_DEADLINE ({:?}), got {:?}",
+            WARM_HINT_TASK_DEADLINE,
+            deadline_elapsed
+        );
+        assert!(
+            entered > 0 && entered < MAX_WARM_HINT_SHARDS,
+            "expected deadline to abort remaining batches before all 32 shards entered (entered={entered})"
+        );
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .is_empty()
+        );
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&key_dl)
+                .is_none()
+        );
+        assert_eq!(
+            dl_api.warm_hint_sem.available_permits(),
+            MAX_CONCURRENT_WARM_HINTS
+        );
+
+        // 5. Sharded global-tree fencing & error propagation:
+        // 5a. Direct engine eviction during paused global-tree refresh aborts publication & shard prewarm.
+        dl_api.evict_tenant_cache(tenant);
+        paused_meta
+            .snapshot_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs
+            .gets
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs
+            .global_tree_head_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs
+            .pause_global_tree_head
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gt_ev_outcome = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(gt_ev_outcome.status, CacheWarmStatus::Accepted);
+        while counting_blobs
+            .global_tree_head_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        dl_engine.evict_tenant_cache(tenant);
+        counting_blobs
+            .pause_global_tree_head
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs.global_tree_head_release.notify_waiters();
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        assert!(
+            !dl_api
+                .global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, sharded_rec.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "direct eviction during global-tree refresh must block global-tree cache publication"
+        );
+        // Verify epoch-tagged global-tree cache entries are also invalidated on direct engine eviction.
+        let stale_ev = dl_engine.current_tenant_eviction_epoch(tenant);
+        dl_api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), sharded_rec.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            stale_ev,
+        );
+        assert!(
+            dl_api
+                .global_tree_cache
+                .read()
+                .unwrap()
+                .get(
+                    &(tenant, sharded_rec.id.index.as_str()),
+                    tokio::time::Instant::now(),
+                    stale_ev
+                )
+                .is_some()
+        );
+        dl_engine.evict_tenant_cache(tenant);
+        assert!(
+            dl_api
+                .global_tree_cache
+                .read()
+                .unwrap()
+                .get(
+                    &(tenant, sharded_rec.id.index.as_str()),
+                    tokio::time::Instant::now(),
+                    dl_engine.current_tenant_eviction_epoch(tenant)
+                )
+                .is_none(),
+            "stale eviction_epoch entry in global_tree_cache must be rejected after engine eviction"
+        );
+        assert_eq!(
+            paused_meta
+                .snapshot_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "evicted global-tree refresh must stop before scheduling shard prewarms"
+        );
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&key_dl)
+                .is_none()
+        );
+
+        // 5b. Failing global-tree read prevents `already_warm` even when all shards warm cleanly;
+        //     once global-tree read recovers, retry warms and establishes `already_warm`.
+        dl_api.evict_tenant_cache(tenant);
+        counting_blobs
+            .fail_global_tree_head
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gt_err_outcome = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(gt_err_outcome.status, CacheWarmStatus::Accepted);
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&key_dl)
+                .is_none(),
+            "failed global-tree read must prevent already_warm cooldown"
+        );
+
+        // 5c. Explicit 5s global-tree read timeout prevents `already_warm` cooldown even when
+        //     shard prewarms proceed cleanly afterward.
+        dl_api.evict_tenant_cache(tenant);
+        counting_blobs
+            .fail_global_tree_head
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs
+            .pause_global_tree_head
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gt_to_start = tokio::time::Instant::now();
+        let gt_to_outcome = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(gt_to_outcome.status, CacheWarmStatus::Accepted);
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        let gt_to_elapsed = gt_to_start.elapsed();
+        counting_blobs
+            .pause_global_tree_head
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        counting_blobs.global_tree_head_release.notify_waiters();
+        assert!(
+            gt_to_elapsed >= std::time::Duration::from_secs(5)
+                && gt_to_elapsed < WARM_HINT_TASK_DEADLINE,
+            "expected global-tree 5s timeout before task deadline, got {gt_to_elapsed:?}"
+        );
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&key_dl)
+                .is_none(),
+            "5s global-tree timeout must prevent already_warm cooldown"
+        );
+
+        let gt_ok_outcome = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(gt_ok_outcome.status, CacheWarmStatus::Accepted);
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        assert_eq!(
+            dl_api
+                .trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None)
+                .status,
+            CacheWarmStatus::AlreadyWarm
+        );
+
+        // 6. Small-budget cache admission rejection does not establish `already_warm` cooldown
+        //    (tested for both centroid RAM cache and base lexical RAM cache).
+        let tc_meta = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let tc_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let tiny_centroid_engine = Arc::new(
+            Engine::new(tc_meta.clone(), tc_blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_per_tenant_cache_budget(64)
+                .with_centroid_blocks(true),
+        );
+        let tiny_centroid_catalog = Arc::new(crate::catalog::MemoryCatalog::new(tc_meta));
+        let tiny_centroid_api = Arc::new(
+            Api::new(
+                Arc::clone(&tiny_centroid_engine),
+                tiny_centroid_catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "tiny-centroid-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        tiny_centroid_catalog
+            .create_bucket(tenant, "ns-tiny-centroid")
+            .await
+            .unwrap();
+        let tiny_c_rec = Arc::new(
+            tiny_centroid_catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    "ns-tiny-centroid",
+                    "default",
+                    &crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                    Vec::new(),
+                    1,
+                    crate::catalog::ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap(),
+        );
+        let tiny_c_shard = tiny_c_rec.effective_shards()[0].clone();
+        let tiny_c_w = tiny_centroid_engine
+            .claim_writer(&dl_principal, &tiny_c_shard, "tc-w")
+            .await
+            .unwrap();
+        tiny_centroid_engine
+            .apply(
+                &dl_principal,
+                &tiny_c_shard,
+                &tiny_c_w,
+                "tc-put",
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: "k-tc".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        tiny_centroid_engine
+            .checkpoint(&dl_principal, &tiny_c_shard, &tiny_c_w, 0)
+            .await
+            .unwrap();
+        tiny_centroid_engine.evict_tenant_cache(tenant);
+        assert_eq!(
+            tiny_centroid_api
+                .trigger_cache_warm_hint_fenced(Arc::clone(&tiny_c_rec), None)
+                .status,
+            CacheWarmStatus::Accepted
+        );
+        tiny_centroid_api
+            .wait_for_warm_hint(tenant, "ns-tiny-centroid", "default")
+            .await;
+        assert_eq!(
+            tiny_centroid_api
+                .trigger_cache_warm_hint_fenced(Arc::clone(&tiny_c_rec), None)
+                .status,
+            CacheWarmStatus::Accepted,
+            "centroid budget rejection must not establish already_warm cooldown"
+        );
+        tiny_centroid_api
+            .wait_for_warm_hint(tenant, "ns-tiny-centroid", "default")
+            .await;
+
+        #[cfg(feature = "lexical-search")]
+        {
+            let tl_meta = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+            let tl_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let tiny_lex_engine = Arc::new(
+                Engine::new(tl_meta.clone(), tl_blobs)
+                    .with_vector_only_checkpoints(true)
+                    .with_checkpoint_cache(8 * 1024 * 1024)
+                    .with_centroid_blocks(true),
+            );
+            let tiny_lex_catalog = Arc::new(crate::catalog::MemoryCatalog::new(tl_meta));
+            let tiny_lex_api = Arc::new(
+                Api::new(
+                    Arc::clone(&tiny_lex_engine),
+                    tiny_lex_catalog.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "tiny-lex-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            tiny_lex_catalog
+                .create_bucket(tenant, "ns-tiny-lex")
+                .await
+                .unwrap();
+            let tiny_l_rec = Arc::new(
+                tiny_lex_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-tiny-lex",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        1,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let tiny_l_shard = tiny_l_rec.effective_shards()[0].clone();
+            let tiny_l_w = tiny_lex_engine
+                .claim_writer(&dl_principal, &tiny_l_shard, "tl-w")
+                .await
+                .unwrap();
+            tiny_lex_engine
+                .apply(
+                    &dl_principal,
+                    &tiny_l_shard,
+                    &tiny_l_w,
+                    "tl-put",
+                    vec![Mutation::Upsert {
+                        document: crate::model::Document {
+                            key: "k-tl".into(),
+                            vector: vec![1.0, 0.0],
+                            metadata: Default::default(),
+                            text: Some("searchable lexical pack content".into()),
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+            tiny_lex_engine
+                .checkpoint(&dl_principal, &tiny_l_shard, &tiny_l_w, 0)
+                .await
+                .unwrap();
+            tiny_lex_engine.evict_tenant_cache(tenant);
+            tiny_lex_engine.set_base_text_index_cache_max_bytes_for_test(1);
+            assert_eq!(
+                tiny_lex_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&tiny_l_rec), None)
+                    .status,
+                CacheWarmStatus::Accepted
+            );
+            tiny_lex_api
+                .wait_for_warm_hint(tenant, "ns-tiny-lex", "default")
+                .await;
+            assert_eq!(
+                tiny_lex_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&tiny_l_rec), None)
+                    .status,
+                CacheWarmStatus::Accepted,
+                "lexical RAM cache budget rejection must not establish already_warm cooldown"
+            );
+            tiny_lex_api
+                .wait_for_warm_hint(tenant, "ns-tiny-lex", "default")
+                .await;
+        }
+
+        // 7a. Direct engine eviction supersedes an active blocked warm flight cleanly:
+        //     replacement hint returns `Accepted` (not `InFlight`) and aborts the fenced flight.
+        dl_api.evict_tenant_cache(tenant);
+        paused_meta
+            .snapshot_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        paused_meta
+            .pause_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first_act = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(first_act.status, CacheWarmStatus::Accepted);
+        while paused_meta
+            .snapshot_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        let mut first_done = dl_api
+            .subscribe_warm_hint_done(tenant, "ns-deadline", "default")
+            .expect("first warm flight must be registered in_flight");
+        dl_engine.evict_tenant_cache(tenant);
+        let replacement_act = dl_api.trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None);
+        assert_eq!(
+            replacement_act.status,
+            CacheWarmStatus::Accepted,
+            "direct engine eviction must supersede fenced in-flight warm hint rather than returning InFlight"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            first_done.wait_for(|done| *done),
+        )
+        .await
+        .expect("superseded flight must drop and signal done without waiting on unpaused read")
+        .expect("superseded watch channel must signal completion");
+        paused_meta
+            .pause_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        paused_meta.snapshot_release.notify_waiters();
+        dl_api
+            .wait_for_warm_hint(tenant, "ns-deadline", "default")
+            .await;
+        assert_eq!(
+            dl_api
+                .trigger_cache_warm_hint_fenced(Arc::clone(&sharded_rec), None)
+                .status,
+            CacheWarmStatus::AlreadyWarm
+        );
+
+        // 7b. Namespace replacement invalidates `index_cache` atomically with `index_cache_epoch`
+        //     bump before evicting shards, preventing a concurrent hint inside the invalidation
+        //     window from reading or scheduling the stale physical index.
+        let cached_stale = dl_api
+            .lookup_read_index(tenant, "ns-deadline", "default")
+            .await
+            .unwrap();
+        let pre_repl_idx_ep = dl_api.index_cache_epoch.load(Ordering::Acquire);
+        let pre_repl_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+        dl_catalog
+            .delete_index(tenant, "ns-deadline", "default")
+            .await
+            .unwrap();
+        let replacement_rec = Arc::new(
+            dl_catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    "ns-deadline",
+                    "default",
+                    &crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                    Vec::new(),
+                    MAX_WARM_HINT_SHARDS,
+                    crate::catalog::ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_ne!(cached_stale.id, replacement_rec.id);
+        let mut saw_invalidated_window = false;
+        let (refreshed, changed) = dl_api
+            .refresh_cached_read_index_with_hook(
+                tenant,
+                "ns-deadline",
+                "default",
+                &cached_stale,
+                || {
+                    saw_invalidated_window = true;
+                    assert!(
+                        dl_api
+                            .index_cache
+                            .read()
+                            .unwrap()
+                            .get(
+                                &(tenant, "ns-deadline", "default"),
+                                tokio::time::Instant::now()
+                            )
+                            .is_none(),
+                        "stale cached index must already be invalidated right after epoch bump"
+                    );
+                    assert_eq!(
+                        dl_api
+                            .trigger_cache_warm_hint_fenced(
+                                Arc::clone(&cached_stale),
+                                Some((pre_repl_idx_ep, pre_repl_ev_ep)),
+                            )
+                            .status,
+                        CacheWarmStatus::Skipped,
+                        "concurrent hint for stale physical index inside replacement window must skip"
+                    );
+                },
+            )
+            .await
+            .unwrap();
+        assert!(saw_invalidated_window);
+        assert!(changed);
+        assert_eq!(refreshed.id, replacement_rec.id);
+        let post_refresh = dl_api
+            .lookup_read_index(tenant, "ns-deadline", "default")
+            .await
+            .unwrap();
+        assert_eq!(post_refresh.id, replacement_rec.id);
+
+        // 7c. Delayed hint across TTL expiry (both expired-in-cache and pruned-before-fill)
+        //     cannot supersede an active replacement physical-index warm flight.
+        for prune_before_replacement_lookup in [false, true] {
+            dl_api.evict_tenant_cache(tenant);
+            paused_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let old_rec = dl_api
+                .lookup_read_index(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            let old_idx_ep = dl_api.index_cache_epoch.load(Ordering::Acquire);
+            let old_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+            if prune_before_replacement_lookup {
+                dl_api
+                    .index_cache
+                    .write()
+                    .unwrap()
+                    .invalidate(tenant, "ns-deadline", "default");
+            } else {
+                tokio::time::advance(INDEX_RECORD_CACHE_TTL + std::time::Duration::from_secs(1))
+                    .await;
+            }
+            dl_catalog
+                .delete_index(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            let new_rec = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-deadline",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(old_rec.id, new_rec.id);
+            paused_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            paused_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let hint_b = dl_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            assert_eq!(hint_b.status, CacheWarmStatus::Accepted);
+            while paused_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            let new_flight_epoch = dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-deadline", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(
+                        Arc::clone(&old_rec),
+                        Some((old_idx_ep, old_ev_ep)),
+                    )
+                    .status,
+                CacheWarmStatus::Skipped
+            );
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&old_rec), None)
+                    .status,
+                CacheWarmStatus::Skipped,
+                "stale physical index must never supersede newer physical flight"
+            );
+            assert!(
+                dl_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_dl, new_flight_epoch),
+                "delayed stale hint must leave newer physical flight intact"
+            );
+            // Extend with both A and B pruned from index_cache (no epoch advance):
+            // delayed registration for A carrying expected epochs must still skip.
+            dl_api
+                .index_cache
+                .write()
+                .unwrap()
+                .invalidate(tenant, "ns-deadline", "default");
+            let cur_idx_ep = dl_api.index_cache_epoch.load(Ordering::Acquire);
+            let cur_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(
+                        Arc::clone(&old_rec),
+                        Some((old_idx_ep, old_ev_ep)),
+                    )
+                    .status,
+                CacheWarmStatus::Skipped,
+                "delayed registration with old epochs must skip when both records are pruned"
+            );
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(
+                        Arc::clone(&old_rec),
+                        Some((cur_idx_ep, cur_ev_ep)),
+                    )
+                    .status,
+                CacheWarmStatus::Skipped,
+                "fenced registration for pruned key must skip even under current epochs"
+            );
+            assert!(
+                dl_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_dl, new_flight_epoch),
+                "pruned-cache fence must leave newer physical flight intact"
+            );
+            paused_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            paused_meta.snapshot_release.notify_waiters();
+            dl_api
+                .wait_for_warm_hint(tenant, "ns-deadline", "default")
+                .await;
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&new_rec), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+        }
+
+        // 7d. Delayed obsolete catalog lookup A completing after invalidation + replacement B
+        //     must not evict B or abort B's active warm flight.
+        struct DelayedGetIndexCatalog {
+            inner: Arc<crate::catalog::MemoryCatalog>,
+            pending_gate: std::sync::Mutex<Option<crate::api::query_capacity_tests::CatalogGate>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::catalog::Catalog for DelayedGetIndexCatalog {
+            async fn create_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.create_bucket(tenant, name).await
+            }
+
+            async fn get_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.get_bucket(tenant, name).await
+            }
+
+            async fn list_buckets(
+                &self,
+                tenant: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+            {
+                self.inner.list_buckets(tenant, request).await
+            }
+
+            async fn create_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                self.inner.create_index(tenant, bucket, name, schema).await
+            }
+
+            async fn get_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                let result = self.inner.get_index(tenant, bucket, name).await;
+                let gate = self.pending_gate.lock().unwrap().take();
+                if let Some((entered_tx, release_rx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                }
+                result
+            }
+
+            async fn list_indexes(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+                self.inner.list_indexes(tenant, bucket, request).await
+            }
+        }
+
+        {
+            let delayed_meta = Arc::new(PausedSnapshotMetadata {
+                inner: crate::metadata::memory::MemoryMetadata::new(),
+                snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+                pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+                panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+                snapshot_release: tokio::sync::Notify::new(),
+            });
+            let delayed_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let delayed_engine = Arc::new(
+                Engine::with_limits(
+                    delayed_meta.clone(),
+                    delayed_blobs,
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+            );
+            let delayed_memory = Arc::new(crate::catalog::MemoryCatalog::new(delayed_meta.clone()));
+            let delayed_gated = Arc::new(DelayedGetIndexCatalog {
+                inner: Arc::clone(&delayed_memory),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let delayed_api = Arc::new(
+                Api::new(
+                    Arc::clone(&delayed_engine),
+                    delayed_gated.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-delayed-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            delayed_memory
+                .create_bucket(tenant, "ns-delayed")
+                .await
+                .unwrap();
+            let rec_a = Arc::new(
+                delayed_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-delayed",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *delayed_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let delayed_a = tokio::spawn({
+                let api = Arc::clone(&delayed_api);
+                async move {
+                    api.hint_cache_warm_lookup_and_trigger(tenant, "ns-delayed", "default")
+                        .await
+                }
+            });
+            entered_rx.await.unwrap();
+
+            delayed_memory
+                .delete_index(tenant, "ns-delayed", "default")
+                .await
+                .unwrap();
+            let rec_b = Arc::new(
+                delayed_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-delayed",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(rec_a.id, rec_b.id);
+            delayed_api.invalidate_cached_index(tenant, "ns-delayed", "default");
+
+            delayed_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            delayed_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let res_b = delayed_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-delayed", "default")
+                .await
+                .unwrap();
+            assert_eq!(res_b.status, CacheWarmStatus::Accepted);
+            while delayed_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            let key_delayed = IndexCacheKey(tenant.into(), "ns-delayed".into(), "default".into());
+            let b_flight_epoch = delayed_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-delayed", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            let b_idx_ep = delayed_api.index_cache_epoch.load(Ordering::Acquire);
+            let b_ev_ep = delayed_engine.current_tenant_eviction_epoch(tenant);
+
+            // Resume delayed lookup A after B is installed and warming.
+            let _ = release_tx.send(());
+            let delayed_res = delayed_a.await.unwrap().unwrap();
+            assert_eq!(delayed_res.status, CacheWarmStatus::Skipped);
+            assert_eq!(
+                delayed_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-delayed", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(rec_b.id.clone()),
+                "obsolete catalog lookup A must not evict replacement B from index_cache"
+            );
+            assert_eq!(
+                delayed_api.index_cache_epoch.load(Ordering::Acquire),
+                b_idx_ep
+            );
+            assert_eq!(
+                delayed_engine.current_tenant_eviction_epoch(tenant),
+                b_ev_ep
+            );
+            assert!(
+                delayed_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_delayed, b_flight_epoch),
+                "obsolete catalog lookup A must not abort B's active warm flight"
+            );
+
+            delayed_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            delayed_meta.snapshot_release.notify_waiters();
+            delayed_api
+                .wait_for_warm_hint(tenant, "ns-delayed", "default")
+                .await;
+            assert_eq!(
+                delayed_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&rec_b), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+        }
+
+        // 7e. Tenant eviction invalidates `index_cache` atomically with `index_cache_epoch`
+        //     before engine eviction and tracker invalidation, preventing a hint from pairing an
+        //     old cached record with post-eviction epochs.
+        let cached_before = dl_api
+            .lookup_read_index(tenant, "ns-deadline", "default")
+            .await
+            .unwrap();
+        let pre_evict_idx_ep = dl_api.index_cache_epoch.load(Ordering::Acquire);
+        let pre_evict_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+        let mut saw_evict_hook = false;
+        dl_api.evict_tenant_cache_with_hook(tenant, || {
+            saw_evict_hook = true;
+            assert!(
+                dl_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-deadline", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .is_none(),
+                "index_cache entry must already be removed when index_cache_epoch advances"
+            );
+            let post_bump_idx_ep = dl_api.index_cache_epoch.load(Ordering::Acquire);
+            assert!(post_bump_idx_ep > pre_evict_idx_ep);
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(
+                        Arc::clone(&cached_before),
+                        Some((pre_evict_idx_ep, pre_evict_ev_ep)),
+                    )
+                    .status,
+                CacheWarmStatus::Skipped
+            );
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(
+                        Arc::clone(&cached_before),
+                        Some((post_bump_idx_ep, pre_evict_ev_ep)),
+                    )
+                    .status,
+                CacheWarmStatus::Skipped
+            );
+        });
+        assert!(saw_evict_hook);
+        assert!(
+            dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .keys()
+                .all(|k| k.0 != tenant)
+        );
+
+        // 7f. Delayed background refresh for pruned record A must not evict or replace
+        //     replacement B installed at the same index_cache_epoch.
+        {
+            let bg_meta = Arc::new(PausedSnapshotMetadata {
+                inner: crate::metadata::memory::MemoryMetadata::new(),
+                snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+                pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+                panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+                snapshot_release: tokio::sync::Notify::new(),
+            });
+            let bg_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let bg_engine = Arc::new(
+                Engine::with_limits(
+                    bg_meta.clone(),
+                    bg_blobs,
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+            );
+            let bg_memory = Arc::new(crate::catalog::MemoryCatalog::new(bg_meta.clone()));
+            let bg_gated = Arc::new(DelayedGetIndexCatalog {
+                inner: Arc::clone(&bg_memory),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let bg_api = Arc::new(
+                Api::new(
+                    Arc::clone(&bg_engine),
+                    bg_gated.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-bg-stale-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            bg_memory
+                .create_bucket(tenant, "ns-bg-stale")
+                .await
+                .unwrap();
+            let rec_a = Arc::new(
+                bg_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-bg-stale",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let cached_a = bg_api
+                .lookup_read_index(tenant, "ns-bg-stale", "default")
+                .await
+                .unwrap();
+            assert_eq!(cached_a.id, rec_a.id);
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2 + std::time::Duration::from_secs(1))
+                .await;
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *bg_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let hit_a = bg_api
+                .lookup_read_index(tenant, "ns-bg-stale", "default")
+                .await
+                .unwrap();
+            assert_eq!(hit_a.id, rec_a.id);
+            entered_rx.await.unwrap();
+
+            // Prune A directly from index_cache without bumping index_cache_epoch.
+            bg_api
+                .index_cache
+                .write()
+                .unwrap()
+                .invalidate(tenant, "ns-bg-stale", "default");
+            bg_memory
+                .delete_index(tenant, "ns-bg-stale", "default")
+                .await
+                .unwrap();
+            let rec_b = Arc::new(
+                bg_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-bg-stale",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(rec_a.id, rec_b.id);
+            bg_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            bg_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let res_b = bg_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-bg-stale", "default")
+                .await
+                .unwrap();
+            assert_eq!(res_b.status, CacheWarmStatus::Accepted);
+            while bg_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            let key_bg = IndexCacheKey(tenant.into(), "ns-bg-stale".into(), "default".into());
+            let b_flight_epoch = bg_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-bg-stale", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            let b_idx_ep = bg_api.index_cache_epoch.load(Ordering::Acquire);
+            let b_ev_ep = bg_engine.current_tenant_eviction_epoch(tenant);
+
+            // Resume delayed background refresh holding stale catalog result A.
+            let _ = release_tx.send(());
+            while !bg_api.index_cache_bg_inflight.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                bg_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-bg-stale", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(rec_b.id.clone()),
+                "delayed bg refresh after pruning A must not replace B"
+            );
+            assert_eq!(bg_api.index_cache_epoch.load(Ordering::Acquire), b_idx_ep);
+            assert_eq!(bg_engine.current_tenant_eviction_epoch(tenant), b_ev_ep);
+            assert!(
+                bg_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_bg, b_flight_epoch),
+                "delayed bg refresh after pruning A must not abort B's warm flight"
+            );
+            bg_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            bg_meta.snapshot_release.notify_waiters();
+            bg_api
+                .wait_for_warm_hint(tenant, "ns-bg-stale", "default")
+                .await;
+            assert_eq!(
+                bg_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&rec_b), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+        }
+
+        // 7g. Deferred replacement path leaves newer cache entry intact on lost epoch fence
+        //     and on same-epoch intervening refill, while preserving replacement warm flights
+        //     and tenant/global-tree epochs during retired-index cleanup.
+        for bump_epoch_in_window in [true, false] {
+            dl_api.evict_tenant_cache(tenant);
+            paused_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let old_rec = dl_api
+                .lookup_read_index(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            dl_catalog
+                .delete_index(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            let intermediate_rec = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-deadline",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let mut distinct_c = (*intermediate_rec).clone();
+            distinct_c.id.index = format!("{}-concurrent-c", intermediate_rec.id.index);
+            let distinct_c = Arc::new(distinct_c);
+            paused_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut c_flight_epoch = 0;
+            let mut hook_ev_ep = 0;
+            let mut hook_gt_ep = 0;
+            let (_, changed) = dl_api
+                .refresh_cached_read_index_with_hook(
+                    tenant,
+                    "ns-deadline",
+                    "default",
+                    &old_rec,
+                    || {
+                        if bump_epoch_in_window {
+                            dl_api.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let hook_idx_ep = dl_api.index_cache_epoch.load(Ordering::Acquire);
+                        hook_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+                        hook_gt_ep = dl_api.global_tree_epoch.load(Ordering::Acquire);
+                        dl_api.index_cache.write().unwrap().insert(
+                            IndexCacheKey(tenant.into(), "ns-deadline".into(), "default".into()),
+                            Arc::clone(&distinct_c),
+                            tokio::time::Instant::now(),
+                        );
+                        let reg = dl_api.trigger_cache_warm_hint_fenced(
+                            Arc::clone(&distinct_c),
+                            Some((hook_idx_ep, hook_ev_ep)),
+                        );
+                        assert_eq!(reg.status, CacheWarmStatus::Accepted);
+                        c_flight_epoch = dl_api
+                            .warm_hint_tracker
+                            .lock()
+                            .unwrap()
+                            .in_flight
+                            .get(&(tenant, "ns-deadline", "default") as &dyn IndexKeyRef)
+                            .unwrap()
+                            .epoch;
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(changed);
+            assert_eq!(
+                dl_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-deadline", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(distinct_c.id.clone()),
+                "intervening refill during replacement window must never be invalidated or overwritten"
+            );
+            assert!(
+                dl_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_dl, c_flight_epoch),
+                "retired-index cleanup must preserve replacement warm flight"
+            );
+            assert_eq!(dl_engine.current_tenant_eviction_epoch(tenant), hook_ev_ep);
+            assert_eq!(dl_api.global_tree_epoch.load(Ordering::Acquire), hook_gt_ep);
+            paused_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            paused_meta.snapshot_release.notify_waiters();
+            dl_api
+                .wait_for_warm_hint(tenant, "ns-deadline", "default")
+                .await;
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&distinct_c), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+        }
+
+        // 7h. Delayed explicit `refresh_cached_read_index` (both Ok(changed) and Err(NotFound))
+        //     must not invalidate newly installed B or cancel B's warm flight.
+        {
+            let rf_meta = Arc::new(PausedSnapshotMetadata {
+                inner: crate::metadata::memory::MemoryMetadata::new(),
+                snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+                pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+                panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+                snapshot_release: tokio::sync::Notify::new(),
+            });
+            let rf_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let rf_engine = Arc::new(
+                Engine::with_limits(
+                    rf_meta.clone(),
+                    rf_blobs,
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+            );
+            let rf_memory = Arc::new(crate::catalog::MemoryCatalog::new(rf_meta.clone()));
+            let rf_gated = Arc::new(DelayedGetIndexCatalog {
+                inner: Arc::clone(&rf_memory),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let rf_api = Arc::new(
+                Api::new(
+                    Arc::clone(&rf_engine),
+                    rf_gated.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-refresh-race-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+
+            // Sub-case (a): Ok(changed) refresh holding A2 while B installs and warms
+            //              (both with B still resident and with B evicted by capacity).
+            for evict_b_by_capacity in [false, true] {
+                let ns_name = if evict_b_by_capacity {
+                    "ns-refresh-cap"
+                } else {
+                    "ns-refresh-changed"
+                };
+                rf_memory.create_bucket(tenant, ns_name).await.unwrap();
+                let a1 = Arc::new(
+                    rf_memory
+                        .create_sharded_index_with_routing(
+                            tenant,
+                            ns_name,
+                            "default",
+                            &crate::model::IndexSchema {
+                                version: crate::model::FORMAT_VERSION,
+                                dimension: 2,
+                                metric: crate::model::Metric::Cosine,
+                            },
+                            Vec::new(),
+                            MAX_WARM_HINT_SHARDS,
+                            crate::catalog::ShardRouting::KeyHash,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                rf_memory
+                    .delete_index(tenant, ns_name, "default")
+                    .await
+                    .unwrap();
+                let a2 = Arc::new(
+                    rf_memory
+                        .create_sharded_index_with_routing(
+                            tenant,
+                            ns_name,
+                            "default",
+                            &crate::model::IndexSchema {
+                                version: crate::model::FORMAT_VERSION,
+                                dimension: 2,
+                                metric: crate::model::Metric::Cosine,
+                            },
+                            Vec::new(),
+                            MAX_WARM_HINT_SHARDS,
+                            crate::catalog::ShardRouting::KeyHash,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                *rf_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+                let delayed_rf = tokio::spawn({
+                    let api = Arc::clone(&rf_api);
+                    let stale = Arc::clone(&a1);
+                    async move {
+                        api.refresh_cached_read_index(tenant, ns_name, "default", &stale)
+                            .await
+                    }
+                });
+                entered_rx.await.unwrap();
+                rf_memory
+                    .delete_index(tenant, ns_name, "default")
+                    .await
+                    .unwrap();
+                let rec_b = Arc::new(
+                    rf_memory
+                        .create_sharded_index_with_routing(
+                            tenant,
+                            ns_name,
+                            "default",
+                            &crate::model::IndexSchema {
+                                version: crate::model::FORMAT_VERSION,
+                                dimension: 2,
+                                metric: crate::model::Metric::Cosine,
+                            },
+                            Vec::new(),
+                            MAX_WARM_HINT_SHARDS,
+                            crate::catalog::ShardRouting::KeyHash,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                assert_ne!(a2.id, rec_b.id);
+                rf_api.invalidate_cached_index(tenant, ns_name, "default");
+                rf_meta
+                    .snapshot_entered
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                rf_meta
+                    .pause_snapshot
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let res_b = rf_api
+                    .hint_cache_warm_lookup_and_trigger(tenant, ns_name, "default")
+                    .await
+                    .unwrap();
+                assert_eq!(res_b.status, CacheWarmStatus::Accepted);
+                while rf_meta
+                    .snapshot_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    tokio::task::yield_now().await;
+                }
+                let key_rf = IndexCacheKey(tenant.into(), ns_name.into(), "default".into());
+                let b_flight_epoch = rf_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .get(&(tenant, ns_name, "default") as &dyn IndexKeyRef)
+                    .unwrap()
+                    .epoch;
+                let b_idx_ep = rf_api.index_cache_epoch.load(Ordering::Acquire);
+                let b_ev_ep = rf_engine.current_tenant_eviction_epoch(tenant);
+                if evict_b_by_capacity {
+                    let mut cache = rf_api.index_cache.write().unwrap();
+                    let dummy_now = tokio::time::Instant::now();
+                    for i in 0..MAX_CACHED_INDEX_RECORDS {
+                        cache.insert(
+                            IndexCacheKey(tenant.into(), format!("rf-dummy-{i}"), "default".into()),
+                            Arc::clone(&rec_b),
+                            dummy_now,
+                        );
+                    }
+                    assert!(
+                        cache
+                            .get(&(tenant, ns_name, "default"), dummy_now)
+                            .is_none(),
+                        "capacity pressure must evict B without bumping index_cache_epoch"
+                    );
+                }
+                let _ = release_tx.send(());
+                let _ = delayed_rf.await.unwrap().unwrap();
+                let expected_cached = if evict_b_by_capacity {
+                    None
+                } else {
+                    Some(rec_b.id.clone())
+                };
+                assert_eq!(
+                    rf_api
+                        .index_cache
+                        .read()
+                        .unwrap()
+                        .get(&(tenant, ns_name, "default"), tokio::time::Instant::now())
+                        .map(|(r, _)| r.id.clone()),
+                    expected_cached
+                );
+                assert_eq!(rf_api.index_cache_epoch.load(Ordering::Acquire), b_idx_ep);
+                assert_eq!(rf_engine.current_tenant_eviction_epoch(tenant), b_ev_ep);
+                assert!(
+                    rf_api
+                        .warm_hint_tracker
+                        .lock()
+                        .unwrap()
+                        .is_flight_current(&key_rf, b_flight_epoch)
+                );
+                rf_meta
+                    .pause_snapshot
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                rf_meta.snapshot_release.notify_waiters();
+                rf_api.wait_for_warm_hint(tenant, ns_name, "default").await;
+                assert_eq!(
+                    rf_api
+                        .trigger_cache_warm_hint_fenced(Arc::clone(&rec_b), None)
+                        .status,
+                    CacheWarmStatus::AlreadyWarm
+                );
+            }
+
+            // Sub-case (b): Err(NotFound) refresh holding NotFound while B installs and warms.
+            rf_memory
+                .create_bucket(tenant, "ns-refresh-notfound")
+                .await
+                .unwrap();
+            let old_nf = Arc::new(
+                rf_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-refresh-notfound",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            rf_memory
+                .delete_index(tenant, "ns-refresh-notfound", "default")
+                .await
+                .unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *rf_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let delayed_nf = tokio::spawn({
+                let api = Arc::clone(&rf_api);
+                let stale = Arc::clone(&old_nf);
+                async move {
+                    api.refresh_cached_read_index(tenant, "ns-refresh-notfound", "default", &stale)
+                        .await
+                }
+            });
+            entered_rx.await.unwrap();
+            let new_nf = Arc::new(
+                rf_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-refresh-notfound",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            rf_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            rf_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let res_nf = rf_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-refresh-notfound", "default")
+                .await
+                .unwrap();
+            assert_eq!(res_nf.status, CacheWarmStatus::Accepted);
+            while rf_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            let key_nf = IndexCacheKey(
+                tenant.into(),
+                "ns-refresh-notfound".into(),
+                "default".into(),
+            );
+            let nf_flight_epoch = rf_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-refresh-notfound", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            let nf_idx_ep = rf_api.index_cache_epoch.load(Ordering::Acquire);
+            let nf_ev_ep = rf_engine.current_tenant_eviction_epoch(tenant);
+            let _ = release_tx.send(());
+            assert!(delayed_nf.await.unwrap().is_err());
+            assert_eq!(
+                rf_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-refresh-notfound", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(new_nf.id.clone())
+            );
+            assert_eq!(rf_api.index_cache_epoch.load(Ordering::Acquire), nf_idx_ep);
+            assert_eq!(rf_engine.current_tenant_eviction_epoch(tenant), nf_ev_ep);
+            assert!(
+                rf_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_nf, nf_flight_epoch)
+            );
+            rf_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            rf_meta.snapshot_release.notify_waiters();
+            rf_api
+                .wait_for_warm_hint(tenant, "ns-refresh-notfound", "default")
+                .await;
+            assert_eq!(
+                rf_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&new_nf), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+
+            // Sub-case (c): Ok(unchanged) refresh holding A across B install + capacity eviction.
+            rf_memory
+                .create_bucket(tenant, "ns-refresh-unchanged")
+                .await
+                .unwrap();
+            let same_a = Arc::new(
+                rf_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-refresh-unchanged",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let _ = rf_api
+                .lookup_read_index(tenant, "ns-refresh-unchanged", "default")
+                .await
+                .unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *rf_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let delayed_unchanged = tokio::spawn({
+                let api = Arc::clone(&rf_api);
+                let stale = Arc::clone(&same_a);
+                async move {
+                    api.refresh_cached_read_index(tenant, "ns-refresh-unchanged", "default", &stale)
+                        .await
+                }
+            });
+            entered_rx.await.unwrap();
+            rf_memory
+                .delete_index(tenant, "ns-refresh-unchanged", "default")
+                .await
+                .unwrap();
+            let same_b = Arc::new(
+                rf_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-refresh-unchanged",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            rf_api.invalidate_cached_index(tenant, "ns-refresh-unchanged", "default");
+            rf_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            rf_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let res_same_b = rf_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-refresh-unchanged", "default")
+                .await
+                .unwrap();
+            assert_eq!(res_same_b.status, CacheWarmStatus::Accepted);
+            while rf_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            {
+                let mut cache = rf_api.index_cache.write().unwrap();
+                let dummy_now = tokio::time::Instant::now();
+                for i in 0..MAX_CACHED_INDEX_RECORDS {
+                    cache.insert(
+                        IndexCacheKey(
+                            tenant.into(),
+                            format!("rf-unchanged-dummy-{i}"),
+                            "default".into(),
+                        ),
+                        Arc::clone(&same_b),
+                        dummy_now,
+                    );
+                }
+                assert!(
+                    cache
+                        .get(&(tenant, "ns-refresh-unchanged", "default"), dummy_now)
+                        .is_none()
+                );
+            }
+            let _ = release_tx.send(());
+            let (_, unchanged_flag) = delayed_unchanged.await.unwrap().unwrap();
+            assert!(!unchanged_flag);
+            assert!(
+                rf_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-refresh-unchanged", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .is_none(),
+                "delayed unchanged refresh must not reinsert stale A after B was evicted by capacity"
+            );
+            rf_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            rf_meta.snapshot_release.notify_waiters();
+            rf_api
+                .wait_for_warm_hint(tenant, "ns-refresh-unchanged", "default")
+                .await;
+
+            // Sub-case (d): deferred insertion window checks slot_version after capacity eviction.
+            rf_memory
+                .create_bucket(tenant, "ns-refresh-deferred")
+                .await
+                .unwrap();
+            let def_a = Arc::new(
+                rf_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-refresh-deferred",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let _ = rf_api
+                .lookup_read_index(tenant, "ns-refresh-deferred", "default")
+                .await
+                .unwrap();
+            rf_memory
+                .delete_index(tenant, "ns-refresh-deferred", "default")
+                .await
+                .unwrap();
+            let def_b = Arc::new(
+                rf_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-refresh-deferred",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let mut gate_b: Option<Arc<tokio::sync::Mutex<()>>> = None;
+            let (_, def_changed) = rf_api
+                .refresh_cached_read_index_with_hook(
+                    tenant,
+                    "ns-refresh-deferred",
+                    "default",
+                    &def_a,
+                    || {
+                        let registered = acquire_flight_gate(
+                            &rf_api.index_cache_inflight,
+                            &(tenant, "ns-refresh-deferred", "default") as &dyn IndexKeyRef,
+                            || {
+                                IndexCacheKey(
+                                    tenant.into(),
+                                    "ns-refresh-deferred".into(),
+                                    "default".into(),
+                                )
+                            },
+                        );
+                        gate_b = Some(registered);
+                        let mut cache = rf_api.index_cache.write().unwrap();
+                        let dummy_now = tokio::time::Instant::now();
+                        cache.insert(
+                            IndexCacheKey(
+                                tenant.into(),
+                                "ns-refresh-deferred".into(),
+                                "default".into(),
+                            ),
+                            Arc::clone(&def_b),
+                            dummy_now,
+                        );
+                        for i in 0..MAX_CACHED_INDEX_RECORDS {
+                            cache.insert(
+                                IndexCacheKey(
+                                    tenant.into(),
+                                    format!("rf-def-dummy-{i}"),
+                                    "default".into(),
+                                ),
+                                Arc::clone(&def_b),
+                                dummy_now,
+                            );
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(def_changed);
+            let surviving_gate = rf_api
+                .index_cache_inflight
+                .lock()
+                .unwrap()
+                .get(&(tenant, "ns-refresh-deferred", "default") as &dyn IndexKeyRef)
+                .and_then(std::sync::Weak::upgrade)
+                .expect("replacement lookup gate registered after invalidation must remain intact");
+            assert!(
+                Arc::ptr_eq(&surviving_gate, gate_b.as_ref().unwrap()),
+                "refresh cleanup must not remove replacement lookup B's inflight gate"
+            );
+            drop(surviving_gate);
+            drop(gate_b);
+            assert!(
+                rf_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-refresh-deferred", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .is_none(),
+                "deferred refresh insert must see bumped slot_version after B was inserted and capacity-evicted"
+            );
+        }
+
+        // 7i. Deterministic saturation (MAX_CONCURRENT_WARM_HINTS = 4), in_flight deduplication,
+        //     5th skipped response, and post-drain accepted response under paused virtual time.
+        let sat_meta = Arc::new(PausedSnapshotMetadata {
+            inner: crate::metadata::memory::MemoryMetadata::new(),
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+            pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+            panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+            snapshot_release: tokio::sync::Notify::new(),
+        });
+        let sat_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let sat_engine = Arc::new(
+            Engine::with_limits(
+                sat_meta.clone(),
+                sat_blobs,
+                crate::engine::EngineLimits {
+                    background_operations: 8,
+                    ..crate::engine::EngineLimits::default()
+                },
+            )
+            .unwrap()
+            .with_checkpoint_cache(8 * 1024 * 1024)
+            .with_centroid_blocks(true),
+        );
+        let sat_catalog = Arc::new(crate::catalog::MemoryCatalog::new(sat_meta.clone()));
+        let sat_api = Arc::new(
+            Api::new(
+                Arc::clone(&sat_engine),
+                sat_catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "warm-sat-det-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        for i in 0..=4 {
+            let ns = format!("sat-det-{i}");
+            sat_catalog.create_bucket(tenant, &ns).await.unwrap();
+            sat_catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    &ns,
+                    "default",
+                    &crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                    Vec::new(),
+                    MAX_WARM_HINT_SHARDS,
+                    crate::catalog::ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap();
+        }
+        sat_meta
+            .pause_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for i in 0..4 {
+            let ns = format!("sat-det-{i}");
+            let res = sat_api
+                .hint_cache_warm_lookup_and_trigger(tenant, &ns, "default")
+                .await
+                .unwrap();
+            assert_eq!(res.status, CacheWarmStatus::Accepted);
+            assert_eq!(res.shards_scheduled, MAX_WARM_HINT_SHARDS);
+        }
+        while sat_meta
+            .snapshot_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 4
+        {
+            tokio::task::yield_now().await;
+        }
+        let dup = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-0", "default")
+            .await
+            .unwrap();
+        assert_eq!(dup.status, CacheWarmStatus::InFlight);
+        assert_eq!(dup.shards_scheduled, 0);
+        let fifth = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-4", "default")
+            .await
+            .unwrap();
+        assert_eq!(fifth.status, CacheWarmStatus::Skipped);
+        assert_eq!(fifth.shards_scheduled, 0);
+        sat_meta
+            .pause_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        sat_meta.snapshot_release.notify_waiters();
+        for i in 0..4 {
+            let ns = format!("sat-det-{i}");
+            sat_api.wait_for_warm_hint(tenant, &ns, "default").await;
+        }
+        let post_drain = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-4", "default")
+            .await
+            .unwrap();
+        assert_eq!(post_drain.status, CacheWarmStatus::Accepted);
+        sat_api
+            .wait_for_warm_hint(tenant, "sat-det-4", "default")
+            .await;
+        let post_warm = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-4", "default")
+            .await
+            .unwrap();
+        assert_eq!(post_warm.status, CacheWarmStatus::AlreadyWarm);
+
+        // 7j. Overlapping same-epoch flight gates cannot evict or overwrite a replacement,
+        //     even when replacement B is later evicted by cache capacity pressure.
+        for evict_b_by_capacity in [false, true] {
+            let overlap_meta = Arc::new(PausedSnapshotMetadata {
+                inner: crate::metadata::memory::MemoryMetadata::new(),
+                snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+                pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+                panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+                snapshot_release: tokio::sync::Notify::new(),
+            });
+            let overlap_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let overlap_engine = Arc::new(
+                Engine::with_limits(
+                    overlap_meta.clone(),
+                    overlap_blobs,
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+            );
+            let overlap_memory = Arc::new(crate::catalog::MemoryCatalog::new(overlap_meta.clone()));
+            let overlap_gated = Arc::new(DelayedGetIndexCatalog {
+                inner: Arc::clone(&overlap_memory),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let overlap_api = Arc::new(
+                Api::new(
+                    Arc::clone(&overlap_engine),
+                    overlap_gated.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-overlap-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            overlap_memory
+                .create_bucket(tenant, "ns-overlap")
+                .await
+                .unwrap();
+            let rec_a = Arc::new(
+                overlap_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-overlap",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *overlap_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let lookup_a = tokio::spawn({
+                let api = Arc::clone(&overlap_api);
+                async move {
+                    api.hint_cache_warm_lookup_and_trigger(tenant, "ns-overlap", "default")
+                        .await
+                }
+            });
+            entered_rx.await.unwrap();
+
+            overlap_memory
+                .delete_index(tenant, "ns-overlap", "default")
+                .await
+                .unwrap();
+            let rec_b = Arc::new(
+                overlap_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-overlap",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(rec_a.id, rec_b.id);
+            overlap_api.index_cache_inflight.lock().unwrap().remove(&(
+                tenant,
+                "ns-overlap",
+                "default",
+            )
+                as &dyn IndexKeyRef);
+
+            overlap_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            overlap_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let res_b = overlap_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-overlap", "default")
+                .await
+                .unwrap();
+            assert_eq!(res_b.status, CacheWarmStatus::Accepted);
+            while overlap_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            let key_overlap = IndexCacheKey(tenant.into(), "ns-overlap".into(), "default".into());
+            let b_flight_epoch = overlap_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-overlap", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            let b_idx_ep = overlap_api.index_cache_epoch.load(Ordering::Acquire);
+            let b_ev_ep = overlap_engine.current_tenant_eviction_epoch(tenant);
+
+            if evict_b_by_capacity {
+                let mut cache = overlap_api.index_cache.write().unwrap();
+                let dummy_now = tokio::time::Instant::now();
+                for i in 0..MAX_CACHED_INDEX_RECORDS {
+                    cache.insert(
+                        IndexCacheKey(tenant.into(), format!("dummy-{i}"), "default".into()),
+                        Arc::clone(&rec_b),
+                        dummy_now,
+                    );
+                }
+                assert!(
+                    cache
+                        .get(&(tenant, "ns-overlap", "default"), dummy_now)
+                        .is_none(),
+                    "capacity pressure must evict B without bumping index_cache_epoch"
+                );
+            }
+
+            let _ = release_tx.send(());
+            let res_a = lookup_a.await.unwrap().unwrap();
+            assert_eq!(res_a.status, CacheWarmStatus::Skipped);
+            let expected_cached = if evict_b_by_capacity {
+                None
+            } else {
+                Some(rec_b.id.clone())
+            };
+            assert_eq!(
+                overlap_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-overlap", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                expected_cached,
+                "overlapping same-epoch lookup A must neither evict nor re-insert after B"
+            );
+            assert_eq!(
+                overlap_api.index_cache_epoch.load(Ordering::Acquire),
+                b_idx_ep
+            );
+            assert_eq!(
+                overlap_engine.current_tenant_eviction_epoch(tenant),
+                b_ev_ep
+            );
+            assert!(
+                overlap_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_overlap, b_flight_epoch),
+                "overlapping same-epoch lookup A must not abort B's warm flight"
+            );
+
+            overlap_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            overlap_meta.snapshot_release.notify_waiters();
+            overlap_api
+                .wait_for_warm_hint(tenant, "ns-overlap", "default")
+                .await;
+            assert_eq!(
+                overlap_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&rec_b), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+        }
+
+        // 7k. Deterministic active-warm eviction aborts blocked flight, immediately releases all
+        //     4 concurrency permits (zero elapsed virtual time), and leaves no cooldown.
+        sat_api.evict_tenant_cache(tenant);
+        sat_meta
+            .snapshot_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        sat_meta
+            .pause_snapshot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let act_res = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-0", "default")
+            .await
+            .unwrap();
+        assert_eq!(act_res.status, CacheWarmStatus::Accepted);
+        while sat_meta
+            .snapshot_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        let mut sat0_done = sat_api
+            .subscribe_warm_hint_done(tenant, "sat-det-0", "default")
+            .expect("sat-det-0 warm flight must be active while snapshot read is paused");
+        let before_abort = tokio::time::Instant::now();
+        sat_api.evict_tenant_cache(tenant);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sat0_done.wait_for(|done| *done),
+        )
+        .await
+        .expect("aborted warm hint guard must signal done well below production deadline")
+        .expect("aborted warm hint watch channel must remain open until signal");
+        assert_eq!(
+            before_abort.elapsed(),
+            std::time::Duration::ZERO,
+            "abort cleanup must complete immediately without advancing virtual time"
+        );
+        sat_meta
+            .snapshot_entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        for i in 1..=4 {
+            let ns = format!("sat-det-{i}");
+            let rp = sat_api
+                .hint_cache_warm_lookup_and_trigger(tenant, &ns, "default")
+                .await
+                .unwrap();
+            assert_eq!(
+                rp.status,
+                CacheWarmStatus::Accepted,
+                "all 4 warm permits must be available immediately after aborting sat-det-0"
+            );
+            assert_eq!(rp.shards_scheduled, MAX_WARM_HINT_SHARDS);
+        }
+        while sat_meta
+            .snapshot_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 4
+        {
+            tokio::task::yield_now().await;
+        }
+        sat_meta
+            .pause_snapshot
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        sat_meta.snapshot_release.notify_waiters();
+        for i in 1..=4 {
+            let ns = format!("sat-det-{i}");
+            sat_api.wait_for_warm_hint(tenant, &ns, "default").await;
+        }
+        let rearm = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-0", "default")
+            .await
+            .unwrap();
+        assert_eq!(
+            rearm.status,
+            CacheWarmStatus::Accepted,
+            "aborted warm flight must not record an already_warm cooldown"
+        );
+        sat_api
+            .wait_for_warm_hint(tenant, "sat-det-0", "default")
+            .await;
+        let rearm_done = sat_api
+            .hint_cache_warm_lookup_and_trigger(tenant, "sat-det-0", "default")
+            .await
+            .unwrap();
+        assert_eq!(rearm_done.status, CacheWarmStatus::AlreadyWarm);
+
+        // 7l. Outstanding reads started before physical-index retirement cannot repopulate
+        //     GlobalTreeCache or eventual_snapshot_cache after retirement, while leaving
+        //     replacement B's warm flight and epochs intact.
+        {
+            // Sub-case (a): GlobalTreeCache retired physical index publication fence.
+            dl_api.evict_tenant_cache(tenant);
+            paused_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            counting_blobs
+                .fail_global_tree_head
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let retired_rec = dl_api
+                .lookup_read_index(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            counting_blobs
+                .global_tree_head_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            counting_blobs
+                .pause_global_tree_head
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let fg_tree = tokio::spawn({
+                let api = Arc::clone(&dl_api);
+                let logical_id = retired_rec.id.index.clone();
+                async move { api.load_cached_global_tree(tenant, &logical_id).await }
+            });
+            for _ in 0..1024 {
+                if counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 1
+                {
+                    break;
+                }
+                assert!(
+                    !fg_tree.is_finished(),
+                    "foreground global tree read exited before entering read_global_tree_head"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 1
+            );
+            let fg_tree_queued = tokio::spawn({
+                let api = Arc::clone(&dl_api);
+                let logical_id = retired_rec.id.index.clone();
+                async move { api.load_cached_global_tree(tenant, &logical_id).await }
+            });
+            for _ in 0..1024 {
+                let queued = dl_api
+                    .global_tree_inflight
+                    .lock()
+                    .unwrap()
+                    .get(&(tenant, retired_rec.id.index.as_str()) as &dyn GlobalTreeKeyRef)
+                    .is_some_and(|w| w.strong_count() >= 2);
+                if queued {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                dl_api
+                    .global_tree_inflight
+                    .lock()
+                    .unwrap()
+                    .get(&(tenant, retired_rec.id.index.as_str()) as &dyn GlobalTreeKeyRef)
+                    .is_some_and(|w| w.strong_count() >= 2),
+                "second foreground reader must be queued behind fg_tree before retirement"
+            );
+            // Isolated per-key retirement test: both leader and queued second reader fail to cache
+            // without any global-epoch advance or tenant-eviction-epoch advance.
+            let iso_gt_ep = dl_api.global_tree_epoch.load(Ordering::Acquire);
+            let iso_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+            dl_api.evict_retired_global_tree(tenant, &retired_rec.id.index);
+            assert_eq!(
+                dl_api.global_tree_epoch.load(Ordering::Acquire),
+                iso_gt_ep,
+                "isolated per-key global tree retirement must not advance global_tree_epoch"
+            );
+            assert_eq!(
+                dl_engine.current_tenant_eviction_epoch(tenant),
+                iso_ev_ep,
+                "isolated per-key global tree retirement must not advance tenant eviction epoch"
+            );
+            counting_blobs
+                .pause_global_tree_head
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            counting_blobs.global_tree_head_release.notify_waiters();
+            let _ = fg_tree.await.unwrap().unwrap();
+            let _ = fg_tree_queued.await.unwrap().unwrap();
+            assert!(
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, retired_rec.id.index.as_str()),
+                        tokio::time::Instant::now(),
+                        iso_ev_ep,
+                    )
+                    .is_none(),
+                "outstanding and queued global tree reads must be fenced by per-key retirement alone"
+            );
+
+            // Serialize retired global-tree eviction with `global_tree_inflight` gate removal so a
+            // replacement lookup gate cannot be registered while cleanup is mid-flight.
+            {
+                let gate_key = (tenant, "gt-gate-race");
+                let old_gate = acquire_flight_gate(
+                    &dl_api.global_tree_inflight,
+                    &gate_key as &dyn GlobalTreeKeyRef,
+                    || GlobalTreeKey(tenant.into(), "gt-gate-race".into()),
+                );
+                let evict_thread = {
+                    let inflight_guard = dl_api.global_tree_inflight.lock().unwrap();
+                    let api_ev = Arc::clone(&dl_api);
+                    let handle = std::thread::spawn(move || {
+                        api_ev.evict_retired_global_tree(tenant, "gt-gate-race");
+                    });
+                    for _ in 0..100_000 {
+                        if dl_api.global_tree_cache.try_read().is_err() {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        dl_api.global_tree_cache.try_read().is_err(),
+                        "evict_retired_global_tree must hold global_tree_cache write lock across gate removal"
+                    );
+                    drop(inflight_guard);
+                    handle
+                };
+                evict_thread.join().unwrap();
+                drop(old_gate);
+                assert!(
+                    dl_api
+                        .global_tree_inflight
+                        .lock()
+                        .unwrap()
+                        .get(&gate_key as &dyn GlobalTreeKeyRef)
+                        .is_none(),
+                    "retired global-tree gate must be removed after eviction completes"
+                );
+                let repl_gate_1 = acquire_flight_gate(
+                    &dl_api.global_tree_inflight,
+                    &gate_key as &dyn GlobalTreeKeyRef,
+                    || GlobalTreeKey(tenant.into(), "gt-gate-race".into()),
+                );
+                let repl_gate_2 = acquire_flight_gate(
+                    &dl_api.global_tree_inflight,
+                    &gate_key as &dyn GlobalTreeKeyRef,
+                    || GlobalTreeKey(tenant.into(), "gt-gate-race".into()),
+                );
+                assert!(
+                    Arc::ptr_eq(&repl_gate_1, &repl_gate_2),
+                    "concurrent replacement lookups must share a single global-tree gate"
+                );
+            }
+
+            // Now overlap an outstanding read for `retired_rec` with replacement B's warm flight.
+            counting_blobs
+                .global_tree_head_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            counting_blobs
+                .pause_global_tree_head
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let fg_tree_concurrent = tokio::spawn({
+                let api = Arc::clone(&dl_api);
+                let logical_id = retired_rec.id.index.clone();
+                async move { api.load_cached_global_tree(tenant, &logical_id).await }
+            });
+            for _ in 0..1024 {
+                if counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 1
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            dl_catalog
+                .delete_index(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            let repl_b = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-deadline",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            dl_api.invalidate_cached_index(tenant, "ns-deadline", "default");
+            let res_b = dl_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-deadline", "default")
+                .await
+                .unwrap();
+            assert_eq!(res_b.status, CacheWarmStatus::Accepted);
+            for _ in 0..1024 {
+                if counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 2
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 2,
+                "replacement B's warm flight must also enter read_global_tree_head"
+            );
+            let b_flight_epoch = dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-deadline", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            let b_gt_ep = dl_api.global_tree_epoch.load(Ordering::Acquire);
+            let b_ev_ep = dl_engine.current_tenant_eviction_epoch(tenant);
+            dl_api.evict_replaced_index(&retired_rec, tenant, "ns-deadline", "default");
+            assert_eq!(dl_api.global_tree_epoch.load(Ordering::Acquire), b_gt_ep);
+            assert_eq!(dl_engine.current_tenant_eviction_epoch(tenant), b_ev_ep);
+            assert!(
+                dl_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_dl, b_flight_epoch)
+            );
+            counting_blobs
+                .pause_global_tree_head
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            counting_blobs.global_tree_head_release.notify_waiters();
+            let _ = fg_tree_concurrent.await.unwrap().unwrap();
+            dl_api
+                .wait_for_warm_hint(tenant, "ns-deadline", "default")
+                .await;
+            let post_wait_now = tokio::time::Instant::now();
+            assert!(
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, retired_rec.id.index.as_str()),
+                        post_wait_now,
+                        b_ev_ep,
+                    )
+                    .is_none(),
+                "outstanding global tree read for retired physical index must not repopulate cache"
+            );
+            assert!(
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .get(&(tenant, repl_b.id.index.as_str()), post_wait_now, b_ev_ep)
+                    .is_some(),
+                "concurrent replacement B's global tree load must publish cleanly"
+            );
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&repl_b), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+
+            // Scheduled-but-unpolled background global-tree refresh retired before first poll,
+            // plus retirement between cache-hit capture and soft-refresh scheduling.
+            dl_catalog.create_bucket(tenant, "ns-gt-bg").await.unwrap();
+            let bg_sched_rec = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-gt-bg",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let pre_sched_head_calls = counting_blobs
+                .global_tree_head_entered
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let pre_sched_epochs = (
+                dl_api.global_tree_epoch.load(Ordering::Acquire),
+                dl_engine.current_tenant_eviction_epoch(tenant),
+                dl_api.global_tree_cache.read().unwrap().slot_version(&(
+                    tenant,
+                    bg_sched_rec.id.index.as_str(),
+                )
+                    as &dyn GlobalTreeKeyRef),
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .current_shard_retire_seq(),
+            );
+            dl_api.maybe_spawn_global_tree_refresh(
+                tenant,
+                &bg_sched_rec.id.index,
+                pre_sched_epochs,
+            );
+            dl_api.evict_replaced_index(&bg_sched_rec, tenant, "ns-gt-bg", "default");
+            for _ in 0..1024 {
+                if dl_api.global_tree_bg_inflight.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(dl_api.global_tree_bg_inflight.lock().unwrap().is_empty());
+            assert_eq!(
+                counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                pre_sched_head_calls,
+                "scheduled-but-unpolled global tree refresh must fence before reading storage after retirement"
+            );
+            assert!(
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, bg_sched_rec.id.index.as_str()),
+                        tokio::time::Instant::now(),
+                        dl_engine.current_tenant_eviction_epoch(tenant),
+                    )
+                    .is_none()
+            );
+
+            dl_catalog
+                .create_bucket(tenant, "ns-gt-between")
+                .await
+                .unwrap();
+            let bg_between_rec = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-gt-between",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let between_epochs = (
+                dl_api.global_tree_epoch.load(Ordering::Acquire),
+                dl_engine.current_tenant_eviction_epoch(tenant),
+                dl_api.global_tree_cache.read().unwrap().slot_version(&(
+                    tenant,
+                    bg_between_rec.id.index.as_str(),
+                )
+                    as &dyn GlobalTreeKeyRef),
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .current_shard_retire_seq(),
+            );
+            dl_api.evict_replaced_index(&bg_between_rec, tenant, "ns-gt-between", "default");
+            let pre_between_calls = counting_blobs
+                .global_tree_head_entered
+                .load(std::sync::atomic::Ordering::SeqCst);
+            dl_api.maybe_spawn_global_tree_refresh(
+                tenant,
+                &bg_between_rec.id.index,
+                between_epochs,
+            );
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(dl_api.global_tree_bg_inflight.lock().unwrap().is_empty());
+            assert_eq!(
+                counting_blobs
+                    .global_tree_head_entered
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                pre_between_calls,
+                "global tree soft refresh retired between hit selection and scheduling must not run"
+            );
+            assert!(
+                dl_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, bg_between_rec.id.index.as_str()),
+                        tokio::time::Instant::now(),
+                        dl_engine.current_tenant_eviction_epoch(tenant),
+                    )
+                    .is_none()
+            );
+
+            // Sub-case (b): Engine eventual_snapshot_cache retired physical index fence, including
+            //               queued second reader takeover after leader cancellation and soft refresh.
+            let ev_meta = Arc::new(PausedSnapshotMetadata {
+                inner: crate::metadata::memory::MemoryMetadata::new(),
+                snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_entered: std::sync::atomic::AtomicUsize::new(0),
+                pause_snapshot: std::sync::atomic::AtomicBool::new(false),
+                panic_on_snapshot: std::sync::atomic::AtomicBool::new(false),
+                snapshot_release: tokio::sync::Notify::new(),
+            });
+            let ev_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let ev_engine = Arc::new(
+                Engine::with_limits(
+                    ev_meta.clone(),
+                    ev_blobs,
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+            );
+            let schema = crate::model::IndexSchema {
+                version: crate::model::FORMAT_VERSION,
+                dimension: 2,
+                metric: crate::model::Metric::Cosine,
+            };
+            let retired_shard = IndexId {
+                tenant: tenant.into(),
+                index: "shard-retired".into(),
+            };
+            let replacement_shard = IndexId {
+                tenant: tenant.into(),
+                index: "shard-replacement".into(),
+            };
+            crate::metadata::Metadata::create_index(ev_meta.as_ref(), &retired_shard, &schema)
+                .await
+                .unwrap();
+            crate::metadata::Metadata::create_index(ev_meta.as_ref(), &replacement_shard, &schema)
+                .await
+                .unwrap();
+
+            ev_meta
+                .snapshot_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            ev_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            ev_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let ev_principal = Principal::local(tenant.into()).unwrap();
+            let retired_ev_1 = tokio::spawn({
+                let e = Arc::clone(&ev_engine);
+                let p = ev_principal.clone();
+                let s = retired_shard.clone();
+                async move {
+                    e.select_query_snapshot(
+                        &p,
+                        &s,
+                        crate::engine::ReadConsistency::Eventual {
+                            max_staleness_ms: 30_000,
+                        },
+                    )
+                    .await
+                }
+            });
+            for _ in 0..1024 {
+                if ev_meta
+                    .snapshot_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0
+                {
+                    break;
+                }
+                assert!(
+                    !retired_ev_1.is_finished(),
+                    "eventual snapshot task terminated before entering snapshot"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                ev_meta
+                    .snapshot_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0,
+                "eventual snapshot task must enter metadata snapshot gate"
+            );
+            let retired_ev_2 = tokio::spawn({
+                let e = Arc::clone(&ev_engine);
+                let p = ev_principal.clone();
+                let s = retired_shard.clone();
+                async move {
+                    e.select_query_snapshot(
+                        &p,
+                        &s,
+                        crate::engine::ReadConsistency::Eventual {
+                            max_staleness_ms: 30_000,
+                        },
+                    )
+                    .await
+                }
+            });
+            for _ in 0..1024 {
+                if ev_engine.eventual_snapshot_flight_strong_count(&retired_shard) >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                ev_engine.eventual_snapshot_flight_strong_count(&retired_shard) >= 2,
+                "second eventual snapshot reader must queue behind leader before retirement"
+            );
+            let tenant_ep_before = ev_engine.current_tenant_eviction_epoch(tenant);
+            ev_engine.evict_retired_physical_index_cache(&retired_shard);
+            assert_eq!(
+                ev_engine.current_tenant_eviction_epoch(tenant),
+                tenant_ep_before,
+                "retiring a dead physical shard must not bump tenant eviction epoch"
+            );
+            retired_ev_1.abort();
+            let _ = retired_ev_1.await;
+            ev_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            ev_meta.snapshot_release.notify_waiters();
+            let _ = retired_ev_2.await.unwrap().unwrap();
+            assert!(
+                ev_meta
+                    .snapshot_calls
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 2,
+                "queued second reader must take over initialization after first leader cancellation"
+            );
+            assert!(
+                !ev_engine.has_cached_eventual_snapshot(&retired_shard),
+                "queued eventual read taking over after leader cancellation must not repopulate retired cache"
+            );
+            let _ = ev_engine
+                .select_query_snapshot(
+                    &ev_principal,
+                    &replacement_shard,
+                    crate::engine::ReadConsistency::Eventual {
+                        max_staleness_ms: 30_000,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(ev_engine.has_cached_eventual_snapshot(&replacement_shard));
+
+            let hit_epoch = ev_engine.current_index_eviction_epoch(&replacement_shard);
+            ev_engine.evict_retired_physical_index_cache(&replacement_shard);
+            let calls_before_bg = ev_meta
+                .snapshot_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            ev_engine
+                .schedule_eventual_bg_refresh_with_epoch_for_test(&replacement_shard, hit_epoch);
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                ev_meta
+                    .snapshot_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                calls_before_bg,
+                "eventual soft refresh retired between hit selection and scheduling must not issue metadata read"
+            );
+            assert!(!ev_engine.has_cached_eventual_snapshot(&replacement_shard));
+
+            // Serialize eventual_snapshot_flights removal with eventual_snapshot_cache eviction
+            // and epoch advancement for both physical retirement and tenant eviction.
+            for tenant_wide in [false, true] {
+                let target_shard = if tenant_wide {
+                    &retired_shard
+                } else {
+                    &replacement_shard
+                };
+                let pre_epoch = ev_engine.current_index_eviction_epoch(target_shard);
+                let evict_handle = ev_engine.with_locked_eventual_snapshot_flights_for_test(|| {
+                    let e = Arc::clone(&ev_engine);
+                    let s = target_shard.clone();
+                    let handle = std::thread::spawn(move || {
+                        if tenant_wide {
+                            e.evict_tenant_cache(tenant);
+                        } else {
+                            e.evict_retired_physical_index_cache(&s);
+                        }
+                    });
+                    for _ in 0..100_000 {
+                        if ev_engine.is_eventual_snapshot_cache_write_locked_for_test() {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        ev_engine.is_eventual_snapshot_cache_write_locked_for_test(),
+                        "eviction must hold eventual_snapshot_cache write lock across flight removal"
+                    );
+                    assert_eq!(
+                        ev_engine.current_index_eviction_epoch(target_shard),
+                        pre_epoch,
+                        "epoch must not advance before flight map cleanup is serialized"
+                    );
+                    handle
+                });
+                evict_handle.join().unwrap();
+                assert_ne!(
+                    ev_engine.current_index_eviction_epoch(target_shard),
+                    pre_epoch
+                );
+                assert_eq!(
+                    ev_engine.eventual_snapshot_flight_strong_count(target_shard),
+                    0
+                );
+
+                ev_meta
+                    .snapshot_calls
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                ev_meta
+                    .snapshot_entered
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                ev_meta
+                    .pause_snapshot
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let r1 = tokio::spawn({
+                    let e = Arc::clone(&ev_engine);
+                    let p = ev_principal.clone();
+                    let s = target_shard.clone();
+                    async move {
+                        e.select_query_snapshot(
+                            &p,
+                            &s,
+                            crate::engine::ReadConsistency::Eventual {
+                                max_staleness_ms: 30_000,
+                            },
+                        )
+                        .await
+                    }
+                });
+                let r2 = tokio::spawn({
+                    let e = Arc::clone(&ev_engine);
+                    let p = ev_principal.clone();
+                    let s = target_shard.clone();
+                    async move {
+                        e.select_query_snapshot(
+                            &p,
+                            &s,
+                            crate::engine::ReadConsistency::Eventual {
+                                max_staleness_ms: 30_000,
+                            },
+                        )
+                        .await
+                    }
+                });
+                for _ in 0..1024 {
+                    if ev_engine.eventual_snapshot_flight_strong_count(target_shard) >= 2
+                        && ev_meta
+                            .snapshot_entered
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            >= 1
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    ev_engine.eventual_snapshot_flight_strong_count(target_shard),
+                    2,
+                    "post-eviction concurrent readers must join the same OnceCell flight"
+                );
+                ev_meta
+                    .pause_snapshot
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                ev_meta.snapshot_release.notify_waiters();
+                let _ = r1.await.unwrap().unwrap();
+                let _ = r2.await.unwrap().unwrap();
+                assert_eq!(
+                    ev_meta
+                        .snapshot_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "joined post-eviction readers must execute only one metadata snapshot call"
+                );
+            }
+        }
+
+        // 7m. Conditional validation invalidation leaves replacement B and its active warm
+        //     flight intact when called with superseded A, while matching B clears B.
+        {
+            dl_catalog
+                .create_bucket(tenant, "ns-validate")
+                .await
+                .unwrap();
+            let val_a = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-validate",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            dl_catalog
+                .delete_index(tenant, "ns-validate", "default")
+                .await
+                .unwrap();
+            let val_b = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-validate",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            paused_meta
+                .snapshot_entered
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            paused_meta
+                .pause_snapshot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let warm_b = dl_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-validate", "default")
+                .await
+                .unwrap();
+            assert_eq!(warm_b.status, CacheWarmStatus::Accepted);
+            while paused_meta
+                .snapshot_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            let key_val = IndexCacheKey(tenant.into(), "ns-validate".into(), "default".into());
+            let b_flight_ep = dl_api
+                .warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-validate", "default") as &dyn IndexKeyRef)
+                .unwrap()
+                .epoch;
+            let idx_ep_before = dl_api.index_cache_epoch.load(Ordering::Acquire);
+            let ev_ep_before = dl_engine.current_tenant_eviction_epoch(tenant);
+            dl_api.invalidate_cached_index_if_matches(tenant, &val_a);
+            assert_eq!(
+                dl_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-validate", "default"),
+                        tokio::time::Instant::now()
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(val_b.id.clone()),
+                "stale validation invalidation for A must not remove replacement B"
+            );
+            assert_eq!(
+                dl_api.index_cache_epoch.load(Ordering::Acquire),
+                idx_ep_before
+            );
+            assert_eq!(
+                dl_engine.current_tenant_eviction_epoch(tenant),
+                ev_ep_before
+            );
+            assert!(
+                dl_api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key_val, b_flight_ep)
+            );
+            paused_meta
+                .pause_snapshot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            paused_meta.snapshot_release.notify_waiters();
+            dl_api
+                .wait_for_warm_hint(tenant, "ns-validate", "default")
+                .await;
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&val_b), None)
+                    .status,
+                CacheWarmStatus::AlreadyWarm
+            );
+            dl_api.invalidate_cached_index_if_matches(tenant, &val_b);
+            assert!(
+                dl_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-validate", "default"),
+                        tokio::time::Instant::now()
+                    )
+                    .is_none(),
+                "matching validation invalidation must clear B from index_cache"
+            );
+            assert!(dl_api.index_cache_epoch.load(Ordering::Acquire) > idx_ep_before);
+            assert_eq!(
+                dl_api
+                    .trigger_cache_warm_hint_fenced(Arc::clone(&val_b), None)
+                    .status,
+                CacheWarmStatus::Accepted
+            );
+            dl_api
+                .wait_for_warm_hint(tenant, "ns-validate", "default")
+                .await;
+
+            // Empty-slot validation invalidation fences a delayed catalog lookup holding A
+            // even after A was capacity-evicted and before replacement B enters cache.
+            let val_gated = Arc::new(DelayedGetIndexCatalog {
+                inner: Arc::clone(&dl_catalog),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let val_api = Arc::new(
+                Api::new(
+                    Arc::clone(&dl_engine),
+                    val_gated.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-validate-empty-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            dl_catalog
+                .create_bucket(tenant, "ns-validate-empty")
+                .await
+                .unwrap();
+            let val_empty_a = Arc::new(
+                dl_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-validate-empty",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let _ = val_api
+                .lookup_read_index(tenant, "ns-validate-empty", "default")
+                .await
+                .unwrap();
+            {
+                let mut cache = val_api.index_cache.write().unwrap();
+                let dummy_now = tokio::time::Instant::now();
+                for i in 0..MAX_CACHED_INDEX_RECORDS {
+                    cache.insert(
+                        IndexCacheKey(
+                            tenant.into(),
+                            format!("val-empty-dummy-{i}"),
+                            "default".into(),
+                        ),
+                        Arc::clone(&val_empty_a),
+                        dummy_now,
+                    );
+                }
+                assert!(
+                    cache
+                        .get(&(tenant, "ns-validate-empty", "default"), dummy_now)
+                        .is_none(),
+                    "capacity pressure must leave slot empty without bumping index_cache_epoch"
+                );
+            }
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *val_gated.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let delayed_hint = tokio::spawn({
+                let api = Arc::clone(&val_api);
+                async move {
+                    api.hint_cache_warm_lookup_and_trigger(tenant, "ns-validate-empty", "default")
+                        .await
+                }
+            });
+            entered_rx.await.unwrap();
+            dl_catalog
+                .delete_index(tenant, "ns-validate-empty", "default")
+                .await
+                .unwrap();
+            let _val_empty_b = dl_catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    "ns-validate-empty",
+                    "default",
+                    &crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                    Vec::new(),
+                    MAX_WARM_HINT_SHARDS,
+                    crate::catalog::ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap();
+            val_api.invalidate_cached_index_if_matches(tenant, &val_empty_a);
+            let _ = release_tx.send(());
+            let delayed_res = delayed_hint.await.unwrap().unwrap();
+            assert_eq!(delayed_res.status, CacheWarmStatus::Skipped);
+            assert!(
+                val_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-validate-empty", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .is_none(),
+                "empty-slot validation invalidation must prevent delayed lookup from resurrecting retired A"
+            );
+            let tracker_guard = val_api.warm_hint_tracker.lock().unwrap();
+            assert!(
+                !tracker_guard
+                    .in_flight
+                    .contains_key(&(tenant, "ns-validate-empty", "default") as &dyn IndexKeyRef)
+                    && !tracker_guard
+                        .recent
+                        .contains(&(tenant, "ns-validate-empty", "default") as &dyn IndexKeyRef),
+                "stale empty-slot lookup must not register warm flight or completion cooldown for retired A"
+            );
+        }
+
+        // 7n. A delayed soft refresh holding expired A cannot renew A over an active
+        //     foreground lookup for replacement B or cause B to discard its cache fill.
+        {
+            let swr_memory = Arc::new(crate::catalog::MemoryCatalog::new(paused_meta.clone()));
+            let swr_gated = Arc::new(DelayedGetIndexCatalog {
+                inner: Arc::clone(&swr_memory),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let swr_api = Arc::new(
+                Api::new(
+                    Arc::clone(&dl_engine),
+                    swr_gated.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-swr-fg-race-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            swr_memory
+                .create_bucket(tenant, "ns-swr-fg-race")
+                .await
+                .unwrap();
+            let rec_a = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-swr-fg-race",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-swr-fg-race", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                rec_a.id
+            );
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2 + Duration::from_secs(1)).await;
+            let (bg_entered_tx, bg_entered_rx) = tokio::sync::oneshot::channel();
+            let (bg_release_tx, bg_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((bg_entered_tx, bg_release_rx));
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-swr-fg-race", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                rec_a.id
+            );
+            bg_entered_rx.await.unwrap();
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL).await;
+            swr_memory
+                .delete_index(tenant, "ns-swr-fg-race", "default")
+                .await
+                .unwrap();
+            let rec_b = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-swr-fg-race",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(rec_a.id, rec_b.id);
+
+            let (fg_entered_tx, fg_entered_rx) = tokio::sync::oneshot::channel();
+            let (fg_release_tx, fg_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((fg_entered_tx, fg_release_rx));
+            let fg_lookup = tokio::spawn({
+                let api = Arc::clone(&swr_api);
+                async move {
+                    api.lookup_read_index(tenant, "ns-swr-fg-race", "default")
+                        .await
+                }
+            });
+            fg_entered_rx.await.unwrap();
+
+            let _ = bg_release_tx.send(());
+            for _ in 0..1024 {
+                if swr_api.index_cache_bg_inflight.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(swr_api.index_cache_bg_inflight.lock().unwrap().is_empty());
+
+            let _ = fg_release_tx.send(());
+            let fg_res = fg_lookup.await.unwrap().unwrap();
+            assert_eq!(fg_res.id, rec_b.id);
+            assert_eq!(
+                swr_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-swr-fg-race", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(rec_b.id.clone()),
+                "delayed soft refresh for expired A must neither renew A nor block caching replacement B"
+            );
+
+            // Explicit refresh holding expired A over an active foreground lookup for B
+            // must neither renew A nor invalidate B's pending cache fill.
+            swr_memory
+                .create_bucket(tenant, "ns-explicit-fg-race")
+                .await
+                .unwrap();
+            let exp_a = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-fg-race",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-explicit-fg-race", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                exp_a.id
+            );
+            let (rf_entered_tx, rf_entered_rx) = tokio::sync::oneshot::channel();
+            let (rf_release_tx, rf_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((rf_entered_tx, rf_release_rx));
+            let explicit_rf = tokio::spawn({
+                let api = Arc::clone(&swr_api);
+                let stale = Arc::clone(&exp_a);
+                async move {
+                    api.refresh_cached_read_index(tenant, "ns-explicit-fg-race", "default", &stale)
+                        .await
+                }
+            });
+            rf_entered_rx.await.unwrap();
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+            swr_memory
+                .delete_index(tenant, "ns-explicit-fg-race", "default")
+                .await
+                .unwrap();
+            let exp_b = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-fg-race",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(exp_a.id, exp_b.id);
+
+            let (fg_b_entered_tx, fg_b_entered_rx) = tokio::sync::oneshot::channel();
+            let (fg_b_release_tx, fg_b_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((fg_b_entered_tx, fg_b_release_rx));
+            let fg_b_lookup = tokio::spawn({
+                let api = Arc::clone(&swr_api);
+                async move {
+                    api.lookup_read_index(tenant, "ns-explicit-fg-race", "default")
+                        .await
+                }
+            });
+            fg_b_entered_rx.await.unwrap();
+
+            let _ = rf_release_tx.send(());
+            let (rf_res, rf_changed) = explicit_rf.await.unwrap().unwrap();
+            assert_eq!(rf_res.id, exp_a.id);
+            assert!(!rf_changed);
+
+            let _ = fg_b_release_tx.send(());
+            let fg_b_res = fg_b_lookup.await.unwrap().unwrap();
+            assert_eq!(fg_b_res.id, exp_b.id);
+            assert_eq!(
+                swr_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-explicit-fg-race", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(exp_b.id.clone()),
+                "explicit refresh holding expired A must neither renew A nor block caching active foreground B"
+            );
+
+            // Explicit refresh holding expired A with no foreground lookup active must not renew expired A.
+            swr_memory
+                .create_bucket(tenant, "ns-explicit-expired")
+                .await
+                .unwrap();
+            let idle_a = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-expired",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-explicit-expired", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                idle_a.id
+            );
+            let (idle_entered_tx, idle_entered_rx) = tokio::sync::oneshot::channel();
+            let (idle_release_tx, idle_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((idle_entered_tx, idle_release_rx));
+            let idle_rf = tokio::spawn({
+                let api = Arc::clone(&swr_api);
+                let stale = Arc::clone(&idle_a);
+                async move {
+                    api.refresh_cached_read_index(tenant, "ns-explicit-expired", "default", &stale)
+                        .await
+                }
+            });
+            idle_entered_rx.await.unwrap();
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+            let _ = idle_release_tx.send(());
+            let _ = idle_rf.await.unwrap().unwrap();
+            assert!(
+                swr_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-explicit-expired", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .is_none(),
+                "explicit refresh must not renew an entry whose TTL already expired while in flight"
+            );
+
+            // Delayed changed explicit refresh with an idle foreground gate cannot publish a
+            // superseded replacement B once TTL expires before publication, and still evicts A.
+            swr_memory
+                .create_bucket(tenant, "ns-explicit-changed-expired")
+                .await
+                .unwrap();
+            let chg_a = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-changed-expired",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-explicit-changed-expired", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                chg_a.id
+            );
+            swr_memory
+                .delete_index(tenant, "ns-explicit-changed-expired", "default")
+                .await
+                .unwrap();
+            let chg_b = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-changed-expired",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let (chg_entered_tx, chg_entered_rx) = tokio::sync::oneshot::channel();
+            let (chg_release_tx, chg_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((chg_entered_tx, chg_release_rx));
+            let changed_rf = tokio::spawn({
+                let api = Arc::clone(&swr_api);
+                let stale = Arc::clone(&chg_a);
+                async move {
+                    api.refresh_cached_read_index(
+                        tenant,
+                        "ns-explicit-changed-expired",
+                        "default",
+                        &stale,
+                    )
+                    .await
+                }
+            });
+            chg_entered_rx.await.unwrap();
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+            swr_memory
+                .delete_index(tenant, "ns-explicit-changed-expired", "default")
+                .await
+                .unwrap();
+            let chg_c = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-changed-expired",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let _ = chg_release_tx.send(());
+            let (chg_rf_res, chg_rf_changed) = changed_rf.await.unwrap().unwrap();
+            assert_eq!(chg_rf_res.id, chg_b.id);
+            assert!(chg_rf_changed);
+            assert!(
+                !swr_api.index_cache.read().unwrap().records.contains_key(&(
+                    tenant,
+                    "ns-explicit-changed-expired",
+                    "default"
+                )
+                    as &dyn IndexKeyRef,),
+                "expired changed refresh must evict A without publishing superseded B"
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-explicit-changed-expired", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                chg_c.id
+            );
+
+            // In-TTL delayed changed explicit refresh stamps cache lifetime from fetch_started.
+            swr_memory
+                .create_bucket(tenant, "ns-explicit-changed-ttl-bound")
+                .await
+                .unwrap();
+            let bnd_a = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-changed-ttl-bound",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-explicit-changed-ttl-bound", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                bnd_a.id
+            );
+            swr_memory
+                .delete_index(tenant, "ns-explicit-changed-ttl-bound", "default")
+                .await
+                .unwrap();
+            let bnd_b = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-changed-ttl-bound",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let (bnd_entered_tx, bnd_entered_rx) = tokio::sync::oneshot::channel();
+            let (bnd_release_tx, bnd_release_rx) = tokio::sync::oneshot::channel();
+            *swr_gated.pending_gate.lock().unwrap() = Some((bnd_entered_tx, bnd_release_rx));
+            let bnd_rf = tokio::spawn({
+                let api = Arc::clone(&swr_api);
+                let stale = Arc::clone(&bnd_a);
+                async move {
+                    api.refresh_cached_read_index(
+                        tenant,
+                        "ns-explicit-changed-ttl-bound",
+                        "default",
+                        &stale,
+                    )
+                    .await
+                }
+            });
+            bnd_entered_rx.await.unwrap();
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2 + Duration::from_secs(2)).await;
+            let _ = bnd_release_tx.send(());
+            let _ = bnd_rf.await.unwrap().unwrap();
+            assert_eq!(
+                swr_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-explicit-changed-ttl-bound", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .map(|(r, _)| r.id.clone()),
+                Some(bnd_b.id.clone())
+            );
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2).await;
+            assert!(
+                swr_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-explicit-changed-ttl-bound", "default"),
+                        tokio::time::Instant::now(),
+                    )
+                    .is_none(),
+                "changed refresh must expire relative to fetch_started rather than commit time"
+            );
+
+            // Original entry expiring between invalidation and deferred publication prevents
+            // superseded replacement B from being published even if `fetch_started` is still recent.
+            swr_memory
+                .create_bucket(tenant, "ns-explicit-deferred-orig-expired")
+                .await
+                .unwrap();
+            let def_a = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-deferred-orig-expired",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                swr_api
+                    .lookup_read_index(tenant, "ns-explicit-deferred-orig-expired", "default")
+                    .await
+                    .unwrap()
+                    .id,
+                def_a.id
+            );
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL - Duration::from_secs(10)).await;
+            swr_memory
+                .delete_index(tenant, "ns-explicit-deferred-orig-expired", "default")
+                .await
+                .unwrap();
+            let def_b = Arc::new(
+                swr_memory
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-explicit-deferred-orig-expired",
+                        "default",
+                        &crate::model::IndexSchema {
+                            version: crate::model::FORMAT_VERSION,
+                            dimension: 2,
+                            metric: crate::model::Metric::Cosine,
+                        },
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let (def_res, def_changed) = swr_api
+                .refresh_cached_read_index_with_async_hook(
+                    tenant,
+                    "ns-explicit-deferred-orig-expired",
+                    "default",
+                    &def_a,
+                    async {
+                        tokio::time::advance(Duration::from_secs(11)).await;
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(def_res.id, def_b.id);
+            assert!(def_changed);
+            assert!(
+                !swr_api.index_cache.read().unwrap().records.contains_key(&(
+                    tenant,
+                    "ns-explicit-deferred-orig-expired",
+                    "default"
+                )
+                    as &dyn IndexKeyRef,),
+                "deferred publication must abort when original entry expires between invalidation and final insert"
+            );
+        }
+
+        // 7o. Delayed global-tree warm refresh cannot overwrite a newer foreground cache fill
+        //     or commit while a foreground global-tree lookup is in flight.
+        {
+            struct GatedGlobalTreeHeadBlobStore {
+                inner: Arc<dyn crate::storage::BlobStore>,
+                pending_gate:
+                    std::sync::Mutex<Option<crate::api::query_capacity_tests::CatalogGate>>,
+            }
+
+            #[async_trait::async_trait]
+            impl crate::storage::BlobStore for GatedGlobalTreeHeadBlobStore {
+                async fn put(
+                    &self,
+                    prefix: &str,
+                    data: bytes::Bytes,
+                ) -> crate::Result<crate::model::ObjectRef> {
+                    self.inner.put(prefix, data).await
+                }
+
+                async fn get(
+                    &self,
+                    reference: &crate::model::ObjectRef,
+                ) -> crate::Result<bytes::Bytes> {
+                    self.inner.get(reference).await
+                }
+
+                async fn get_plaintext_ranges(
+                    &self,
+                    reference: &crate::model::ObjectRef,
+                    ranges: &[std::ops::Range<u64>],
+                ) -> crate::Result<Vec<bytes::Bytes>> {
+                    self.inner.get_plaintext_ranges(reference, ranges).await
+                }
+
+                async fn delete(
+                    &self,
+                    id: &IndexId,
+                    reference: &crate::model::ObjectRef,
+                ) -> crate::Result<()> {
+                    self.inner.delete(id, reference).await
+                }
+
+                async fn read_global_tree_head(
+                    &self,
+                    key: &str,
+                ) -> crate::Result<Option<(bytes::Bytes, Option<String>)>> {
+                    let result = self.inner.read_global_tree_head(key).await;
+                    let gate = self.pending_gate.lock().unwrap().take();
+                    if let Some((entered_tx, release_rx)) = gate {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                    result
+                }
+
+                async fn cas_put_global_tree_head(
+                    &self,
+                    key: &str,
+                    data: bytes::Bytes,
+                    expected_etag: Option<&str>,
+                ) -> crate::Result<crate::model::ObjectRef> {
+                    self.inner
+                        .cas_put_global_tree_head(key, data, expected_etag)
+                        .await
+                }
+            }
+
+            let gt_raw_blobs: Arc<dyn crate::storage::BlobStore> =
+                Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                    object_store::memory::InMemory::new(),
+                )));
+            let gt_gated_blobs = Arc::new(GatedGlobalTreeHeadBlobStore {
+                inner: Arc::clone(&gt_raw_blobs),
+                pending_gate: std::sync::Mutex::new(None),
+            });
+            let gt_meta = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+            let gt_engine = Arc::new(
+                Engine::with_limits(
+                    gt_meta.clone(),
+                    gt_gated_blobs.clone(),
+                    crate::engine::EngineLimits {
+                        background_operations: 4,
+                        ..crate::engine::EngineLimits::default()
+                    },
+                )
+                .unwrap()
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+            );
+            let gt_catalog = Arc::new(crate::catalog::MemoryCatalog::new(gt_meta));
+            let gt_api = Arc::new(
+                Api::new(
+                    Arc::clone(&gt_engine),
+                    gt_catalog.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "warm-gt-overwrite-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+
+            let gt_schema = crate::model::IndexSchema {
+                version: crate::model::FORMAT_VERSION,
+                dimension: 2,
+                metric: crate::model::Metric::Cosine,
+            };
+
+            // Sub-case (a): Warm hint reads tree gen 1, pauses before commit; foreground reads
+            //               and caches tree gen 2 without local invalidation; warm hint must not
+            //               overwrite gen 2 with stale gen 1.
+            gt_catalog
+                .create_bucket(tenant, "ns-gt-race-a")
+                .await
+                .unwrap();
+            let rec_gt_a = Arc::new(
+                gt_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-gt-race-a",
+                        "default",
+                        &gt_schema,
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let shards_a = rec_gt_a.effective_shards().to_vec();
+            let reps_gen1: Vec<Vec<Vec<f32>>> = shards_a
+                .iter()
+                .map(|_| vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+                .collect();
+            let digests_gen1: Vec<String> = (0..shards_a.len())
+                .map(|i| format!("digest-gen1-{i}"))
+                .collect();
+            let head1 = crate::checkpoint::build_and_publish_global_read_tree_from_representatives(
+                gt_raw_blobs.as_ref(),
+                tenant,
+                &rec_gt_a.id.index,
+                &gt_schema,
+                &shards_a,
+                reps_gen1,
+                digests_gen1,
+                2,
+                1,
+            )
+            .await
+            .unwrap();
+
+            let (wh_entered_tx, wh_entered_rx) = tokio::sync::oneshot::channel();
+            let (wh_release_tx, wh_release_rx) = tokio::sync::oneshot::channel();
+            *gt_gated_blobs.pending_gate.lock().unwrap() = Some((wh_entered_tx, wh_release_rx));
+            let wh_res = gt_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-gt-race-a", "default")
+                .await
+                .unwrap();
+            assert_eq!(wh_res.status, CacheWarmStatus::Accepted);
+            wh_entered_rx.await.unwrap();
+
+            let reps_gen2: Vec<Vec<Vec<f32>>> = shards_a
+                .iter()
+                .map(|_| vec![vec![0.0, 1.0], vec![1.0, 0.0]])
+                .collect();
+            let digests_gen2: Vec<String> = (0..shards_a.len())
+                .map(|i| format!("digest-gen2-{i}"))
+                .collect();
+            let head2 = crate::checkpoint::build_and_publish_global_read_tree_from_representatives(
+                gt_raw_blobs.as_ref(),
+                tenant,
+                &rec_gt_a.id.index,
+                &gt_schema,
+                &shards_a,
+                reps_gen2,
+                digests_gen2.clone(),
+                2,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_ne!(head1.tree_uuid, head2.tree_uuid);
+
+            let fg_loaded_a = gt_api
+                .load_cached_global_tree(tenant, &rec_gt_a.id.index)
+                .await
+                .unwrap()
+                .expect("foreground lookup must load tree gen 2");
+            assert_eq!(fg_loaded_a.manifest.shard_manifest_digests, digests_gen2);
+
+            let _ = wh_release_tx.send(());
+            gt_api
+                .wait_for_warm_hint(tenant, "ns-gt-race-a", "default")
+                .await;
+            let ev_ep = gt_engine.current_tenant_eviction_epoch(tenant);
+            let cached_after_a = gt_api
+                .global_tree_cache
+                .read()
+                .unwrap()
+                .get(
+                    &(tenant, rec_gt_a.id.index.as_str()),
+                    tokio::time::Instant::now(),
+                    ev_ep,
+                )
+                .and_then(|(tree, _)| tree)
+                .expect("gen 2 global tree must remain cached");
+            assert_eq!(
+                cached_after_a.manifest.shard_manifest_digests, digests_gen2,
+                "delayed warm refresh holding gen 1 must not overwrite newer foreground tree gen 2"
+            );
+
+            // Sub-case (b): Warm hint reads tree gen 1 and pauses before commit while a
+            //               foreground lookup for gen 2 is active in `global_tree_inflight`;
+            //               warm hint releases first and must yield without writing gen 1 or
+            //               blocking foreground gen 2 from populating `GlobalTreeCache`.
+            gt_catalog
+                .create_bucket(tenant, "ns-gt-race-b")
+                .await
+                .unwrap();
+            let rec_gt_b = Arc::new(
+                gt_catalog
+                    .create_sharded_index_with_routing(
+                        tenant,
+                        "ns-gt-race-b",
+                        "default",
+                        &gt_schema,
+                        Vec::new(),
+                        MAX_WARM_HINT_SHARDS,
+                        crate::catalog::ShardRouting::KeyHash,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let shards_b = rec_gt_b.effective_shards().to_vec();
+            let b_reps_gen1: Vec<Vec<Vec<f32>>> = shards_b
+                .iter()
+                .map(|_| vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+                .collect();
+            let b_digests_gen1: Vec<String> = (0..shards_b.len())
+                .map(|i| format!("b-digest-gen1-{i}"))
+                .collect();
+            let b_head1 =
+                crate::checkpoint::build_and_publish_global_read_tree_from_representatives(
+                    gt_raw_blobs.as_ref(),
+                    tenant,
+                    &rec_gt_b.id.index,
+                    &gt_schema,
+                    &shards_b,
+                    b_reps_gen1,
+                    b_digests_gen1,
+                    2,
+                    1,
+                )
+                .await
+                .unwrap();
+
+            let (wh_b_entered_tx, wh_b_entered_rx) = tokio::sync::oneshot::channel();
+            let (wh_b_release_tx, wh_b_release_rx) = tokio::sync::oneshot::channel();
+            *gt_gated_blobs.pending_gate.lock().unwrap() = Some((wh_b_entered_tx, wh_b_release_rx));
+            let wh_b_res = gt_api
+                .hint_cache_warm_lookup_and_trigger(tenant, "ns-gt-race-b", "default")
+                .await
+                .unwrap();
+            assert_eq!(wh_b_res.status, CacheWarmStatus::Accepted);
+            wh_b_entered_rx.await.unwrap();
+
+            let b_reps_gen2: Vec<Vec<Vec<f32>>> = shards_b
+                .iter()
+                .map(|_| vec![vec![0.0, 1.0], vec![1.0, 0.0]])
+                .collect();
+            let b_digests_gen2: Vec<String> = (0..shards_b.len())
+                .map(|i| format!("b-digest-gen2-{i}"))
+                .collect();
+            let b_head2 =
+                crate::checkpoint::build_and_publish_global_read_tree_from_representatives(
+                    gt_raw_blobs.as_ref(),
+                    tenant,
+                    &rec_gt_b.id.index,
+                    &gt_schema,
+                    &shards_b,
+                    b_reps_gen2,
+                    b_digests_gen2.clone(),
+                    2,
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_ne!(b_head1.tree_uuid, b_head2.tree_uuid);
+
+            let (fg_gt_entered_tx, fg_gt_entered_rx) = tokio::sync::oneshot::channel();
+            let (fg_gt_release_tx, fg_gt_release_rx) = tokio::sync::oneshot::channel();
+            *gt_gated_blobs.pending_gate.lock().unwrap() =
+                Some((fg_gt_entered_tx, fg_gt_release_rx));
+            let fg_gt_lookup = tokio::spawn({
+                let api = Arc::clone(&gt_api);
+                let logical_id = rec_gt_b.id.index.clone();
+                async move { api.load_cached_global_tree(tenant, &logical_id).await }
+            });
+            fg_gt_entered_rx.await.unwrap();
+
+            let _ = wh_b_release_tx.send(());
+            gt_api
+                .wait_for_warm_hint(tenant, "ns-gt-race-b", "default")
+                .await;
+            assert!(
+                gt_api
+                    .global_tree_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, rec_gt_b.id.index.as_str()),
+                        tokio::time::Instant::now(),
+                        ev_ep,
+                    )
+                    .is_none(),
+                "warm hint must yield to active foreground global-tree lookup without inserting stale gen 1"
+            );
+
+            let _ = fg_gt_release_tx.send(());
+            let fg_loaded_b = fg_gt_lookup.await.unwrap().unwrap().unwrap();
+            assert_eq!(fg_loaded_b.manifest.shard_manifest_digests, b_digests_gen2);
+            let cached_after_b = gt_api
+                .global_tree_cache
+                .read()
+                .unwrap()
+                .get(
+                    &(tenant, rec_gt_b.id.index.as_str()),
+                    tokio::time::Instant::now(),
+                    ev_ep,
+                )
+                .and_then(|(tree, _)| tree)
+                .expect("foreground gen 2 global tree must be cached");
+            assert_eq!(
+                cached_after_b.manifest.shard_manifest_digests,
+                b_digests_gen2
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_catalog_miss_invalidates_retired_warm_flight_and_preserves_replacement() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::oneshot;
+
+        let tenant = "tenant-fg-miss";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(super::query_capacity_tests::GatedCountingCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            get_calls: AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+            next_get_error: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "fg-miss-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+
+        // Case A: foreground NotFound on an expired cache record invalidates expired record,
+        // active warm flight, and cached global tree for the deleted index.
+        catalog.create_bucket(tenant, "ns-fg-miss").await.unwrap();
+        let rec_a = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-miss", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        let (loaded_a, _, _) = api
+            .lookup_read_index_with_epoch(tenant, "ns-fg-miss", "default")
+            .await
+            .unwrap();
+        assert_eq!(loaded_a.id, rec_a.id);
+
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_a.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let held_bg_a = engine.acquire_all_background_permits_for_test().await;
+        let warm_a = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_a), None);
+        assert_eq!(warm_a.status, CacheWarmStatus::Accepted);
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-fg-miss", "default") as &dyn IndexKeyRef)
+                .is_some_and(|flight| flight.physical_index_id == rec_a.id.index),
+            "warm flight for rec_a must be active before foreground expiration miss"
+        );
+
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        catalog
+            .inner
+            .delete_index(tenant, "ns-fg-miss", "default")
+            .await
+            .unwrap();
+
+        let miss_res = api
+            .lookup_read_index_with_epoch(tenant, "ns-fg-miss", "default")
+            .await;
+        assert!(matches!(
+            miss_res,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            !api.index_cache
+                .read()
+                .unwrap()
+                .records
+                .contains_key(&(tenant, "ns-fg-miss", "default") as &dyn IndexKeyRef),
+            "expired index cache entry must be removed on foreground NotFound"
+        );
+        assert!(
+            !api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains_key(&(tenant, "ns-fg-miss", "default") as &dyn IndexKeyRef),
+            "active warm flight for deleted index must be invalidated on foreground NotFound"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_a.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "global tree entry for deleted index must be retired on foreground NotFound"
+        );
+        drop(held_bg_a);
+
+        // Case B: intervening replacement inserted while foreground lookup is in-flight must NOT
+        // be invalidated when the stale foreground lookup returns NotFound.
+        catalog
+            .create_bucket(tenant, "ns-fg-replace")
+            .await
+            .unwrap();
+        let rec_old = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-replace", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-replace", "default")
+            .await
+            .unwrap();
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        catalog
+            .inner
+            .delete_index(tenant, "ns-fg-replace", "default")
+            .await
+            .unwrap();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let api_fg = Arc::clone(&api);
+        let fg_task = tokio::spawn(async move {
+            api_fg
+                .lookup_read_index_with_epoch(tenant, "ns-fg-replace", "default")
+                .await
+        });
+        entered_rx.await.unwrap();
+
+        let held_bg_b = engine.acquire_all_background_permits_for_test().await;
+        let mut rec_new_val = (*rec_old).clone();
+        rec_new_val.id.index = format!("{}-replacement", rec_old.id.index);
+        let rec_new = Arc::new(rec_new_val);
+        {
+            let mut guard = api.index_cache.write().unwrap();
+            api.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            guard.insert(
+                IndexCacheKey(tenant.into(), "ns-fg-replace".into(), "default".into()),
+                Arc::clone(&rec_new),
+                tokio::time::Instant::now(),
+            );
+        }
+        let warm_new = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_new), None);
+        assert_eq!(warm_new.status, CacheWarmStatus::Accepted);
+
+        let _ = release_tx.send(());
+        let stale_miss = fg_task.await.unwrap();
+        assert!(matches!(
+            stale_miss,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert_eq!(
+            api.index_cache
+                .read()
+                .unwrap()
+                .records
+                .get(&(tenant, "ns-fg-replace", "default") as &dyn IndexKeyRef)
+                .map(|(_, r)| r.id.index.as_str()),
+            Some(rec_new.id.index.as_str()),
+            "intervening replacement record must be preserved on stale foreground NotFound"
+        );
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-fg-replace", "default") as &dyn IndexKeyRef)
+                .is_some_and(|flight| flight.physical_index_id == rec_new.id.index),
+            "intervening replacement warm flight must be preserved on stale foreground NotFound"
+        );
+        drop(held_bg_b);
+
+        // Case C: foreground NotFound after expired index_cache entry was pruned by capacity pressure
+        // (empty-slot miss) must still retire the matching warm flight and cached global tree.
+        catalog.create_bucket(tenant, "ns-fg-pruned").await.unwrap();
+        let rec_c = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-pruned", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-pruned", "default")
+            .await
+            .unwrap();
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_c.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let held_bg_c = engine.acquire_all_background_permits_for_test().await;
+        let warm_c = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_c), None);
+        assert_eq!(warm_c.status, CacheWarmStatus::Accepted);
+        // Simulate unrelated capacity eviction removing `rec_c` from index_cache without retiring its flight.
+        api.index_cache
+            .write()
+            .unwrap()
+            .records
+            .remove(&(tenant, "ns-fg-pruned", "default") as &dyn IndexKeyRef);
+        catalog
+            .inner
+            .delete_index(tenant, "ns-fg-pruned", "default")
+            .await
+            .unwrap();
+
+        let pruned_miss = api
+            .lookup_read_index_with_epoch(tenant, "ns-fg-pruned", "default")
+            .await;
+        assert!(matches!(
+            pruned_miss,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            !api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains_key(&(tenant, "ns-fg-pruned", "default") as &dyn IndexKeyRef),
+            "empty-slot foreground NotFound must retire matching warm flight left after pruning"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_c.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "empty-slot foreground NotFound must retire cached global tree for pruned index"
+        );
+        drop(held_bg_c);
+
+        // Case D: empty-slot foreground NotFound must advance the empty slot version so a delayed
+        // explicit refresh cannot publish a stale replacement record after deletion.
+        catalog
+            .create_bucket(tenant, "ns-empty-fence")
+            .await
+            .unwrap();
+        let rec_d = Arc::new(
+            catalog
+                .create_index(tenant, "ns-empty-fence", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        let mut stale_d = (*rec_d).clone();
+        stale_d.id.index = format!("{}-stale", rec_d.id.index);
+
+        let (bump_entered_tx, bump_entered_rx) = oneshot::channel();
+        let (bump_release_tx, bump_release_rx) = oneshot::channel();
+        let api_rf = Arc::clone(&api);
+        let rf_task = tokio::spawn(async move {
+            api_rf
+                .refresh_cached_read_index_inner(
+                    tenant,
+                    "ns-empty-fence",
+                    "default",
+                    &stale_d,
+                    async move {
+                        let _ = bump_entered_tx.send(());
+                        let _ = bump_release_rx.await;
+                    },
+                )
+                .await
+        });
+        bump_entered_rx.await.unwrap();
+
+        catalog
+            .inner
+            .delete_index(tenant, "ns-empty-fence", "default")
+            .await
+            .unwrap();
+        let fg_empty_miss = api
+            .lookup_read_index_with_epoch(tenant, "ns-empty-fence", "default")
+            .await;
+        assert!(matches!(
+            fg_empty_miss,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+
+        let _ = bump_release_tx.send(());
+        let rf_res = rf_task.await.unwrap().unwrap();
+        assert_eq!(rf_res.0.id, rec_d.id);
+        assert!(
+            !api.index_cache.read().unwrap().records.contains_key(&(
+                tenant,
+                "ns-empty-fence",
+                "default"
+            )
+                as &dyn IndexKeyRef),
+            "delayed explicit refresh must not resurrect deleted index after empty-slot foreground NotFound"
+        );
+
+        // Case E1: active warm flight transitioning to `recent` during an empty-slot foreground
+        // NotFound must still pop `recent` and retire cached global-tree state.
+        catalog.create_bucket(tenant, "ns-fg-e1").await.unwrap();
+        let rec_e1 = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-e1", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-e1", "default")
+            .await
+            .unwrap();
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_e1.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let held_bg_e1 = engine.acquire_all_background_permits_for_test().await;
+        let warm_e1 = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_e1), None);
+        assert_eq!(warm_e1.status, CacheWarmStatus::Accepted);
+        api.index_cache
+            .write()
+            .unwrap()
+            .records
+            .remove(&(tenant, "ns-fg-e1", "default") as &dyn IndexKeyRef);
+        let (e1_entered_tx, e1_entered_rx) = oneshot::channel();
+        let (e1_release_tx, e1_release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((e1_entered_tx, e1_release_rx));
+        let api_e1 = Arc::clone(&api);
+        let e1_task = tokio::spawn(async move {
+            api_e1
+                .lookup_read_index_with_epoch(tenant, "ns-fg-e1", "default")
+                .await
+        });
+        e1_entered_rx.await.unwrap();
+        drop(held_bg_e1);
+        api.wait_for_warm_hint(tenant, "ns-fg-e1", "default").await;
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&(tenant, "ns-fg-e1", "default") as &dyn IndexKeyRef)
+                .is_some_and(|entry| entry.physical_index_id == rec_e1.id.index),
+            "warm flight must transition into recent while foreground lookup is pending"
+        );
+        catalog
+            .inner
+            .delete_index(tenant, "ns-fg-e1", "default")
+            .await
+            .unwrap();
+        let _ = e1_release_tx.send(());
+        let e1_res = e1_task.await.unwrap();
+        assert!(matches!(
+            e1_res,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&(tenant, "ns-fg-e1", "default") as &dyn IndexKeyRef)
+                .is_none(),
+            "empty-slot NotFound must retire warm flight that completed into recent during lookup"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_e1.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "empty-slot NotFound must retire global tree after active-to-recent warm completion"
+        );
+
+        // Case E2: warm flight completed into `recent` before an empty-slot foreground NotFound
+        // must pop `recent` and retire its cached global tree.
+        catalog.create_bucket(tenant, "ns-fg-e2").await.unwrap();
+        let rec_e2 = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-e2", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-e2", "default")
+            .await
+            .unwrap();
+        let warm_e2 = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_e2), None);
+        assert_eq!(warm_e2.status, CacheWarmStatus::Accepted);
+        api.wait_for_warm_hint(tenant, "ns-fg-e2", "default").await;
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&(tenant, "ns-fg-e2", "default") as &dyn IndexKeyRef)
+                .is_some_and(|entry| entry.physical_index_id == rec_e2.id.index)
+        );
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_e2.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        api.index_cache
+            .write()
+            .unwrap()
+            .records
+            .remove(&(tenant, "ns-fg-e2", "default") as &dyn IndexKeyRef);
+        catalog
+            .inner
+            .delete_index(tenant, "ns-fg-e2", "default")
+            .await
+            .unwrap();
+        let e2_res = api
+            .lookup_read_index_with_epoch(tenant, "ns-fg-e2", "default")
+            .await;
+        assert!(matches!(
+            e2_res,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&(tenant, "ns-fg-e2", "default") as &dyn IndexKeyRef)
+                .is_none(),
+            "empty-slot NotFound must clear pre-existing recent warm entry"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_e2.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "empty-slot NotFound must retire global tree cached by recent warm entry"
+        );
+
+        // Case F: unrelated namespace invalidation while A's foreground lookup is in-flight must
+        // not suppress retirement of A on NotFound.
+        catalog
+            .create_bucket(tenant, "ns-fg-unrelated-a")
+            .await
+            .unwrap();
+        catalog
+            .create_bucket(tenant, "ns-fg-unrelated-b")
+            .await
+            .unwrap();
+        let rec_fa = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-unrelated-a", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        catalog
+            .create_index(tenant, "ns-fg-unrelated-b", "default", &schema)
+            .await
+            .unwrap();
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-unrelated-a", "default")
+            .await
+            .unwrap();
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-unrelated-b", "default")
+            .await
+            .unwrap();
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_fa.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let held_bg_f = engine.acquire_all_background_permits_for_test().await;
+        let warm_fa = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_fa), None);
+        assert_eq!(warm_fa.status, CacheWarmStatus::Accepted);
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        catalog
+            .inner
+            .delete_index(tenant, "ns-fg-unrelated-a", "default")
+            .await
+            .unwrap();
+        let (f_entered_tx, f_entered_rx) = oneshot::channel();
+        let (f_release_tx, f_release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((f_entered_tx, f_release_rx));
+        let api_fa = Arc::clone(&api);
+        let fa_task = tokio::spawn(async move {
+            api_fa
+                .lookup_read_index_with_epoch(tenant, "ns-fg-unrelated-a", "default")
+                .await
+        });
+        f_entered_rx.await.unwrap();
+        api.invalidate_cached_index(tenant, "ns-fg-unrelated-b", "default");
+        let _ = f_release_tx.send(());
+        let fa_res = fa_task.await.unwrap();
+        assert!(matches!(
+            fa_res,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            !api.index_cache.read().unwrap().records.contains_key(&(
+                tenant,
+                "ns-fg-unrelated-a",
+                "default"
+            )
+                as &dyn IndexKeyRef),
+            "unrelated namespace invalidation must not preserve expired record on NotFound"
+        );
+        assert!(
+            !api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains_key(&(tenant, "ns-fg-unrelated-a", "default") as &dyn IndexKeyRef),
+            "unrelated namespace invalidation must not preserve active warm flight on NotFound"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_fa.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "unrelated namespace invalidation must not preserve global tree on NotFound"
+        );
+        drop(held_bg_f);
+
+        // Case G: successful foreground lookup returning replacement B after capacity pruning of A
+        // must retire A's surviving active flight and recent entry along with A's global tree.
+        for (ns, recent_mode) in [("ns-fg-prune-replace", false), ("ns-fg-prune-recent", true)] {
+            catalog.create_bucket(tenant, ns).await.unwrap();
+            let rec_old_g = Arc::new(
+                catalog
+                    .create_index(tenant, ns, "default", &schema)
+                    .await
+                    .unwrap(),
+            );
+            api.lookup_read_index_with_epoch(tenant, ns, "default")
+                .await
+                .unwrap();
+            let mut held_bg_g = None;
+            if recent_mode {
+                let warm_g = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_old_g), None);
+                assert_eq!(warm_g.status, CacheWarmStatus::Accepted);
+                api.wait_for_warm_hint(tenant, ns, "default").await;
+            } else {
+                held_bg_g = Some(engine.acquire_all_background_permits_for_test().await);
+                let warm_g = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_old_g), None);
+                assert_eq!(warm_g.status, CacheWarmStatus::Accepted);
+            }
+            api.global_tree_cache.write().unwrap().insert(
+                GlobalTreeKey(tenant.into(), rec_old_g.id.index.clone()),
+                None,
+                tokio::time::Instant::now(),
+                ev_ep,
+            );
+            api.index_cache
+                .write()
+                .unwrap()
+                .records
+                .remove(&(tenant, ns, "default") as &dyn IndexKeyRef);
+            catalog
+                .inner
+                .delete_index(tenant, ns, "default")
+                .await
+                .unwrap();
+            let rec_new_g = Arc::new(
+                catalog
+                    .create_index(tenant, ns, "default", &schema)
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(rec_old_g.id.index, rec_new_g.id.index);
+
+            let (loaded_g, hit_g, _) = api
+                .lookup_read_index_with_epoch(tenant, ns, "default")
+                .await
+                .unwrap();
+            assert!(!hit_g);
+            assert_eq!(loaded_g.id, rec_new_g.id);
+            assert_eq!(
+                api.index_cache
+                    .read()
+                    .unwrap()
+                    .records
+                    .get(&(tenant, ns, "default") as &dyn IndexKeyRef)
+                    .map(|(_, r)| r.id.index.as_str()),
+                Some(rec_new_g.id.index.as_str()),
+                "{ns}: replacement B must be installed in index_cache"
+            );
+            {
+                let tracker = api.warm_hint_tracker.lock().unwrap();
+                assert!(
+                    !tracker
+                        .in_flight
+                        .contains_key(&(tenant, ns, "default") as &dyn IndexKeyRef),
+                    "{ns}: old warm flight for pruned A must be retired on replacement B"
+                );
+                assert!(
+                    tracker
+                        .recent
+                        .peek(&(tenant, ns, "default") as &dyn IndexKeyRef)
+                        .is_none(),
+                    "{ns}: old recent warm entry for pruned A must be retired on replacement B"
+                );
+            }
+            assert!(
+                !api.global_tree_cache
+                    .read()
+                    .unwrap()
+                    .entries
+                    .contains_key(&(tenant, rec_old_g.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+                "{ns}: cached global tree for pruned A must be retired on replacement B"
+            );
+            drop(held_bg_g);
+        }
+
+        // Case H: CatalogError::Conflict takes the same foreground miss retirement path.
+        catalog
+            .create_bucket(tenant, "ns-fg-conflict")
+            .await
+            .unwrap();
+        let rec_h = Arc::new(
+            catalog
+                .create_index(tenant, "ns-fg-conflict", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-fg-conflict", "default")
+            .await
+            .unwrap();
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_h.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let held_bg_h = engine.acquire_all_background_permits_for_test().await;
+        let warm_h = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_h), None);
+        assert_eq!(warm_h.status, CacheWarmStatus::Accepted);
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        *catalog.next_get_error.lock().unwrap() = Some(CatalogError::Conflict);
+        let conflict_res = api
+            .lookup_read_index_with_epoch(tenant, "ns-fg-conflict", "default")
+            .await;
+        assert!(matches!(
+            conflict_res,
+            Err(Failure {
+                code: "ConflictException",
+                ..
+            })
+        ));
+        assert!(
+            !api.index_cache.read().unwrap().records.contains_key(&(
+                tenant,
+                "ns-fg-conflict",
+                "default"
+            )
+                as &dyn IndexKeyRef),
+            "Conflict miss must remove expired index_cache record"
+        );
+        assert!(
+            !api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains_key(&(tenant, "ns-fg-conflict", "default") as &dyn IndexKeyRef),
+            "Conflict miss must retire active warm flight"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_h.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "Conflict miss must retire cached global tree"
+        );
+        drop(held_bg_h);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_passive_cache_pruning_preserves_foreground_retirement_and_replacement_fence()
+     {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::oneshot;
+
+        let tenant = "tenant-passive-prune";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(super::query_capacity_tests::GatedCountingCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            get_calls: AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+            next_get_error: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "passive-prune-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+
+        // Passive TTL sweep triggered by an unrelated namespace insertion while A's lookup is
+        // in-flight must still retire A's warm state and physical caches on NotFound, Conflict,
+        // and replacement Ok(rec_b).
+        #[derive(Clone, Copy)]
+        enum OutcomeKind {
+            NotFound,
+            Conflict,
+            Replacement,
+        }
+        for (idx, kind) in [
+            OutcomeKind::NotFound,
+            OutcomeKind::Conflict,
+            OutcomeKind::Replacement,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ns = format!("ns-prune-{idx}");
+            let trig_ns = format!("ns-prune-trig-{idx}");
+            catalog.create_bucket(tenant, &ns).await.unwrap();
+            catalog.create_bucket(tenant, &trig_ns).await.unwrap();
+            let rec_a = Arc::new(
+                catalog
+                    .create_index(tenant, &ns, "default", &schema)
+                    .await
+                    .unwrap(),
+            );
+            catalog
+                .create_index(tenant, &trig_ns, "default", &schema)
+                .await
+                .unwrap();
+            api.lookup_read_index_with_epoch(tenant, &ns, "default")
+                .await
+                .unwrap();
+            api.global_tree_cache.write().unwrap().insert(
+                GlobalTreeKey(tenant.into(), rec_a.id.index.clone()),
+                None,
+                tokio::time::Instant::now(),
+                ev_ep,
+            );
+            let held_bg = engine.acquire_all_background_permits_for_test().await;
+            let warm_res = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_a), None);
+            assert_eq!(warm_res.status, CacheWarmStatus::Accepted);
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *catalog.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let api_fg = Arc::clone(&api);
+            let ns_fg = ns.clone();
+            let fg_task = tokio::spawn(async move {
+                api_fg
+                    .lookup_read_index_with_epoch(tenant, &ns_fg, "default")
+                    .await
+            });
+            entered_rx.await.unwrap();
+
+            // Unrelated lookup inserts into index_cache and passively prunes expired `ns`.
+            api.lookup_read_index_with_epoch(tenant, &trig_ns, "default")
+                .await
+                .unwrap();
+            assert!(
+                !api.index_cache.read().unwrap().records.contains_key(&(
+                    tenant,
+                    ns.as_str(),
+                    "default"
+                )
+                    as &dyn IndexKeyRef),
+                "{ns}: unrelated insert must have passively pruned expired record"
+            );
+
+            let expected_replacement = match kind {
+                OutcomeKind::NotFound => {
+                    catalog
+                        .inner
+                        .delete_index(tenant, &ns, "default")
+                        .await
+                        .unwrap();
+                    None
+                }
+                OutcomeKind::Conflict => {
+                    *catalog.next_get_error.lock().unwrap() = Some(CatalogError::Conflict);
+                    None
+                }
+                OutcomeKind::Replacement => {
+                    catalog
+                        .inner
+                        .delete_index(tenant, &ns, "default")
+                        .await
+                        .unwrap();
+                    Some(Arc::new(
+                        catalog
+                            .create_index(tenant, &ns, "default", &schema)
+                            .await
+                            .unwrap(),
+                    ))
+                }
+            };
+
+            let _ = release_tx.send(());
+            let fg_outcome = fg_task.await.unwrap();
+            match (kind, expected_replacement) {
+                (OutcomeKind::NotFound, _) => {
+                    assert!(matches!(
+                        fg_outcome,
+                        Err(Failure {
+                            code: "NotFoundException",
+                            ..
+                        })
+                    ));
+                }
+                (OutcomeKind::Conflict, _) => {
+                    assert!(matches!(
+                        fg_outcome,
+                        Err(Failure {
+                            code: "ConflictException",
+                            ..
+                        })
+                    ));
+                }
+                (OutcomeKind::Replacement, Some(rec_b)) => {
+                    let (loaded, hit, _) = fg_outcome.unwrap();
+                    assert!(!hit);
+                    assert_eq!(loaded.id, rec_b.id);
+                    assert_eq!(
+                        api.index_cache
+                            .read()
+                            .unwrap()
+                            .records
+                            .get(&(tenant, ns.as_str(), "default") as &dyn IndexKeyRef)
+                            .map(|(_, r)| r.id.index.as_str()),
+                        Some(rec_b.id.index.as_str()),
+                        "{ns}: replacement B must be installed after passive pruning of A"
+                    );
+                }
+                (OutcomeKind::Replacement, None) => unreachable!(),
+            }
+            assert!(
+                !api.warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .contains_key(&(tenant, ns.as_str(), "default") as &dyn IndexKeyRef),
+                "{ns}: warm flight for passively pruned A must be retired"
+            );
+            assert!(
+                !api.global_tree_cache
+                    .read()
+                    .unwrap()
+                    .entries
+                    .contains_key(&(tenant, rec_a.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+                "{ns}: cached global tree for passively pruned A must be retired"
+            );
+            drop(held_bg);
+        }
+
+        // Intervening replacement B followed by passive capacity pruning of B before stale A's
+        // lookup returns NotFound must STILL preserve B's active warm flight and global tree.
+        catalog
+            .create_bucket(tenant, "ns-prune-keep")
+            .await
+            .unwrap();
+        let rec_old = Arc::new(
+            catalog
+                .create_index(tenant, "ns-prune-keep", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-prune-keep", "default")
+            .await
+            .unwrap();
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        catalog
+            .inner
+            .delete_index(tenant, "ns-prune-keep", "default")
+            .await
+            .unwrap();
+
+        let (k_entered_tx, k_entered_rx) = oneshot::channel();
+        let (k_release_tx, k_release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((k_entered_tx, k_release_rx));
+        let api_keep = Arc::clone(&api);
+        let keep_task = tokio::spawn(async move {
+            api_keep
+                .lookup_read_index_with_epoch(tenant, "ns-prune-keep", "default")
+                .await
+        });
+        k_entered_rx.await.unwrap();
+
+        let held_bg_keep = engine.acquire_all_background_permits_for_test().await;
+        let mut rec_new_val = (*rec_old).clone();
+        rec_new_val.id.index = format!("{}-replacement", rec_old.id.index);
+        let rec_new = Arc::new(rec_new_val);
+        {
+            let mut guard = api.index_cache.write().unwrap();
+            api.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            guard.insert(
+                IndexCacheKey(tenant.into(), "ns-prune-keep".into(), "default".into()),
+                Arc::clone(&rec_new),
+                tokio::time::Instant::now(),
+            );
+        }
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_new.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let warm_new = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_new), None);
+        assert_eq!(warm_new.status, CacheWarmStatus::Accepted);
+
+        for bucket_idx in 0..(MAX_CACHED_INDEX_RECORDS / 64) {
+            let cap_bucket = format!("ns-cap-bucket-{bucket_idx}");
+            catalog.create_bucket(tenant, &cap_bucket).await.unwrap();
+            for slot_idx in 0..64 {
+                let cap_idx = format!("cap-idx-{slot_idx}");
+                catalog
+                    .create_index(tenant, &cap_bucket, &cap_idx, &schema)
+                    .await
+                    .unwrap();
+                api.lookup_read_index_with_epoch(tenant, &cap_bucket, &cap_idx)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(
+            !api.index_cache.read().unwrap().records.contains_key(&(
+                tenant,
+                "ns-prune-keep",
+                "default"
+            )
+                as &dyn IndexKeyRef),
+            "capacity pressure must passively prune intervening replacement B"
+        );
+
+        let _ = k_release_tx.send(());
+        let stale_miss = keep_task.await.unwrap();
+        assert!(matches!(
+            stale_miss,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-prune-keep", "default") as &dyn IndexKeyRef)
+                .is_some_and(|f| same_physical_record(&f.record, &rec_new)),
+            "stale NotFound must preserve intervening replacement B warm flight even after capacity pruning"
+        );
+        assert!(
+            api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_new.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "stale NotFound must preserve intervening replacement B global tree even after capacity pruning"
+        );
+        drop(held_bg_keep);
+
+        // Overflowing authoritative version history (> 2 * MAX_CACHED_INDEX_RECORDS = 2,048 entries)
+        // via unrelated insertions while A's lookup is pending must NOT suppress A's foreground
+        // retirement or replacement cache publication.
+        let auth_fill_total = MAX_CACHED_INDEX_RECORDS * 2 + 64;
+        let fill_bucket_count = auth_fill_total.div_ceil(512);
+        for t_idx in 0..fill_bucket_count {
+            let fill_tenant = format!("tenant-auth-fill-{t_idx}");
+            catalog.create_bucket(&fill_tenant, "fill-b").await.unwrap();
+            let count = (auth_fill_total - t_idx * 512).min(512);
+            for slot_idx in 0..count {
+                let fill_idx = format!("i-{slot_idx}");
+                catalog
+                    .create_index(&fill_tenant, "fill-b", &fill_idx, &schema)
+                    .await
+                    .unwrap();
+            }
+        }
+        for (idx, kind) in [
+            OutcomeKind::NotFound,
+            OutcomeKind::Conflict,
+            OutcomeKind::Replacement,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ns = format!("ns-auth-overflow-{idx}");
+            catalog.create_bucket(tenant, &ns).await.unwrap();
+            let rec_a = Arc::new(
+                catalog
+                    .create_index(tenant, &ns, "default", &schema)
+                    .await
+                    .unwrap(),
+            );
+            api.lookup_read_index_with_epoch(tenant, &ns, "default")
+                .await
+                .unwrap();
+            api.global_tree_cache.write().unwrap().insert(
+                GlobalTreeKey(tenant.into(), rec_a.id.index.clone()),
+                None,
+                tokio::time::Instant::now(),
+                ev_ep,
+            );
+            let held_bg = engine.acquire_all_background_permits_for_test().await;
+            let warm_res = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_a), None);
+            assert_eq!(warm_res.status, CacheWarmStatus::Accepted);
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *catalog.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let api_fg = Arc::clone(&api);
+            let ns_fg = ns.clone();
+            let fg_task = tokio::spawn(async move {
+                api_fg
+                    .lookup_read_index_with_epoch(tenant, &ns_fg, "default")
+                    .await
+            });
+            entered_rx.await.unwrap();
+
+            // Overflow auth_versions and advance auth_version_floor via > 2,048 unrelated lookups.
+            for item_idx in 0..auth_fill_total {
+                let t_idx = item_idx / 512;
+                let slot_idx = item_idx % 512;
+                let fill_tenant = format!("tenant-auth-fill-{t_idx}");
+                let fill_idx = format!("i-{slot_idx}");
+                api.lookup_read_index_with_epoch(&fill_tenant, "fill-b", &fill_idx)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                !api.index_cache.read().unwrap().records.contains_key(&(
+                    tenant,
+                    ns.as_str(),
+                    "default"
+                )
+                    as &dyn IndexKeyRef),
+                "{ns}: overflowing unrelated inserts must prune `{ns}`"
+            );
+
+            let expected_replacement = match kind {
+                OutcomeKind::NotFound => {
+                    catalog
+                        .inner
+                        .delete_index(tenant, &ns, "default")
+                        .await
+                        .unwrap();
+                    None
+                }
+                OutcomeKind::Conflict => {
+                    *catalog.next_get_error.lock().unwrap() = Some(CatalogError::Conflict);
+                    None
+                }
+                OutcomeKind::Replacement => {
+                    catalog
+                        .inner
+                        .delete_index(tenant, &ns, "default")
+                        .await
+                        .unwrap();
+                    Some(Arc::new(
+                        catalog
+                            .create_index(tenant, &ns, "default", &schema)
+                            .await
+                            .unwrap(),
+                    ))
+                }
+            };
+
+            let _ = release_tx.send(());
+            let fg_outcome = fg_task.await.unwrap();
+            match (kind, expected_replacement) {
+                (OutcomeKind::NotFound, _) => {
+                    assert!(matches!(
+                        fg_outcome,
+                        Err(Failure {
+                            code: "NotFoundException",
+                            ..
+                        })
+                    ));
+                }
+                (OutcomeKind::Conflict, _) => {
+                    assert!(matches!(
+                        fg_outcome,
+                        Err(Failure {
+                            code: "ConflictException",
+                            ..
+                        })
+                    ));
+                }
+                (OutcomeKind::Replacement, Some(rec_b)) => {
+                    let (loaded, hit, _) = fg_outcome.unwrap();
+                    assert!(!hit);
+                    assert_eq!(loaded.id, rec_b.id);
+                    assert_eq!(
+                        api.index_cache
+                            .read()
+                            .unwrap()
+                            .records
+                            .get(&(tenant, ns.as_str(), "default") as &dyn IndexKeyRef)
+                            .map(|(_, r)| r.id.index.as_str()),
+                        Some(rec_b.id.index.as_str()),
+                        "{ns}: replacement B must publish after auth history overflow"
+                    );
+                }
+                (OutcomeKind::Replacement, None) => unreachable!(),
+            }
+            assert!(
+                !api.warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .contains_key(&(tenant, ns.as_str(), "default") as &dyn IndexKeyRef),
+                "{ns}: warm flight must be retired despite auth history overflow"
+            );
+            assert!(
+                !api.global_tree_cache
+                    .read()
+                    .unwrap()
+                    .entries
+                    .contains_key(&(tenant, rec_a.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+                "{ns}: cached global tree must be retired despite auth history overflow"
+            );
+            drop(held_bg);
+        }
+        assert!(
+            api.index_cache
+                .read()
+                .unwrap()
+                .pinned_auth_versions
+                .is_empty(),
+            "all foreground pinned authoritative versions must be unpinned on completion"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_refresh_retires_stale_index_across_passive_pruning() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::oneshot;
+
+        let tenant = "tenant-explicit-refresh-prune";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(super::query_capacity_tests::GatedCountingCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            get_calls: AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+            next_get_error: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "explicit-refresh-prune-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+
+        #[derive(Clone, Copy)]
+        enum RefreshOutcome {
+            NotFound,
+            Conflict,
+            Replacement,
+        }
+        for (idx, kind) in [
+            RefreshOutcome::NotFound,
+            RefreshOutcome::Conflict,
+            RefreshOutcome::Replacement,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ns = format!("ns-rf-prune-{idx}");
+            let trig_ns = format!("ns-rf-trig-{idx}");
+            catalog.create_bucket(tenant, &ns).await.unwrap();
+            catalog.create_bucket(tenant, &trig_ns).await.unwrap();
+            let rec_a = Arc::new(
+                catalog
+                    .create_index(tenant, &ns, "default", &schema)
+                    .await
+                    .unwrap(),
+            );
+            catalog
+                .create_index(tenant, &trig_ns, "default", &schema)
+                .await
+                .unwrap();
+            api.lookup_read_index_with_epoch(tenant, &ns, "default")
+                .await
+                .unwrap();
+            api.global_tree_cache.write().unwrap().insert(
+                GlobalTreeKey(tenant.into(), rec_a.id.index.clone()),
+                None,
+                tokio::time::Instant::now(),
+                ev_ep,
+            );
+            let held_bg = engine.acquire_all_background_permits_for_test().await;
+            let warm_res = api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_a), None);
+            assert_eq!(warm_res.status, CacheWarmStatus::Accepted);
+
+            tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *catalog.pending_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            let api_rf = Arc::clone(&api);
+            let ns_rf = ns.clone();
+            let stale_ref = Arc::clone(&rec_a);
+            let rf_task = tokio::spawn(async move {
+                api_rf
+                    .refresh_cached_read_index(tenant, &ns_rf, "default", &stale_ref)
+                    .await
+            });
+            entered_rx.await.unwrap();
+
+            // Unrelated insertion passively sweeps expired `ns` and bumps slot_version without
+            // advancing `authoritative_version`.
+            api.lookup_read_index_with_epoch(tenant, &trig_ns, "default")
+                .await
+                .unwrap();
+            assert!(
+                !api.index_cache.read().unwrap().records.contains_key(&(
+                    tenant,
+                    ns.as_str(),
+                    "default"
+                )
+                    as &dyn IndexKeyRef),
+                "{ns}: unrelated insert must passively prune `{ns}` during explicit refresh"
+            );
+
+            match kind {
+                RefreshOutcome::NotFound => {
+                    catalog
+                        .inner
+                        .delete_index(tenant, &ns, "default")
+                        .await
+                        .unwrap();
+                }
+                RefreshOutcome::Conflict => {
+                    *catalog.next_get_error.lock().unwrap() = Some(CatalogError::Conflict);
+                }
+                RefreshOutcome::Replacement => {
+                    catalog
+                        .inner
+                        .delete_index(tenant, &ns, "default")
+                        .await
+                        .unwrap();
+                    catalog
+                        .create_index(tenant, &ns, "default", &schema)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let _ = release_tx.send(());
+            let outcome = rf_task.await.unwrap();
+            match kind {
+                RefreshOutcome::NotFound => assert!(matches!(
+                    outcome,
+                    Err(Failure {
+                        code: "NotFoundException",
+                        ..
+                    })
+                )),
+                RefreshOutcome::Conflict => assert!(matches!(
+                    outcome,
+                    Err(Failure {
+                        code: "ConflictException",
+                        ..
+                    })
+                )),
+                RefreshOutcome::Replacement => {
+                    let (_, changed) = outcome.unwrap();
+                    assert!(changed);
+                    // Expired original must not be published after passive pruning.
+                    assert!(
+                        !api.index_cache.read().unwrap().records.contains_key(&(
+                            tenant,
+                            ns.as_str(),
+                            "default"
+                        )
+                            as &dyn IndexKeyRef),
+                        "{ns}: expired explicit refresh must retire stale without publishing over passive prune"
+                    );
+                }
+            }
+            assert!(
+                !api.warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .contains_key(&(tenant, ns.as_str(), "default") as &dyn IndexKeyRef),
+                "{ns}: explicit refresh must retire stale warm flight across passive pruning"
+            );
+            assert!(
+                !api.global_tree_cache
+                    .read()
+                    .unwrap()
+                    .entries
+                    .contains_key(&(tenant, rec_a.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+                "{ns}: explicit refresh must retire stale global tree across passive pruning"
+            );
+            drop(held_bg);
+        }
+
+        // Intervening authoritative replacement B while explicit refresh is in-flight must still
+        // preserve B even if B is later passively pruned.
+        catalog
+            .create_bucket(tenant, "ns-rf-preserve")
+            .await
+            .unwrap();
+        let rec_old = Arc::new(
+            catalog
+                .create_index(tenant, "ns-rf-preserve", "default", &schema)
+                .await
+                .unwrap(),
+        );
+        api.lookup_read_index_with_epoch(tenant, "ns-rf-preserve", "default")
+            .await
+            .unwrap();
+        let (p_entered_tx, p_entered_rx) = oneshot::channel();
+        let (p_release_tx, p_release_rx) = oneshot::channel();
+        *catalog.pending_gate.lock().unwrap() = Some((p_entered_tx, p_release_rx));
+        let api_p = Arc::clone(&api);
+        let stale_p = Arc::clone(&rec_old);
+        let rf_p = tokio::spawn(async move {
+            api_p
+                .refresh_cached_read_index(tenant, "ns-rf-preserve", "default", &stale_p)
+                .await
+        });
+        p_entered_rx.await.unwrap();
+
+        let held_bg_p = engine.acquire_all_background_permits_for_test().await;
+        let mut rec_b_val = (*rec_old).clone();
+        rec_b_val.id.index = format!("{}-repl", rec_old.id.index);
+        let rec_b = Arc::new(rec_b_val);
+        {
+            let mut guard = api.index_cache.write().unwrap();
+            api.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            guard.insert(
+                IndexCacheKey(tenant.into(), "ns-rf-preserve".into(), "default".into()),
+                Arc::clone(&rec_b),
+                tokio::time::Instant::now(),
+            );
+        }
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), rec_b.id.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_b), None)
+                .status,
+            CacheWarmStatus::Accepted
+        );
+        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+        catalog
+            .create_bucket(tenant, "ns-rf-preserve-sweep")
+            .await
+            .unwrap();
+        catalog
+            .create_index(tenant, "ns-rf-preserve-sweep", "default", &schema)
+            .await
+            .unwrap();
+        api.lookup_read_index_with_epoch(tenant, "ns-rf-preserve-sweep", "default")
+            .await
+            .unwrap();
+        catalog
+            .inner
+            .delete_index(tenant, "ns-rf-preserve", "default")
+            .await
+            .unwrap();
+
+        let _ = p_release_tx.send(());
+        let p_res = rf_p.await.unwrap();
+        assert!(matches!(
+            p_res,
+            Err(Failure {
+                code: "NotFoundException",
+                ..
+            })
+        ));
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .in_flight
+                .get(&(tenant, "ns-rf-preserve", "default") as &dyn IndexKeyRef)
+                .is_some_and(|f| same_physical_record(&f.record, &rec_b)),
+            "stale explicit refresh NotFound must preserve intervening replacement B warm flight"
+        );
+        assert!(
+            api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, rec_b.id.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "stale explicit refresh NotFound must preserve intervening replacement B global tree"
+        );
+        assert!(
+            api.index_cache
+                .read()
+                .unwrap()
+                .pinned_auth_versions
+                .is_empty(),
+            "explicit refresh must release pinned authoritative version"
+        );
+        drop(held_bg_p);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_hint_fencing_compares_complete_shard_set_on_registration_and_dedup() {
+        use std::collections::BTreeMap;
+
+        struct ScriptedGetCatalog {
+            inner: crate::catalog::MemoryCatalog,
+            scripted: std::sync::Mutex<BTreeMap<String, IndexRecord>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Catalog for ScriptedGetCatalog {
+            async fn create_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.create_bucket(tenant, name).await
+            }
+
+            async fn get_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.get_bucket(tenant, name).await
+            }
+
+            async fn list_buckets(
+                &self,
+                tenant: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+            {
+                self.inner.list_buckets(tenant, request).await
+            }
+
+            async fn create_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                self.inner.create_index(tenant, bucket, name, schema).await
+            }
+
+            async fn get_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                if let Some(rec) = self.scripted.lock().unwrap().get(bucket).cloned() {
+                    return Ok(rec);
+                }
+                self.inner.get_index(tenant, bucket, name).await
+            }
+
+            async fn list_indexes(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+                self.inner.list_indexes(tenant, bucket, request).await
+            }
+        }
+
+        let tenant = "tenant-shard-fence";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(ScriptedGetCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            scripted: std::sync::Mutex::new(BTreeMap::new()),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "shard-fence-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        let ns = "ns-shard-set";
+        catalog.create_bucket(tenant, ns).await.unwrap();
+        let base = catalog
+            .inner
+            .create_index(tenant, ns, "default", &schema)
+            .await
+            .unwrap();
+        let base_q = catalog
+            .inner
+            .create_index(tenant, ns, "shard-q", &schema)
+            .await
+            .unwrap();
+        let base_r = catalog
+            .inner
+            .create_index(tenant, ns, "shard-r", &schema)
+            .await
+            .unwrap();
+        let shard_p = base.id.clone();
+        let shard_q = base_q.id;
+        let shard_r = base_r.id;
+        let mut rec_pq_val = base.clone();
+        rec_pq_val.id = shard_p.clone();
+        rec_pq_val.shard_ids = vec![shard_p.clone(), shard_q.clone()];
+        let rec_pq = Arc::new(rec_pq_val);
+
+        let mut rec_pr_val = base;
+        rec_pr_val.id = shard_p.clone();
+        rec_pr_val.shard_ids = vec![shard_p.clone(), shard_r.clone()];
+        let rec_pr = Arc::new(rec_pr_val);
+
+        let key = IndexCacheKey(tenant.into(), ns.into(), "default".into());
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+        let insert_global_trees = |rec: &IndexRecord| {
+            let now = tokio::time::Instant::now();
+            let mut trees = api.global_tree_cache.write().unwrap();
+            trees.insert(
+                GlobalTreeKey(tenant.into(), rec.id.index.clone()),
+                None,
+                now,
+                ev_ep,
+            );
+            for sid in rec.effective_shards() {
+                trees.insert(
+                    GlobalTreeKey(sid.tenant.clone(), sid.index.clone()),
+                    None,
+                    now,
+                    ev_ep,
+                );
+            }
+        };
+
+        // 1. Active flight dedup must compare full shard_ids ([P, Q] vs [P, R]).
+        let held_bg_1 = engine.acquire_all_background_permits_for_test().await;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pq), None)
+                .status,
+            CacheWarmStatus::Accepted
+        );
+        let pq_flight_epoch = api
+            .warm_hint_tracker
+            .lock()
+            .unwrap()
+            .in_flight
+            .get(&key)
+            .unwrap()
+            .epoch;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pr), None)
+                .status,
+            CacheWarmStatus::Accepted,
+            "active flight for [P, Q] must not deduplicate [P, R] sharing only first physical ID P"
+        );
+        let pr_flight_epoch = {
+            let tracker = api.warm_hint_tracker.lock().unwrap();
+            assert!(!tracker.is_flight_current(&key, pq_flight_epoch));
+            let f = tracker.in_flight.get(&key).unwrap();
+            assert!(same_physical_record(&f.record, &rec_pr));
+            f.epoch
+        };
+
+        // Targeted retirement of [P, Q] must leave [P, R]'s active flight intact.
+        api.warm_hint_tracker
+            .lock()
+            .unwrap()
+            .invalidate_key_for_record(tenant, ns, "default", &rec_pq);
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .is_flight_current(&key, pr_flight_epoch),
+            "targeted retirement of [P, Q] must preserve [P, R] active flight"
+        );
+
+        // 2. Recent cooldown dedup & targeted retirement must compare full shard_ids.
+        drop(held_bg_1);
+        api.wait_for_warm_hint(tenant, ns, "default").await;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pr), None)
+                .status,
+            CacheWarmStatus::AlreadyWarm
+        );
+        api.warm_hint_tracker
+            .lock()
+            .unwrap()
+            .invalidate_key_for_record(tenant, ns, "default", &rec_pq);
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .recent
+                .peek(&key)
+                .is_some_and(|e| same_physical_record(&e.record, &rec_pr)),
+            "targeted retirement of [P, Q] must preserve [P, R] recent entry"
+        );
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pq), None)
+                .status,
+            CacheWarmStatus::Accepted,
+            "completed [P, R] entry must not return AlreadyWarm for [P, Q]"
+        );
+        api.wait_for_warm_hint(tenant, ns, "default").await;
+        api.warm_hint_tracker
+            .lock()
+            .unwrap()
+            .invalidate_key(tenant, ns, "default");
+
+        // 3. Delayed registration of [P, Q] after passive pruning + empty-slot replacement to [P, R]
+        //    must return Skipped even though `rec_pq.id == rec_pr.id` (P).
+        *catalog
+            .scripted
+            .lock()
+            .unwrap()
+            .entry(ns.into())
+            .or_insert_with(|| (*rec_pq).clone()) = (*rec_pq).clone();
+        let (_, _, (pq_idx_ep, pq_ev_ep, pq_auth_ver)) = api
+            .lookup_read_index_with_epoch(tenant, ns, "default")
+            .await
+            .unwrap();
+        insert_global_trees(&rec_pq);
+        let held_bg_2 = engine.acquire_all_background_permits_for_test().await;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pq), None)
+                .status,
+            CacheWarmStatus::Accepted
+        );
+        // Simulate passive pruning of [P, Q] while catalog switches to [P, R].
+        api.index_cache.write().unwrap().records.remove(&key);
+        catalog
+            .scripted
+            .lock()
+            .unwrap()
+            .insert(ns.into(), (*rec_pr).clone());
+
+        let (loaded_pr, hit_pr, _) = api
+            .lookup_read_index_with_epoch(tenant, ns, "default")
+            .await
+            .unwrap();
+        assert!(!hit_pr);
+        assert!(same_physical_record(&loaded_pr, &rec_pr));
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(
+                    &(shard_q.tenant.as_str(), shard_q.index.as_str()) as &dyn GlobalTreeKeyRef
+                ),
+            "empty-slot replacement [P, Q] -> [P, R] must retire stale shard Q global tree"
+        );
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pr), None)
+                .status,
+            CacheWarmStatus::Accepted
+        );
+        let pr_active_epoch = api
+            .warm_hint_tracker
+            .lock()
+            .unwrap()
+            .in_flight
+            .get(&key)
+            .unwrap()
+            .epoch;
+
+        assert_eq!(
+            api.trigger_cache_warm_hint_with_fence(
+                Arc::clone(&rec_pq),
+                Some((pq_idx_ep, pq_ev_ep)),
+                Some(pq_auth_ver),
+            )
+            .status,
+            CacheWarmStatus::Skipped,
+            "delayed [P, Q] registration with captured epochs and auth version must skip after [P, R] replacement"
+        );
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pq), Some((pq_idx_ep, pq_ev_ep)),)
+                .status,
+            CacheWarmStatus::Skipped,
+            "delayed [P, Q] registration with captured epochs must skip after [P, R] replacement"
+        );
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pq), None)
+                .status,
+            CacheWarmStatus::Skipped,
+            "unfenced stale [P, Q] registration must skip against cached [P, R]"
+        );
+        assert!(
+            api.warm_hint_tracker
+                .lock()
+                .unwrap()
+                .is_flight_current(&key, pr_active_epoch),
+            "stale [P, Q] registration attempts must preserve active [P, R] flight"
+        );
+
+        // 4. Delayed validation retirement for [P, Q] while [P, R] is current (both in index_cache
+        //    and after passive pruning from index_cache) must preserve shared shard P's global tree,
+        //    physical eviction epoch, and active [P, R] warm flight while retiring obsolete shard Q.
+        for prune_current in [false, true] {
+            insert_global_trees(&rec_pq);
+            insert_global_trees(&rec_pr);
+            if prune_current {
+                api.index_cache.write().unwrap().records.remove(&key);
+            } else {
+                api.index_cache.write().unwrap().insert(
+                    key.clone(),
+                    Arc::clone(&rec_pr),
+                    tokio::time::Instant::now(),
+                );
+            }
+            let p_ep_before = engine.current_index_eviction_epoch(&shard_p);
+            let q_ep_before = engine.current_index_eviction_epoch(&shard_q);
+
+            api.invalidate_cached_index_if_matches(tenant, &rec_pq);
+
+            assert_eq!(
+                engine.current_index_eviction_epoch(&shard_p),
+                p_ep_before,
+                "prune_current={prune_current}: retiring [P, Q] must not bump shared shard P physical eviction epoch"
+            );
+            assert!(
+                engine.current_index_eviction_epoch(&shard_q).1 > q_ep_before.1,
+                "prune_current={prune_current}: retiring [P, Q] must bump obsolete shard Q physical eviction epoch"
+            );
+            {
+                let trees = api.global_tree_cache.read().unwrap();
+                assert!(
+                    trees
+                        .entries
+                        .contains_key(&(shard_p.tenant.as_str(), shard_p.index.as_str())
+                            as &dyn GlobalTreeKeyRef),
+                    "prune_current={prune_current}: shared shard P global tree must be preserved"
+                );
+                assert!(
+                    !trees
+                        .entries
+                        .contains_key(&(shard_q.tenant.as_str(), shard_q.index.as_str())
+                            as &dyn GlobalTreeKeyRef),
+                    "prune_current={prune_current}: obsolete shard Q global tree must be retired"
+                );
+            }
+            assert!(
+                api.warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .is_flight_current(&key, pr_active_epoch),
+                "prune_current={prune_current}: active [P, R] warm flight must be preserved"
+            );
+        }
+        drop(held_bg_2);
+    }
+
+    #[test]
+    fn concurrent_empty_slot_validation_and_warm_registration_never_deadlocks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tenant = "tenant-lock-order";
+        let (catalog, engine, api, rec_pq, rec_pr) = rt.block_on(async {
+            let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+            let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+            let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let engine = Arc::new(
+                Engine::new(metadata, blobs)
+                    .with_checkpoint_cache(8 * 1024 * 1024)
+                    .with_centroid_blocks(true),
+            );
+            let api = Arc::new(
+                Api::new(
+                    Arc::clone(&engine),
+                    catalog.clone(),
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "lock-order-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let schema = crate::model::IndexSchema {
+                version: crate::model::FORMAT_VERSION,
+                dimension: 2,
+                metric: crate::model::Metric::Cosine,
+            };
+            catalog.create_bucket(tenant, "ns-lock").await.unwrap();
+            let base = catalog
+                .create_index(tenant, "ns-lock", "default", &schema)
+                .await
+                .unwrap();
+            let base_q = catalog
+                .create_index(tenant, "ns-lock", "shard-q", &schema)
+                .await
+                .unwrap();
+            let base_r = catalog
+                .create_index(tenant, "ns-lock", "shard-r", &schema)
+                .await
+                .unwrap();
+            let mut rec_pq_val = base.clone();
+            rec_pq_val.shard_ids = vec![base.id.clone(), base_q.id];
+            let mut rec_pr_val = base;
+            rec_pr_val.shard_ids = vec![rec_pr_val.id.clone(), base_r.id];
+            (
+                catalog,
+                engine,
+                api,
+                Arc::new(rec_pq_val),
+                Arc::new(rec_pr_val),
+            )
+        });
+        let _ = (catalog, engine);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let api_val = Arc::clone(&api);
+        let rec_pq_val = Arc::clone(&rec_pq);
+        let barrier_val = Arc::clone(&barrier);
+        let done_val = done_tx.clone();
+        let t_val = std::thread::spawn(move || {
+            for _ in 0..64 {
+                barrier_val.wait();
+                api_val.invalidate_cached_index_if_matches(tenant, &rec_pq_val);
+            }
+            let _ = done_val.send("validation");
+        });
+
+        let api_warm = Arc::clone(&api);
+        let rec_pr_warm = Arc::clone(&rec_pr);
+        let barrier_warm = Arc::clone(&barrier);
+        let handle = rt.handle().clone();
+        let t_warm = std::thread::spawn(move || {
+            let _entered = handle.enter();
+            for _ in 0..64 {
+                api_warm
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .invalidate_key(tenant, "ns-lock", "default");
+                barrier_warm.wait();
+                let _ = api_warm.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pr_warm), None);
+            }
+            let _ = done_tx.send("warm");
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "first concurrent worker thread must complete without deadlock"
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "second concurrent worker thread must complete without deadlock"
+        );
+        t_val.join().unwrap();
+        t_warm.join().unwrap();
+        rt.block_on(api.wait_for_warm_hint(tenant, "ns-lock", "default"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_shard_replacement_preserves_reusable_tree_across_all_refresh_paths() {
+        use crate::checkpoint::{
+            GlobalReadTreeManifest, LoadedGlobalReadTree,
+            global_read_tree::GLOBAL_READ_TREE_FORMAT_VERSION,
+        };
+        use std::collections::BTreeMap;
+
+        struct ScriptedRefreshCatalog {
+            inner: crate::catalog::MemoryCatalog,
+            scripted: std::sync::Mutex<BTreeMap<String, IndexRecord>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Catalog for ScriptedRefreshCatalog {
+            async fn create_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.create_bucket(tenant, name).await
+            }
+
+            async fn get_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.get_bucket(tenant, name).await
+            }
+
+            async fn list_buckets(
+                &self,
+                tenant: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+            {
+                self.inner.list_buckets(tenant, request).await
+            }
+
+            async fn create_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                self.inner.create_index(tenant, bucket, name, schema).await
+            }
+
+            async fn get_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                if let Some(rec) = self.scripted.lock().unwrap().get(bucket).cloned() {
+                    return Ok(rec);
+                }
+                self.inner.get_index(tenant, bucket, name).await
+            }
+
+            async fn list_indexes(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+                self.inner.list_indexes(tenant, bucket, request).await
+            }
+        }
+
+        let tenant = "tenant-shared-root-tree";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(ScriptedRefreshCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            scripted: std::sync::Mutex::new(BTreeMap::new()),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "shared-root-tree-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+        let make_tree = |logical: &IndexId, shards: &[IndexId]| {
+            Arc::new(LoadedGlobalReadTree {
+                manifest: GlobalReadTreeManifest {
+                    format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                    tenant: tenant.into(),
+                    logical_index: logical.index.clone(),
+                    shard_count: shards.len(),
+                    shard_ids: shards.to_vec(),
+                    l0_count: 1,
+                    l0_centers: Vec::new(),
+                    coarse_shard_routing: vec![vec![0]],
+                    shard_manifest_digests: vec![],
+                    shard_rep_counts: vec![],
+                    shard_rep_objects: vec![],
+                    created_at_ms: 1,
+                },
+                l0_centers_f32: None,
+                l0_centers: vec![vec![1.0, 0.0]],
+            })
+        };
+
+        #[derive(Clone, Copy)]
+        enum PathKind {
+            Foreground,
+            ExplicitRefresh,
+            SoftRefresh,
+        }
+        #[derive(Clone, Copy)]
+        enum RootTreeKind {
+            ReusableNone,
+            ExclusiveOldRouting,
+        }
+        for path in [
+            PathKind::Foreground,
+            PathKind::ExplicitRefresh,
+            PathKind::SoftRefresh,
+        ] {
+            for tree_kind in [
+                RootTreeKind::ReusableNone,
+                RootTreeKind::ExclusiveOldRouting,
+            ] {
+                let ns = format!(
+                    "ns-path-{}-{}",
+                    match path {
+                        PathKind::Foreground => "fg",
+                        PathKind::ExplicitRefresh => "ex",
+                        PathKind::SoftRefresh => "sr",
+                    },
+                    match tree_kind {
+                        RootTreeKind::ReusableNone => "reuse",
+                        RootTreeKind::ExclusiveOldRouting => "excl",
+                    }
+                );
+                catalog.create_bucket(tenant, &ns).await.unwrap();
+                let base = catalog
+                    .inner
+                    .create_index(tenant, &ns, "default", &schema)
+                    .await
+                    .unwrap();
+                let base_q = catalog
+                    .inner
+                    .create_index(tenant, &ns, "shard-q", &schema)
+                    .await
+                    .unwrap();
+                let base_r = catalog
+                    .inner
+                    .create_index(tenant, &ns, "shard-r", &schema)
+                    .await
+                    .unwrap();
+                let shard_p = base.id.clone();
+                let shard_q = base_q.id;
+                let shard_r = base_r.id;
+                let mut rec_pq_val = base.clone();
+                rec_pq_val.shard_ids = vec![shard_p.clone(), shard_q.clone()];
+                let rec_pq = Arc::new(rec_pq_val);
+                let mut rec_pr_val = base;
+                rec_pr_val.shard_ids = vec![shard_p.clone(), shard_r];
+                let rec_pr = Arc::new(rec_pr_val);
+
+                catalog
+                    .scripted
+                    .lock()
+                    .unwrap()
+                    .insert(ns.clone(), (*rec_pq).clone());
+                api.lookup_read_index_with_epoch(tenant, &ns, "default")
+                    .await
+                    .unwrap();
+
+                let now = tokio::time::Instant::now();
+                {
+                    let mut trees = api.global_tree_cache.write().unwrap();
+                    let root_val = match tree_kind {
+                        RootTreeKind::ReusableNone => None,
+                        RootTreeKind::ExclusiveOldRouting => {
+                            Some(make_tree(&shard_p, &[shard_p.clone(), shard_q.clone()]))
+                        }
+                    };
+                    trees.insert(
+                        GlobalTreeKey(tenant.into(), shard_p.index.clone()),
+                        root_val,
+                        now,
+                        ev_ep,
+                    );
+                    trees.insert(
+                        GlobalTreeKey(shard_q.tenant.clone(), shard_q.index.clone()),
+                        None,
+                        now,
+                        ev_ep,
+                    );
+                }
+                let p_tree_ver_before = api.global_tree_cache.read().unwrap().slot_version(&(
+                    tenant,
+                    shard_p.index.as_str(),
+                )
+                    as &dyn GlobalTreeKeyRef);
+                let p_ep_before = engine.current_index_eviction_epoch(&shard_p);
+                let q_ep_before = engine.current_index_eviction_epoch(&shard_q);
+
+                catalog
+                    .scripted
+                    .lock()
+                    .unwrap()
+                    .insert(ns.clone(), (*rec_pr).clone());
+
+                match path {
+                    PathKind::Foreground => {
+                        tokio::time::advance(INDEX_RECORD_CACHE_TTL + Duration::from_secs(1)).await;
+                        let (loaded, hit, _) = api
+                            .lookup_read_index_with_epoch(tenant, &ns, "default")
+                            .await
+                            .unwrap();
+                        assert!(!hit);
+                        assert!(same_physical_record(&loaded, &rec_pr));
+                    }
+                    PathKind::ExplicitRefresh => {
+                        let (loaded, changed) = api
+                            .refresh_cached_read_index(tenant, &ns, "default", &rec_pq)
+                            .await
+                            .unwrap();
+                        assert!(changed);
+                        assert!(same_physical_record(&loaded, &rec_pr));
+                    }
+                    PathKind::SoftRefresh => {
+                        tokio::time::advance(INDEX_RECORD_CACHE_TTL / 2 + Duration::from_secs(1))
+                            .await;
+                        let (_, hit) = api
+                            .lookup_read_index_with_hit(tenant, &ns, "default")
+                            .await
+                            .unwrap();
+                        assert!(hit);
+                        while !api.index_cache_bg_inflight.lock().unwrap().is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+
+                // Check immediately after transition, with NO reinsertion!
+                assert_eq!(
+                    engine.current_index_eviction_epoch(&shard_p),
+                    p_ep_before,
+                    "{ns}: shared shard P physical epoch must be preserved"
+                );
+                assert!(
+                    engine.current_index_eviction_epoch(&shard_q).1 > q_ep_before.1,
+                    "{ns}: obsolete shard Q physical epoch must be retired"
+                );
+                let trees = api.global_tree_cache.read().unwrap();
+                let p_key_ref: &dyn GlobalTreeKeyRef = &(tenant, shard_p.index.as_str());
+                let q_key_ref: &dyn GlobalTreeKeyRef =
+                    &(shard_q.tenant.as_str(), shard_q.index.as_str());
+                assert!(
+                    !trees.entries.contains_key(q_key_ref),
+                    "{ns}: obsolete shard Q global tree must be retired"
+                );
+                match tree_kind {
+                    RootTreeKind::ReusableNone => {
+                        assert!(
+                            trees.entries.contains_key(p_key_ref),
+                            "{ns}: reusable P global tree must be preserved immediately across transition"
+                        );
+                        assert_eq!(
+                            trees.slot_version(p_key_ref),
+                            p_tree_ver_before,
+                            "{ns}: reusable P global tree slot version must remain undisturbed"
+                        );
+                    }
+                    RootTreeKind::ExclusiveOldRouting => {
+                        assert!(
+                            !trees.entries.contains_key(p_key_ref),
+                            "{ns}: exclusive old [P, Q] routing tree must be retired"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn strong_validation_first_observing_replacement_preserves_shared_shard() {
+        let tenant = "tenant-val-first";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(super::query_capacity_tests::GatedCountingCatalog {
+            inner: crate::catalog::MemoryCatalog::new(metadata.clone()),
+            get_calls: std::sync::atomic::AtomicUsize::new(0),
+            pending_gate: std::sync::Mutex::new(None),
+            next_get_error: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+
+        for empty_cache_and_tracker in [false, true] {
+            let ns = if empty_cache_and_tracker {
+                "ns-val-empty"
+            } else {
+                "ns-val-cached"
+            };
+            catalog.create_bucket(tenant, ns).await.unwrap();
+            let base_p = catalog
+                .inner
+                .create_index(tenant, ns, "default", &schema)
+                .await
+                .unwrap();
+            let base_q = catalog
+                .inner
+                .create_index(tenant, ns, "shard-q", &schema)
+                .await
+                .unwrap();
+            let base_r = catalog
+                .inner
+                .create_index(tenant, ns, "shard-r", &schema)
+                .await
+                .unwrap();
+            let shard_p = base_p.id.clone();
+            let shard_q = base_q.id;
+            let shard_r = base_r.id;
+
+            let mut rec_pq_val = base_p.clone();
+            rec_pq_val.shard_ids = vec![shard_p.clone(), shard_q.clone()];
+            let rec_pq = Arc::new(rec_pq_val);
+
+            // Install [P, R] directly in MemoryCatalog by replacing the record in a wrapper?
+            // Use delete+recreate with shared shard metadata for P/Q/R via verify helper?
+            // Note: MemoryCatalog creates a new UUID on recreate, so construct [P, R] sharing shard_p:
+            // reuse `verify_index_unchanged_strong` against a small delegating Catalog returning rec_pr.
+            struct ReturnReplacementCatalog {
+                inner: crate::catalog::MemoryCatalog,
+                replacement: Arc<IndexRecord>,
+            }
+            #[async_trait::async_trait]
+            impl Catalog for ReturnReplacementCatalog {
+                async fn create_bucket(
+                    &self,
+                    tenant: &str,
+                    name: &str,
+                ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                    self.inner.create_bucket(tenant, name).await
+                }
+                async fn get_bucket(
+                    &self,
+                    tenant: &str,
+                    name: &str,
+                ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                    self.inner.get_bucket(tenant, name).await
+                }
+                async fn list_buckets(
+                    &self,
+                    tenant: &str,
+                    request: crate::catalog::ListRequest<'_>,
+                ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+                {
+                    self.inner.list_buckets(tenant, request).await
+                }
+                async fn create_index(
+                    &self,
+                    tenant: &str,
+                    bucket: &str,
+                    name: &str,
+                    schema: &crate::model::IndexSchema,
+                ) -> crate::catalog::CatalogResult<IndexRecord> {
+                    self.inner.create_index(tenant, bucket, name, schema).await
+                }
+                async fn get_index(
+                    &self,
+                    _tenant: &str,
+                    _bucket: &str,
+                    _name: &str,
+                ) -> crate::catalog::CatalogResult<IndexRecord> {
+                    Ok((*self.replacement).clone())
+                }
+                async fn list_indexes(
+                    &self,
+                    tenant: &str,
+                    bucket: &str,
+                    request: crate::catalog::ListRequest<'_>,
+                ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>>
+                {
+                    self.inner.list_indexes(tenant, bucket, request).await
+                }
+            }
+            let _ = &catalog;
+            let mut repl_pr_val = base_p.clone();
+            repl_pr_val.shard_ids = vec![shard_p.clone(), shard_r];
+            let val_catalog = Arc::new(ReturnReplacementCatalog {
+                inner: crate::catalog::MemoryCatalog::new(Arc::new(
+                    crate::metadata::memory::MemoryMetadata::default(),
+                )),
+                replacement: Arc::new(repl_pr_val),
+            });
+            let val_api = Arc::new(
+                Api::new(
+                    Arc::clone(&engine),
+                    val_catalog,
+                    ApiConfig {
+                        region: "us-west-2".into(),
+                        account_id: "123456789012".into(),
+                        writer_owner: "val-first-repl".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let now = tokio::time::Instant::now();
+            if !empty_cache_and_tracker {
+                val_api.index_cache.write().unwrap().insert(
+                    IndexCacheKey(tenant.into(), ns.into(), "default".into()),
+                    Arc::clone(&rec_pq),
+                    now,
+                );
+            } else {
+                assert!(
+                    val_api
+                        .warm_hint_tracker
+                        .lock()
+                        .unwrap()
+                        .in_flight
+                        .is_empty()
+                );
+                assert!(val_api.warm_hint_tracker.lock().unwrap().recent.is_empty());
+            }
+            {
+                let mut trees = val_api.global_tree_cache.write().unwrap();
+                trees.insert(
+                    GlobalTreeKey(tenant.into(), shard_p.index.clone()),
+                    None,
+                    now,
+                    ev_ep,
+                );
+                trees.insert(
+                    GlobalTreeKey(shard_q.tenant.clone(), shard_q.index.clone()),
+                    None,
+                    now,
+                    ev_ep,
+                );
+            }
+            let p_ep_before = engine.current_index_eviction_epoch(&shard_p);
+            let q_ep_before = engine.current_index_eviction_epoch(&shard_q);
+
+            let res = val_api.verify_index_unchanged_strong(tenant, &rec_pq).await;
+            assert!(matches!(res, Err(Error::NotFound)));
+            assert!(
+                !val_api
+                    .index_cache
+                    .read()
+                    .unwrap()
+                    .records
+                    .contains_key(&(tenant, ns, "default") as &dyn IndexKeyRef)
+            );
+            assert_eq!(
+                engine.current_index_eviction_epoch(&shard_p),
+                p_ep_before,
+                "empty={empty_cache_and_tracker}: first-observer validation replacement must preserve shared P epoch"
+            );
+            assert!(
+                engine.current_index_eviction_epoch(&shard_q).1 > q_ep_before.1,
+                "empty={empty_cache_and_tracker}: first-observer validation replacement must retire obsolete Q epoch"
+            );
+            let trees = val_api.global_tree_cache.read().unwrap();
+            assert!(
+                trees
+                    .entries
+                    .contains_key(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef)
+            );
+            assert!(!trees.entries.contains_key(
+                &(shard_q.tenant.as_str(), shard_q.index.as_str()) as &dyn GlobalTreeKeyRef
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inflight_global_tree_load_and_negative_soft_refresh_cannot_resurrect_retired_shard_set()
+     {
+        struct GatedTreeBlobStore {
+            inner: Arc<crate::storage::ObjectStoreBlob>,
+            pause_read: std::sync::atomic::AtomicBool,
+            entered: std::sync::atomic::AtomicUsize,
+            entered_notify: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::storage::BlobStore for GatedTreeBlobStore {
+            async fn put(
+                &self,
+                prefix: &str,
+                data: bytes::Bytes,
+            ) -> crate::Result<crate::model::ObjectRef> {
+                self.inner.put(prefix, data).await
+            }
+
+            async fn get(
+                &self,
+                reference: &crate::model::ObjectRef,
+            ) -> crate::Result<bytes::Bytes> {
+                self.inner.get(reference).await
+            }
+
+            async fn get_plaintext_ranges(
+                &self,
+                reference: &crate::model::ObjectRef,
+                ranges: &[std::ops::Range<u64>],
+            ) -> crate::Result<Vec<bytes::Bytes>> {
+                self.inner.get_plaintext_ranges(reference, ranges).await
+            }
+
+            async fn delete(
+                &self,
+                id: &IndexId,
+                reference: &crate::model::ObjectRef,
+            ) -> crate::Result<()> {
+                self.inner.delete(id, reference).await
+            }
+
+            async fn read_global_tree_head(
+                &self,
+                key: &str,
+            ) -> crate::Result<Option<(bytes::Bytes, Option<String>)>> {
+                if self.pause_read.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.entered
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.entered_notify.notify_waiters();
+                    while self.pause_read.load(std::sync::atomic::Ordering::SeqCst) {
+                        let notified = self.release.notified();
+                        if !self.pause_read.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                }
+                self.inner.read_global_tree_head(key).await
+            }
+        }
+
+        let tenant = "tenant-gt-fence-empty-neg";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let raw_blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let gated_blobs = Arc::new(GatedTreeBlobStore {
+            inner: Arc::clone(&raw_blobs),
+            pause_read: std::sync::atomic::AtomicBool::new(false),
+            entered: std::sync::atomic::AtomicUsize::new(0),
+            entered_notify: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let blobs: Arc<dyn crate::storage::BlobStore> = gated_blobs.clone();
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "gt-fence-empty-neg-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        catalog.create_bucket(tenant, "ns-fence").await.unwrap();
+        let base_p = catalog
+            .create_index(tenant, "ns-fence", "default", &schema)
+            .await
+            .unwrap();
+        let base_q = catalog
+            .create_index(tenant, "ns-fence", "shard-q", &schema)
+            .await
+            .unwrap();
+        let base_r = catalog
+            .create_index(tenant, "ns-fence", "shard-r", &schema)
+            .await
+            .unwrap();
+        let shard_p = base_p.id.clone();
+        let shard_q = base_q.id;
+        let shard_r = base_r.id;
+
+        let mut rec_pq_val = base_p.clone();
+        rec_pq_val.shard_ids = vec![shard_p.clone(), shard_q.clone()];
+        let rec_pq = Arc::new(rec_pq_val);
+        let mut rec_pr_val = base_p;
+        rec_pr_val.shard_ids = vec![shard_p.clone(), shard_r];
+        let rec_pr = Arc::new(rec_pr_val);
+
+        let shards_pq = rec_pq.effective_shards().to_vec();
+        let reps: Vec<Vec<Vec<f32>>> = shards_pq
+            .iter()
+            .map(|_| vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+            .collect();
+        let digests: Vec<String> = (0..shards_pq.len()).map(|i| format!("dig-{i}")).collect();
+        crate::checkpoint::build_and_publish_global_read_tree_from_representatives(
+            raw_blobs.as_ref(),
+            tenant,
+            &shard_p.index,
+            &schema,
+            &shards_pq,
+            reps,
+            digests,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+
+        // Subcase A: foreground load racing against empty-slot shard-set retirement.
+        gated_blobs
+            .pause_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let fg_load = tokio::spawn({
+            let api = Arc::clone(&api);
+            let idx = shard_p.index.clone();
+            async move { api.load_cached_global_tree(tenant, &idx).await }
+        });
+        while gated_blobs
+            .entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            let notified = gated_blobs.entered_notify.notified();
+            if gated_blobs
+                .entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                break;
+            }
+            notified.await;
+        }
+        api.retire_physical_index_caches((tenant, "ns-fence", "default"), &rec_pq, &[&rec_pr]);
+        gated_blobs
+            .pause_read
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        gated_blobs.release.notify_waiters();
+        let loaded = fg_load.await.unwrap().unwrap();
+        assert!(
+            loaded.is_none(),
+            "foreground load seeing retired [P, Q] tree must reject the retired routing tree"
+        );
+        assert!(
+            !api.global_tree_cache
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef),
+            "empty-slot foreground load must never resurrect a retired [P, Q] routing tree"
+        );
+
+        // Subcase B: soft refresh of a cached negative entry racing against shard-set retirement.
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+        api.global_tree_cache.write().unwrap().insert(
+            GlobalTreeKey(tenant.into(), shard_p.index.clone()),
+            None,
+            tokio::time::Instant::now(),
+            ev_ep,
+        );
+        let neg_ver_before =
+            api.global_tree_cache
+                .read()
+                .unwrap()
+                .slot_version(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef);
+        tokio::time::advance(GLOBAL_TREE_CACHE_TTL / 2 + Duration::from_secs(1)).await;
+
+        gated_blobs
+            .entered
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        gated_blobs
+            .pause_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let soft_hit = api
+            .load_cached_global_tree(tenant, &shard_p.index)
+            .await
+            .unwrap();
+        assert!(soft_hit.is_none());
+        while gated_blobs
+            .entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            let notified = gated_blobs.entered_notify.notified();
+            if gated_blobs
+                .entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                break;
+            }
+            notified.await;
+        }
+        api.retire_physical_index_caches((tenant, "ns-fence", "default"), &rec_pq, &[&rec_pr]);
+        {
+            let trees = api.global_tree_cache.read().unwrap();
+            let entry = trees
+                .entries
+                .get(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef)
+                .expect("reusable negative entry must remain cached across retirement");
+            assert!(entry.tree.is_none());
+            assert_eq!(
+                trees.slot_version(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef),
+                neg_ver_before,
+                "negative entry slot version must stay intact when retiring [P, Q]"
+            );
+        }
+        gated_blobs
+            .pause_read
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        gated_blobs.release.notify_waiters();
+        while !api.global_tree_bg_inflight.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let trees = api.global_tree_cache.read().unwrap();
+        let entry = trees
+            .entries
+            .get(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef)
+            .expect("reusable negative entry must remain cached");
+        assert!(
+            entry.tree.is_none(),
+            "negative-entry soft refresh must never resurrect a retired [P, Q] routing tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn intervening_overlapping_replacement_preserves_reacquired_shared_shard() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        struct OverlappingRefreshMetadata {
+            inner: crate::metadata::memory::MemoryMetadata,
+            pause_snapshot: AtomicBool,
+            snapshot_release: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::metadata::Metadata for OverlappingRefreshMetadata {
+            async fn create_index(
+                &self,
+                id: &IndexId,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::Result<()> {
+                self.inner.create_index(id, schema).await
+            }
+            async fn schema(&self, id: &IndexId) -> crate::Result<crate::model::IndexSchema> {
+                self.inner.schema(id).await
+            }
+            async fn claim_writer(&self, id: &IndexId, owner: &str) -> crate::Result<WriterToken> {
+                self.inner.claim_writer(id, owner).await
+            }
+            async fn lookup_request(
+                &self,
+                id: &IndexId,
+                request_id: &str,
+                digest: &str,
+            ) -> crate::Result<Option<crate::model::CommitToken>> {
+                self.inner.lookup_request(id, request_id, digest).await
+            }
+            async fn commit(
+                &self,
+                request: crate::metadata::CommitRequest<'_>,
+            ) -> crate::Result<crate::model::CommitToken> {
+                self.inner.commit(request).await
+            }
+            async fn publish_manifest(
+                &self,
+                request: crate::metadata::PublishManifestRequest<'_>,
+            ) -> crate::Result<crate::model::ManifestRef> {
+                self.inner.publish_manifest(request).await
+            }
+            fn supports_lifecycle(&self) -> bool {
+                self.inner.supports_lifecycle()
+            }
+            async fn retire_resource(
+                &self,
+                id: &IndexId,
+            ) -> crate::Result<crate::model::ResourceRetirement> {
+                self.inner.retire_resource(id).await
+            }
+            async fn resource_retirement(
+                &self,
+                id: &IndexId,
+            ) -> crate::Result<Option<crate::model::ResourceRetirement>> {
+                self.inner.resource_retirement(id).await
+            }
+            async fn lifecycle_view(
+                &self,
+                id: &IndexId,
+            ) -> crate::Result<crate::model::LifecycleView> {
+                self.inner.lifecycle_view(id).await
+            }
+            async fn acquire_pin(
+                &self,
+                id: &IndexId,
+                pin_id: &str,
+                kind: crate::model::PinKind,
+                ttl: std::time::Duration,
+            ) -> crate::Result<crate::model::SnapshotPin> {
+                self.inner.acquire_pin(id, pin_id, kind, ttl).await
+            }
+            async fn release_pin(&self, token: &crate::model::PinToken) -> crate::Result<()> {
+                self.inner.release_pin(token).await
+            }
+            async fn reserve_upload(
+                &self,
+                id: &IndexId,
+                object: &crate::model::ObjectRef,
+                class: crate::quota::UploadClass,
+            ) -> crate::Result<()> {
+                self.inner.reserve_upload(id, object, class).await
+            }
+            async fn validate_upload_reservation(
+                &self,
+                id: &IndexId,
+                object: &crate::model::ObjectRef,
+                class: crate::quota::UploadClass,
+            ) -> crate::Result<()> {
+                self.inner
+                    .validate_upload_reservation(id, object, class)
+                    .await
+            }
+            async fn snapshot(&self, id: &IndexId) -> crate::Result<Snapshot> {
+                while self.pause_snapshot.load(Ordering::SeqCst) {
+                    let notified = self.snapshot_release.notified();
+                    if !self.pause_snapshot.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+                self.inner.snapshot(id).await
+            }
+        }
+
+        struct ScriptedOverlapCatalog {
+            inner: crate::catalog::MemoryCatalog,
+            scripted: std::sync::Mutex<Option<IndexRecord>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Catalog for ScriptedOverlapCatalog {
+            async fn create_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.create_bucket(tenant, name).await
+            }
+            async fn get_bucket(
+                &self,
+                tenant: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<crate::catalog::BucketRecord> {
+                self.inner.get_bucket(tenant, name).await
+            }
+            async fn list_buckets(
+                &self,
+                tenant: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<crate::catalog::BucketRecord>>
+            {
+                self.inner.list_buckets(tenant, request).await
+            }
+            async fn create_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+                schema: &crate::model::IndexSchema,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                self.inner.create_index(tenant, bucket, name, schema).await
+            }
+            async fn get_index(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                name: &str,
+            ) -> crate::catalog::CatalogResult<IndexRecord> {
+                if let Some(rec) = self.scripted.lock().unwrap().clone() {
+                    return Ok(rec);
+                }
+                self.inner.get_index(tenant, bucket, name).await
+            }
+            async fn list_indexes(
+                &self,
+                tenant: &str,
+                bucket: &str,
+                request: crate::catalog::ListRequest<'_>,
+            ) -> crate::catalog::CatalogResult<crate::catalog::Page<IndexRecord>> {
+                self.inner.list_indexes(tenant, bucket, request).await
+            }
+        }
+
+        let tenant = "tenant-overlap-repl";
+        let paused_meta = Arc::new(OverlappingRefreshMetadata {
+            inner: crate::metadata::memory::MemoryMetadata::new(),
+            pause_snapshot: AtomicBool::new(false),
+            snapshot_release: Notify::new(),
+        });
+        let catalog = Arc::new(ScriptedOverlapCatalog {
+            inner: crate::catalog::MemoryCatalog::new(paused_meta.clone()),
+            scripted: std::sync::Mutex::new(None),
+        });
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::with_limits(
+                paused_meta.clone(),
+                blobs,
+                crate::engine::EngineLimits {
+                    background_operations: 4,
+                    ..crate::engine::EngineLimits::default()
+                },
+            )
+            .unwrap()
+            .with_checkpoint_cache(8 * 1024 * 1024)
+            .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "overlap-repl-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        catalog.create_bucket(tenant, "ns-overlap").await.unwrap();
+        let base_p = catalog
+            .inner
+            .create_index(tenant, "ns-overlap", "default", &schema)
+            .await
+            .unwrap();
+        let base_q = catalog
+            .inner
+            .create_index(tenant, "ns-overlap", "shard-q", &schema)
+            .await
+            .unwrap();
+        let base_r = catalog
+            .inner
+            .create_index(tenant, "ns-overlap", "shard-r", &schema)
+            .await
+            .unwrap();
+        let base_s = catalog
+            .inner
+            .create_index(tenant, "ns-overlap", "shard-s", &schema)
+            .await
+            .unwrap();
+        let base_t = catalog
+            .inner
+            .create_index(tenant, "ns-overlap", "shard-t", &schema)
+            .await
+            .unwrap();
+        let shard_p = base_p.id.clone();
+        let shard_q = base_q.id;
+        let shard_r = base_r.id;
+        let shard_s = base_s.id;
+        let shard_t = base_t.id;
+
+        let mut rec_pqt_val = base_p.clone();
+        rec_pqt_val.shard_ids = vec![shard_p.clone(), shard_q.clone(), shard_t.clone()];
+        let rec_pqt = Arc::new(rec_pqt_val);
+
+        let mut rec_pr_val = base_p.clone();
+        rec_pr_val.shard_ids = vec![shard_p.clone(), shard_r];
+        let rec_pr = rec_pr_val;
+
+        let mut rec_pqs_val = base_p;
+        rec_pqs_val.shard_ids = vec![shard_p.clone(), shard_q.clone(), shard_s.clone()];
+        let rec_pqs = Arc::new(rec_pqs_val);
+
+        api.index_cache.write().unwrap().insert(
+            IndexCacheKey(tenant.into(), "ns-overlap".into(), "default".into()),
+            Arc::clone(&rec_pqt),
+            tokio::time::Instant::now(),
+        );
+        *catalog.scripted.lock().unwrap() = Some(rec_pr);
+
+        let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+        let now = tokio::time::Instant::now();
+        {
+            let mut trees = api.global_tree_cache.write().unwrap();
+            for s in [&shard_p, &shard_q, &shard_s, &shard_t] {
+                trees.insert(
+                    GlobalTreeKey(s.tenant.clone(), s.index.clone()),
+                    None,
+                    now,
+                    ev_ep,
+                );
+            }
+        }
+        let p_ep_before = engine.current_index_eviction_epoch(&shard_p);
+        let q_ep_before = engine.current_index_eviction_epoch(&shard_q);
+        let s_ep_before = engine.current_index_eviction_epoch(&shard_s);
+        let t_ep_before = engine.current_index_eviction_epoch(&shard_t);
+
+        paused_meta.pause_snapshot.store(true, Ordering::SeqCst);
+        let mut pqs_flight_epoch = 0;
+        let (_, changed) = api
+            .refresh_cached_read_index_with_hook(tenant, "ns-overlap", "default", &rec_pqt, || {
+                api.index_cache.write().unwrap().insert(
+                    IndexCacheKey(tenant.into(), "ns-overlap".into(), "default".into()),
+                    Arc::clone(&rec_pqs),
+                    tokio::time::Instant::now(),
+                );
+                let hook_idx_ep = api.index_cache_epoch.load(Ordering::Acquire);
+                let hook_ev_ep = engine.current_tenant_eviction_epoch(tenant);
+                let reg = api.trigger_cache_warm_hint_fenced(
+                    Arc::clone(&rec_pqs),
+                    Some((hook_idx_ep, hook_ev_ep)),
+                );
+                assert_eq!(reg.status, CacheWarmStatus::Accepted);
+                pqs_flight_epoch = api
+                    .warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .get(&(tenant, "ns-overlap", "default") as &dyn IndexKeyRef)
+                    .unwrap()
+                    .epoch;
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+
+        let key_ref: &dyn IndexKeyRef = &(tenant, "ns-overlap", "default");
+        assert!(
+            same_physical_record(
+                &api.index_cache
+                    .read()
+                    .unwrap()
+                    .get(
+                        &(tenant, "ns-overlap", "default"),
+                        tokio::time::Instant::now()
+                    )
+                    .unwrap()
+                    .0,
+                &rec_pqs,
+            ),
+            "intervening [P, Q, S] index_cache entry must remain intact"
+        );
+        assert!(
+            api.warm_hint_tracker.lock().unwrap().is_flight_current(
+                &IndexCacheKey(tenant.into(), "ns-overlap".into(), "default".into()),
+                pqs_flight_epoch,
+            ),
+            "intervening [P, Q, S] warm flight must stay active"
+        );
+        assert_eq!(
+            engine.current_index_eviction_epoch(&shard_p),
+            p_ep_before,
+            "shared shard P owned by intervening [P, Q, S] must keep physical epoch"
+        );
+        assert_eq!(
+            engine.current_index_eviction_epoch(&shard_q),
+            q_ep_before,
+            "re-acquired shard Q owned by intervening [P, Q, S] must keep physical epoch"
+        );
+        assert_eq!(
+            engine.current_index_eviction_epoch(&shard_s),
+            s_ep_before,
+            "new shard S owned by intervening [P, Q, S] must keep physical epoch"
+        );
+        assert!(
+            engine.current_index_eviction_epoch(&shard_t).1 > t_ep_before.1,
+            "obsolete shard T absent from both [P, R] and [P, Q, S] must be retired"
+        );
+        {
+            let trees = api.global_tree_cache.read().unwrap();
+            assert!(
+                trees
+                    .entries
+                    .contains_key(&(tenant, shard_q.index.as_str()) as &dyn GlobalTreeKeyRef)
+            );
+            assert!(
+                !trees
+                    .entries
+                    .contains_key(&(tenant, shard_t.index.as_str()) as &dyn GlobalTreeKeyRef)
+            );
+        }
+
+        let _ = key_ref;
+        paused_meta.pause_snapshot.store(false, Ordering::SeqCst);
+        paused_meta.snapshot_release.notify_waiters();
+        api.wait_for_warm_hint(tenant, "ns-overlap", "default")
+            .await;
+        assert_eq!(
+            api.trigger_cache_warm_hint_fenced(Arc::clone(&rec_pqs), None)
+                .status,
+            CacheWarmStatus::AlreadyWarm
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_shard_eviction_epoch_and_global_tree_version_survive_lru_saturation() {
+        let tenant = "tenant-lru-saturation";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "lru-sat-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        catalog.create_bucket(tenant, "ns-lru").await.unwrap();
+        let base_p = catalog
+            .create_index(tenant, "ns-lru", "default", &schema)
+            .await
+            .unwrap();
+        let base_q = catalog
+            .create_index(tenant, "ns-lru", "shard-q", &schema)
+            .await
+            .unwrap();
+        let base_r = catalog
+            .create_index(tenant, "ns-lru", "shard-r", &schema)
+            .await
+            .unwrap();
+        let shard_p = base_p.id.clone();
+        let shard_q = base_q.id;
+        let shard_r = base_r.id;
+
+        let mut rec_pq_val = base_p.clone();
+        rec_pq_val.shard_ids = vec![shard_p.clone(), shard_q.clone()];
+        let rec_pq = Arc::new(rec_pq_val);
+        let mut rec_pr_val = base_p;
+        rec_pr_val.shard_ids = vec![shard_p.clone(), shard_r];
+        let rec_pr = Arc::new(rec_pr_val);
+
+        // 1. Saturate both LRU tables (>8,192 entries) with unrelated IDs while leaving P and Q untracked.
+        for i in 0..8_400 {
+            let unrelated = IndexId {
+                tenant: format!("unrelated-tenant-{}", i % 16),
+                index: format!("unrelated-idx-{i}"),
+            };
+            engine.evict_retired_physical_index_cache(&unrelated);
+        }
+        {
+            let mut trees = api.global_tree_cache.write().unwrap();
+            for i in 0..8_400 {
+                trees.bump_version(GlobalTreeKey(
+                    format!("unrelated-gt-tenant-{}", i % 16),
+                    format!("unrelated-gt-idx-{i}"),
+                ));
+            }
+        }
+
+        let p_ep_before = engine.current_index_eviction_epoch(&shard_p);
+        let q_ep_before = engine.current_index_eviction_epoch(&shard_q);
+        let p_tree_ver_before =
+            api.global_tree_cache
+                .read()
+                .unwrap()
+                .slot_version(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef);
+
+        // Retiring [P, Q] -> [P, R] must materialize/preserve P and retire untracked Q without changing P.
+        api.retire_physical_index_caches((tenant, "ns-lru", "default"), &rec_pq, &[&rec_pr]);
+
+        assert_eq!(
+            engine.current_index_eviction_epoch(&shard_p),
+            p_ep_before,
+            "shared shard P physical epoch must remain stable under LRU saturation"
+        );
+        assert!(
+            engine.current_index_eviction_epoch(&shard_q).1 > q_ep_before.1,
+            "retired shard Q physical epoch must still advance"
+        );
+        assert_eq!(
+            api.global_tree_cache
+                .read()
+                .unwrap()
+                .slot_version(&(tenant, shard_p.index.as_str()) as &dyn GlobalTreeKeyRef),
+            p_tree_ver_before,
+            "preserved P global-tree slot version must stay unchanged under version LRU saturation"
+        );
+
+        // 2. Pin P actively (as prewarm/warm flights do) across another full > 8,192 LRU rollover.
+        let p_pin_id = IndexId {
+            tenant: "tenant-pin-sat".into(),
+            index: "shard-p-pin".into(),
+        };
+        let (ep_pin, pinned_ep) = engine.pin_index_epoch(&p_pin_id);
+        let gt_load_id = api
+            .global_tree_cache
+            .write()
+            .unwrap()
+            .pin_load(GlobalTreeKey(
+                p_pin_id.tenant.clone(),
+                p_pin_id.index.clone(),
+            ))
+            .0;
+        let gt_guard = OwnedGlobalTreeLoadGuard {
+            cache: Arc::clone(&api.global_tree_cache),
+            load_id: gt_load_id,
+        };
+        let pinned_gt_ver = api.global_tree_cache.read().unwrap().slot_version(&(
+            p_pin_id.tenant.as_str(),
+            p_pin_id.index.as_str(),
+        )
+            as &dyn GlobalTreeKeyRef);
+
+        for i in 8_400..17_000 {
+            let unrelated = IndexId {
+                tenant: format!("unrelated-pin-{}", i % 16),
+                index: format!("unrelated-idx-{i}"),
+            };
+            engine.evict_retired_physical_index_cache(&unrelated);
+        }
+        {
+            let mut trees = api.global_tree_cache.write().unwrap();
+            for i in 8_400..17_000 {
+                trees.bump_version(GlobalTreeKey(
+                    format!("unrelated-pin-{}", i % 16),
+                    format!("unrelated-gt-{i}"),
+                ));
+            }
+        }
+        assert_eq!(
+            engine.current_index_eviction_epoch(&p_pin_id),
+            pinned_ep,
+            "actively pinned physical eviction epoch must survive >8,192 LRU churn"
+        );
+        assert_eq!(
+            api.global_tree_cache.read().unwrap().slot_version(&(
+                p_pin_id.tenant.as_str(),
+                p_pin_id.index.as_str()
+            )
+                as &dyn GlobalTreeKeyRef),
+            pinned_gt_ver,
+            "actively pinned global-tree slot version must survive >8,192 LRU churn"
+        );
+        // Genuine retirement of the pinned key itself must still advance both epochs while pinned.
+        engine.evict_retired_physical_index_cache(&p_pin_id);
+        api.evict_retired_global_tree(&p_pin_id.tenant, &p_pin_id.index);
+        assert!(
+            engine.current_index_eviction_epoch(&p_pin_id).1 > pinned_ep.1,
+            "pinning must not mask direct physical retirement of the pinned index"
+        );
+        assert!(
+            api.global_tree_cache.read().unwrap().slot_version(&(
+                p_pin_id.tenant.as_str(),
+                p_pin_id.index.as_str()
+            )
+                as &dyn GlobalTreeKeyRef)
+                > pinned_gt_ver,
+            "pinning must not mask direct global-tree retirement of the pinned key"
+        );
+        drop(ep_pin);
+        drop(gt_guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_warm_hint_global_tree_publication_and_physical_retirement_never_deadlocks()
+    {
+        let tenant = "tenant-warm-gt-lock-order";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs.clone())
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "warm-gt-lock-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 2,
+            metric: crate::model::Metric::Cosine,
+        };
+        catalog.create_bucket(tenant, "ns-lock").await.unwrap();
+        let base_p = catalog
+            .create_index(tenant, "ns-lock", "default", &schema)
+            .await
+            .unwrap();
+        let base_q = catalog
+            .create_index(tenant, "ns-lock", "shard-q", &schema)
+            .await
+            .unwrap();
+        let base_r = catalog
+            .create_index(tenant, "ns-lock", "shard-r", &schema)
+            .await
+            .unwrap();
+        let shard_p = base_p.id.clone();
+        let shard_q = base_q.id;
+        let shard_r = base_r.id;
+
+        let mut rec_pq_val = base_p.clone();
+        rec_pq_val.shard_ids = vec![shard_p.clone(), shard_q];
+        let rec_pq = Arc::new(rec_pq_val);
+        let mut rec_pr_val = base_p;
+        rec_pr_val.shard_ids = vec![shard_p.clone(), shard_r];
+        let rec_pr = Arc::new(rec_pr_val);
+
+        let key = IndexCacheKey(tenant.into(), "ns-lock".into(), "default".into());
+        let shards_pr = rec_pr.effective_shards().to_vec();
+        let reps: Vec<Vec<Vec<f32>>> = shards_pr
+            .iter()
+            .map(|_| vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+            .collect();
+        let digests: Vec<String> = (0..shards_pr.len()).map(|i| format!("d-{i}")).collect();
+        crate::checkpoint::build_and_publish_global_read_tree_from_representatives(
+            blobs.as_ref(),
+            tenant,
+            &shard_p.index,
+            &schema,
+            &shards_pr,
+            reps,
+            digests,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for iter in 0..64u64 {
+                api.invalidate_cached_index(tenant, "ns-lock", "default");
+                api.index_cache.write().unwrap().insert(
+                    key.clone(),
+                    Arc::clone(&rec_pr),
+                    tokio::time::Instant::now(),
+                );
+                let ev_ep = engine.current_tenant_eviction_epoch(tenant);
+                let (flight_epoch, _permit_guard) = {
+                    let mut tracker = api.warm_hint_tracker.lock().unwrap();
+                    let permit = api.warm_hint_sem.clone().try_acquire_owned().unwrap();
+                    match tracker.begin(&key, Duration::ZERO, ev_ep, &rec_pr, || Some(permit)) {
+                        WarmHintBegin::Started(started) => (started.epoch, started.permit),
+                        _ => panic!("iter {iter}: unexpected warm begin"),
+                    }
+                };
+                let (load_id, gt_ver, retire_seq, gt_epoch) = {
+                    let mut trees = api.global_tree_cache.write().unwrap();
+                    let seq = trees.current_shard_retire_seq();
+                    let (load_id, ver) =
+                        trees.pin_load(GlobalTreeKey(tenant.into(), shard_p.index.clone()));
+                    (
+                        load_id,
+                        ver,
+                        seq,
+                        api.global_tree_epoch.load(Ordering::Acquire),
+                    )
+                };
+                let load_guard = OwnedGlobalTreeLoadGuard {
+                    cache: Arc::clone(&api.global_tree_cache),
+                    load_id,
+                };
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let pub_task = tokio::spawn({
+                    let api = Arc::clone(&api);
+                    let engine = Arc::clone(&engine);
+                    let key = key.clone();
+                    let logical_index = shard_p.index.clone();
+                    let barrier = Arc::clone(&barrier);
+                    let cancelled = Arc::clone(&cancelled);
+                    async move {
+                        let _load_guard = load_guard;
+                        barrier.wait();
+                        refresh_global_tree_entry(
+                            engine.as_ref(),
+                            GlobalTreeRefreshFence {
+                                cache: api.global_tree_cache.as_ref(),
+                                cache_epoch: api.global_tree_epoch.as_ref(),
+                                fg_inflight: api.global_tree_inflight.as_ref(),
+                                expected_epochs: (gt_epoch, ev_ep, gt_ver),
+                                load_id,
+                                start_retire_seq: retire_seq,
+                                require_fresh_existing: false,
+                                warm_flight: Some(WarmFlightFence {
+                                    tracker: api.warm_hint_tracker.0.as_ref(),
+                                    key: &key,
+                                    epoch: flight_epoch,
+                                    cancelled: cancelled.as_ref(),
+                                }),
+                            },
+                            tenant,
+                            &logical_index,
+                            || {
+                                !cancelled.load(Ordering::Relaxed)
+                                    && engine.current_tenant_eviction_epoch(tenant) == ev_ep
+                            },
+                        )
+                        .await
+                    }
+                });
+                let retire_handle = std::thread::spawn({
+                    let api = Arc::clone(&api);
+                    let rec_pq = Arc::clone(&rec_pq);
+                    let rec_pr = Arc::clone(&rec_pr);
+                    let barrier = Arc::clone(&barrier);
+                    move || {
+                        barrier.wait();
+                        api.retire_physical_index_caches(
+                            (tenant, "ns-lock", "default"),
+                            &rec_pq,
+                            &[rec_pr.as_ref()],
+                        );
+                    }
+                });
+                let _ = pub_task.await.unwrap();
+                tokio::task::spawn_blocking(move || retire_handle.join().unwrap())
+                    .await
+                    .unwrap();
+                api.warm_hint_tracker
+                    .lock()
+                    .unwrap()
+                    .invalidate_key(tenant, "ns-lock", "default");
+            }
+        })
+        .await
+        .expect("simultaneous warm-hint global-tree publication and physical retirement must never deadlock");
+    }
+
+    #[tokio::test]
+    async fn large_shard_replacement_preserves_512_513_and_1024_shards_and_bounds_active_load_history()
+     {
+        let tenant = "tenant-large-shard-set";
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(8 * 1024 * 1024)
+                .with_centroid_blocks(true),
+        );
+        let api = Arc::new(
+            Api::new(
+                Arc::clone(&engine),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-west-2".into(),
+                    account_id: "123456789012".into(),
+                    writer_owner: "large-shard-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+
+        // Saturate both LRU caches beyond capacity with unrelated entries first.
+        for i in 0..8_500 {
+            engine.evict_retired_physical_index_cache(&IndexId {
+                tenant: format!("noise-t-{}", i % 32),
+                index: format!("noise-idx-{i}"),
+            });
+        }
+        {
+            let mut trees = api.global_tree_cache.write().unwrap();
+            for i in 0..8_500 {
+                trees.bump_version(GlobalTreeKey(
+                    format!("noise-t-{}", i % 32),
+                    format!("noise-gt-{i}"),
+                ));
+            }
+        }
+
+        for shared_count in [512usize, 513usize, 1_024usize] {
+            let ns = format!("ns-shards-{shared_count}");
+            let shard_p = IndexId {
+                tenant: tenant.into(),
+                index: format!("root-p-{shared_count}"),
+            };
+            let shared_shards: Vec<IndexId> = (0..shared_count)
+                .map(|i| {
+                    if i == 0 {
+                        shard_p.clone()
+                    } else {
+                        IndexId {
+                            tenant: tenant.into(),
+                            index: format!("shared-{shared_count}-{i}"),
+                        }
+                    }
+                })
+                .collect();
+            let retired_q = IndexId {
+                tenant: tenant.into(),
+                index: format!("retired-q-{shared_count}"),
+            };
+            let new_r = IndexId {
+                tenant: tenant.into(),
+                index: format!("new-r-{shared_count}"),
+            };
+            let mut stale_shards = shared_shards.clone();
+            stale_shards.push(retired_q.clone());
+            let mut replacement_shards = shared_shards.clone();
+            replacement_shards.push(new_r);
+
+            let make_record = |shards: Vec<IndexId>| {
+                Arc::new(IndexRecord {
+                    id: shard_p.clone(),
+                    bucket: ns.clone(),
+                    name: "default".into(),
+                    schema: crate::model::IndexSchema {
+                        version: crate::model::FORMAT_VERSION,
+                        dimension: 2,
+                        metric: crate::model::Metric::Cosine,
+                    },
+                    non_filterable_metadata_keys: Vec::new(),
+                    shard_ids: shards,
+                    shard_buckets: Vec::new(),
+                    shard_routing: crate::catalog::ShardRouting::KeyHash,
+                    tags: Default::default(),
+                    created_at_ms: 0,
+                })
+            };
+            let rec_stale = make_record(stale_shards);
+            let rec_repl = make_record(replacement_shards);
+
+            let before_phys: Vec<(u64, u64)> = shared_shards
+                .iter()
+                .map(|s| engine.current_index_eviction_epoch(s))
+                .collect();
+            let before_versions: Vec<u64> = {
+                let trees = api.global_tree_cache.read().unwrap();
+                shared_shards
+                    .iter()
+                    .map(|s| {
+                        trees.slot_version(
+                            &(s.tenant.as_str(), s.index.as_str()) as &dyn GlobalTreeKeyRef
+                        )
+                    })
+                    .collect()
+            };
+            let q_before = engine.current_index_eviction_epoch(&retired_q);
+
+            api.retire_physical_index_caches((tenant, &ns, "default"), &rec_stale, &[&rec_repl]);
+
+            assert!(
+                engine.current_index_eviction_epoch(&retired_q).1 > q_before.1,
+                "{shared_count}: exclusively retired shard Q must advance physical epoch"
+            );
+            let after_phys: Vec<(u64, u64)> = shared_shards
+                .iter()
+                .map(|s| engine.current_index_eviction_epoch(s))
+                .collect();
+            assert_eq!(
+                after_phys, before_phys,
+                "{shared_count}: all preserved shards must keep physical eviction epoch"
+            );
+            let after_versions: Vec<u64> = {
+                let trees = api.global_tree_cache.read().unwrap();
+                shared_shards
+                    .iter()
+                    .map(|s| {
+                        trees.slot_version(
+                            &(s.tenant.as_str(), s.index.as_str()) as &dyn GlobalTreeKeyRef
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                after_versions, before_versions,
+                "{shared_count}: all preserved global-tree slot versions must stay intact"
+            );
+        }
+
+        // Verify batched eviction of a large (512) exclusively retired shard set alongside 512
+        // preserved shards clears populated snapshot/lexical caches for retired shards only.
+        {
+            let batch_ns = "ns-batch-512-evict";
+            let batch_count = 512usize;
+            let root_p = IndexId {
+                tenant: tenant.into(),
+                index: "batch-root-p".into(),
+            };
+            let preserved_batch: Vec<IndexId> = (0..batch_count)
+                .map(|i| {
+                    if i == 0 {
+                        root_p.clone()
+                    } else {
+                        IndexId {
+                            tenant: tenant.into(),
+                            index: format!("batch-preserve-{i}"),
+                        }
+                    }
+                })
+                .collect();
+            let retired_batch: Vec<IndexId> = (0..batch_count)
+                .map(|i| IndexId {
+                    tenant: tenant.into(),
+                    index: format!("batch-retire-{i}"),
+                })
+                .collect();
+            let sample_schema = crate::model::IndexSchema {
+                version: crate::model::FORMAT_VERSION,
+                dimension: 2,
+                metric: crate::model::Metric::Cosine,
+            };
+            let sample_snap = Snapshot {
+                wal_floor: 0,
+                cursor: 1,
+                manifest: None,
+                slot_cut: None,
+                wal: Vec::new(),
+                schema: sample_schema.clone(),
+            };
+            for s in preserved_batch.iter().chain(retired_batch.iter()) {
+                engine.seed_cached_eventual_snapshot_for_test(s, sample_snap.clone());
+            }
+            #[cfg(feature = "lexical-search")]
+            let seeded_text = {
+                let sample_text = Arc::new(
+                    crate::text::TextIndex::build(&sample_schema, &Default::default()).unwrap(),
+                );
+                let mut pairs = Vec::with_capacity(64);
+                for (p, r) in preserved_batch
+                    .iter()
+                    .take(64)
+                    .zip(retired_batch.iter().take(64))
+                {
+                    engine.seed_text_cache_for_test(p, &sample_snap, Arc::clone(&sample_text));
+                    engine.seed_text_cache_for_test(r, &sample_snap, Arc::clone(&sample_text));
+                    pairs.push((p, r));
+                }
+                pairs
+            };
+
+            let stale_all: Vec<IndexId> = preserved_batch
+                .iter()
+                .chain(retired_batch.iter())
+                .cloned()
+                .collect();
+            let mut repl_all = preserved_batch.clone();
+            repl_all.push(IndexId {
+                tenant: tenant.into(),
+                index: "batch-new-r".into(),
+            });
+            let make_batch_rec = |shards: Vec<IndexId>| {
+                Arc::new(IndexRecord {
+                    id: root_p.clone(),
+                    bucket: batch_ns.into(),
+                    name: "default".into(),
+                    schema: sample_schema.clone(),
+                    non_filterable_metadata_keys: Vec::new(),
+                    shard_ids: shards,
+                    shard_buckets: Vec::new(),
+                    shard_routing: crate::catalog::ShardRouting::KeyHash,
+                    tags: Default::default(),
+                    created_at_ms: 0,
+                })
+            };
+            let rec_batch_stale = make_batch_rec(stale_all);
+            let rec_batch_repl = make_batch_rec(repl_all);
+
+            let pres_phys_before: Vec<(u64, u64)> = preserved_batch
+                .iter()
+                .map(|s| engine.current_index_eviction_epoch(s))
+                .collect();
+            let ret_phys_before: Vec<(u64, u64)> = retired_batch
+                .iter()
+                .map(|s| engine.current_index_eviction_epoch(s))
+                .collect();
+
+            api.retire_physical_index_caches(
+                (tenant, batch_ns, "default"),
+                &rec_batch_stale,
+                &[&rec_batch_repl],
+            );
+
+            for (s, before) in preserved_batch.iter().zip(pres_phys_before.iter()) {
+                assert_eq!(
+                    engine.current_index_eviction_epoch(s),
+                    *before,
+                    "preserved shard must retain physical epoch after 512-shard retirement batch"
+                );
+                assert!(
+                    engine.has_cached_eventual_snapshot_for_test(s),
+                    "preserved shard must retain populated eventual snapshot cache entry"
+                );
+            }
+            for (s, before) in retired_batch.iter().zip(ret_phys_before.iter()) {
+                assert!(
+                    engine.current_index_eviction_epoch(s).1 > before.1,
+                    "retired shard must advance physical epoch in 512-shard retirement batch"
+                );
+                assert!(
+                    !engine.has_cached_eventual_snapshot_for_test(s),
+                    "retired shard must be evicted from eventual snapshot cache"
+                );
+            }
+            #[cfg(feature = "lexical-search")]
+            for (p, r) in seeded_text {
+                assert!(
+                    engine.has_cached_text_index_for_test(p, &sample_snap),
+                    "preserved shard must retain populated text index cache entry"
+                );
+                assert!(
+                    !engine.has_cached_text_index_for_test(r, &sample_snap),
+                    "retired shard must be evicted from text index cache"
+                );
+            }
+        }
+
+        // Verify active-load retirement history is bounded and fails closed on overflow.
+        let p_bound = IndexId {
+            tenant: tenant.into(),
+            index: "bound-root".into(),
+        };
+        let (load_id, start_seq) = {
+            let mut trees = api.global_tree_cache.write().unwrap();
+            let seq = trees.current_shard_retire_seq();
+            let (load_id, _) = trees.pin_load(GlobalTreeKey(tenant.into(), p_bound.index.clone()));
+            (load_id, seq)
+        };
+        let _load_guard = OwnedGlobalTreeLoadGuard {
+            cache: Arc::clone(&api.global_tree_cache),
+            load_id,
+        };
+        {
+            let mut trees = api.global_tree_cache.write().unwrap();
+            for i in 0..(MAX_ACTIVE_LOAD_RETIRED_SHARD_SETS + 4) {
+                let retired_other = IndexId {
+                    tenant: tenant.into(),
+                    index: format!("bound-retired-{i}"),
+                };
+                let _ = trees.retire_batch_preserving(
+                    &[(tenant, retired_other.index.as_str())],
+                    Some((
+                        tenant,
+                        p_bound.index.as_str(),
+                        &[p_bound.clone(), retired_other.clone()],
+                    )),
+                    &[(tenant, p_bound.index.as_str())],
+                );
+            }
+            let active = trees
+                .active_load_retired_shards
+                .get(&load_id)
+                .expect("pinned load must be tracked");
+            assert!(
+                active.overflowed,
+                "load history must overflow cleanly after bound"
+            );
+            assert!(
+                active.retired_shard_sets.is_empty(),
+                "overflowed active load must release per-load shard-set copies"
+            );
+            assert!(
+                trees.is_shard_set_retired_for_load(
+                    load_id,
+                    tenant,
+                    &p_bound.index,
+                    std::slice::from_ref(&p_bound),
+                    start_seq,
+                ),
+                "overflowed load history must fail closed and reject publication conservatively"
+            );
         }
     }
 }
