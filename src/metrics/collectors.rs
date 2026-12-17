@@ -858,6 +858,7 @@ pub(super) struct ShardedQueryTelemetry {
     reconcile_actual_units: IntCounter,
     reconcile_refunded_units: IntCounter,
     reconcile_overrun_units: IntCounter,
+    reconcile_uncompensated_units: IntCounter,
 }
 
 impl ShardedQueryTelemetry {
@@ -989,7 +990,7 @@ impl ShardedQueryTelemetry {
         let reconcile_units = IntCounterVec::new(
             Opts::new(
                 "s3search_admission_reconcile_units_total",
-                "Estimated, actual, refunded, and overrun admission work units.",
+                "Estimated, actual, refunded, overrun, and uncompensated admission work units.",
             ),
             &["kind"],
         )
@@ -1001,6 +1002,7 @@ impl ShardedQueryTelemetry {
         let reconcile_actual_units = reconcile_units.with_label_values(&["actual"]);
         let reconcile_refunded_units = reconcile_units.with_label_values(&["refunded"]);
         let reconcile_overrun_units = reconcile_units.with_label_values(&["overrun"]);
+        let reconcile_uncompensated_units = reconcile_units.with_label_values(&["uncompensated"]);
 
         Self {
             admission_wait,
@@ -1035,6 +1037,7 @@ impl ShardedQueryTelemetry {
             reconcile_actual_units,
             reconcile_refunded_units,
             reconcile_overrun_units,
+            reconcile_uncompensated_units,
         }
     }
 
@@ -1146,13 +1149,22 @@ impl Metrics {
             .inc_by(summary.estimated_units);
         tel.reconcile_actual_units
             .inc_by(summary.effective_actual_units);
+        if summary.skipped_stale_policy {
+            return;
+        }
         if summary.refunded_units > 0 {
             tel.reconcile_refund.inc();
             tel.reconcile_refunded_units.inc_by(summary.refunded_units);
-        } else if summary.overrun_debited_units > 0 {
+        } else if summary.effective_actual_units > summary.estimated_units {
             tel.reconcile_overrun.inc();
-            tel.reconcile_overrun_units
-                .inc_by(summary.overrun_debited_units);
+            if summary.overrun_debited_units > 0 {
+                tel.reconcile_overrun_units
+                    .inc_by(summary.overrun_debited_units);
+            }
+            if summary.uncompensated_units > 0 {
+                tel.reconcile_uncompensated_units
+                    .inc_by(summary.uncompensated_units);
+            }
         } else {
             tel.reconcile_exact.inc();
         }

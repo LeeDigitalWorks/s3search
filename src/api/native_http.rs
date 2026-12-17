@@ -464,15 +464,24 @@ async fn dispatch_inner(
             .headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
-        let _admission_permit = if serving.api().admission_enabled() {
+        let admission_context = if serving.api().admission_enabled() {
             let workload = classify_native_workload(&route, content_type, &body);
-            match serving.api().admit_budget_weighted(
+            let estimated_units = estimate_native_work_units(&route, content_type, &body, workload);
+            let work_kind = route.work_kind();
+            match serving.api().admit_budget_weighted_estimated(
                 &principal,
                 &authenticated.access_key,
                 route.budget_class(),
                 workload,
+                estimated_units,
             ) {
-                Ok(permit) => permit,
+                Ok(permit) => permit.map(|p| {
+                    (
+                        super::AdmissionReconcileGuard::new(p, serving.api().metrics()),
+                        workload,
+                        work_kind,
+                    )
+                }),
                 Err(err) => {
                     if matches!(
                         err,
@@ -487,30 +496,67 @@ async fn dispatch_inner(
         } else {
             None
         };
-        if !route.is_read_only()
-            && let Err(err) = serving.api().check_write_cell_placement(principal.tenant())
-        {
-            return wire_response(super::Api::error_response(request_id.clone(), err).into());
-        }
         let idempotency_key = parts
             .headers
             .get("idempotency-key")
             .and_then(|value| value.to_str().ok());
         let shard_hint = resolve_shard_hint(&parts.headers, &principal, &route);
         let native = NativeApi::new(serving.shared_api()).with_limits(state.native_limits);
-        let result = Box::pin(execute_route(
-            native,
-            principal,
-            authenticated.scope.as_ref(),
-            route,
-            RoutePayload {
-                body: &body,
+        let result = if let Some((reconcile_guard, workload, work_kind)) = admission_context {
+            if !route.is_read_only()
+                && let Err(err) = serving.api().check_write_cell_placement(principal.tenant())
+            {
+                reconcile_guard.finish(1);
+                return wire_response(super::Api::error_response(request_id.clone(), err).into());
+            }
+            let wire_res = super::ACTIVE_WORK_ACCOUNTING
+                .scope(
+                    reconcile_guard.work_handle(),
+                    Box::pin(execute_route(
+                        native,
+                        principal,
+                        authenticated.scope.as_ref(),
+                        route,
+                        RoutePayload {
+                            body: &body,
+                            content_type,
+                            idempotency_key,
+                        },
+                        request_id.clone(),
+                    )),
+                )
+                .await;
+            let actual_units = actual_native_work_units(
+                work_kind,
+                wire_res.status,
+                &wire_res.body,
+                reconcile_guard.estimated_units(),
+                workload,
                 content_type,
-                idempotency_key,
-            },
-            request_id.clone(),
-        ))
-        .await;
+                &body,
+            );
+            reconcile_guard.finish(actual_units);
+            wire_res
+        } else {
+            if !route.is_read_only()
+                && let Err(err) = serving.api().check_write_cell_placement(principal.tenant())
+            {
+                return wire_response(super::Api::error_response(request_id.clone(), err).into());
+            }
+            Box::pin(execute_route(
+                native,
+                principal,
+                authenticated.scope.as_ref(),
+                route,
+                RoutePayload {
+                    body: &body,
+                    content_type,
+                    idempotency_key,
+                },
+                request_id.clone(),
+            ))
+            .await
+        };
         let mut response = wire_response(result);
         if let Some(hint) = shard_hint
             && let Ok(value) = axum::http::HeaderValue::from_str(&hint)
@@ -548,7 +594,38 @@ enum NativeRoute {
     DeleteMemories(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeWorkKind {
+    Query,
+    QueryBatch,
+    RecallMemories,
+    FetchDocuments,
+    FetchMemories,
+    Mutation,
+    Admin,
+}
+
 impl NativeRoute {
+    fn work_kind(&self) -> NativeWorkKind {
+        match self {
+            Self::QueryNamespace(_) => NativeWorkKind::Query,
+            Self::QueryBatchNamespace(_) => NativeWorkKind::QueryBatch,
+            Self::RecallMemories(_) => NativeWorkKind::RecallMemories,
+            Self::FetchDocuments(_) => NativeWorkKind::FetchDocuments,
+            Self::FetchMemories(_) => NativeWorkKind::FetchMemories,
+            Self::UpsertDocuments(_)
+            | Self::DeleteDocuments(_)
+            | Self::UpsertMemories(_)
+            | Self::SupersedeMemory(_)
+            | Self::DeleteMemories(_) => NativeWorkKind::Mutation,
+            Self::ListNamespaces { .. }
+            | Self::CreateNamespace(_)
+            | Self::GetNamespace(_)
+            | Self::DeleteNamespace(_)
+            | Self::HintCacheWarm(_) => NativeWorkKind::Admin,
+        }
+    }
+
     fn is_read_only(&self) -> bool {
         matches!(
             self,
@@ -2280,6 +2357,185 @@ fn classify_native_workload(
         NativeRoute::CreateNamespace(_) | NativeRoute::DeleteNamespace(_) => {
             AdmissionWorkloadClass::Admin
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct NativeQueryEstimatePeek {
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    include_metadata: bool,
+    #[serde(default)]
+    include_vector: bool,
+}
+
+#[derive(Deserialize)]
+struct NativeQueryHitsLenPeek {
+    #[serde(default, deserialize_with = "super::deserialize_seq_len")]
+    hits: usize,
+}
+
+#[derive(Deserialize)]
+struct NativeFetchDocsLenPeek {
+    #[serde(default, deserialize_with = "super::deserialize_seq_len")]
+    documents: usize,
+}
+
+#[derive(Deserialize)]
+struct NativeFetchMemoriesLenPeek {
+    #[serde(default, deserialize_with = "super::deserialize_seq_len")]
+    memories: usize,
+}
+
+#[derive(Deserialize)]
+struct NativeRecallMemoriesLenPeek {
+    #[serde(default, deserialize_with = "super::deserialize_seq_len")]
+    stable_prefix_memories: usize,
+    #[serde(default, deserialize_with = "super::deserialize_seq_len")]
+    dynamic_suffix_memories: usize,
+}
+
+struct QueryBatchHitsVisitor;
+
+impl<'de> Visitor<'de> for QueryBatchHitsVisitor {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence of query results")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut total_hits = 0usize;
+        while let Some(item) = seq.next_element::<NativeQueryHitsLenPeek>()? {
+            total_hits = total_hits.saturating_add(item.hits);
+        }
+        Ok(total_hits)
+    }
+}
+
+fn deserialize_native_batch_hits_len<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<usize, D::Error> {
+    deserializer.deserialize_seq(QueryBatchHitsVisitor)
+}
+
+#[derive(Deserialize)]
+struct NativeQueryBatchResultsLenPeek {
+    #[serde(default, deserialize_with = "deserialize_native_batch_hits_len")]
+    results: usize,
+}
+
+fn estimate_native_work_units(
+    route: &NativeRoute,
+    content_type: Option<&str>,
+    body: &[u8],
+    workload: AdmissionWorkloadClass,
+) -> u64 {
+    match route {
+        NativeRoute::QueryNamespace(_) => {
+            let meta = extract_query_meta_slice(content_type, body);
+            if let Ok(peek) = serde_json::from_slice::<NativeQueryEstimatePeek>(meta) {
+                let base = workload.units();
+                let top_k_extra = peek.top_k.unwrap_or(10).saturating_sub(10).div_ceil(25) as u64;
+                let include_extra = u64::from(peek.include_metadata || peek.include_vector);
+                (base + top_k_extra + include_extra).clamp(1, 16)
+            } else {
+                workload.units()
+            }
+        }
+        NativeRoute::FetchDocuments(_) => {
+            let batch_len = serde_json::from_slice::<NativeDeleteDocumentsPeek>(body)
+                .map_or(1, |peek| peek.keys);
+            u64::try_from(batch_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16)
+        }
+        NativeRoute::FetchMemories(_) => {
+            let batch_len =
+                serde_json::from_slice::<NativeIdsPeek>(body).map_or(1, |peek| peek.ids);
+            u64::try_from(batch_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16)
+        }
+        _ => workload.units(),
+    }
+}
+
+fn actual_native_work_units(
+    work_kind: NativeWorkKind,
+    status: u16,
+    response_body: &[u8],
+    estimated_units: u64,
+    workload: AdmissionWorkloadClass,
+    content_type: Option<&str>,
+    request_body: &[u8],
+) -> u64 {
+    if (400..500).contains(&status) {
+        return 1;
+    }
+    if status >= 500 {
+        return estimated_units.max(1);
+    }
+    match work_kind {
+        NativeWorkKind::Query => {
+            let hits_len = serde_json::from_slice::<NativeQueryHitsLenPeek>(response_body)
+                .map_or(0, |peek| peek.hits);
+            if hits_len == 0 {
+                return 1;
+            }
+            let base = if workload == AdmissionWorkloadClass::FilteredOrHybridQuery {
+                2u64
+            } else {
+                1u64
+            };
+            let hit_cost = hits_len.saturating_sub(10).div_ceil(25) as u64;
+            let meta = extract_query_meta_slice(content_type, request_body);
+            let include_extra = serde_json::from_slice::<NativeQueryEstimatePeek>(meta)
+                .ok()
+                .is_some_and(|peek| peek.include_metadata || peek.include_vector);
+            (base + hit_cost + u64::from(include_extra)).clamp(1, 16)
+        }
+        NativeWorkKind::RecallMemories => {
+            let hits_len = serde_json::from_slice::<NativeRecallMemoriesLenPeek>(response_body)
+                .map_or(0, |peek| {
+                    peek.stable_prefix_memories
+                        .saturating_add(peek.dynamic_suffix_memories)
+                });
+            if hits_len == 0 {
+                1
+            } else {
+                (2 + hits_len.saturating_sub(10).div_ceil(25) as u64).clamp(1, 16)
+            }
+        }
+        NativeWorkKind::QueryBatch => {
+            let hits_len = serde_json::from_slice::<NativeQueryBatchResultsLenPeek>(response_body)
+                .map_or(0, |peek| peek.results);
+            if hits_len == 0 {
+                1
+            } else {
+                estimated_units.max(1)
+            }
+        }
+        NativeWorkKind::FetchDocuments => {
+            let docs_len = serde_json::from_slice::<NativeFetchDocsLenPeek>(response_body)
+                .map_or(0, |peek| peek.documents);
+            u64::try_from(docs_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16)
+        }
+        NativeWorkKind::FetchMemories => {
+            let mem_len = serde_json::from_slice::<NativeFetchMemoriesLenPeek>(response_body)
+                .map_or(0, |peek| peek.memories);
+            u64::try_from(mem_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16)
+        }
+        NativeWorkKind::Mutation => estimated_units.max(1),
+        NativeWorkKind::Admin => 1,
     }
 }
 
@@ -5563,5 +5819,201 @@ mod tests {
             assert_eq!(class, case.expected_class, "case {}", case.name);
             assert_eq!(class.units(), case.expected_units, "case {}", case.name);
         }
+    }
+
+    #[tokio::test]
+    async fn native_http_admission_accounting_reconciles_refund_extra_work_and_disabled_bypass() {
+        use axum::http::Request;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        #[derive(Default)]
+        struct ZeroClock;
+        impl crate::admission::AdmissionClock for ZeroClock {
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blob = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(crate::engine::Engine::new(metadata, blob));
+        let plain_api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog.clone(),
+                crate::api::ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "native-test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let tok_secret = "s3s_live_crednative_secretvalue0001".to_string();
+        let verifier = Arc::new(
+            SigV4Verifier::for_directory("us-east-1".into())
+                .unwrap()
+                .with_bearer_credentials(vec![crate::api::auth::BearerCredential::new(
+                    "crednative".into(),
+                    tok_secret.clone(),
+                    "tenant_native".into(),
+                )])
+                .unwrap(),
+        );
+
+        // 1. Disabled admission bypasses reconcile metrics and accounting completely.
+        let plain_router = super::router(plain_api.clone(), verifier.clone());
+        let plain_req = Request::builder()
+            .method("GET")
+            .uri("/v1/namespaces")
+            .header("authorization", format!("Bearer {tok_secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let plain_resp = plain_router.oneshot(plain_req).await.unwrap();
+        assert_eq!(plain_resp.status(), 200);
+        let plain_prom = String::from_utf8(plain_api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(plain_prom.contains("s3search_admission_enforced 0"));
+        assert!(plain_prom.contains(r#"s3search_admission_reconcile_total{outcome="exact"} 0"#));
+        assert!(plain_prom.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 0"#));
+
+        // 2. Enabled admission reconciles native HTTP routes (refund on over-estimated 404/empty query
+        //    and extra work charge via ACTIVE_WORK_ACCOUNTING task-local).
+        let proc_id = uuid::Uuid::new_v4().to_string();
+        let admission = Arc::new(
+            crate::admission::LocalAdmission::new(
+                crate::admission::AdmissionConfig {
+                    cell: "cell_n".into(),
+                    process: proc_id.clone(),
+                    tenants: vec!["tenant_native".into()],
+                    tenant_foreground_concurrency: 4,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 2,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(ZeroClock),
+            )
+            .unwrap(),
+        );
+        let attempt = admission
+            .begin_refresh("tenant_native", crate::policy::BudgetClass::Query)
+            .unwrap();
+        let mut limits = crate::policy::Limits::development();
+        limits.max_concurrency = 4;
+        limits.budgets[crate::policy::BudgetClass::Query.index()].burst = 20;
+        limits.budgets[crate::policy::BudgetClass::Query.index()].max_grant_units = 20;
+        admission
+            .install(
+                &attempt,
+                crate::policy::AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: "tenant_native".into(),
+                    cell: "cell_n".into(),
+                    process: proc_id,
+                    budget: crate::policy::BudgetClass::Query,
+                    epoch: 1,
+                    policy_revision: 1,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 20,
+                    concurrency: 4,
+                    policy: crate::policy::EffectivePolicy {
+                        tenant: "tenant_native".into(),
+                        revision: 1,
+                        tier: crate::policy::TierRef {
+                            tenant: None,
+                            id: "std".into(),
+                            version: 1,
+                        },
+                        status: crate::policy::TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                crate::api::ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "native-test".into(),
+                },
+            )
+            .unwrap()
+            .with_admission(admission.clone()),
+        );
+        let router = super::router(api.clone(), verifier);
+        // Filtered query (estimates 4 units) on missing namespace fails 404 -> reconciles to 1 (refund 3).
+        let query_req = Request::builder()
+            .method("POST")
+            .uri("/v1/namespaces/missing-ns/query")
+            .header("authorization", format!("Bearer {tok_secret}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"vector":[1.0,0.0],"top_k":10,"filter":{"tag":"a"}}"#,
+            ))
+            .unwrap();
+        let query_resp = router.oneshot(query_req).await.unwrap();
+        assert_eq!(query_resp.status(), 404);
+        assert_eq!(
+            admission
+                .remaining_units("tenant_native", crate::policy::BudgetClass::Query)
+                .unwrap(),
+            Some(19)
+        );
+        let prom = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(prom.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 1"#));
+        assert!(prom.contains(r#"s3search_admission_reconcile_units_total{kind="refunded"} 3"#));
+
+        // Direct guard + ACTIVE_WORK_ACCOUNTING verifies overrun + cancellation cleanup.
+        let permit = admission
+            .admit_estimated(
+                "tenant_native",
+                Some("cred_native"),
+                crate::policy::BudgetClass::Query,
+                2,
+            )
+            .unwrap();
+        let guard = crate::api::AdmissionReconcileGuard::new(permit, api.metrics());
+        crate::api::ACTIVE_WORK_ACCOUNTING
+            .scope(guard.work_handle(), async {
+                crate::api::charge_active_request_work(2);
+            })
+            .await;
+        // 2 primary + 2 extra = 4 -> 2 overrun debited.
+        guard.finish(2);
+        assert_eq!(
+            admission
+                .remaining_units("tenant_native", crate::policy::BudgetClass::Query)
+                .unwrap(),
+            Some(15)
+        );
+        let cancel_permit = admission
+            .admit_estimated(
+                "tenant_native",
+                Some("cred_native"),
+                crate::policy::BudgetClass::Query,
+                3,
+            )
+            .unwrap();
+        let cancel_guard = crate::api::AdmissionReconcileGuard::new(cancel_permit, api.metrics());
+        drop(cancel_guard);
+        let prom_after = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(
+            prom_after.contains(
+                r#"s3search_admission_reconcile_total{outcome="cancelled_unreconciled"} 1"#
+            )
+        );
+        assert_eq!(admission.snapshot().unwrap().active_requests, 0);
     }
 }

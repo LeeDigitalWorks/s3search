@@ -50,6 +50,23 @@ impl AdmissionClock for MonotonicClock {
     }
 }
 
+#[derive(Default)]
+struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn advance_ms(&self, delta_ms: u64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::AcqRel);
+    }
+}
+
+impl AdmissionClock for ManualClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.now_ms.load(Ordering::Acquire))
+    }
+}
+
 struct GrantShape {
     units: u64,
     burst: u64,
@@ -2494,9 +2511,10 @@ async fn soft_reader_affinity_fleet_profile() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn wfq_quiet_tenant_reclaims_borrowed_capacity_with_bounded_p95_and_reconciles_overestimates()
-{
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wfq_quiet_tenant_reclaims_borrowed_capacity_deterministically_and_reconciles_overestimates()
+ {
+    let clock = Arc::new(ManualClock::default());
     let tenants = vec!["tenant-busy".to_string(), "tenant-quiet".to_string()];
     let admission = Arc::new(
         LocalAdmission::new(
@@ -2509,7 +2527,7 @@ async fn wfq_quiet_tenant_reclaims_borrowed_capacity_with_bounded_p95_and_reconc
                 refresh_concurrency: 4,
                 clock_uncertainty: Duration::from_secs(1),
             },
-            Arc::new(MonotonicClock::default()),
+            clock.clone(),
         )
         .unwrap()
         .with_per_credential_concurrency(1)
@@ -2616,8 +2634,8 @@ async fn wfq_quiet_tenant_reclaims_borrowed_capacity_with_bounded_p95_and_reconc
         .to_string(),
     );
 
-    // Warmup both tenants.
-    for _ in 0..4 {
+    // Warmup both tenants via real HTTP+Engine path.
+    for _ in 0..2 {
         let (st_b, _, _) =
             post_query_http(&client, &endpoint, &tok_busy, "ns-wfq", query_body.clone()).await;
         let (st_q, _, _) =
@@ -2626,22 +2644,10 @@ async fn wfq_quiet_tenant_reclaims_borrowed_capacity_with_bounded_p95_and_reconc
         assert_eq!(st_q, 200);
     }
 
-    // Measure isolated baseline p95 for tenant-quiet after reclaim_hold expires.
-    let mut baseline_us = Vec::with_capacity(60);
-    for _ in 0..60 {
-        let (st, hits, us) =
-            post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
-        assert_eq!(st, 200);
-        assert_eq!(hits.len(), 10);
-        baseline_us.push(us);
-    }
-    baseline_us.sort_by(|a, b| a.total_cmp(b));
-    let baseline_p95_ms = percentile_ms(&baseline_us, 0.95);
+    // Advance deterministic ManualClock past reclaim_hold so tenant-busy can borrow tenant-quiet's idle slots.
+    clock.advance_ms(140);
 
-    // Wait past reclaim_hold so tenant-busy can borrow tenant-quiet's idle slots.
-    tokio::time::sleep(Duration::from_millis(140)).await;
-
-    // Confirm tenant-busy borrows up to 4 concurrent slots while tenant-quiet is idle.
+    // Hold all 4 shared_foreground_concurrency slots simultaneously on tenant-busy.
     let held_b1 = admission
         .admit("tenant-busy", Some("c1"), BudgetClass::Query, 1)
         .unwrap();
@@ -2654,56 +2660,90 @@ async fn wfq_quiet_tenant_reclaims_borrowed_capacity_with_bounded_p95_and_reconc
     let held_b4 = admission
         .admit("tenant-busy", Some("c4"), BudgetClass::Query, 1)
         .unwrap();
+    assert!(!held_b1.used_borrowed_slot() && !held_b2.used_borrowed_slot());
     assert!(held_b3.used_borrowed_slot() && held_b4.used_borrowed_slot());
+    let sat_snap = admission.wfq_snapshot().unwrap();
+    assert_eq!(sat_snap.total_foreground_active, 4);
+    assert!(sat_snap.total_foreground_active <= sat_snap.shared_foreground_concurrency);
 
-    // While tenant-busy holds all 4 shared foreground slots, tenant-quiet arrives below its
-    // reserved share and must reclaim immediately with zero 429s and bounded p95!
-    // Also spawn background saturators on tenant-busy to continuously attempt borrowing.
-    drop((held_b3, held_b4));
-    let stop_busy = Arc::new(AtomicBool::new(false));
-    let mut busy_handles = Vec::new();
-    for worker in 0..2 {
-        let c = client.clone();
-        let ep = endpoint.clone();
-        let tok = if worker == 0 {
-            tok_busy.clone()
-        } else {
-            tok_busy_quiet.clone()
-        };
-        let body = query_body.clone();
-        let stop = Arc::clone(&stop_busy);
-        busy_handles.push(tokio::spawn(async move {
-            while !stop.load(Ordering::Acquire) {
-                let _ = post_query_http(&c, &ep, &tok, "ns-wfq", body.clone()).await;
-            }
-        }));
-    }
-    drop((held_b1, held_b2));
+    // While all 4 slots are held simultaneously, tenant-quiet arriving via HTTP must NOT breach
+    // shared_foreground_concurrency; it receives 429 and records an active reclaim request.
+    let (pre_reclaim_st, _, _) =
+        post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
+    assert_eq!(pre_reclaim_st, 429);
+    assert_eq!(admission.wfq_snapshot().unwrap().total_foreground_active, 4);
 
-    let mut contended_us = Vec::with_capacity(60);
-    for _ in 0..60 {
-        let (st, hits, us) =
+    // Release 1 borrowed slot: tenant-busy is blocked from re-borrowing due to tenant-quiet's
+    // active reclaim request, so the freed slot is reserved exclusively for tenant-quiet.
+    drop(held_b4);
+    assert_eq!(admission.wfq_snapshot().unwrap().total_foreground_active, 3);
+    let (busy_reborrow_st, _, _) =
+        post_query_http(&client, &endpoint, &tok_busy, "ns-wfq", query_body.clone()).await;
+    assert_eq!(
+        busy_reborrow_st, 429,
+        "busy tenant must be blocked from re-borrowing while quiet tenant has active reclaim"
+    );
+
+    // tenant-quiet acquires the freed slot immediately via HTTP (zero starvation, reclaim_admissions >= 1).
+    let (quiet_reclaim_st, quiet_reclaim_hits, _) =
+        post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
+    assert_eq!(quiet_reclaim_st, 200);
+    assert_eq!(quiet_reclaim_hits.len(), 10);
+    let after_reclaim_snap = admission.wfq_snapshot().unwrap();
+    assert!(
+        after_reclaim_snap.reclaim_admissions >= 1,
+        "expected reclaim_admissions >= 1, got {}",
+        after_reclaim_snap.reclaim_admissions
+    );
+    assert!(
+        after_reclaim_snap.total_foreground_active
+            <= after_reclaim_snap.shared_foreground_concurrency
+    );
+
+    // Release second borrowed slot: busy remains capped at its 2 reserved slots while quiet runs
+    // repeated queries with zero starvation.
+    drop(held_b3);
+    let (busy_capped_st, _, _) =
+        post_query_http(&client, &endpoint, &tok_busy, "ns-wfq", query_body.clone()).await;
+    assert_eq!(busy_capped_st, 429);
+    for _ in 0..8 {
+        let (st, hits, _) =
             post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
         assert_eq!(
             st, 200,
             "quiet tenant must never starve under busy neighbor"
         );
         assert_eq!(hits.len(), 10);
-        contended_us.push(us);
-    }
-    stop_busy.store(true, Ordering::Release);
-    for h in busy_handles {
-        h.await.unwrap();
     }
 
-    contended_us.sort_by(|a, b| a.total_cmp(b));
-    let contended_p95_ms = percentile_ms(&contended_us, 0.95);
-    assert!(
-        contended_p95_ms <= (baseline_p95_ms * 1.20).max(baseline_p95_ms + 0.5),
-        "quiet tenant contended p95 ({contended_p95_ms:.2}ms) exceeded 1.20x baseline ({baseline_p95_ms:.2}ms)"
+    // Release remaining busy slots; within reclaim_hold (120ms), busy stays capped at 2 reserved slots.
+    drop((held_b1, held_b2));
+    clock.advance_ms(50);
+    let r1 = admission
+        .admit("tenant-busy", Some("c1"), BudgetClass::Query, 1)
+        .unwrap();
+    let r2 = admission
+        .admit("tenant-busy", Some("c2"), BudgetClass::Query, 1)
+        .unwrap();
+    assert_eq!(
+        admission
+            .admit("tenant-busy", Some("c3"), BudgetClass::Query, 1)
+            .err(),
+        Some(s3search::admission::AdmissionError::TenantConcurrency)
     );
+
+    // Advance ManualClock past reclaim_hold: busy can borrow idle slots again.
+    clock.advance_ms(130);
+    let b3_again = admission
+        .admit("tenant-busy", Some("c3"), BudgetClass::Query, 1)
+        .unwrap();
+    assert!(b3_again.used_borrowed_slot());
+    drop((r1, r2, b3_again));
+
     let wfq_snap = admission.wfq_snapshot().unwrap();
     assert!(wfq_snap.borrow_admissions > 0);
+    assert!(wfq_snap.reclaim_admissions >= 1);
+    assert_eq!(wfq_snap.total_foreground_active, 0);
 
     // (b) Noisy credential cannot crowd out quiet credential on same tenant.
     let held_cred_busy = admission

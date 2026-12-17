@@ -1820,11 +1820,11 @@ impl Api {
                         guard,
                         idempotency_key,
                         request_id,
-                        reconcile_guard.estimated_units(),
+                        Some(reconcile_guard.estimated_units()),
                     ),
                 )
                 .await;
-            reconcile_guard.finish(actual_units);
+            reconcile_guard.finish(actual_units.unwrap_or(1));
             return wire_resp;
         }
         self.dispatch_wire_inner(
@@ -1834,7 +1834,7 @@ impl Api {
             guard,
             idempotency_key,
             request_id,
-            1,
+            None,
         )
         .await
         .0
@@ -1849,8 +1849,8 @@ impl Api {
         guard: Option<&str>,
         idempotency_key: Option<&str>,
         request_id: String,
-        estimated_units: u64,
-    ) -> (http::WireResponse, u64) {
+        estimated_units: Option<u64>,
+    ) -> (http::WireResponse, Option<u64>) {
         if crate::read_trace::request_enabled(operation) {
             let resp = crate::read_trace::request(
                 operation,
@@ -1864,13 +1864,9 @@ impl Api {
                 )),
             )
             .await;
-            let actual = actual_s3v_work_units(
-                operation,
-                resp.status,
-                Some(&resp.body),
-                estimated_units,
-                body,
-            );
+            let actual = estimated_units.map(|est| {
+                actual_s3v_work_units(operation, resp.status, Some(&resp.body), est, body)
+            });
             return (resp.into(), actual);
         }
         let result = self
@@ -1885,8 +1881,8 @@ impl Api {
             .await;
         match result {
             Ok((resp_body, resource_id)) => {
-                let actual =
-                    actual_s3v_work_units(operation, 200, Some(&resp_body), estimated_units, body);
+                let actual = estimated_units
+                    .map(|est| actual_s3v_work_units(operation, 200, Some(&resp_body), est, body));
                 let wire = match serde_json::to_vec(&resp_body) {
                     Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => http::WireResponse {
                         status: 200,
@@ -1905,8 +1901,8 @@ impl Api {
                 (wire, actual)
             }
             Err(failure) => {
-                let actual =
-                    actual_s3v_work_units(operation, failure.status, None, estimated_units, body);
+                let actual = estimated_units
+                    .map(|est| actual_s3v_work_units(operation, failure.status, None, est, body));
                 (
                     http::wire_error(failure.status, failure.code, failure.message, request_id),
                     actual,
@@ -1940,25 +1936,6 @@ impl Api {
             class,
             workload,
             estimated_units,
-        )
-    }
-
-    pub(super) fn admit_budget_weighted(
-        &self,
-        principal: &Principal,
-        credential: &str,
-        class: crate::policy::BudgetClass,
-        workload: AdmissionWorkloadClass,
-    ) -> std::result::Result<
-        Option<crate::admission::AdmissionPermit>,
-        crate::admission::AdmissionError,
-    > {
-        self.admit_budget_weighted_estimated(
-            principal,
-            credential,
-            class,
-            workload,
-            workload.units(),
         )
     }
 
@@ -4526,21 +4503,26 @@ pub(super) fn deserialize_seq_non_empty<'de, D: Deserializer<'de>>(
 }
 
 tokio::task_local! {
-    static ACTIVE_WORK_ACCOUNTING: crate::admission::WorkAccountingHandle;
+    pub(in crate::api) static ACTIVE_WORK_ACCOUNTING: crate::admission::WorkAccountingHandle;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static ACTUAL_S3V_WORK_UNITS_TEST_CALLS: std::sync::Arc<std::sync::atomic::AtomicU64>;
 }
 
 pub(super) fn charge_active_request_work(units: u64) {
     let _ = ACTIVE_WORK_ACCOUNTING.try_with(|handle| handle.charge_extra(units));
 }
 
-struct AdmissionReconcileGuard {
+pub(in crate::api) struct AdmissionReconcileGuard {
     permit: crate::admission::AdmissionPermit,
     metrics: Arc<crate::metrics::Metrics>,
     reconciled: bool,
 }
 
 impl AdmissionReconcileGuard {
-    fn new(
+    pub(in crate::api) fn new(
         permit: crate::admission::AdmissionPermit,
         metrics: Arc<crate::metrics::Metrics>,
     ) -> Self {
@@ -4551,15 +4533,15 @@ impl AdmissionReconcileGuard {
         }
     }
 
-    fn estimated_units(&self) -> u64 {
+    pub(in crate::api) fn estimated_units(&self) -> u64 {
         self.permit.estimated_units()
     }
 
-    fn work_handle(&self) -> crate::admission::WorkAccountingHandle {
+    pub(in crate::api) fn work_handle(&self) -> crate::admission::WorkAccountingHandle {
         self.permit.work_handle()
     }
 
-    fn finish(mut self, actual_units: u64) {
+    pub(in crate::api) fn finish(mut self, actual_units: u64) {
         let summary = self.permit.reconcile_actual(actual_units);
         self.metrics.observe_admission_reconcile(&summary);
         self.reconciled = true;
@@ -4634,6 +4616,11 @@ fn actual_s3v_work_units(
     estimated_units: u64,
     request_body: &[u8],
 ) -> u64 {
+    #[cfg(test)]
+    {
+        let _ = ACTUAL_S3V_WORK_UNITS_TEST_CALLS
+            .try_with(|calls| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
     if (400..500).contains(&status) {
         return 1;
     }
@@ -5519,18 +5506,20 @@ mod admission_metrics_tests {
         let api = plain_api.with_admission(admission);
         let principal = Principal::local("tenant_a".into()).unwrap();
         let permit = api
-            .admit_budget_weighted(
+            .admit_budget_weighted_estimated(
                 &principal,
                 "SENSITIVE_KEY_ALPHA",
                 crate::policy::BudgetClass::Query,
                 AdmissionWorkloadClass::FilteredOrHybridQuery,
+                AdmissionWorkloadClass::FilteredOrHybridQuery.units(),
             )
             .unwrap();
-        let rejected = api.admit_budget_weighted(
+        let rejected = api.admit_budget_weighted_estimated(
             &principal,
             "SENSITIVE_KEY_ALPHA",
             crate::policy::BudgetClass::Query,
             AdmissionWorkloadClass::PointRead,
+            AdmissionWorkloadClass::PointRead.units(),
         );
         assert!(matches!(
             rejected,
@@ -5586,19 +5575,38 @@ mod admission_metrics_tests {
         )
         .unwrap();
         let principal = Principal::local("tenant_rec".into()).unwrap();
-        // With admission: None, dispatch executes without admission overhead or reconcile metrics.
-        let resp_plain = plain_api
-            .dispatch_authenticated_with_id(
+        // With admission: None, dispatch executes without admission overhead or reconcile metrics
+        // and skips actual_s3v_work_units JSON re-parse work on the wire path completely.
+        let wire_calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let resp_plain = ACTUAL_S3V_WORK_UNITS_TEST_CALLS
+            .scope(
+                wire_calls.clone(),
+                plain_api.dispatch_authenticated_wire_with_id(
+                    &principal,
+                    "SECRET_CRED",
+                    "QueryVectors",
+                    br#"{"vectorBucketName":"missing","indexName":"idx","queryVector":{"float32":[1.0]},"topK":10}"#,
+                    None,
+                    None,
+                    "req-plain-wire".into(),
+                ),
+            )
+            .await;
+        assert_eq!(resp_plain.status, 404);
+        assert_eq!(wire_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let (_, bypassed_actual) = plain_api
+            .dispatch_wire_inner(
                 &principal,
-                "SECRET_CRED",
                 "ListVectorBuckets",
                 b"{}",
                 None,
                 None,
-                "req-plain".into(),
+                "req-plain-direct".into(),
+                None,
             )
             .await;
-        assert_eq!(resp_plain.status, 200);
+        assert_eq!(bypassed_actual, None);
+        assert_eq!(wire_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
         let plain_prom = String::from_utf8(plain_api.metrics().encode_for_test().unwrap()).unwrap();
         assert!(plain_prom.contains("s3search_admission_enforced 0"));
         assert!(plain_prom.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 0"#));
@@ -5633,7 +5641,7 @@ mod admission_metrics_tests {
                     allocation_id: attempt.allocation_id().into(),
                     tenant: "tenant_rec".into(),
                     cell: "cell_r".into(),
-                    process: proc_id,
+                    process: admission.process().into(),
                     budget: crate::policy::BudgetClass::Query,
                     epoch: 1,
                     policy_revision: 1,
@@ -5658,6 +5666,7 @@ mod admission_metrics_tests {
                 },
             )
             .unwrap();
+        drop(attempt);
 
         let api = plain_api.with_admission(admission.clone());
         // A GetVectors batch of 33 keys estimates 3 units, fails 404 (no bucket/index), and reconciles to 1 (refunds 2).
@@ -5689,6 +5698,64 @@ mod admission_metrics_tests {
         assert!(prom.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 1"#));
         assert!(prom.contains(r#"s3search_admission_reconcile_units_total{kind="refunded"} 2"#));
         assert!(!prom.contains("SECRET_CRED"));
+
+        // Overrun beyond bounded debt cap reports uncompensated units in Prometheus metrics.
+        let mut overrun_limits = crate::policy::Limits::development();
+        overrun_limits.max_concurrency = 4;
+        overrun_limits.budgets[crate::policy::BudgetClass::Query.index()].burst = 2;
+        overrun_limits.budgets[crate::policy::BudgetClass::Query.index()].max_grant_units = 2;
+        let attempt_over = admission
+            .begin_refresh("tenant_rec", crate::policy::BudgetClass::Query)
+            .unwrap();
+        admission
+            .install(
+                &attempt_over,
+                crate::policy::AllocationLease {
+                    allocation_id: attempt_over.allocation_id().into(),
+                    tenant: "tenant_rec".into(),
+                    cell: "cell_r".into(),
+                    process: admission.process().into(),
+                    budget: crate::policy::BudgetClass::Query,
+                    epoch: 2,
+                    policy_revision: 2,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 2,
+                    concurrency: 4,
+                    policy: crate::policy::EffectivePolicy {
+                        tenant: "tenant_rec".into(),
+                        revision: 2,
+                        tier: crate::policy::TierRef {
+                            tenant: None,
+                            id: "std".into(),
+                            version: 1,
+                        },
+                        status: crate::policy::TenantStatus::Active,
+                        limits: overrun_limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+        let p_over = admission
+            .admit_estimated(
+                "tenant_rec",
+                Some("CRED_OVER"),
+                crate::policy::BudgetClass::Query,
+                2,
+            )
+            .unwrap();
+        let s_over = p_over.reconcile_actual(7);
+        assert_eq!(s_over.uncompensated_units, 3);
+        api.metrics().observe_admission_reconcile(&s_over);
+        drop(p_over);
+        let prom_over = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(
+            prom_over
+                .contains(r#"s3search_admission_reconcile_units_total{kind="uncompensated"} 3"#)
+        );
     }
 }
 

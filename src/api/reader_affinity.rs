@@ -152,17 +152,22 @@ impl PackedLatencyEwma {
         }
     }
 
-    fn decay(prev_ewma: u64, prev_ms: u64, wrapped_now: u64, half_life_ms: u64) -> (u64, u64) {
+    fn decay(
+        prev_ewma: u64,
+        prev_ms: u64,
+        wrapped_now: u64,
+        half_life_ms: u64,
+    ) -> Option<(u64, u64)> {
         if prev_ewma == 0 {
-            return (0, wrapped_now);
+            return Some((0, wrapped_now));
         }
         let elapsed_ms = wrapped_now.wrapping_sub(prev_ms) & TS_MASK_U36;
         if elapsed_ms > TS_HALF_RANGE_U36 {
-            // Out-of-order stale timestamp: preserve current EWMA and timestamp.
-            return (prev_ewma, prev_ms);
+            // Out-of-order stale timestamp: caller must ignore sample without blending.
+            return None;
         }
         if half_life_ms == 0 || elapsed_ms < half_life_ms {
-            return (prev_ewma, wrapped_now);
+            return Some((prev_ewma, wrapped_now));
         }
         let shifts = elapsed_ms / half_life_ms;
         let decayed = if shifts >= u64::from(EWMA_US_BITS) {
@@ -170,7 +175,7 @@ impl PackedLatencyEwma {
         } else {
             prev_ewma >> shifts
         };
-        (decayed, wrapped_now)
+        Some((decayed, wrapped_now))
     }
 
     fn record_at_ms(&self, now_ms: u64, sample_us: u64, half_life_ms: u64, init_direct: bool) {
@@ -183,7 +188,11 @@ impl PackedLatencyEwma {
                 return;
             }
             let prev_ms = (prev >> EWMA_US_BITS) & TS_MASK_U36;
-            let (decayed, next_ms) = Self::decay(prev_ewma, prev_ms, wrapped_now, half_life_ms);
+            let Some((decayed, next_ms)) =
+                Self::decay(prev_ewma, prev_ms, wrapped_now, half_life_ms)
+            else {
+                return;
+            };
             let next_ewma = if init_direct && decayed == 0 {
                 clamped_sample
             } else {
@@ -214,8 +223,8 @@ impl PackedLatencyEwma {
             return 0;
         }
         let prev_ms = (packed >> EWMA_US_BITS) & TS_MASK_U36;
-        let (decayed, _) = Self::decay(prev_ewma, prev_ms, now_ms & TS_MASK_U36, half_life_ms);
-        decayed
+        Self::decay(prev_ewma, prev_ms, now_ms & TS_MASK_U36, half_life_ms)
+            .map_or(prev_ewma, |(decayed, _)| decayed)
     }
 }
 
@@ -1663,5 +1672,68 @@ mod tests {
             let _ = pool.set_node_health(idx, false);
         }
         assert!(pool.route(&key).is_none());
+    }
+
+    #[test]
+    fn packed_latency_ewma_rejects_stale_samples_across_36bit_rollover_without_blending() {
+        let ewma = PackedLatencyEwma::new();
+        let pre_rollover = TS_MASK_U36 - 5;
+        ewma.record_at_ms(pre_rollover, 1_000, 500, true);
+        let before_packed = ewma.packed.load(Ordering::Relaxed);
+        assert_eq!(ewma.current_us_at_ms(pre_rollover, 500), 1_000);
+
+        // Stale sample immediately before 36-bit rollover must not blend into EWMA or change packed state.
+        assert_eq!(
+            PackedLatencyEwma::decay(1_000, pre_rollover, pre_rollover - 1, 500),
+            None
+        );
+        ewma.record_at_ms(pre_rollover - 1, 101_000, 500, true);
+        assert_eq!(ewma.packed.load(Ordering::Relaxed), before_packed);
+        assert_eq!(ewma.current_us_at_ms(pre_rollover, 500), 1_000);
+
+        // Advance cleanly across 36-bit rollover (TS_MASK_U36 + 1 + 5 = wrapped 5).
+        let post_rollover = TS_MASK_U36 + 6; // wrapped_now == 5
+        ewma.record_at_ms(post_rollover, 1_000, 500, true);
+        let post_packed = ewma.packed.load(Ordering::Relaxed);
+        assert_eq!(ewma.current_us_at_ms(post_rollover, 500), 1_000);
+
+        // Stale sample from just before rollover (wrapped pre_rollover < post_rollover across wrap)
+        // must return None from decay and leave EWMA + timestamp untouched.
+        assert_eq!(
+            PackedLatencyEwma::decay(1_000, post_rollover & TS_MASK_U36, TS_MASK_U36, 500),
+            None
+        );
+        ewma.record_at_ms(TS_MASK_U36, 101_000, 500, true);
+        assert_eq!(ewma.packed.load(Ordering::Relaxed), post_packed);
+        assert_eq!(ewma.current_us_at_ms(post_rollover, 500), 1_000);
+
+        // Also verify ReaderPool::observe_reader_latency_at_ms ignores stale samples across rollover.
+        let pool = ReaderPool::new(
+            sample_nodes(2),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::Adaptive,
+                latency_half_life_ms: 500,
+                ..ReaderAffinityConfig::default()
+            },
+        )
+        .unwrap();
+        pool.observe_reader_latency_at_ms(
+            0,
+            post_rollover,
+            Duration::ZERO,
+            Duration::from_micros(1_000),
+        )
+        .unwrap();
+        pool.observe_reader_latency_at_ms(
+            0,
+            TS_MASK_U36,
+            Duration::ZERO,
+            Duration::from_micros(101_000),
+        )
+        .unwrap();
+        assert_eq!(
+            pool.reader_latency_ewma_us_at_ms(0, post_rollover).unwrap(),
+            (0, 1_000)
+        );
     }
 }
