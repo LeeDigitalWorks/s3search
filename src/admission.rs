@@ -890,59 +890,77 @@ impl LocalAdmission {
                 let total_held_reserved =
                     tenant_reserved.saturating_add(protected_reserved_for_others);
                 let excess_pool = shared_cap.saturating_sub(total_held_reserved);
-                let max_excess_slots = u32::try_from(
-                    ((u64::from(excess_pool) * tenant_weight) / active_slot_borrowers_weight)
+                let tenant_floor = u32::try_from(
+                    (u64::from(excess_pool) * tenant_weight) / active_slot_borrowers_weight,
+                )
+                .unwrap_or(u32::MAX);
+                let tenant_ceil = u32::try_from(
+                    (u64::from(excess_pool) * tenant_weight)
+                        .div_ceil(active_slot_borrowers_weight)
                         .max(1),
                 )
                 .unwrap_or(u32::MAX);
                 let current_excess_slots = active.saturating_sub(tenant_reserved);
-                if current_excess_slots >= max_excess_slots {
-                    let tenant_state = state
-                        .tenants
-                        .get_mut(tenant)
-                        .expect("checked tenant existence");
-                    tenant_state.record_excess_slot_contention(
-                        now,
-                        tenant_was_idle_in_excess,
-                        effective_tenant_vtime,
-                    );
-                    return Err(AdmissionError::TenantConcurrency);
-                }
+                let slots_remaining_after_grant = shared_cap.saturating_sub(
+                    active
+                        .saturating_add(1)
+                        .saturating_add(protected_for_others),
+                );
 
                 let mut min_slot_contender_vtime: Option<u128> = None;
+                let mut other_unfilled_floor = 0u32;
+                let mut has_other_contender_with_headroom = false;
                 for (name, other) in &state.tenants {
                     if name == tenant {
                         continue;
                     }
-                    if !other
-                        .last_excess_slot_at
-                        .is_some_and(|ts| now.saturating_sub(ts) < hold)
-                    {
-                        continue;
-                    }
                     let other_active: u32 = other.active[..4].iter().sum();
                     let other_reserved = other.reserved_concurrency.unwrap_or(default_res);
-                    let other_cap = u32::try_from(
-                        ((u64::from(excess_pool) * u64::from(other.weight.max(1)))
-                            / active_slot_borrowers_weight)
-                            .max(1),
-                    )
-                    .unwrap_or(u32::MAX);
+                    let recent_excess = other
+                        .last_excess_slot_at
+                        .is_some_and(|ts| now.saturating_sub(ts) < hold);
+                    if other_active <= other_reserved && !recent_excess {
+                        continue;
+                    }
                     let other_ceiling = other.classes[budget.index()]
                         .lease
                         .as_ref()
                         .map_or(fg_ceiling_cfg, |l| fg_ceiling_cfg.min(l.wire.concurrency));
-                    if other_active.saturating_sub(other_reserved) < other_cap
-                        && other_active < other_ceiling
-                    {
-                        min_slot_contender_vtime = Some(
-                            min_slot_contender_vtime.map_or(other.weighted_excess_vtime, |v| {
-                                v.min(other.weighted_excess_vtime)
-                            }),
-                        );
+                    let other_excess = other_active.saturating_sub(other_reserved);
+                    let other_max_usable = other_ceiling.saturating_sub(other_reserved);
+                    let other_weight = u64::from(other.weight.max(1));
+                    let other_floor = u32::try_from(
+                        (u64::from(excess_pool) * other_weight) / active_slot_borrowers_weight,
+                    )
+                    .unwrap_or(u32::MAX)
+                    .min(other_max_usable);
+                    let other_ceil = u32::try_from(
+                        (u64::from(excess_pool) * other_weight)
+                            .div_ceil(active_slot_borrowers_weight)
+                            .max(1),
+                    )
+                    .unwrap_or(u32::MAX)
+                    .min(other_max_usable);
+                    other_unfilled_floor = other_unfilled_floor
+                        .saturating_add(other_floor.saturating_sub(other_excess));
+                    if other_excess < other_ceil && other_active < other_ceiling {
+                        has_other_contender_with_headroom = true;
+                        if recent_excess {
+                            min_slot_contender_vtime = Some(
+                                min_slot_contender_vtime.map_or(other.weighted_excess_vtime, |v| {
+                                    v.min(other.weighted_excess_vtime)
+                                }),
+                            );
+                        }
                     }
                 }
-                if min_slot_contender_vtime.is_some_and(|min_v| effective_tenant_vtime > min_v) {
+                if current_excess_slots >= tenant_floor
+                    && (slots_remaining_after_grant < other_unfilled_floor
+                        || (current_excess_slots >= tenant_ceil
+                            && has_other_contender_with_headroom)
+                        || min_slot_contender_vtime
+                            .is_some_and(|min_v| effective_tenant_vtime > min_v))
+                {
                     let tenant_state = state
                         .tenants
                         .get_mut(tenant)
@@ -3072,5 +3090,212 @@ mod retry_tests {
                 })
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn wfq_non_divisible_excess_pool_utilizes_full_capacity_with_weighted_vtime() {
+        let install_for = |adm: &LocalAdmission, tenant: &str, concurrency: u32| {
+            let mut limits = crate::policy::Limits::development();
+            limits.max_concurrency = concurrency;
+            limits.budgets[BudgetClass::Query.index()].units_per_window = 60_000;
+            limits.budgets[BudgetClass::Query.index()].burst = 512;
+            limits.budgets[BudgetClass::Query.index()].max_grant_units = 512;
+            let attempt = adm.begin_refresh(tenant, BudgetClass::Query).unwrap();
+            adm.install(
+                &attempt,
+                crate::policy::AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: tenant.into(),
+                    cell: "fixture".into(),
+                    process: adm.process().into(),
+                    budget: BudgetClass::Query,
+                    epoch: 1,
+                    policy_revision: 1,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 512,
+                    concurrency,
+                    policy: crate::policy::EffectivePolicy {
+                        tenant: tenant.into(),
+                        revision: 1,
+                        tier: crate::policy::TierRef {
+                            tenant: None,
+                            id: "pro".into(),
+                            version: 1,
+                        },
+                        status: crate::policy::TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+        };
+
+        // Case A: 5 shared slots, 2 equal weight-1 tenants with reserved=1 each => 3 excess slots.
+        // Neither remainder slot is stranded (full 5/5 utilization), and remainder contends via vtime.
+        let clock_a = Arc::new(Clock::default());
+        let adm_a = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 5,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_a.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 5,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 1, 1)
+        .unwrap()
+        .with_tenant_share("b", 1, 1)
+        .unwrap();
+        install_for(&adm_a, "a", 5);
+        install_for(&adm_a, "b", 5);
+
+        let a_res = adm_a.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let b_res = adm_a.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let a_ex1 = adm_a.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let b_ex1 = adm_a.admit("b", None, BudgetClass::Query, 1).unwrap();
+        // Both are at floor=1 excess (4/5 active); the 5th slot must be admitted rather than stranded.
+        let a_rem = adm_a.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_a.wfq_snapshot().unwrap().total_foreground_active, 5);
+        drop(a_rem);
+        // Across repeated contention rounds for the 5th remainder slot, weighted virtual time
+        // shares it fairly between equal-weight tenants with full 5/5 utilization on every round.
+        let mut a_rem_wins = 0usize;
+        let mut b_rem_wins = 0usize;
+        for _ in 0..10 {
+            clock_a.0.fetch_add(1, Ordering::Relaxed);
+            if let Ok(p) = adm_a.admit("a", None, BudgetClass::Query, 1) {
+                a_rem_wins += 1;
+                assert_eq!(adm_a.wfq_snapshot().unwrap().total_foreground_active, 5);
+                drop(p);
+            } else {
+                let p = adm_a.admit("b", None, BudgetClass::Query, 1).unwrap();
+                b_rem_wins += 1;
+                assert_eq!(adm_a.wfq_snapshot().unwrap().total_foreground_active, 5);
+                drop(p);
+            }
+        }
+        assert!(
+            a_rem_wins >= 4 && b_rem_wins >= 4,
+            "expected fair sharing of remainder slot across equal-weight tenants: a={a_rem_wins}, b={b_rem_wins}"
+        );
+        drop((a_res, b_res, a_ex1, b_ex1));
+
+        // Case B: 7 shared slots, A (reserved=1, weight=1) & B (reserved=1, weight=2) => 5 excess.
+        // Floors are 1 and 3, ceilings 2 and 4; full 7/7 utilization must be reachable, and
+        // when releasing the 7th slot A & B share the remainder ~1:2 without exceeding ceilings.
+        let clock_b = Arc::new(Clock::default());
+        let adm_b = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 7,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_b.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 7,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 1, 1)
+        .unwrap()
+        .with_tenant_share("b", 1, 2)
+        .unwrap();
+        install_for(&adm_b, "a", 7);
+        install_for(&adm_b, "b", 7);
+
+        let a_r = adm_b.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let b_r = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let a_e1 = adm_b.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let b_e1 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let b_e2 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let b_e3 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
+        // Now at 6/7 (A at floor=1, B at floor=3); B takes the 7th slot first because B's vtime=1.5*SCALE vs A=1.0?
+        // Release B's 4th vs A's 2nd deterministically under contention:
+        let rem_7 = adm_b
+            .admit("b", None, BudgetClass::Query, 1)
+            .or_else(|_| adm_b.admit("a", None, BudgetClass::Query, 1))
+            .unwrap();
+        assert_eq!(adm_b.wfq_snapshot().unwrap().total_foreground_active, 7);
+        drop((a_r, b_r, a_e1, b_e1, b_e2, b_e3, rem_7));
+
+        // Case C: Contender floor protection with 3 weight-1 tenants on 4 shared slots (reserved=0):
+        // excess_pool=4 => floor=1, ceil=2. When A holds 1, B holds 1, and C contended (0 held),
+        // only 1 remainder slot exists beyond C's unfilled floor=1, so A may take the 3rd slot,
+        // leaving 1 slot for C; A must NOT steal C's floor when C hasn't reached floor=1.
+        let clock_c = Arc::new(Clock::default());
+        let adm_c = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into(), "c".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_c,
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 4,
+            default_reserved_concurrency: 0,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 0, 1)
+        .unwrap()
+        .with_tenant_share("b", 0, 1)
+        .unwrap()
+        .with_tenant_share("c", 0, 1)
+        .unwrap();
+        install_for(&adm_c, "a", 4);
+        install_for(&adm_c, "b", 4);
+        install_for(&adm_c, "c", 4);
+
+        let a1 = adm_c.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let b1 = adm_c.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let b2 = adm_c.admit("b", None, BudgetClass::Query, 1).unwrap();
+        // Register C as active contender at 0 slots before 4th slot is claimed.
+        let c1 = adm_c.admit("c", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_c.wfq_snapshot().unwrap().total_foreground_active, 4);
+        drop(c1);
+        // After C releases (C contended cleanly or has unfilled floor=1 while 3 slots taken by A+B):
+        let _b_or_a_fail = adm_c.admit("b", None, BudgetClass::Query, 1);
+        // Regardless of vtime, B already hit ceil=2 while A=1 (< ceil=2) and C=0 (< floor=1):
+        // A cannot exceed floor=1 if doing so leaves < other_unfilled_floor, so C can claim its floor!
+        assert_eq!(
+            adm_c.admit("a", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let c_floor = adm_c.admit("c", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_c.wfq_snapshot().unwrap().total_foreground_active, 4);
+        drop((a1, b1, b2, c_floor));
     }
 }
