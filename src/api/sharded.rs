@@ -6615,7 +6615,7 @@ mod tests {
                         tokio::pin!(released);
                         released.as_mut().enable();
                         self.range_gate_entered_count.fetch_add(1, Ordering::SeqCst);
-                        self.range_gate_entered.notify_one();
+                        self.range_gate_entered.notify_waiters();
                         released.await;
                     }
                     let fail_hit = {
@@ -10663,15 +10663,27 @@ mod tests {
             }
             reader_blobs.range_gate_remaining.store(1, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[2].index.clone());
-            let gate_entered2 = reader_blobs.range_gate_entered.notified();
-            tokio::pin!(gate_entered2);
-            gate_entered2.as_mut().enable();
             reader_blobs.range_gate_release.notify_waiters();
 
             // Wait for expansion wave to gate shard 2; confirm budget=1 prevents a 2nd hedge.
-            tokio::time::timeout(Duration::from_secs(5), gate_entered2)
-                .await
-                .unwrap();
+            let gate2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while reader_blobs.range_gate_entered_count.load(Ordering::SeqCst) < 3 {
+                let remaining =
+                    gate2_deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for expansion wave shard 2 gate"
+                );
+                let gate_entered2 = reader_blobs.range_gate_entered.notified();
+                tokio::pin!(gate_entered2);
+                gate_entered2.as_mut().enable();
+                if reader_blobs.range_gate_entered_count.load(Ordering::SeqCst) >= 3 {
+                    break;
+                }
+                tokio::time::timeout(remaining, gate_entered2)
+                    .await
+                    .unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(35)).await;
             reader_blobs.range_gate_release.notify_waiters();
 
