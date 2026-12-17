@@ -922,10 +922,12 @@ impl LocalAdmission {
                     if other_active <= other_reserved && !recent_excess {
                         continue;
                     }
-                    let other_ceiling = other.classes[budget.index()]
-                        .lease
-                        .as_ref()
-                        .map_or(fg_ceiling_cfg, |l| fg_ceiling_cfg.min(l.wire.concurrency));
+                    let other_fg_lease_cap = other.classes[..4]
+                        .iter()
+                        .filter_map(|cls| cls.lease.as_ref().map(|l| l.wire.concurrency))
+                        .max()
+                        .unwrap_or(fg_ceiling_cfg);
+                    let other_ceiling = fg_ceiling_cfg.min(other_fg_lease_cap);
                     let other_excess = other_active.saturating_sub(other_reserved);
                     let other_max_usable = other_ceiling.saturating_sub(other_reserved);
                     let other_weight = u64::from(other.weight.max(1));
@@ -3234,14 +3236,130 @@ mod retry_tests {
         let b_e1 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
         let b_e2 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
         let b_e3 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
-        // Now at 6/7 (A at floor=1, B at floor=3); B takes the 7th slot first because B's vtime=1.5*SCALE vs A=1.0?
-        // Release B's 4th vs A's 2nd deterministically under contention:
+        // Now at 6/7 (A at floor=1, B at floor=3); full 7/7 utilization must be reachable
+        // without stranding, and repeated remainder rounds must respect ~1:2 weighting.
         let rem_7 = adm_b
             .admit("b", None, BudgetClass::Query, 1)
             .or_else(|_| adm_b.admit("a", None, BudgetClass::Query, 1))
             .unwrap();
         assert_eq!(adm_b.wfq_snapshot().unwrap().total_foreground_active, 7);
-        drop((a_r, b_r, a_e1, b_e1, b_e2, b_e3, rem_7));
+        drop(rem_7);
+        let mut a_b_wins = 0usize;
+        let mut b_b_wins = 0usize;
+        for _ in 0..9 {
+            clock_b.0.fetch_add(1, Ordering::Relaxed);
+            if let Ok(p) = adm_b.admit("a", None, BudgetClass::Query, 1) {
+                a_b_wins += 1;
+                assert_eq!(adm_b.wfq_snapshot().unwrap().total_foreground_active, 7);
+                drop(p);
+            } else {
+                let p = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
+                b_b_wins += 1;
+                assert_eq!(adm_b.wfq_snapshot().unwrap().total_foreground_active, 7);
+                drop(p);
+            }
+        }
+        assert!(
+            a_b_wins >= 2 && b_b_wins >= a_b_wins,
+            "expected weighted remainder distribution for 1:2 weights: a={a_b_wins}, b={b_b_wins}"
+        );
+        drop((a_r, b_r, a_e1, b_e1, b_e2, b_e3));
+
+        // Case D: Mixed-budget floor protection across foreground classes (Query vs Write):
+        // 5 shared slots, equal weight-1 tenants with reserved=1 each. A has Query=5;
+        // B has Query=1 and Write=5. A holds 3 Query, B holds 2 Write (5/5). When B releases
+        // its excess Write permit, A requesting Query must NOT steal B's protected Write floor.
+        let install_class =
+            |adm: &LocalAdmission, tenant: &str, budget: BudgetClass, concurrency: u32| {
+                let mut limits = crate::policy::Limits::development();
+                limits.max_concurrency = 5;
+                limits.budgets[BudgetClass::Query.index()].units_per_window = 60_000;
+                limits.budgets[BudgetClass::Query.index()].burst = 512;
+                limits.budgets[BudgetClass::Query.index()].max_grant_units = 512;
+                limits.budgets[BudgetClass::Write.index()].units_per_window = 60_000;
+                limits.budgets[BudgetClass::Write.index()].burst = 512;
+                limits.budgets[BudgetClass::Write.index()].max_grant_units = 512;
+                let attempt = adm.begin_refresh(tenant, budget).unwrap();
+                adm.install(
+                    &attempt,
+                    crate::policy::AllocationLease {
+                        allocation_id: attempt.allocation_id().into(),
+                        tenant: tenant.into(),
+                        cell: "fixture".into(),
+                        process: adm.process().into(),
+                        budget,
+                        epoch: 1,
+                        policy_revision: 1,
+                        issued_at_ms: 60_000,
+                        expires_at_ms: 90_000,
+                        window: 1,
+                        units: 512,
+                        concurrency,
+                        policy: crate::policy::EffectivePolicy {
+                            tenant: tenant.into(),
+                            revision: 1,
+                            tier: crate::policy::TierRef {
+                                tenant: None,
+                                id: "pro".into(),
+                                version: 1,
+                            },
+                            status: crate::policy::TenantStatus::Active,
+                            limits,
+                            revoked_access_keys: vec![],
+                            effective_by_ms: 30_000,
+                        },
+                    },
+                )
+                .unwrap();
+            };
+        let clock_d = Arc::new(Clock::default());
+        let adm_d = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 5,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_d.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 5,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 1, 1)
+        .unwrap()
+        .with_tenant_share("b", 1, 1)
+        .unwrap();
+        install_class(&adm_d, "a", BudgetClass::Query, 5);
+        install_class(&adm_d, "b", BudgetClass::Query, 1);
+        install_class(&adm_d, "b", BudgetClass::Write, 5);
+
+        let da_1 = adm_d.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let db_1 = adm_d.admit("b", None, BudgetClass::Write, 1).unwrap();
+        let da_2 = adm_d.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let da_3 = adm_d.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let db_2 = adm_d.admit("b", None, BudgetClass::Write, 1).unwrap();
+        assert_eq!(adm_d.wfq_snapshot().unwrap().total_foreground_active, 5);
+
+        // B releases excess Write permit (`db_2`); A (at excess=2) must NOT be allowed to
+        // hold B's protected Write excess floor even though B's Query lease concurrency is 1.
+        drop(db_2);
+        clock_d.0.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            adm_d.admit("a", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let db_reclaimed = adm_d.admit("b", None, BudgetClass::Write, 1).unwrap();
+        assert_eq!(adm_d.wfq_snapshot().unwrap().total_foreground_active, 5);
+        drop((da_1, da_2, da_3, db_1, db_reclaimed));
 
         // Case C: Contender floor protection with 3 weight-1 tenants on 4 shared slots (reserved=0):
         // excess_pool=4 => floor=1, ceil=2. When A holds 1, B holds 1, and C contended (0 held),
