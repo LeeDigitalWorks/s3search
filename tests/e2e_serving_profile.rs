@@ -252,14 +252,18 @@ async fn e2e_serving_simulator_smoke() {
         "SigV4 single-query recall@10 too low: {sigv4_recall:.3}"
     );
 
+    // Use the max allowed eventual window (30s) because unoptimized debug CI runs can take
+    // >5s between warmup and verification, expiring cached shard heads before the 0-GET check.
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
     // Cold HTTP/1.1 run across all smoke queries (after evicting cache).
     cluster.evict_cache();
     let cold_h1 = run_fixed_http_queries(
         &cluster,
         &corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual.clone(),
         HttpProtocol::Http1,
         4,
         corpus.queries.len(),
@@ -298,9 +302,7 @@ async fn e2e_serving_simulator_smoke() {
     let warm_h2 = run_fixed_http_queries(
         &cluster,
         &corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual.clone(),
         HttpProtocol::Http2,
         8,
         corpus.queries.len(),
@@ -323,9 +325,7 @@ async fn e2e_serving_simulator_smoke() {
     let warm_h2_bin = run_fixed_http_queries_with_encoding(
         &cluster,
         &corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual.clone(),
         HttpProtocol::Http2,
         QueryEncoding::BinaryS3qb,
         8,
@@ -375,9 +375,7 @@ async fn e2e_serving_simulator_smoke() {
     let res_4 = run_fixed_http_queries(
         &cluster_4,
         &corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual.clone(),
         HttpProtocol::Http1,
         8,
         corpus.queries.len(),
@@ -390,9 +388,7 @@ async fn e2e_serving_simulator_smoke() {
     let res_8 = run_fixed_http_queries(
         &cluster_8,
         &corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual.clone(),
         HttpProtocol::Http1,
         8,
         corpus.queries.len(),
@@ -433,9 +429,7 @@ async fn e2e_serving_simulator_smoke() {
     let col_cold = run_fixed_http_queries(
         &col_cluster,
         &col_corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual.clone(),
         HttpProtocol::Http1,
         4,
         col_corpus.queries.len(),
@@ -453,20 +447,11 @@ async fn e2e_serving_simulator_smoke() {
         col_cold.mean_recall_at_10
     );
 
-    warm_cluster_cache(
-        &col_cluster,
-        &col_corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
-    )
-    .await;
+    warm_cluster_cache(&col_cluster, &col_corpus.queries, eventual.clone()).await;
     let col_warm = run_fixed_http_queries(
         &col_cluster,
         &col_corpus.queries,
-        ReadConsistency::Eventual {
-            max_staleness_ms: 5_000,
-        },
+        eventual,
         HttpProtocol::Http2,
         8,
         col_corpus.queries.len(),
