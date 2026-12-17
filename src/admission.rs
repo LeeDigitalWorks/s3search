@@ -934,6 +934,10 @@ impl LocalAdmission {
                                     .filter(|l| {
                                         now < l.deadline
                                             && l.wire.policy_revision == policy.revision
+                                            && l.remaining > 0
+                                            && l.wire.policy.limits.budgets[cls_budget.index()]
+                                                .burst
+                                                > 0
                                     })
                                     .map(|l| l.wire.concurrency)
                             })
@@ -3453,7 +3457,8 @@ mod retry_tests {
                              epoch: u64,
                              revision: u64,
                              policy_revision: u64,
-                             ttl_ms: u64| {
+                             ttl_ms: u64,
+                             units: u64| {
             let mut limits = crate::policy::Limits::development();
             limits.max_concurrency = 6;
             for cls in &CLASSES[..4] {
@@ -3475,7 +3480,7 @@ mod retry_tests {
                     issued_at_ms: 60_000,
                     expires_at_ms: 60_000 + ttl_ms,
                     window: 1,
-                    units: 512,
+                    units,
                     concurrency,
                     policy: crate::policy::EffectivePolicy {
                         tenant: tenant.into(),
@@ -3520,9 +3525,9 @@ mod retry_tests {
         .unwrap()
         .with_tenant_share("b", 0, 1)
         .unwrap();
-        install_lease(&adm_e, "a", BudgetClass::Query, 6, 1, 1, 1, 30_000);
-        install_lease(&adm_e, "b", BudgetClass::Query, 1, 1, 1, 1, 30_000);
-        install_lease(&adm_e, "b", BudgetClass::Write, 5, 1, 1, 1, 5_000);
+        install_lease(&adm_e, "a", BudgetClass::Query, 6, 1, 1, 1, 30_000, 512);
+        install_lease(&adm_e, "b", BudgetClass::Query, 1, 1, 1, 1, 30_000, 512);
+        install_lease(&adm_e, "b", BudgetClass::Write, 5, 1, 1, 1, 5_000, 512);
 
         // Advance to 3,995ms (Write expires at 4,000ms), acquire 3 A + 1 B Query slots.
         clock_e.0.fetch_add(3_995, Ordering::Relaxed);
@@ -3545,8 +3550,8 @@ mod retry_tests {
         drop((ea4, ea5));
 
         // Stale policy_revision subcase: B Write at epoch=2 rev=1 (stale) vs Query at epoch=2 rev=2.
-        install_lease(&adm_e, "b", BudgetClass::Write, 5, 2, 1, 1, 30_000);
-        install_lease(&adm_e, "b", BudgetClass::Query, 1, 2, 2, 2, 30_000);
+        install_lease(&adm_e, "b", BudgetClass::Write, 5, 2, 1, 1, 30_000, 512);
+        install_lease(&adm_e, "b", BudgetClass::Query, 1, 2, 2, 2, 30_000, 512);
         assert_eq!(
             adm_e.admit("b", None, BudgetClass::Write, 1).err(),
             Some(AdmissionError::StaleLease)
@@ -3563,10 +3568,72 @@ mod retry_tests {
             adm_e.admit("b", None, BudgetClass::Query, 1).err(),
             Some(AdmissionError::LeaseExpired)
         );
-        install_lease(&adm_e, "a", BudgetClass::Query, 6, 2, 1, 1, 30_000);
+        install_lease(&adm_e, "a", BudgetClass::Query, 6, 2, 1, 1, 30_000, 512);
         let ea4_none = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
         let ea5_none = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
         assert_eq!(adm_e.wfq_snapshot().unwrap().total_foreground_active, 6);
         drop((ea1, ea2, ea3, ea4_none, ea5_none, eb1));
+
+        // Case F: Exhausted peer leases (remaining == 0) must not strand shared WFQ capacity:
+        // 6 shared slots, equal weight-1 tenants, reserved=0. A holds 3 Query (lease conc=6).
+        // B holds 1 Query that consumed its final lease unit (`units=1`, lease conc=6).
+        // Before refresh, A must reach 6/6 both inside and beyond reclaim_hold; once B refreshes,
+        // B's fair floor=3 is protected again.
+        let clock_f = Arc::new(Clock::default());
+        let adm_f = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 6,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_f.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 6,
+            default_reserved_concurrency: 0,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 0, 1)
+        .unwrap()
+        .with_tenant_share("b", 0, 1)
+        .unwrap();
+        install_lease(&adm_f, "a", BudgetClass::Query, 6, 1, 1, 1, 30_000, 512);
+        install_lease(&adm_f, "b", BudgetClass::Query, 6, 1, 1, 1, 30_000, 1);
+
+        let fa1 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let fa2 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let fa3 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let fb1 = adm_f.admit("b", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(
+            adm_f.admit("b", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::BudgetExhausted)
+        );
+        // Inside reclaim_hold and beyond reclaim_hold while B remains active with exhausted lease:
+        let fa4 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        clock_f.0.fetch_add(60, Ordering::Relaxed);
+        let fa5 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_f.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((fa4, fa5));
+
+        // Refresh B's Query lease: protected floor=3 resumes so B reclaims 2 more slots while A is
+        // prevented from taking a 4th slot (`TenantConcurrency`).
+        install_lease(&adm_f, "b", BudgetClass::Query, 6, 2, 1, 1, 30_000, 512);
+        clock_f.0.fetch_add(1, Ordering::Relaxed);
+        let fb2 = adm_f.admit("b", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(
+            adm_f.admit("a", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let fb3 = adm_f.admit("b", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_f.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((fa1, fa2, fa3, fb1, fb2, fb3));
     }
 }
