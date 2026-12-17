@@ -30,7 +30,7 @@ pub use columnar_rerank::{
 };
 pub use envelope_ranges::{
     ENVELOPE_RANGE_DESCRIPTOR_VERSION, EnvelopeRangeDescriptor, MAX_ENVELOPE_RANGE_HEADER_BYTES,
-    decode_hex_sha256, encode_hex_32,
+    decode_hex_sha256, decode_lower_hex_sha256, encode_hex_32,
 };
 pub use packed_vectors::{
     PackedRecordsStats, decode_packed_records, decode_packed_selected_keys,

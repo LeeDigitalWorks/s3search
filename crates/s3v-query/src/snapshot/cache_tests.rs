@@ -13507,3 +13507,833 @@ mod posting_filter_cache_tests {
         assert_eq!(seen.lock().as_ref(), Some(&descriptor));
     }
 }
+
+mod adaptive_cache_policy_and_manifest_tests {
+    use super::super::*;
+    use super::NoopFactory;
+    use crate::snapshot::cache_policy::CacheClass;
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct CapabilityTrackingView {
+        has_centroids: bool,
+        obj: ObjectRef,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for CapabilityTrackingView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: std::borrow::Cow::Borrowed(&self.obj),
+                watermark: 1,
+                first: "a",
+                last: "z",
+                bytes: self.obj.bytes,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        fn has_delta_overlay(&self) -> bool {
+            self.has_centroids
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            Ok(BTreeMap::new())
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    struct ManifestCapabilityFactory {
+        canonical_calls: AtomicUsize,
+        record_calls: AtomicUsize,
+        centroid_reads: AtomicUsize,
+        canonical_entered: Option<Arc<Notify>>,
+        canonical_release: Option<Arc<Notify>>,
+        record_entered: Option<Arc<Notify>>,
+        record_release: Option<Arc<Notify>>,
+        obj: ObjectRef,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for ManifestCapabilityFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!()
+        }
+        async fn open_canonical_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.canonical_calls.fetch_add(1, Ordering::SeqCst);
+            self.centroid_reads.fetch_add(1, Ordering::SeqCst);
+            if let (Some(entered), Some(release)) =
+                (&self.canonical_entered, &self.canonical_release)
+            {
+                let notified = release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                entered.notify_waiters();
+                notified.await;
+            }
+            Ok(Arc::new(CapabilityTrackingView {
+                has_centroids: true,
+                obj: self.obj.clone(),
+            }))
+        }
+        async fn open_record_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.record_calls.fetch_add(1, Ordering::SeqCst);
+            if let (Some(entered), Some(release)) = (&self.record_entered, &self.record_release) {
+                let notified = release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                entered.notify_waiters();
+                notified.await;
+            }
+            Ok(Arc::new(CapabilityTrackingView {
+                has_centroids: false,
+                obj: self.obj.clone(),
+            }))
+        }
+    }
+
+    struct DummyRead;
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for DummyRead {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            unreachable!()
+        }
+    }
+
+    fn make_manifest_ckpt(tenant: &str, idx: usize) -> CheckpointKey {
+        CheckpointKey::new(
+            IndexId {
+                tenant: tenant.into(),
+                index: format!("idx-{idx}"),
+            },
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 8,
+                metric: Metric::Cosine,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/{tenant}/{idx}/manifest"),
+                    sha256: format!("{idx:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn packed_manifest_capability_aware_reuse_and_upgrade() {
+        let obj = ObjectRef {
+            key: "checkpoints/cap/page-0".into(),
+            sha256: "a".repeat(64),
+            bytes: 256,
+        };
+
+        // 1. RecordsOnly alone never triggers canonical/centroid directory reads;
+        //    subsequent Canonical upgrades cleanly and warms the canonical entry.
+        let factory = Arc::new(ManifestCapabilityFactory {
+            canonical_calls: AtomicUsize::new(0),
+            record_calls: AtomicUsize::new(0),
+            centroid_reads: AtomicUsize::new(0),
+            canonical_entered: None,
+            canonical_release: None,
+            record_entered: None,
+            record_release: None,
+            obj: obj.clone(),
+        });
+        let mut cache = SnapshotCache::new(
+            1024 * 1024,
+            Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+        let key = make_manifest_ckpt("t-cap", 1);
+        let store = DummyRead;
+
+        let rec_view = cache
+            .packed_record_manifest(&store, key.clone())
+            .await
+            .unwrap();
+        assert!(!rec_view.as_ref().as_ref().unwrap().has_delta_overlay());
+        assert_eq!(factory.record_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.centroid_reads.load(Ordering::SeqCst), 0);
+
+        // Repeat RecordsOnly hits cache with 0 extra reads.
+        let _ = cache
+            .packed_record_manifest(&store, key.clone())
+            .await
+            .unwrap();
+        assert_eq!(factory.record_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 0);
+
+        // Canonical arrives after RecordsOnly -> MUST NOT reuse RecordsOnly; upgrades to Canonical.
+        let can_view = cache.packed_manifest(&store, key.clone()).await.unwrap();
+        assert!(can_view.as_ref().as_ref().unwrap().has_delta_overlay());
+        assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent RecordsOnly reuses the warm Canonical entry with 0 extra GETs.
+        let rec_after = cache
+            .packed_record_manifest(&store, key.clone())
+            .await
+            .unwrap();
+        assert!(rec_after.as_ref().as_ref().unwrap().has_delta_overlay());
+        assert_eq!(factory.record_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 1);
+
+        // canonical_view_for_planning after RecordsOnly also upgrades cleanly.
+        let key_plan = make_manifest_ckpt("t-cap", 2);
+        let rec_plan = cache
+            .packed_record_manifest(&store, key_plan.clone())
+            .await
+            .unwrap();
+        assert!(!rec_plan.as_ref().as_ref().unwrap().has_delta_overlay());
+        let planned = cache
+            .canonical_view_for_planning(&store, &key_plan)
+            .await
+            .unwrap();
+        assert!(planned.has_delta_overlay());
+        assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn packed_manifest_concurrent_records_only_and_canonical_never_downgrade() {
+        let obj = ObjectRef {
+            key: "checkpoints/conc/page-0".into(),
+            sha256: "b".repeat(64),
+            bytes: 256,
+        };
+
+        // Case A: RecordsOnly starts first and finishes first while Canonical is in-flight.
+        {
+            let can_entered = Arc::new(Notify::new());
+            let can_release = Arc::new(Notify::new());
+            let rec_entered = Arc::new(Notify::new());
+            let rec_release = Arc::new(Notify::new());
+            let factory = Arc::new(ManifestCapabilityFactory {
+                canonical_calls: AtomicUsize::new(0),
+                record_calls: AtomicUsize::new(0),
+                centroid_reads: AtomicUsize::new(0),
+                canonical_entered: Some(Arc::clone(&can_entered)),
+                canonical_release: Some(Arc::clone(&can_release)),
+                record_entered: Some(Arc::clone(&rec_entered)),
+                record_release: Some(Arc::clone(&rec_release)),
+                obj: obj.clone(),
+            });
+            let mut cache = SnapshotCache::new(
+                1024 * 1024,
+                Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+                Arc::new(UnitObserver),
+            );
+            cache.share_checkpoint_loads(true);
+            let cache = Arc::new(cache);
+            let store = Arc::new(DummyRead);
+            let key = make_manifest_ckpt("t-conc-a", 1);
+
+            let mut rec_fut = Box::pin(cache.packed_record_manifest(store.as_ref(), key.clone()));
+            assert!(futures::poll!(&mut rec_fut).is_pending());
+
+            let mut can_fut = Box::pin(cache.packed_manifest(store.as_ref(), key.clone()));
+            assert!(futures::poll!(&mut can_fut).is_pending());
+
+            rec_release.notify_waiters();
+            let rec_res = rec_fut.await.unwrap();
+            assert!(!rec_res.as_ref().as_ref().unwrap().has_delta_overlay());
+
+            can_release.notify_waiters();
+            let can_res = can_fut.await.unwrap();
+            assert!(can_res.as_ref().as_ref().unwrap().has_delta_overlay());
+            assert_eq!(factory.record_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 1);
+
+            // Cache must now hold Canonical.
+            let warm_can = cache
+                .packed_manifest(store.as_ref(), key.clone())
+                .await
+                .unwrap();
+            assert!(warm_can.as_ref().as_ref().unwrap().has_delta_overlay());
+            assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Case B: Canonical finishes FIRST while RecordsOnly is still in-flight;
+        // RecordsOnly finishing second MUST NOT overwrite/downgrade Canonical!
+        {
+            let can_entered = Arc::new(Notify::new());
+            let can_release = Arc::new(Notify::new());
+            let rec_entered = Arc::new(Notify::new());
+            let rec_release = Arc::new(Notify::new());
+            let factory = Arc::new(ManifestCapabilityFactory {
+                canonical_calls: AtomicUsize::new(0),
+                record_calls: AtomicUsize::new(0),
+                centroid_reads: AtomicUsize::new(0),
+                canonical_entered: Some(Arc::clone(&can_entered)),
+                canonical_release: Some(Arc::clone(&can_release)),
+                record_entered: Some(Arc::clone(&rec_entered)),
+                record_release: Some(Arc::clone(&rec_release)),
+                obj,
+            });
+            let mut cache = SnapshotCache::new(
+                1024 * 1024,
+                Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+                Arc::new(UnitObserver),
+            );
+            cache.share_checkpoint_loads(true);
+            let cache = Arc::new(cache);
+            let store = Arc::new(DummyRead);
+            let key = make_manifest_ckpt("t-conc-b", 2);
+
+            let mut rec_fut = Box::pin(cache.packed_record_manifest(store.as_ref(), key.clone()));
+            assert!(futures::poll!(&mut rec_fut).is_pending());
+
+            let mut can_fut = Box::pin(cache.packed_manifest(store.as_ref(), key.clone()));
+            assert!(futures::poll!(&mut can_fut).is_pending());
+
+            can_release.notify_waiters();
+            let can_res = can_fut.await.unwrap();
+            assert!(can_res.as_ref().as_ref().unwrap().has_delta_overlay());
+
+            rec_release.notify_waiters();
+            let rec_res = rec_fut.await.unwrap();
+            assert!(rec_res.as_ref().as_ref().unwrap().has_delta_overlay());
+
+            // Follow-up Canonical must still hit warm Canonical with 0 extra reads.
+            let warm_can = cache
+                .packed_manifest(store.as_ref(), key.clone())
+                .await
+                .unwrap();
+            assert!(warm_can.as_ref().as_ref().unwrap().has_delta_overlay());
+            assert_eq!(factory.canonical_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn cost_based_rerank_promotion_respects_sparse_work_decay_cooldown_and_headroom() {
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let make_page_key = |tenant: &str, idx_num: usize| CheckpointPageKey {
+            checkpoint: Arc::new(CheckpointKey::new(
+                IndexId {
+                    tenant: tenant.into(),
+                    index: format!("idx-{idx_num}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{idx_num}/manifest"),
+                        sha256: format!("{idx_num:064x}"),
+                        bytes: 128,
+                    },
+                },
+            )),
+            object: ObjectRef {
+                key: format!("checkpoints/{idx_num}/rerank-0"),
+                sha256: format!("{idx_num:064x}"),
+                bytes: 64 * 1024,
+            },
+        };
+
+        let cache = SnapshotCache::new_with_replay_cache(
+            128 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        let key_a = make_page_key("t-cost", 1);
+
+        // 1. Oversized decoded_resident_bytes exceeding rerank cache/pool budget is rejected.
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_a.clone(),
+            64 * 1024,
+            256 * 1024,
+            16,
+            64 * 1024,
+            true,
+        ));
+
+        // 2. Zero completed sparse reads + small anticipated cost is rejected.
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_a.clone(),
+            64 * 1024,
+            32 * 1024,
+            1,
+            4 * 1024,
+            false,
+        ));
+
+        // 3. Recording completed sparse reads accrues RTT + decrypt work and eventually promotes.
+        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 2, 16 * 1024);
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_a.clone(),
+            64 * 1024,
+            32 * 1024,
+            1,
+            4 * 1024,
+            false,
+        ));
+        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 2, 16 * 1024);
+        assert!(cache.admit_compact_rerank_full_load_cost(
+            key_a.clone(),
+            64 * 1024,
+            32 * 1024,
+            1,
+            4 * 1024,
+            false,
+        ));
+
+        // 4. Cooldown blocks immediate re-promotion within the same epoch.
+        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 3, 16 * 1024);
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_a.clone(),
+            64 * 1024,
+            32 * 1024,
+            2,
+            16 * 1024,
+            false,
+        ));
+
+        // 5. Epoch advance decays old accrued debt AND lifts the cooldown.
+        let key_decay = make_page_key("t-decay", 2);
+        cache.record_compact_rerank_sparse_read(
+            key_decay.clone(),
+            64 * 1024,
+            32 * 1024,
+            3,
+            32 * 1024,
+        );
+        for _ in 0..4 {
+            cache.byte_pool.policy().force_recompute_epoch();
+        }
+        // After 4 epochs (debt shifted right by 4 -> /16), small anticipated read does not promote.
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_decay.clone(),
+            64 * 1024,
+            32 * 1024,
+            1,
+            4 * 1024,
+            false,
+        ));
+        // Cooldown on key_a lifted after epoch advance, so fresh sparse reads can promote it again.
+        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 4, 32 * 1024);
+        assert!(cache.admit_compact_rerank_full_load_cost(
+            key_a.clone(),
+            64 * 1024,
+            32 * 1024,
+            1,
+            4 * 1024,
+            false,
+        ));
+
+        // 6. Colocated rerank page skips S3 RTT cost and promotes with lower sparse work.
+        let key_coloc = make_page_key("t-coloc", 3);
+        assert!(cache.admit_compact_rerank_full_load_cost(
+            key_coloc,
+            32 * 1024,
+            32 * 1024,
+            1,
+            8 * 1024,
+            true,
+        ));
+
+        // 7. clear() resets promotion history cleanly.
+        let key_clear = make_page_key("t-clear", 4);
+        cache.record_compact_rerank_sparse_read(
+            key_clear.clone(),
+            64 * 1024,
+            32 * 1024,
+            3,
+            32 * 1024,
+        );
+        cache.rerank_promotion_history.clear();
+        assert_eq!(cache.rerank_promotion_history.len(), 0);
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_clear,
+            64 * 1024,
+            32 * 1024,
+            1,
+            4 * 1024,
+            false,
+        ));
+    }
+
+    #[test]
+    fn adaptive_policy_preserves_per_tenant_budget_and_pool_limit_invariants() {
+        let budget = 256 * 1024usize;
+        let mut cache = SnapshotCache::new_with_replay_cache(
+            budget,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        let tenant_cap = 64 * 1024usize;
+        cache.set_per_tenant_budget(tenant_cap);
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let make_page_key = |tenant: &str, idx_num: usize| CheckpointPageKey {
+            checkpoint: Arc::new(CheckpointKey::new(
+                IndexId {
+                    tenant: tenant.into(),
+                    index: format!("idx-{idx_num}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{tenant}/{idx_num}/rerank"),
+                        sha256: format!("{idx_num:064x}"),
+                        bytes: 128,
+                    },
+                },
+            )),
+            object: ObjectRef {
+                key: format!("checkpoints/{tenant}/{idx_num}/page"),
+                sha256: format!("{idx_num:064x}"),
+                bytes: 4096,
+            },
+        };
+
+        // Insert rerank pages for tenant-a and drive hot hits + policy epoch recomputations
+        // that shift soft targets toward CompactRerank.
+        let mut keys = Vec::new();
+        for i in 0..8usize {
+            let k = make_page_key("tenant-a", i);
+            cache.compact_rerank_pages.remember(
+                k.clone(),
+                CachedRerankPage::from_records(Records::new()),
+                4096,
+            );
+            keys.push(k);
+        }
+        let rerank_tenant_cap = cache.compact_rerank_pages.per_tenant_budget.unwrap();
+        assert!(rerank_tenant_cap <= tenant_cap / 2);
+
+        // Drive deterministic ghost re-hits on CompactRerank across enough epochs (hysteresis
+        // requires >= 2 consecutive winning epochs) so its policy target strictly increases.
+        let policy = cache.byte_pool.policy();
+        let before_target = policy.snapshot().targets[CacheClass::CompactRerank.index()];
+        let tenant_fp = crate::snapshot::cache_policy::tenant_fingerprint("tenant-a");
+        for epoch_step in 0..3u64 {
+            for i in 0..64usize {
+                let fp = epoch_step * 1_000 + (i as u64) + 1;
+                policy.record_eviction(CacheClass::CompactRerank, fp, tenant_fp, 4096);
+                policy.record_miss(CacheClass::CompactRerank, i, fp, tenant_fp);
+            }
+            policy.force_recompute_epoch();
+        }
+        let after_target = policy.snapshot().targets[CacheClass::CompactRerank.index()];
+        assert!(
+            after_target > before_target,
+            "expected CompactRerank target to increase after consecutive ghost re-hit epochs: before={before_target}, after={after_target}"
+        );
+
+        // Add more entries for tenant-a: per_tenant_budget must remain strictly bounded.
+        for i in 8..32usize {
+            let k = make_page_key("tenant-a", i);
+            cache.compact_rerank_pages.remember(
+                k,
+                CachedRerankPage::from_records(Records::new()),
+                4096,
+            );
+            assert!(
+                cache.compact_rerank_pages.tenant_bytes("tenant-a") <= rerank_tenant_cap,
+                "tenant-a exceeded per_tenant_budget cap after policy target shift"
+            );
+            assert!(cache.byte_pool.used_bytes() <= budget);
+        }
+    }
+
+    #[test]
+    fn admit_compact_rerank_full_load_cost_enforces_per_tenant_budget() {
+        let budget = 256 * 1024usize;
+        let mut cache = SnapshotCache::new_with_replay_cache(
+            budget,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        // Sub-budget for compact_rerank_pages is budget / 2 = 128 KiB, so a 32 KiB
+        // cache-wide per-tenant cap yields compact_rerank_pages.per_tenant_budget = 16 KiB,
+        // strictly smaller than the 32 KiB decoded page size.
+        cache.set_per_tenant_budget(32 * 1024);
+        let decoded_resident_bytes = 32 * 1024usize;
+        assert!(cache.compact_rerank_pages.budget > decoded_resident_bytes);
+        assert!(
+            cache.compact_rerank_pages.per_tenant_budget.unwrap() < decoded_resident_bytes,
+            "expected per_tenant_budget < decoded_resident_bytes"
+        );
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let key = CheckpointPageKey {
+            checkpoint: Arc::new(CheckpointKey::new(
+                IndexId {
+                    tenant: "t-cap".into(),
+                    index: "idx".into(),
+                },
+                schema,
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: "checkpoints/t-cap/manifest".into(),
+                        sha256: format!("{:064x}", 1),
+                        bytes: 128,
+                    },
+                },
+            )),
+            object: ObjectRef {
+                key: "checkpoints/t-cap/rerank-0".into(),
+                sha256: format!("{:064x}", 1),
+                bytes: 64 * 1024,
+            },
+        };
+
+        for _ in 0..5 {
+            cache.record_compact_rerank_sparse_read(
+                key.clone(),
+                64 * 1024,
+                decoded_resident_bytes,
+                4,
+                32 * 1024,
+            );
+        }
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key.clone(),
+            64 * 1024,
+            decoded_resident_bytes,
+            4,
+            32 * 1024,
+            false,
+        ));
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key,
+            64 * 1024,
+            decoded_resident_bytes,
+            4,
+            32 * 1024,
+            true,
+        ));
+    }
+
+    #[test]
+    fn compact_rerank_class_resident_bytes_never_underflows_on_concurrent_insert_and_evict() {
+        let cache = Arc::new(SnapshotCache::new_with_replay_cache(
+            256 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        ));
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let key = CheckpointPageKey {
+            checkpoint: Arc::new(CheckpointKey::new(
+                IndexId {
+                    tenant: "tenant-race".into(),
+                    index: "idx".into(),
+                },
+                schema,
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: "checkpoints/tenant-race/manifest".into(),
+                        sha256: format!("{:064x}", 2),
+                        bytes: 128,
+                    },
+                },
+            )),
+            object: ObjectRef {
+                key: "checkpoints/tenant-race/rerank-0".into(),
+                sha256: format!("{:064x}", 2),
+                bytes: 4096,
+            },
+        };
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        cache
+            .compact_rerank_pages
+            .set_after_insert_unlock_hook(move || {
+                paused_tx.send(()).expect("notify pause");
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("release timeout");
+            });
+
+        let cache_t1 = Arc::clone(&cache);
+        let key_t1 = key.clone();
+        let t1 = std::thread::spawn(move || {
+            cache_t1.compact_rerank_pages.remember(
+                key_t1,
+                CachedRerankPage::from_records(Records::new()),
+                4096,
+            );
+        });
+
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("insert did not pause after stripe unlock");
+        assert_eq!(cache.evict_tenant("tenant-race"), 1);
+        cache.byte_pool.policy().force_recompute_epoch();
+        assert_eq!(
+            cache
+                .byte_pool
+                .policy()
+                .class_resident_bytes(CacheClass::CompactRerank),
+            0,
+            "class_resident_bytes must never wrap near usize::MAX when eviction races after stripe unlock"
+        );
+
+        release_tx.send(()).expect("release thread 1");
+        t1.join().expect("thread 1 join");
+        assert_eq!(
+            cache
+                .byte_pool
+                .policy()
+                .class_resident_bytes(CacheClass::CompactRerank),
+            0
+        );
+    }
+}

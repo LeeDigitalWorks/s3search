@@ -12,7 +12,10 @@ use super::{
 use crate::{
     Error, Result,
     catalog::IndexRecord,
-    engine::{Engine, Principal, ReadConsistency, VectorReadStage},
+    engine::{
+        Engine, EngineVectorOutcome, Principal, ReadConsistency, VectorReadStage,
+        vector_read_deadline,
+    },
     model::{IndexId, MAX_MUTATIONS, Mutation, Snapshot, VersionedDocument},
     query::{Filter, SearchHit},
 };
@@ -417,12 +420,16 @@ impl FilteredExpansionPlanner {
         })
     }
 
-    fn next_batch(&mut self, merged_hits: &[SearchHit], top_k: usize) -> Option<Vec<usize>> {
-        let curr_kth_dist = merged_hits.last().map(|h| h.distance);
+    fn next_batch(
+        &mut self,
+        merged_payloads: &[ShardHitPayload],
+        top_k: usize,
+    ) -> Option<Vec<usize>> {
+        let curr_kth_dist = merged_payloads.last().map(|p| p.search_hit().distance);
         let next_shard_dist = self.remaining.get(self.offset).map(|&(_, d)| d);
         let has_remaining = self.offset < self.remaining.len();
         if !should_expand_filtered_wave(
-            merged_hits.len(),
+            merged_payloads.len(),
             top_k,
             has_remaining,
             self.round_probed,
@@ -755,12 +762,11 @@ impl GlobalRerankPlan {
             unfiltered_gather
         };
         let chunk_width = global_rerank_wave_width(engine, filtered);
-        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > chunk_width)
-            .then(|| {
-                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                    global_rerank_budget,
-                ))
-            });
+        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > 1).then(|| {
+            Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
+                global_rerank_budget,
+            ))
+        });
         Self {
             global_rerank_budget,
             per_shard_gather,
@@ -790,12 +796,308 @@ impl GlobalRerankPlan {
     }
 }
 
+const STAGE_B_CONCURRENT_SHARDS: usize = 16;
+
+struct ShardDeferredContext {
+    shard_id: IndexId,
+    snapshot: Snapshot,
+    view: Option<s3v_query::snapshot::ProtectedView>,
+}
+
+enum ShardHitPayload {
+    HitsOnly(SearchHit),
+    Materialized {
+        hit: SearchHit,
+        #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+        shard_id: IndexId,
+        doc: Option<Arc<VersionedDocument>>,
+    },
+    Deferred {
+        rhit: s3v_query::snapshot::RerankedHit,
+        shard_slot: usize,
+    },
+}
+
+#[cfg(feature = "lexical-search")]
+fn payload_source<'a>(
+    payload: &'a ShardHitPayload,
+    deferred_contexts: &'a [Option<ShardDeferredContext>],
+) -> Option<(&'a IndexId, u64)> {
+    match payload {
+        ShardHitPayload::Deferred { rhit, shard_slot } => deferred_contexts
+            .get(*shard_slot)
+            .and_then(Option::as_ref)
+            .map(|ctx| (&ctx.shard_id, rhit.sequence())),
+        ShardHitPayload::Materialized { shard_id, doc, .. } => {
+            doc.as_deref().map(|d| (shard_id, d.sequence))
+        }
+        ShardHitPayload::HitsOnly(_) => None,
+    }
+}
+
+impl ShardHitPayload {
+    fn search_hit(&self) -> &SearchHit {
+        match self {
+            Self::HitsOnly(hit) | Self::Materialized { hit, .. } => hit,
+            Self::Deferred { rhit, .. } => rhit.hit(),
+        }
+    }
+
+    fn into_search_hit(self) -> SearchHit {
+        match self {
+            Self::HitsOnly(hit) | Self::Materialized { hit, .. } => hit,
+            Self::Deferred { rhit, .. } => rhit.into_hit(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct VectorProbeOutcome {
-    hits: Vec<SearchHit>,
-    shard_maps: Vec<Arc<BTreeMap<String, VersionedDocument>>>,
+    payloads: Vec<ShardHitPayload>,
     scanned: u64,
     effective_raw_hits: usize,
+}
+
+fn outcome_hit_len(outcome: &EngineVectorOutcome) -> usize {
+    match outcome {
+        EngineVectorOutcome::HitsOnly(result) => result.hits.len(),
+        EngineVectorOutcome::Materialized { result, .. } => result.hits.len(),
+        EngineVectorOutcome::Deferred { hits, .. } => hits.len(),
+    }
+}
+
+fn push_engine_outcome_payloads(
+    shard_id: &IndexId,
+    outcome: EngineVectorOutcome,
+    payloads: &mut Vec<ShardHitPayload>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+) -> u64 {
+    match outcome {
+        EngineVectorOutcome::HitsOnly(result) => {
+            let count = result.hits.len() as u64;
+            payloads.extend(result.hits.into_iter().map(ShardHitPayload::HitsOnly));
+            count
+        }
+        EngineVectorOutcome::Materialized { result, records } => {
+            let count = records.len().max(result.hits.len()) as u64;
+            for hit in result.hits {
+                let doc = records.get(&hit.key).cloned().map(Arc::new);
+                payloads.push(ShardHitPayload::Materialized {
+                    hit,
+                    shard_id: shard_id.clone(),
+                    doc,
+                });
+            }
+            count
+        }
+        EngineVectorOutcome::Deferred {
+            hits,
+            view,
+            snapshot,
+            shard_id,
+            ..
+        } => {
+            let count = hits.len() as u64;
+            if hits.is_empty() {
+                return 0;
+            }
+            let shard_slot = deferred_contexts.len();
+            deferred_contexts.push(Some(ShardDeferredContext {
+                shard_id,
+                snapshot,
+                view,
+            }));
+            payloads.extend(
+                hits.into_iter()
+                    .map(|rhit| ShardHitPayload::Deferred { rhit, shard_slot }),
+            );
+            count
+        }
+    }
+}
+
+fn merge_sharded_hit_payloads(
+    payloads: Vec<ShardHitPayload>,
+    top_k: usize,
+) -> Vec<ShardHitPayload> {
+    if top_k == 0 || payloads.is_empty() {
+        return Vec::new();
+    }
+    let mut tagged: Vec<(ShardHitPayload, usize)> = payloads
+        .into_iter()
+        .enumerate()
+        .map(|(idx, payload)| (payload, idx))
+        .collect();
+    tagged.sort_unstable_by(|a, b| {
+        let ha = a.0.search_hit();
+        let hb = b.0.search_hit();
+        ha.key
+            .cmp(&hb.key)
+            .then_with(|| ha.distance.total_cmp(&hb.distance))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    tagged.dedup_by(|a, b| a.0.search_hit().key == b.0.search_hit().key);
+    if tagged.len() > top_k {
+        tagged.select_nth_unstable_by(top_k - 1, |a, b| {
+            s3v_query::compare_search_hits(a.0.search_hit(), b.0.search_hit())
+        });
+        tagged.truncate(top_k);
+    }
+    tagged.sort_unstable_by(|a, b| {
+        s3v_query::compare_search_hits(a.0.search_hit(), b.0.search_hit())
+    });
+    tagged.into_iter().map(|(payload, _)| payload).collect()
+}
+
+fn prune_unreferenced_deferred_contexts_from(
+    deferred_contexts: &mut [Option<ShardDeferredContext>],
+    payloads: &[ShardHitPayload],
+    start_slot: usize,
+) {
+    if start_slot >= deferred_contexts.len() {
+        return;
+    }
+    let mut keep = vec![false; deferred_contexts.len() - start_slot];
+    for payload in payloads {
+        if let ShardHitPayload::Deferred { shard_slot, .. } = payload
+            && let Some(rel_slot) = shard_slot.checked_sub(start_slot)
+            && let Some(flag) = keep.get_mut(rel_slot)
+        {
+            *flag = true;
+        }
+    }
+    for (slot, retain) in deferred_contexts[start_slot..].iter_mut().zip(keep) {
+        if !retain {
+            *slot = None;
+        }
+    }
+}
+
+fn prune_unreferenced_deferred_contexts(
+    deferred_contexts: &mut [Option<ShardDeferredContext>],
+    payloads: &[ShardHitPayload],
+) {
+    prune_unreferenced_deferred_contexts_from(deferred_contexts, payloads, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_and_prune_wave(
+    wave_outcomes: impl IntoIterator<
+        Item = (IndexId, EngineVectorOutcome, Option<VectorReadStage>, usize),
+    >,
+    merged_payloads: &mut Vec<ShardHitPayload>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    scanned: &mut u64,
+    effective_raw_hits: &mut usize,
+    mut stage: Option<&mut VectorReadStage>,
+    top_k: usize,
+    base_deferred_len: usize,
+) {
+    for (shard_id, outcome, local_stage, effective_hits) in wave_outcomes {
+        if let (Some(dst), Some(src)) = (stage.as_deref_mut(), local_stage) {
+            *dst = src;
+        }
+        *scanned = scanned.saturating_add(push_engine_outcome_payloads(
+            &shard_id,
+            outcome,
+            merged_payloads,
+            deferred_contexts,
+        ));
+        *effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
+    }
+    let current = std::mem::take(merged_payloads);
+    *merged_payloads = merge_sharded_hit_payloads(current, top_k);
+    prune_unreferenced_deferred_contexts_from(
+        deferred_contexts,
+        merged_payloads,
+        base_deferred_len,
+    );
+}
+
+async fn materialize_merged_winners(
+    engine: &Engine,
+    payloads: Vec<ShardHitPayload>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    need_docs: bool,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<SearchHit>, BTreeMap<String, VersionedDocument>)> {
+    if payloads.is_empty() {
+        deferred_contexts.clear();
+        return Ok((Vec::new(), BTreeMap::new()));
+    }
+    if !need_docs || s3v_query::snapshot::skip_matched_records() {
+        deferred_contexts.clear();
+        let hits = payloads
+            .into_iter()
+            .map(ShardHitPayload::into_search_hit)
+            .collect();
+        return Ok((hits, BTreeMap::new()));
+    }
+
+    let mut hits = Vec::with_capacity(payloads.len());
+    let mut records = BTreeMap::new();
+    let mut by_shard: BTreeMap<usize, Vec<s3v_query::snapshot::RerankedHit>> = BTreeMap::new();
+
+    for payload in payloads {
+        match payload {
+            ShardHitPayload::HitsOnly(hit) => hits.push(hit),
+            ShardHitPayload::Materialized { hit, doc, .. } => {
+                if let Some(doc) = doc {
+                    records.insert(hit.key.clone(), (*doc).clone());
+                }
+                hits.push(hit);
+            }
+            ShardHitPayload::Deferred { rhit, shard_slot } => {
+                hits.push(rhit.hit().clone());
+                by_shard.entry(shard_slot).or_default().push(rhit);
+            }
+        }
+    }
+
+    if by_shard.is_empty() {
+        deferred_contexts.clear();
+        return Ok((hits, records));
+    }
+
+    let mut tasks = Vec::with_capacity(by_shard.len());
+    for (slot, winners) in by_shard {
+        let ctx = deferred_contexts
+            .get_mut(slot)
+            .and_then(Option::take)
+            .ok_or_else(|| Error::Corrupt("deferred shard context missing".into()))?;
+        tasks.push((ctx, winners));
+    }
+    // Release any ProtectedViews for shards without surviving winners before Stage B reads.
+    deferred_contexts.clear();
+
+    let mut stream = futures::stream::iter(tasks.into_iter().map(|(ctx, winners)| async move {
+        let materialized = engine
+            .materialize_deferred_shard_winners(
+                &ctx.shard_id,
+                &ctx.snapshot,
+                ctx.view.as_deref(),
+                &winners,
+                deadline,
+            )
+            .await?;
+        drop(winners);
+        drop(ctx);
+        Ok::<_, Error>(materialized)
+    }))
+    .buffer_unordered(STAGE_B_CONCURRENT_SHARDS);
+
+    while let Some(shard_docs) = stream.try_next().await? {
+        match Arc::try_unwrap(shard_docs) {
+            Ok(owned) => records.extend(owned),
+            Err(shared) => {
+                for (key, doc) in shared.iter() {
+                    records.insert(key.clone(), doc.clone());
+                }
+            }
+        }
+    }
+
+    Ok((hits, records))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -807,20 +1109,28 @@ async fn probe_vector_shards(
     vector: &[f32],
     top_k: usize,
     filter: Option<&Filter>,
+    deadline: tokio::time::Instant,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     stage: &mut VectorReadStage,
 ) -> Result<VectorProbeOutcome> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
     let op_fanout = shard_engine_op_fanout(engine);
     let fanout = op_fanout.min(shard_cpu_fanout(engine));
-    let results = if should_use_global_rerank(targets.len()) {
+    let base_deferred_len = deferred_contexts.len();
+    let mut payloads = Vec::new();
+    let mut scanned = 0u64;
+    let mut effective_raw_hits = 0usize;
+    if should_use_global_rerank(targets.len()) {
         let target_len = targets.len();
         let filtered = filter.is_some();
         let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
         let per_shard_gather = plan.per_shard_gather;
+        let mut admission =
+            super::wave_policy::WaveAdmission::new(plan.chunk_width, filtered, true);
         let mut iter = targets.into_iter();
-        let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
-            let chunk: Vec<IndexId> = iter.by_ref().take(plan.chunk_width).collect();
+            let width = admission.admitted_width(iter.len(), engine.wave_pressure());
+            let chunk: Vec<IndexId> = iter.by_ref().take(width).collect();
             let coordinator = plan.coordinator(chunk.len(), filtered);
             let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
                 |(slot, shard_id)| {
@@ -828,16 +1138,17 @@ async fn probe_vector_shards(
                     async move {
                         let mut local_stage = VectorReadStage::default();
                         let query_fut = engine
-                            .query_vector_documents(
+                            .query_vector_documents_deferred(
                                 principal,
                                 &shard_id,
                                 vector,
                                 top_k,
                                 filter,
+                                Some(deadline),
                                 &mut local_stage,
                             )
                             .boxed();
-                        let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
+                        let outcome = s3v_query::snapshot::with_compact_rerank_override(
                             per_shard_gather,
                             s3v_query::snapshot::with_global_rerank_shard(
                                 Arc::clone(&coordinator),
@@ -846,69 +1157,71 @@ async fn probe_vector_shards(
                             ),
                         )
                         .await?;
-                        let effective_hits = result
-                            .hits
-                            .len()
+                        let effective_hits = outcome_hit_len(&outcome)
                             .max(coordinator.slot_proven_count(slot).min(top_k));
-                        Ok::<_, Error>((result.hits, records, local_stage, effective_hits))
+                        Ok::<_, Error>((shard_id, outcome, Some(local_stage), effective_hits))
                     }
                     .boxed()
                 },
             ))
             .boxed()
             .await?;
-            combined.extend(chunk_res);
+            fold_and_prune_wave(
+                chunk_res,
+                &mut payloads,
+                deferred_contexts,
+                &mut scanned,
+                &mut effective_raw_hits,
+                Some(stage),
+                top_k,
+                base_deferred_len,
+            );
         }
-        combined
     } else {
         let per_shard_rerank =
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k);
-        futures::stream::iter(targets.into_iter().map(|shard_id| {
+        let results = futures::stream::iter(targets.into_iter().map(|shard_id| {
             async move {
                 let mut local_stage = VectorReadStage::default();
                 let query_fut = engine
-                    .query_vector_documents(
+                    .query_vector_documents_deferred(
                         principal,
                         &shard_id,
                         vector,
                         top_k,
                         filter,
+                        Some(deadline),
                         &mut local_stage,
                     )
                     .boxed();
-                let (result, records) = match per_shard_rerank {
+                let outcome = match per_shard_rerank {
                     Some(rerank) => {
                         s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
                     }
                     None => query_fut.await?,
                 };
-                let effective_hits = result.hits.len();
-                Ok::<_, Error>((result.hits, records, local_stage, effective_hits))
+                let effective_hits = outcome_hit_len(&outcome);
+                Ok::<_, Error>((shard_id, outcome, Some(local_stage), effective_hits))
             }
             .boxed()
         }))
         .buffer_unordered(fanout)
         .try_collect::<Vec<_>>()
         .boxed()
-        .await?
-    };
-
-    let mut all_hits = Vec::new();
-    let mut shard_maps = Vec::with_capacity(indices.len());
-    let mut scanned = 0u64;
-    let mut effective_raw_hits = 0usize;
-    for (hits, records, local_stage, effective_hits) in results {
-        *stage = local_stage;
-        scanned = scanned.saturating_add(records.len().max(hits.len()) as u64);
-        effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
-        all_hits.extend(hits);
-        if !records.is_empty() {
-            shard_maps.push(records);
-        }
+        .await?;
+        fold_and_prune_wave(
+            results,
+            &mut payloads,
+            deferred_contexts,
+            &mut scanned,
+            &mut effective_raw_hits,
+            Some(stage),
+            top_k,
+            base_deferred_len,
+        );
     }
     Ok(VectorProbeOutcome {
-        hits: all_hits,
-        shard_maps,
+        payloads,
         scanned,
         effective_raw_hits,
     })
@@ -947,101 +1260,112 @@ pub(super) async fn query_vectors_sharded(
         return Ok((Vec::new(), BTreeMap::new(), 0));
     }
 
+    let skip_matched = s3v_query::snapshot::skip_matched_records();
+    let deadline = vector_read_deadline();
     let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
         record.schema.metric,
         record.schema.dimension,
         vector,
     ));
-    let (merged_hits, shard_maps, scanned) = s3v_query::snapshot::with_prepared_vector_query(
-        Arc::clone(&prepared),
-        async {
-            let prepared_vector = prepared.vector();
-            let initial = probe_vector_shards(
-                engine,
-                principal,
-                shards,
-                &initial_indices,
-                prepared_vector,
-                top_k,
-                filter,
-                stage,
-            )
-            .boxed()
-            .await?;
-            let mut shard_maps = initial.shard_maps;
-            let mut scanned = initial.scanned;
-            let initial_raw_hits = initial.effective_raw_hits;
-            let mut merged_hits = merge_vector_hits(initial.hits, top_k);
-
-            if filter.is_some()
-                && let Some(routed) = routed_indices.as_deref()
-            {
-                let mut ignored_age = 0u64;
-                let mut planner = FilteredExpansionPlanner::new(
-                    api,
-                    record,
-                    routed_tree.as_deref(),
+    let (merged_payloads, mut deferred_contexts, scanned) =
+        s3v_query::snapshot::with_prepared_vector_query(
+            Arc::clone(&prepared),
+            async {
+                let prepared_vector = prepared.vector();
+                let mut deferred_contexts = Vec::new();
+                let initial = probe_vector_shards(
+                    engine,
+                    principal,
+                    shards,
+                    &initial_indices,
                     prepared_vector,
-                    routed,
+                    top_k,
                     filter,
-                    None,
-                    ReadConsistency::Strong,
-                    &mut ignored_age,
-                    initial_indices.len(),
-                    initial_raw_hits,
+                    deadline,
+                    &mut deferred_contexts,
+                    stage,
                 )
+                .boxed()
                 .await?;
-                while let Some(batch_indices) = planner.next_batch(&merged_hits, top_k) {
-                    let batch_len = batch_indices.len();
-                    let extra = probe_vector_shards(
-                        engine,
-                        principal,
-                        shards,
-                        &batch_indices,
+                let mut scanned = initial.scanned;
+                let initial_raw_hits = initial.effective_raw_hits;
+                let mut merged_payloads = merge_sharded_hit_payloads(initial.payloads, top_k);
+                prune_unreferenced_deferred_contexts(&mut deferred_contexts, &merged_payloads);
+
+                if filter.is_some()
+                    && let Some(routed) = routed_indices.as_deref()
+                {
+                    let mut ignored_age = 0u64;
+                    let mut planner = FilteredExpansionPlanner::new(
+                        api,
+                        record,
+                        routed_tree.as_deref(),
                         prepared_vector,
-                        top_k,
+                        routed,
                         filter,
-                        stage,
+                        None,
+                        ReadConsistency::Strong,
+                        &mut ignored_age,
+                        initial_indices.len(),
+                        initial_raw_hits,
                     )
-                    .boxed()
                     .await?;
-                    let batch_raw_hits = extra.effective_raw_hits;
-                    scanned = scanned.saturating_add(extra.scanned);
-                    shard_maps.extend(extra.shard_maps);
-                    merged_hits.extend(extra.hits);
-                    merged_hits = merge_vector_hits(merged_hits, top_k);
-                    planner.record_round(batch_len, batch_raw_hits);
+                    while let Some(batch_indices) = planner.next_batch(&merged_payloads, top_k) {
+                        let batch_len = batch_indices.len();
+                        let extra = probe_vector_shards(
+                            engine,
+                            principal,
+                            shards,
+                            &batch_indices,
+                            prepared_vector,
+                            top_k,
+                            filter,
+                            deadline,
+                            &mut deferred_contexts,
+                            stage,
+                        )
+                        .boxed()
+                        .await?;
+                        let batch_raw_hits = extra.effective_raw_hits;
+                        scanned = scanned.saturating_add(extra.scanned);
+                        merged_payloads.extend(extra.payloads);
+                        merged_payloads = merge_sharded_hit_payloads(merged_payloads, top_k);
+                        prune_unreferenced_deferred_contexts(
+                            &mut deferred_contexts,
+                            &merged_payloads,
+                        );
+                        planner.record_round(batch_len, batch_raw_hits);
+                    }
                 }
+                Ok::<_, Error>((merged_payloads, deferred_contexts, scanned))
             }
-            Ok::<_, Error>((merged_hits, shard_maps, scanned))
-        }
-        .boxed(),
+            .boxed(),
+        )
+        .await?;
+
+    if !skip_matched {
+        *stage = VectorReadStage::Materialize;
+    }
+    let (merged_hits, winning_records) = materialize_merged_winners(
+        engine,
+        merged_payloads,
+        &mut deferred_contexts,
+        !skip_matched,
+        deadline,
     )
     .await?;
-
-    let mut winning_records = BTreeMap::new();
-    for hit in &merged_hits {
-        if let Some(doc) = lookup_shard_doc(&shard_maps, &hit.key) {
-            winning_records.insert(hit.key.clone(), doc.clone());
-        }
-    }
     Ok((merged_hits, winning_records, scanned))
 }
 
+#[cfg(test)]
 fn merge_vector_hits(hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
-    if top_k == 0 || hits.is_empty() {
-        return Vec::new();
-    }
-    let tagged = hits
-        .into_iter()
-        .enumerate()
-        .map(|(idx, hit)| (hit, idx))
-        .collect();
-    s3v_query::dedup_and_select_top_hits(
-        tagged,
+    merge_sharded_hit_payloads(
+        hits.into_iter().map(ShardHitPayload::HitsOnly).collect(),
         top_k,
-        s3v_query::SearchHitDedupOrder::ByDistanceThenRank,
     )
+    .into_iter()
+    .map(ShardHitPayload::into_search_hit)
+    .collect()
 }
 
 /// Stateless merged lexicographical pagination across all `K` shards using `after_key`,
@@ -1205,6 +1529,8 @@ async fn probe_vector_snapshots(
     vector: &[f32],
     top_k: usize,
     filter: Option<&Filter>,
+    deadline: tokio::time::Instant,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
 ) -> Result<VectorProbeOutcome> {
     let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
@@ -1231,14 +1557,20 @@ async fn probe_vector_snapshots(
         return Ok(VectorProbeOutcome::default());
     }
     let fanout = shard_cpu_fanout(engine);
-    let results = if should_use_global_rerank(target_len) {
+    let base_deferred_len = deferred_contexts.len();
+    let mut payloads = Vec::new();
+    let mut scanned_vectors = 0u64;
+    let mut effective_raw_hits = 0usize;
+    if should_use_global_rerank(target_len) {
         let filtered = filter.is_some();
         let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
         let per_shard_gather = plan.per_shard_gather;
+        let mut admission =
+            super::wave_policy::WaveAdmission::new(plan.chunk_width, filtered, false);
         let mut iter = targets.into_iter();
-        let mut combined = Vec::with_capacity(target_len);
         while iter.len() > 0 {
-            let chunk: Vec<(IndexId, Snapshot)> = iter.by_ref().take(plan.chunk_width).collect();
+            let width = admission.admitted_width(iter.len(), engine.wave_pressure());
+            let chunk: Vec<(IndexId, Snapshot)> = iter.by_ref().take(width).collect();
             let coordinator = plan.coordinator(chunk.len(), filtered);
             let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
                 |(slot, (shard_id, cut))| {
@@ -1246,11 +1578,17 @@ async fn probe_vector_snapshots(
                     async move {
                         let mut stage = VectorReadStage::default();
                         let query_fut = engine
-                            .query_vector_documents_on_snapshot(
-                                &shard_id, cut, vector, top_k, filter, &mut stage,
+                            .query_vector_documents_deferred_on_snapshot(
+                                &shard_id,
+                                cut,
+                                vector,
+                                top_k,
+                                filter,
+                                Some(deadline),
+                                &mut stage,
                             )
                             .boxed();
-                        let (result, records) = s3v_query::snapshot::with_compact_rerank_override(
+                        let outcome = s3v_query::snapshot::with_compact_rerank_override(
                             per_shard_gather,
                             s3v_query::snapshot::with_global_rerank_shard(
                                 Arc::clone(&coordinator),
@@ -1259,64 +1597,71 @@ async fn probe_vector_snapshots(
                             ),
                         )
                         .await?;
-                        let effective_hits = result
-                            .hits
-                            .len()
+                        let effective_hits = outcome_hit_len(&outcome)
                             .max(coordinator.slot_proven_count(slot).min(top_k));
-                        Ok::<_, Error>((result.hits, records, effective_hits))
+                        Ok::<_, Error>((shard_id, outcome, None, effective_hits))
                     }
                     .boxed()
                 },
             ))
             .boxed()
             .await?;
-            combined.extend(chunk_res);
+            fold_and_prune_wave(
+                chunk_res,
+                &mut payloads,
+                deferred_contexts,
+                &mut scanned_vectors,
+                &mut effective_raw_hits,
+                None,
+                top_k,
+                base_deferred_len,
+            );
         }
-        combined
     } else {
         let per_shard_rerank =
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k);
-        futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
+        let results = futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
             async move {
                 let mut stage = VectorReadStage::default();
                 let query_fut = engine
-                    .query_vector_documents_on_snapshot(
-                        &shard_id, cut, vector, top_k, filter, &mut stage,
+                    .query_vector_documents_deferred_on_snapshot(
+                        &shard_id,
+                        cut,
+                        vector,
+                        top_k,
+                        filter,
+                        Some(deadline),
+                        &mut stage,
                     )
                     .boxed();
-                let (result, records) = match per_shard_rerank {
+                let outcome = match per_shard_rerank {
                     Some(rerank) => {
                         s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
                     }
                     None => query_fut.await?,
                 };
-                let effective_hits = result.hits.len();
-                Ok::<_, Error>((result.hits, records, effective_hits))
+                let effective_hits = outcome_hit_len(&outcome);
+                Ok::<_, Error>((shard_id, outcome, None, effective_hits))
             }
             .boxed()
         }))
         .buffer_unordered(fanout)
         .try_collect::<Vec<_>>()
         .boxed()
-        .await?
-    };
-
-    let mut all_hits = Vec::new();
-    let mut shard_maps = Vec::with_capacity(target_len);
-    let mut scanned_vectors = 0u64;
-    let mut effective_raw_hits = 0usize;
-    for (shard_hits, records, effective_hits) in results {
-        scanned_vectors =
-            scanned_vectors.saturating_add(records.len().max(shard_hits.len()) as u64);
-        effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
-        all_hits.extend(shard_hits);
-        if !records.is_empty() {
-            shard_maps.push(records);
-        }
+        .await?;
+        fold_and_prune_wave(
+            results,
+            &mut payloads,
+            deferred_contexts,
+            &mut scanned_vectors,
+            &mut effective_raw_hits,
+            None,
+            top_k,
+            base_deferred_len,
+        );
     }
     Ok(VectorProbeOutcome {
-        hits: all_hits,
-        shard_maps,
+        payloads,
         scanned: scanned_vectors,
         effective_raw_hits,
     })
@@ -1440,12 +1785,13 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
         .into_iter()
         .map(|(idx, cut)| (shards[idx].clone(), cut))
         .collect();
+    let deadline = vector_read_deadline();
     let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
         record.schema.metric,
         record.schema.dimension,
         vector,
     ));
-    let (merged_hits, shard_maps, scanned_vectors, snapshot_age_ms) =
+    let (merged_payloads, mut deferred_contexts, scanned_vectors, snapshot_age_ms) =
         s3v_query::snapshot::with_skip_matched_records(
             !need_docs,
             s3v_query::snapshot::with_prepared_vector_query(
@@ -1453,6 +1799,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                 async {
                     let prepared_vector = prepared.vector();
                     let initial_probed = targets.len();
+                    let mut deferred_contexts = Vec::new();
                     let initial = {
                         let _engine_permit = engine.admit_operation()?;
                         probe_vector_snapshots(
@@ -1461,14 +1808,17 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                             prepared_vector,
                             request.top_k,
                             request.filter.as_ref(),
+                            deadline,
+                            &mut deferred_contexts,
                         )
                         .boxed()
                         .await?
                     };
-                    let mut shard_maps = initial.shard_maps;
                     let mut scanned_vectors = initial.scanned;
                     let initial_raw_hits = initial.effective_raw_hits;
-                    let mut merged_hits = merge_vector_hits(initial.hits, request.top_k);
+                    let mut merged_payloads =
+                        merge_sharded_hit_payloads(initial.payloads, request.top_k);
+                    prune_unreferenced_deferred_contexts(&mut deferred_contexts, &merged_payloads);
 
                     if request.filter.is_some()
                         && let Some(routed) = routed_indices.as_deref()
@@ -1488,7 +1838,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                         )
                         .await?;
                         while let Some(batch_indices) =
-                            planner.next_batch(&merged_hits, request.top_k)
+                            planner.next_batch(&merged_payloads, request.top_k)
                         {
                             let (extra_snapshots, extra_age) = select_sharded_query_snapshots_for(
                                 engine,
@@ -1513,24 +1863,49 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                     prepared_vector,
                                     request.top_k,
                                     request.filter.as_ref(),
+                                    deadline,
+                                    &mut deferred_contexts,
                                 )
                                 .boxed()
                                 .await?
                             };
                             let batch_raw_hits = extra.effective_raw_hits;
                             scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
-                            shard_maps.extend(extra.shard_maps);
-                            merged_hits.extend(extra.hits);
-                            merged_hits = merge_vector_hits(merged_hits, request.top_k);
+                            merged_payloads.extend(extra.payloads);
+                            merged_payloads =
+                                merge_sharded_hit_payloads(merged_payloads, request.top_k);
+                            prune_unreferenced_deferred_contexts(
+                                &mut deferred_contexts,
+                                &merged_payloads,
+                            );
                             planner.record_round(batch_probed, batch_raw_hits);
                         }
                     }
-                    Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors, snapshot_age_ms))
+                    Ok::<_, Error>((
+                        merged_payloads,
+                        deferred_contexts,
+                        scanned_vectors,
+                        snapshot_age_ms,
+                    ))
                 }
                 .boxed(),
             ),
         )
         .await?;
+
+    let (merged_hits, winning_records) = materialize_merged_winners(
+        engine,
+        merged_payloads,
+        &mut deferred_contexts,
+        need_docs,
+        deadline,
+    )
+    .await?;
+    let shard_maps = if winning_records.is_empty() {
+        Vec::new()
+    } else {
+        vec![Arc::new(winning_records)]
+    };
 
     let (hits, stats) = build_native_vector_outcome(
         merged_hits,
@@ -1642,6 +2017,7 @@ pub(super) async fn execute_native_query_sharded(
                     stats,
                 ));
             }
+            let deadline = vector_read_deadline();
             let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
                 record.schema.metric,
                 record.schema.dimension,
@@ -1660,7 +2036,7 @@ pub(super) async fn execute_native_query_sharded(
                 .into_iter()
                 .map(|idx| (shards[idx].clone(), snapshots[idx].clone()))
                 .collect();
-            let (merged_hits, shard_maps, scanned_vectors) =
+            let (merged_payloads, mut deferred_contexts, scanned_vectors) =
                 s3v_query::snapshot::with_skip_matched_records(
                     !need_docs,
                     s3v_query::snapshot::with_prepared_vector_query(
@@ -1668,19 +2044,26 @@ pub(super) async fn execute_native_query_sharded(
                         async {
                             let prepared_vector = prepared.vector();
                             let initial_probed = targets.len();
+                            let mut deferred_contexts = Vec::new();
                             let initial = probe_vector_snapshots(
                                 engine,
                                 targets,
                                 prepared_vector,
                                 request.top_k,
                                 request.filter.as_ref(),
+                                deadline,
+                                &mut deferred_contexts,
                             )
                             .boxed()
                             .await?;
-                            let mut shard_maps = initial.shard_maps;
                             let mut scanned_vectors = initial.scanned;
                             let initial_raw_hits = initial.effective_raw_hits;
-                            let mut merged_hits = merge_vector_hits(initial.hits, request.top_k);
+                            let mut merged_payloads =
+                                merge_sharded_hit_payloads(initial.payloads, request.top_k);
+                            prune_unreferenced_deferred_contexts(
+                                &mut deferred_contexts,
+                                &merged_payloads,
+                            );
 
                             if request.filter.is_some()
                                 && let Some(routed) = routed_indices.as_deref()
@@ -1701,7 +2084,7 @@ pub(super) async fn execute_native_query_sharded(
                                 )
                                 .await?;
                                 while let Some(batch_indices) =
-                                    planner.next_batch(&merged_hits, request.top_k)
+                                    planner.next_batch(&merged_payloads, request.top_k)
                                 {
                                     let batch_probed = batch_indices.len();
                                     let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
@@ -1714,23 +2097,43 @@ pub(super) async fn execute_native_query_sharded(
                                         prepared_vector,
                                         request.top_k,
                                         request.filter.as_ref(),
+                                        deadline,
+                                        &mut deferred_contexts,
                                     )
                                     .boxed()
                                     .await?;
                                     let batch_raw_hits = extra.effective_raw_hits;
                                     scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
-                                    shard_maps.extend(extra.shard_maps);
-                                    merged_hits.extend(extra.hits);
-                                    merged_hits = merge_vector_hits(merged_hits, request.top_k);
+                                    merged_payloads.extend(extra.payloads);
+                                    merged_payloads =
+                                        merge_sharded_hit_payloads(merged_payloads, request.top_k);
+                                    prune_unreferenced_deferred_contexts(
+                                        &mut deferred_contexts,
+                                        &merged_payloads,
+                                    );
                                     planner.record_round(batch_probed, batch_raw_hits);
                                 }
                             }
-                            Ok::<_, Error>((merged_hits, shard_maps, scanned_vectors))
+                            Ok::<_, Error>((merged_payloads, deferred_contexts, scanned_vectors))
                         }
                         .boxed(),
                     ),
                 )
                 .await?;
+
+            let (merged_hits, winning_records) = materialize_merged_winners(
+                engine,
+                merged_payloads,
+                &mut deferred_contexts,
+                need_docs,
+                deadline,
+            )
+            .await?;
+            let shard_maps = if winning_records.is_empty() {
+                Vec::new()
+            } else {
+                vec![Arc::new(winning_records)]
+            };
 
             let (hits, stats) = build_native_vector_outcome(
                 merged_hits,
@@ -1892,150 +2295,248 @@ pub(super) async fn execute_native_query_sharded(
                     vector_eligibility.as_ref(),
                 )
                 .await?;
-                let (merged_lexical, merged_vector, shard_maps) =
-                    s3v_query::snapshot::with_skip_matched_records(
-                        !need_docs,
-                        s3v_query::snapshot::with_prepared_vector_query(
-                            Arc::clone(&prepared),
-                            async {
-                                let prepared_vector = prepared.vector();
-                                let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
-                                    let shard_id = shards[idx].clone();
-                                    let cut_lex = snapshots[idx].clone();
-                                    let cut_vec = cut_lex.clone();
-                                    let shard_id_vec = shard_id.clone();
-                                    let filter = request.filter.as_ref();
-                                    let run_vec =
-                                        vector_eligibility.as_ref().is_none_or(|e| e.allows(idx))
-                                            && routed_indices.as_deref().is_none_or(|indices| {
-                                                indices.binary_search(&idx).is_ok()
-                                            });
-                                    async move {
-                                        let lex_fut = engine.lexical_snapshot_observed(
-                                            &shard_id,
-                                            cut_lex,
-                                            text_query,
-                                            request.top_k,
-                                            filter,
-                                            text_fields_ref,
-                                            need_docs,
-                                        );
-                                        let vec_fut = async move {
-                                            if !run_vec {
-                                                return Ok((Vec::new(), None));
-                                            }
-                                            let mut stage = VectorReadStage::default();
-                                            let (res, docs) = engine
-                                                .query_vector_documents_on_snapshot(
-                                                    &shard_id_vec,
-                                                    cut_vec,
-                                                    prepared_vector,
-                                                    request.top_k,
-                                                    filter,
-                                                    &mut stage,
-                                                )
-                                                .await?;
-                                            Ok::<_, Error>((res.hits, Some(docs)))
-                                        };
-                                        let ((lex_res, lex_docs), (vec_hits, vec_docs)) =
-                                            tokio::try_join!(lex_fut, vec_fut)?;
-                                        Ok::<_, Error>((
-                                            lex_res.lexical_stats,
-                                            lex_res.hits,
-                                            lex_docs,
-                                            vec_hits,
-                                            vec_docs,
-                                        ))
-                                    }
-                                }))
-                                .buffer_unordered(
-                                    (engine.cpu_tasks() / 2).clamp(1, SHARD_FANOUT_CONCURRENCY),
-                                );
-
-                                let mut shard_lexical = Vec::with_capacity(shard_len);
-                                let mut all_vector_hits = Vec::new();
-                                let mut initial_vec_probed = 0usize;
-                                let mut shard_maps = Vec::with_capacity(shard_len * 2);
-                                while let Some((stats, lex_hits, lex_docs, vec_hits, vec_docs)) =
-                                    stream.try_next().await?
-                                {
-                                    shard_lexical.push((stats, lex_hits));
-                                    all_vector_hits.extend(vec_hits);
-                                    if !lex_docs.is_empty() {
-                                        shard_maps.push(Arc::new(lex_docs));
-                                    }
-                                    if let Some(vec_docs) = vec_docs {
-                                        initial_vec_probed += 1;
-                                        if !vec_docs.is_empty() {
-                                            shard_maps.push(vec_docs);
+                let deadline = vector_read_deadline();
+                let (
+                    merged_lexical_with_source,
+                    merged_vector_payloads,
+                    mut deferred_contexts,
+                    lex_docs_by_shard,
+                ) = s3v_query::snapshot::with_skip_matched_records(
+                    !need_docs,
+                    s3v_query::snapshot::with_prepared_vector_query(
+                        Arc::clone(&prepared),
+                        async {
+                            let prepared_vector = prepared.vector();
+                            let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
+                                let shard_id = shards[idx].clone();
+                                let cut_lex = snapshots[idx].clone();
+                                let cut_vec = cut_lex.clone();
+                                let shard_id_vec = shard_id.clone();
+                                let filter = request.filter.as_ref();
+                                let run_vec =
+                                    vector_eligibility.as_ref().is_none_or(|e| e.allows(idx))
+                                        && routed_indices.as_deref().is_none_or(|indices| {
+                                            indices.binary_search(&idx).is_ok()
+                                        });
+                                async move {
+                                    let lex_fut = engine.lexical_snapshot_observed(
+                                        &shard_id,
+                                        cut_lex,
+                                        text_query,
+                                        request.top_k,
+                                        filter,
+                                        text_fields_ref,
+                                        need_docs,
+                                    );
+                                    let vec_fut = async move {
+                                        if !run_vec {
+                                            return Ok(None);
                                         }
-                                    }
+                                        let mut stage = VectorReadStage::default();
+                                        let outcome = engine
+                                            .query_vector_documents_deferred_on_snapshot(
+                                                &shard_id_vec,
+                                                cut_vec,
+                                                prepared_vector,
+                                                request.top_k,
+                                                filter,
+                                                Some(deadline),
+                                                &mut stage,
+                                            )
+                                            .await?;
+                                        Ok::<_, Error>(Some(outcome))
+                                    };
+                                    let ((lex_res, lex_docs), vec_outcome) =
+                                        tokio::try_join!(lex_fut, vec_fut)?;
+                                    Ok::<_, Error>((
+                                        idx,
+                                        lex_res.lexical_stats,
+                                        lex_res.hits,
+                                        lex_docs,
+                                        vec_outcome,
+                                    ))
                                 }
+                            }))
+                            .buffer_unordered(
+                                (engine.cpu_tasks() / 2).clamp(1, SHARD_FANOUT_CONCURRENCY),
+                            );
 
-                                let merged_lexical = crate::text::merge_sharded_lexical_hits(
+                            let mut shard_lexical = Vec::with_capacity(shard_len);
+                            let mut merged_vector_payloads = Vec::new();
+                            let mut deferred_contexts = Vec::new();
+                            let mut initial_vec_probed = 0usize;
+                            let mut initial_vec_raw_hits = 0usize;
+                            let mut ignored_scanned = 0u64;
+                            let mut lex_docs_by_shard: Vec<BTreeMap<String, VersionedDocument>> =
+                                vec![BTreeMap::new(); shard_len];
+                            while let Some((idx, stats, lex_hits, lex_docs, vec_outcome)) =
+                                stream.try_next().await?
+                            {
+                                shard_lexical.push((idx, stats, lex_hits));
+                                lex_docs_by_shard[idx] = lex_docs;
+                                if let Some(outcome) = vec_outcome {
+                                    initial_vec_probed += 1;
+                                    let effective_hits = outcome_hit_len(&outcome);
+                                    fold_and_prune_wave(
+                                        std::iter::once((
+                                            shards[idx].clone(),
+                                            outcome,
+                                            None,
+                                            effective_hits,
+                                        )),
+                                        &mut merged_vector_payloads,
+                                        &mut deferred_contexts,
+                                        &mut ignored_scanned,
+                                        &mut initial_vec_raw_hits,
+                                        None,
+                                        request.top_k,
+                                        0,
+                                    );
+                                }
+                            }
+
+                            let merged_lexical_with_source =
+                                crate::text::merge_sharded_lexical_hits_with_source(
                                     shard_lexical,
                                     request.top_k,
                                 );
-                                let initial_vec_raw_hits = all_vector_hits.len();
-                                let mut merged_vector =
-                                    merge_vector_hits(all_vector_hits, request.top_k);
-                                if request.filter.is_some()
-                                    && let Some(routed) = routed_indices.as_deref()
+                            if request.filter.is_some()
+                                && let Some(routed) = routed_indices.as_deref()
+                            {
+                                let mut ignored_age = 0u64;
+                                let mut planner = FilteredExpansionPlanner::new(
+                                    api,
+                                    record,
+                                    routed_tree.as_deref(),
+                                    prepared_vector,
+                                    routed,
+                                    request.filter.as_ref(),
+                                    vector_eligibility.as_ref(),
+                                    consistency,
+                                    &mut ignored_age,
+                                    initial_vec_probed,
+                                    initial_vec_raw_hits,
+                                )
+                                .await?;
+                                while let Some(batch_indices) =
+                                    planner.next_batch(&merged_vector_payloads, request.top_k)
                                 {
-                                    let mut ignored_age = 0u64;
-                                    let mut planner = FilteredExpansionPlanner::new(
-                                        api,
-                                        record,
-                                        routed_tree.as_deref(),
+                                    let batch_probed = batch_indices.len();
+                                    let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
+                                        .iter()
+                                        .map(|&idx| (shards[idx].clone(), snapshots[idx].clone()))
+                                        .collect();
+                                    let extra = probe_vector_snapshots(
+                                        engine,
+                                        extra_targets,
                                         prepared_vector,
-                                        routed,
+                                        request.top_k,
                                         request.filter.as_ref(),
-                                        vector_eligibility.as_ref(),
-                                        consistency,
-                                        &mut ignored_age,
-                                        initial_vec_probed,
-                                        initial_vec_raw_hits,
+                                        deadline,
+                                        &mut deferred_contexts,
                                     )
+                                    .boxed()
                                     .await?;
-                                    while let Some(batch_indices) =
-                                        planner.next_batch(&merged_vector, request.top_k)
-                                    {
-                                        let batch_probed = batch_indices.len();
-                                        let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
-                                            .iter()
-                                            .map(|&idx| {
-                                                (shards[idx].clone(), snapshots[idx].clone())
-                                            })
-                                            .collect();
-                                        let extra = probe_vector_snapshots(
-                                            engine,
-                                            extra_targets,
-                                            prepared_vector,
-                                            request.top_k,
-                                            request.filter.as_ref(),
-                                        )
-                                        .boxed()
-                                        .await?;
-                                        let batch_raw_hits = extra.effective_raw_hits;
-                                        shard_maps.extend(extra.shard_maps);
-                                        merged_vector.extend(extra.hits);
-                                        merged_vector =
-                                            merge_vector_hits(merged_vector, request.top_k);
-                                        planner.record_round(batch_probed, batch_raw_hits);
-                                    }
+                                    let batch_raw_hits = extra.effective_raw_hits;
+                                    merged_vector_payloads.extend(extra.payloads);
+                                    merged_vector_payloads = merge_sharded_hit_payloads(
+                                        merged_vector_payloads,
+                                        request.top_k,
+                                    );
+                                    prune_unreferenced_deferred_contexts(
+                                        &mut deferred_contexts,
+                                        &merged_vector_payloads,
+                                    );
+                                    planner.record_round(batch_probed, batch_raw_hits);
                                 }
-                                Ok::<_, Error>((merged_lexical, merged_vector, shard_maps))
                             }
-                            .boxed(),
-                        ),
-                    )
-                    .await?;
+                            Ok::<_, Error>((
+                                merged_lexical_with_source,
+                                merged_vector_payloads,
+                                deferred_contexts,
+                                lex_docs_by_shard,
+                            ))
+                        }
+                        .boxed(),
+                    ),
+                )
+                .await?;
+                let merged_lexical: Vec<crate::text::TextHit> = merged_lexical_with_source
+                    .iter()
+                    .map(|(_, hit)| hit.clone())
+                    .collect();
+                let merged_vector: Vec<SearchHit> = merged_vector_payloads
+                    .iter()
+                    .map(|p| p.search_hit().clone())
+                    .collect();
                 let fused_hits = crate::text::fuse_with_strategy(
                     &merged_lexical,
                     &merged_vector,
                     request.top_k,
                     request.fusion,
                 )?;
+                let shard_maps = if need_docs {
+                    let mut final_docs: BTreeMap<String, VersionedDocument> = BTreeMap::new();
+                    let mut vector_slots: Vec<Option<ShardHitPayload>> =
+                        merged_vector_payloads.into_iter().map(Some).collect();
+                    let mut surviving_vector_payloads = Vec::with_capacity(fused_hits.len());
+                    for fused in &fused_hits {
+                        if let Some(v_rank) = fused.vector_rank {
+                            if let Some(payload) =
+                                vector_slots.get_mut(v_rank - 1).and_then(Option::take)
+                            {
+                                let reused = if let Some(l_rank) = fused.lexical_rank
+                                    && let Some((lex_shard_idx, lex_hit)) =
+                                        merged_lexical_with_source.get(l_rank - 1)
+                                    && let Some((vec_shard_id, vec_sequence)) =
+                                        payload_source(&payload, &deferred_contexts)
+                                    && &shards[*lex_shard_idx] == vec_shard_id
+                                    && lex_hit.sequence == vec_sequence
+                                    && let Some(lex_doc) =
+                                        lex_docs_by_shard[*lex_shard_idx].get(&fused.key)
+                                    && lex_doc.sequence == vec_sequence
+                                {
+                                    final_docs.insert(fused.key.clone(), lex_doc.clone());
+                                    true
+                                } else {
+                                    false
+                                };
+                                if !reused {
+                                    surviving_vector_payloads.push(payload);
+                                }
+                            }
+                        } else if let Some(l_rank) = fused.lexical_rank
+                            && let Some((lex_shard_idx, _)) =
+                                merged_lexical_with_source.get(l_rank - 1)
+                            && let Some(doc) = lex_docs_by_shard[*lex_shard_idx].get(&fused.key)
+                        {
+                            final_docs.insert(fused.key.clone(), doc.clone());
+                        }
+                    }
+                    drop(vector_slots);
+                    prune_unreferenced_deferred_contexts(
+                        &mut deferred_contexts,
+                        &surviving_vector_payloads,
+                    );
+                    let (_, vec_winning_records) = materialize_merged_winners(
+                        engine,
+                        surviving_vector_payloads,
+                        &mut deferred_contexts,
+                        true,
+                        deadline,
+                    )
+                    .await?;
+                    final_docs.extend(vec_winning_records);
+                    if final_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Arc::new(final_docs)]
+                    }
+                } else {
+                    drop(merged_vector_payloads);
+                    deferred_contexts.clear();
+                    Vec::new()
+                };
                 let mut doc_bytes = 0u64;
                 let scanned_vectors = fused_hits
                     .iter()
@@ -5035,17 +5536,2361 @@ mod tests {
             )
             .await
             .unwrap();
+            let mut deferred_contexts = Vec::new();
             let st_probe = probe_vector_snapshots(
                 &engine,
                 shards.into_iter().zip(strong_snaps).collect(),
                 &query,
                 4,
                 Some(&filter),
+                vector_read_deadline(),
+                &mut deferred_contexts,
             )
             .await
             .expect("strong filtered multi-wave search must not trigger capacity error");
-            assert_eq!(st_probe.hits.len(), 4, "cpu_tasks={cpu_tasks}");
-            assert_eq!(st_probe.hits[0].key, "s0-d0000");
+            assert_eq!(st_probe.payloads.len(), 4, "cpu_tasks={cpu_tasks}");
+            assert_eq!(st_probe.payloads[0].search_hit().key, "s0-d0000");
+        }
+    }
+
+    mod deferred_sharded_tests {
+        use super::*;
+        use crate::{
+            api::{
+                ApiConfig,
+                native::{NamespaceRef, NativeApi, NativeSearchRequest},
+            },
+            catalog::MemoryCatalog,
+            checkpoint::build_and_publish_global_read_tree,
+            crypto::{EnvelopeCodec, LocalKeyManager, SecretKey},
+            engine::EngineLimits,
+            metadata::memory::MemoryMetadata,
+            model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation, ObjectRef},
+            storage::{
+                BlobStore, ObjectStoreBlob, PlaintextRangeTarget, PreparedBlob, UploadedObject,
+            },
+            text::FusionStrategy,
+        };
+        use bytes::Bytes;
+        use object_store::memory::InMemory;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct CountingReadObjectStore {
+            inner: Arc<InMemory>,
+            get_calls: AtomicUsize,
+            rerank_get_calls: AtomicUsize,
+            rerank_range_calls: AtomicUsize,
+        }
+
+        impl CountingReadObjectStore {
+            fn new(inner: Arc<InMemory>) -> Self {
+                Self {
+                    inner,
+                    get_calls: AtomicUsize::new(0),
+                    rerank_get_calls: AtomicUsize::new(0),
+                    rerank_range_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn reset(&self) {
+                self.get_calls.store(0, Ordering::SeqCst);
+                self.rerank_get_calls.store(0, Ordering::SeqCst);
+                self.rerank_range_calls.store(0, Ordering::SeqCst);
+            }
+        }
+
+        impl std::fmt::Display for CountingReadObjectStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "CountingReadObjectStore")
+            }
+        }
+
+        impl std::fmt::Debug for CountingReadObjectStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "CountingReadObjectStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for CountingReadObjectStore {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                let is_head = opts.head;
+                let res = self.inner.get_opts(location, opts).await?;
+                if !is_head {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                    if location.as_ref().contains("l1-rerank") {
+                        self.rerank_get_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                Ok(res)
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &object_store::path::Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                if location.as_ref().contains("l1-rerank") {
+                    self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                opts: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, opts).await
+            }
+        }
+
+        struct CountingReadStore {
+            inner: Arc<dyn BlobStore>,
+            rerank_gets: AtomicUsize,
+            rerank_range_calls: AtomicUsize,
+            rerank_range_slices: AtomicUsize,
+            rerank_range_bytes: AtomicUsize,
+            rerank_range_keys: Mutex<Vec<String>>,
+            max_rerank_object_bytes: AtomicUsize,
+            stage_b_gate_key: Mutex<Option<String>>,
+            stage_b_entered: Arc<Notify>,
+            stage_b_release: Arc<Notify>,
+        }
+
+        impl CountingReadStore {
+            fn new(inner: Arc<dyn BlobStore>) -> Self {
+                Self {
+                    inner,
+                    rerank_gets: AtomicUsize::new(0),
+                    rerank_range_calls: AtomicUsize::new(0),
+                    rerank_range_slices: AtomicUsize::new(0),
+                    rerank_range_bytes: AtomicUsize::new(0),
+                    rerank_range_keys: Mutex::new(Vec::new()),
+                    max_rerank_object_bytes: AtomicUsize::new(0),
+                    stage_b_gate_key: Mutex::new(None),
+                    stage_b_entered: Arc::new(Notify::new()),
+                    stage_b_release: Arc::new(Notify::new()),
+                }
+            }
+
+            fn reset(&self) {
+                self.rerank_gets.store(0, Ordering::SeqCst);
+                self.rerank_range_calls.store(0, Ordering::SeqCst);
+                self.rerank_range_slices.store(0, Ordering::SeqCst);
+                self.rerank_range_bytes.store(0, Ordering::SeqCst);
+                self.rerank_range_keys.lock().unwrap().clear();
+            }
+
+            fn rerank_totals(&self) -> (usize, usize, usize, usize) {
+                (
+                    self.rerank_gets.load(Ordering::SeqCst),
+                    self.rerank_range_calls.load(Ordering::SeqCst),
+                    self.rerank_range_slices.load(Ordering::SeqCst),
+                    self.rerank_range_bytes.load(Ordering::SeqCst),
+                )
+            }
+
+            async fn maybe_gate_stage_b(&self, key: &str, ranges: &[std::ops::Range<u64>]) {
+                let matches = {
+                    let guard = self.stage_b_gate_key.lock().unwrap();
+                    guard.as_deref().is_some_and(|sub| {
+                        key.contains("l1-rerank")
+                            && key.contains(sub)
+                            && !ranges.is_empty()
+                            && ranges.iter().all(|r| r.end - r.start == 8)
+                    })
+                };
+                if matches {
+                    {
+                        let mut guard = self.stage_b_gate_key.lock().unwrap();
+                        *guard = None;
+                    }
+                    let released = self.stage_b_release.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
+                    self.stage_b_entered.notify_one();
+                    released.await;
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for CountingReadStore {
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+                if key.contains("l1-rerank") {
+                    self.max_rerank_object_bytes
+                        .fetch_max(bytes.len(), Ordering::SeqCst);
+                }
+                self.inner.put(key, bytes).await
+            }
+
+            async fn put_with_range_descriptor(
+                &self,
+                key: &str,
+                bytes: Bytes,
+            ) -> Result<UploadedObject> {
+                if key.contains("l1-rerank") {
+                    self.max_rerank_object_bytes
+                        .fetch_max(bytes.len(), Ordering::SeqCst);
+                }
+                self.inner.put_with_range_descriptor(key, bytes).await
+            }
+
+            async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
+                self.inner.prepare_put(key, payload).await
+            }
+
+            async fn put_prepared(&self, prepared: PreparedBlob) -> Result<ObjectRef> {
+                if prepared.reference().key.contains("l1-rerank") {
+                    self.max_rerank_object_bytes
+                        .fetch_max(prepared.payload().len(), Ordering::SeqCst);
+                }
+                self.inner.put_prepared(prepared).await
+            }
+
+            async fn put_prepared_with_range_descriptor(
+                &self,
+                prepared: PreparedBlob,
+            ) -> Result<UploadedObject> {
+                let payload_len = prepared.payload().len();
+                let uploaded = self
+                    .inner
+                    .put_prepared_with_range_descriptor(prepared)
+                    .await?;
+                if uploaded.reference.key.contains("l1-rerank") {
+                    self.max_rerank_object_bytes
+                        .fetch_max(payload_len, Ordering::SeqCst);
+                }
+                Ok(uploaded)
+            }
+
+            async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
+                self.inner.delete(id, reference).await
+            }
+
+            fn evict_tenant_cipher_cache(&self, tenant: &str) {
+                self.inner.evict_tenant_cipher_cache(tenant);
+            }
+
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                if reference.key.contains("l1-rerank") {
+                    self.rerank_gets.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get(reference).await
+            }
+
+            async fn get_plaintext_ranges(
+                &self,
+                reference: &ObjectRef,
+                ranges: &[std::ops::Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                if reference.key.contains("l1-rerank") {
+                    self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
+                    self.rerank_range_slices
+                        .fetch_add(ranges.len(), Ordering::SeqCst);
+                    let bytes: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+                    self.rerank_range_bytes.fetch_add(bytes, Ordering::SeqCst);
+                    self.rerank_range_keys
+                        .lock()
+                        .unwrap()
+                        .push(reference.key.clone());
+                    self.maybe_gate_stage_b(&reference.key, ranges).await;
+                }
+                self.inner.get_plaintext_ranges(reference, ranges).await
+            }
+
+            async fn get_plaintext_ranges_with_descriptor(
+                &self,
+                target: PlaintextRangeTarget<'_>,
+                ranges: &[std::ops::Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                if target.reference.key.contains("l1-rerank") {
+                    self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
+                    self.rerank_range_slices
+                        .fetch_add(ranges.len(), Ordering::SeqCst);
+                    let bytes: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+                    self.rerank_range_bytes.fetch_add(bytes, Ordering::SeqCst);
+                    self.rerank_range_keys
+                        .lock()
+                        .unwrap()
+                        .push(target.reference.key.clone());
+                    self.maybe_gate_stage_b(&target.reference.key, ranges).await;
+                }
+                self.inner
+                    .get_plaintext_ranges_with_descriptor(target, ranges)
+                    .await
+            }
+
+            fn max_concurrent_range_batches(&self) -> usize {
+                self.inner.max_concurrent_range_batches()
+            }
+
+            async fn read_global_tree_head(
+                &self,
+                key: &str,
+            ) -> Result<Option<(Bytes, Option<String>)>> {
+                self.inner.read_global_tree_head(key).await
+            }
+
+            async fn cas_put_global_tree_head(
+                &self,
+                key: &str,
+                bytes: Bytes,
+                expected_etag: Option<&str>,
+            ) -> Result<ObjectRef> {
+                self.inner
+                    .cas_put_global_tree_head(key, bytes, expected_etag)
+                    .await
+            }
+        }
+
+        struct ShardedColdFixture {
+            metadata: Arc<MemoryMetadata>,
+            catalog: Arc<MemoryCatalog>,
+            obj_store: Arc<CountingReadObjectStore>,
+            _blobs: Arc<CountingReadStore>,
+            keys: Arc<LocalKeyManager>,
+            principal: Principal,
+            schema: IndexSchema,
+            _record: IndexRecord,
+            shards: Vec<IndexId>,
+            writers: Vec<crate::model::WriterToken>,
+            all_docs: BTreeMap<String, VersionedDocument>,
+        }
+
+        async fn dispatch_query_vectors(
+            api: &Api,
+            principal: &Principal,
+            body: serde_json::Value,
+        ) -> serde_json::Value {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let resp = api.dispatch(principal, "QueryVectors", &bytes).await;
+            assert_eq!(
+                resp.status, 200,
+                "QueryVectors failed with status {}: {}",
+                resp.status, resp.body
+            );
+            resp.body
+        }
+
+        fn build_cold_reader_api(
+            fixture: &ShardedColdFixture,
+            limits: EngineLimits,
+            rerank_limit: usize,
+        ) -> (Arc<Engine>, Arc<Api>) {
+            let cold_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(cold_codec),
+            )));
+            build_cold_reader_api_with_store(fixture, reader_blobs, limits, rerank_limit)
+        }
+
+        fn build_cold_reader_api_with_store(
+            fixture: &ShardedColdFixture,
+            reader_blobs: Arc<CountingReadStore>,
+            limits: EngineLimits,
+            rerank_limit: usize,
+        ) -> (Arc<Engine>, Arc<Api>) {
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let engine = Arc::new(
+                Engine::with_limits(fixture.metadata.clone(), reader_blobs, limits)
+                    .unwrap()
+                    .with_vector_only_checkpoints(true)
+                    .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_centroid_probes(4)
+                    .with_rabitq_compact_candidates(Some(rerank_limit), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine.clone(),
+                    fixture.catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "cold-reader-test".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            (engine, api)
+        }
+
+        async fn setup_cold_encrypted_sharded_fixture(
+            tenant: &str,
+            shard_count: usize,
+            rerank_limit: usize,
+        ) -> ShardedColdFixture {
+            use crate::catalog::Catalog;
+
+            let metadata = Arc::new(MemoryMetadata::default());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let mem = Arc::new(InMemory::new());
+            let obj_store = Arc::new(CountingReadObjectStore::new(mem));
+            let principal = Principal::local(tenant.to_owned()).unwrap();
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    principal.tenant().to_owned(),
+                    "kek-sharded-deferred".into(),
+                    SecretKey::new([9; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec),
+            )));
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Arc::new(
+                Engine::new(metadata.clone(), blobs.clone())
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_rabitq_compact_candidates(Some(rerank_limit), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Euclidean,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "idx",
+                    &schema,
+                    Vec::new(),
+                    shard_count,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let mut writers = Vec::with_capacity(shard_count);
+            let mut all_docs = BTreeMap::new();
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-cold")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(16) {
+                    let mutations: Vec<Mutation> = (start..(start + 16).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; schema.dimension];
+                            // Row 0 on each shard sits near the query origin with unique distance.
+                            vector[0] = if row == 0 {
+                                0.05 * (s as f32 + 1.0)
+                            } else {
+                                (row + 1) as f32
+                            };
+                            vector[1] = (row % 7) as f32;
+                            let doc = Document {
+                                key: format!("s{s}-doc-{row:04}"),
+                                vector,
+                                text: Some(format!("common-token shard-{s} row-{row}")),
+                                metadata: BTreeMap::from([
+                                    ("shard".into(), serde_json::json!(s)),
+                                    ("row".into(), serde_json::json!(row)),
+                                    (
+                                        "group".into(),
+                                        serde_json::json!(if row % 2 == 0 {
+                                            "even"
+                                        } else {
+                                            "odd"
+                                        }),
+                                    ),
+                                    ("pad".into(), serde_json::json!("p".repeat(320))),
+                                ]),
+                            };
+                            Mutation::Upsert { document: doc }
+                        })
+                        .collect();
+                    let token = writer_engine
+                        .apply(
+                            &principal,
+                            id,
+                            &w,
+                            &format!("seed-{s}-{start}"),
+                            mutations.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    for mutation in mutations {
+                        if let Mutation::Upsert { document } = mutation {
+                            all_docs.insert(
+                                document.key.clone(),
+                                VersionedDocument {
+                                    document,
+                                    sequence: token.last_sequence,
+                                },
+                            );
+                        }
+                    }
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+                writers.push(w);
+            }
+            assert!(
+                blobs.max_rerank_object_bytes.load(Ordering::SeqCst) > 64 * 1024,
+                "fixture rerank page must exceed 64 KiB threshold"
+            );
+            let _ = build_and_publish_global_read_tree(
+                blobs.as_ref(),
+                metadata.as_ref(),
+                principal.tenant(),
+                &record.id.index,
+                &schema,
+                &shards,
+                shard_count,
+                1,
+            )
+            .await
+            .unwrap();
+            obj_store.reset();
+            blobs.reset();
+            ShardedColdFixture {
+                metadata,
+                catalog,
+                obj_store,
+                _blobs: blobs,
+                keys,
+                principal,
+                schema,
+                _record: record,
+                shards,
+                writers,
+                all_docs,
+            }
+        }
+
+        #[tokio::test]
+        async fn sharded_cold_encrypted_late_materialization_reads_only_top_k_winners() {
+            let fixture = setup_cold_encrypted_sharded_fixture("tenant-late-mat", 4, 24).await;
+            let query_vec = vec![0.0_f32; fixture.schema.dimension];
+            let top_k = 3usize;
+            let expected = crate::query::exact_search(
+                &fixture.schema,
+                &fixture.all_docs,
+                &query_vec,
+                top_k,
+                None,
+            )
+            .unwrap();
+            assert_eq!(expected.len(), top_k);
+
+            // Baseline cold run with skip_matched_records=true (Stage A only, 0 metadata reads).
+            let skip_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let skip_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(skip_codec),
+            )));
+            let (_, skip_api) = build_cold_reader_api_with_store(
+                &fixture,
+                skip_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            fixture.obj_store.reset();
+            let skip_res = dispatch_query_vectors(
+                &skip_api,
+                &fixture.principal,
+                serde_json::json!({
+                    "vectorBucketName": "bucket",
+                    "indexName": "idx",
+                    "topK": top_k,
+                    "queryVector": { "float32": query_vec },
+                    "returnDistance": true,
+                    "returnMetadata": false
+                }),
+            )
+            .await;
+            let (_, skip_range_calls, skip_slices, _) = skip_blobs.rerank_totals();
+            assert_eq!(
+                fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst),
+                0,
+                "cold skip query must make zero S3SE header probe GETs"
+            );
+            let skip_keys: Vec<String> = skip_res["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["key"].as_str().unwrap().to_owned())
+                .collect();
+            let expected_keys: Vec<String> = expected.iter().map(|h| h.key.clone()).collect();
+            assert_eq!(skip_keys, expected_keys);
+
+            // Cold run with returnMetadata=true: Stage A + Stage B only on top_k=3 winners.
+            let meta_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let meta_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(meta_codec),
+            )));
+            let (_, meta_api) = build_cold_reader_api_with_store(
+                &fixture,
+                meta_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            fixture.obj_store.reset();
+            let meta_res = dispatch_query_vectors(
+                &meta_api,
+                &fixture.principal,
+                serde_json::json!({
+                    "vectorBucketName": "bucket",
+                    "indexName": "idx",
+                    "topK": top_k,
+                    "queryVector": { "float32": query_vec },
+                    "returnDistance": true,
+                    "returnMetadata": true
+                }),
+            )
+            .await;
+            assert_eq!(
+                fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst),
+                0,
+                "cold returnMetadata=true must make zero S3SE header probe GETs"
+            );
+            let (meta_gets, meta_range_calls, meta_slices, _) = meta_blobs.rerank_totals();
+            assert_eq!(meta_gets, 0);
+            let stage_b_extra_calls = meta_range_calls.saturating_sub(skip_range_calls);
+            let stage_b_extra_slices = meta_slices.saturating_sub(skip_slices);
+            assert!(
+                stage_b_extra_calls <= top_k * 2 && stage_b_extra_slices <= top_k * 2,
+                "Stage B must materialize <= top_k ({top_k}) winner rows across all 4 shards (extra_calls={stage_b_extra_calls}, extra_slices={stage_b_extra_slices})"
+            );
+
+            let vectors = meta_res["vectors"].as_array().unwrap();
+            assert_eq!(vectors.len(), top_k);
+            for (actual, exp) in vectors.iter().zip(expected.iter()) {
+                assert_eq!(actual["key"].as_str().unwrap(), exp.key);
+                assert!((actual["distance"].as_f64().unwrap() - exp.distance).abs() < 1e-4);
+                let exp_meta =
+                    serde_json::to_value(&fixture.all_docs[&exp.key].document.metadata).unwrap();
+                assert_eq!(actual["metadata"], exp_meta);
+            }
+
+            // NativeApi::query path on cold encrypted reader also matches ground truth.
+            let native_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let native_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(native_codec),
+            )));
+            let (_, native_api) = build_cold_reader_api_with_store(
+                &fixture,
+                native_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            fixture.obj_store.reset();
+            let native = NativeApi::new(native_api);
+            let native_resp = native
+                .query(
+                    &fixture.principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "idx".into(),
+                        },
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(query_vec),
+                        text_query: None,
+                        top_k,
+                        filter: None,
+                        fusion: FusionStrategy::default(),
+                        include_metadata: true,
+                        include_vector: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst), 0);
+            let (_, native_range_calls, native_slices, _) = native_blobs.rerank_totals();
+            assert!(
+                native_range_calls.saturating_sub(skip_range_calls) <= top_k * 2
+                    && native_slices.saturating_sub(skip_slices) <= top_k * 2
+            );
+            assert_eq!(native_resp.hits.len(), top_k);
+            for (hit, exp) in native_resp.hits.iter().zip(expected.iter()) {
+                assert_eq!(hit.key, exp.key);
+                assert_eq!(
+                    hit.metadata.as_ref().unwrap(),
+                    &fixture.all_docs[&exp.key].document.metadata
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn sharded_skip_matched_records_fast_path_reads_zero_metadata() {
+            let fixture = setup_cold_encrypted_sharded_fixture("tenant-skip-fast", 4, 24).await;
+            let query_vec = vec![0.0_f32; fixture.schema.dimension];
+            let top_k = 3usize;
+            let expected = crate::query::exact_search(
+                &fixture.schema,
+                &fixture.all_docs,
+                &query_vec,
+                top_k,
+                None,
+            )
+            .unwrap();
+
+            // 1. QueryVectors with returnMetadata=false.
+            let qv_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let qv_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(qv_codec),
+            )));
+            let (_, qv_api) = build_cold_reader_api_with_store(
+                &fixture,
+                qv_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            fixture.obj_store.reset();
+            let qv_res = dispatch_query_vectors(
+                &qv_api,
+                &fixture.principal,
+                serde_json::json!({
+                    "vectorBucketName": "bucket",
+                    "indexName": "idx",
+                    "topK": top_k,
+                    "queryVector": { "float32": query_vec },
+                    "returnDistance": true,
+                    "returnMetadata": false
+                }),
+            )
+            .await;
+            let qv_totals = qv_blobs.rerank_totals();
+            assert_eq!(qv_totals.0, 0);
+            assert_eq!(
+                qv_totals.1, 4,
+                "skip fast path must only issue Stage A vector reads"
+            );
+            assert_eq!(fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst), 0);
+
+            // 2. NativeApi::search with include_metadata=false.
+            let ns_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let ns_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(ns_codec),
+            )));
+            let (_, ns_api) = build_cold_reader_api_with_store(
+                &fixture,
+                ns_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            fixture.obj_store.reset();
+            let native = NativeApi::new(ns_api);
+            let ns_resp = native
+                .search(
+                    &fixture.principal,
+                    NativeSearchRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "idx".into(),
+                        },
+                        vector: query_vec.clone(),
+                        top_k,
+                        filter: None,
+                        include_metadata: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let ns_totals = ns_blobs.rerank_totals();
+            assert_eq!(
+                ns_totals, qv_totals,
+                "NativeApi::search(include_metadata=false) must match QueryVectors(returnMetadata=false) zero-metadata I/O"
+            );
+            assert_eq!(ns_resp.hits.len(), top_k);
+            let qv_keys: Vec<String> = qv_res["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["key"].as_str().unwrap().to_owned())
+                .collect();
+            let ns_keys: Vec<String> = ns_resp.hits.iter().map(|h| h.key.clone()).collect();
+            let exp_keys: Vec<String> = expected.iter().map(|h| h.key.clone()).collect();
+            assert_eq!(qv_keys, exp_keys);
+            assert_eq!(ns_keys, exp_keys);
+            assert!(ns_resp.hits.iter().all(|h| h.metadata.is_none()));
+
+            // 3. NativeApi::search with include_metadata=true materializes metadata on the exact same hits.
+            let ns_meta_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let ns_meta_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(ns_meta_codec),
+            )));
+            let (_, ns_meta_api) = build_cold_reader_api_with_store(
+                &fixture,
+                ns_meta_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let native_meta = NativeApi::new(ns_meta_api);
+            let ns_meta_resp = native_meta
+                .search(
+                    &fixture.principal,
+                    NativeSearchRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "idx".into(),
+                        },
+                        vector: query_vec,
+                        top_k,
+                        filter: None,
+                        include_metadata: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(ns_meta_blobs.rerank_totals().2 > ns_totals.2);
+            for (hit, exp) in ns_meta_resp.hits.iter().zip(expected.iter()) {
+                assert_eq!(hit.key, exp.key);
+                assert_eq!(
+                    hit.metadata.as_ref().unwrap(),
+                    &fixture.all_docs[&exp.key].document.metadata
+                );
+            }
+        }
+
+        #[cfg(feature = "lexical-search")]
+        #[tokio::test]
+        async fn sharded_hybrid_post_fusion_stage_b_skips_fusion_losers() {
+            use crate::catalog::Catalog;
+
+            let metadata = Arc::new(MemoryMetadata::default());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let mem = Arc::new(InMemory::new());
+            let obj_store = Arc::new(CountingReadObjectStore::new(mem));
+            let principal = Principal::local("tenant-hybrid-post-fusion".into()).unwrap();
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    principal.tenant().to_owned(),
+                    "kek-hybrid-stage-b".into(),
+                    SecretKey::new([5; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec),
+            )));
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Arc::new(
+                Engine::new(metadata.clone(), blobs.clone())
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_rabitq_compact_candidates(Some(24), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Euclidean,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "hybrid-idx",
+                    &schema,
+                    Vec::new(),
+                    4,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-hyb")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(16) {
+                    let mutations: Vec<Mutation> = (start..(start + 16).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; schema.dimension];
+                            // Shard 2 row 0 and Shard 3 row 0 sit at query origin (top vector hits),
+                            // while Shard 0 row 0 and Shard 1 row 0 match the rare lexical query
+                            // and sit far from the query vector so they lose vector top-k.
+                            let (key, text) = if s == 0 && row == 0 {
+                                vector[0] = 500.0;
+                                (
+                                    "lex-win-0".to_owned(),
+                                    "rarekeyword rarealpha signal".to_owned(),
+                                )
+                            } else if s == 1 && row == 0 {
+                                vector[0] = 501.0;
+                                (
+                                    "lex-win-1".to_owned(),
+                                    "rarekeyword rarebeta signal".to_owned(),
+                                )
+                            } else if s == 2 && row == 0 {
+                                vector[0] = 0.0;
+                                ("vec-win-2".to_owned(), "background filler words".to_owned())
+                            } else if s == 3 && row == 0 {
+                                vector[0] = 0.5;
+                                (
+                                    "vec-loser-3".to_owned(),
+                                    "background filler words".to_owned(),
+                                )
+                            } else {
+                                vector[0] = (row + 10) as f32;
+                                (format!("s{s}-r{row:04}"), "background filler".to_owned())
+                            };
+                            Mutation::Upsert {
+                                document: Document {
+                                    key,
+                                    vector,
+                                    text: Some(text),
+                                    metadata: BTreeMap::from([
+                                        ("shard".into(), serde_json::json!(s)),
+                                        ("pad".into(), serde_json::json!("h".repeat(320))),
+                                    ]),
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(&principal, id, &w, &format!("hyb-{s}-{start}"), mutations)
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+            assert!(blobs.max_rerank_object_bytes.load(Ordering::SeqCst) > 64 * 1024);
+
+            let _ = build_and_publish_global_read_tree(
+                blobs.as_ref(),
+                metadata.as_ref(),
+                principal.tenant(),
+                &record.id.index,
+                &schema,
+                &shards,
+                4,
+                1,
+            )
+            .await
+            .unwrap();
+            let fixture = ShardedColdFixture {
+                metadata,
+                catalog,
+                obj_store,
+                _blobs: blobs,
+                keys,
+                principal: principal.clone(),
+                schema: schema.clone(),
+                _record: record.clone(),
+                shards: shards.clone(),
+                writers: Vec::new(),
+                all_docs: BTreeMap::new(),
+            };
+            let query_vec = vec![0.0_f32; schema.dimension];
+
+            // Cold Stage A baseline (include_metadata=false): zero Stage B reads.
+            let skip_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let skip_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(skip_codec),
+            )));
+            let (_, skip_api) = build_cold_reader_api_with_store(
+                &fixture,
+                skip_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let skip_native = NativeApi::new(skip_api);
+            let skip_resp = skip_native
+                .query(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-idx".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(query_vec.clone()),
+                        text_query: Some("rarekeyword".into()),
+                        top_k: 2,
+                        filter: None,
+                        fusion: FusionStrategy::Linear { alpha: 0.1 },
+                        include_metadata: false,
+                        include_vector: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let (_, skip_calls, skip_slices, _) = skip_blobs.rerank_totals();
+
+            // Cold include_metadata=true: lexical winners take top_k=2; vector top hits lose fusion!
+            // Stage B must NOT read any l1-rerank metadata ranges for those vector fusion losers.
+            let meta_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let meta_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(meta_codec),
+            )));
+            let (_, meta_api) = build_cold_reader_api_with_store(
+                &fixture,
+                meta_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let meta_native = NativeApi::new(meta_api);
+            let meta_resp = meta_native
+                .query(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-idx".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(query_vec.clone()),
+                        text_query: Some("rarekeyword".into()),
+                        top_k: 2,
+                        filter: None,
+                        fusion: FusionStrategy::Linear { alpha: 0.1 },
+                        include_metadata: true,
+                        include_vector: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(meta_resp.hits.len(), 2);
+            assert_eq!(skip_resp.hits.len(), 2);
+            assert!(
+                meta_resp
+                    .hits
+                    .iter()
+                    .all(|h| h.key.starts_with("lex-win-") && h.vector_rank.is_none()),
+                "expected lexical winners to displace vector candidates in fusion: {:?}",
+                meta_resp
+                    .hits
+                    .iter()
+                    .map(|h| (&h.key, h.vector_rank, h.lexical_rank))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                meta_resp.hits.iter().all(|h| h.metadata.is_some()),
+                "winning lexical hits must retain metadata"
+            );
+            assert_eq!(
+                meta_blobs.rerank_totals(),
+                (0, skip_calls, skip_slices, skip_blobs.rerank_totals().3),
+                "Stage B must perform zero l1-rerank metadata reads when all vector hits lose fusion"
+            );
+
+            // Second case: one lexical winner ("lex-win-0") and one vector winner ("vec-win-2")
+            // survive top_k=2 fusion while "vec-loser-3" loses fusion.
+            // Stage B must materialize ONLY shard 2 ("vec-win-2") and never touch shard 3 ("vec-loser-3").
+            let mixed_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let mixed_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(mixed_codec),
+            )));
+            let (_, mixed_api) = build_cold_reader_api_with_store(
+                &fixture,
+                mixed_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let mixed_native = NativeApi::new(mixed_api);
+            let mixed_resp = mixed_native
+                .query(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-idx".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(query_vec),
+                        text_query: Some("rarealpha".into()),
+                        top_k: 2,
+                        filter: None,
+                        fusion: FusionStrategy::Linear { alpha: 0.5 },
+                        include_metadata: true,
+                        include_vector: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(mixed_resp.hits.len(), 2);
+            let mixed_keys: Vec<&str> = mixed_resp.hits.iter().map(|h| h.key.as_str()).collect();
+            assert!(mixed_keys.contains(&"lex-win-0"));
+            assert!(mixed_keys.contains(&"vec-win-2"));
+            assert!(!mixed_keys.contains(&"vec-loser-3"));
+            assert!(mixed_resp.hits.iter().all(|h| h.metadata.is_some()));
+
+            let (_, mixed_calls, mixed_slices, _) = mixed_blobs.rerank_totals();
+            assert!(
+                mixed_calls.saturating_sub(skip_calls) <= 2
+                    && mixed_slices.saturating_sub(skip_slices) <= 2,
+                "Stage B must materialize only the single surviving vector winner (calls={mixed_calls} vs skip={skip_calls}, slices={mixed_slices} vs skip={skip_slices})"
+            );
+            let touched = mixed_blobs.rerank_range_keys.lock().unwrap();
+            let s2_touches = touched
+                .iter()
+                .filter(|k| k.contains(&shards[2].index))
+                .count();
+            let s3_touches = touched
+                .iter()
+                .filter(|k| k.contains(&shards[3].index))
+                .count();
+            assert!(
+                s2_touches > 1,
+                "winning vector shard 2 must undergo Stage B"
+            );
+            assert_eq!(
+                s3_touches, 1,
+                "fusion-losing vector shard 3 must only be read in Stage A (never Stage B)"
+            );
+        }
+
+        #[tokio::test]
+        async fn sharded_stage_a_to_stage_b_cut_isolation_under_concurrent_mutation() {
+            use crate::metadata::Metadata;
+
+            let mut fixture = setup_cold_encrypted_sharded_fixture("tenant-cut-iso", 4, 24).await;
+            let query_vec = vec![0.0_f32; fixture.schema.dimension];
+            let top_k = 3usize;
+            let expected = crate::query::exact_search(
+                &fixture.schema,
+                &fixture.all_docs,
+                &query_vec,
+                top_k,
+                None,
+            )
+            .unwrap();
+            assert_eq!(expected[0].key, "s0-doc-0000");
+            assert_eq!(expected[1].key, "s1-doc-0000");
+
+            // Gate Stage B on shard 0's l1-rerank metadata offset read.
+            let reader_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let gated_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(reader_codec),
+            )));
+            {
+                let mut guard = gated_blobs.stage_b_gate_key.lock().unwrap();
+                *guard = Some(fixture.shards[0].index.clone());
+            }
+            let stage_b_entered = Arc::clone(&gated_blobs.stage_b_entered);
+            let stage_b_release = Arc::clone(&gated_blobs.stage_b_release);
+
+            let (_, reader_api) = build_cold_reader_api_with_store(
+                &fixture,
+                gated_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let principal = fixture.principal.clone();
+            let qv_fut = tokio::spawn({
+                let api = Arc::clone(&reader_api);
+                let principal = principal.clone();
+                let query_vec = query_vec.clone();
+                async move {
+                    dispatch_query_vectors(
+                        &api,
+                        &principal,
+                        serde_json::json!({
+                            "vectorBucketName": "bucket",
+                            "indexName": "idx",
+                            "topK": top_k,
+                            "queryVector": { "float32": query_vec },
+                            "returnDistance": true,
+                            "returnMetadata": true
+                        }),
+                    )
+                    .await
+                }
+            });
+
+            // Wait until Stage A has completed and Stage B is about to read shard 0 metadata.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stage_b_entered.notified(),
+            )
+            .await
+            .expect("Stage B barrier must be reached");
+
+            // Mutate shard 0 (delete winner #0) and shard 1 (overwrite winner #1) + checkpoint shard 0.
+            let mut_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let mut_blobs = Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(mut_codec),
+            );
+            let writer_engine = Engine::new(fixture.metadata.clone(), mut_blobs)
+                .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+            writer_engine
+                .apply(
+                    &fixture.principal,
+                    &fixture.shards[0],
+                    &fixture.writers[0],
+                    "between-stage-a-and-b-delete",
+                    vec![Mutation::Delete {
+                        key: "s0-doc-0000".into(),
+                    }],
+                )
+                .await
+                .unwrap();
+            let snap_s0 = fixture.metadata.snapshot(&fixture.shards[0]).await.unwrap();
+            writer_engine
+                .checkpoint(
+                    &fixture.principal,
+                    &fixture.shards[0],
+                    &fixture.writers[0],
+                    snap_s0.manifest.map_or(0, |m| m.generation),
+                )
+                .await
+                .unwrap();
+            writer_engine
+                .apply(
+                    &fixture.principal,
+                    &fixture.shards[1],
+                    &fixture.writers[1],
+                    "between-stage-a-and-b-overwrite",
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: "s1-doc-0000".into(),
+                            vector: vec![0.0_f32; fixture.schema.dimension],
+                            text: Some("mutated-after-stage-a".into()),
+                            metadata: BTreeMap::from([("mutated".into(), serde_json::json!(true))]),
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+
+            // Release Stage B and verify it materialized the exact Stage A snapshot cut.
+            stage_b_release.notify_one();
+            let res = tokio::time::timeout(std::time::Duration::from_secs(10), qv_fut)
+                .await
+                .expect("query must complete after barrier release")
+                .unwrap();
+            let vectors = res["vectors"].as_array().unwrap();
+            assert_eq!(vectors.len(), top_k);
+            for (actual, exp) in vectors.iter().zip(expected.iter()) {
+                assert_eq!(actual["key"].as_str().unwrap(), exp.key);
+                let exp_meta =
+                    serde_json::to_value(&fixture.all_docs[&exp.key].document.metadata).unwrap();
+                assert_eq!(
+                    actual["metadata"], exp_meta,
+                    "Stage B must reflect Stage A cut for {}",
+                    exp.key
+                );
+            }
+            // Also drop unused writer tokens cleanly.
+            fixture.writers.clear();
+        }
+
+        #[tokio::test]
+        async fn sharded_adaptive_wave_admission_under_tight_limits() {
+            let fixture = setup_cold_encrypted_sharded_fixture("tenant-tight-limits", 6, 24).await;
+            let query_vec = vec![0.0_f32; fixture.schema.dimension];
+            let top_k = 3usize;
+            let even_filter = Filter::Eq {
+                field: "group".into(),
+                value: serde_json::json!("even"),
+            };
+            let expected_unfiltered = crate::query::exact_search(
+                &fixture.schema,
+                &fixture.all_docs,
+                &query_vec,
+                top_k,
+                None,
+            )
+            .unwrap();
+            let expected_filtered = crate::query::exact_search(
+                &fixture.schema,
+                &fixture.all_docs,
+                &query_vec,
+                top_k,
+                Some(&even_filter),
+            )
+            .unwrap();
+
+            let tight_limits = EngineLimits {
+                operations: 1,
+                cpu_tasks: 1,
+                background_operations: 1,
+            };
+            let (_, tight_api) = build_cold_reader_api(&fixture, tight_limits, 24);
+            let native = NativeApi::new(Arc::clone(&tight_api));
+
+            // 1. Unfiltered & filtered QueryVectors (probe_vector_shards, enforces_per_shard_ops=true).
+            let qv_unfiltered = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                dispatch_query_vectors(
+                    &tight_api,
+                    &fixture.principal,
+                    serde_json::json!({
+                        "vectorBucketName": "bucket",
+                        "indexName": "idx",
+                        "topK": top_k,
+                        "queryVector": { "float32": query_vec },
+                        "returnDistance": true,
+                        "returnMetadata": true
+                    }),
+                ),
+            )
+            .await
+            .expect("QueryVectors unfiltered under tight limits must not deadlock");
+            let qv_keys: Vec<String> = qv_unfiltered["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["key"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                qv_keys,
+                expected_unfiltered
+                    .iter()
+                    .map(|h| h.key.clone())
+                    .collect::<Vec<_>>()
+            );
+
+            let qv_filtered = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                dispatch_query_vectors(
+                    &tight_api,
+                    &fixture.principal,
+                    serde_json::json!({
+                        "vectorBucketName": "bucket",
+                        "indexName": "idx",
+                        "topK": top_k,
+                        "queryVector": { "float32": query_vec },
+                        "filter": { "group": "even" },
+                        "returnDistance": true,
+                        "returnMetadata": true
+                    }),
+                ),
+            )
+            .await
+            .expect("QueryVectors filtered under tight limits must not deadlock");
+            let qv_f_keys: Vec<String> = qv_filtered["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["key"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                qv_f_keys,
+                expected_filtered
+                    .iter()
+                    .map(|h| h.key.clone())
+                    .collect::<Vec<_>>()
+            );
+
+            // 2. Unfiltered & filtered NativeApi::query (probe_vector_snapshots, outer permit held).
+            for (filter, expected) in [
+                (None, &expected_unfiltered),
+                (Some(even_filter), &expected_filtered),
+            ] {
+                let resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    native.query(
+                        &fixture.principal,
+                        NativeQueryRequest {
+                            namespace: NamespaceRef {
+                                namespace: "bucket".into(),
+                                index: "idx".into(),
+                            },
+                            mode: NativeQueryMode::Vector,
+                            vector: Some(query_vec.clone()),
+                            text_query: None,
+                            top_k,
+                            filter,
+                            fusion: FusionStrategy::default(),
+                            include_metadata: true,
+                            include_vector: false,
+                            include_text: false,
+                        },
+                    ),
+                )
+                .await
+                .expect("NativeApi::query under tight limits must not deadlock")
+                .expect("NativeApi::query must not return capacity error");
+                assert_eq!(resp.hits.len(), expected.len());
+                for (hit, exp) in resp.hits.iter().zip(expected.iter()) {
+                    assert_eq!(hit.key, exp.key);
+                    assert_eq!(
+                        hit.metadata.as_ref().unwrap(),
+                        &fixture.all_docs[&exp.key].document.metadata
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "lexical-search")]
+        #[tokio::test]
+        async fn sharded_hybrid_preserves_shard_and_sequence_provenance() {
+            use crate::api::native::{FacetBucket, NativeQueryOptions};
+            use crate::catalog::Catalog;
+
+            let metadata = Arc::new(MemoryMetadata::default());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let mem = Arc::new(InMemory::new());
+            let obj_store = Arc::new(CountingReadObjectStore::new(mem));
+            let principal = Principal::local("tenant-hybrid-provenance".into()).unwrap();
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    principal.tenant().to_owned(),
+                    "kek-hybrid-prov".into(),
+                    SecretKey::new([11; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec),
+            )));
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Arc::new(
+                Engine::new(metadata.clone(), blobs.clone())
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_rabitq_compact_candidates(Some(24), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Euclidean,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "hybrid-prov",
+                    &schema,
+                    Vec::new(),
+                    2,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+
+            // Seed shard 0: "shared-doc" at sequence 1 near origin; "s0-same-doc" for same-shard overlap.
+            let w0 = writer_engine
+                .claim_writer(&principal, &shards[0], "w-s0")
+                .await
+                .unwrap();
+            for start in (0..total_docs).step_by(32) {
+                let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                    .map(|row| {
+                        let mut vector = vec![0.0_f32; schema.dimension];
+                        let (key, text, tag) = match row {
+                            0 => (
+                                "shared-doc".to_owned(),
+                                "shard0 shared body commonwords".to_owned(),
+                                "from-shard-0",
+                            ),
+                            1 => {
+                                vector[0] = 0.2;
+                                (
+                                    "s0-same-doc".to_owned(),
+                                    "sameoverlap_unique shard0".to_owned(),
+                                    "same-shard-0",
+                                )
+                            }
+                            2 => {
+                                vector[0] = 100.0;
+                                (
+                                    "s0-lex-top1".to_owned(),
+                                    "lextrunc_tok lextrunc_tok lextrunc_tok lextrunc_tok"
+                                        .to_owned(),
+                                    "s0-lex",
+                                )
+                            }
+                            3 => {
+                                vector[0] = 101.0;
+                                (
+                                    "s0-lex-top2".to_owned(),
+                                    "lextrunc_tok lextrunc_tok lextrunc_tok".to_owned(),
+                                    "s0-lex",
+                                )
+                            }
+                            4 => {
+                                vector[1] = 10.0;
+                                (
+                                    "trunc-diffseq".to_owned(),
+                                    "shard0 trunc body commonwords".to_owned(),
+                                    "from-shard-0",
+                                )
+                            }
+                            _ => {
+                                vector[0] = (row + 20) as f32;
+                                (
+                                    format!("s0-bg-{row:04}"),
+                                    "background filler".to_owned(),
+                                    "bg-0",
+                                )
+                            }
+                        };
+                        Mutation::Upsert {
+                            document: Document {
+                                key,
+                                vector,
+                                text: Some(text),
+                                metadata: BTreeMap::from([
+                                    ("tag".into(), serde_json::json!(tag)),
+                                    ("shard".into(), serde_json::json!(0)),
+                                    ("pad".into(), serde_json::json!("a".repeat(320))),
+                                ]),
+                            },
+                        }
+                    })
+                    .collect();
+                writer_engine
+                    .apply(
+                        &principal,
+                        &shards[0],
+                        &w0,
+                        &format!("s0-{start}"),
+                        mutations,
+                    )
+                    .await
+                    .unwrap();
+            }
+            writer_engine
+                .checkpoint(&principal, &shards[0], &w0, 0)
+                .await
+                .unwrap();
+
+            // Seed shard 1: "shared-doc" at matching sequence 1 for cross-shard fusion overlap, plus
+            // a later apply giving shard 1's "trunc-diffseq" a strictly higher sequence.
+            let w1 = writer_engine
+                .claim_writer(&principal, &shards[1], "w-s1")
+                .await
+                .unwrap();
+            for start in (0..total_docs).step_by(32) {
+                let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                    .map(|row| {
+                        let mut vector = vec![0.0_f32; schema.dimension];
+                        let (key, text, tag) = if row == 0 {
+                            vector[0] = 50.0;
+                            (
+                                "shared-doc".to_owned(),
+                                "lexwin_a lexwin_a lexwin_a".to_owned(),
+                                "from-shard-1",
+                            )
+                        } else if row == 1 {
+                            vector[0] = 200.0;
+                            (
+                                "s1-lex-top1".to_owned(),
+                                "lextrunc_tok lextrunc_tok lextrunc_tok lextrunc_tok".to_owned(),
+                                "s1-lex",
+                            )
+                        } else {
+                            vector[0] = (row + 30) as f32;
+                            (
+                                format!("s1-bg-{row:04}"),
+                                "background filler".to_owned(),
+                                "bg-1",
+                            )
+                        };
+                        Mutation::Upsert {
+                            document: Document {
+                                key,
+                                vector,
+                                text: Some(text),
+                                metadata: BTreeMap::from([
+                                    ("tag".into(), serde_json::json!(tag)),
+                                    ("shard".into(), serde_json::json!(1)),
+                                    ("pad".into(), serde_json::json!("b".repeat(320))),
+                                ]),
+                            },
+                        }
+                    })
+                    .collect();
+                writer_engine
+                    .apply(
+                        &principal,
+                        &shards[1],
+                        &w1,
+                        &format!("s1-{start}"),
+                        mutations,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut s1_trunc_vec = vec![0.0_f32; schema.dimension];
+            s1_trunc_vec[0] = 50.0;
+            let s1_shared_tok = writer_engine
+                .apply(
+                    &principal,
+                    &shards[1],
+                    &w1,
+                    "s1-trunc-higher-seq",
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: "trunc-diffseq".to_owned(),
+                            vector: s1_trunc_vec,
+                            text: Some("lextrunc_tok".to_owned()),
+                            metadata: BTreeMap::from([
+                                ("tag".into(), serde_json::json!("from-shard-1")),
+                                ("shard".into(), serde_json::json!(1)),
+                                ("pad".into(), serde_json::json!("f".repeat(320))),
+                            ]),
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+            assert!(s1_shared_tok.last_sequence > 1);
+            writer_engine
+                .checkpoint(&principal, &shards[1], &w1, 0)
+                .await
+                .unwrap();
+            assert!(blobs.max_rerank_object_bytes.load(Ordering::SeqCst) > 64 * 1024);
+
+            let fixture = ShardedColdFixture {
+                metadata,
+                catalog,
+                obj_store,
+                _blobs: blobs,
+                keys,
+                principal: principal.clone(),
+                schema: schema.clone(),
+                _record: record,
+                shards: shards.clone(),
+                writers: Vec::new(),
+                all_docs: BTreeMap::new(),
+            };
+
+            // (a) Overlapping vector (shard 0) + lexical (shard 1, higher sequence) winner:
+            // fused hit for "shared-doc" must retain shard 0's distance, vector, metadata, text, and facets.
+            let overlap_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let overlap_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(overlap_codec),
+            )));
+            let (_, overlap_api) = build_cold_reader_api_with_store(
+                &fixture,
+                overlap_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let overlap_native = NativeApi::new(overlap_api);
+            let overlap_resp = overlap_native
+                .query_with_options(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-prov".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(vec![0.0_f32; schema.dimension]),
+                        text_query: Some("lexwin_a".into()),
+                        top_k: 2,
+                        filter: None,
+                        fusion: FusionStrategy::Rrf { k: 60 },
+                        include_vector: true,
+                        include_metadata: true,
+                        include_text: true,
+                    },
+                    NativeQueryOptions {
+                        text_fields: None,
+                        consistency: ReadConsistency::Strong,
+                        facets: vec!["tag".into()],
+                    },
+                )
+                .await
+                .unwrap();
+            let shared_a = overlap_resp
+                .hits
+                .iter()
+                .find(|h| h.key == "shared-doc")
+                .expect("shared-doc must appear in overlap hybrid result");
+            assert_eq!(shared_a.vector_rank, Some(1));
+            assert_eq!(shared_a.lexical_rank, Some(1));
+            assert!(shared_a.distance.unwrap().abs() < 1e-5);
+            assert!(shared_a.vector.as_ref().unwrap()[0].abs() < 1e-5);
+            assert_eq!(
+                shared_a.metadata.as_ref().unwrap().get("tag"),
+                Some(&serde_json::json!("from-shard-0"))
+            );
+            assert_eq!(
+                shared_a.text.as_deref(),
+                Some("shard0 shared body commonwords")
+            );
+            assert_eq!(
+                overlap_resp.facets.get("tag"),
+                Some(&vec![
+                    FacetBucket {
+                        value: serde_json::json!("from-shard-0"),
+                        count: 1,
+                    },
+                    FacetBucket {
+                        value: serde_json::json!("same-shard-0"),
+                        count: 1,
+                    },
+                ])
+            );
+
+            // (b) Shard 1 lexical candidate "trunc-diffseq" (strictly higher sequence) is returned by
+            // shard 1's local lexical search but truncated out of global lexical top_k=2; shard 0 wins vector rank 1.
+            // Stage B must materialize shard 0's document (never shard 1's lex_docs!).
+            let mut trunc_qvec = vec![0.0_f32; schema.dimension];
+            trunc_qvec[1] = 10.0;
+            let trunc_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let trunc_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(trunc_codec),
+            )));
+            let (_, trunc_api) = build_cold_reader_api_with_store(
+                &fixture,
+                trunc_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let trunc_native = NativeApi::new(trunc_api);
+            let trunc_resp = trunc_native
+                .query_with_options(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-prov".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(trunc_qvec),
+                        text_query: Some("lextrunc_tok".into()),
+                        top_k: 2,
+                        filter: None,
+                        fusion: FusionStrategy::Linear { alpha: 0.9 },
+                        include_vector: true,
+                        include_metadata: true,
+                        include_text: true,
+                    },
+                    NativeQueryOptions {
+                        text_fields: None,
+                        consistency: ReadConsistency::Strong,
+                        facets: vec!["tag".into()],
+                    },
+                )
+                .await
+                .unwrap();
+            let shared_b = trunc_resp
+                .hits
+                .iter()
+                .find(|h| h.key == "trunc-diffseq")
+                .expect("trunc-diffseq must win fused top_k via vector branch");
+            assert_eq!(shared_b.vector_rank, Some(1));
+            assert_eq!(shared_b.lexical_rank, None);
+            assert!(shared_b.distance.unwrap().abs() < 1e-5);
+            assert!((shared_b.vector.as_ref().unwrap()[1] - 10.0).abs() < 1e-5);
+            assert_eq!(
+                shared_b.metadata.as_ref().unwrap().get("tag"),
+                Some(&serde_json::json!("from-shard-0"))
+            );
+            assert_eq!(
+                shared_b.text.as_deref(),
+                Some("shard0 trunc body commonwords")
+            );
+            let tag_facets_b = trunc_resp.facets.get("tag").unwrap();
+            assert!(
+                tag_facets_b
+                    .iter()
+                    .any(|b| b.value == serde_json::json!("from-shard-0") && b.count == 1)
+            );
+            assert!(
+                !tag_facets_b
+                    .iter()
+                    .any(|b| b.value == serde_json::json!("from-shard-1"))
+            );
+            let s0_touches_b = trunc_blobs
+                .rerank_range_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.contains(&shards[0].index))
+                .count();
+            assert!(
+                s0_touches_b > 1,
+                "shard 0 must undergo Stage B when shard 1 lexical hit was truncated"
+            );
+
+            // (c) Same-shard, same-sequence overlap reuses lexical doc with zero Stage B reads.
+            let mut same_qvec = vec![0.0_f32; schema.dimension];
+            same_qvec[0] = 0.2;
+            let skip_same_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let skip_same_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(skip_same_codec),
+            )));
+            let (_, skip_same_api) = build_cold_reader_api_with_store(
+                &fixture,
+                skip_same_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let skip_same_native = NativeApi::new(skip_same_api);
+            let _ = skip_same_native
+                .query_with_options(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-prov".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(same_qvec.clone()),
+                        text_query: Some("sameoverlap_unique".into()),
+                        top_k: 1,
+                        filter: None,
+                        fusion: FusionStrategy::Rrf { k: 60 },
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                    NativeQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let reuse_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reuse_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(reuse_codec),
+            )));
+            let (_, reuse_api) = build_cold_reader_api_with_store(
+                &fixture,
+                reuse_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            let reuse_native = NativeApi::new(reuse_api);
+            let reuse_resp = reuse_native
+                .query_with_options(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "hybrid-prov".into(),
+                        },
+                        mode: NativeQueryMode::Hybrid,
+                        vector: Some(same_qvec),
+                        text_query: Some("sameoverlap_unique".into()),
+                        top_k: 1,
+                        filter: None,
+                        fusion: FusionStrategy::Rrf { k: 60 },
+                        include_vector: true,
+                        include_metadata: true,
+                        include_text: true,
+                    },
+                    NativeQueryOptions {
+                        text_fields: None,
+                        consistency: ReadConsistency::Strong,
+                        facets: vec!["tag".into()],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(reuse_resp.hits.len(), 1);
+            let same_hit = &reuse_resp.hits[0];
+            assert_eq!(same_hit.key, "s0-same-doc");
+            assert_eq!(same_hit.vector_rank, Some(1));
+            assert_eq!(same_hit.lexical_rank, Some(1));
+            assert!((same_hit.vector.as_ref().unwrap()[0] - 0.2).abs() < 1e-5);
+            assert_eq!(
+                same_hit.metadata.as_ref().unwrap().get("tag"),
+                Some(&serde_json::json!("same-shard-0"))
+            );
+            assert_eq!(same_hit.text.as_deref(), Some("sameoverlap_unique shard0"));
+            assert_eq!(
+                reuse_resp.facets.get("tag"),
+                Some(&vec![FacetBucket {
+                    value: serde_json::json!("same-shard-0"),
+                    count: 1,
+                }])
+            );
+            assert_eq!(
+                reuse_blobs.rerank_totals(),
+                skip_same_blobs.rerank_totals(),
+                "same-shard same-sequence hybrid hit must reuse lexical doc with zero Stage B reads"
+            );
+        }
+
+        #[tokio::test]
+        async fn sharded_incremental_wave_pruning_bounds_unproven_ready_workspace() {
+            use crate::catalog::Catalog;
+
+            let metadata = Arc::new(MemoryMetadata::default());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let mem = Arc::new(InMemory::new());
+            let obj_store = Arc::new(CountingReadObjectStore::new(mem));
+            let principal = Principal::local("tenant-wave-prune-budget".into()).unwrap();
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    principal.tenant().to_owned(),
+                    "kek-wave-prune".into(),
+                    SecretKey::new([13; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec),
+            )));
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Arc::new(
+                Engine::new(metadata.clone(), blobs.clone())
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_rabitq_compact_candidates(Some(8), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Euclidean,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+            let shard_count = 10usize;
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "wave-prune-idx",
+                    &schema,
+                    Vec::new(),
+                    shard_count,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+            let big_text = "t".repeat(56 * 1024);
+            let big_nine_text = format!("shard_nine_lex {}", "t".repeat(55 * 1024));
+            let big_pad = "p".repeat(12 * 1024);
+
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-wave")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(32) {
+                    let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; schema.dimension];
+                            vector[0] = if row == 0 {
+                                0.05 * (s as f32 + 1.0)
+                            } else {
+                                (row + 10) as f32
+                            };
+                            let (tag, text, pad) = if row == 0 {
+                                let body = if s == 9 {
+                                    big_nine_text.clone()
+                                } else {
+                                    big_text.clone()
+                                };
+                                ("keep", Some(body), big_pad.clone())
+                            } else {
+                                ("drop", None, String::new())
+                            };
+                            let mut meta_map = BTreeMap::from([
+                                ("tag".into(), serde_json::json!(tag)),
+                                (
+                                    "n".into(),
+                                    serde_json::json!(if row == 0 { 10 } else { row }),
+                                ),
+                                ("shard".into(), serde_json::json!(s)),
+                            ]);
+                            if !pad.is_empty() {
+                                meta_map.insert("pad".into(), serde_json::json!(pad));
+                            }
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("s{s}-doc-{row:04}"),
+                                    vector,
+                                    text,
+                                    metadata: meta_map,
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(&principal, id, &w, &format!("wp-{s}-{start}"), mutations)
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+
+            let fixture = ShardedColdFixture {
+                metadata,
+                catalog,
+                obj_store,
+                _blobs: blobs,
+                keys,
+                principal: principal.clone(),
+                schema: schema.clone(),
+                _record: record.clone(),
+                shards,
+                writers: Vec::new(),
+                all_docs: BTreeMap::new(),
+            };
+
+            let build_tight_api = |workspace_bytes: u64| {
+                let codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+                let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                    ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(codec),
+                )));
+                let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                    target_posting_bytes: 256 * 1024,
+                    l0_clusters: 1,
+                    l1_per_l0: 1,
+                    samples_per_centroid: 16,
+                    colocated_max_bytes: None,
+                    seed: 7,
+                    ..Default::default()
+                };
+                let tight_limits = EngineLimits {
+                    operations: 1,
+                    cpu_tasks: 1,
+                    background_operations: 1,
+                };
+                let engine = Arc::new(
+                    Engine::with_limits(fixture.metadata.clone(), reader_blobs, tight_limits)
+                        .unwrap()
+                        .with_vector_only_checkpoints(true)
+                        .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                        .with_hierarchical_ivf(hier_opts)
+                        .unwrap()
+                        .with_centroid_probes(4)
+                        .with_rabitq_compact_candidates(Some(8), true)
+                        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                        .with_compact_workspace_budget(workspace_bytes)
+                        .unwrap(),
+                );
+                let api = Arc::new(
+                    Api::new(
+                        engine.clone(),
+                        fixture.catalog.clone(),
+                        ApiConfig {
+                            region: "us-east-1".into(),
+                            account_id: "000000000000".into(),
+                            writer_owner: "wave-prune-reader".into(),
+                        },
+                    )
+                    .unwrap(),
+                );
+                (engine, api)
+            };
+
+            let query_vec = vec![0.0_f32; schema.dimension];
+            let unresolved_filter = Filter::And {
+                filters: vec![
+                    Filter::Eq {
+                        field: "tag".into(),
+                        value: serde_json::json!("keep"),
+                    },
+                    Filter::NumericEq {
+                        field: "n".into(),
+                        value: serde_json::Number::from(10),
+                    },
+                ],
+            };
+
+            // 1. Narrow waves (1 shard/wave across 10 shards) succeed for top_k=3 when
+            // surviving 3 Ready docs (~207 KiB) + 1 active wave (~220 KiB transient) fit inside 520 KiB,
+            // whereas unpruned accumulation across all 10 waves (~690 KiB retained alone) would exceed it.
+            let (shards_engine, shards_api) = build_tight_api(520 * 1024);
+            let mut stage = VectorReadStage::default();
+            let (shard_hits, shard_docs, _) = query_vectors_sharded(
+                &shards_api,
+                &principal,
+                &record,
+                &query_vec,
+                3,
+                Some(&unresolved_filter),
+                None,
+                &mut stage,
+            )
+            .await
+            .expect("multi-wave probe_vector_shards must succeed with incremental pruning");
+            let shard_keys: Vec<&str> = shard_hits.iter().map(|h| h.key.as_str()).collect();
+            assert_eq!(
+                shard_keys,
+                vec!["s0-doc-0000", "s1-doc-0000", "s2-doc-0000"]
+            );
+            assert!(shard_docs.contains_key("s0-doc-0000"));
+            assert_eq!(
+                shards_engine.compact_workspace_budget().reserved_bytes(),
+                0,
+                "workspace reservations must return to zero after probe_vector_shards completion"
+            );
+
+            let (snap_engine, snap_api) = build_tight_api(520 * 1024);
+            let snap_native = NativeApi::new(snap_api);
+            let snap_resp = snap_native
+                .query(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "wave-prune-idx".into(),
+                        },
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(query_vec.clone()),
+                        text_query: None,
+                        top_k: 3,
+                        filter: Some(unresolved_filter.clone()),
+                        fusion: FusionStrategy::default(),
+                        include_vector: false,
+                        include_metadata: true,
+                        include_text: true,
+                    },
+                )
+                .await
+                .expect("multi-wave probe_vector_snapshots must succeed with incremental pruning");
+            let snap_keys: Vec<&str> = snap_resp.hits.iter().map(|h| h.key.as_str()).collect();
+            assert_eq!(snap_keys, vec!["s0-doc-0000", "s1-doc-0000", "s2-doc-0000"]);
+            assert!(snap_resp.hits.iter().all(|h| h.metadata.is_some()));
+            assert!(snap_resp.hits.iter().all(|h| h.text.is_some()));
+            assert_eq!(
+                snap_engine.compact_workspace_budget().reserved_bytes(),
+                0,
+                "workspace reservations must return to zero after probe_vector_snapshots completion"
+            );
+
+            // 2. Tightening the workspace below surviving retained Ready docs + active wave (280 KiB)
+            // allows Wave 0 (~220 KiB) but fails cleanly with Error::Capacity once retained Ready docs
+            // accumulate across waves, leaking zero reserved bytes.
+            let (cap_shards_engine, cap_shards_api) = build_tight_api(280 * 1024);
+            let mut cap_stage = VectorReadStage::default();
+            let cap_shards_err = query_vectors_sharded(
+                &cap_shards_api,
+                &principal,
+                &record,
+                &query_vec,
+                3,
+                Some(&unresolved_filter),
+                None,
+                &mut cap_stage,
+            )
+            .await
+            .expect_err("tight workspace below surviving Ready docs must fail probe_vector_shards");
+            assert!(
+                matches!(cap_shards_err, Error::Capacity(_)),
+                "expected Error::Capacity, got {cap_shards_err:?}"
+            );
+            assert_eq!(
+                cap_shards_engine
+                    .compact_workspace_budget()
+                    .reserved_bytes(),
+                0
+            );
+
+            let (cap_snap_engine, cap_snap_api) = build_tight_api(280 * 1024);
+            let cap_snap_native = NativeApi::new(cap_snap_api);
+            let cap_snap_err = cap_snap_native
+                .query(
+                    &principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "wave-prune-idx".into(),
+                        },
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(query_vec.clone()),
+                        text_query: None,
+                        top_k: 3,
+                        filter: Some(unresolved_filter.clone()),
+                        fusion: FusionStrategy::default(),
+                        include_vector: false,
+                        include_metadata: true,
+                        include_text: true,
+                    },
+                )
+                .await
+                .expect_err(
+                    "tight workspace below surviving Ready docs must fail probe_vector_snapshots",
+                );
+            assert!(
+                matches!(cap_snap_err, Error::Capacity(_)),
+                "expected Error::Capacity, got {cap_snap_err:?}"
+            );
+            assert_eq!(
+                cap_snap_engine.compact_workspace_budget().reserved_bytes(),
+                0
+            );
+
+            #[cfg(feature = "lexical-search")]
+            {
+                let (hyb_engine, hyb_api) = build_tight_api(520 * 1024);
+                let hyb_native = NativeApi::new(hyb_api);
+                let hyb_resp = hyb_native
+                    .query(
+                        &principal,
+                        NativeQueryRequest {
+                            namespace: NamespaceRef {
+                                namespace: "bucket".into(),
+                                index: "wave-prune-idx".into(),
+                            },
+                            mode: NativeQueryMode::Hybrid,
+                            vector: Some(query_vec.clone()),
+                            text_query: Some("shard_nine_lex".into()),
+                            top_k: 3,
+                            filter: Some(unresolved_filter.clone()),
+                            fusion: FusionStrategy::Rrf { k: 60 },
+                            include_vector: false,
+                            include_metadata: true,
+                            include_text: true,
+                        },
+                    )
+                    .await
+                    .expect("hybrid scatter must succeed with incremental wave pruning");
+                assert_eq!(hyb_resp.hits.len(), 3);
+                assert!(hyb_resp.hits.iter().all(|h| h.metadata.is_some()));
+                assert!(hyb_resp.hits.iter().all(|h| h.text.is_some()));
+                assert_eq!(hyb_engine.compact_workspace_budget().reserved_bytes(), 0);
+
+                let (cap_hyb_engine, cap_hyb_api) = build_tight_api(280 * 1024);
+                let cap_hyb_native = NativeApi::new(cap_hyb_api);
+                let cap_hyb_err = cap_hyb_native
+                    .query(
+                        &principal,
+                        NativeQueryRequest {
+                            namespace: NamespaceRef {
+                                namespace: "bucket".into(),
+                                index: "wave-prune-idx".into(),
+                            },
+                            mode: NativeQueryMode::Hybrid,
+                            vector: Some(query_vec),
+                            text_query: Some("shard_nine_lex".into()),
+                            top_k: 3,
+                            filter: Some(unresolved_filter),
+                            fusion: FusionStrategy::Rrf { k: 60 },
+                            include_vector: false,
+                            include_metadata: true,
+                            include_text: true,
+                        },
+                    )
+                    .await
+                    .expect_err("tight workspace below surviving Ready docs must fail hybrid");
+                assert!(
+                    matches!(cap_hyb_err, Error::Capacity(_)),
+                    "expected Error::Capacity, got {cap_hyb_err:?}"
+                );
+                assert_eq!(
+                    cap_hyb_engine.compact_workspace_budget().reserved_bytes(),
+                    0
+                );
+            }
+            #[cfg(not(feature = "lexical-search"))]
+            let _ = (query_vec, unresolved_filter);
         }
     }
 }

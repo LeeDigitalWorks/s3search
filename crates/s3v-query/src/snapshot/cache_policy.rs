@@ -1,0 +1,1190 @@
+use lru::LruCache;
+use parking_lot::Mutex as ParkingMutex;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+pub(crate) const CLASS_COUNT: usize = 13;
+
+const POLICY_SHARDS: usize = 16;
+const SHARD_FLUSH_STRIDE: u64 = 64;
+const DEFAULT_EPOCH_OBSERVATIONS: u64 = 4_096;
+const DEFAULT_MAX_GHOST_ENTRIES_PER_CLASS: usize = 512;
+const GHOST_STALE_EPOCHS: u32 = 8;
+const EWMA_DENOM: u128 = 8;
+const MIN_MARGINAL_ADVANTAGE_PCT: u128 = 120;
+const REQUIRED_CONSECUTIVE_WINS: u8 = 2;
+const REVERSAL_COOLDOWN_EPOCHS: u64 = 2;
+const MAX_SHIFT_DIVISOR: usize = 50; // 2% of aggregate budget per epoch.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub(crate) enum CacheClass {
+    Directory = 0,
+    PackedPages = 1,
+    PointRecords = 2,
+    CentroidPages = 3,
+    CompactCandidates = 4,
+    CompactRerank = 5,
+    HierarchicalL1 = 6,
+    PostingFilters = 7,
+    ColumnarIndexes = 8,
+    Wal = 9,
+    Replay = 10,
+    DeltaOverlay = 11,
+    FilteredPages = 12,
+}
+
+impl CacheClass {
+    pub(crate) const ALL: [Self; CLASS_COUNT] = [
+        Self::Directory,
+        Self::PackedPages,
+        Self::PointRecords,
+        Self::CentroidPages,
+        Self::CompactCandidates,
+        Self::CompactRerank,
+        Self::HierarchicalL1,
+        Self::PostingFilters,
+        Self::ColumnarIndexes,
+        Self::Wal,
+        Self::Replay,
+        Self::DeltaOverlay,
+        Self::FilteredPages,
+    ];
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn from_index(idx: usize) -> Option<Self> {
+        if idx < CLASS_COUNT {
+            Some(Self::ALL[idx])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_probationary(self) -> bool {
+        matches!(self, Self::HierarchicalL1 | Self::PostingFilters)
+    }
+
+    #[inline]
+    pub(crate) const fn is_metadata_tier(self) -> bool {
+        matches!(
+            self,
+            Self::Directory | Self::HierarchicalL1 | Self::PostingFilters | Self::ColumnarIndexes
+        )
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachePolicySnapshot {
+    pub epoch: u64,
+    pub targets: [usize; CLASS_COUNT],
+    pub rerank_floor: usize,
+    pub metadata_ceiling: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GhostEntry {
+    pub fingerprint: u64,
+    pub tenant_fingerprint: u64,
+    pub charge: u32,
+    pub estimated_work: u32,
+    pub epoch: u32,
+}
+
+pub(crate) struct BoundedGhostHistory {
+    max_entries: usize,
+    max_charge_bytes: usize,
+    total_charge_bytes: usize,
+    entries: LruCache<u64, GhostEntry>,
+}
+
+impl BoundedGhostHistory {
+    pub(crate) fn new(max_entries: usize, max_charge_bytes: usize) -> Self {
+        let cap = NonZeroUsize::new(max_entries.max(1)).expect("non-zero ghost capacity");
+        Self {
+            max_entries,
+            max_charge_bytes,
+            total_charge_bytes: 0,
+            entries: LruCache::new(cap),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn total_charge_bytes(&self) -> usize {
+        self.total_charge_bytes
+    }
+
+    pub(crate) fn record(&mut self, entry: GhostEntry) {
+        if self.max_entries == 0 || self.max_charge_bytes == 0 || entry.charge == 0 {
+            return;
+        }
+        let entry_charge = entry.charge as usize;
+        if entry_charge > self.max_charge_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.pop(&entry.fingerprint) {
+            self.total_charge_bytes = self.total_charge_bytes.saturating_sub(old.charge as usize);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_charge_bytes.saturating_add(entry_charge) > self.max_charge_bytes
+        {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.total_charge_bytes = self
+                .total_charge_bytes
+                .saturating_sub(evicted.charge as usize);
+        }
+        if self.entries.len() < self.max_entries
+            && self.total_charge_bytes.saturating_add(entry_charge) <= self.max_charge_bytes
+        {
+            self.total_charge_bytes = self.total_charge_bytes.saturating_add(entry_charge);
+            self.entries.put(entry.fingerprint, entry);
+        }
+    }
+
+    pub(crate) fn pop_if_match(
+        &mut self,
+        fingerprint: u64,
+        tenant_fingerprint: u64,
+        current_epoch: u32,
+    ) -> Option<GhostEntry> {
+        let existing = self.entries.peek(&fingerprint).copied()?;
+        if existing.tenant_fingerprint != tenant_fingerprint {
+            return None;
+        }
+        let removed = self.entries.pop(&fingerprint)?;
+        self.total_charge_bytes = self
+            .total_charge_bytes
+            .saturating_sub(removed.charge as usize);
+        if current_epoch.saturating_sub(removed.epoch) <= GHOST_STALE_EPOCHS {
+            Some(removed)
+        } else {
+            None
+        }
+    }
+}
+
+struct ClassGhostSlot {
+    len_hint: AtomicUsize,
+    inner: ParkingMutex<BoundedGhostHistory>,
+}
+
+impl ClassGhostSlot {
+    fn new(max_entries: usize, max_charge_bytes: usize) -> Self {
+        Self {
+            len_hint: AtomicUsize::new(0),
+            inner: ParkingMutex::new(BoundedGhostHistory::new(max_entries, max_charge_bytes)),
+        }
+    }
+
+    #[inline]
+    fn len_hint(&self) -> usize {
+        self.len_hint.load(Relaxed)
+    }
+
+    fn record(&self, entry: GhostEntry) {
+        let Some(mut guard) = self.inner.try_lock() else {
+            return;
+        };
+        guard.record(entry);
+        self.len_hint.store(guard.len(), Release);
+    }
+
+    fn try_pop_if_match(
+        &self,
+        fingerprint: u64,
+        tenant_fingerprint: u64,
+        current_epoch: u32,
+    ) -> Option<GhostEntry> {
+        if self.len_hint.load(Relaxed) == 0 {
+            return None;
+        }
+        let mut guard = self.inner.try_lock()?;
+        let popped = guard.pop_if_match(fingerprint, tenant_fingerprint, current_epoch);
+        self.len_hint.store(guard.len(), Release);
+        popped
+    }
+}
+
+#[derive(Default)]
+struct ShardClassCounters {
+    hits: AtomicU64,
+    hit_work_us: AtomicU64,
+    hit_bytes: AtomicU64,
+    misses: AtomicU64,
+    ghost_hits: AtomicU64,
+    ghost_hit_work_us: AtomicU64,
+    ghost_hit_bytes: AtomicU64,
+    rejections: AtomicU64,
+}
+
+#[repr(align(64))]
+struct PolicyShard {
+    obs: AtomicU64,
+    classes: [ShardClassCounters; CLASS_COUNT],
+}
+
+impl Default for PolicyShard {
+    fn default() -> Self {
+        Self {
+            obs: AtomicU64::new(0),
+            classes: std::array::from_fn(|_| ShardClassCounters::default()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClassTotals {
+    hits: u64,
+    hit_work_us: u64,
+    misses: u64,
+    ghost_hits: u64,
+    ghost_hit_work_us: u64,
+    ghost_hit_bytes: u64,
+    rejections: u64,
+}
+
+struct PolicyEngineState {
+    epoch: u64,
+    targets: [usize; CLASS_COUNT],
+    min_floors: [usize; CLASS_COUNT],
+    rerank_floor: usize,
+    metadata_ceiling: usize,
+    prev_totals: [ClassTotals; CLASS_COUNT],
+    ewma_benefit: [u128; CLASS_COUNT],
+    probation_streak: [u8; CLASS_COUNT],
+    pending_winner: Option<CacheClass>,
+    consecutive_wins: u8,
+    last_gain_epoch: [Option<u64>; CLASS_COUNT],
+    last_loss_epoch: [Option<u64>; CLASS_COUNT],
+}
+
+pub(crate) struct AdaptivePoolPolicy {
+    limit: usize,
+    epoch_observations: u64,
+    epoch: AtomicU64,
+    pending_obs: AtomicU64,
+    published_rerank_floor: AtomicUsize,
+    published_metadata_ceiling: AtomicUsize,
+    dir_bytes: Arc<AtomicUsize>,
+    class_resident_bytes: [AtomicUsize; CLASS_COUNT],
+    shards: [PolicyShard; POLICY_SHARDS],
+    ghosts: [ClassGhostSlot; CLASS_COUNT],
+    recompute_lock: ParkingMutex<()>,
+    state: ParkingMutex<PolicyEngineState>,
+}
+
+#[inline]
+pub(crate) fn metadata_ceiling_default(limit: usize) -> usize {
+    (limit / 8)
+        .saturating_mul(3)
+        .saturating_add(((limit % 8) * 3) / 8)
+}
+
+#[inline]
+pub(crate) fn rerank_floor_default(limit: usize) -> usize {
+    limit / 4
+}
+
+#[inline]
+pub(crate) fn tenant_fingerprint(tenant: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in tenant.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+pub(crate) fn estimate_work_us(class: CacheClass, bytes: usize) -> u32 {
+    let (rtt_us, decode_divisor): (u64, u64) = match class {
+        CacheClass::Directory => (2_000, 256),
+        CacheClass::PackedPages => (4_000, 64),
+        CacheClass::PointRecords => (1_200, 128),
+        CacheClass::CentroidPages => (4_000, 96),
+        CacheClass::CompactCandidates => (4_000, 96),
+        CacheClass::CompactRerank => (4_000, 48),
+        CacheClass::HierarchicalL1 => (2_000, 192),
+        CacheClass::PostingFilters => (2_000, 256),
+        CacheClass::ColumnarIndexes => (2_500, 128),
+        CacheClass::Wal => (3_000, 96),
+        CacheClass::Replay => (3_500, 64),
+        CacheClass::DeltaOverlay => (3_000, 96),
+        CacheClass::FilteredPages => (3_000, 96),
+    };
+    let transfer_decode_us = (bytes as u64) / decode_divisor.max(1);
+    let total = rtt_us.saturating_add(transfer_decode_us).max(1);
+    total.min(u64::from(u32::MAX)) as u32
+}
+
+fn initial_targets_and_floors(limit: usize) -> ([usize; CLASS_COUNT], [usize; CLASS_COUNT]) {
+    let mut targets = [0usize; CLASS_COUNT];
+    let mut floors = [0usize; CLASS_COUNT];
+    if limit == 0 {
+        return (targets, floors);
+    }
+    let meta_cap = metadata_ceiling_default(limit);
+    let dir_target = meta_cap / 2;
+    let l1_target = meta_cap / 3;
+    let filter_target = meta_cap / 12;
+    let col_target = meta_cap
+        .saturating_sub(dir_target)
+        .saturating_sub(l1_target)
+        .saturating_sub(filter_target);
+
+    let rerank_target = rerank_floor_default(limit);
+    let bulk_budget = limit.saturating_sub(meta_cap).saturating_sub(rerank_target);
+    let cand_target = (bulk_budget / 8).saturating_mul(3);
+    let packed_target = bulk_budget / 6;
+    let wal_target = bulk_budget / 8;
+    let point_target = bulk_budget / 16;
+    let centroid_target = bulk_budget / 16;
+    let overlay_target = bulk_budget / 16;
+    let filtered_target = bulk_budget / 16;
+    let replay_target = 0;
+
+    targets[CacheClass::Directory.index()] = dir_target;
+    targets[CacheClass::HierarchicalL1.index()] = l1_target;
+    targets[CacheClass::PostingFilters.index()] = filter_target;
+    targets[CacheClass::ColumnarIndexes.index()] = col_target;
+    targets[CacheClass::CompactRerank.index()] = rerank_target;
+    targets[CacheClass::CompactCandidates.index()] = cand_target;
+    targets[CacheClass::PackedPages.index()] = packed_target;
+    targets[CacheClass::Wal.index()] = wal_target;
+    targets[CacheClass::PointRecords.index()] = point_target;
+    targets[CacheClass::CentroidPages.index()] = centroid_target;
+    targets[CacheClass::DeltaOverlay.index()] = overlay_target;
+    targets[CacheClass::FilteredPages.index()] = filtered_target;
+    targets[CacheClass::Replay.index()] = replay_target;
+
+    let assigned: usize = targets.iter().sum();
+    let remainder = limit.saturating_sub(assigned);
+    targets[CacheClass::CompactCandidates.index()] =
+        targets[CacheClass::CompactCandidates.index()].saturating_add(remainder);
+
+    floors[CacheClass::Directory.index()] = dir_target;
+    floors[CacheClass::CompactRerank.index()] = limit / 8;
+    floors[CacheClass::CompactCandidates.index()] = limit / 16;
+    (targets, floors)
+}
+
+impl AdaptivePoolPolicy {
+    pub(crate) fn new(limit: usize, dir_bytes: Arc<AtomicUsize>) -> Arc<Self> {
+        Self::with_epoch_observations(limit, dir_bytes, DEFAULT_EPOCH_OBSERVATIONS)
+    }
+
+    pub(crate) fn with_epoch_observations(
+        limit: usize,
+        dir_bytes: Arc<AtomicUsize>,
+        epoch_observations: u64,
+    ) -> Arc<Self> {
+        let rerank_floor = rerank_floor_default(limit);
+        let metadata_ceiling = metadata_ceiling_default(limit);
+        let (targets, min_floors) = initial_targets_and_floors(limit);
+        let ghost_byte_cap = if limit == 0 { 0 } else { limit };
+        let ghost_entry_cap = if limit == 0 {
+            0
+        } else {
+            DEFAULT_MAX_GHOST_ENTRIES_PER_CLASS
+        };
+        Arc::new(Self {
+            limit,
+            epoch_observations: epoch_observations.max(1),
+            epoch: AtomicU64::new(0),
+            pending_obs: AtomicU64::new(0),
+            published_rerank_floor: AtomicUsize::new(rerank_floor),
+            published_metadata_ceiling: AtomicUsize::new(metadata_ceiling),
+            dir_bytes,
+            class_resident_bytes: std::array::from_fn(|_| AtomicUsize::new(0)),
+            shards: std::array::from_fn(|_| PolicyShard::default()),
+            ghosts: std::array::from_fn(|_| ClassGhostSlot::new(ghost_entry_cap, ghost_byte_cap)),
+            recompute_lock: ParkingMutex::new(()),
+            state: ParkingMutex::new(PolicyEngineState {
+                epoch: 0,
+                targets,
+                min_floors,
+                rerank_floor,
+                metadata_ceiling,
+                prev_totals: [ClassTotals::default(); CLASS_COUNT],
+                ewma_benefit: [0; CLASS_COUNT],
+                probation_streak: [0; CLASS_COUNT],
+                pending_winner: None,
+                consecutive_wins: 0,
+                last_gain_epoch: [None; CLASS_COUNT],
+                last_loss_epoch: [None; CLASS_COUNT],
+            }),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn rerank_floor(&self) -> usize {
+        self.published_rerank_floor.load(Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn metadata_ceiling(&self) -> usize {
+        self.published_metadata_ceiling.load(Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn add_resident_bytes(&self, class: CacheClass, bytes: usize) {
+        if bytes > 0 {
+            self.class_resident_bytes[class.index()].fetch_add(bytes, Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sub_resident_bytes(&self, class: CacheClass, bytes: usize) {
+        if bytes > 0 {
+            self.class_resident_bytes[class.index()].fetch_sub(bytes, Release);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn class_resident_bytes(&self, class: CacheClass) -> usize {
+        self.class_resident_bytes[class.index()].load(Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot(&self) -> CachePolicySnapshot {
+        let guard = self.state.lock();
+        CachePolicySnapshot {
+            epoch: guard.epoch,
+            targets: guard.targets,
+            rerank_floor: guard.rerank_floor,
+            metadata_ceiling: guard.metadata_ceiling,
+        }
+    }
+
+    /// Hot-path cache hit observation: zero mutex locks, zero allocations, per-shard atomics only.
+    #[inline]
+    pub(crate) fn record_hit(&self, class: CacheClass, shard_hint: usize, charge: usize) {
+        let shard = &self.shards[shard_hint & (POLICY_SHARDS - 1)];
+        let c = &shard.classes[class.index()];
+        let work = u64::from(estimate_work_us(class, charge));
+        c.hits.fetch_add(1, Relaxed);
+        c.hit_work_us.fetch_add(work, Relaxed);
+        c.hit_bytes.fetch_add(charge as u64, Relaxed);
+        let prev = shard.obs.fetch_add(1, Relaxed);
+        if (prev & (SHARD_FLUSH_STRIDE - 1)) == (SHARD_FLUSH_STRIDE - 1) {
+            self.pending_obs.fetch_add(SHARD_FLUSH_STRIDE, Relaxed);
+        }
+    }
+
+    /// Cache miss observation (with optional lock-free hint check into per-class ghost history).
+    #[inline]
+    pub(crate) fn record_miss(
+        &self,
+        class: CacheClass,
+        shard_hint: usize,
+        fingerprint: u64,
+        tenant_fp: u64,
+    ) {
+        let shard = &self.shards[shard_hint & (POLICY_SHARDS - 1)];
+        let c = &shard.classes[class.index()];
+        c.misses.fetch_add(1, Relaxed);
+        let current_epoch = self.epoch.load(Acquire) as u32;
+        if let Some(entry) =
+            self.ghosts[class.index()].try_pop_if_match(fingerprint, tenant_fp, current_epoch)
+        {
+            c.ghost_hits.fetch_add(1, Relaxed);
+            c.ghost_hit_work_us
+                .fetch_add(u64::from(entry.estimated_work), Relaxed);
+            c.ghost_hit_bytes
+                .fetch_add(u64::from(entry.charge), Relaxed);
+        }
+        let prev = shard.obs.fetch_add(1, Relaxed);
+        if (prev & (SHARD_FLUSH_STRIDE - 1)) == (SHARD_FLUSH_STRIDE - 1) {
+            self.flush_shard_obs(SHARD_FLUSH_STRIDE);
+        }
+    }
+
+    /// Check ghost history on direct insert paths (outside hot `get_charged_ref`).
+    #[inline]
+    pub(crate) fn record_insert_ghost_check(
+        &self,
+        class: CacheClass,
+        shard_hint: usize,
+        fingerprint: u64,
+        tenant_fp: u64,
+    ) {
+        if self.ghosts[class.index()].len_hint() != 0 {
+            let current_epoch = self.epoch.load(Acquire) as u32;
+            if let Some(entry) =
+                self.ghosts[class.index()].try_pop_if_match(fingerprint, tenant_fp, current_epoch)
+            {
+                let shard = &self.shards[shard_hint & (POLICY_SHARDS - 1)];
+                let c = &shard.classes[class.index()];
+                c.ghost_hits.fetch_add(1, Relaxed);
+                c.ghost_hit_work_us
+                    .fetch_add(u64::from(entry.estimated_work), Relaxed);
+                c.ghost_hit_bytes
+                    .fetch_add(u64::from(entry.charge), Relaxed);
+            }
+        }
+        if self.pending_obs.load(Relaxed) >= self.epoch_observations {
+            self.try_recompute_epoch();
+        }
+    }
+
+    pub(crate) fn record_eviction(
+        &self,
+        class: CacheClass,
+        fingerprint: u64,
+        tenant_fp: u64,
+        charge: usize,
+    ) {
+        if self.limit == 0 || charge == 0 || charge > self.limit {
+            return;
+        }
+        let entry = GhostEntry {
+            fingerprint,
+            tenant_fingerprint: tenant_fp,
+            charge: charge.min(u32::MAX as usize) as u32,
+            estimated_work: estimate_work_us(class, charge),
+            epoch: self.epoch.load(Acquire) as u32,
+        };
+        self.ghosts[class.index()].record(entry);
+    }
+
+    pub(crate) fn record_rejection(
+        &self,
+        class: CacheClass,
+        shard_hint: usize,
+        fingerprint: u64,
+        tenant_fp: u64,
+        charge: usize,
+    ) {
+        let shard = &self.shards[shard_hint & (POLICY_SHARDS - 1)];
+        let c = &shard.classes[class.index()];
+        c.rejections.fetch_add(1, Relaxed);
+        self.record_eviction(class, fingerprint, tenant_fp, charge);
+        let prev = shard.obs.fetch_add(1, Relaxed);
+        if (prev & (SHARD_FLUSH_STRIDE - 1)) == (SHARD_FLUSH_STRIDE - 1) {
+            self.flush_shard_obs(SHARD_FLUSH_STRIDE);
+        }
+    }
+
+    #[inline]
+    fn flush_shard_obs(&self, count: u64) {
+        let total = self.pending_obs.fetch_add(count, Relaxed) + count;
+        if total >= self.epoch_observations {
+            self.try_recompute_epoch();
+        }
+    }
+
+    pub(crate) fn try_recompute_epoch(&self) {
+        let Some(_recompute) = self.recompute_lock.try_lock() else {
+            return;
+        };
+        if self.pending_obs.load(Relaxed) < self.epoch_observations {
+            return;
+        }
+        self.pending_obs.store(0, Relaxed);
+        self.recompute_epoch_locked();
+    }
+
+    /// Force an epoch recomputation (useful in trace simulations and deterministic tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn force_recompute_epoch(&self) {
+        let _recompute = self.recompute_lock.lock();
+        self.pending_obs.store(0, Relaxed);
+        self.recompute_epoch_locked();
+    }
+
+    fn collect_totals(&self) -> [ClassTotals; CLASS_COUNT] {
+        let mut out = [ClassTotals::default(); CLASS_COUNT];
+        for shard in &self.shards {
+            for (idx, c) in shard.classes.iter().enumerate() {
+                out[idx].hits = out[idx].hits.saturating_add(c.hits.load(Relaxed));
+                out[idx].hit_work_us = out[idx]
+                    .hit_work_us
+                    .saturating_add(c.hit_work_us.load(Relaxed));
+                out[idx].misses = out[idx].misses.saturating_add(c.misses.load(Relaxed));
+                out[idx].ghost_hits = out[idx]
+                    .ghost_hits
+                    .saturating_add(c.ghost_hits.load(Relaxed));
+                out[idx].ghost_hit_work_us = out[idx]
+                    .ghost_hit_work_us
+                    .saturating_add(c.ghost_hit_work_us.load(Relaxed));
+                out[idx].ghost_hit_bytes = out[idx]
+                    .ghost_hit_bytes
+                    .saturating_add(c.ghost_hit_bytes.load(Relaxed));
+                out[idx].rejections = out[idx]
+                    .rejections
+                    .saturating_add(c.rejections.load(Relaxed));
+            }
+        }
+        out
+    }
+
+    fn recompute_epoch_locked(&self) {
+        let totals = self.collect_totals();
+        let dir_used = self.dir_bytes.load(Acquire).min(self.limit);
+        let mut state = self.state.lock();
+        state.epoch = state.epoch.saturating_add(1);
+        let next_epoch = state.epoch;
+        self.epoch.store(next_epoch, Release);
+
+        if self.limit == 0 {
+            state.rerank_floor = 0;
+            state.metadata_ceiling = 0;
+            state.prev_totals = totals;
+            self.published_rerank_floor.store(0, Release);
+            self.published_metadata_ceiling.store(0, Release);
+            return;
+        }
+
+        let mut delta_ghost_work = [0u64; CLASS_COUNT];
+        let mut delta_hit_work = [0u64; CLASS_COUNT];
+        let mut delta_rejections = [0u64; CLASS_COUNT];
+        let mut sample_benefit = [0u128; CLASS_COUNT];
+
+        for (idx, class) in CacheClass::ALL.iter().enumerate() {
+            let cur = totals[idx];
+            let prev = state.prev_totals[idx];
+            let d_hit_work = cur.hit_work_us.saturating_sub(prev.hit_work_us);
+            let d_ghost_work = cur.ghost_hit_work_us.saturating_sub(prev.ghost_hit_work_us);
+            let d_ghost_bytes = cur.ghost_hit_bytes.saturating_sub(prev.ghost_hit_bytes);
+            let d_rejects = cur.rejections.saturating_sub(prev.rejections);
+
+            delta_hit_work[idx] = d_hit_work;
+            delta_ghost_work[idx] = d_ghost_work;
+            delta_rejections[idx] = d_rejects;
+
+            let resident = self.class_resident_bytes[idx].load(Acquire);
+            let ghost_rate = if d_ghost_work > 0 && d_ghost_bytes > 0 {
+                u128::from(d_ghost_work).saturating_mul(1024) / u128::from(d_ghost_bytes).max(1)
+            } else {
+                0
+            };
+            let hit_rate = if d_hit_work > 0 {
+                let denom = resident.max(state.targets[idx] / 4).max(1024);
+                u128::from(d_hit_work).saturating_mul(1024) / (denom as u128)
+            } else {
+                0
+            };
+
+            let mut raw = ghost_rate.saturating_add(hit_rate);
+            if class.is_probationary() {
+                if d_ghost_work > 0 || d_hit_work > 0 {
+                    state.probation_streak[idx] = state.probation_streak[idx].saturating_add(1);
+                } else {
+                    state.probation_streak[idx] = 0;
+                }
+                if state.probation_streak[idx] < REQUIRED_CONSECUTIVE_WINS {
+                    raw /= 4;
+                } else {
+                    raw /= 2;
+                }
+            }
+            sample_benefit[idx] = raw;
+            state.ewma_benefit[idx] = (state.ewma_benefit[idx]
+                .saturating_mul(EWMA_DENOM - 1)
+                .saturating_add(raw))
+                / EWMA_DENOM;
+        }
+        state.prev_totals = totals;
+
+        let max_meta_cap = self.limit / 2;
+        let current_meta_target: usize = CacheClass::ALL
+            .iter()
+            .filter(|c| c.is_metadata_tier())
+            .map(|c| state.targets[c.index()])
+            .sum();
+
+        let mut best_winner: Option<(CacheClass, u128)> = None;
+        for class in CacheClass::ALL {
+            if class == CacheClass::Directory {
+                continue;
+            }
+            let idx = class.index();
+            let resident = self.class_resident_bytes[idx].load(Acquire);
+            let has_demand = delta_ghost_work[idx] > 0
+                || delta_rejections[idx] > 0
+                || (delta_hit_work[idx] > 0
+                    && resident >= state.targets[idx].saturating_mul(7) / 8);
+            if !has_demand {
+                continue;
+            }
+            if class.is_metadata_tier() && current_meta_target >= max_meta_cap {
+                continue;
+            }
+            let score = state.ewma_benefit[idx];
+            if score > 0 && best_winner.is_none_or(|(_, best)| score > best) {
+                best_winner = Some((class, score));
+            }
+        }
+
+        if let Some((winner, winner_score)) = best_winner {
+            let winner_idx = winner.index();
+            let winner_in_cooldown = state.last_loss_epoch[winner_idx]
+                .is_some_and(|e| next_epoch.saturating_sub(e) <= REVERSAL_COOLDOWN_EPOCHS);
+
+            let mut best_donor: Option<(CacheClass, u128)> = None;
+            for class in CacheClass::ALL {
+                if class == CacheClass::Directory || class == winner {
+                    continue;
+                }
+                let idx = class.index();
+                if state.targets[idx] <= state.min_floors[idx] {
+                    continue;
+                }
+                if state.last_gain_epoch[idx]
+                    .is_some_and(|e| next_epoch.saturating_sub(e) <= REVERSAL_COOLDOWN_EPOCHS)
+                {
+                    continue;
+                }
+                // Probationary filter/L1 classes must not steal from active rerank/candidate caches
+                // while those caches are still delivering work.
+                if winner.is_probationary()
+                    && matches!(
+                        class,
+                        CacheClass::CompactRerank | CacheClass::CompactCandidates
+                    )
+                    && (delta_hit_work[idx] > 0 || delta_ghost_work[idx] > 0)
+                {
+                    continue;
+                }
+                let donor_score = state.ewma_benefit[idx];
+                let qualifies = winner_score.saturating_mul(100)
+                    >= donor_score.saturating_mul(MIN_MARGINAL_ADVANTAGE_PCT);
+                if qualifies
+                    && best_donor.is_none_or(|(cur_donor, cur_score)| {
+                        (delta_ghost_work[idx] > 0, donor_score, idx)
+                            < (
+                                delta_ghost_work[cur_donor.index()] > 0,
+                                cur_score,
+                                cur_donor.index(),
+                            )
+                    })
+                {
+                    best_donor = Some((class, donor_score));
+                }
+            }
+
+            if let Some((donor, _)) = best_donor {
+                if state.pending_winner == Some(winner) {
+                    state.consecutive_wins = state.consecutive_wins.saturating_add(1);
+                } else {
+                    state.pending_winner = Some(winner);
+                    state.consecutive_wins = 1;
+                }
+
+                if !winner_in_cooldown && state.consecutive_wins >= REQUIRED_CONSECUTIVE_WINS {
+                    let max_shift = self.limit / MAX_SHIFT_DIVISOR;
+                    let donor_idx = donor.index();
+                    let donor_slack =
+                        state.targets[donor_idx].saturating_sub(state.min_floors[donor_idx]);
+                    let mut shift = max_shift.min(donor_slack);
+                    if winner.is_metadata_tier() && !donor.is_metadata_tier() {
+                        shift = shift.min(max_meta_cap.saturating_sub(current_meta_target));
+                    }
+                    if shift > 0 {
+                        state.targets[donor_idx] -= shift;
+                        state.targets[winner_idx] += shift;
+                        state.last_gain_epoch[winner_idx] = Some(next_epoch);
+                        state.last_loss_epoch[donor_idx] = Some(next_epoch);
+                    }
+                }
+            } else {
+                state.pending_winner = None;
+                state.consecutive_wins = 0;
+            }
+        } else {
+            state.pending_winner = None;
+            state.consecutive_wins = 0;
+        }
+
+        let max_shift = self.limit / MAX_SHIFT_DIVISOR;
+        let min_rerank_floor = self.limit / 8;
+        let max_rerank_floor = self.limit / 2;
+        let desired_rerank = state.targets[CacheClass::CompactRerank.index()]
+            .clamp(min_rerank_floor, max_rerank_floor);
+        let new_rerank_floor = move_bounded(state.rerank_floor, desired_rerank, max_shift);
+
+        let default_meta = metadata_ceiling_default(self.limit);
+        let min_meta = (self.limit / 4).max(dir_used).min(self.limit);
+        let max_meta = (self.limit / 2)
+            .min(self.limit.saturating_sub(new_rerank_floor))
+            .max(dir_used)
+            .min(self.limit);
+        let meta_target_sum: usize = CacheClass::ALL
+            .iter()
+            .filter(|c| c.is_metadata_tier())
+            .map(|c| state.targets[c.index()])
+            .sum();
+        let desired_meta = meta_target_sum
+            .max(default_meta.min(max_meta))
+            .clamp(min_meta, max_meta.max(min_meta));
+        let new_meta_ceiling = move_bounded(state.metadata_ceiling, desired_meta, max_shift)
+            .max(dir_used)
+            .min(self.limit);
+
+        state.rerank_floor = new_rerank_floor;
+        state.metadata_ceiling = new_meta_ceiling;
+        self.published_rerank_floor.store(new_rerank_floor, Release);
+        self.published_metadata_ceiling
+            .store(new_meta_ceiling, Release);
+    }
+}
+
+#[inline]
+fn move_bounded(current: usize, desired: usize, max_step: usize) -> usize {
+    if desired > current {
+        current.saturating_add((desired - current).min(max_step))
+    } else {
+        current.saturating_sub((current - desired).min(max_step))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_defaults_and_tiny_or_zero_budgets_are_safe() {
+        for &limit in &[0usize, 1, 7, 49, 64, 64 * 1024] {
+            let dir_bytes = Arc::new(AtomicUsize::new(0));
+            let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 64);
+            assert_eq!(policy.rerank_floor(), limit / 4);
+            assert_eq!(policy.metadata_ceiling(), metadata_ceiling_default(limit));
+            let snap = policy.snapshot();
+            assert_eq!(snap.rerank_floor, limit / 4);
+            assert_eq!(snap.metadata_ceiling, metadata_ceiling_default(limit));
+            let sum: usize = snap.targets.iter().sum();
+            assert_eq!(sum, limit, "targets sum must match limit={limit}");
+
+            // Record oversized rejections, evictions, hits, and misses without panic/underflow.
+            policy.record_rejection(CacheClass::CompactRerank, 0, 11, 1, usize::MAX);
+            policy.record_eviction(CacheClass::Directory, 22, 2, limit.saturating_add(1024));
+            policy.record_hit(CacheClass::CompactCandidates, 3, usize::MAX);
+            policy.record_miss(CacheClass::HierarchicalL1, 3, 11, 1);
+            policy.force_recompute_epoch();
+            assert!(policy.rerank_floor() <= limit);
+            assert!(policy.metadata_ceiling() <= limit);
+        }
+    }
+
+    #[test]
+    fn ghost_history_bounds_entries_and_bytes_and_expires_stale_entries() {
+        let mut ghost = BoundedGhostHistory::new(4, 1024);
+        ghost.record(GhostEntry {
+            fingerprint: 1,
+            tenant_fingerprint: 10,
+            charge: 400,
+            estimated_work: 5000,
+            epoch: 0,
+        });
+        ghost.record(GhostEntry {
+            fingerprint: 2,
+            tenant_fingerprint: 10,
+            charge: 400,
+            estimated_work: 5000,
+            epoch: 0,
+        });
+        assert_eq!(ghost.len(), 2);
+        assert_eq!(ghost.total_charge_bytes(), 800);
+
+        // Recording 3rd entry exceeding 1024B evicts oldest (fingerprint 1).
+        ghost.record(GhostEntry {
+            fingerprint: 3,
+            tenant_fingerprint: 10,
+            charge: 400,
+            estimated_work: 5000,
+            epoch: 1,
+        });
+        assert_eq!(ghost.len(), 2);
+        assert_eq!(ghost.total_charge_bytes(), 800);
+        assert!(ghost.pop_if_match(1, 10, 1).is_none());
+
+        // Tenant mismatch must not hit.
+        assert!(ghost.pop_if_match(2, 99, 1).is_none());
+        // Stale entry beyond GHOST_STALE_EPOCHS is pruned without returning hit.
+        assert!(ghost.pop_if_match(2, 10, 20).is_none());
+        assert_eq!(ghost.len(), 1);
+        assert_eq!(ghost.total_charge_bytes(), 400);
+
+        // Oversized entry > max_charge_bytes is ignored safely.
+        ghost.record(GhostEntry {
+            fingerprint: 4,
+            tenant_fingerprint: 10,
+            charge: 2048,
+            estimated_work: 9000,
+            epoch: 1,
+        });
+        assert_eq!(ghost.len(), 1);
+        assert!(ghost.pop_if_match(3, 10, 2).is_some());
+        assert_eq!(ghost.total_charge_bytes(), 0);
+    }
+
+    #[test]
+    fn warm_working_set_survives_single_filtered_scan_burst() {
+        let limit = 100 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(8 * 1024 * 1024));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        let initial_snap = policy.snapshot();
+        let initial_rerank = initial_snap.targets[CacheClass::CompactRerank.index()];
+        let initial_cand = initial_snap.targets[CacheClass::CompactCandidates.index()];
+
+        policy.add_resident_bytes(CacheClass::CompactRerank, initial_rerank);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, initial_cand);
+        assert_eq!(
+            policy.class_resident_bytes(CacheClass::CompactRerank),
+            initial_rerank
+        );
+        assert_eq!(
+            CacheClass::from_index(CacheClass::CompactRerank.index()),
+            Some(CacheClass::CompactRerank)
+        );
+        assert_eq!(CacheClass::from_index(CLASS_COUNT), None);
+
+        // 3 warm epochs for CompactRerank and CompactCandidates.
+        for _ in 0..3 {
+            for shard in 0..256 {
+                policy.record_hit(CacheClass::CompactRerank, shard, 64 * 1024);
+                policy.record_hit(CacheClass::CompactCandidates, shard, 32 * 1024);
+            }
+            policy.force_recompute_epoch();
+        }
+
+        let before_burst = policy.snapshot();
+
+        // Single filtered scan burst in HierarchicalL1 and PostingFilters.
+        for i in 0..256usize {
+            let fp = (i + 1) as u64;
+            policy.record_eviction(CacheClass::HierarchicalL1, fp, 7, 16 * 1024);
+            policy.record_miss(CacheClass::HierarchicalL1, i, fp, 7);
+            policy.record_eviction(CacheClass::PostingFilters, fp + 1000, 7, 8 * 1024);
+            policy.record_miss(CacheClass::PostingFilters, i, fp + 1000, 7);
+        }
+        policy.force_recompute_epoch();
+
+        let after_burst = policy.snapshot();
+        assert!(
+            after_burst.targets[CacheClass::CompactRerank.index()]
+                >= before_burst.targets[CacheClass::CompactRerank.index()],
+            "single filtered burst must not steal CompactRerank budget"
+        );
+        assert!(
+            after_burst.targets[CacheClass::CompactCandidates.index()]
+                >= before_burst.targets[CacheClass::CompactCandidates.index()],
+            "single filtered burst must not steal CompactCandidates budget"
+        );
+        assert!(after_burst.rerank_floor >= before_burst.rerank_floor);
+
+        // Warm working set continues and retains dominance.
+        for _ in 0..2 {
+            for shard in 0..256 {
+                policy.record_hit(CacheClass::CompactRerank, shard, 64 * 1024);
+                policy.record_hit(CacheClass::CompactCandidates, shard, 32 * 1024);
+            }
+            policy.force_recompute_epoch();
+        }
+        let recovered = policy.snapshot();
+        assert!(recovered.rerank_floor >= initial_rerank);
+        assert_eq!(recovered.targets.iter().sum::<usize>(), limit);
+    }
+
+    #[test]
+    fn alternating_filter_classes_do_not_oscillate_or_evict_directory() {
+        let limit = 64 * 1024 * 1024usize;
+        let dir_used = 12 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(dir_used));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        let initial = policy.snapshot();
+        let initial_dir = initial.targets[CacheClass::Directory.index()];
+
+        for cycle in 0..8usize {
+            let active = if cycle % 2 == 0 {
+                CacheClass::HierarchicalL1
+            } else {
+                CacheClass::PostingFilters
+            };
+            for i in 0..128usize {
+                let fp = (cycle * 1000 + i + 1) as u64;
+                policy.record_eviction(active, fp, 1, 16 * 1024);
+                policy.record_miss(active, i, fp, 1);
+            }
+            policy.force_recompute_epoch();
+            let snap = policy.snapshot();
+            assert_eq!(
+                snap.targets[CacheClass::Directory.index()],
+                initial_dir,
+                "Directory target must remain protected on cycle {cycle}"
+            );
+            assert!(
+                snap.metadata_ceiling >= dir_used,
+                "metadata_ceiling must stay >= dir_used"
+            );
+        }
+
+        let final_snap = policy.snapshot();
+        assert_eq!(
+            final_snap.targets[CacheClass::HierarchicalL1.index()],
+            initial.targets[CacheClass::HierarchicalL1.index()],
+            "alternating filter classes must not ping-pong budgets"
+        );
+        assert_eq!(
+            final_snap.targets[CacheClass::PostingFilters.index()],
+            initial.targets[CacheClass::PostingFilters.index()],
+            "alternating filter classes must not ping-pong budgets"
+        );
+    }
+
+    #[test]
+    fn ghost_rehit_shifts_budget_bounded_by_two_percent_with_hysteresis_and_cooldown() {
+        let limit = 100_000_000usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(0));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        let initial = policy.snapshot();
+        let initial_rerank = initial.targets[CacheClass::CompactRerank.index()];
+
+        // Epoch 1: strong ghost re-hits on CompactRerank, zero activity elsewhere.
+        // Hysteresis requires 2 consecutive epochs, so Epoch 1 must NOT shift yet.
+        for i in 0..64usize {
+            let fp = (i + 1) as u64;
+            policy.record_eviction(CacheClass::CompactRerank, fp, 5, 4_096);
+            policy.record_miss(CacheClass::CompactRerank, i, fp, 5);
+        }
+        policy.force_recompute_epoch();
+        let after_e1 = policy.snapshot();
+        assert_eq!(
+            after_e1.targets[CacheClass::CompactRerank.index()],
+            initial_rerank,
+            "epoch 1 alone must not shift before 2 consecutive winning epochs"
+        );
+
+        // Epoch 2: sustained ghost re-hits on CompactRerank -> shifts by at most 2% of limit.
+        for i in 0..64usize {
+            let fp = (1000 + i) as u64;
+            policy.record_eviction(CacheClass::CompactRerank, fp, 5, 4_096);
+            policy.record_miss(CacheClass::CompactRerank, i, fp, 5);
+        }
+        policy.force_recompute_epoch();
+        let after_e2 = policy.snapshot();
+        let gain_e2 = after_e2.targets[CacheClass::CompactRerank.index()] - initial_rerank;
+        assert!(gain_e2 > 0, "expected CompactRerank to gain after 2 epochs");
+        assert!(
+            gain_e2 <= limit / 50,
+            "shift {gain_e2} exceeded 2% per-epoch cap {}",
+            limit / 50
+        );
+        assert_eq!(after_e2.targets.iter().sum::<usize>(), limit);
+
+        // Now reverse: give PackedPages huge ghost re-hits while CompactRerank goes quiet,
+        // testing the 2-epoch reversal cooldown on the donor (CompactRerank just gained on epoch 2).
+        for epoch_step in 3..=6u64 {
+            for i in 0..256usize {
+                let fp = (epoch_step * 10_000 + i as u64) + 1;
+                policy.record_eviction(CacheClass::PackedPages, fp, 5, 4_096);
+                policy.record_miss(CacheClass::PackedPages, i, fp, 5);
+            }
+            policy.force_recompute_epoch();
+            let snap = policy.snapshot();
+            if epoch_step <= 4 {
+                // During epochs 3 and 4 (cooldown = 2 epochs after epoch 2 gain), CompactRerank
+                // must NOT be reversed as donor.
+                assert!(
+                    snap.targets[CacheClass::CompactRerank.index()]
+                        >= after_e2.targets[CacheClass::CompactRerank.index()],
+                    "reversal cooldown violated at epoch {epoch_step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marginal_advantage_below_twenty_percent_does_not_shift() {
+        let limit = 64 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(0));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        let initial = policy.snapshot();
+
+        // Give every non-Directory, non-probationary class equal high hit benefit so
+        // no donor has >= 20% lower benefit than the winner (even with a 10% difference).
+        for _ in 0..4 {
+            for class in CacheClass::ALL {
+                if class == CacheClass::Directory || class.is_probationary() {
+                    continue;
+                }
+                let hits = if class == CacheClass::CompactRerank {
+                    110
+                } else {
+                    100
+                };
+                for i in 0..hits {
+                    policy.record_hit(class, i, 4_096);
+                }
+            }
+            policy.force_recompute_epoch();
+            let snap = policy.snapshot();
+            assert_eq!(
+                snap.targets[CacheClass::CompactRerank.index()],
+                initial.targets[CacheClass::CompactRerank.index()],
+                "sub-20% marginal advantage must not trigger a target shift"
+            );
+        }
+    }
+
+    #[test]
+    fn record_hit_is_lock_free_and_defers_recompute_to_miss_or_insert() {
+        let dir_bytes = Arc::new(AtomicUsize::new(0));
+        let epoch_obs = 128u64;
+        let policy = AdaptivePoolPolicy::with_epoch_observations(64 * 1024, dir_bytes, epoch_obs);
+        assert_eq!(policy.epoch(), 0);
+
+        {
+            let _state_guard = policy.state.lock();
+            let _recompute_guard = policy.recompute_lock.lock();
+            let hit_count =
+                (2 * epoch_obs as usize).max(SHARD_FLUSH_STRIDE as usize * POLICY_SHARDS);
+            for i in 0..hit_count {
+                policy.record_hit(CacheClass::CompactRerank, i, 4_096);
+            }
+            assert_eq!(policy.epoch(), 0);
+        }
+
+        policy.record_insert_ghost_check(CacheClass::CompactRerank, 0, 999, 1);
+        assert_eq!(policy.epoch(), 1);
+
+        {
+            let _state_guard = policy.state.lock();
+            let _recompute_guard = policy.recompute_lock.lock();
+            let hit_count =
+                (2 * epoch_obs as usize).max(SHARD_FLUSH_STRIDE as usize * POLICY_SHARDS);
+            for i in 0..hit_count {
+                policy.record_hit(CacheClass::CompactRerank, i, 4_096);
+            }
+            assert_eq!(policy.epoch(), 1);
+        }
+
+        for i in 0..(SHARD_FLUSH_STRIDE as usize) {
+            policy.record_miss(CacheClass::CompactRerank, 0, 10_000 + i as u64, 1);
+        }
+        assert_eq!(policy.epoch(), 2);
+    }
+}

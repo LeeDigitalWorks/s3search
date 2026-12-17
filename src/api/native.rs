@@ -1584,31 +1584,37 @@ impl NativeApi {
         Vec<query::SearchHit>,
         BTreeMap<String, crate::model::VersionedDocument>,
     )> {
+        let skip_matched = !request.include_metadata;
         if record.is_sharded() {
-            let (hits, records, _) = super::sharded::query_vectors_sharded(
-                &self.api,
-                principal,
-                record,
-                &request.vector,
-                request.top_k,
-                request.filter.as_ref(),
-                None,
-                stage,
+            let (hits, records, _) = s3v_query::snapshot::with_skip_matched_records(
+                skip_matched,
+                super::sharded::query_vectors_sharded(
+                    &self.api,
+                    principal,
+                    record,
+                    &request.vector,
+                    request.top_k,
+                    request.filter.as_ref(),
+                    None,
+                    stage,
+                )
+                .boxed(),
             )
             .await?;
             Ok((hits, records))
         } else {
-            let (result, records) = self
-                .engine
-                .query_vector_documents(
+            let (result, records) = s3v_query::snapshot::with_skip_matched_records(
+                skip_matched,
+                self.engine.query_vector_documents(
                     principal,
                     &record.id,
                     &request.vector,
                     request.top_k,
                     request.filter.as_ref(),
                     stage,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             let owned_records = records
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))

@@ -61,35 +61,6 @@ struct CompactRecordPages {
     sparse_filter_bits: Option<Vec<Option<PageFilter>>>,
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
-    if raw.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
-        out[idx] = (hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?;
-    }
-    Some(out)
-}
-
-fn encode_hex_32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn push_key_arena(arena: &mut Vec<u8>, value: &str) -> Option<(u32, u16)> {
     let off = u32::try_from(arena.len()).ok()?;
     let len = u16::try_from(value.len()).ok()?;
@@ -153,7 +124,7 @@ impl CompactRecordPages {
         for ((object, range), &watermark) in
             checkpoint.records_pages.iter().zip(ranges).zip(watermarks)
         {
-            let sha256 = decode_hex_32(&object.sha256)?;
+            let sha256 = s3v_format::decode_lower_hex_sha256(&object.sha256)?;
             let (first_off, first_len) = push_key_arena(&mut key_arena, range.first())?;
             let (last_off, last_len) = push_key_arena(&mut key_arena, range.last())?;
             let (prefix_idx, key_ordinal_or_off, fallback_key_len) = if let Some((idx, ord)) =
@@ -251,7 +222,7 @@ impl CompactRecordPages {
         };
         ObjectRef {
             key,
-            sha256: encode_hex_32(&entry.sha256),
+            sha256: s3v_format::encode_hex_32(&entry.sha256),
             bytes: entry.object_bytes,
         }
     }
@@ -616,6 +587,43 @@ impl RootCheckpointView {
                 .as_deref()
                 .and_then(|clusters| clusters.first())
                 .is_some_and(|cluster| cluster.center.is_empty())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn load_winner_metadata_with_workspace(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        meta: &s3v_format::ColumnarRerankPageMeta,
+        descriptor: Option<&s3v_format::EnvelopeRangeDescriptor>,
+        base_offset: u64,
+        colocated_bytes: Option<&Bytes>,
+        rows: &[super::centroid_blocks::WinnerMetadataRow<'_>],
+        workspace: &SharedCompactWorkspaceBudget,
+    ) -> QueryResult<Vec<s3v_format::ColumnarRowMetadata>> {
+        require_centroid_reference(&self.checkpoint, reference, true)?;
+        meta.validate(
+            self.checkpoint.schema.dimension,
+            super::centroid_blocks::max_rerank_block_bytes(reference) as u64,
+        )
+        .map_err(crate::Error::from)
+        .map_err(QueryError::backend)?;
+        let store = QueryStore::new(store);
+        super::centroid_blocks::read_columnar_winner_metadata_with_workspace(
+            &store,
+            &self.checkpoint.index,
+            &self.checkpoint.schema,
+            self.checkpoint.centroid_page_watermark(reference),
+            reference,
+            meta,
+            descriptor,
+            base_offset,
+            colocated_bytes,
+            rows,
+            workspace,
+        )
+        .await
+        .map_err(QueryError::backend)
     }
 }
 
@@ -1573,6 +1581,66 @@ macro_rules! impl_protected_view {
                 )
                 .await
                 .map_err(QueryError::backend)
+            }
+
+            async fn read_selected_rerank_page_mixed_with_workspace(
+                &self,
+                store: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                request: s3v_query::snapshot::SelectedRerankRequest<'_>,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> QueryResult<CompactPageRecords> {
+                let Some(flags) = request.per_row_metadata else {
+                    return self
+                        .read_selected_rerank_page_with_workspace(
+                            store, reference, request, workspace,
+                        )
+                        .await;
+                };
+                require_centroid_reference(&self.checkpoint, reference, true)?;
+                let store = QueryStore::new(store);
+                let prefer_columnar = self.rerank_page_prefers_selective(reference);
+                super::centroid_blocks::read_rerank_page_selected_mixed_with_workspace(
+                    &store,
+                    &self.checkpoint.index,
+                    &self.checkpoint.schema,
+                    self.checkpoint.centroid_page_watermark(reference),
+                    reference,
+                    prefer_columnar,
+                    request,
+                    flags,
+                    workspace,
+                )
+                .await
+                .map_err(QueryError::backend)
+            }
+
+            async fn read_winner_metadata_with_workspace(
+                &self,
+                store: SnapshotReadRef<'_>,
+                request: s3v_query::snapshot::WinnerMetadataRequest<'_>,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> QueryResult<Vec<s3v_format::ColumnarRowMetadata>> {
+                let rows: Vec<super::centroid_blocks::WinnerMetadataRow<'_>> = request
+                    .rows
+                    .iter()
+                    .map(|row| super::centroid_blocks::WinnerMetadataRow {
+                        key: row.key,
+                        expected_sequence: row.expected_sequence,
+                        row_in_page: row.row_in_page,
+                    })
+                    .collect();
+                self.load_winner_metadata_with_workspace(
+                    store,
+                    request.reference,
+                    request.meta,
+                    request.range_descriptor,
+                    request.base_offset,
+                    request.colocated_rerank,
+                    &rows,
+                    workspace,
+                )
+                .await
             }
 
             fn rerank_page_prefers_selective(&self, reference: &ObjectRef) -> bool {
@@ -4198,5 +4266,173 @@ mod tests {
         );
         let scaled_view = RootCheckpointView::new(scaled_checkpoint);
         assert_eq!(scaled_view.checkpoint_directory_objects_bytes(), 2_050);
+    }
+
+    #[tokio::test]
+    async fn load_winner_metadata_enforces_reference_scope_and_meta_validation() {
+        use crate::storage::{BlobStore, ObjectStoreBlob, query::RootQueryStore};
+
+        let store = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let id = IndexId {
+            tenant: "t-win".into(),
+            index: "idx-win".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 8,
+            metric: crate::model::Metric::Cosine,
+        };
+        let mut docs = Vec::with_capacity(4);
+        for idx in 0..4usize {
+            let mut vector = vec![0.0_f32; schema.dimension];
+            vector[idx] = 1.0;
+            docs.push(VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("pv-win-{idx}"),
+                    vector,
+                    text: Some(format!("pv-text-{idx}")),
+                    metadata: BTreeMap::from([("k".into(), serde_json::json!(idx))]),
+                },
+            });
+        }
+        let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            4,
+            s3v_format::VectorStoragePrecision::F32,
+            docs.iter(),
+            super::super::centroid_blocks::SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        let (page_bytes, _range, meta) = &encoded[0];
+        let part_prefix = "v1/tenants/t-win/indexes/idx-win/checkpoints/c1";
+        let part_ref = store
+            .put(
+                &format!("{part_prefix}/l1-dir/0"),
+                Bytes::from_static(b"part"),
+            )
+            .await
+            .unwrap();
+        let rerank_key = format!("{part_prefix}/l1-rerank/0/0/0");
+        let rerank_ref = store.put(&rerank_key, page_bytes.clone()).await.unwrap();
+        let bogus_ref = ObjectRef {
+            key: "v1/tenants/t-win/indexes/idx-win/checkpoints/c1/l1-rerank/1/0/0".into(),
+            sha256: rerank_ref.sha256.clone(),
+            bytes: rerank_ref.bytes,
+        };
+
+        let checkpoint = super::super::Checkpoint {
+            format_version: super::super::TREE_MANIFEST_VERSION,
+            index: id,
+            schema,
+            indexed_through: 4,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: Some(super::super::hierarchical_ivf::HierarchicalIvfDirectory {
+                recipe: super::super::hierarchical_ivf::RECIPE_COMPACT_RABITQ,
+                training: Default::default(),
+                l0_centers: Vec::new(),
+                l0_count: 1,
+                l1_partitions: vec![part_ref],
+                center_f32: true,
+                compact_encoding: Some(super::super::CompactEncoding::RaBitQ),
+                local_rerank: true,
+                columnar_rerank: Some(s3v_format::VectorStoragePrecision::F32),
+                l1_partition_watermarks: vec![4],
+                l1_partition_leaf_counts: Vec::new(),
+            }),
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let view = RootCheckpointView::new(checkpoint);
+        let root_store = RootQueryStore::new(&store);
+        let read_ref: SnapshotReadRef<'_> = &root_store;
+        let workspace = crate::query::snapshot::compact_workspace_budget(
+            1024 * 1024,
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap();
+        let rows = [super::super::centroid_blocks::WinnerMetadataRow {
+            key: "pv-win-2",
+            expected_sequence: 3,
+            row_in_page: 2,
+        }];
+
+        // Unreferenced object must fail closed.
+        let err = view
+            .load_winner_metadata_with_workspace(
+                read_ref, &bogus_ref, meta, None, 0, None, &rows, &workspace,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, QueryError::Backend(_)));
+
+        // Corrupt meta fails validation before remote reads.
+        let mut bad_meta = meta.clone();
+        bad_meta.row_count = 0;
+        let err = view
+            .load_winner_metadata_with_workspace(
+                read_ref,
+                &rerank_ref,
+                &bad_meta,
+                None,
+                0,
+                None,
+                &rows,
+                &workspace,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, QueryError::Backend(_)));
+
+        // Valid reference + valid meta loads exact winner metadata.
+        let got = view
+            .load_winner_metadata_with_workspace(
+                read_ref,
+                &rerank_ref,
+                meta,
+                None,
+                0,
+                None,
+                &rows,
+                &workspace,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text.as_deref(), Some("pv-text-2"));
+        assert_eq!(got[0].metadata, docs[2].document.metadata);
+
+        // ProtectedCheckpointView trait method delegates cleanly as well.
+        let trait_rows = [s3v_query::snapshot::WinnerMetadataRow {
+            key: "pv-win-2",
+            expected_sequence: 3,
+            row_in_page: 2,
+        }];
+        let trait_got = view
+            .read_winner_metadata_with_workspace(
+                read_ref,
+                s3v_query::snapshot::WinnerMetadataRequest {
+                    reference: &rerank_ref,
+                    meta,
+                    range_descriptor: None,
+                    base_offset: 0,
+                    colocated_rerank: None,
+                    rows: &trait_rows,
+                },
+                &workspace,
+            )
+            .await
+            .unwrap();
+        assert_eq!(trait_got, got);
     }
 }

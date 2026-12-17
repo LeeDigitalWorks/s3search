@@ -14,7 +14,7 @@ const COLUMNAR_RERANK_PREFIX_PROBE_BYTES: u64 = 64 * 1024;
 pub(super) const DIRECT_ORDINAL_FULL_GET_THRESHOLD: u64 = 64 * 1024;
 const SMALL_RERANK_FULL_GET_THRESHOLD: u64 = 256 * 1024;
 
-fn max_rerank_block_bytes(reference: &ObjectRef) -> usize {
+pub(super) fn max_rerank_block_bytes(reference: &ObjectRef) -> usize {
     if reference.key.contains("/scaled-rerank/")
         || reference.key.contains("/l1-rerank/")
         || reference.key.contains("/l1-postings/")
@@ -646,21 +646,119 @@ fn cache_columnar_index(
     Ok(entry)
 }
 
-fn locate_selected_columnar_rows(
-    index: &CachedColumnarRerankIndex,
-    selected: &[SelectedRerankCandidate<'_>],
-) -> Result<Vec<usize>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedCandidateRequest<'a> {
+    pub candidate: SelectedRerankCandidate<'a>,
+    pub needs_metadata: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SelectedPageRow<'a> {
+    local_row: usize,
+    key: &'a str,
+    expected_sequence: u64,
+    needs_metadata: bool,
+    original_pos: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WinnerMetadataRow<'a> {
+    pub key: &'a str,
+    pub expected_sequence: u64,
+    pub row_in_page: u32,
+}
+
+fn all_selected_in_columnar_meta(
+    selected: &[SelectedCandidateRequest<'_>],
+    meta: &s3v_format::ColumnarRerankPageMeta,
+) -> bool {
+    let page_end = meta.first_cluster_row.saturating_add(meta.row_count);
+    selected.iter().all(|req| {
+        req.candidate
+            .cluster_row
+            .is_some_and(|row| row >= meta.first_cluster_row && row < page_end)
+    })
+}
+
+fn plan_direct_ordinal_rows<'a>(
+    selected: &[SelectedCandidateRequest<'a>],
+    meta: &s3v_format::ColumnarRerankPageMeta,
+) -> Result<Vec<SelectedPageRow<'a>>> {
+    let page_end = meta.first_cluster_row.saturating_add(meta.row_count);
     let mut rows = Vec::with_capacity(selected.len());
-    for cand in selected {
-        if let Ok(idx) = index.keys.binary_search_by(|k| k.as_str().cmp(cand.key)) {
-            if index.sequences[idx] != cand.sequence {
+    for (original_pos, req) in selected.iter().enumerate() {
+        let cluster_row = req
+            .candidate
+            .cluster_row
+            .ok_or_else(|| corrupt("direct-ordinal read missing cluster_row"))?;
+        if cluster_row < meta.first_cluster_row || cluster_row >= page_end {
+            return Err(corrupt("direct-ordinal cluster_row out of page bounds"));
+        }
+        let local_row = (cluster_row - meta.first_cluster_row) as usize;
+        rows.push(SelectedPageRow {
+            local_row,
+            key: req.candidate.key,
+            expected_sequence: req.candidate.sequence,
+            needs_metadata: req.needs_metadata,
+            original_pos,
+        });
+    }
+    rows.sort_unstable_by_key(|row| row.local_row);
+    if rows
+        .windows(2)
+        .any(|pair| pair[0].local_row == pair[1].local_row)
+    {
+        return Err(corrupt("duplicate selected rerank candidate"));
+    }
+    Ok(rows)
+}
+
+fn locate_selected_columnar_rows<'a>(
+    index: &CachedColumnarRerankIndex,
+    columnar_meta: Option<&s3v_format::ColumnarRerankPageMeta>,
+    selected: &[SelectedCandidateRequest<'a>],
+) -> Result<Vec<SelectedPageRow<'a>>> {
+    if let Some(meta) = columnar_meta
+        && !meta_matches_header(meta, &index.header)
+    {
+        return Err(corrupt("columnar rerank metadata disagrees with header"));
+    }
+    let mut rows = Vec::with_capacity(selected.len());
+    for (original_pos, req) in selected.iter().enumerate() {
+        if let Ok(local_row) = index
+            .keys
+            .binary_search_by(|k| k.as_str().cmp(req.candidate.key))
+        {
+            if index.sequences[local_row] != req.candidate.sequence {
                 return Err(corrupt("columnar rerank sequence mismatch"));
             }
-            rows.push(idx);
+            if let Some(meta) = columnar_meta {
+                let local_u32 =
+                    u32::try_from(local_row).map_err(|_| corrupt("columnar row index overflow"))?;
+                let resolved_row = meta
+                    .first_cluster_row
+                    .checked_add(local_u32)
+                    .ok_or_else(|| corrupt("columnar row_in_page overflow"))?;
+                if let Some(supplied_row) = req.candidate.cluster_row
+                    && supplied_row != resolved_row
+                {
+                    return Err(corrupt("columnar rerank candidate ordinal mismatch"));
+                }
+            }
+            rows.push(SelectedPageRow {
+                local_row,
+                key: req.candidate.key,
+                expected_sequence: req.candidate.sequence,
+                needs_metadata: req.needs_metadata,
+                original_pos,
+            });
         }
     }
-    rows.sort_unstable();
-    if rows.windows(2).any(|pair| pair[0] == pair[1]) {
+    rows.sort_unstable_by_key(|row| row.local_row);
+    if rows
+        .windows(2)
+        .any(|pair| pair[0].local_row == pair[1].local_row)
+    {
         return Err(corrupt("duplicate selected rerank candidate"));
     }
     Ok(rows)
@@ -671,10 +769,10 @@ fn decode_packed_selected_with_workspace(
     id: &IndexId,
     schema: &IndexSchema,
     cursor: u64,
-    selected: &[SelectedRerankCandidate<'_>],
+    selected: &[SelectedCandidateRequest<'_>],
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<CompactPageRecords> {
-    let selected_keys: BTreeSet<&str> = selected.iter().map(|c| c.key).collect();
+    let selected_keys: BTreeSet<&str> = selected.iter().map(|req| req.candidate.key).collect();
     let (records, reservation) = s3v_format::checkpoint::decode_packed_selected_keys_with_admit(
         payload,
         id,
@@ -701,45 +799,124 @@ fn decode_packed_selected_with_workspace(
     Ok(CompactPageRecords::new(records, reservation))
 }
 
+fn retain_selected_records_with_workspace(
+    workspace: &SharedCompactWorkspaceBudget,
+    schema: &IndexSchema,
+    rows: &[SelectedPageRow<'_>],
+    meta_bytes: usize,
+) -> Result<CompactWorkspaceReservation> {
+    let key_bytes: usize = rows.iter().try_fold(0usize, |acc, row| {
+        acc.checked_add(row.key.len())
+            .ok_or_else(|| corrupt("columnar key size overflow"))
+    })?;
+    let header_bytes = key_bytes
+        .checked_add(meta_bytes)
+        .ok_or_else(|| corrupt("columnar selected header_bytes overflow"))?;
+    workspace
+        .retain_page_records(
+            s3v_format::checkpoint::PackedRecordsStats {
+                record_count: rows.len(),
+                header_bytes,
+            },
+            schema.dimension,
+            CompactPageKind::LocalRerank,
+        )
+        .map_err(Error::from)
+}
+
+fn extract_metadata_tail_rows<'a>(
+    meta: &s3v_format::ColumnarRerankPageMeta,
+    meta_tail: &'a [u8],
+    rows: &[SelectedPageRow<'_>],
+) -> Result<(Vec<Option<&'a [u8]>>, usize)> {
+    let meta_offsets_len = usize::try_from(
+        (u64::from(meta.row_count).saturating_add(1)).saturating_mul(size_of::<u32>() as u64),
+    )
+    .map_err(|_| corrupt("columnar metadata_offsets length overflow"))?;
+    let meta_offsets = meta_tail
+        .get(..meta_offsets_len)
+        .ok_or_else(|| corrupt("truncated columnar metadata_offsets tail"))?;
+    let mut meta_slices = Vec::with_capacity(rows.len());
+    let mut meta_bytes = 0usize;
+    for row in rows {
+        if !row.needs_metadata {
+            meta_slices.push(None);
+            continue;
+        }
+        let m_range = meta
+            .metadata_row_range(row.local_row, meta_offsets)
+            .map_err(Error::from)?;
+        let rel_start = usize::try_from(
+            m_range
+                .start
+                .checked_sub(meta.metadata_offsets_offset)
+                .ok_or_else(|| corrupt("columnar metadata slice underflow"))?,
+        )
+        .map_err(|_| corrupt("columnar metadata slice offset overflow"))?;
+        let rel_end = usize::try_from(
+            m_range
+                .end
+                .checked_sub(meta.metadata_offsets_offset)
+                .ok_or_else(|| corrupt("columnar metadata slice underflow"))?,
+        )
+        .map_err(|_| corrupt("columnar metadata slice offset overflow"))?;
+        let m_slice = meta_tail
+            .get(rel_start..rel_end)
+            .ok_or_else(|| corrupt("columnar metadata slice out of tail bounds"))?;
+        meta_bytes = meta_bytes
+            .checked_add(m_slice.len())
+            .ok_or_else(|| corrupt("columnar metadata size overflow"))?;
+        meta_slices.push(Some(m_slice));
+    }
+    Ok((meta_slices, meta_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn materialize_columnar_rows(
     schema: &IndexSchema,
     cursor: u64,
     precision: s3v_format::VectorStoragePrecision,
-    row_identities: &[(&str, u64)],
+    first_cluster_row: Option<u32>,
+    rows: &[SelectedPageRow<'_>],
     vec_slices: &[&[u8]],
-    meta_slices: Option<&[&[u8]]>,
+    meta_slices: &[Option<&[u8]>],
     reservation: CompactWorkspaceReservation,
 ) -> Result<CompactPageRecords> {
-    if row_identities.len() != vec_slices.len()
-        || meta_slices.is_some_and(|m| m.len() != row_identities.len())
-    {
+    if rows.len() != vec_slices.len() || rows.len() != meta_slices.len() {
         return Err(corrupt("columnar selected row slice count mismatch"));
     }
     let mut records = BTreeMap::new();
+    let mut verified_rows = first_cluster_row.map(|_| BTreeMap::new());
     let mut prev_key: Option<&str> = None;
     let mut seen_seq = BTreeSet::new();
-    for (idx, (&(key, sequence), &vec_slice)) in
-        row_identities.iter().zip(vec_slices.iter()).enumerate()
-    {
-        if prev_key.is_some_and(|prev| prev >= key) || !seen_seq.insert(sequence) {
+    for (idx, (row, &vec_slice)) in rows.iter().zip(vec_slices.iter()).enumerate() {
+        if prev_key.is_some_and(|prev| prev >= row.key) || !seen_seq.insert(row.expected_sequence) {
             return Err(corrupt("rerank records are not unique and ordered"));
         }
-        prev_key = Some(key);
+        prev_key = Some(row.key);
+        if let (Some(first_row), Some(verified)) = (first_cluster_row, verified_rows.as_mut()) {
+            let local_u32 =
+                u32::try_from(row.local_row).map_err(|_| corrupt("columnar row index overflow"))?;
+            let row_in_page = first_row
+                .checked_add(local_u32)
+                .ok_or_else(|| corrupt("columnar row_in_page overflow"))?;
+            verified.insert(row.key.to_owned(), row_in_page);
+        }
         let vector =
             s3v_format::decode_columnar_vector_slice(vec_slice, schema.dimension, precision)
                 .map_err(Error::from)?;
-        let (text, metadata) = match meta_slices {
-            Some(slices) => {
+        let (text, metadata) = match meta_slices[idx] {
+            Some(slice) => {
                 let row_meta =
-                    s3v_format::decode_columnar_metadata_slice(slices[idx]).map_err(Error::from)?;
+                    s3v_format::decode_columnar_metadata_slice(slice).map_err(Error::from)?;
                 (row_meta.text, row_meta.metadata)
             }
             None => (None, BTreeMap::new()),
         };
         let record = VersionedDocument {
-            sequence,
+            sequence: row.expected_sequence,
             document: crate::model::Document {
-                key: key.to_owned(),
+                key: row.key.to_owned(),
                 vector,
                 text,
                 metadata,
@@ -748,7 +925,68 @@ fn materialize_columnar_rows(
         validate_record(schema, cursor, &record).map_err(|_| corrupt("invalid rerank record"))?;
         records.insert(record.document.key.clone(), record);
     }
-    Ok(CompactPageRecords::new(records, reservation))
+    let page = CompactPageRecords::new(records, reservation);
+    Ok(match verified_rows {
+        Some(verified) => page.with_verified_rows(verified),
+        None => page,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_selected_metadata_and_materialize(
+    store: &dyn BlobStore,
+    target: crate::storage::PlaintextRangeTarget<'_>,
+    schema: &IndexSchema,
+    cursor: u64,
+    precision: s3v_format::VectorStoragePrecision,
+    first_cluster_row: Option<u32>,
+    base_offset: u64,
+    rows: &[SelectedPageRow<'_>],
+    vec_refs: &[&[u8]],
+    meta_ranges: &[Option<std::ops::Range<u64>>],
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<CompactPageRecords> {
+    if rows.len() != meta_ranges.len() {
+        return Err(corrupt("columnar metadata range count mismatch"));
+    }
+    let meta_bytes: usize = meta_ranges.iter().flatten().try_fold(0usize, |acc, r| {
+        let span = usize::try_from(r.end.saturating_sub(r.start))
+            .map_err(|_| corrupt("columnar metadata slice size overflow"))?;
+        acc.checked_add(span)
+            .ok_or_else(|| corrupt("columnar metadata total size overflow"))
+    })?;
+    let reservation = retain_selected_records_with_workspace(workspace, schema, rows, meta_bytes)?;
+
+    let mut meta_slices: Vec<Option<Bytes>> = meta_ranges
+        .iter()
+        .map(|slot| slot.as_ref().map(|_| Bytes::new()))
+        .collect();
+    let mut non_empty_positions = Vec::new();
+    let mut non_empty_ranges = Vec::new();
+    for (pos, slot) in meta_ranges.iter().enumerate() {
+        if let Some(r) = slot
+            && r.start < r.end
+        {
+            non_empty_positions.push(pos);
+            non_empty_ranges.push(shift_range(r.clone(), base_offset)?);
+        }
+    }
+    let fetched_meta = fetch_ranges_chunked(store, target, &non_empty_ranges).await?;
+    for (pos, slice) in non_empty_positions.into_iter().zip(fetched_meta) {
+        meta_slices[pos] = Some(slice);
+    }
+
+    let meta_refs: Vec<Option<&[u8]>> = meta_slices.iter().map(|slot| slot.as_deref()).collect();
+    materialize_columnar_rows(
+        schema,
+        cursor,
+        precision,
+        first_cluster_row,
+        rows,
+        vec_refs,
+        &meta_refs,
+        reservation,
+    )
 }
 
 fn extract_columnar_key_at<'a>(
@@ -830,7 +1068,9 @@ fn read_columnar_in_memory_selected(
     schema: &IndexSchema,
     cursor: u64,
     reference: &ObjectRef,
-    request: &SelectedRerankRequest<'_>,
+    columnar_meta: Option<&s3v_format::ColumnarRerankPageMeta>,
+    index_cache: &ColumnarRerankIndexCache,
+    selected: &[SelectedCandidateRequest<'_>],
     workspace: &SharedCompactWorkspaceBudget,
     cache_if_uncolocated: bool,
 ) -> Result<CompactPageRecords> {
@@ -846,35 +1086,23 @@ fn read_columnar_in_memory_selected(
         return Err(corrupt("columnar rerank page length mismatch"));
     }
 
-    let can_use_direct_ordinals = request.columnar_meta.is_some_and(|meta| {
-        meta_matches_header(meta, &header)
-            && request.selected.iter().all(|cand| {
-                cand.cluster_row.is_some_and(|row| {
-                    row >= meta.first_cluster_row
-                        && row < meta.first_cluster_row.saturating_add(meta.row_count)
-                })
-            })
+    let can_use_direct_ordinals = columnar_meta.is_some_and(|meta| {
+        meta_matches_header(meta, &header) && all_selected_in_columnar_meta(selected, meta)
     });
 
-    let mut matched: Vec<(usize, &str, u64)> = Vec::with_capacity(request.selected.len());
-    if can_use_direct_ordinals {
-        let meta = request.columnar_meta.expect("checked Some(meta)");
-        for cand in request.selected {
-            let cluster_row = cand.cluster_row.expect("checked Some(cluster_row)");
-            let local_row = (cluster_row - meta.first_cluster_row) as usize;
-            let actual_key = extract_columnar_key_at(&header, rerank_bytes, local_row)?;
-            let actual_seq = extract_columnar_seq_at(&header, rerank_bytes, local_row)?;
-            if actual_key != cand.key || actual_seq != cand.sequence {
+    let matched = if can_use_direct_ordinals {
+        let meta = columnar_meta.expect("checked Some(meta)");
+        let rows = plan_direct_ordinal_rows(selected, meta)?;
+        for row in &rows {
+            let actual_key = extract_columnar_key_at(&header, rerank_bytes, row.local_row)?;
+            let actual_seq = extract_columnar_seq_at(&header, rerank_bytes, row.local_row)?;
+            if actual_key != row.key || actual_seq != row.expected_sequence {
                 return Err(corrupt("columnar colocated candidate mismatch"));
             }
-            matched.push((local_row, cand.key, actual_seq));
         }
-        matched.sort_unstable_by_key(|(row_idx, _, _)| *row_idx);
-        if matched.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return Err(corrupt("duplicate selected rerank candidate"));
-        }
+        rows
     } else {
-        if let Some(meta) = request.columnar_meta
+        if let Some(meta) = columnar_meta
             && !meta_matches_header(meta, &header)
         {
             return Err(corrupt("columnar rerank metadata disagrees with header"));
@@ -884,30 +1112,22 @@ fn read_columnar_in_memory_selected(
             .get(ks_range.start as usize..ks_range.end as usize)
             .ok_or_else(|| corrupt("columnar keys_and_sequences out of bounds"))?;
         let index = cache_columnar_index(
-            request.index_cache,
+            index_cache,
             reference,
             header.clone(),
             ks_slice,
             cache_if_uncolocated,
         )?;
-        let rows = locate_selected_columnar_rows(&index, request.selected)?;
-        for row_idx in rows {
-            let key_ref = request
-                .selected
-                .iter()
-                .find(|c| c.key == index.keys[row_idx].as_str())
-                .map(|c| c.key)
-                .ok_or_else(|| corrupt("selected candidate missing"))?;
-            matched.push((row_idx, key_ref, index.sequences[row_idx]));
-        }
-    }
+        locate_selected_columnar_rows(&index, columnar_meta, selected)?
+    };
 
     if matched.is_empty() {
         return reserve_empty_rerank_records(schema, workspace);
     }
 
-    let need_meta = request.include_metadata && header.metadata_blob_len > 0;
-    let meta_offsets = if need_meta {
+    let need_any_meta =
+        header.metadata_blob_len > 0 && matched.iter().any(|row| row.needs_metadata);
+    let meta_offsets = if need_any_meta {
         let meta_offsets_range = header.metadata_offsets_range();
         Some(
             rerank_bytes
@@ -918,26 +1138,22 @@ fn read_columnar_in_memory_selected(
         None
     };
 
-    let mut row_identities = Vec::with_capacity(matched.len());
     let mut vec_refs = Vec::with_capacity(matched.len());
-    let mut meta_refs = if need_meta {
-        Some(Vec::with_capacity(matched.len()))
-    } else {
-        None
-    };
-    let mut key_bytes = 0usize;
+    let mut meta_refs = Vec::with_capacity(matched.len());
     let mut meta_bytes = 0usize;
-    for &(row_idx, key, seq) in &matched {
-        let v_range = header.vector_row_range(row_idx).map_err(Error::from)?;
+    for row in &matched {
+        let v_range = header
+            .vector_row_range(row.local_row)
+            .map_err(Error::from)?;
         let v_slice = rerank_bytes
             .get(v_range.start as usize..v_range.end as usize)
             .ok_or_else(|| corrupt("columnar vector slice out of bounds"))?;
-        key_bytes = key_bytes
-            .checked_add(key.len())
-            .ok_or_else(|| corrupt("columnar key size overflow"))?;
-        if let (Some(offsets), Some(collected_meta)) = (meta_offsets, meta_refs.as_mut()) {
+        vec_refs.push(v_slice);
+        if let Some(offsets) = meta_offsets
+            && row.needs_metadata
+        {
             let m_range = header
-                .metadata_row_range(row_idx, offsets)
+                .metadata_row_range(row.local_row, offsets)
                 .map_err(Error::from)?;
             let m_slice = rerank_bytes
                 .get(m_range.start as usize..m_range.end as usize)
@@ -945,32 +1161,22 @@ fn read_columnar_in_memory_selected(
             meta_bytes = meta_bytes
                 .checked_add(m_slice.len())
                 .ok_or_else(|| corrupt("columnar metadata size overflow"))?;
-            collected_meta.push(m_slice);
+            meta_refs.push(Some(m_slice));
+        } else {
+            meta_refs.push(None);
         }
-        row_identities.push((key, seq));
-        vec_refs.push(v_slice);
     }
 
-    let header_bytes = key_bytes
-        .checked_add(meta_bytes)
-        .ok_or_else(|| corrupt("columnar selected header_bytes overflow"))?;
-    let reservation = workspace
-        .retain_page_records(
-            s3v_format::checkpoint::PackedRecordsStats {
-                record_count: matched.len(),
-                header_bytes,
-            },
-            schema.dimension,
-            CompactPageKind::LocalRerank,
-        )
-        .map_err(Error::from)?;
+    let reservation =
+        retain_selected_records_with_workspace(workspace, schema, &matched, meta_bytes)?;
     materialize_columnar_rows(
         schema,
         cursor,
         header.precision,
-        &row_identities,
+        columnar_meta.map(|m| m.first_cluster_row),
+        &matched,
         &vec_refs,
-        meta_refs.as_deref(),
+        &meta_refs,
         reservation,
     )
 }
@@ -978,55 +1184,60 @@ fn read_columnar_in_memory_selected(
 #[allow(clippy::too_many_arguments)]
 async fn read_direct_ordinal_columnar(
     store: &dyn BlobStore,
+    id: &IndexId,
     schema: &IndexSchema,
     cursor: u64,
+    reference: &ObjectRef,
     target: crate::storage::PlaintextRangeTarget<'_>,
     meta: &s3v_format::ColumnarRerankPageMeta,
+    index_cache: &ColumnarRerankIndexCache,
     base_offset: u64,
-    selected: &[SelectedRerankCandidate<'_>],
-    include_metadata: bool,
+    selected: &[SelectedCandidateRequest<'_>],
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<CompactPageRecords> {
-    let mut rows: Vec<(usize, &str, u64)> = Vec::with_capacity(selected.len());
-    for cand in selected {
-        let cluster_row = cand
-            .cluster_row
-            .ok_or_else(|| corrupt("direct-ordinal read missing cluster_row"))?;
-        if cluster_row < meta.first_cluster_row
-            || cluster_row >= meta.first_cluster_row.saturating_add(meta.row_count)
-        {
-            return Err(corrupt("direct-ordinal cluster_row out of page bounds"));
-        }
-        let local_row = (cluster_row - meta.first_cluster_row) as usize;
-        rows.push((local_row, cand.key, cand.sequence));
-    }
-    rows.sort_unstable_by_key(|(local_row, _, _)| *local_row);
-    if rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(corrupt("duplicate selected rerank candidate"));
-    }
+    let rows = plan_direct_ordinal_rows(selected, meta)?;
     if rows.is_empty() {
         return reserve_empty_rerank_records(schema, workspace);
     }
+    if let Some(index) = lookup_columnar_rerank_index(index_cache, reference, id, schema, cursor) {
+        if !meta_matches_header(meta, &index.header) {
+            return Err(corrupt("columnar rerank metadata disagrees with header"));
+        }
+        for row in &rows {
+            if index.keys.get(row.local_row).map(String::as_str) != Some(row.key)
+                || index.sequences.get(row.local_row).copied() != Some(row.expected_sequence)
+            {
+                return Err(corrupt("columnar direct-ordinal candidate mismatch"));
+            }
+        }
+    }
 
     let n = rows.len();
-    let need_meta = include_metadata && meta.metadata_blob_len > 0;
+    let meta_positions: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, row)| row.needs_metadata.then_some(pos))
+        .collect();
+    let m = meta_positions.len();
+    let need_any_meta = meta.metadata_blob_len > 0 && m > 0;
     let meta_tail_len = meta
         .total_plaintext_bytes
         .saturating_sub(meta.metadata_offsets_offset);
     let inline_meta_tail =
-        need_meta && meta_tail_len <= COLUMNAR_RERANK_PREFIX_PROBE_BYTES && 2 * n < 512;
-    let inline_meta_entries = need_meta && !inline_meta_tail && n * 3 <= 512;
+        need_any_meta && meta_tail_len <= COLUMNAR_RERANK_PREFIX_PROBE_BYTES && 2 * n < 512;
+    let inline_meta_entries = need_any_meta && !inline_meta_tail && 2 * n + m <= 512;
 
-    let mut batch_ranges = Vec::with_capacity(n * 3);
-    for &(local_row, _, _) in &rows {
+    let mut batch_ranges = Vec::with_capacity(n * 2 + m);
+    for row in &rows {
         batch_ranges.push(shift_range(
-            meta.sequence_row_range(local_row).map_err(Error::from)?,
+            meta.sequence_row_range(row.local_row)
+                .map_err(Error::from)?,
             base_offset,
         )?);
     }
-    for &(local_row, _, _) in &rows {
+    for row in &rows {
         batch_ranges.push(shift_range(
-            meta.vector_row_range(local_row, schema.dimension)
+            meta.vector_row_range(row.local_row, schema.dimension)
                 .map_err(Error::from)?,
             base_offset,
         )?);
@@ -1037,9 +1248,9 @@ async fn read_direct_ordinal_columnar(
             base_offset,
         )?);
     } else if inline_meta_entries {
-        for &(local_row, _, _) in &rows {
+        for &pos in &meta_positions {
             batch_ranges.push(shift_range(
-                meta.metadata_offset_entry_range(local_row)
+                meta.metadata_offset_entry_range(rows[pos].local_row)
                     .map_err(Error::from)?,
                 base_offset,
             )?);
@@ -1048,42 +1259,28 @@ async fn read_direct_ordinal_columnar(
 
     let mut fetched = fetch_ranges_chunked(store, target, &batch_ranges).await?;
     let seq_slices = &fetched[..n];
-    let vec_slices = &fetched[n..2 * n];
-    for (&(_, _, expected_seq), seq_bytes) in rows.iter().zip(seq_slices.iter()) {
+    for (row, seq_bytes) in rows.iter().zip(seq_slices.iter()) {
         if seq_bytes.len() != 8 {
             return Err(corrupt("columnar sequence slice length mismatch"));
         }
         let actual_seq = u64::from_le_bytes(seq_bytes.as_ref().try_into().expect("8 bytes"));
-        if actual_seq != expected_seq {
+        if actual_seq != row.expected_sequence {
             return Err(corrupt("columnar rerank sequence mismatch"));
         }
     }
 
-    let key_bytes: usize = rows.iter().try_fold(0usize, |acc, (_, key, _)| {
-        acc.checked_add(key.len())
-            .ok_or_else(|| corrupt("columnar key size overflow"))
-    })?;
-    let row_identities: Vec<(&str, u64)> = rows.iter().map(|&(_, key, seq)| (key, seq)).collect();
-
-    if !need_meta {
-        let reservation = workspace
-            .retain_page_records(
-                s3v_format::checkpoint::PackedRecordsStats {
-                    record_count: n,
-                    header_bytes: key_bytes,
-                },
-                schema.dimension,
-                CompactPageKind::LocalRerank,
-            )
-            .map_err(Error::from)?;
-        let vec_refs: Vec<&[u8]> = vec_slices.iter().map(Bytes::as_ref).collect();
+    if !need_any_meta {
+        let reservation = retain_selected_records_with_workspace(workspace, schema, &rows, 0)?;
+        let vec_refs: Vec<&[u8]> = fetched[n..2 * n].iter().map(Bytes::as_ref).collect();
+        let meta_refs = vec![None; n];
         return materialize_columnar_rows(
             schema,
             cursor,
             meta.precision,
-            &row_identities,
+            Some(meta.first_cluster_row),
+            &rows,
             &vec_refs,
-            None,
+            &meta_refs,
             reservation,
         );
     }
@@ -1092,75 +1289,30 @@ async fn read_direct_ordinal_columnar(
         let meta_tail = fetched
             .pop()
             .ok_or_else(|| corrupt("missing columnar metadata tail slice"))?;
-        let meta_offsets_len = usize::try_from(
-            (u64::from(meta.row_count).saturating_add(1)).saturating_mul(size_of::<u32>() as u64),
-        )
-        .map_err(|_| corrupt("columnar metadata_offsets length overflow"))?;
-        let meta_offsets = meta_tail
-            .get(..meta_offsets_len)
-            .ok_or_else(|| corrupt("truncated columnar metadata_offsets tail"))?;
-        let mut meta_slices = Vec::with_capacity(n);
-        let mut meta_bytes = 0usize;
-        for &(local_row, _, _) in &rows {
-            let m_range = meta
-                .metadata_row_range(local_row, meta_offsets)
-                .map_err(Error::from)?;
-            let rel_start = usize::try_from(
-                m_range
-                    .start
-                    .checked_sub(meta.metadata_offsets_offset)
-                    .ok_or_else(|| corrupt("columnar metadata slice underflow"))?,
-            )
-            .map_err(|_| corrupt("columnar metadata slice offset overflow"))?;
-            let rel_end = usize::try_from(
-                m_range
-                    .end
-                    .checked_sub(meta.metadata_offsets_offset)
-                    .ok_or_else(|| corrupt("columnar metadata slice underflow"))?,
-            )
-            .map_err(|_| corrupt("columnar metadata slice offset overflow"))?;
-            let m_slice = meta_tail
-                .get(rel_start..rel_end)
-                .ok_or_else(|| corrupt("columnar metadata slice out of tail bounds"))?;
-            meta_bytes = meta_bytes
-                .checked_add(m_slice.len())
-                .ok_or_else(|| corrupt("columnar metadata size overflow"))?;
-            meta_slices.push(m_slice);
-        }
-        let header_bytes = key_bytes
-            .checked_add(meta_bytes)
-            .ok_or_else(|| corrupt("columnar selected header_bytes overflow"))?;
-        let reservation = workspace
-            .retain_page_records(
-                s3v_format::checkpoint::PackedRecordsStats {
-                    record_count: n,
-                    header_bytes,
-                },
-                schema.dimension,
-                CompactPageKind::LocalRerank,
-            )
-            .map_err(Error::from)?;
+        let (meta_slices, meta_bytes) = extract_metadata_tail_rows(meta, &meta_tail, &rows)?;
+        let reservation =
+            retain_selected_records_with_workspace(workspace, schema, &rows, meta_bytes)?;
         let vec_refs: Vec<&[u8]> = fetched[n..2 * n].iter().map(Bytes::as_ref).collect();
         return materialize_columnar_rows(
             schema,
             cursor,
             meta.precision,
-            &row_identities,
+            Some(meta.first_cluster_row),
+            &rows,
             &vec_refs,
-            Some(&meta_slices),
+            &meta_slices,
             reservation,
         );
     }
 
-    let meta_ranges = if inline_meta_entries {
-        let mut ranges = Vec::with_capacity(n);
-        for entry_slice in &fetched[2 * n..] {
-            ranges.push(
+    let mut meta_ranges: Vec<Option<std::ops::Range<u64>>> = vec![None; n];
+    if inline_meta_entries {
+        for (&pos, entry_slice) in meta_positions.iter().zip(&fetched[2 * n..]) {
+            meta_ranges[pos] = Some(
                 meta.metadata_row_range_from_entry(entry_slice)
                     .map_err(Error::from)?,
             );
         }
-        ranges
     } else {
         let offsets_range = shift_range(meta.metadata_offsets_range(), base_offset)?;
         let mut offsets_slices = store
@@ -1169,61 +1321,29 @@ async fn read_direct_ordinal_columnar(
         let meta_offsets = offsets_slices
             .pop()
             .ok_or_else(|| corrupt("missing columnar metadata_offsets slice"))?;
-        let mut ranges = Vec::with_capacity(n);
-        for &(local_row, _, _) in &rows {
-            ranges.push(
-                meta.metadata_row_range(local_row, &meta_offsets)
+        for &pos in &meta_positions {
+            meta_ranges[pos] = Some(
+                meta.metadata_row_range(rows[pos].local_row, &meta_offsets)
                     .map_err(Error::from)?,
             );
         }
-        ranges
-    };
-
-    let meta_bytes: usize = meta_ranges.iter().try_fold(0usize, |acc, r| {
-        let span = usize::try_from(r.end.saturating_sub(r.start))
-            .map_err(|_| corrupt("columnar metadata slice size overflow"))?;
-        acc.checked_add(span)
-            .ok_or_else(|| corrupt("columnar metadata total size overflow"))
-    })?;
-    let header_bytes = key_bytes
-        .checked_add(meta_bytes)
-        .ok_or_else(|| corrupt("columnar selected header_bytes overflow"))?;
-    let reservation = workspace
-        .retain_page_records(
-            s3v_format::checkpoint::PackedRecordsStats {
-                record_count: n,
-                header_bytes,
-            },
-            schema.dimension,
-            CompactPageKind::LocalRerank,
-        )
-        .map_err(Error::from)?;
-
-    let mut meta_slices = vec![Bytes::new(); n];
-    let mut non_empty_positions = Vec::new();
-    let mut non_empty_ranges = Vec::new();
-    for (pos, r) in meta_ranges.iter().enumerate() {
-        if r.start < r.end {
-            non_empty_positions.push(pos);
-            non_empty_ranges.push(shift_range(r.clone(), base_offset)?);
-        }
-    }
-    let fetched_meta = fetch_ranges_chunked(store, target, &non_empty_ranges).await?;
-    for (pos, slice) in non_empty_positions.into_iter().zip(fetched_meta) {
-        meta_slices[pos] = slice;
     }
 
     let vec_refs: Vec<&[u8]> = fetched[n..2 * n].iter().map(Bytes::as_ref).collect();
-    let meta_refs: Vec<&[u8]> = meta_slices.iter().map(Bytes::as_ref).collect();
-    materialize_columnar_rows(
+    fetch_selected_metadata_and_materialize(
+        store,
+        target,
         schema,
         cursor,
         meta.precision,
-        &row_identities,
+        Some(meta.first_cluster_row),
+        base_offset,
+        &rows,
         &vec_refs,
-        Some(&meta_refs),
-        reservation,
+        &meta_ranges,
+        workspace,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1233,25 +1353,28 @@ async fn fetch_selected_columnar_rows(
     cursor: u64,
     target: crate::storage::PlaintextRangeTarget<'_>,
     index: &CachedColumnarRerankIndex,
+    columnar_meta: Option<&s3v_format::ColumnarRerankPageMeta>,
     base_offset: u64,
-    selected: &[SelectedRerankCandidate<'_>],
-    include_metadata: bool,
+    selected: &[SelectedCandidateRequest<'_>],
     workspace: &SharedCompactWorkspaceBudget,
     cold_prefix: Option<&Bytes>,
 ) -> Result<CompactPageRecords> {
-    let matched_rows = locate_selected_columnar_rows(index, selected)?;
+    let matched_rows = locate_selected_columnar_rows(index, columnar_meta, selected)?;
     if matched_rows.is_empty() {
         return reserve_empty_rerank_records(schema, workspace);
     }
 
     let header = &index.header;
+    let meta = header.page_meta(0);
     let prefix_len = cold_prefix.map_or(0_u64, |p| p.len() as u64);
     let mut vec_ranges = Vec::with_capacity(matched_rows.len());
     let mut preloaded_vecs: Vec<Option<Bytes>> = Vec::with_capacity(matched_rows.len());
     let mut missing_vec_positions = Vec::new();
-    for &row_idx in &matched_rows {
+    for row in &matched_rows {
         let shifted = shift_range(
-            header.vector_row_range(row_idx).map_err(Error::from)?,
+            header
+                .vector_row_range(row.local_row)
+                .map_err(Error::from)?,
             base_offset,
         )?;
         if let Some(prefix) = cold_prefix
@@ -1267,38 +1390,34 @@ async fn fetch_selected_columnar_rows(
         }
     }
 
-    let row_identities: Vec<(&str, u64)> = matched_rows
+    let meta_positions: Vec<usize> = matched_rows
         .iter()
-        .map(|&idx| (index.keys[idx].as_str(), index.sequences[idx]))
+        .enumerate()
+        .filter_map(|(pos, row)| row.needs_metadata.then_some(pos))
         .collect();
-    let key_bytes: usize = matched_rows.iter().map(|&idx| index.keys[idx].len()).sum();
+    let m = meta_positions.len();
+    let need_any_meta = header.metadata_blob_len > 0 && m > 0;
 
-    if !include_metadata || header.metadata_blob_len == 0 {
+    if !need_any_meta {
         let fetched_vecs = fetch_ranges_chunked(store, target, &vec_ranges).await?;
         for (pos, vec_bytes) in missing_vec_positions.into_iter().zip(fetched_vecs) {
             preloaded_vecs[pos] = Some(vec_bytes);
         }
-        let reservation = workspace
-            .retain_page_records(
-                s3v_format::checkpoint::PackedRecordsStats {
-                    record_count: matched_rows.len(),
-                    header_bytes: key_bytes,
-                },
-                schema.dimension,
-                CompactPageKind::LocalRerank,
-            )
-            .map_err(Error::from)?;
+        let reservation =
+            retain_selected_records_with_workspace(workspace, schema, &matched_rows, 0)?;
         let vec_refs: Vec<&[u8]> = preloaded_vecs
             .iter()
             .map(|opt| opt.as_ref().expect("populated vector slice").as_ref())
             .collect();
+        let meta_refs = vec![None; matched_rows.len()];
         return materialize_columnar_rows(
             schema,
             cursor,
             header.precision,
-            &row_identities,
+            columnar_meta.map(|m| m.first_cluster_row),
+            &matched_rows,
             &vec_refs,
-            None,
+            &meta_refs,
             reservation,
         );
     }
@@ -1324,52 +1443,10 @@ async fn fetch_selected_columnar_rows(
         for (pos, vec_bytes) in missing_vec_positions.into_iter().zip(fetched) {
             preloaded_vecs[pos] = Some(vec_bytes);
         }
-        let meta_offsets_len = usize::try_from(header.metadata_offsets_len)
-            .map_err(|_| corrupt("columnar metadata_offsets length overflow"))?;
-        let meta_offsets = meta_tail
-            .get(..meta_offsets_len)
-            .ok_or_else(|| corrupt("truncated columnar metadata_offsets tail"))?;
-        let mut meta_slices = Vec::with_capacity(matched_rows.len());
-        let mut meta_bytes = 0usize;
-        for &row_idx in &matched_rows {
-            let m_range = header
-                .metadata_row_range(row_idx, meta_offsets)
-                .map_err(Error::from)?;
-            let rel_start = usize::try_from(
-                m_range
-                    .start
-                    .checked_sub(header.metadata_offsets_offset)
-                    .ok_or_else(|| corrupt("columnar metadata slice underflow"))?,
-            )
-            .map_err(|_| corrupt("columnar metadata slice offset overflow"))?;
-            let rel_end = usize::try_from(
-                m_range
-                    .end
-                    .checked_sub(header.metadata_offsets_offset)
-                    .ok_or_else(|| corrupt("columnar metadata slice underflow"))?,
-            )
-            .map_err(|_| corrupt("columnar metadata slice offset overflow"))?;
-            let m_slice = meta_tail
-                .get(rel_start..rel_end)
-                .ok_or_else(|| corrupt("columnar metadata slice out of tail bounds"))?;
-            meta_bytes = meta_bytes
-                .checked_add(m_slice.len())
-                .ok_or_else(|| corrupt("columnar metadata size overflow"))?;
-            meta_slices.push(m_slice);
-        }
-        let header_bytes = key_bytes
-            .checked_add(meta_bytes)
-            .ok_or_else(|| corrupt("columnar selected header_bytes overflow"))?;
-        let reservation = workspace
-            .retain_page_records(
-                s3v_format::checkpoint::PackedRecordsStats {
-                    record_count: matched_rows.len(),
-                    header_bytes,
-                },
-                schema.dimension,
-                CompactPageKind::LocalRerank,
-            )
-            .map_err(Error::from)?;
+        let (meta_slices, meta_bytes) =
+            extract_metadata_tail_rows(&meta, &meta_tail, &matched_rows)?;
+        let reservation =
+            retain_selected_records_with_workspace(workspace, schema, &matched_rows, meta_bytes)?;
         let vec_refs: Vec<&[u8]> = preloaded_vecs
             .iter()
             .map(|opt| opt.as_ref().expect("populated vector slice").as_ref())
@@ -1378,20 +1455,22 @@ async fn fetch_selected_columnar_rows(
             schema,
             cursor,
             header.precision,
-            &row_identities,
+            columnar_meta.map(|m| m.first_cluster_row),
+            &matched_rows,
             &vec_refs,
-            Some(&meta_slices),
+            &meta_slices,
             reservation,
         );
     }
 
-    let meta_ranges = if matched_rows.len() <= 256 && vec_ranges.len() + matched_rows.len() <= 512 {
+    let mut meta_ranges: Vec<Option<std::ops::Range<u64>>> = vec![None; matched_rows.len()];
+    if m <= 256 && vec_ranges.len() + m <= 512 {
         let mut batch_ranges = vec_ranges;
         let vec_count = batch_ranges.len();
-        for &row_idx in &matched_rows {
+        for &pos in &meta_positions {
             batch_ranges.push(shift_range(
                 header
-                    .metadata_offset_entry_range(row_idx)
+                    .metadata_offset_entry_range(matched_rows[pos].local_row)
                     .map_err(Error::from)?,
                 base_offset,
             )?);
@@ -1402,9 +1481,8 @@ async fn fetch_selected_columnar_rows(
         if fetched.len() != batch_ranges.len() {
             return Err(corrupt("columnar range response count mismatch"));
         }
-        let mut meta_ranges = Vec::with_capacity(matched_rows.len());
-        for entry_slice in &fetched[vec_count..] {
-            meta_ranges.push(
+        for (&pos, entry_slice) in meta_positions.iter().zip(&fetched[vec_count..]) {
+            meta_ranges[pos] = Some(
                 header
                     .metadata_row_range_from_entry(entry_slice)
                     .map_err(Error::from)?,
@@ -1416,7 +1494,6 @@ async fn fetch_selected_columnar_rows(
         {
             preloaded_vecs[pos] = Some(vec_bytes);
         }
-        meta_ranges
     } else {
         let mut meta_offsets_slice = store
             .get_plaintext_ranges_with_descriptor(
@@ -1427,11 +1504,10 @@ async fn fetch_selected_columnar_rows(
         let meta_offsets = meta_offsets_slice
             .pop()
             .ok_or_else(|| corrupt("missing columnar metadata_offsets slice"))?;
-        let mut meta_ranges = Vec::with_capacity(matched_rows.len());
-        for &row_idx in &matched_rows {
-            meta_ranges.push(
+        for &pos in &meta_positions {
+            meta_ranges[pos] = Some(
                 header
-                    .metadata_row_range(row_idx, &meta_offsets)
+                    .metadata_row_range(matched_rows[pos].local_row, &meta_offsets)
                     .map_err(Error::from)?,
             );
         }
@@ -1439,57 +1515,120 @@ async fn fetch_selected_columnar_rows(
         for (pos, vec_bytes) in missing_vec_positions.into_iter().zip(fetched_vecs) {
             preloaded_vecs[pos] = Some(vec_bytes);
         }
-        meta_ranges
-    };
-
-    let meta_bytes: usize = meta_ranges.iter().try_fold(0usize, |acc, r| {
-        let span = usize::try_from(r.end.saturating_sub(r.start))
-            .map_err(|_| corrupt("columnar metadata slice size overflow"))?;
-        acc.checked_add(span)
-            .ok_or_else(|| corrupt("columnar metadata total size overflow"))
-    })?;
-    let header_bytes = key_bytes
-        .checked_add(meta_bytes)
-        .ok_or_else(|| corrupt("columnar selected header_bytes overflow"))?;
-    let reservation = workspace
-        .retain_page_records(
-            s3v_format::checkpoint::PackedRecordsStats {
-                record_count: matched_rows.len(),
-                header_bytes,
-            },
-            schema.dimension,
-            CompactPageKind::LocalRerank,
-        )
-        .map_err(Error::from)?;
-
-    let mut meta_slices = vec![Bytes::new(); meta_ranges.len()];
-    let mut non_empty_positions = Vec::new();
-    let mut non_empty_ranges = Vec::new();
-    for (pos, r) in meta_ranges.iter().enumerate() {
-        if r.start < r.end {
-            non_empty_positions.push(pos);
-            non_empty_ranges.push(shift_range(r.clone(), base_offset)?);
-        }
-    }
-    let fetched_meta = fetch_ranges_chunked(store, target, &non_empty_ranges).await?;
-    for (pos, slice) in non_empty_positions.into_iter().zip(fetched_meta) {
-        meta_slices[pos] = slice;
     }
 
     let vec_refs: Vec<&[u8]> = preloaded_vecs
         .iter()
         .map(|opt| opt.as_ref().expect("populated vector slice").as_ref())
         .collect();
-    let meta_refs: Vec<&[u8]> = meta_slices.iter().map(Bytes::as_ref).collect();
-    materialize_columnar_rows(
+    fetch_selected_metadata_and_materialize(
+        store,
+        target,
         schema,
         cursor,
         header.precision,
-        &row_identities,
+        columnar_meta.map(|m| m.first_cluster_row),
+        base_offset,
+        &matched_rows,
         &vec_refs,
-        Some(&meta_refs),
-        reservation,
+        &meta_ranges,
+        workspace,
     )
+    .await
+}
+
+async fn load_columnar_directory_from_prefix(
+    store: &dyn BlobStore,
+    target: crate::storage::PlaintextRangeTarget<'_>,
+    header: s3v_format::ColumnarRerankHeader,
+    rerank_prefix: &[u8],
+    base_offset: u64,
+    index_cache: &ColumnarRerankIndexCache,
+    store_in_cache: bool,
+) -> Result<std::sync::Arc<CachedColumnarRerankIndex>> {
+    let ks_range = header.keys_and_sequences_range();
+    if ks_range.end <= rerank_prefix.len() as u64 {
+        let ks_slice = rerank_prefix
+            .get(ks_range.start as usize..ks_range.end as usize)
+            .ok_or_else(|| corrupt("columnar keys_and_sequences out of bounds"))?;
+        return cache_columnar_index(
+            index_cache,
+            target.reference,
+            header,
+            ks_slice,
+            store_in_cache,
+        );
+    }
+    let tail_range = shift_range(rerank_prefix.len() as u64..ks_range.end, base_offset)?;
+    let mut tail_slices = store
+        .get_plaintext_ranges_with_descriptor(target, std::slice::from_ref(&tail_range))
+        .await?;
+    let tail = tail_slices
+        .pop()
+        .ok_or_else(|| corrupt("missing columnar directory tail slice"))?;
+    let mut combined = Vec::with_capacity((ks_range.end - ks_range.start) as usize);
+    combined.extend_from_slice(
+        rerank_prefix
+            .get(ks_range.start as usize..)
+            .ok_or_else(|| corrupt("columnar keys_and_sequences prefix out of bounds"))?,
+    );
+    combined.extend_from_slice(&tail);
+    cache_columnar_index(
+        index_cache,
+        target.reference,
+        header,
+        &combined,
+        store_in_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_full_rerank_payload_selected(
+    payload: &[u8],
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    reference: &ObjectRef,
+    columnar_meta: Option<&s3v_format::ColumnarRerankPageMeta>,
+    index_cache: &ColumnarRerankIndexCache,
+    selected: &[SelectedCandidateRequest<'_>],
+    workspace: &SharedCompactWorkspaceBudget,
+    cache_if_uncolocated: bool,
+) -> Result<CompactPageRecords> {
+    if payload.len() > max_rerank_block_bytes(reference) {
+        return Err(corrupt("rerank page exceeds block limit"));
+    }
+    if payload.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
+        let (_, rerank_range) =
+            s3v_format::decode_colocated_cluster_block(payload).map_err(Error::from)?;
+        return read_columnar_in_memory_selected(
+            &payload[rerank_range],
+            id,
+            schema,
+            cursor,
+            reference,
+            columnar_meta,
+            index_cache,
+            selected,
+            workspace,
+            false,
+        );
+    }
+    if payload.starts_with(s3v_format::COLUMNAR_RERANK_MAGIC) {
+        return read_columnar_in_memory_selected(
+            payload,
+            id,
+            schema,
+            cursor,
+            reference,
+            columnar_meta,
+            index_cache,
+            selected,
+            workspace,
+            cache_if_uncolocated,
+        );
+    }
+    decode_packed_selected_with_workspace(payload, id, schema, cursor, selected, workspace)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1500,7 +1639,9 @@ async fn read_colocated_evicted_fallback(
     cursor: u64,
     target: crate::storage::PlaintextRangeTarget<'_>,
     prefix: &Bytes,
-    request: &SelectedRerankRequest<'_>,
+    columnar_meta: Option<&s3v_format::ColumnarRerankPageMeta>,
+    index_cache: &ColumnarRerankIndexCache,
+    selected: &[SelectedCandidateRequest<'_>],
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<CompactPageRecords> {
     let reference = target.reference;
@@ -1530,25 +1671,22 @@ async fn read_colocated_evicted_fallback(
         return Err(corrupt("colocated cluster block exceeds block limit"));
     }
 
-    if let Some(meta) = request.columnar_meta {
+    if let Some(meta) = columnar_meta {
         if meta.total_plaintext_bytes != rerank_len {
             return Err(corrupt("colocated columnar rerank length mismatch"));
         }
-        if request.selected.iter().all(|c| {
-            c.cluster_row.is_some_and(|row| {
-                row >= meta.first_cluster_row
-                    && row < meta.first_cluster_row.saturating_add(meta.row_count)
-            })
-        }) {
+        if all_selected_in_columnar_meta(selected, meta) {
             return read_direct_ordinal_columnar(
                 store,
+                id,
                 schema,
                 cursor,
+                reference,
                 target,
                 meta,
+                index_cache,
                 base_offset,
-                request.selected,
-                request.include_metadata,
+                selected,
                 workspace,
             )
             .await;
@@ -1581,42 +1719,25 @@ async fn read_colocated_evicted_fallback(
     if header.total_bytes != rerank_len {
         return Err(corrupt("colocated columnar rerank header length mismatch"));
     }
-    let ks_range = header.keys_and_sequences_range();
-    let index = if ks_range.end <= rerank_prefix.len() as u64 {
-        let ks_slice = rerank_prefix
-            .get(ks_range.start as usize..ks_range.end as usize)
-            .ok_or_else(|| corrupt("columnar keys_and_sequences out of bounds"))?;
-        build_columnar_index(header, ks_slice)?
-    } else {
-        let abs_start = base_offset + rerank_prefix.len() as u64;
-        let abs_end = base_offset + ks_range.end;
-        let mut tail_slices = store
-            .get_plaintext_ranges_with_descriptor(
-                target,
-                std::slice::from_ref(&(abs_start..abs_end)),
-            )
-            .await?;
-        let tail = tail_slices
-            .pop()
-            .ok_or_else(|| corrupt("missing columnar directory tail slice"))?;
-        let mut combined = Vec::with_capacity((ks_range.end - ks_range.start) as usize);
-        combined.extend_from_slice(
-            rerank_prefix
-                .get(ks_range.start as usize..)
-                .ok_or_else(|| corrupt("columnar keys_and_sequences prefix out of bounds"))?,
-        );
-        combined.extend_from_slice(&tail);
-        build_columnar_index(header, &combined)?
-    };
+    let index = load_columnar_directory_from_prefix(
+        store,
+        target,
+        header,
+        &rerank_prefix,
+        base_offset,
+        index_cache,
+        false,
+    )
+    .await?;
     fetch_selected_columnar_rows(
         store,
         schema,
         cursor,
         target,
         &index,
+        columnar_meta,
         base_offset,
-        request.selected,
-        request.include_metadata,
+        selected,
         workspace,
         None,
     )
@@ -1624,7 +1745,7 @@ async fn read_colocated_evicted_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn read_rerank_page_selected_with_workspace(
+async fn read_rerank_page_selected_core(
     store: &dyn BlobStore,
     id: &IndexId,
     schema: &IndexSchema,
@@ -1632,9 +1753,10 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     reference: &ObjectRef,
     prefer_columnar: bool,
     request: SelectedRerankRequest<'_>,
+    selected: &[SelectedCandidateRequest<'_>],
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<CompactPageRecords> {
-    if request.selected.is_empty() {
+    if selected.is_empty() {
         return reserve_empty_rerank_records(schema, workspace);
     }
 
@@ -1651,48 +1773,33 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
             schema,
             cursor,
             reference,
-            &request,
+            request.columnar_meta,
+            request.index_cache,
+            selected,
             workspace,
             false,
         );
     }
 
+    let is_colocated_key = reference.key.contains("/l1-postings/");
+
     // 2. Non-columnar S3VP direct path (skip wasted 0..64 KiB prefix probe).
     if !prefer_columnar {
         let payload = store.get(reference).await?;
-        if payload.len() > max_rerank_block_bytes(reference) {
-            return Err(corrupt("rerank page exceeds block limit"));
-        }
-        if payload.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
-            let (_, rerank_range) =
-                s3v_format::decode_colocated_cluster_block(&payload).map_err(Error::from)?;
-            return read_columnar_in_memory_selected(
-                &payload[rerank_range],
-                id,
-                schema,
-                cursor,
-                reference,
-                &request,
-                workspace,
-                false,
-            );
-        }
-        if payload.starts_with(s3v_format::COLUMNAR_RERANK_MAGIC) {
-            return read_columnar_in_memory_selected(
-                &payload, id, schema, cursor, reference, &request, workspace, true,
-            );
-        }
-        return decode_packed_selected_with_workspace(
+        return decode_full_rerank_payload_selected(
             &payload,
             id,
             schema,
             cursor,
-            request.selected,
+            reference,
+            request.columnar_meta,
+            request.index_cache,
+            selected,
             workspace,
+            !is_colocated_key,
         );
     }
 
-    let is_colocated_key = reference.key.contains("/l1-postings/");
     let range_target = crate::storage::PlaintextRangeTarget::with_checkpoint_descriptor(
         reference,
         request.range_descriptor,
@@ -1702,23 +1809,20 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     if !is_colocated_key
         && let Some(meta) = request.columnar_meta
         && meta.total_plaintext_bytes > DIRECT_ORDINAL_FULL_GET_THRESHOLD
-        && request.selected.len().saturating_mul(4) < meta.row_count as usize
-        && request.selected.iter().all(|c| {
-            c.cluster_row.is_some_and(|row| {
-                row >= meta.first_cluster_row
-                    && row < meta.first_cluster_row.saturating_add(meta.row_count)
-            })
-        })
+        && selected.len().saturating_mul(4) < meta.row_count as usize
+        && all_selected_in_columnar_meta(selected, meta)
     {
         return read_direct_ordinal_columnar(
             store,
+            id,
             schema,
             cursor,
+            reference,
             range_target,
             meta,
+            request.index_cache,
             0,
-            request.selected,
-            request.include_metadata,
+            selected,
             workspace,
         )
         .await;
@@ -1735,9 +1839,9 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
             cursor,
             range_target,
             &index,
+            request.columnar_meta,
             0,
-            request.selected,
-            request.include_metadata,
+            selected,
             workspace,
             None,
         )
@@ -1746,40 +1850,15 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
 
     if reference.bytes <= SMALL_RERANK_FULL_GET_THRESHOLD {
         let payload = store.get(reference).await?;
-        if payload.len() > max_rerank_block_bytes(reference) {
-            return Err(corrupt("rerank page exceeds block limit"));
-        }
-        if payload.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
-            let (_, rerank_range) =
-                s3v_format::decode_colocated_cluster_block(&payload).map_err(Error::from)?;
-            return read_columnar_in_memory_selected(
-                &payload[rerank_range],
-                id,
-                schema,
-                cursor,
-                reference,
-                &request,
-                workspace,
-                false,
-            );
-        }
-        if !payload.starts_with(s3v_format::COLUMNAR_RERANK_MAGIC) {
-            return decode_packed_selected_with_workspace(
-                &payload,
-                id,
-                schema,
-                cursor,
-                request.selected,
-                workspace,
-            );
-        }
-        return read_columnar_in_memory_selected(
+        return decode_full_rerank_payload_selected(
             &payload,
             id,
             schema,
             cursor,
             reference,
-            &request,
+            request.columnar_meta,
+            request.index_cache,
+            selected,
             workspace,
             !is_colocated_key,
         );
@@ -1803,7 +1882,9 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
             cursor,
             range_target,
             &prefix,
-            &request,
+            request.columnar_meta,
+            request.index_cache,
+            selected,
             workspace,
         )
         .await;
@@ -1817,12 +1898,7 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
             return Err(corrupt("rerank page exceeds block limit"));
         }
         return decode_packed_selected_with_workspace(
-            &payload,
-            id,
-            schema,
-            cursor,
-            request.selected,
-            workspace,
+            &payload, id, schema, cursor, selected, workspace,
         );
     }
 
@@ -1832,44 +1908,16 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     if header.total_bytes > max_rerank_block_bytes(reference) as u64 {
         return Err(corrupt("columnar rerank page exceeds block limit"));
     }
-    let ks_range = header.keys_and_sequences_range();
-    let index = if ks_range.end <= prefix.len() as u64 {
-        let ks_slice = prefix
-            .get(ks_range.start as usize..ks_range.end as usize)
-            .ok_or_else(|| corrupt("columnar keys_and_sequences out of bounds"))?;
-        cache_columnar_index(
-            request.index_cache,
-            reference,
-            header,
-            ks_slice,
-            !is_colocated_key,
-        )?
-    } else {
-        let fetched_end = prefix.len() as u64;
-        let mut tail_slices = store
-            .get_plaintext_ranges_with_descriptor(
-                range_target,
-                std::slice::from_ref(&(fetched_end..ks_range.end)),
-            )
-            .await?;
-        let tail = tail_slices
-            .pop()
-            .ok_or_else(|| corrupt("missing columnar directory tail slice"))?;
-        let mut combined = Vec::with_capacity((ks_range.end - ks_range.start) as usize);
-        combined.extend_from_slice(
-            prefix
-                .get(ks_range.start as usize..)
-                .ok_or_else(|| corrupt("columnar keys_and_sequences prefix out of bounds"))?,
-        );
-        combined.extend_from_slice(&tail);
-        cache_columnar_index(
-            request.index_cache,
-            reference,
-            header,
-            &combined,
-            !is_colocated_key,
-        )?
-    };
+    let index = load_columnar_directory_from_prefix(
+        store,
+        range_target,
+        header,
+        &prefix,
+        0,
+        request.index_cache,
+        !is_colocated_key,
+    )
+    .await?;
 
     fetch_selected_columnar_rows(
         store,
@@ -1877,13 +1925,335 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
         cursor,
         range_target,
         &index,
+        request.columnar_meta,
         0,
-        request.selected,
-        request.include_metadata,
+        selected,
         workspace,
         Some(&prefix),
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_rerank_page_selected_with_workspace(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    reference: &ObjectRef,
+    prefer_columnar: bool,
+    request: SelectedRerankRequest<'_>,
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<CompactPageRecords> {
+    let selected: Vec<SelectedCandidateRequest<'_>> = request
+        .selected
+        .iter()
+        .copied()
+        .map(|candidate| SelectedCandidateRequest {
+            candidate,
+            needs_metadata: request.include_metadata,
+        })
+        .collect();
+    read_rerank_page_selected_core(
+        store,
+        id,
+        schema,
+        cursor,
+        reference,
+        prefer_columnar,
+        request,
+        &selected,
+        workspace,
+    )
+    .await
+}
+
+/// Selective rerank reader supporting mixed per-row metadata selection on one page.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_rerank_page_selected_mixed_with_workspace(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    reference: &ObjectRef,
+    prefer_columnar: bool,
+    request: SelectedRerankRequest<'_>,
+    needs_metadata: &[bool],
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<CompactPageRecords> {
+    if needs_metadata.len() != request.selected.len() {
+        return Err(corrupt("selected rerank metadata mask length mismatch"));
+    }
+    let selected: Vec<SelectedCandidateRequest<'_>> = request
+        .selected
+        .iter()
+        .copied()
+        .zip(needs_metadata.iter().copied())
+        .map(|(candidate, row_needs_metadata)| SelectedCandidateRequest {
+            candidate,
+            needs_metadata: row_needs_metadata,
+        })
+        .collect();
+    read_rerank_page_selected_core(
+        store,
+        id,
+        schema,
+        cursor,
+        reference,
+        prefer_columnar,
+        request,
+        &selected,
+        workspace,
+    )
+    .await
+}
+
+fn plan_winner_metadata_rows<'a>(
+    meta: &s3v_format::ColumnarRerankPageMeta,
+    schema: &IndexSchema,
+    cursor: u64,
+    reference: &ObjectRef,
+    base_offset: u64,
+    rows: &[WinnerMetadataRow<'a>],
+) -> Result<Vec<SelectedPageRow<'a>>> {
+    s3v_format::validate_schema(schema).map_err(Error::from)?;
+    let max_bytes = max_rerank_block_bytes(reference) as u64;
+    meta.validate(schema.dimension, max_bytes)
+        .map_err(Error::from)?;
+    let page_end = base_offset
+        .checked_add(meta.total_plaintext_bytes)
+        .ok_or_else(|| corrupt("columnar winner metadata page end overflow"))?;
+    if page_end > max_bytes {
+        return Err(corrupt("columnar rerank page exceeds block limit"));
+    }
+
+    let meta_end = meta.first_cluster_row.saturating_add(meta.row_count);
+    let mut planned = Vec::with_capacity(rows.len());
+    let mut seen_keys = BTreeSet::new();
+    for (original_pos, row) in rows.iter().enumerate() {
+        if row.expected_sequence == 0 || row.expected_sequence > cursor {
+            return Err(corrupt(
+                "winner metadata sequence exceeds checkpoint cursor",
+            ));
+        }
+        s3v_filter::validate_key(row.key).map_err(|_| corrupt("invalid winner metadata key"))?;
+        if row.row_in_page < meta.first_cluster_row || row.row_in_page >= meta_end {
+            return Err(corrupt("winner metadata row_in_page out of page bounds"));
+        }
+        if !seen_keys.insert(row.key) {
+            return Err(corrupt("duplicate winner metadata key"));
+        }
+        let local_row = (row.row_in_page - meta.first_cluster_row) as usize;
+        planned.push(SelectedPageRow {
+            local_row,
+            key: row.key,
+            expected_sequence: row.expected_sequence,
+            needs_metadata: true,
+            original_pos,
+        });
+    }
+    planned.sort_unstable_by_key(|row| row.local_row);
+    if planned
+        .windows(2)
+        .any(|pair| pair[0].local_row == pair[1].local_row)
+    {
+        return Err(corrupt("duplicate winner metadata row_in_page"));
+    }
+    Ok(planned)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_colocated_winner_metadata_with_workspace(
+    raw: &[u8],
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    reference: &ObjectRef,
+    meta: &s3v_format::ColumnarRerankPageMeta,
+    base_offset: u64,
+    planned: &[SelectedPageRow<'_>],
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<Vec<s3v_format::ColumnarRowMetadata>> {
+    let rerank_bytes = if raw.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
+        let (_, rerank_range) =
+            s3v_format::decode_colocated_cluster_block(raw).map_err(Error::from)?;
+        if base_offset != 0 && base_offset != rerank_range.start as u64 {
+            return Err(corrupt("colocated columnar rerank base_offset mismatch"));
+        }
+        &raw[rerank_range]
+    } else if raw.starts_with(s3v_format::COLUMNAR_RERANK_MAGIC) {
+        raw
+    } else {
+        return Err(corrupt("colocated rerank block missing columnar header"));
+    };
+    if rerank_bytes.len() > max_rerank_block_bytes(reference) {
+        return Err(corrupt("columnar rerank page exceeds block limit"));
+    }
+    let header =
+        s3v_format::ColumnarRerankHeader::parse_prefix_for_scope(rerank_bytes, id, schema, cursor)
+            .map_err(Error::from)?;
+    if rerank_bytes.len() as u64 != header.total_bytes || !meta_matches_header(meta, &header) {
+        return Err(corrupt("columnar rerank metadata disagrees with header"));
+    }
+    for row in planned {
+        let actual_key = extract_columnar_key_at(&header, rerank_bytes, row.local_row)?;
+        let actual_seq = extract_columnar_seq_at(&header, rerank_bytes, row.local_row)?;
+        if actual_key != row.key || actual_seq != row.expected_sequence {
+            return Err(corrupt("columnar colocated candidate mismatch"));
+        }
+    }
+    if meta.metadata_blob_len == 0 {
+        return Ok(vec![
+            s3v_format::ColumnarRowMetadata {
+                text: None,
+                metadata: BTreeMap::new(),
+            };
+            planned.len()
+        ]);
+    }
+    let meta_offsets_range = header.metadata_offsets_range();
+    let meta_offsets = rerank_bytes
+        .get(meta_offsets_range.start as usize..meta_offsets_range.end as usize)
+        .ok_or_else(|| corrupt("columnar metadata_offsets out of bounds"))?;
+    let mut slices = Vec::with_capacity(planned.len());
+    let mut meta_bytes = 0usize;
+    for row in planned {
+        let m_range = header
+            .metadata_row_range(row.local_row, meta_offsets)
+            .map_err(Error::from)?;
+        let m_slice = rerank_bytes
+            .get(m_range.start as usize..m_range.end as usize)
+            .ok_or_else(|| corrupt("columnar metadata slice out of bounds"))?;
+        meta_bytes = meta_bytes
+            .checked_add(m_slice.len())
+            .ok_or_else(|| corrupt("columnar metadata size overflow"))?;
+        slices.push((row.original_pos, m_slice));
+    }
+    let _reservation = workspace
+        .retain_page_records(
+            s3v_format::checkpoint::PackedRecordsStats {
+                record_count: 0,
+                header_bytes: meta_bytes,
+            },
+            schema.dimension,
+            CompactPageKind::LocalRerank,
+        )
+        .map_err(Error::from)?;
+    let mut out: Vec<Option<s3v_format::ColumnarRowMetadata>> = vec![None; planned.len()];
+    for (original_pos, slice) in slices {
+        let decoded = s3v_format::decode_columnar_metadata_slice(slice).map_err(Error::from)?;
+        out[original_pos] = Some(decoded);
+    }
+    Ok(out
+        .into_iter()
+        .map(|slot| slot.expect("populated winner metadata"))
+        .collect())
+}
+
+/// Fetches only the winning rows' metadata/text slices from a columnar rerank page,
+/// preserving the original order of `rows` with zero prefix probes and zero tail overfetch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_columnar_winner_metadata_with_workspace(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    reference: &ObjectRef,
+    meta: &s3v_format::ColumnarRerankPageMeta,
+    descriptor: Option<&s3v_format::EnvelopeRangeDescriptor>,
+    base_offset: u64,
+    colocated_bytes: Option<&Bytes>,
+    rows: &[WinnerMetadataRow<'_>],
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<Vec<s3v_format::ColumnarRowMetadata>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let planned = plan_winner_metadata_rows(meta, schema, cursor, reference, base_offset, rows)?;
+
+    if let Some(raw) = colocated_bytes {
+        return read_colocated_winner_metadata_with_workspace(
+            raw,
+            id,
+            schema,
+            cursor,
+            reference,
+            meta,
+            base_offset,
+            &planned,
+            workspace,
+        );
+    }
+
+    if meta.metadata_blob_len == 0 {
+        return Ok(vec![
+            s3v_format::ColumnarRowMetadata {
+                text: None,
+                metadata: BTreeMap::new(),
+            };
+            rows.len()
+        ]);
+    }
+
+    let target =
+        crate::storage::PlaintextRangeTarget::with_checkpoint_descriptor(reference, descriptor);
+    let mut offset_ranges = Vec::with_capacity(planned.len());
+    for row in &planned {
+        offset_ranges.push(shift_range(
+            meta.metadata_offset_entry_range(row.local_row)
+                .map_err(Error::from)?,
+            base_offset,
+        )?);
+    }
+    let offset_entries = fetch_ranges_chunked(store, target, &offset_ranges).await?;
+    let mut meta_ranges = Vec::with_capacity(planned.len());
+    let mut meta_bytes = 0usize;
+    for entry in &offset_entries {
+        let range = meta
+            .metadata_row_range_from_entry(entry)
+            .map_err(Error::from)?;
+        let span = usize::try_from(range.end.saturating_sub(range.start))
+            .map_err(|_| corrupt("columnar metadata slice size overflow"))?;
+        meta_bytes = meta_bytes
+            .checked_add(span)
+            .ok_or_else(|| corrupt("columnar metadata total size overflow"))?;
+        meta_ranges.push(range);
+    }
+
+    let _reservation = workspace
+        .retain_page_records(
+            s3v_format::checkpoint::PackedRecordsStats {
+                record_count: 0,
+                header_bytes: meta_bytes,
+            },
+            schema.dimension,
+            CompactPageKind::LocalRerank,
+        )
+        .map_err(Error::from)?;
+
+    let mut blob_slices = vec![Bytes::new(); planned.len()];
+    let mut non_empty_positions = Vec::new();
+    let mut non_empty_ranges = Vec::new();
+    for (pos, range) in meta_ranges.iter().enumerate() {
+        if range.start < range.end {
+            non_empty_positions.push(pos);
+            non_empty_ranges.push(shift_range(range.clone(), base_offset)?);
+        }
+    }
+    let fetched_blobs = fetch_ranges_chunked(store, target, &non_empty_ranges).await?;
+    for (pos, slice) in non_empty_positions.into_iter().zip(fetched_blobs) {
+        blob_slices[pos] = slice;
+    }
+
+    let mut out: Vec<Option<s3v_format::ColumnarRowMetadata>> = vec![None; rows.len()];
+    for (row, slice) in planned.iter().zip(blob_slices.iter()) {
+        let decoded = s3v_format::decode_columnar_metadata_slice(slice).map_err(Error::from)?;
+        out[row.original_pos] = Some(decoded);
+    }
+    Ok(out
+        .into_iter()
+        .map(|slot| slot.expect("populated winner metadata"))
+        .collect())
 }
 
 pub(super) fn validate(
@@ -2290,6 +2660,7 @@ mod tests {
         let request = SelectedRerankRequest {
             selected: &selected,
             include_metadata: true,
+            per_row_metadata: None,
             colocated_rerank: None,
             columnar_meta: None,
             range_descriptor: None,
@@ -2341,6 +2712,7 @@ mod tests {
     struct CountingObjectStore {
         inner: std::sync::Arc<object_store::memory::InMemory>,
         get_calls: std::sync::atomic::AtomicUsize,
+        head_calls: std::sync::atomic::AtomicUsize,
         get_ranges_calls: std::sync::atomic::AtomicUsize,
         bytes_read: std::sync::atomic::AtomicUsize,
     }
@@ -2350,6 +2722,7 @@ mod tests {
             Self {
                 inner,
                 get_calls: std::sync::atomic::AtomicUsize::new(0),
+                head_calls: std::sync::atomic::AtomicUsize::new(0),
                 get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
                 bytes_read: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -2358,6 +2731,7 @@ mod tests {
         fn reset(&self) {
             use std::sync::atomic::Ordering::SeqCst;
             self.get_calls.store(0, SeqCst);
+            self.head_calls.store(0, SeqCst);
             self.get_ranges_calls.store(0, SeqCst);
             self.bytes_read.store(0, SeqCst);
         }
@@ -2396,7 +2770,9 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             let is_head = o.head;
             let res = self.inner.get_opts(l, o).await?;
-            if !is_head {
+            if is_head {
+                self.head_calls.fetch_add(1, SeqCst);
+            } else {
                 self.get_calls.fetch_add(1, SeqCst);
                 self.bytes_read
                     .fetch_add((res.range.end - res.range.start) as usize, SeqCst);
@@ -2552,6 +2928,7 @@ mod tests {
                 SelectedRerankRequest {
                     selected: &selected_first,
                     include_metadata: true,
+                    per_row_metadata: None,
                     colocated_rerank: None,
                     columnar_meta: None,
                     range_descriptor: None,
@@ -2606,6 +2983,7 @@ mod tests {
                 SelectedRerankRequest {
                     selected: &selected_second,
                     include_metadata: true,
+                    per_row_metadata: None,
                     colocated_rerank: None,
                     columnar_meta: None,
                     range_descriptor: None,
@@ -2790,6 +3168,7 @@ mod tests {
             SelectedRerankRequest {
                 selected: &selected,
                 include_metadata: false,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
                 range_descriptor: None,
@@ -2845,6 +3224,7 @@ mod tests {
             SelectedRerankRequest {
                 selected: &bad_selected,
                 include_metadata: false,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
                 range_descriptor: None,
@@ -2954,6 +3334,7 @@ mod tests {
             SelectedRerankRequest {
                 selected: &small_selected,
                 include_metadata: false,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
                 range_descriptor: None,
@@ -2994,6 +3375,7 @@ mod tests {
             SelectedRerankRequest {
                 selected: &large_selected,
                 include_metadata: false,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
                 range_descriptor: None,
@@ -3125,6 +3507,7 @@ mod tests {
             SelectedRerankRequest {
                 selected: &selected,
                 include_metadata: false,
+                per_row_metadata: None,
                 colocated_rerank: Some(&rerank_slice),
                 columnar_meta: Some(meta),
                 range_descriptor: None,
@@ -3158,6 +3541,7 @@ mod tests {
             SelectedRerankRequest {
                 selected: &selected,
                 include_metadata: true,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
                 range_descriptor: None,
@@ -3961,6 +4345,1011 @@ mod tests {
         }
         assert_eq!(remote.get_calls.load(SeqCst), 0);
         assert_eq!(remote.get_ranges_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn winner_metadata_reader_fetches_only_winning_slices_with_descriptor_and_zero_tail_overfetch()
+     {
+        use crate::crypto::EnvelopeCodec;
+        use crate::kms::{DecryptedKey, GeneratedKey, KmsClient, KmsFailure, KmsKeyManager};
+        use aes_gcm::{
+            Aes256Gcm, KeyInit, Nonce,
+            aead::{Aead, Payload},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+
+        struct CountingKmsClient {
+            kek: [u8; 32],
+            decrypt_calls: AtomicUsize,
+        }
+
+        impl CountingKmsClient {
+            fn aad(context: &BTreeMap<String, String>) -> Vec<u8> {
+                let mut aad = Vec::new();
+                for (k, v) in context {
+                    aad.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    aad.extend_from_slice(k.as_bytes());
+                    aad.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                    aad.extend_from_slice(v.as_bytes());
+                }
+                aad
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl KmsClient for CountingKmsClient {
+            async fn generate(
+                &self,
+                key_arn: &str,
+                context: BTreeMap<String, String>,
+            ) -> std::result::Result<GeneratedKey, KmsFailure> {
+                let dek = [0x42u8; 32];
+                let cipher = Aes256Gcm::new_from_slice(&self.kek).unwrap();
+                let nonce = [0x11u8; 12];
+                let ct = cipher
+                    .encrypt(
+                        (&nonce).into(),
+                        Payload {
+                            msg: &dek,
+                            aad: &Self::aad(&context),
+                        },
+                    )
+                    .map_err(|_| KmsFailure::Unavailable)?;
+                let mut wrapped = nonce.to_vec();
+                wrapped.extend_from_slice(&ct);
+                Ok(GeneratedKey {
+                    key_id: key_arn.to_string(),
+                    plaintext: zeroize::Zeroizing::new(dek.to_vec()),
+                    ciphertext: wrapped,
+                })
+            }
+
+            async fn decrypt(
+                &self,
+                key_arn: &str,
+                ciphertext: &[u8],
+                context: BTreeMap<String, String>,
+            ) -> std::result::Result<DecryptedKey, KmsFailure> {
+                self.decrypt_calls.fetch_add(1, SeqCst);
+                let cipher = Aes256Gcm::new_from_slice(&self.kek).unwrap();
+                let nonce = Nonce::try_from(&ciphertext[..12]).map_err(|_| KmsFailure::Denied)?;
+                let pt = cipher
+                    .decrypt(
+                        &nonce,
+                        Payload {
+                            msg: &ciphertext[12..],
+                            aad: &Self::aad(&context),
+                        },
+                    )
+                    .map_err(|_| KmsFailure::Denied)?;
+                Ok(DecryptedKey {
+                    key_id: key_arn.to_string(),
+                    plaintext: zeroize::Zeroizing::new(pt),
+                })
+            }
+        }
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let counting = Arc::new(CountingObjectStore::new(Arc::clone(&mem)));
+        let id = IndexId {
+            tenant: "tenant-win".into(),
+            index: "index-win".into(),
+        };
+        let kms_client = Arc::new(CountingKmsClient {
+            kek: [0x5Au8; 32],
+            decrypt_calls: AtomicUsize::new(0),
+        });
+        let key_arn = "arn:aws:kms:us-east-1:123456789012:key/00000000-0000-4000-8000-000000000099";
+        let kms = Arc::new(
+            KmsKeyManager::new(
+                id.tenant.clone(),
+                key_arn.into(),
+                vec![key_arn.into()],
+                kms_client.clone(),
+            )
+            .unwrap(),
+        );
+        let write_codec = Arc::new(EnvelopeCodec::new(kms.clone()));
+        let write_store =
+            crate::storage::ObjectStoreBlob::new(counting.clone()).with_encryption(write_codec);
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 128,
+            metric: crate::model::Metric::Cosine,
+        };
+        let mut docs = Vec::with_capacity(200);
+        for idx in 0..200usize {
+            let mut vector = vec![0.0_f32; schema.dimension];
+            vector[idx % schema.dimension] = 1.0;
+            docs.push(VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("win-doc-{idx:04}"),
+                    vector,
+                    text: Some(format!("payload-text-{idx:04}-{}", "x".repeat(380))),
+                    metadata: BTreeMap::from([("bucket".into(), json!(idx % 10))]),
+                },
+            });
+        }
+        let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            200,
+            s3v_format::VectorStoragePrecision::F32,
+            docs.iter(),
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        assert_eq!(encoded.len(), 1);
+        let (page_bytes, _range, meta) = &encoded[0];
+        assert!(meta.metadata_offsets_offset > COLUMNAR_RERANK_PREFIX_PROBE_BYTES);
+        assert!(
+            meta.total_plaintext_bytes
+                .saturating_sub(meta.metadata_offsets_offset)
+                > COLUMNAR_RERANK_PREFIX_PROBE_BYTES
+        );
+
+        let key = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000021/l1-rerank/0/0/0",
+            id.tenant, id.index
+        );
+        let uploaded = write_store
+            .put_with_range_descriptor(&key, page_bytes.clone())
+            .await
+            .unwrap();
+        let descriptor = uploaded
+            .range_descriptor
+            .expect("encrypted upload returns range descriptor");
+
+        // Fresh cold reader store with empty envelope/DEK caches.
+        let read_codec = Arc::new(EnvelopeCodec::new(kms));
+        let read_store =
+            crate::storage::ObjectStoreBlob::new(counting.clone()).with_encryption(read_codec);
+        let recorder = PlaintextRangeRecorder::new(&read_store);
+        let workspace = crate::query::snapshot::compact_workspace_budget(
+            16 * 1024 * 1024,
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap();
+
+        // Out-of-order winners both well past chunk 0 (64 KiB).
+        let winners = [
+            WinnerMetadataRow {
+                key: docs[190].document.key.as_str(),
+                expected_sequence: docs[190].sequence,
+                row_in_page: 190,
+            },
+            WinnerMetadataRow {
+                key: docs[150].document.key.as_str(),
+                expected_sequence: docs[150].sequence,
+                row_in_page: 150,
+            },
+        ];
+
+        // 1. Invalid descriptor fails closed before any KMS unwrap or remote probe.
+        let bad_descriptor = s3v_format::EnvelopeRangeDescriptor::from_wire_parts(
+            descriptor.version(),
+            descriptor.encoded_bytes(),
+            descriptor.plaintext_bytes(),
+            [0xff; 32],
+            descriptor.header_sha256(),
+            Bytes::copy_from_slice(descriptor.header()),
+        );
+        counting.reset();
+        recorder.reset();
+        kms_client.decrypt_calls.store(0, SeqCst);
+        let bad_err = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            200,
+            &uploaded.reference,
+            meta,
+            Some(&bad_descriptor),
+            0,
+            None,
+            &winners,
+            &workspace,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_err, Error::Corrupt(_)));
+        assert_eq!(kms_client.decrypt_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.head_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        // 2. Valid descriptor cold read: 0 prefix GETs, 0 head probes, 2 range batches, exact order.
+        counting.reset();
+        recorder.reset();
+        kms_client.decrypt_calls.store(0, SeqCst);
+        let got = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            200,
+            &uploaded.reference,
+            meta,
+            Some(&descriptor),
+            0,
+            None,
+            &winners,
+            &workspace,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].text, docs[190].document.text);
+        assert_eq!(got[0].metadata, docs[190].document.metadata);
+        assert_eq!(got[1].text, docs[150].document.text);
+        assert_eq!(got[1].metadata, docs[150].document.metadata);
+
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.head_calls.load(SeqCst), 0);
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 2);
+        let recorded = recorder.recorded_ranges.lock().clone();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0], meta.metadata_offset_entry_range(150).unwrap());
+        assert_eq!(recorded[1], meta.metadata_offset_entry_range(190).unwrap());
+        assert!(recorded[2].start >= meta.metadata_blob_offset);
+        assert!(recorded[3].start >= meta.metadata_blob_offset);
+        assert!(
+            recorded[2].end - recorded[2].start < 1024
+                && recorded[3].end - recorded[3].start < 1024
+        );
+    }
+
+    #[tokio::test]
+    async fn winner_metadata_reader_colocated_zero_get_and_empty_blob_fast_path() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let counting = Arc::new(CountingObjectStore::new(Arc::clone(&mem)));
+        let store = crate::storage::ObjectStoreBlob::new(counting.clone());
+        let recorder = PlaintextRangeRecorder::new(&store);
+        let id = IndexId {
+            tenant: "tenant-win-col".into(),
+            index: "index-win-col".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 16,
+            metric: crate::model::Metric::Cosine,
+        };
+        let mut docs = Vec::with_capacity(16);
+        for idx in 0..16usize {
+            let mut vector = vec![0.0_f32; schema.dimension];
+            vector[idx % schema.dimension] = 1.0;
+            docs.push(VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("col-win-{idx:02}"),
+                    vector,
+                    text: Some(format!("col-win-text-{idx}")),
+                    metadata: BTreeMap::from([("k".into(), json!(idx))]),
+                },
+            });
+        }
+        let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            16,
+            s3v_format::VectorStoragePrecision::F16,
+            docs.iter(),
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        let (rerank_bytes, _range, meta) = &encoded[0];
+        let posting = compact_candidates::encode_with_metric(
+            CompactEncoding::ExRaBitQ4,
+            schema.metric,
+            &vec![0.0_f64; schema.dimension],
+            schema.dimension,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        let colocated = s3v_format::encode_colocated_cluster_block(
+            &posting,
+            rerank_bytes,
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        let (postings_range, rerank_range) =
+            s3v_format::decode_colocated_cluster_block(&colocated).unwrap();
+        let rerank_slice = colocated.slice(rerank_range.clone());
+        assert_eq!(rerank_range.start, 13 + postings_range.len());
+
+        let reference = ObjectRef {
+            key: format!(
+                "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000022/l1-postings/0/0/0",
+                id.tenant, id.index
+            ),
+            bytes: colocated.len() as u64,
+            sha256: "0".repeat(64),
+        };
+        let workspace = crate::query::snapshot::compact_workspace_budget(
+            16 * 1024 * 1024,
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap();
+
+        // 1. metadata_blob_len == 0 remote fast path: 0 GETs, empty text & metadata.
+        let mut empty_meta = meta.clone();
+        empty_meta.metadata_blob_len = 0;
+        empty_meta.total_plaintext_bytes = empty_meta.metadata_blob_offset;
+        let winners = [
+            WinnerMetadataRow {
+                key: docs[11].document.key.as_str(),
+                expected_sequence: docs[11].sequence,
+                row_in_page: 11,
+            },
+            WinnerMetadataRow {
+                key: docs[2].document.key.as_str(),
+                expected_sequence: docs[2].sequence,
+                row_in_page: 2,
+            },
+        ];
+        counting.reset();
+        recorder.reset();
+        let empty_got = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            16,
+            &reference,
+            &empty_meta,
+            None,
+            0,
+            None,
+            &winners,
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_got.len(), 2);
+        assert!(
+            empty_got
+                .iter()
+                .all(|m| m.text.is_none() && m.metadata.is_empty())
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
+
+        // 2. colocated_bytes raw S3VR slice and full S3CB payload both decode with 0 GETs.
+        let got_slice = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            16,
+            &reference,
+            meta,
+            None,
+            0,
+            Some(&rerank_slice),
+            &winners,
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_slice[0].text, docs[11].document.text);
+        assert_eq!(got_slice[0].metadata, docs[11].document.metadata);
+        assert_eq!(got_slice[1].text, docs[2].document.text);
+        assert_eq!(got_slice[1].metadata, docs[2].document.metadata);
+
+        let got_cb = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            16,
+            &reference,
+            meta,
+            None,
+            rerank_range.start as u64,
+            Some(&colocated),
+            &winners,
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_cb, got_slice);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
+
+        // 3. Key mismatch and sequence mismatch fail closed with 0 GETs.
+        let wrong_key = [WinnerMetadataRow {
+            key: "wrong-key",
+            expected_sequence: docs[2].sequence,
+            row_in_page: 2,
+        }];
+        let key_err = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            16,
+            &reference,
+            meta,
+            None,
+            0,
+            Some(&rerank_slice),
+            &wrong_key,
+            &workspace,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(key_err, Error::Corrupt(_)));
+
+        let wrong_seq = [WinnerMetadataRow {
+            key: docs[2].document.key.as_str(),
+            expected_sequence: docs[2].sequence + 100,
+            row_in_page: 2,
+        }];
+        let seq_err = read_columnar_winner_metadata_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            16,
+            &reference,
+            meta,
+            None,
+            0,
+            Some(&rerank_slice),
+            &wrong_seq,
+            &workspace,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(seq_err, Error::Corrupt(_)));
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_proven_and_unresolved_selection_fetches_predicate_metadata_only_for_unresolved_rows()
+     {
+        use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let counting = Arc::new(CountingObjectStore::new(Arc::clone(&mem)));
+        let id = IndexId {
+            tenant: "tenant-mixed".into(),
+            index: "index-mixed".into(),
+        };
+        let keys = Arc::new(
+            LocalKeyManager::new(id.tenant.clone(), "kek".into(), SecretKey::new([17; 32]))
+                .unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let store = crate::storage::ObjectStoreBlob::new(counting.clone()).with_encryption(codec);
+        let recorder = PlaintextRangeRecorder::new(&store);
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 128,
+            metric: crate::model::Metric::Cosine,
+        };
+        let mut docs = Vec::with_capacity(200);
+        for idx in 0..200usize {
+            let mut vector = vec![0.0_f32; schema.dimension];
+            vector[idx % schema.dimension] = 1.0;
+            docs.push(VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("mix-doc-{idx:04}"),
+                    vector,
+                    text: Some(format!("mix-text-{idx:04}-{}", "m".repeat(380))),
+                    metadata: BTreeMap::from([("tag".into(), json!(idx % 7))]),
+                },
+            });
+        }
+        let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            200,
+            s3v_format::VectorStoragePrecision::F32,
+            docs.iter(),
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        let (page_bytes, _range, meta) = &encoded[0];
+        assert!(
+            meta.total_plaintext_bytes
+                .saturating_sub(meta.metadata_offsets_offset)
+                > COLUMNAR_RERANK_PREFIX_PROBE_BYTES
+        );
+        let key = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000023/l1-rerank/0/0/0",
+            id.tenant, id.index
+        );
+        let uploaded = store
+            .put_with_range_descriptor(&key, page_bytes.clone())
+            .await
+            .unwrap();
+        let descriptor = uploaded.range_descriptor;
+
+        let workspace = crate::query::snapshot::compact_workspace_budget(
+            16 * 1024 * 1024,
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap();
+        let index_cache = ColumnarRerankIndexCache::new();
+        let full_decoded = read_rerank_page(&store, &id, &schema, 200, &uploaded.reference)
+            .await
+            .unwrap();
+
+        let picked = [5usize, 18, 33, 51, 77, 99, 121, 145, 168, 192];
+        let needs_metadata = [
+            false, false, true, false, false, false, true, false, false, false,
+        ];
+        let selected: Vec<SelectedRerankCandidate<'_>> = picked
+            .iter()
+            .map(|&idx| SelectedRerankCandidate {
+                key: docs[idx].document.key.as_str(),
+                sequence: docs[idx].sequence,
+                cluster_row: Some(idx as u32),
+            })
+            .collect();
+
+        counting.reset();
+        recorder.reset();
+        let mut got = read_rerank_page_selected_mixed_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            200,
+            &uploaded.reference,
+            true,
+            SelectedRerankRequest {
+                selected: &selected,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: descriptor.as_ref(),
+                index_cache: &index_cache,
+            },
+            &needs_metadata,
+            &workspace,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got.record_count(), 10);
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 2);
+        let recorded = recorder.recorded_ranges.lock().clone();
+        // 10 sequence ranges + 10 vector ranges + 2 metadata offset entries + 2 metadata blob slices = 24
+        assert_eq!(recorded.len(), 24);
+        let meta_offset_ranges: Vec<_> = recorded
+            .iter()
+            .filter(|r| {
+                r.start >= meta.metadata_offsets_offset && r.end <= meta.metadata_blob_offset
+            })
+            .collect();
+        let meta_blob_ranges: Vec<_> = recorded
+            .iter()
+            .filter(|r| r.start >= meta.metadata_blob_offset)
+            .collect();
+        assert_eq!(meta_offset_ranges.len(), 2);
+        assert_eq!(meta_blob_ranges.len(), 2);
+
+        for (&idx, &need_meta) in picked.iter().zip(needs_metadata.iter()) {
+            let rec = got
+                .select_record(docs[idx].document.key.as_str(), docs[idx].sequence)
+                .unwrap();
+            assert_eq!(rec.document.vector, full_decoded[idx].document.vector);
+            if need_meta {
+                assert_eq!(rec.document.text, docs[idx].document.text);
+                assert_eq!(rec.document.metadata, docs[idx].document.metadata);
+            } else {
+                assert!(rec.document.text.is_none());
+                assert!(rec.document.metadata.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn columnar_swapped_cluster_row_rejected_across_all_paths_and_verified_row_returned_when_absent()
+     {
+        use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let counting = Arc::new(CountingObjectStore::new(Arc::clone(&mem)));
+        let id = IndexId {
+            tenant: "tenant-swap".into(),
+            index: "index-swap".into(),
+        };
+        let keys = Arc::new(
+            LocalKeyManager::new(id.tenant.clone(), "kek".into(), SecretKey::new([13; 32]))
+                .unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys));
+        let store = crate::storage::ObjectStoreBlob::new(counting.clone()).with_encryption(codec);
+        let recorder = PlaintextRangeRecorder::new(&store);
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 208,
+            metric: crate::model::Metric::Cosine,
+        };
+        let row_count = 600usize;
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let mut docs = Vec::with_capacity(row_count);
+        for idx in 0..row_count {
+            let mut vector = Vec::with_capacity(schema.dimension);
+            for _ in 0..schema.dimension {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                let u = ((z ^ (z >> 31)) >> 40) as f32 / (1_u32 << 24) as f32;
+                vector.push(u * 2.0 - 1.0);
+            }
+            docs.push(VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("swap-doc-{idx:04}"),
+                    vector,
+                    text: Some(format!("body-{idx:04}")),
+                    metadata: BTreeMap::from([("k".into(), json!(idx % 8))]),
+                },
+            });
+        }
+
+        let encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &schema,
+            row_count as u64,
+            s3v_format::VectorStoragePrecision::F32,
+            docs.iter(),
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        assert_eq!(encoded.len(), 1);
+        let (page_bytes, _range, meta) = &encoded[0];
+        assert_eq!(meta.row_count as usize, row_count);
+        assert!(meta.total_plaintext_bytes > SMALL_RERANK_FULL_GET_THRESHOLD);
+
+        let key = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000020/l1-rerank/0/0/0",
+            id.tenant, id.index
+        );
+        let reference = store.put(&key, page_bytes.clone()).await.unwrap();
+        assert!(reference.bytes > SMALL_RERANK_FULL_GET_THRESHOLD);
+
+        let workspace = crate::query::snapshot::compact_workspace_budget(
+            16 * 1024 * 1024,
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap();
+
+        // Swapped ordinals for doc0 and doc1 (distinct sequences 1 vs 2).
+        let swapped_small = [
+            SelectedRerankCandidate {
+                key: docs[0].document.key.as_str(),
+                sequence: docs[0].sequence,
+                cluster_row: Some(1),
+            },
+            SelectedRerankCandidate {
+                key: docs[1].document.key.as_str(),
+                sequence: docs[1].sequence,
+                cluster_row: Some(0),
+            },
+        ];
+
+        // 1. Cold direct-ordinal path rejects swapped ordinals with Error::Corrupt.
+        let cold_direct_cache = ColumnarRerankIndexCache::new();
+        recorder.reset();
+        let err = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &swapped_small,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: None,
+                index_cache: &cold_direct_cache,
+            },
+            &workspace,
+        )
+        .await;
+        assert!(matches!(err, Err(Error::Corrupt(_))));
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 1);
+
+        // 2. Cold-index prefix-probe path (selected.len() * 4 >= row_count) rejects swapped ordinals.
+        let quarter = row_count / 4;
+        let swapped_quarter: Vec<SelectedRerankCandidate<'_>> = (0..quarter)
+            .map(|idx| SelectedRerankCandidate {
+                key: docs[idx].document.key.as_str(),
+                sequence: docs[idx].sequence,
+                cluster_row: Some(match idx {
+                    0 => 1,
+                    1 => 0,
+                    _ => idx as u32,
+                }),
+            })
+            .collect();
+        let cold_prefix_cache = ColumnarRerankIndexCache::new();
+        recorder.reset();
+        let err = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &swapped_quarter,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: None,
+                index_cache: &cold_prefix_cache,
+            },
+            &workspace,
+        )
+        .await;
+        assert!(matches!(err, Err(Error::Corrupt(_))));
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert!(recorder.range_calls.load(SeqCst) >= 1);
+
+        // 3. Cold-index & cached-index reads with cluster_row: None and columnar_meta: Some(meta)
+        //    return exact Some(row_in_page) from select_record_with_verified_row.
+        let unhinted = [
+            SelectedRerankCandidate {
+                key: docs[0].document.key.as_str(),
+                sequence: docs[0].sequence,
+                cluster_row: None,
+            },
+            SelectedRerankCandidate {
+                key: docs[5].document.key.as_str(),
+                sequence: docs[5].sequence,
+                cluster_row: None,
+            },
+        ];
+        let warm_cache = ColumnarRerankIndexCache::new();
+        recorder.reset();
+        let mut got_cold = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &unhinted,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: None,
+                index_cache: &warm_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert!(recorder.range_calls.load(SeqCst) >= 1);
+        for idx in [0usize, 5] {
+            let (rec, verified_row) = got_cold
+                .select_record_with_verified_row(
+                    docs[idx].document.key.as_str(),
+                    docs[idx].sequence,
+                )
+                .unwrap();
+            assert_eq!(rec.sequence, docs[idx].sequence);
+            assert_eq!(verified_row, Some(meta.first_cluster_row + idx as u32));
+        }
+
+        recorder.reset();
+        let mut got_warm = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &unhinted,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: None,
+                index_cache: &warm_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        for idx in [0usize, 5] {
+            let (rec, verified_row) = got_warm
+                .select_record_with_verified_row(
+                    docs[idx].document.key.as_str(),
+                    docs[idx].sequence,
+                )
+                .unwrap();
+            assert_eq!(rec.sequence, docs[idx].sequence);
+            assert_eq!(verified_row, Some(meta.first_cluster_row + idx as u32));
+        }
+
+        // 4. Cached-index read rejects swapped ordinals in RAM (0 GETs / 0 range calls).
+        recorder.reset();
+        let err = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &swapped_quarter,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: None,
+                index_cache: &warm_cache,
+            },
+            &workspace,
+        )
+        .await;
+        assert!(matches!(err, Err(Error::Corrupt(_))));
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
+
+        // 5. Warm-index_cache direct-ordinal read rejects swapped ordinals in RAM (0 GETs / 0 range calls).
+        recorder.reset();
+        let err = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &schema,
+            row_count as u64,
+            &reference,
+            true,
+            SelectedRerankRequest {
+                selected: &swapped_small,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(meta),
+                range_descriptor: None,
+                index_cache: &warm_cache,
+            },
+            &workspace,
+        )
+        .await;
+        assert!(matches!(err, Err(Error::Corrupt(_))));
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
+
+        // 6. Small <= DIRECT_ORDINAL_FULL_GET_THRESHOLD page: cached-index read rejects swapped ordinals
+        //    and unhinted read returns Some(row_in_page).
+        let small_schema = IndexSchema {
+            version: 1,
+            dimension: 16,
+            metric: crate::model::Metric::Cosine,
+        };
+        let small_docs: Vec<VersionedDocument> = (0..32usize)
+            .map(|idx| VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key: format!("small-swap-{idx:04}"),
+                    vector: vec![(idx as f32) * 0.1 + 1.0; small_schema.dimension],
+                    text: None,
+                    metadata: BTreeMap::new(),
+                },
+            })
+            .collect();
+        let small_encoded = s3v_format::encode_columnar_rerank_pages_with_meta(
+            &id,
+            &small_schema,
+            32,
+            s3v_format::VectorStoragePrecision::F32,
+            small_docs.iter(),
+            SCALED_RERANK_BLOCK_BYTES,
+        )
+        .unwrap();
+        assert_eq!(small_encoded.len(), 1);
+        let (small_bytes, _, small_meta) = &small_encoded[0];
+        assert!(small_meta.total_plaintext_bytes <= DIRECT_ORDINAL_FULL_GET_THRESHOLD);
+        let small_key = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000021/l1-rerank/0/0/0",
+            id.tenant, id.index
+        );
+        let small_ref = store.put(&small_key, small_bytes.clone()).await.unwrap();
+        let small_cache = ColumnarRerankIndexCache::new();
+        let small_unhinted = [SelectedRerankCandidate {
+            key: small_docs[3].document.key.as_str(),
+            sequence: small_docs[3].sequence,
+            cluster_row: None,
+        }];
+        let mut small_cold = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &small_schema,
+            32,
+            &small_ref,
+            true,
+            SelectedRerankRequest {
+                selected: &small_unhinted,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(small_meta),
+                range_descriptor: None,
+                index_cache: &small_cache,
+            },
+            &workspace,
+        )
+        .await
+        .unwrap();
+        let (_, small_verified) = small_cold
+            .select_record_with_verified_row(
+                small_docs[3].document.key.as_str(),
+                small_docs[3].sequence,
+            )
+            .unwrap();
+        assert_eq!(small_verified, Some(3));
+
+        let small_swapped = [
+            SelectedRerankCandidate {
+                key: small_docs[0].document.key.as_str(),
+                sequence: small_docs[0].sequence,
+                cluster_row: Some(1),
+            },
+            SelectedRerankCandidate {
+                key: small_docs[1].document.key.as_str(),
+                sequence: small_docs[1].sequence,
+                cluster_row: Some(0),
+            },
+        ];
+        recorder.reset();
+        let small_err = read_rerank_page_selected_with_workspace(
+            &recorder,
+            &id,
+            &small_schema,
+            32,
+            &small_ref,
+            true,
+            SelectedRerankRequest {
+                selected: &small_swapped,
+                include_metadata: false,
+                per_row_metadata: None,
+                colocated_rerank: None,
+                columnar_meta: Some(small_meta),
+                range_descriptor: None,
+                index_cache: &small_cache,
+            },
+            &workspace,
+        )
+        .await;
+        assert!(matches!(small_err, Err(Error::Corrupt(_))));
+        assert_eq!(recorder.get_calls.load(SeqCst), 0);
+        assert_eq!(recorder.range_calls.load(SeqCst), 0);
     }
 }
 

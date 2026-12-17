@@ -1,3 +1,6 @@
+use super::cache_policy::{
+    AdaptivePoolPolicy, CacheClass, metadata_ceiling_default, tenant_fingerprint,
+};
 use super::{
     IndexId, IndexSchema, LiveWalEntry, ManifestRef, ObjectRef, ProtectedCandidateBatch, Records,
     SharedWalBatchBudget, VerifiedWalFlight, WalFlightParticipant, WalRef, WalRetentionTiming,
@@ -422,7 +425,8 @@ pub(super) struct SharedSnapshotBytePool {
     rerank_bytes: AtomicUsize,
     bulk_bytes: AtomicUsize,
     meta_bytes: AtomicUsize,
-    dir_bytes: AtomicUsize,
+    dir_bytes: Arc<AtomicUsize>,
+    policy: Arc<AdaptivePoolPolicy>,
     rerank_cursor: AtomicUsize,
     bulk_cursor: AtomicUsize,
     meta_cursor: AtomicUsize,
@@ -439,13 +443,16 @@ pub(super) struct SharedSnapshotBytePool {
 
 impl SharedSnapshotBytePool {
     pub(super) fn new(limit: usize) -> Arc<Self> {
+        let dir_bytes = Arc::new(AtomicUsize::new(0));
+        let policy = AdaptivePoolPolicy::new(limit, Arc::clone(&dir_bytes));
         Arc::new(Self {
             limit,
             used_bytes: AtomicUsize::new(0),
             rerank_bytes: AtomicUsize::new(0),
             bulk_bytes: AtomicUsize::new(0),
             meta_bytes: AtomicUsize::new(0),
-            dir_bytes: AtomicUsize::new(0),
+            dir_bytes,
+            policy,
             rerank_cursor: AtomicUsize::new(0),
             bulk_cursor: AtomicUsize::new(0),
             meta_cursor: AtomicUsize::new(0),
@@ -462,9 +469,22 @@ impl SharedSnapshotBytePool {
     }
 
     pub(super) fn meta_ceiling(limit: usize) -> usize {
-        (limit / 8)
-            .saturating_mul(3)
-            .saturating_add(((limit % 8) * 3) / 8)
+        metadata_ceiling_default(limit)
+    }
+
+    #[inline]
+    pub(super) fn policy(&self) -> &Arc<AdaptivePoolPolicy> {
+        &self.policy
+    }
+
+    #[inline]
+    pub(super) fn rerank_floor(&self) -> usize {
+        self.policy.rerank_floor()
+    }
+
+    #[inline]
+    pub(super) fn metadata_ceiling(&self) -> usize {
+        self.policy.metadata_ceiling()
     }
 
     pub(super) fn limit(&self) -> usize {
@@ -696,14 +716,15 @@ impl SharedSnapshotBytePool {
         if charge > self.limit {
             return PoolRoomOutcome::BlockedByTierCeiling;
         }
-        // Protect a minimum Rerank working set (`limit / 4`) across filtered bursts so hot rerank
-        // pages recover from Bulk (`packed_pages` / `compact_candidates`) rather than self-evicting;
-        // cap aggregate directory + L1 metadata (`Directory` + `Metadata`) at `limit * 3 / 8`
-        // (37.5%) and always trim `Metadata` (`hierarchical_l1_partitions`) before `Directory`
+        // Protect a minimum Rerank working set (adaptive floor initialized at `limit / 4`) across
+        // filtered bursts so hot rerank pages recover from Bulk (`packed_pages` /
+        // `compact_candidates`) rather than self-evicting; cap aggregate directory + L1 metadata
+        // (`Directory` + `Metadata`) at `metadata_ceiling` (initialized at `limit * 3 / 8`) and
+        // always trim `Metadata` (`hierarchical_l1_partitions`) before `Directory`
         // (`centroid_directories`, `packed_manifests`, `centroids`) so L1 churn never starves
         // snapshot directories/manifests.
-        let rerank_floor = self.limit / 4;
-        let meta_ceiling = Self::meta_ceiling(self.limit);
+        let rerank_floor = self.rerank_floor();
+        let meta_ceiling = self.metadata_ceiling();
         let rerank_used = self.rerank_bytes.load(Acquire);
         let meta_used = self.meta_bytes.load(Acquire);
         let dir_used = self.dir_bytes.load(Acquire);
@@ -861,6 +882,9 @@ impl SharedSnapshotBytePool {
     }
 }
 
+#[cfg(test)]
+type InsertUnlockHook = Arc<ParkingMutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 pub(super) struct ReadCache<K, V> {
     pub(super) budget: usize,
     max_entries: usize,
@@ -877,6 +901,9 @@ pub(super) struct ReadCache<K, V> {
     pub(super) stripes: Arc<[StripeSlot<K, V>; READ_CACHE_STRIPES]>,
     byte_pool: Option<Arc<SharedSnapshotBytePool>>,
     pool_tier: PoolEvictionTier,
+    policy_class: Option<CacheClass>,
+    #[cfg(test)]
+    after_insert_unlock_hook: InsertUnlockHook,
 }
 
 impl<K, V> Clone for ReadCache<K, V> {
@@ -897,6 +924,9 @@ impl<K, V> Clone for ReadCache<K, V> {
             stripes: Arc::clone(&self.stripes),
             byte_pool: self.byte_pool.clone(),
             pool_tier: self.pool_tier,
+            policy_class: self.policy_class,
+            #[cfg(test)]
+            after_insert_unlock_hook: Arc::clone(&self.after_insert_unlock_hook),
         }
     }
 }
@@ -1696,7 +1726,7 @@ impl KeyEquivalent<CheckpointKey> for CheckpointKeyRef<'_> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct CheckpointPageKey {
+pub(crate) struct CheckpointPageKey {
     pub(super) checkpoint: Arc<CheckpointKey>,
     pub(super) object: ObjectRef,
 }
@@ -4242,13 +4272,54 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             stripes,
             byte_pool: None,
             pool_tier: PoolEvictionTier::Bulk,
+            policy_class: None,
+            #[cfg(test)]
+            after_insert_unlock_hook: Arc::new(ParkingMutex::new(None)),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_after_insert_unlock_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_insert_unlock_hook.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn fire_after_insert_unlock_hook(&self) {
+        let hook = self.after_insert_unlock_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn attach_byte_pool(
         &mut self,
         pool: Arc<SharedSnapshotBytePool>,
         tier: PoolEvictionTier,
+    ) where
+        K: Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        self.attach_byte_pool_inner(pool, tier, None);
+    }
+
+    pub(super) fn attach_byte_pool_with_class(
+        &mut self,
+        pool: Arc<SharedSnapshotBytePool>,
+        tier: PoolEvictionTier,
+        class: CacheClass,
+    ) where
+        K: Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        self.attach_byte_pool_inner(pool, tier, Some(class));
+    }
+
+    fn attach_byte_pool_inner(
+        &mut self,
+        pool: Arc<SharedSnapshotBytePool>,
+        tier: PoolEvictionTier,
+        policy_class: Option<CacheClass>,
     ) where
         K: Send + Sync + 'static,
         V: Send + Sync + 'static,
@@ -4291,6 +4362,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     return TrimOutcome::Busy;
                 };
                 let mut evicted = Vec::new();
+                let policy_arg = policy_class.map(|class| (pool.policy().as_ref(), class));
                 let freed = evict_up_to_target_across_stripes_from_parts(
                     &stripes,
                     &total_entries,
@@ -4299,12 +4371,23 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     track_tenant.load(Acquire),
                     Some(&pool),
                     tier,
+                    policy_arg,
                     target_bytes,
                     hard_cap,
                     &mut evicted,
                 );
                 drop(_evict);
                 if !evicted.is_empty() {
+                    if let Some(class) = policy_class {
+                        for entry in &evicted {
+                            pool.policy().record_eviction(
+                                class,
+                                cache_key_hash(entry.key.as_ref()),
+                                tenant_fingerprint(entry.key.tenant()),
+                                entry.charge,
+                            );
+                        }
+                    }
                     deferred.push(Box::new(evicted));
                 }
                 if freed > 0 {
@@ -4316,6 +4399,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         );
         self.byte_pool = Some(pool);
         self.pool_tier = tier;
+        self.policy_class = policy_class;
     }
 
     fn next_seq(&self) -> u64 {
@@ -4536,6 +4620,36 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         }
     }
 
+    pub(super) fn invalidate_key(&self, key: &K) -> bool {
+        let mut evicted_entries = Vec::new();
+        let removed = {
+            let _evict = self.evict_lock.acquire();
+            let hash = cache_key_hash(key);
+            let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+            let entry = {
+                let mut stripe = self.stripes[idx].write();
+                let entry = stripe.remove_key(key);
+                if let Some(entry) = &entry {
+                    self.record_policy_sub(entry.charge);
+                }
+                entry
+            };
+            if let Some(entry) = entry {
+                self.total_entries.fetch_sub(1, Release);
+                self.total_bytes.fetch_sub(entry.charge, Release);
+                if let Some(pool) = &self.byte_pool {
+                    pool.release(self.pool_tier, entry.charge);
+                }
+                evicted_entries.push(entry);
+                true
+            } else {
+                false
+            }
+        };
+        drop(evicted_entries);
+        removed
+    }
+
     pub(super) fn evict_tenant(&self, tenant: &str) -> usize {
         let mut evicted_entries = Vec::new();
         let removed = {
@@ -4599,6 +4713,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     if let Some(entry) = stripe.remove_key(key.as_ref()) {
                         total_removed += 1;
                         total_freed += entry.charge;
+                        self.record_policy_sub(entry.charge);
                         removed_from_stripe.push(entry);
                     }
                 }
@@ -4642,6 +4757,85 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         self.get_charged_ref(key)
     }
 
+    #[inline]
+    fn policy_handle(&self) -> Option<(&AdaptivePoolPolicy, CacheClass)> {
+        self.policy_class.and_then(|class| {
+            self.byte_pool
+                .as_deref()
+                .map(|pool| (pool.policy().as_ref(), class))
+        })
+    }
+
+    #[inline]
+    fn record_policy_hit(&self, shard_idx: usize, charge: usize) {
+        if let (Some(pool), Some(class)) = (&self.byte_pool, self.policy_class) {
+            pool.policy().record_hit(class, shard_idx, charge);
+        }
+    }
+
+    #[inline]
+    fn record_policy_miss(&self, shard_idx: usize, hash: u64, tenant: &str) {
+        if let (Some(pool), Some(class)) = (&self.byte_pool, self.policy_class) {
+            pool.policy()
+                .record_miss(class, shard_idx, hash, tenant_fingerprint(tenant));
+        }
+    }
+
+    #[inline]
+    fn record_policy_insert(&self, charge: usize) {
+        if let Some((policy, class)) = self.policy_handle() {
+            policy.add_resident_bytes(class, charge);
+        }
+    }
+
+    #[inline]
+    fn record_policy_sub(&self, charge: usize) {
+        if let Some((policy, class)) = self.policy_handle() {
+            policy.sub_resident_bytes(class, charge);
+        }
+    }
+
+    #[inline]
+    fn record_policy_insert_ghost_check(&self, shard_idx: usize, hash: u64, tenant: &str) {
+        if let (Some(pool), Some(class)) = (&self.byte_pool, self.policy_class) {
+            pool.policy().record_insert_ghost_check(
+                class,
+                shard_idx,
+                hash,
+                tenant_fingerprint(tenant),
+            );
+        }
+    }
+
+    fn record_policy_evictions(&self, evicted: &[CacheEntry<K, V>]) {
+        if evicted.is_empty() {
+            return;
+        }
+        if let (Some(pool), Some(class)) = (&self.byte_pool, self.policy_class) {
+            let policy = pool.policy();
+            for entry in evicted {
+                policy.record_eviction(
+                    class,
+                    cache_key_hash(entry.key.as_ref()),
+                    tenant_fingerprint(entry.key.tenant()),
+                    entry.charge,
+                );
+            }
+        }
+    }
+
+    fn record_policy_rejection(&self, shard_idx: usize, hash: u64, tenant: &str, charge: usize) {
+        if let (Some(pool), Some(class)) = (&self.byte_pool, self.policy_class) {
+            pool.policy().record_rejection(
+                class,
+                shard_idx,
+                hash,
+                tenant_fingerprint(tenant),
+                charge,
+            );
+        }
+    }
+
     pub(super) fn get_charged_ref<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         key: &Q,
@@ -4650,18 +4844,26 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let stripe_slot = &self.stripes[idx];
         if stripe_slot.is_empty_hint() {
+            self.record_policy_miss(idx, hash, key.tenant());
             return None;
         }
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let stripe = stripe_slot.read();
-            let slot = stripe.entries.peek_slot_hashed(hash, key)?;
+            let Some(slot) = stripe.entries.peek_slot_hashed(hash, key) else {
+                drop(stripe);
+                self.record_policy_miss(idx, hash, key.tenant());
+                return None;
+            };
             let f = slot.freq.load(Relaxed);
             if f > 0 {
                 if f < 3 {
                     let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
                 }
-                return Some((slot.entry.value.clone(), slot.entry.charge));
+                let out = (slot.entry.value.clone(), slot.entry.charge);
+                drop(stripe);
+                self.record_policy_hit(idx, out.1);
+                return Some(out);
             }
         }
         let mut stripe = self.stripes[idx].write();
@@ -4671,7 +4873,11 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             self.access_clock.load(Relaxed)
         };
         let (value, charge, key_arc) = {
-            let entry = stripe.entries.get_mut_hashed(hash, key)?;
+            let Some(entry) = stripe.entries.get_mut_hashed(hash, key) else {
+                drop(stripe);
+                self.record_policy_miss(idx, hash, key.tenant());
+                return None;
+            };
             entry.access_seq = seq;
             (
                 entry.value.clone(),
@@ -4682,6 +4888,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         if let Some(key_arc) = key_arc {
             stripe.record_tenant_access(key.tenant(), &key_arc, seq);
         }
+        drop(stripe);
+        self.record_policy_hit(idx, charge);
         Some((value, charge))
     }
 
@@ -4753,6 +4961,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             self.per_tenant_budget.is_some(),
             self.byte_pool.as_deref(),
             self.pool_tier,
+            self.policy_handle(),
             target_bytes,
             hard_cap,
             max_victims,
@@ -4777,6 +4986,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             self.per_tenant_budget.is_some(),
             self.byte_pool.as_deref(),
             self.pool_tier,
+            self.policy_handle(),
             target_bytes,
             hard_cap,
             max_victims,
@@ -4795,6 +5005,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             self.per_tenant_budget.is_some(),
             self.byte_pool.as_deref(),
             self.pool_tier,
+            self.policy_handle(),
             usize::MAX,
             None,
             1,
@@ -4817,6 +5028,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             self.per_tenant_budget.is_some(),
             self.byte_pool.as_deref(),
             self.pool_tier,
+            self.policy_handle(),
             target_bytes,
             None,
             evicted,
@@ -4857,7 +5069,11 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         };
         let entry = {
             let mut stripe = self.stripes[idx].write();
-            stripe.evict_oldest_for_tenant(tenant, &self.access_clock)
+            let entry = stripe.evict_oldest_for_tenant(tenant, &self.access_clock);
+            if let Some(entry) = &entry {
+                self.record_policy_sub(entry.charge);
+            }
+            entry
         };
         let Some(entry) = entry else {
             return false;
@@ -4893,6 +5109,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
     pub(super) fn trim_to_locked(&self, bytes: usize) -> usize {
         let mut evicted_entries = Vec::new();
         let evicted = self.trim_to_collecting(bytes, &mut evicted_entries);
+        self.record_policy_evictions(&evicted_entries);
         drop(evicted_entries);
         evicted
     }
@@ -4926,6 +5143,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             t.maximum_charge = t.maximum_charge.max(charge);
             t.minimum_budget = Some(t.minimum_budget.map_or(budget, |old| old.min(budget)));
         }
+        let hash = cache_key_hash(&key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         if charge > budget
             || budget == 0
             || self
@@ -4936,13 +5155,12 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 .per_tenant_budget
                 .is_some_and(|cap| charge > cap || cap == 0)
         {
+            self.record_policy_rejection(idx, hash, key.tenant(), charge);
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
             return TrackedArc::untracked(value);
         }
-        let hash = cache_key_hash(&key);
-        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let stripe = self.stripes[idx].read();
@@ -4956,8 +5174,10 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                         t.already_present += 1;
                     }
                     let existing_val = slot.entry.value.clone();
+                    let existing_charge = slot.entry.charge;
                     drop(stripe);
                     drop(value);
+                    self.record_policy_hit(idx, existing_charge);
                     return existing_val;
                 }
             }
@@ -4973,6 +5193,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 };
                 existing.access_seq = seq;
                 let existing_val = existing.value.clone();
+                let existing_charge = existing.charge;
                 let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
                 if let Some(key_arc) = key_arc {
                     stripe.record_tenant_access(key.tenant(), &key_arc, seq);
@@ -4982,6 +5203,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 }
                 drop(stripe);
                 drop(value);
+                self.record_policy_hit(idx, existing_charge);
                 return existing_val;
             }
             if !self.evicting.load(Acquire)
@@ -4989,13 +5211,21 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 && self.try_reserve_under_stripe_lock(charge, budget)
             {
                 let seq = self.next_seq();
+                let tenant_owned = key.tenant().to_owned();
                 let (tracked, replaced) =
                     stripe.insert_prepared(hash, key, value, charge, seq, false, &self.live_bytes);
+                self.record_policy_insert(charge);
+                if let Some(old) = &replaced {
+                    self.record_policy_sub(old.charge);
+                }
                 if let Some(t) = trace {
                     t.inserted += 1;
                 }
                 drop(stripe);
                 drop(replaced);
+                #[cfg(test)]
+                self.fire_after_insert_unlock_hook();
+                self.record_policy_insert_ghost_check(idx, hash, &tenant_owned);
                 return tracked;
             }
         }
@@ -5005,15 +5235,18 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             && pool.evict_to_make_room_status(charge, self.pool_tier)
                 == PoolRoomOutcome::BlockedByTierCeiling
         {
+            self.record_policy_rejection(idx, hash, key.tenant(), charge);
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
             return TrackedArc::from(value);
         }
+        let tenant_owned = key.tenant().to_owned();
         let mut pending_key = key;
         let mut pending_value = value;
         for attempt in 0..8 {
             let mut evicted_entries = Vec::new();
+            let mut tenant_evicted = Vec::new();
             let outcome = {
                 let _evict = self.evict_lock.acquire();
                 self.evicting.store(true, SeqCst);
@@ -5025,11 +5258,21 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     budget,
                     trace.as_deref_mut(),
                     &mut evicted_entries,
+                    &mut tenant_evicted,
                 )
             };
+            self.record_policy_evictions(&evicted_entries);
             drop(evicted_entries);
+            drop(tenant_evicted);
             match outcome {
-                Ok(cached) => return cached,
+                Ok((cached, inserted)) => {
+                    if inserted {
+                        #[cfg(test)]
+                        self.fire_after_insert_unlock_hook();
+                        self.record_policy_insert_ghost_check(idx, hash, &tenant_owned);
+                    }
+                    return cached;
+                }
                 Err((ret_key, ret_val)) => {
                     pending_key = ret_key;
                     pending_value = ret_val;
@@ -5045,6 +5288,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 }
             }
         }
+        self.record_policy_rejection(idx, hash, &tenant_owned, charge);
         if let Some(t) = trace {
             t.bypassed += 1;
         }
@@ -5058,6 +5302,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         charge: usize,
         should_commit: impl Fn() -> bool,
     ) -> bool {
+        let hash = cache_key_hash(&key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         if charge > self.budget
             || self.budget == 0
             || self
@@ -5077,12 +5323,15 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 || pool.evict_to_make_room_status(charge, self.pool_tier)
                     == PoolRoomOutcome::BlockedByTierCeiling)
         {
+            self.record_policy_rejection(idx, hash, key.tenant(), charge);
             return false;
         }
+        let tenant_owned = key.tenant().to_owned();
         let mut pending_key = key;
         let mut pending_value = Arc::new(value);
         for attempt in 0..8 {
             let mut evicted_entries = Vec::new();
+            let mut tenant_evicted = Vec::new();
             let outcome = {
                 let _evict = self.evict_lock.acquire();
                 if !should_commit() {
@@ -5097,11 +5346,20 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     self.budget,
                     None,
                     &mut evicted_entries,
+                    &mut tenant_evicted,
                 )
             };
+            self.record_policy_evictions(&evicted_entries);
             drop(evicted_entries);
+            drop(tenant_evicted);
             match outcome {
-                Ok(_) => return true,
+                Ok((_, inserted)) => {
+                    if inserted {
+                        #[cfg(test)]
+                        self.fire_after_insert_unlock_hook();
+                    }
+                    return true;
+                }
                 Err((ret_key, ret_val)) => {
                     pending_key = ret_key;
                     pending_value = ret_val;
@@ -5120,6 +5378,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 }
             }
         }
+        self.record_policy_rejection(idx, hash, &tenant_owned, charge);
         false
     }
 
@@ -5132,6 +5391,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         mut trace: Option<&mut WalRetentionTiming>,
     ) -> TrackedArc<V> {
         let value = value.into().value;
+        let hash = cache_key_hash(&key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         if charge > budget
             || budget == 0
             || self
@@ -5139,6 +5400,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 .as_ref()
                 .is_some_and(|pool| charge > pool.limit())
         {
+            self.record_policy_rejection(idx, hash, key.tenant(), charge);
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
@@ -5149,12 +5411,15 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             && pool.evict_to_make_room_status(charge, self.pool_tier)
                 == PoolRoomOutcome::BlockedByTierCeiling
         {
+            self.record_policy_rejection(idx, hash, key.tenant(), charge);
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
             return TrackedArc::from(value);
         }
+        let tenant_owned = key.tenant().to_owned();
         let mut evicted_entries = Vec::new();
+        let mut tenant_evicted = Vec::new();
         let outcome = self.remember_with_budget_collecting(
             key,
             value,
@@ -5162,11 +5427,20 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             budget,
             trace.as_deref_mut(),
             &mut evicted_entries,
+            &mut tenant_evicted,
         );
+        self.record_policy_evictions(&evicted_entries);
         drop(evicted_entries);
+        drop(tenant_evicted);
         match outcome {
-            Ok(cached) => cached,
+            Ok((cached, inserted)) => {
+                if inserted {
+                    self.record_policy_insert_ghost_check(idx, hash, &tenant_owned);
+                }
+                cached
+            }
             Err((_, ret_val)) => {
+                self.record_policy_rejection(idx, hash, &tenant_owned, charge);
                 if let Some(t) = trace {
                     t.bypassed += 1;
                 }
@@ -5175,6 +5449,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remember_with_budget_collecting(
         &self,
         key: K,
@@ -5183,7 +5458,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         budget: usize,
         trace: Option<&mut WalRetentionTiming>,
         evicted_entries: &mut Vec<CacheEntry<K, V>>,
-    ) -> Result<TrackedArc<V>, (K, Arc<V>)> {
+        tenant_evicted: &mut Vec<CacheEntry<K, V>>,
+    ) -> Result<(TrackedArc<V>, bool), (K, Arc<V>)> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
@@ -5206,12 +5482,12 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 }
                 drop(stripe);
                 drop(value);
-                return Ok(existing_val);
+                return Ok((existing_val, false));
             }
         }
         let mut evicted = 0usize;
         if let Some(cap) = self.per_tenant_budget {
-            evicted += self.trim_tenant_to_collecting(key.tenant(), cap - charge, evicted_entries);
+            evicted += self.trim_tenant_to_collecting(key.tenant(), cap - charge, tenant_evicted);
         }
         let mut spins = 0u32;
         loop {
@@ -5257,7 +5533,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         let seq = self.next_seq();
         let (tracked, replaced) = {
             let mut stripe = self.stripes[idx].write();
-            stripe.insert_prepared(
+            let (tracked, replaced) = stripe.insert_prepared(
                 hash,
                 key,
                 value,
@@ -5265,12 +5541,17 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 seq,
                 track_tenant,
                 &self.live_bytes,
-            )
+            );
+            self.record_policy_insert(charge);
+            if let Some(old) = &replaced {
+                self.record_policy_sub(old.charge);
+            }
+            (tracked, replaced)
         };
         if let Some(old) = replaced {
             evicted_entries.push(old);
         }
-        Ok(tracked)
+        Ok((tracked, true))
     }
 }
 
@@ -5289,6 +5570,7 @@ fn evict_up_to_target_across_stripes_from_parts<
     track_tenant: bool,
     byte_pool: Option<&SharedSnapshotBytePool>,
     pool_tier: PoolEvictionTier,
+    policy: Option<(&AdaptivePoolPolicy, CacheClass)>,
     target_bytes: usize,
     hard_cap: Option<usize>,
     evicted: &mut Vec<CacheEntry<K, V>>,
@@ -5301,6 +5583,7 @@ fn evict_up_to_target_across_stripes_from_parts<
         track_tenant,
         byte_pool,
         pool_tier,
+        policy,
         target_bytes,
         hard_cap,
         usize::MAX,
@@ -5486,6 +5769,7 @@ fn run_stripe_eviction_pass<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, 
     stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     access_clock: &AtomicU64,
     track_tenant: bool,
+    policy: Option<(&AdaptivePoolPolicy, CacheClass)>,
     target_bytes: usize,
     hard_cap: Option<usize>,
     victim_limit: usize,
@@ -5574,6 +5858,9 @@ fn run_stripe_eviction_pass<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, 
                         stop_stripe = true;
                         break;
                     };
+                    if let Some((policy, class)) = policy {
+                        policy.sub_resident_bytes(class, entry.charge);
+                    }
                     stripe_freed = stripe_freed.saturating_add(entry.charge);
                     batch_evicted[stripe_removed] = Some(entry);
                     stripe_removed += 1;
@@ -5617,6 +5904,7 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope + CacheKeyC
     track_tenant: bool,
     byte_pool: Option<&SharedSnapshotBytePool>,
     pool_tier: PoolEvictionTier,
+    policy: Option<(&AdaptivePoolPolicy, CacheClass)>,
     target_bytes: usize,
     hard_cap: Option<usize>,
     max_victims: usize,
@@ -5630,6 +5918,7 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope + CacheKeyC
         track_tenant,
         byte_pool,
         pool_tier,
+        policy,
         target_bytes,
         hard_cap,
         max_victims,
@@ -5648,6 +5937,7 @@ fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope + Cac
     track_tenant: bool,
     byte_pool: Option<&SharedSnapshotBytePool>,
     pool_tier: PoolEvictionTier,
+    policy: Option<(&AdaptivePoolPolicy, CacheClass)>,
     target_bytes: usize,
     hard_cap: Option<usize>,
     max_victims: usize,
@@ -5700,6 +5990,7 @@ fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope + Cac
             stripes,
             access_clock,
             track_tenant,
+            policy,
             target_bytes,
             hard_cap,
             regime_victim_limit,
@@ -5728,6 +6019,7 @@ fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope + Cac
                 stripes,
                 access_clock,
                 track_tenant,
+                policy,
                 target_bytes,
                 None,
                 max_victims,
@@ -5750,6 +6042,7 @@ fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope + Cac
                 stripes,
                 access_clock,
                 track_tenant,
+                policy,
                 target_bytes,
                 hard_cap,
                 regime_victim_limit,
@@ -5768,6 +6061,7 @@ fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope + Cac
             stripes,
             access_clock,
             track_tenant,
+            policy,
             target_bytes,
             hard_cap,
             max_victims,
@@ -6110,6 +6404,7 @@ mod tests {
                 false,
                 cache.byte_pool.as_deref(),
                 PoolEvictionTier::Bulk,
+                None,
                 250,
                 None,
                 &mut evicted,
@@ -6152,6 +6447,7 @@ mod tests {
                 true,
                 None,
                 PoolEvictionTier::Bulk,
+                None,
                 1_000,
                 None,
                 &mut evicted,

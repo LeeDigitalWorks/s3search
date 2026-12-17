@@ -212,7 +212,7 @@ where
 }
 
 /// Return whether the current task requested skipping matched `Records` materialization.
-pub(crate) fn skip_matched_records() -> bool {
+pub fn skip_matched_records() -> bool {
     SKIP_MATCHED_RECORDS.try_with(|v| *v).unwrap_or(false)
 }
 

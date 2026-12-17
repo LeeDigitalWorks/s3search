@@ -184,14 +184,23 @@ impl fmt::Debug for EnvelopeRangeDescriptor {
 
 /// Parse a 64-character lowercase/uppercase hex SHA-256 digest into 32 bytes.
 pub fn decode_hex_sha256(hex: &str) -> Option<[u8; 32]> {
+    decode_hex_sha256_inner(hex, true)
+}
+
+/// Parse a 64-character strictly lowercase hex SHA-256 digest into 32 bytes.
+pub fn decode_lower_hex_sha256(hex: &str) -> Option<[u8; 32]> {
+    decode_hex_sha256_inner(hex, false)
+}
+
+fn decode_hex_sha256_inner(hex: &str, allow_upper: bool) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
     for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let hi = decode_hex_nibble(pair[0])?;
-        let lo = decode_hex_nibble(pair[1])?;
+        let hi = decode_hex_nibble(pair[0], allow_upper)?;
+        let lo = decode_hex_nibble(pair[1], allow_upper)?;
         *slot = (hi << 4) | lo;
     }
     Some(out)
@@ -208,11 +217,11 @@ pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
+fn decode_hex_nibble(byte: u8, allow_upper: bool) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'A'..=b'F' if allow_upper => Some(byte - b'A' + 10),
         _ => None,
     }
 }
@@ -366,5 +375,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn hex_sha256_decoders_distinguish_case_sensitivity() {
+        let digest = [0xab; 32];
+        let lower = encode_hex_32(&digest);
+        let upper = lower.to_ascii_uppercase();
+        assert_eq!(decode_hex_sha256(&lower), Some(digest));
+        assert_eq!(decode_hex_sha256(&upper), Some(digest));
+        assert_eq!(decode_lower_hex_sha256(&lower), Some(digest));
+        assert_eq!(decode_lower_hex_sha256(&upper), None);
+        assert_eq!(decode_lower_hex_sha256("abcd"), None);
     }
 }

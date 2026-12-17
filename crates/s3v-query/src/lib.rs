@@ -11,6 +11,10 @@ pub use centroids::{CentroidQuery, search_centroids};
 use s3v_proto::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use snapshot::{
+    AuthenticatedRerankPage, DeferredCentroidSearch, RerankedHit, SearchOutput, VerifiedRerankRow,
+    dedup_and_select_top_reranked_hits, materialize_reranked_hits,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_TOP_K: usize = 100;
@@ -1159,16 +1163,16 @@ pub struct PrevalidatedBorrowedRecord<'a> {
     pub inv_norm: Option<f64>,
 }
 
-fn score_prevalidated_and_overlay_core<'a>(
+fn score_prevalidated_and_overlay_tagged_core<'a, T>(
     schema: &IndexSchema,
-    prevalidated: impl IntoIterator<Item = Result<PrevalidatedBorrowedRecord<'a>>>,
-    unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
+    prevalidated: impl IntoIterator<Item = Result<(PrevalidatedBorrowedRecord<'a>, T)>>,
+    unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument, T)>,
     vector: &[f32],
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
-) -> Result<Vec<SearchHit>> {
+) -> Result<Vec<(SearchHit, T)>> {
     let inv_query_norm = prepare_query_ranking(schema, vector, top_k, filter)?;
-    let mut hits: Vec<HitCandidate<'a, u64>> = Vec::with_capacity(top_k);
+    let mut hits: Vec<HitCandidate<'a, (u64, T)>> = Vec::with_capacity(top_k);
     match schema.metric {
         Metric::Cosine => {
             let ctx = CosineQueryCtx {
@@ -1179,12 +1183,12 @@ fn score_prevalidated_and_overlay_core<'a>(
             };
             let mut cosine_batch = CosineBatch4::new();
             for item in prevalidated {
-                let cand = item?;
+                let (cand, tag) = item?;
                 if let Some(inv_norm) = cand.inv_norm {
                     cosine_batch.push(
                         cand.key,
                         cand.vector,
-                        cand.sequence,
+                        (cand.sequence, tag),
                         inv_norm,
                         ctx,
                         &mut hits,
@@ -1192,7 +1196,7 @@ fn score_prevalidated_and_overlay_core<'a>(
                 } else {
                     let score =
                         score_candidate(Metric::Cosine, vector, inv_query_norm, cand.vector, None);
-                    push_top_k_hit(&mut hits, top_k, cand.key, cand.sequence, score);
+                    push_top_k_hit(&mut hits, top_k, cand.key, (cand.sequence, tag), score);
                 }
             }
             cosine_batch.flush(ctx, &mut hits);
@@ -1200,11 +1204,11 @@ fn score_prevalidated_and_overlay_core<'a>(
         Metric::Euclidean => {
             let mut euclidean_batch = EuclideanBatch4::new();
             for item in prevalidated {
-                let cand = item?;
+                let (cand, tag) = item?;
                 euclidean_batch.push(
                     cand.key,
                     cand.vector,
-                    cand.sequence,
+                    (cand.sequence, tag),
                     vector,
                     top_k,
                     &mut hits,
@@ -1213,7 +1217,7 @@ fn score_prevalidated_and_overlay_core<'a>(
             euclidean_batch.flush(vector, top_k, &mut hits);
         }
     }
-    for (key, record) in unvalidated {
+    for (key, record, tag) in unvalidated {
         // Fail closed even when a corrupt record would be excluded by the filter.
         validate_document(schema, &record.document).map_err(|_| corrupt("invalid query record"))?;
         if key != &record.document.key {
@@ -1229,7 +1233,13 @@ fn score_prevalidated_and_overlay_core<'a>(
             &record.document.vector,
             None,
         );
-        push_top_k_hit(&mut hits, top_k, key.as_str(), record.sequence, score);
+        push_top_k_hit(
+            &mut hits,
+            top_k,
+            key.as_str(),
+            (record.sequence, tag),
+            score,
+        );
     }
     if schema.metric == Metric::Euclidean {
         for hit in &mut hits {
@@ -1238,12 +1248,36 @@ fn score_prevalidated_and_overlay_core<'a>(
     }
     Ok(hits
         .into_iter()
-        .map(|hit| SearchHit {
-            key: hit.key.to_owned(),
-            distance: hit.score,
-            sequence: hit.item,
+        .map(|hit| {
+            (
+                SearchHit {
+                    key: hit.key.to_owned(),
+                    distance: hit.score,
+                    sequence: hit.item.0,
+                },
+                hit.item.1,
+            )
         })
         .collect())
+}
+
+#[doc(hidden)]
+pub fn score_prevalidated_borrowed_and_overlay_tagged<'a, T>(
+    schema: &IndexSchema,
+    prevalidated: impl IntoIterator<Item = Result<(PrevalidatedBorrowedRecord<'a>, T)>>,
+    unvalidated: impl IntoIterator<Item = (&'a String, &'a VersionedDocument, T)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> Result<Vec<(SearchHit, T)>> {
+    score_prevalidated_and_overlay_tagged_core(
+        schema,
+        prevalidated,
+        unvalidated,
+        vector,
+        top_k,
+        filter,
+    )
 }
 
 #[doc(hidden)]
@@ -1255,7 +1289,17 @@ pub fn score_prevalidated_borrowed_and_overlay_records<'a>(
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<Vec<SearchHit>> {
-    score_prevalidated_and_overlay_core(schema, prevalidated, unvalidated, vector, top_k, filter)
+    Ok(score_prevalidated_and_overlay_tagged_core(
+        schema,
+        prevalidated.into_iter().map(|r| r.map(|rec| (rec, ()))),
+        unvalidated.into_iter().map(|(k, v)| (k, v, ())),
+        vector,
+        top_k,
+        filter,
+    )?
+    .into_iter()
+    .map(|(hit, ())| hit)
+    .collect())
 }
 
 #[doc(hidden)]
@@ -1267,24 +1311,30 @@ pub fn score_prevalidated_and_overlay_records<'a>(
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<Vec<SearchHit>> {
-    score_prevalidated_and_overlay_core(
+    Ok(score_prevalidated_and_overlay_tagged_core(
         schema,
         prevalidated
             .into_iter()
             .filter(|(record, _)| filter.is_none_or(|f| matches(f, &record.document.metadata)))
             .map(|(record, inv_norm)| {
-                Ok(PrevalidatedBorrowedRecord {
-                    key: record.document.key.as_str(),
-                    sequence: record.sequence,
-                    vector: &record.document.vector,
-                    inv_norm,
-                })
+                Ok((
+                    PrevalidatedBorrowedRecord {
+                        key: record.document.key.as_str(),
+                        sequence: record.sequence,
+                        vector: &record.document.vector,
+                        inv_norm,
+                    },
+                    (),
+                ))
             }),
-        unvalidated,
+        unvalidated.into_iter().map(|(k, v)| (k, v, ())),
         vector,
         top_k,
         filter,
-    )
+    )?
+    .into_iter()
+    .map(|(hit, ())| hit)
+    .collect())
 }
 
 pub(crate) fn vector_l2_norm(vector: &[f32]) -> f64 {

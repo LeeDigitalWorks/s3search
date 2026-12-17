@@ -66,7 +66,8 @@ pub(crate) use disk_directory::{
 pub(crate) use disk_directory::{purge_tenant_lexical_cache, schedule_lexical_cache_fence};
 pub use search::{
     FusionStrategy, HybridSearchOptions, ShardLexicalStats, fuse, fuse_with_strategy,
-    merge_sharded_lexical_hits, validate_fusion_strategy, validate_text_fields,
+    merge_sharded_lexical_hits, merge_sharded_lexical_hits_with_source, validate_fusion_strategy,
+    validate_text_fields,
 };
 #[cfg(feature = "lexical-search")]
 pub use search::{hybrid_search, lexical_search, merge_lexical_hits, validate_query};

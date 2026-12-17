@@ -5081,4 +5081,205 @@ mod tests {
             expected_many
         );
     }
+
+    #[tokio::test]
+    async fn load_global_read_tree_drops_redundant_f64_centers_and_keeps_overflow_fallback() {
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        let tenant = "tenant-grt-load-mem";
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Euclidean,
+        };
+
+        // 1. Normal centers populate `l0_centers_f32` and drop redundant `l0_centers`.
+        let normal_index = "idx-normal-centers";
+        let normal_shards: Vec<IndexId> = (0..4)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("normal-{i:02}"),
+            })
+            .collect();
+        let normal_centers = vec![
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let normal_routing = vec![vec![0], vec![1], vec![2], vec![3]];
+        publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            normal_index,
+            &schema,
+            &normal_shards,
+            normal_centers.clone(),
+            normal_routing,
+            Vec::new(),
+            Vec::new(),
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let loaded_normal = load_global_read_tree(blobs.as_ref(), tenant, normal_index)
+            .await
+            .unwrap()
+            .expect("normal global read tree present");
+        assert!(loaded_normal.l0_centers_f32.is_some());
+        assert!(loaded_normal.l0_centers.is_empty());
+        assert_eq!(loaded_normal.l0_count(), 4);
+
+        let query_normal = vec![1.2_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let scalar_normal = s3v_index::rank_centers_with_distances(
+            Metric::Euclidean,
+            &normal_centers,
+            &query_normal,
+            4,
+        );
+        let RankedL0Groups::F32(ranked_normal) =
+            loaded_normal.rank_l0_groups(Metric::Euclidean, &query_normal, 4)
+        else {
+            panic!("expected FlatCentersF32 ranking for normal centers");
+        };
+        assert_eq!(ranked_normal.len(), scalar_normal.len());
+        for ((got_idx, got_dist), (exp_idx, exp_dist)) in
+            ranked_normal.iter().zip(scalar_normal.iter())
+        {
+            assert_eq!(got_idx, exp_idx);
+            assert!(
+                (f64::from(*got_dist) - *exp_dist).abs() <= 1e-4,
+                "distance mismatch for center {got_idx}: got {got_dist}, expected {exp_dist}"
+            );
+        }
+
+        // 2. Centers whose squared norm overflows `f32::MAX` retain `l0_centers` and rank via `f64`.
+        let norm_overflow_index = "idx-norm-overflow-centers";
+        let overflow_shards: Vec<IndexId> = (0..3)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("overflow-{i:02}"),
+            })
+            .collect();
+        let norm_overflow_centers = vec![
+            vec![1e20_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![2e20_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![3e20_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let overflow_routing = vec![vec![0], vec![1], vec![2]];
+        publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            norm_overflow_index,
+            &schema,
+            &overflow_shards,
+            norm_overflow_centers.clone(),
+            overflow_routing.clone(),
+            Vec::new(),
+            Vec::new(),
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let loaded_norm_overflow =
+            load_global_read_tree(blobs.as_ref(), tenant, norm_overflow_index)
+                .await
+                .unwrap()
+                .expect("norm-overflow global read tree present");
+        assert!(loaded_norm_overflow.l0_centers_f32.is_none());
+        assert_eq!(loaded_norm_overflow.l0_centers.len(), 3);
+        assert_eq!(loaded_norm_overflow.l0_count(), 3);
+
+        let query_norm_overflow = vec![2.1e20_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let expected_norm_overflow = s3v_index::rank_centers_with_distances(
+            Metric::Euclidean,
+            &loaded_norm_overflow.l0_centers,
+            &query_norm_overflow,
+            3,
+        );
+        let RankedL0Groups::F64(ranked_norm_overflow) =
+            loaded_norm_overflow.rank_l0_groups(Metric::Euclidean, &query_norm_overflow, 3)
+        else {
+            panic!("expected f64 ranking fallback when center squared norm overflows f32::MAX");
+        };
+        assert_eq!(ranked_norm_overflow, expected_norm_overflow);
+        assert_eq!(
+            ranked_norm_overflow
+                .iter()
+                .map(|&(idx, _)| idx)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            loaded_norm_overflow.route_shards_with_ratio(
+                Metric::Euclidean,
+                &query_norm_overflow,
+                3,
+                f64::INFINITY,
+            ),
+            vec![1, 2, 0]
+        );
+
+        // 3. Centers with finite `f32` norm whose query squared distance overflows `f32::MAX`
+        // still drop `l0_centers` and preserve exact `f64` fallback ranking via `FlatCentersF32`.
+        let dist_overflow_index = "idx-dist-overflow-centers";
+        let dist_overflow_centers = vec![
+            vec![-1.5e19_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![-1.0e19_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![-1.25e19_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            dist_overflow_index,
+            &schema,
+            &overflow_shards,
+            dist_overflow_centers.clone(),
+            overflow_routing,
+            Vec::new(),
+            Vec::new(),
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let loaded_dist_overflow =
+            load_global_read_tree(blobs.as_ref(), tenant, dist_overflow_index)
+                .await
+                .unwrap()
+                .expect("dist-overflow global read tree present");
+        assert!(loaded_dist_overflow.l0_centers_f32.is_some());
+        assert!(loaded_dist_overflow.l0_centers.is_empty());
+        assert_eq!(loaded_dist_overflow.l0_count(), 3);
+
+        let query_dist_overflow = vec![1.0e19_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let narrowed_dist_overflow_centers: Vec<Vec<f64>> = dist_overflow_centers
+            .iter()
+            .map(|row| row.iter().map(|&v| f64::from(v as f32)).collect())
+            .collect();
+        let expected_dist_overflow = s3v_index::rank_centers_with_distances(
+            Metric::Euclidean,
+            &narrowed_dist_overflow_centers,
+            &query_dist_overflow,
+            3,
+        );
+        let RankedL0Groups::F64(ranked_dist_overflow) =
+            loaded_dist_overflow.rank_l0_groups(Metric::Euclidean, &query_dist_overflow, 3)
+        else {
+            panic!("expected FlatCentersF32 f64 fallback when squared distance overflows f32::MAX");
+        };
+        assert_eq!(ranked_dist_overflow, expected_dist_overflow);
+        assert_eq!(
+            ranked_dist_overflow
+                .iter()
+                .map(|&(idx, _)| idx)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 0]
+        );
+    }
 }

@@ -1,13 +1,15 @@
 #[cfg(test)]
 use super::ProtectedCandidateBatch;
 use super::{
-    CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, CheckpointPageKeyRef,
-    Error, FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming,
-    PhaseTimer, PreparedVectorQuery, ProtectedCheckpointView, ReadCpuPermit, Records, Result,
+    AuthenticatedRerankPage, CachedCandidateBatch, CentroidPageData, CheckpointKey,
+    CheckpointPageKey, CheckpointPageKeyRef, DeferredCentroidSearch, Error, FilteredQueryPlan,
+    IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming, PhaseTimer, PreparedVectorQuery,
+    ProtectedCheckpointView, ReadCpuPermit, Records, RerankedHit, Result, SearchOutput,
     SelectedRerankCandidate, SelectedRerankRequest, SharedCentroidPageScratchBudget,
     SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotRead,
-    SnapshotReadRef, TrackedArc, active_prepared_query, bounded_read_cpu_permit,
-    centroid_page_budget, compact_workspace, read_cpu_permit, replay_cache, route_plan,
+    SnapshotReadRef, TrackedArc, VerifiedRerankRow, active_prepared_query, bounded_read_cpu_permit,
+    centroid_page_budget, compact_workspace, materialize_reranked_hits, read_cpu_permit,
+    replay_cache, route_plan,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
@@ -1084,6 +1086,10 @@ pub(super) async fn search_centroid_pages_overlay(
         .await
         .map_err(|_| Error::Dependency("centroid overlay scoring failed".into()))??;
     }
+    if super::prepared_query::skip_matched_records() {
+        let hits = scores.best.into_iter().map(|(hit, _)| hit).collect();
+        return Ok((hits, Arc::clone(&EMPTY_RECORDS)));
+    }
     let mut records = Records::new();
     let hits = scores
         .best
@@ -2134,6 +2140,182 @@ struct RerankCacheMiss {
     use_cache: bool,
     start: usize,
     end: usize,
+    has_colocated: bool,
+    estimated_resident_bytes: usize,
+    anticipated_gets: u64,
+    colocated_base_offset: Option<u64>,
+    prefer_columnar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RerankCollectionMode {
+    HitsOnly,
+    Deferred,
+    Materialized,
+}
+
+struct CachedRerankHit {
+    page: TrackedArc<super::CachedRerankPage>,
+    row: usize,
+    inv_norm: Option<f64>,
+    prevalidated: bool,
+    proven_match: bool,
+}
+
+struct ProvenUncachedOrigin {
+    key: String,
+    sequence: u64,
+    vector: Arc<[f32]>,
+    page: Arc<AuthenticatedRerankPage>,
+    row: VerifiedRerankRow,
+}
+
+#[inline]
+fn candidate_row_in_columnar_meta(
+    candidate: &CompactCandidate,
+    meta: &s3v_format::ColumnarRerankPageMeta,
+) -> Option<u32> {
+    candidate.cluster_row().filter(|&row| {
+        row >= meta.first_cluster_row && row < meta.first_cluster_row.saturating_add(meta.row_count)
+    })
+}
+
+fn resolve_colocated_base_offset(
+    colocated_rerank: Option<&bytes::Bytes>,
+    has_colocated: bool,
+    reference: &ObjectRef,
+) -> Option<u64> {
+    if let Some(bytes) = colocated_rerank {
+        if bytes.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
+            s3v_format::decode_colocated_cluster_block(bytes)
+                .ok()
+                .map(|(_, range)| range.start as u64)
+        } else {
+            Some(0)
+        }
+    } else if has_colocated || reference.key.contains("/l1-postings/") {
+        None
+    } else {
+        Some(0)
+    }
+}
+
+fn estimate_rerank_resident_bytes(
+    rerank_object: &ObjectRef,
+    columnar_meta: Option<&s3v_format::ColumnarRerankPageMeta>,
+    dimension: usize,
+) -> usize {
+    if let Some(meta) = columnar_meta {
+        let rows = meta.row_count as usize;
+        let vec_bytes = rows
+            .saturating_mul(dimension)
+            .saturating_mul(meta.precision.bytes_per_element());
+        let meta_bytes = usize::try_from(meta.metadata_blob_len).unwrap_or(usize::MAX);
+        usize::try_from(meta.total_plaintext_bytes)
+            .unwrap_or(usize::MAX)
+            .max(vec_bytes.saturating_add(meta_bytes))
+            .max(1024)
+    } else {
+        usize::try_from(rerank_object.bytes)
+            .unwrap_or(usize::MAX)
+            .max(1024)
+    }
+}
+
+fn rerank_record_plaintext_bytes(
+    record: &VersionedDocument,
+    include_metadata: bool,
+    include_text: bool,
+) -> u64 {
+    let mut bytes = (record.document.vector.len() * std::mem::size_of::<f32>()) as u64
+        + record.document.key.len() as u64
+        + std::mem::size_of::<u64>() as u64;
+    if include_text && let Some(text) = &record.document.text {
+        bytes = bytes.saturating_add(text.len() as u64);
+    }
+    if include_metadata {
+        for (k, v) in &record.document.metadata {
+            bytes = bytes
+                .saturating_add(k.len() as u64)
+                .saturating_add(super::json_value_charge(v) as u64);
+        }
+    }
+    bytes.max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_rerank_hits<'a, I>(
+    schema: &s3v_proto::IndexSchema,
+    cached_iter: I,
+    proven_uncached_records: &'a [Arc<VersionedDocument>],
+    unvalidated_records: &'a [Arc<VersionedDocument>],
+    overlay: &'a replay_cache::ReplayOverlay,
+    request: crate::CentroidQuery<'_>,
+) -> Result<Vec<crate::SearchHit>>
+where
+    I: IntoIterator<Item = Result<crate::PrevalidatedBorrowedRecord<'a>>>,
+{
+    let proven_uncached_iter = proven_uncached_records.iter().map(|record| {
+        Ok(crate::PrevalidatedBorrowedRecord {
+            key: record.document.key.as_str(),
+            sequence: record.sequence,
+            vector: &record.document.vector,
+            inv_norm: None,
+        })
+    });
+    crate::score_prevalidated_borrowed_and_overlay_records(
+        schema,
+        cached_iter.into_iter().chain(proven_uncached_iter),
+        unvalidated_records
+            .iter()
+            .map(|record| (&record.document.key, record.as_ref()))
+            .chain(overlay.records.iter()),
+        request.vector,
+        request.top_k,
+        request.filter,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_rerank_hits_tagged<'a, I>(
+    schema: &s3v_proto::IndexSchema,
+    cached_iter: I,
+    proven_base: usize,
+    proven_uncached_origins: &'a [ProvenUncachedOrigin],
+    unval_base: usize,
+    unvalidated_records: &'a [Arc<VersionedDocument>],
+    overlay: &'a replay_cache::ReplayOverlay,
+    request: crate::CentroidQuery<'_>,
+) -> Result<Vec<(crate::SearchHit, usize)>>
+where
+    I: IntoIterator<Item = Result<(crate::PrevalidatedBorrowedRecord<'a>, usize)>>,
+{
+    let proven_uncached_iter = proven_uncached_origins
+        .iter()
+        .enumerate()
+        .map(|(idx, origin)| {
+            Ok((
+                crate::PrevalidatedBorrowedRecord {
+                    key: origin.key.as_str(),
+                    sequence: origin.sequence,
+                    vector: origin.vector.as_ref(),
+                    inv_norm: None,
+                },
+                proven_base + idx,
+            ))
+        });
+    crate::score_prevalidated_borrowed_and_overlay_tagged(
+        schema,
+        cached_iter.into_iter().chain(proven_uncached_iter),
+        unvalidated_records
+            .iter()
+            .enumerate()
+            .map(|(idx, record)| (&record.document.key, record.as_ref(), unval_base + idx))
+            .chain(overlay.records.iter().map(|(k, v)| (k, v, usize::MAX))),
+        request.vector,
+        request.top_k,
+        request.filter,
+    )
 }
 
 #[inline]
@@ -3184,6 +3366,93 @@ pub(super) async fn search_compact_pages_timed(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn search_compact_pages_deferred(
+    blobs: SnapshotReadRef<'_>,
+    cache: &SnapshotCache,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    key: &CheckpointKey,
+    checkpoint: &dyn ProtectedCheckpointView,
+    encoding: s3v_index::Encoding,
+    clusters: &[&s3v_index::centroid_blocks::Cluster],
+    cluster_rotations: &[Option<&Arc<[f32]>>],
+    cluster_centers: &[&Arc<[f64]>],
+    cluster_distances: &[f64],
+    cluster_posting_filters: &[Option<ClusterPostingFilter>],
+    request: crate::CentroidQuery<'_>,
+    rerank: Option<usize>,
+    overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<SearchOutput> {
+    let (output, _, _) = search_compact_pages_deferred_with_truncation(
+        blobs,
+        cache,
+        cpu,
+        workspace,
+        key,
+        checkpoint,
+        encoding,
+        clusters,
+        cluster_rotations,
+        cluster_centers,
+        cluster_distances,
+        cluster_posting_filters,
+        request,
+        rerank,
+        overlay,
+        timing,
+    )
+    .await?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_compact_pages_deferred_with_truncation(
+    blobs: SnapshotReadRef<'_>,
+    cache: &SnapshotCache,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    key: &CheckpointKey,
+    checkpoint: &dyn ProtectedCheckpointView,
+    encoding: s3v_index::Encoding,
+    clusters: &[&s3v_index::centroid_blocks::Cluster],
+    cluster_rotations: &[Option<&Arc<[f32]>>],
+    cluster_centers: &[&Arc<[f64]>],
+    cluster_distances: &[f64],
+    cluster_posting_filters: &[Option<ClusterPostingFilter>],
+    request: crate::CentroidQuery<'_>,
+    rerank: Option<usize>,
+    overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<(SearchOutput, bool, bool)> {
+    let mode = if super::prepared_query::skip_matched_records() {
+        RerankCollectionMode::HitsOnly
+    } else {
+        RerankCollectionMode::Deferred
+    };
+    search_compact_pages_core(
+        blobs,
+        cache,
+        cpu,
+        workspace,
+        key,
+        checkpoint,
+        encoding,
+        clusters,
+        cluster_rotations,
+        cluster_centers,
+        cluster_distances,
+        cluster_posting_filters,
+        request,
+        rerank,
+        overlay,
+        timing,
+        mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn search_compact_pages_timed_with_truncation(
     blobs: SnapshotReadRef<'_>,
     cache: &SnapshotCache,
@@ -3200,8 +3469,73 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
     overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
-    mut timing: Option<&mut MaterializationTiming>,
+    timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>, bool, bool)> {
+    let mode = if super::prepared_query::skip_matched_records() {
+        RerankCollectionMode::HitsOnly
+    } else {
+        RerankCollectionMode::Materialized
+    };
+    let (output, truncated, globally_pruned) = search_compact_pages_core(
+        blobs,
+        cache,
+        cpu,
+        workspace,
+        key,
+        checkpoint,
+        encoding,
+        clusters,
+        cluster_rotations,
+        cluster_centers,
+        cluster_distances,
+        cluster_posting_filters,
+        request,
+        rerank,
+        overlay,
+        timing,
+        mode,
+    )
+    .await?;
+    let (hits, records) = match output {
+        SearchOutput::HitsOnly(hits) => (hits, Arc::clone(&EMPTY_RECORDS)),
+        SearchOutput::Materialized { hits, records } => (hits, records),
+        SearchOutput::Deferred(winners) => {
+            let records = materialize_reranked_hits(
+                &winners,
+                Some(checkpoint),
+                Some(blobs),
+                &key.schema,
+                key.manifest.indexed_through,
+                workspace,
+            )
+            .await?;
+            let hits = winners.into_iter().map(RerankedHit::into_hit).collect();
+            (hits, records)
+        }
+    };
+    Ok((hits, records, truncated, globally_pruned))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_compact_pages_core(
+    blobs: SnapshotReadRef<'_>,
+    cache: &SnapshotCache,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    key: &CheckpointKey,
+    checkpoint: &dyn ProtectedCheckpointView,
+    encoding: s3v_index::Encoding,
+    clusters: &[&s3v_index::centroid_blocks::Cluster],
+    cluster_rotations: &[Option<&Arc<[f32]>>],
+    cluster_centers: &[&Arc<[f64]>],
+    cluster_distances: &[f64],
+    cluster_posting_filters: &[Option<ClusterPostingFilter>],
+    request: crate::CentroidQuery<'_>,
+    rerank: Option<usize>,
+    overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
+    mut timing: Option<&mut MaterializationTiming>,
+    mode: RerankCollectionMode,
+) -> Result<(SearchOutput, bool, bool)> {
     use s3v_index::{coordinates, squared_distance};
     let overlay = overlay.into();
 
@@ -3857,12 +4191,15 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         drop(candidate_reservation);
         drop(scoring_scratch_guard);
         if overlay.records.is_empty() {
-            return Ok((
-                Vec::new(),
-                Arc::clone(&EMPTY_RECORDS),
-                candidates_truncated,
-                globally_pruned,
-            ));
+            let output = match mode {
+                RerankCollectionMode::HitsOnly => SearchOutput::HitsOnly(Vec::new()),
+                RerankCollectionMode::Deferred => SearchOutput::Deferred(Vec::new()),
+                RerankCollectionMode::Materialized => SearchOutput::Materialized {
+                    hits: Vec::new(),
+                    records: Arc::clone(&EMPTY_RECORDS),
+                },
+            };
+            return Ok((output, candidates_truncated, globally_pruned));
         }
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
         let hits = crate::score_records(
@@ -3872,50 +4209,46 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             request.top_k,
             request.filter,
         )?;
-        if super::prepared_query::skip_matched_records() {
-            return Ok((
-                hits,
-                Arc::clone(&EMPTY_RECORDS),
-                candidates_truncated,
-                globally_pruned,
-            ));
-        }
-        let matched = hits
-            .iter()
-            .map(|hit| {
-                let record = overlay
-                    .records
-                    .get(&hit.key)
-                    .cloned()
-                    .expect("scored overlay candidate");
-                (hit.key.clone(), record)
-            })
-            .collect();
-        return Ok((
-            hits,
-            Arc::new(matched),
-            candidates_truncated,
-            globally_pruned,
-        ));
+        let output = match mode {
+            RerankCollectionMode::HitsOnly => SearchOutput::HitsOnly(hits),
+            RerankCollectionMode::Deferred => {
+                let mut winners = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    let record = overlay
+                        .records
+                        .get(&hit.key)
+                        .cloned()
+                        .expect("scored overlay candidate");
+                    let doc = Arc::new(record);
+                    let res = workspace
+                        .try_reserve(compact_workspace::retained_document_charge(&doc)?)?;
+                    winners.push(RerankedHit::ready(hit, doc, Some(res)));
+                }
+                SearchOutput::Deferred(winners)
+            }
+            RerankCollectionMode::Materialized => {
+                let matched = hits
+                    .iter()
+                    .map(|hit| {
+                        let record = overlay
+                            .records
+                            .get(&hit.key)
+                            .cloned()
+                            .expect("scored overlay candidate");
+                        (hit.key.clone(), record)
+                    })
+                    .collect();
+                SearchOutput::Materialized {
+                    hits,
+                    records: Arc::new(matched),
+                }
+            }
+        };
+        return Ok((output, candidates_truncated, globally_pruned));
     }
 
-    let skip_matched = super::prepared_query::skip_matched_records();
-    let all_candidates_proven = candidate_vec
-        .iter()
-        .all(CompactCandidate::proven_filter_match);
-    let include_metadata = (request.filter.is_some() && !all_candidates_proven) || !skip_matched;
-    let include_text = !skip_matched;
-    let selected_count = candidate_vec.len();
-    // Reserve a conservative bounded payload for every selected canonical record
-    // before its full-precision page read, independently of the replay overlay.
-    let _selected_records = workspace.select_records_with_payload(
-        selected_count,
-        key.schema.dimension,
-        include_metadata,
-        include_text,
-    )?;
-    #[cfg(test)]
-    workspace.before_rerank_read_for_test().await;
+    let skip_matched = matches!(mode, RerankCollectionMode::HitsOnly)
+        || super::prepared_query::skip_matched_records();
     let _candidate_reservation = candidate_reservation;
     let mut candidates = candidate_vec;
     let mut strictly_increasing = true;
@@ -3940,13 +4273,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     }
     candidates.sort_unstable_by_key(|c| (c.cluster, c.ordinal));
 
-    struct CachedRerankHit {
-        page: TrackedArc<super::CachedRerankPage>,
-        row: usize,
-        inv_norm: Option<f64>,
-        prevalidated: bool,
-        proven_match: bool,
-    }
+    let selected_count = candidates.len();
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
     let mut cached_hits: Vec<CachedRerankHit> = if use_rerank_cache {
         Vec::with_capacity(selected_count)
@@ -3959,6 +4286,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         Vec::with_capacity(selected_count)
     };
     let mut proven_uncached_records: Vec<Arc<VersionedDocument>> = Vec::new();
+    let mut proven_uncached_origins: Vec<ProvenUncachedOrigin> = Vec::new();
     let mut cache_misses: Vec<RerankCacheMiss> = Vec::new();
     let has_overlay_records = !overlay.records.is_empty();
     let ranked_slice = scoring_scratch_guard
@@ -3967,6 +4295,9 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         .expect("compact scratch present")
         .ranked
         .as_slice();
+    let mut reserve_vec_only = 0usize;
+    let mut reserve_meta_only = 0usize;
+    let mut reserve_full_doc = 0usize;
     let mut group_start = 0usize;
     for group in candidates.chunk_by(|a, b| (a.cluster, a.ordinal) == (b.cluster, b.ordinal)) {
         let group_end = group_start + group.len();
@@ -3975,6 +4306,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         let cluster = first.cluster();
         let local: Option<&ObjectRef> =
             cluster.map(|cluster| &clusters[ranked_slice[cluster].0].rerank_pages[ordinal]);
+        let mut hit_cache = false;
         if use_rerank_cache && (local.is_some() || checkpoint.packed()) {
             let owned_rerank_object: std::borrow::Cow<'_, ObjectRef> = local
                 .map(std::borrow::Cow::Borrowed)
@@ -3998,6 +4330,9 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     if has_overlay_records && overlay.records.contains_key(candidate.key.as_str()) {
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
                     }
+                    if !cached.prevalidated() {
+                        reserve_full_doc += 1;
+                    }
                     cached_hits.push(CachedRerankHit {
                         page: cached.clone(),
                         row,
@@ -4006,51 +4341,177 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         proven_match: candidate.proven_filter_match(),
                     });
                 }
-                group_start = group_end;
-                continue;
+                hit_cache = true;
             }
-            if cache_misses.capacity() == 0 {
-                cache_misses.reserve(candidates.len() - group_start);
-            }
-            let has_colocated = cluster.is_some_and(|c| {
-                colocated_reranks.contains_key(&(c, ordinal))
-                    || clusters[ranked_slice[c].0].colocated_rerank
-            });
-            let promote_full = if local.is_some_and(|reference| {
-                has_colocated || checkpoint.rerank_page_prefers_selective(reference)
-            }) {
-                let owned_rerank_key = CheckpointPageKey {
-                    checkpoint: cache.intern_checkpoint_key(key),
-                    object: rerank_object.clone(),
-                };
-                cache.admit_compact_rerank_full_load(&owned_rerank_key)
-            } else {
-                true
-            };
-            cache_misses.push(RerankCacheMiss {
-                ordinal,
-                cluster,
-                use_cache: promote_full,
-                start: group_start,
-                end: group_end,
-            });
-        } else {
-            if cache_misses.capacity() == 0 {
-                cache_misses.reserve(candidates.len() - group_start);
-            }
-            cache_misses.push(RerankCacheMiss {
-                ordinal,
-                cluster,
-                use_cache: false,
-                start: group_start,
-                end: group_end,
-            });
         }
+        if hit_cache {
+            group_start = group_end;
+            continue;
+        }
+
+        if cache_misses.capacity() == 0 {
+            cache_misses.reserve(candidates.len() - group_start);
+        }
+        let colocated_rerank = cluster.and_then(|c| colocated_reranks.get(&(c, ordinal)));
+        let has_resident_colocated = colocated_rerank.is_some();
+        let has_colocated = has_resident_colocated
+            || cluster.is_some_and(|c| clusters[ranked_slice[c].0].colocated_rerank);
+        let columnar_meta = cluster.and_then(|c| {
+            clusters[ranked_slice[c].0]
+                .columnar_rerank_meta
+                .get(ordinal)
+        });
+        let prefer_columnar =
+            local.is_some_and(|reference| checkpoint.rerank_page_prefers_selective(reference));
+        let colocated_base_offset = local.and_then(|reference| {
+            resolve_colocated_base_offset(colocated_rerank, has_colocated, reference)
+        });
+        let page_deferrable = !skip_matched
+            && local.is_some()
+            && prefer_columnar
+            && columnar_meta.is_some()
+            && colocated_base_offset.is_some();
+        let mut group_meta_rows = 0usize;
+        let mut group_vec_only = 0usize;
+        let mut group_meta_only = 0usize;
+        let mut group_full_doc = 0usize;
+        for candidate in group {
+            let cand_deferrable = page_deferrable
+                && columnar_meta
+                    .is_some_and(|meta| candidate_row_in_columnar_meta(candidate, meta).is_some());
+            if skip_matched {
+                if request.filter.is_some() && !candidate.proven_filter_match() {
+                    group_meta_only += 1;
+                    group_meta_rows += 1;
+                } else {
+                    group_vec_only += 1;
+                }
+            } else if cand_deferrable {
+                if request.filter.is_some() && !candidate.proven_filter_match() {
+                    group_full_doc += 1;
+                    group_meta_rows += 1;
+                } else {
+                    group_vec_only += 1;
+                }
+            } else {
+                group_full_doc += 1;
+                group_meta_rows += 1;
+            }
+        }
+        let estimated_resident_bytes = local.map_or(0, |reference| {
+            estimate_rerank_resident_bytes(reference, columnar_meta, key.schema.dimension)
+        });
+        let anticipated_gets = if has_resident_colocated {
+            0
+        } else if !has_colocated
+            && columnar_meta.is_some_and(|meta| {
+                meta.total_plaintext_bytes > 64 * 1024
+                    && group.len().saturating_mul(4) < meta.row_count as usize
+                    && group
+                        .iter()
+                        .all(|c| candidate_row_in_columnar_meta(c, meta).is_some())
+            })
+        {
+            if group_meta_rows > 0 { 2 } else { 1 }
+        } else {
+            2
+        };
+        let promote_full = if use_rerank_cache
+            && let Some(reference) = local
+            && (has_colocated || prefer_columnar)
+        {
+            let per_vec_bytes = key.schema.dimension.saturating_mul(
+                columnar_meta.map_or(std::mem::size_of::<f32>(), |m| {
+                    m.precision.bytes_per_element()
+                }),
+            );
+            let avg_meta_bytes = columnar_meta.map_or(256usize, |m| {
+                let rows = (m.row_count as usize).max(1);
+                (m.metadata_blob_len as usize / rows).max(1)
+            });
+            let anticipated_bytes = (group.len() as u64)
+                .saturating_mul(per_vec_bytes as u64 + 8)
+                .saturating_add((group_meta_rows as u64).saturating_mul(avg_meta_bytes as u64));
+            let owned_rerank_key = CheckpointPageKey {
+                checkpoint: cache.intern_checkpoint_key(key),
+                object: reference.clone(),
+            };
+            cache.admit_compact_rerank_full_load_cost(
+                owned_rerank_key,
+                reference.bytes,
+                estimated_resident_bytes,
+                anticipated_gets,
+                anticipated_bytes,
+                has_colocated,
+            )
+        } else {
+            use_rerank_cache && (local.is_some() || checkpoint.packed())
+        };
+        if !promote_full {
+            reserve_vec_only += group_vec_only;
+            reserve_meta_only += group_meta_only;
+            reserve_full_doc += group_full_doc;
+        }
+        cache_misses.push(RerankCacheMiss {
+            ordinal,
+            cluster,
+            use_cache: promote_full,
+            start: group_start,
+            end: group_end,
+            has_colocated,
+            estimated_resident_bytes,
+            anticipated_gets,
+            colocated_base_offset,
+            prefer_columnar,
+        });
         group_start = group_end;
     }
+
+    // Reserve a conservative bounded payload for every selected canonical record
+    // before its full-precision page read, independently of the replay overlay.
+    let _selected_records = if reserve_meta_only == 0 && reserve_full_doc == 0 {
+        workspace.select_records_with_payload(
+            reserve_vec_only,
+            key.schema.dimension,
+            false,
+            false,
+        )?
+    } else if reserve_vec_only == 0 && reserve_meta_only == 0 {
+        workspace.select_records_with_payload(reserve_full_doc, key.schema.dimension, true, true)?
+    } else {
+        let selected_charge = compact_workspace::selected_record_charge_with_payload(
+            reserve_vec_only,
+            key.schema.dimension,
+            false,
+            false,
+        )?
+        .checked_add(compact_workspace::selected_record_charge_with_payload(
+            reserve_meta_only,
+            key.schema.dimension,
+            true,
+            false,
+        )?)
+        .and_then(|c| {
+            c.checked_add(
+                compact_workspace::selected_record_charge_with_payload(
+                    reserve_full_doc,
+                    key.schema.dimension,
+                    true,
+                    true,
+                )
+                .ok()?,
+            )
+        })
+        .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))?;
+        workspace.try_reserve(selected_charge)?
+    };
+    #[cfg(test)]
+    workspace.before_rerank_read_for_test().await;
+
     if !cache_misses.is_empty() {
         enum DecodedRerankEntry {
             Cached(CachedRerankHit),
+            ProvenColumnar(ProvenUncachedOrigin),
             Uncached(Arc<VersionedDocument>, bool),
         }
         let candidates_slice = candidates.as_slice();
@@ -4170,6 +4631,37 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     }
                     Ok(entries)
                 } else {
+                    let columnar_meta = miss.cluster.and_then(|c| {
+                        clusters[ranked_slice[c].0]
+                            .columnar_rerank_meta
+                            .get(ordinal)
+                    });
+                    let range_descriptor = miss.cluster.and_then(|c| {
+                        clusters[ranked_slice[c].0]
+                            .rerank_range_descriptors
+                            .get(ordinal)
+                            .and_then(Option::as_ref)
+                    });
+                    let page_deferrable = !skip_matched
+                        && local.is_some()
+                        && miss.prefer_columnar
+                        && columnar_meta.is_some()
+                        && miss.colocated_base_offset.is_some();
+                    let per_row_metadata: Vec<bool> = candidates
+                        .iter()
+                        .map(|c| {
+                            let cand_deferrable = page_deferrable
+                                && columnar_meta.is_some_and(|m| {
+                                    candidate_row_in_columnar_meta(c, m).is_some()
+                                });
+                            if skip_matched || cand_deferrable {
+                                request.filter.is_some() && !c.proven_filter_match()
+                            } else {
+                                true
+                            }
+                        })
+                        .collect();
+                    let any_row_metadata = per_row_metadata.iter().any(|&v| v);
                     let mut page = if let Some(reference) = local {
                         let selected: Vec<SelectedRerankCandidate<'_>> = candidates
                             .iter()
@@ -4179,20 +4671,10 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                                 cluster_row: c.cluster_row(),
                             })
                             .collect();
-                        let columnar_meta = miss.cluster.and_then(|c| {
-                            clusters[ranked_slice[c].0]
-                                .columnar_rerank_meta
-                                .get(ordinal)
-                        });
-                        let range_descriptor = miss.cluster.and_then(|c| {
-                            clusters[ranked_slice[c].0]
-                                .rerank_range_descriptors
-                                .get(ordinal)
-                                .and_then(Option::as_ref)
-                        });
                         let rerank_request = SelectedRerankRequest {
                             selected: &selected,
-                            include_metadata,
+                            include_metadata: any_row_metadata,
+                            per_row_metadata: Some(&per_row_metadata),
                             colocated_rerank,
                             columnar_meta,
                             range_descriptor,
@@ -4200,7 +4682,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         };
                         if colocated_rerank.is_some() {
                             checkpoint
-                                .read_selected_rerank_page_with_workspace(
+                                .read_selected_rerank_page_mixed_with_workspace(
                                     blobs,
                                     reference,
                                     rerank_request,
@@ -4214,7 +4696,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                                 .await
                                 .expect("cache owns semaphore");
                             checkpoint
-                                .read_selected_rerank_page_with_workspace(
+                                .read_selected_rerank_page_mixed_with_workspace(
                                     blobs,
                                     reference,
                                     rerank_request,
@@ -4233,29 +4715,114 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                             .await?
                     };
                     cache.metrics.observe_compact_page_read("rerank");
+                    let auth_page = if page_deferrable
+                        && let Some(reference) = local
+                        && let Some(meta) = columnar_meta
+                        && let Some(base_offset) = miss.colocated_base_offset
+                    {
+                        Some(Arc::new(AuthenticatedRerankPage::new(
+                            key.clone(),
+                            reference.clone(),
+                            meta.clone(),
+                            range_descriptor.cloned(),
+                            base_offset,
+                            colocated_rerank.cloned(),
+                            miss.has_colocated,
+                        )))
+                    } else {
+                        None
+                    };
                     let mut entries: Vec<DecodedRerankEntry> = Vec::with_capacity(candidates.len());
-                    for candidate in candidates {
-                        let mut record = page
-                            .select_record(candidate.key.as_str(), candidate.sequence)
+                    let mut observed_plaintext_bytes = 0u64;
+                    for (idx, candidate) in candidates.iter().enumerate() {
+                        let (mut record, verified_row_in_page) = page
+                            .select_record_with_verified_row(
+                                candidate.key.as_str(),
+                                candidate.sequence,
+                            )
                             .ok_or_else(|| {
                                 Error::Corrupt(
                                     "compact candidate disagrees with canonical record".into(),
                                 )
                             })?;
-                        if !include_text || !include_metadata {
+                        if let Some(verified_row) = verified_row_in_page
+                            && let Some(cand_row) = candidate.cluster_row()
+                            && cand_row != verified_row
+                        {
+                            return Err(Error::Corrupt(
+                                "compact candidate ordinal disagrees with verified rerank row"
+                                    .into(),
+                            ));
+                        }
+                        let row_needs_meta = per_row_metadata[idx];
+                        observed_plaintext_bytes =
+                            observed_plaintext_bytes.saturating_add(rerank_record_plaintext_bytes(
+                                &record,
+                                row_needs_meta,
+                                !skip_matched && row_needs_meta,
+                            ));
+                        let defer_row = if !skip_matched
+                            && !row_needs_meta
+                            && let (Some(auth), Some(meta)) = (auth_page.as_ref(), columnar_meta)
+                            && let Some(verified_row) = verified_row_in_page
+                        {
+                            let meta_end = meta.first_cluster_row.saturating_add(meta.row_count);
+                            if verified_row >= meta.first_cluster_row && verified_row < meta_end {
+                                Some((
+                                    Arc::clone(auth),
+                                    VerifiedRerankRow::new(verified_row, candidate.sequence),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((auth, verified_row)) = defer_row {
                             s3v_format::validate_document(&key.schema, &record.document)
                                 .map_err(|_| Error::Corrupt("invalid query record".into()))?;
-                            if !include_text {
-                                record.document.text = None;
+                            let vector = Arc::from(record.document.vector);
+                            entries.push(DecodedRerankEntry::ProvenColumnar(
+                                ProvenUncachedOrigin {
+                                    key: record.document.key,
+                                    sequence: record.sequence,
+                                    vector,
+                                    page: auth,
+                                    row: verified_row,
+                                },
+                            ));
+                        } else {
+                            if skip_matched || !row_needs_meta {
+                                s3v_format::validate_document(&key.schema, &record.document)
+                                    .map_err(|_| Error::Corrupt("invalid query record".into()))?;
+                                if skip_matched {
+                                    record.document.text = None;
+                                }
+                                if !row_needs_meta {
+                                    record.document.metadata.clear();
+                                }
                             }
-                            if !include_metadata {
-                                record.document.metadata.clear();
-                            }
+                            entries.push(DecodedRerankEntry::Uncached(
+                                Arc::new(record),
+                                candidate.proven_filter_match(),
+                            ));
                         }
-                        entries.push(DecodedRerankEntry::Uncached(
-                            Arc::new(record),
-                            candidate.proven_filter_match(),
-                        ));
+                    }
+                    if use_rerank_cache
+                        && let Some(reference) = local
+                        && (miss.has_colocated || miss.prefer_columnar)
+                    {
+                        let owned_rerank_key = CheckpointPageKey {
+                            checkpoint: cache.intern_checkpoint_key(key),
+                            object: reference.clone(),
+                        };
+                        cache.record_compact_rerank_sparse_read(
+                            owned_rerank_key,
+                            reference.bytes,
+                            miss.estimated_resident_bytes,
+                            miss.anticipated_gets,
+                            observed_plaintext_bytes,
+                        );
                     }
                     Ok(entries)
                 }
@@ -4273,12 +4840,18 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         }
                         cached_hits.push(hit);
                     }
+                    DecodedRerankEntry::ProvenColumnar(origin) => {
+                        if has_overlay_records && overlay.records.contains_key(&origin.key) {
+                            return Err(Error::Corrupt("duplicate compact candidate key".into()));
+                        }
+                        proven_uncached_origins.push(origin);
+                    }
                     DecodedRerankEntry::Uncached(record, proven_match) => {
                         if has_overlay_records && overlay.records.contains_key(&record.document.key)
                         {
                             return Err(Error::Corrupt("duplicate compact candidate key".into()));
                         }
-                        if proven_match && !include_metadata {
+                        if skip_matched && proven_match {
                             proven_uncached_records.push(record);
                         } else {
                             unvalidated_records.push(record);
@@ -4290,8 +4863,10 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         drop(fetch);
     }
     drop(scoring_scratch_guard);
-    let total_resolved =
-        cached_hits.len() + unvalidated_records.len() + proven_uncached_records.len();
+    let total_resolved = cached_hits.len()
+        + unvalidated_records.len()
+        + proven_uncached_records.len()
+        + proven_uncached_origins.len();
     if total_resolved > 1 {
         let mut resolved_keys: Vec<&str> = Vec::with_capacity(total_resolved);
         resolved_keys.extend(cached_hits.iter().map(|hit| hit.page.key_at(hit.row)));
@@ -4304,6 +4879,11 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             proven_uncached_records
                 .iter()
                 .map(|record| record.document.key.as_str()),
+        );
+        resolved_keys.extend(
+            proven_uncached_origins
+                .iter()
+                .map(|origin| origin.key.as_str()),
         );
         resolved_keys.sort_unstable();
         if resolved_keys.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -4322,42 +4902,110 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
         }
     }
     let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
-    fn score_rerank_hits<'a, I>(
-        schema: &s3v_proto::IndexSchema,
-        cached_iter: I,
-        proven_uncached_records: &'a [Arc<VersionedDocument>],
-        unvalidated_records: &'a [Arc<VersionedDocument>],
-        overlay: &'a replay_cache::ReplayOverlay,
-        request: crate::CentroidQuery<'_>,
-    ) -> Result<Vec<crate::SearchHit>>
-    where
-        I: IntoIterator<Item = Result<crate::PrevalidatedBorrowedRecord<'a>>>,
-    {
-        let proven_uncached_iter = proven_uncached_records.iter().map(|record| {
-            Ok(crate::PrevalidatedBorrowedRecord {
-                key: record.document.key.as_str(),
-                sequence: record.sequence,
-                vector: &record.document.vector,
-                inv_norm: None,
-            })
-        });
-        crate::score_prevalidated_borrowed_and_overlay_records(
-            schema,
-            cached_iter.into_iter().chain(proven_uncached_iter),
-            unvalidated_records
-                .iter()
-                .map(|record| (&record.document.key, record.as_ref()))
-                .chain(overlay.records.iter()),
-            request.vector,
-            request.top_k,
-            request.filter,
-        )
-    }
     let any_f16 = cached_hits
         .iter()
         .any(|hit| hit.page.vector_f32_slice(hit.row).is_none());
-    let hits = if !any_f16 {
-        let cached_iter = cached_hits.iter().filter_map(|hit| {
+
+    if skip_matched {
+        let hits = if !any_f16 {
+            let cached_iter = cached_hits.iter().filter_map(|hit| {
+                if !hit.proven_match
+                    && let Some(f) = request.filter
+                {
+                    match hit
+                        .page
+                        .matches_filter_at_with_derived(hit.row, f, use_derived_columns)
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                Some(Ok(crate::PrevalidatedBorrowedRecord {
+                    key: hit.page.key_at(hit.row),
+                    sequence: hit.page.sequence_at(hit.row),
+                    vector: hit
+                        .page
+                        .vector_f32_slice(hit.row)
+                        .expect("checked F32 slices above"),
+                    inv_norm: hit.inv_norm,
+                }))
+            });
+            score_rerank_hits(
+                &key.schema,
+                cached_iter,
+                &proven_uncached_records,
+                &unvalidated_records,
+                &overlay,
+                request,
+            )?
+        } else {
+            let mut filtered_cached: Vec<(usize, Option<(usize, usize)>)> =
+                Vec::with_capacity(cached_hits.len());
+            let mut total_f16_elems = 0usize;
+            for (idx, hit) in cached_hits.iter().enumerate() {
+                if !hit.proven_match
+                    && let Some(f) = request.filter
+                    && !hit
+                        .page
+                        .matches_filter_at_with_derived(hit.row, f, use_derived_columns)?
+                {
+                    continue;
+                }
+                let elem_len = if hit.page.vector_f32_slice(hit.row).is_none() {
+                    let len = hit.page.vector_len(hit.row);
+                    total_f16_elems = total_f16_elems.saturating_add(len);
+                    len
+                } else {
+                    0
+                };
+                filtered_cached.push((idx, (elem_len > 0).then_some((elem_len, 0))));
+            }
+            let mut decoded_f16_vecs: Vec<f32> = Vec::with_capacity(total_f16_elems);
+            for (idx, range) in &mut filtered_cached {
+                if let Some(slot) = range {
+                    let hit = &cached_hits[*idx];
+                    let start = decoded_f16_vecs.len();
+                    hit.page.append_vector_into(hit.row, &mut decoded_f16_vecs);
+                    *slot = (start, decoded_f16_vecs.len());
+                }
+            }
+            let cached_iter = filtered_cached.iter().map(|&(idx, range)| {
+                let hit = &cached_hits[idx];
+                let vector = match range {
+                    None => hit
+                        .page
+                        .vector_f32_slice(hit.row)
+                        .expect("F32 slice checked above"),
+                    Some((start, end)) => &decoded_f16_vecs[start..end],
+                };
+                Ok(crate::PrevalidatedBorrowedRecord {
+                    key: hit.page.key_at(hit.row),
+                    sequence: hit.page.sequence_at(hit.row),
+                    vector,
+                    inv_norm: hit.inv_norm,
+                })
+            });
+            score_rerank_hits(
+                &key.schema,
+                cached_iter,
+                &proven_uncached_records,
+                &unvalidated_records,
+                &overlay,
+                request,
+            )?
+        };
+        return Ok((
+            SearchOutput::HitsOnly(hits),
+            candidates_truncated,
+            globally_pruned,
+        ));
+    }
+
+    let proven_base = cached_hits.len();
+    let unval_base = proven_base + proven_uncached_origins.len();
+    let tagged_hits = if !any_f16 {
+        let cached_iter = cached_hits.iter().enumerate().filter_map(|(idx, hit)| {
             if !hit.proven_match
                 && let Some(f) = request.filter
             {
@@ -4370,20 +5018,25 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     Err(err) => return Some(Err(err)),
                 }
             }
-            Some(Ok(crate::PrevalidatedBorrowedRecord {
-                key: hit.page.key_at(hit.row),
-                sequence: hit.page.sequence_at(hit.row),
-                vector: hit
-                    .page
-                    .vector_f32_slice(hit.row)
-                    .expect("checked F32 slices above"),
-                inv_norm: hit.inv_norm,
-            }))
+            Some(Ok((
+                crate::PrevalidatedBorrowedRecord {
+                    key: hit.page.key_at(hit.row),
+                    sequence: hit.page.sequence_at(hit.row),
+                    vector: hit
+                        .page
+                        .vector_f32_slice(hit.row)
+                        .expect("checked F32 slices above"),
+                    inv_norm: hit.inv_norm,
+                },
+                idx,
+            )))
         });
-        score_rerank_hits(
+        score_rerank_hits_tagged(
             &key.schema,
             cached_iter,
-            &proven_uncached_records,
+            proven_base,
+            &proven_uncached_origins,
+            unval_base,
             &unvalidated_records,
             &overlay,
             request,
@@ -4428,81 +5081,103 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     .expect("F32 slice checked above"),
                 Some((start, end)) => &decoded_f16_vecs[start..end],
             };
-            Ok(crate::PrevalidatedBorrowedRecord {
-                key: hit.page.key_at(hit.row),
-                sequence: hit.page.sequence_at(hit.row),
-                vector,
-                inv_norm: hit.inv_norm,
-            })
+            Ok((
+                crate::PrevalidatedBorrowedRecord {
+                    key: hit.page.key_at(hit.row),
+                    sequence: hit.page.sequence_at(hit.row),
+                    vector,
+                    inv_norm: hit.inv_norm,
+                },
+                idx,
+            ))
         });
-        score_rerank_hits(
+        score_rerank_hits_tagged(
             &key.schema,
             cached_iter,
-            &proven_uncached_records,
+            proven_base,
+            &proven_uncached_origins,
+            unval_base,
             &unvalidated_records,
             &overlay,
             request,
         )?
     };
-    if super::prepared_query::skip_matched_records() {
+
+    if matches!(mode, RerankCollectionMode::Materialized) && proven_uncached_origins.is_empty() {
+        let mut hits = Vec::with_capacity(tagged_hits.len());
+        let mut records = Records::new();
+        for (hit, tag) in tagged_hits {
+            let doc = if tag < proven_base {
+                let cached = &cached_hits[tag];
+                let record = cached.page.materialize_document_at(cached.row)?;
+                crate::validate_document(&key.schema, &record.document)
+                    .map_err(|_| Error::Corrupt("invalid query record".into()))?;
+                record
+            } else if tag == usize::MAX {
+                overlay
+                    .records
+                    .get(&hit.key)
+                    .cloned()
+                    .expect("scored compact candidate")
+            } else {
+                unvalidated_records[tag - unval_base].as_ref().clone()
+            };
+            records.insert(hit.key.clone(), doc);
+            hits.push(hit);
+        }
+        drop(_selected_records);
         return Ok((
-            hits,
-            Arc::clone(&EMPTY_RECORDS),
+            SearchOutput::Materialized {
+                hits,
+                records: Arc::new(records),
+            },
             candidates_truncated,
             globally_pruned,
         ));
     }
-    let mut matched = Records::new();
-    if cached_hits.len() + unvalidated_records.len() <= 128 {
-        for hit in &hits {
-            let record = if let Some(cached) = cached_hits
-                .iter()
-                .find(|cached| cached.page.key_at(cached.row) == hit.key)
-            {
-                cached.page.materialize_document_at(cached.row)?
-            } else if let Some(r) = unvalidated_records
-                .iter()
-                .find(|r| r.document.key == hit.key)
-            {
-                Arc::unwrap_or_clone(Arc::clone(r))
-            } else {
-                overlay
-                    .records
-                    .get(&hit.key)
-                    .cloned()
-                    .expect("scored compact candidate")
-            };
-            matched.insert(hit.key.clone(), record);
-        }
-    } else {
-        let mut cached_by_key: HashMap<&str, (&TrackedArc<super::CachedRerankPage>, usize)> =
-            HashMap::with_capacity(cached_hits.len());
-        for cached in &cached_hits {
-            cached_by_key.insert(cached.page.key_at(cached.row), (&cached.page, cached.row));
-        }
-        let mut unval_by_key: HashMap<&str, &Arc<VersionedDocument>> =
-            HashMap::with_capacity(unvalidated_records.len());
-        for r in &unvalidated_records {
-            unval_by_key.insert(r.document.key.as_str(), r);
-        }
-        for hit in &hits {
-            let record = if let Some(&(page, row)) = cached_by_key.get(hit.key.as_str()) {
-                page.materialize_document_at(row)?
-            } else if let Some(r) = unval_by_key.get(hit.key.as_str()) {
-                Arc::unwrap_or_clone(Arc::clone(r))
-            } else {
-                overlay
-                    .records
-                    .get(&hit.key)
-                    .cloned()
-                    .expect("scored compact candidate")
-            };
-            matched.insert(hit.key.clone(), record);
-        }
+
+    drop(_selected_records);
+    let mut winners: Vec<RerankedHit> = Vec::with_capacity(tagged_hits.len());
+    for (hit, tag) in tagged_hits {
+        let reranked = if tag < proven_base {
+            let cached = &cached_hits[tag];
+            RerankedHit::cached(hit, cached.page.clone(), cached.row)
+        } else if tag < unval_base {
+            let origin = &proven_uncached_origins[tag - proven_base];
+            let vec_bytes = crate::checked_f32_vector_bytes(
+                1,
+                origin.vector.len(),
+                |_| Error::Invalid("compact rerank dimension must be 1..=4096".into()),
+                |_, _| Error::Invalid("compact ANN workspace charge overflow".into()),
+            )?;
+            let reservation = workspace.try_reserve(vec_bytes)?;
+            RerankedHit::columnar(
+                hit,
+                Arc::clone(&origin.page),
+                origin.row,
+                Arc::clone(&origin.vector),
+                Some(reservation),
+            )
+        } else if tag == usize::MAX {
+            let record = overlay
+                .records
+                .get(&hit.key)
+                .cloned()
+                .expect("scored compact candidate");
+            let doc = Arc::new(record);
+            let res = workspace.try_reserve(compact_workspace::retained_document_charge(&doc)?)?;
+            RerankedHit::ready(hit, doc, Some(res))
+        } else {
+            let record = Arc::clone(&unvalidated_records[tag - unval_base]);
+            let res =
+                workspace.try_reserve(compact_workspace::retained_document_charge(&record)?)?;
+            RerankedHit::ready(hit, record, Some(res))
+        };
+        winners.push(reranked);
     }
+
     Ok((
-        hits,
-        Arc::new(matched),
+        SearchOutput::Deferred(winners),
         candidates_truncated,
         globally_pruned,
     ))
@@ -4658,7 +5333,63 @@ pub async fn search_centroid_snapshot_planned(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn search_centroid_snapshot_observed(
+pub async fn search_centroid_snapshot_deferred(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cache: &SnapshotCache,
+    budget: &SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    compact_rerank: Option<usize>,
+    request: crate::CentroidQuery<'_>,
+) -> Result<Option<DeferredCentroidSearch>> {
+    search_centroid_snapshot_planned_deferred(
+        blobs,
+        id,
+        snapshot,
+        cache,
+        budget,
+        cpu,
+        workspace,
+        compact_rerank,
+        request,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_centroid_snapshot_planned_deferred(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cache: &SnapshotCache,
+    budget: &SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    compact_rerank: Option<usize>,
+    request: crate::CentroidQuery<'_>,
+    plan: Option<&FilteredQueryPlan<'_>>,
+) -> Result<Option<DeferredCentroidSearch>> {
+    search_centroid_snapshot_observed_deferred(
+        blobs,
+        id,
+        snapshot,
+        cache,
+        budget,
+        cpu,
+        workspace,
+        compact_rerank,
+        request,
+        plan,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_centroid_snapshot_observed_deferred(
     blobs: SnapshotReadRef<'_>,
     id: &IndexId,
     snapshot: Snapshot,
@@ -4670,7 +5401,7 @@ pub async fn search_centroid_snapshot_observed(
     request: crate::CentroidQuery<'_>,
     plan: Option<&FilteredQueryPlan<'_>>,
     mut timing: Option<&mut MaterializationTiming>,
-) -> Result<Option<(Vec<crate::SearchHit>, Arc<Records>)>> {
+) -> Result<Option<DeferredCentroidSearch>> {
     let Some(manifest) = snapshot.manifest.clone() else {
         cache
             .metrics
@@ -4685,13 +5416,15 @@ pub async fn search_centroid_snapshot_observed(
     };
     let directory_load = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
     let loaded;
-    let directory = match plan.and_then(|plan| plan.centroid_view(&key)) {
-        Some(view) => view.as_ref(),
-        None => {
-            loaded = cache.centroid_directory_tracked(blobs, &key).await?;
-            loaded.as_ref().as_ref()
-        }
-    };
+    let directory_arc: Arc<dyn ProtectedCheckpointView> =
+        match plan.and_then(|plan| plan.centroid_view(&key)) {
+            Some(view) => Arc::clone(view),
+            None => {
+                loaded = cache.centroid_directory_tracked(blobs, &key).await?;
+                Arc::clone(loaded.as_ref())
+            }
+        };
+    let directory = directory_arc.as_ref();
     drop(directory_load);
     let planned_rank = plan.and_then(|plan| plan.ranked_ordinals(&key, request));
     if directory.has_hierarchical_l0_centers() {
@@ -4701,7 +5434,7 @@ pub async fn search_centroid_snapshot_observed(
                 .min(s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES),
             ..request
         };
-        return super::hierarchical_search::search_hierarchical_snapshot_observed(
+        let output = super::hierarchical_search::search_hierarchical_snapshot_observed_deferred(
             blobs,
             &snapshot,
             cache,
@@ -4716,8 +5449,13 @@ pub async fn search_centroid_snapshot_observed(
             timing,
         )
         .boxed()
-        .await
-        .map(Some);
+        .await?;
+        return Ok(Some(DeferredCentroidSearch {
+            output,
+            view: Some(directory_arc),
+            schema: key.schema,
+            cursor: snapshot.cursor,
+        }));
     }
     let request = crate::CentroidQuery {
         probes: route_plan::clamp_probes(directory, request.probes),
@@ -4756,7 +5494,7 @@ pub async fn search_centroid_snapshot_observed(
         };
         cache.metrics.observe_centroid_query_route(route);
         if let Some(encoding) = directory.compact_encoding() {
-            return search_compact_pages_timed(
+            let output = search_compact_pages_deferred(
                 blobs,
                 cache,
                 cpu,
@@ -4774,8 +5512,13 @@ pub async fn search_centroid_snapshot_observed(
                 overlay,
                 timing,
             )
-            .await
-            .map(Some);
+            .await?;
+            return Ok(Some(DeferredCentroidSearch {
+                output,
+                view: Some(directory_arc),
+                schema: key.schema,
+                cursor: snapshot.cursor,
+            }));
         }
         if planned_rank.is_none() {
             route_plan::rank_postings(
@@ -4785,11 +5528,17 @@ pub async fn search_centroid_snapshot_observed(
                 |cluster| &cluster.center,
             );
         }
-        return search_centroid_pages_overlay(
+        let (hits, records) = search_centroid_pages_overlay(
             blobs, cache, &key, directory, cpu, &clusters, request, overlay, timing,
         )
-        .await
-        .map(Some);
+        .await?;
+        let output = wrap_ready_search_output(hits, &records, workspace)?;
+        return Ok(Some(DeferredCentroidSearch {
+            output,
+            view: Some(directory_arc),
+            schema: key.schema,
+            cursor: snapshot.cursor,
+        }));
     }
     let load = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
     let base = cache.load_tracked(blobs, key.clone()).await?;
@@ -4843,7 +5592,72 @@ pub async fn search_centroid_snapshot_observed(
         let charge = built.estimated_bytes();
         cache.centroids.remember(key, built, charge);
     }
-    Ok(Some((hits, Arc::new(candidates))))
+    let output = wrap_ready_search_output(hits, &candidates, workspace)?;
+    Ok(Some(DeferredCentroidSearch {
+        output,
+        view: Some(directory_arc),
+        schema: snapshot.schema,
+        cursor: snapshot.cursor,
+    }))
+}
+
+pub(super) fn wrap_ready_search_output(
+    hits: Vec<crate::SearchHit>,
+    records: &Records,
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<SearchOutput> {
+    if super::prepared_query::skip_matched_records() {
+        return Ok(SearchOutput::HitsOnly(hits));
+    }
+    let mut winners = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let doc = Arc::new(
+            records
+                .get(&hit.key)
+                .cloned()
+                .expect("scored ready candidate record"),
+        );
+        let res = workspace.try_reserve(compact_workspace::retained_document_charge(&doc)?)?;
+        winners.push(RerankedHit::ready(hit, doc, Some(res)));
+    }
+    Ok(SearchOutput::Deferred(winners))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_centroid_snapshot_observed(
+    blobs: SnapshotReadRef<'_>,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cache: &SnapshotCache,
+    budget: &SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    compact_rerank: Option<usize>,
+    request: crate::CentroidQuery<'_>,
+    plan: Option<&FilteredQueryPlan<'_>>,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<Option<(Vec<crate::SearchHit>, Arc<Records>)>> {
+    let Some(deferred) = search_centroid_snapshot_observed_deferred(
+        blobs,
+        id,
+        snapshot,
+        cache,
+        budget,
+        cpu,
+        workspace,
+        compact_rerank,
+        request,
+        plan,
+        timing,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    deferred
+        .into_materialized_or_hits(Some(blobs), workspace)
+        .await
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -7553,8 +8367,8 @@ mod colocated_rerank_tests {
             Arc::new(UnitObserver),
         );
         cache_promote.share_checkpoint_loads(true);
-        // 1st hit -> selective read (0 full_rerank_reads); 2nd hit -> promotes via colocated slice
-        // (0 remote_store_gets!).
+        // Colocated 0-GET awareness: small in-RAM colocated slices stay selective without
+        // promoting into `compact_rerank_pages` (0 full_rerank_reads, 0 remote_store_gets).
         for _ in 0..2 {
             search_compact_pages(
                 &DummyStore,
@@ -7573,7 +8387,39 @@ mod colocated_rerank_tests {
             .await
             .unwrap();
         }
-        assert_eq!(view2.selected_requests.lock().unwrap().len(), 2);
+        assert_eq!(view2.selected_requests.lock().unwrap().len(), 3);
+        assert_eq!(view2.full_rerank_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(view2.remote_store_gets.load(Ordering::SeqCst), 0);
+
+        // Once accrued colocated decode debt exceeds full-page cost, promotion uses the
+        // resident colocated slice via `ColocatedRerankStore` with zero remote store GETs.
+        cache_promote.record_compact_rerank_sparse_read(
+            CheckpointPageKey {
+                checkpoint: Arc::new(key.clone()),
+                object: cluster2.rerank_pages[0].clone(),
+            },
+            cluster2.rerank_pages[0].bytes,
+            1024,
+            0,
+            64 * 1024,
+        );
+        search_compact_pages(
+            &DummyStore,
+            &cache_promote,
+            cpu.clone(),
+            &workspace,
+            &key,
+            &view2,
+            Encoding::Int8,
+            &clusters2,
+            request,
+            Some(2),
+            Records::new(),
+            &changed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view2.selected_requests.lock().unwrap().len(), 3);
         assert_eq!(view2.full_rerank_reads.load(Ordering::SeqCst), 1);
         assert_eq!(view2.full_rerank_via_colocated.load(Ordering::SeqCst), 1);
         assert_eq!(view2.remote_store_gets.load(Ordering::SeqCst), 0);
@@ -12594,5 +13440,1061 @@ mod persistent_posting_filter_tests {
         );
         assert_eq!(sufficient_ws.reserved_bytes(), 0);
         assert_eq!(sufficient_observer.current_reserved(), 0);
+    }
+}
+
+#[cfg(test)]
+mod deferred_materialization_tests {
+    use super::*;
+    use crate::SearchHit;
+    use crate::snapshot::{
+        CandidateFrame, CanonicalPageIdentity, CompactPageRecords, ProtectedCandidateBatch,
+        ProtectedCheckpointFactory, SharedDecodedCentroidPageBudget, UnitObserver,
+        WinnerMetadataRequest, with_skip_matched_records,
+    };
+    use s3v_filter::Filter;
+    use s3v_format::{
+        ColumnarRerankPageMeta, ColumnarRowMetadata, PostingFilterClusterInput,
+        PostingFilterEncodeOptions, PostingFilterIndex, VectorStoragePrecision,
+        decode_posting_filter_index, encode_posting_filter_index,
+    };
+    use s3v_index::{Encoding, centroid_blocks::Cluster, compact_candidates};
+    use s3v_proto::{Document, FORMAT_VERSION, ManifestRef, Metric, ObjectRef, VersionedDocument};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DeferredDummyStore;
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for DeferredDummyStore {
+        async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+            Err(Error::Dependency("unexpected raw store GET".into()))
+        }
+    }
+
+    struct DeferredDummyFactory;
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for DeferredDummyFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<crate::snapshot::TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<crate::snapshot::ProtectedView> {
+            unreachable!()
+        }
+    }
+
+    struct DeferredBatch {
+        page: compact_candidates::OwnedPage,
+    }
+
+    impl ProtectedCandidateBatch for DeferredBatch {
+        fn frames(&self, member: usize) -> Result<Vec<(usize, CandidateFrame<'_>)>> {
+            Ok(vec![(member, CandidateFrame::from_decoded(&self.page))])
+        }
+
+        fn resident_bytes_estimate(&self) -> usize {
+            1024
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordedMixedStageA {
+        keys: Vec<String>,
+        per_row_metadata: Option<Vec<bool>>,
+        include_metadata: bool,
+    }
+
+    type RecordedStageBRows = (String, Vec<(String, u64, u32)>);
+
+    struct DeferredColumnarSpyView {
+        cluster: Cluster,
+        batch: Arc<dyn ProtectedCandidateBatch>,
+        docs: Vec<VersionedDocument>,
+        stage_a_requests: Mutex<Vec<RecordedMixedStageA>>,
+        stage_b_requests: Mutex<Vec<RecordedStageBRows>>,
+        full_reads: AtomicUsize,
+        fail_stage_a: AtomicBool,
+        stage_a_gate: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
+        verified_row_overrides: Mutex<BTreeMap<String, u32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for DeferredColumnarSpyView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: std::borrow::Cow::Borrowed(&self.cluster.rerank_pages[0]),
+                watermark: self.docs.len() as u64,
+                first: &self.docs[0].document.key,
+                last: &self.docs.last().unwrap().document.key,
+                bytes: self.cluster.rerank_pages[0].bytes,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            Some(std::slice::from_ref(&self.cluster))
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::Int8)
+        }
+        fn rerank_page_prefers_selective(&self, _: &ObjectRef) -> bool {
+            true
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            self.full_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.docs.clone())
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_selected_rerank_page_with_workspace(
+            &self,
+            store: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            request: SelectedRerankRequest<'_>,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            self.read_selected_rerank_page_mixed_with_workspace(
+                store, reference, request, workspace,
+            )
+            .await
+        }
+        async fn read_selected_rerank_page_mixed_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            request: SelectedRerankRequest<'_>,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            let gate = self.stage_a_gate.lock().unwrap().take();
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
+            if self.fail_stage_a.load(Ordering::SeqCst) {
+                return Err(Error::Dependency("injected selective read failure".into()));
+            }
+            self.stage_a_requests
+                .lock()
+                .unwrap()
+                .push(RecordedMixedStageA {
+                    keys: request.selected.iter().map(|s| s.key.to_owned()).collect(),
+                    per_row_metadata: request.per_row_metadata.map(<[bool]>::to_vec),
+                    include_metadata: request.include_metadata,
+                });
+            let dim = self.docs[0].document.vector.len();
+            let mut map = Records::new();
+            let mut verified_rows = BTreeMap::new();
+            let overrides = self.verified_row_overrides.lock().unwrap().clone();
+            for (idx, sel) in request.selected.iter().enumerate() {
+                let (pos, doc_ref) = self
+                    .docs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.document.key == sel.key && d.sequence == sel.sequence)
+                    .expect("selected candidate exists");
+                let mut doc = doc_ref.clone();
+                let need_meta = request
+                    .per_row_metadata
+                    .map_or(request.include_metadata, |flags| flags[idx]);
+                if !need_meta {
+                    doc.document.metadata.clear();
+                    doc.document.text = None;
+                }
+                if let Some(meta) = request.columnar_meta {
+                    let row_in_page = overrides
+                        .get(&doc.document.key)
+                        .copied()
+                        .unwrap_or_else(|| meta.first_cluster_row + pos as u32);
+                    verified_rows.insert(doc.document.key.clone(), row_in_page);
+                }
+                map.insert(doc.document.key.clone(), doc);
+            }
+            let res = workspace.retain_page_records(
+                s3v_format::checkpoint::PackedRecordsStats {
+                    record_count: map.len(),
+                    header_bytes: 64,
+                },
+                dim,
+                compact_workspace::CompactPageKind::LocalRerank,
+            )?;
+            Ok(CompactPageRecords::new(map, res).with_verified_rows(verified_rows))
+        }
+        async fn read_winner_metadata_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            request: WinnerMetadataRequest<'_>,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<Vec<ColumnarRowMetadata>> {
+            let rows: Vec<(String, u64, u32)> = request
+                .rows
+                .iter()
+                .map(|r| (r.key.to_owned(), r.expected_sequence, r.row_in_page))
+                .collect();
+            self.stage_b_requests
+                .lock()
+                .unwrap()
+                .push((request.reference.key.clone(), rows));
+            let mut out = Vec::with_capacity(request.rows.len());
+            for row in request.rows {
+                let doc = self
+                    .docs
+                    .iter()
+                    .find(|d| d.document.key == row.key && d.sequence == row.expected_sequence)
+                    .expect("winner doc exists");
+                out.push(ColumnarRowMetadata {
+                    text: doc.document.text.clone(),
+                    metadata: doc.document.metadata.clone(),
+                });
+            }
+            Ok(out)
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            Ok(Arc::clone(&self.batch))
+        }
+    }
+
+    fn make_mixed_fixture(
+        dim: usize,
+        encoded_rerank_bytes: u64,
+        meta_blob_len: u64,
+    ) -> (
+        CheckpointKey,
+        Cluster,
+        Vec<VersionedDocument>,
+        Arc<PostingFilterIndex>,
+        Arc<DeferredColumnarSpyView>,
+    ) {
+        // 4 docs on one page:
+        // - d0 (proven match, closest): x=0.1
+        // - d1 (unresolved match, 2nd closest): x=0.2
+        // - d2 (proven match, 3rd closest - loses top_k=2): x=0.4
+        // - d3 (unresolved non-match): x=0.05 (filtered out in Stage A!)
+        let make_doc = |k: &str, x: f32, tag: &str, tier: &str, seq: u64| {
+            let mut vector = vec![0.0_f32; dim];
+            vector[0] = x;
+            VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: k.to_owned(),
+                    vector,
+                    metadata: BTreeMap::from([
+                        ("tag".into(), serde_json::json!(tag)),
+                        ("tier".into(), serde_json::json!(tier)),
+                    ]),
+                    text: Some(format!("body-{k}")),
+                },
+            }
+        };
+        let docs = vec![
+            make_doc("d0", 0.1, "keep", "gold", 1),
+            make_doc("d1", 0.2, "keep", "silver", 2),
+            make_doc("d2", 0.4, "keep", "gold", 3),
+            make_doc("d3", 0.05, "drop", "silver", 4),
+        ];
+        let center = vec![0.0_f64; dim];
+        let payload = compact_candidates::encode(
+            Encoding::Int8,
+            &center,
+            dim,
+            docs.iter().map(|d| (0u32, d)),
+        )
+        .unwrap();
+        let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, dim).unwrap();
+        let row_count = docs.len() as u32;
+        let meta = ColumnarRerankPageMeta {
+            row_count,
+            first_cluster_row: 0,
+            precision: VectorStoragePrecision::F32,
+            sequences_offset: 64,
+            vectors_offset: 64 + u64::from(row_count) * 8,
+            metadata_offsets_offset: 64 + u64::from(row_count) * (8 + (dim as u64) * 4),
+            metadata_blob_offset: 64
+                + u64::from(row_count) * (8 + (dim as u64) * 4)
+                + (u64::from(row_count) + 1) * 4,
+            metadata_blob_len: meta_blob_len,
+            total_plaintext_bytes: 64
+                + u64::from(row_count) * (8 + (dim as u64) * 4)
+                + (u64::from(row_count) + 1) * 4
+                + meta_blob_len,
+        };
+        let cluster = Cluster {
+            center,
+            pages: vec![ObjectRef {
+                key: "cand-mixed".into(),
+                sha256: "1".repeat(64),
+                bytes: 512,
+            }],
+            encoding: Some(Encoding::Int8),
+            rerank_pages: vec![ObjectRef {
+                key: "rerank-mixed".into(),
+                sha256: "2".repeat(64),
+                bytes: encoded_rerank_bytes,
+            }],
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: vec![meta],
+            posting_row_offsets: vec![0],
+            rerank_range_descriptors: Vec::new(),
+        };
+        let id = IndexId {
+            tenant: "t-def".into(),
+            index: "i-def".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Euclidean,
+        };
+        let key = CheckpointKey::new(
+            id.clone(),
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "manifest-def".into(),
+                    sha256: "3".repeat(64),
+                    bytes: 128,
+                },
+            },
+        );
+        // Posting filter proves `tier == "gold"` on d0 and d2, leaves d1/d3 unresolved.
+        let pf_docs = vec![
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "d0".into(),
+                    vector: docs[0].document.vector.clone(),
+                    metadata: BTreeMap::from([("tier".into(), serde_json::json!("gold"))]),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: Document {
+                    key: "d1".into(),
+                    vector: docs[1].document.vector.clone(),
+                    metadata: BTreeMap::from([("tier".into(), serde_json::json!("other"))]),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 3,
+                document: Document {
+                    key: "d2".into(),
+                    vector: docs[2].document.vector.clone(),
+                    metadata: BTreeMap::from([("tier".into(), serde_json::json!("gold"))]),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 4,
+                document: Document {
+                    key: "d3".into(),
+                    vector: docs[3].document.vector.clone(),
+                    metadata: BTreeMap::from([("tier".into(), serde_json::json!("other"))]),
+                    text: None,
+                },
+            },
+        ];
+        let digest = [0x42u8; 32];
+        let encoded_pf = encode_posting_filter_index(
+            0,
+            10,
+            digest,
+            &[PostingFilterClusterInput {
+                rows: &pf_docs,
+                posting_row_offsets: &[0],
+            }],
+            PostingFilterEncodeOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let pf = Arc::new(decode_posting_filter_index(encoded_pf, 0, 10, digest).unwrap());
+        let view = Arc::new(DeferredColumnarSpyView {
+            cluster: cluster.clone(),
+            batch: Arc::new(DeferredBatch { page: owned }),
+            docs: docs.clone(),
+            stage_a_requests: Mutex::new(Vec::new()),
+            stage_b_requests: Mutex::new(Vec::new()),
+            full_reads: AtomicUsize::new(0),
+            fail_stage_a: AtomicBool::new(false),
+            stage_a_gate: Mutex::new(None),
+            verified_row_overrides: Mutex::new(BTreeMap::new()),
+        });
+        (key, cluster, docs, pf, view)
+    }
+
+    #[tokio::test]
+    async fn deferred_mixed_proven_and_unresolved_skips_stage_a_metadata_and_materializes_winners_only()
+     {
+        let (key, cluster, docs, pf, view) = make_mixed_fixture(4, 128 * 1024, 256);
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredDummyFactory),
+            Arc::new(UnitObserver),
+        );
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let pf_attach = vec![Some(ClusterPostingFilter {
+            index: TrackedArc::untracked(pf),
+            cluster_idx: 0,
+        })];
+        // Compound OR filter: `tier == "gold"` is proven for d0 & d2, while `tag == "keep"` is
+        // unresolved on d1 & d3 -> mixed proven + unresolved rows on the same page!
+        let filter = Filter::Or {
+            filters: vec![
+                Filter::Eq {
+                    field: "tier".into(),
+                    value: serde_json::json!("gold"),
+                },
+                Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("keep"),
+                },
+            ],
+        };
+        let qvec = [0.0_f32; 4];
+        let request = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 2,
+            probes: 1,
+            filter: Some(&filter),
+        };
+
+        // 1. Materialized compatibility mode runs Stage A (mixed per-row metadata) + Stage B
+        //    only for the proven top_k winner `d0` (`d1` already has full doc from Stage A,
+        //    `d2` lost top_k=2, `d3` was rejected by filter in Stage A).
+        let (hits, records, _, _) = search_compact_pages_timed_with_truncation(
+            &DeferredDummyStore,
+            &cache,
+            cpu.clone(),
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[&cluster],
+            &[],
+            &[],
+            &[],
+            &pf_attach,
+            request,
+            Some(4),
+            Arc::clone(&overlay),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["d0", "d1"]
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records["d0"], docs[0]);
+        assert_eq!(records["d1"], docs[1]);
+        assert_eq!(ws.reserved_bytes(), 0);
+
+        {
+            let stage_a = view.stage_a_requests.lock().unwrap();
+            assert_eq!(stage_a.len(), 1);
+            assert!(stage_a[0].include_metadata);
+            let flags = stage_a[0].per_row_metadata.as_ref().unwrap();
+            let flag_by_key: BTreeMap<&str, bool> = stage_a[0]
+                .keys
+                .iter()
+                .zip(flags.iter())
+                .map(|(k, &f)| (k.as_str(), f))
+                .collect();
+            assert!(
+                !flag_by_key["d0"],
+                "proven row d0 must skip Stage A metadata"
+            );
+            assert!(
+                !flag_by_key["d2"],
+                "proven row d2 must skip Stage A metadata"
+            );
+            assert!(
+                flag_by_key["d1"],
+                "unresolved row d1 must fetch Stage A metadata"
+            );
+            assert!(
+                flag_by_key["d3"],
+                "unresolved row d3 must fetch Stage A metadata"
+            );
+
+            let stage_b = view.stage_b_requests.lock().unwrap();
+            assert_eq!(stage_b.len(), 1);
+            assert_eq!(stage_b[0].0, "rerank-mixed");
+            assert_eq!(
+                stage_b[0].1,
+                vec![("d0".to_owned(), 1, 0)],
+                "Stage B must only read metadata for winning proven row d0"
+            );
+        }
+
+        // 2. skip_matched_records = true fast path: ZERO Stage B calls, empty Records, exact hits.
+        view.stage_a_requests.lock().unwrap().clear();
+        view.stage_b_requests.lock().unwrap().clear();
+        let (fast_hits, fast_records, _, _) = with_skip_matched_records(true, async {
+            search_compact_pages_timed_with_truncation(
+                &DeferredDummyStore,
+                &cache,
+                cpu.clone(),
+                &ws,
+                &key,
+                view.as_ref(),
+                Encoding::Int8,
+                &[&cluster],
+                &[],
+                &[],
+                &[],
+                &pf_attach,
+                request,
+                Some(4),
+                Arc::clone(&overlay),
+                None,
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(fast_hits, hits);
+        assert!(fast_records.is_empty());
+        assert!(view.stage_b_requests.lock().unwrap().is_empty());
+        assert_eq!(ws.reserved_bytes(), 0);
+
+        let deferred_fast = with_skip_matched_records(true, async {
+            search_compact_pages_deferred(
+                &DeferredDummyStore,
+                &cache,
+                cpu,
+                &ws,
+                &key,
+                view.as_ref(),
+                Encoding::Int8,
+                &[&cluster],
+                &[],
+                &[],
+                &[],
+                &pf_attach,
+                request,
+                Some(4),
+                overlay,
+                None,
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+        assert!(matches!(deferred_fast, SearchOutput::HitsOnly(ref h) if *h == hits));
+        assert!(view.stage_b_requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_overlay_deleted_and_updated_keys_keep_ready_precedence() {
+        let (key, cluster, _docs, pf, view) = make_mixed_fixture(4, 128 * 1024, 256);
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredDummyFactory),
+            Arc::new(UnitObserver),
+        );
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let pf_attach = vec![Some(ClusterPostingFilter {
+            index: TrackedArc::untracked(pf),
+            cluster_idx: 0,
+        })];
+
+        // Delete `d1` and `d3` and overwrite `d0` in WAL overlay with a fresher sequence & closer vector.
+        let updated_d0 = VersionedDocument {
+            sequence: 15,
+            document: Document {
+                key: "d0".into(),
+                vector: vec![0.02, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::from([("tier".into(), serde_json::json!("gold"))]),
+                text: Some("overlay-d0".into()),
+            },
+        };
+        let overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::from(["d0".to_owned(), "d1".to_owned(), "d3".to_owned()]),
+            records: Records::from([("d0".to_owned(), updated_d0.clone())]),
+        });
+        let qvec = [0.0_f32; 4];
+        let output = search_compact_pages_deferred(
+            &DeferredDummyStore,
+            &cache,
+            cpu,
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[&cluster],
+            &[],
+            &[],
+            &[],
+            &pf_attach,
+            crate::CentroidQuery {
+                vector: &qvec,
+                top_k: 2,
+                probes: 1,
+                filter: None,
+            },
+            Some(4),
+            overlay,
+            None,
+        )
+        .await
+        .unwrap();
+        let (hits, records) = output
+            .into_materialized_or_hits(
+                Some(view.as_ref()),
+                Some(&DeferredDummyStore),
+                &key.schema,
+                15,
+                &ws,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["d0", "d2"]
+        );
+        assert_eq!(records["d0"], updated_d0);
+        // Only checkpoint winner `d2` hit Stage B; `d0` came from HitSource::Ready overlay.
+        let stage_b = view.stage_b_requests.lock().unwrap();
+        assert_eq!(stage_b.len(), 1);
+        assert_eq!(stage_b[0].1, vec![("d2".to_owned(), 3, 2)]);
+        assert_eq!(ws.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn cost_based_rerank_promotion_promotes_high_byte_reads_and_ignores_failed_or_cancelled_reads()
+     {
+        let dim = 256;
+        let (key, cluster, _docs, _pf, view) = make_mixed_fixture(dim, 64 * 1024, 16 * 1024);
+        let mut cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredDummyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let qvec = vec![0.0_f32; dim];
+        let request = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 4,
+            probes: 1,
+            filter: None,
+        };
+
+        // 1. Failed selective read accrues zero debt and does not promote.
+        view.fail_stage_a.store(true, Ordering::SeqCst);
+        let err = search_compact_pages_timed_with_truncation(
+            &DeferredDummyStore,
+            &cache,
+            cpu.clone(),
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[&cluster],
+            &[],
+            &[],
+            &[],
+            &[],
+            request,
+            Some(4),
+            Arc::clone(&overlay),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Dependency(_)));
+        assert_eq!(cache.rerank_promotion_history.len(), 0);
+        assert_eq!(view.full_reads.load(Ordering::SeqCst), 0);
+
+        // 2. Cancelled selective read (dropped mid-flight) accrues zero debt and does not promote.
+        view.fail_stage_a.store(false, Ordering::SeqCst);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *view.stage_a_gate.lock().unwrap() = Some((started_tx, resume_rx));
+        let cluster_refs = [&cluster];
+        {
+            let fut = search_compact_pages_timed_with_truncation(
+                &DeferredDummyStore,
+                &cache,
+                cpu.clone(),
+                &ws,
+                &key,
+                view.as_ref(),
+                Encoding::Int8,
+                &cluster_refs,
+                &[],
+                &[],
+                &[],
+                &[],
+                request,
+                Some(4),
+                Arc::clone(&overlay),
+                None,
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("expected selective read to block on gate"),
+                res = started_rx => res.unwrap(),
+            }
+        }
+        assert_eq!(cache.rerank_promotion_history.len(), 0);
+        assert_eq!(view.full_reads.load(Ordering::SeqCst), 0);
+
+        // 3. Repeated completed selective reads accrue cost until promotion occurs.
+        //    For 64 KiB page (`required_benefit_us = 6280`), each completed 4-doc read
+        //    records `observed_gets = 2` (`>= 3000 us`), so 2 completed reads cross `6280 us`
+        //    and the 3rd query promotes to full `CachedRerankPage`.
+        for _ in 0..2 {
+            search_compact_pages_timed_with_truncation(
+                &DeferredDummyStore,
+                &cache,
+                cpu.clone(),
+                &ws,
+                &key,
+                view.as_ref(),
+                Encoding::Int8,
+                &[&cluster],
+                &[],
+                &[],
+                &[],
+                &[],
+                request,
+                Some(4),
+                Arc::clone(&overlay),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(view.full_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.rerank_promotion_history.len(), 1);
+
+        search_compact_pages_timed_with_truncation(
+            &DeferredDummyStore,
+            &cache,
+            cpu,
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[&cluster],
+            &[],
+            &[],
+            &[],
+            &[],
+            request,
+            Some(4),
+            overlay,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.full_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ready_reranked_hit_retains_workspace_budget_until_drop_and_rejects_capacity_overflow()
+    {
+        let doc = VersionedDocument {
+            sequence: 7,
+            document: Document {
+                key: "ready-doc".into(),
+                vector: vec![0.1, 0.2, 0.3, 0.4],
+                metadata: BTreeMap::from([("tier".into(), serde_json::json!("gold"))]),
+                text: Some("x".repeat(8 * 1024)),
+            },
+        };
+        let expected_charge = compact_workspace::retained_document_charge(&doc).unwrap();
+        let cand_charge = compact_workspace::candidate_charge(4).unwrap();
+        assert!(expected_charge > cand_charge);
+
+        let hits = vec![SearchHit {
+            key: "ready-doc".into(),
+            distance: 0.1,
+            sequence: 7,
+        }];
+        let records = Records::from([("ready-doc".to_owned(), doc.clone())]);
+
+        let ws = SharedCompactWorkspaceBudget::with_capacity(
+            cand_charge + expected_charge,
+            Arc::new(UnitObserver),
+        )
+        .unwrap();
+        let output = wrap_ready_search_output(hits.clone(), &records, &ws).unwrap();
+        assert_eq!(ws.reserved_bytes(), expected_charge);
+        drop(output);
+        assert_eq!(ws.reserved_bytes(), 0);
+
+        let tight_ws = SharedCompactWorkspaceBudget::with_capacity(
+            expected_charge - 1,
+            Arc::new(UnitObserver),
+        )
+        .unwrap();
+        let err = match wrap_ready_search_output(hits, &records, &tight_ws) {
+            Ok(_) => panic!("expected capacity overflow for undersized workspace"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)));
+        assert_eq!(tight_ws.reserved_bytes(), 0);
+
+        let (key, _cluster, _docs, _pf, view) = make_mixed_fixture(4, 128 * 1024, 256);
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredDummyFactory),
+            Arc::new(UnitObserver),
+        );
+        let cpu = Arc::new(Semaphore::new(1));
+        let overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::from(["ready-doc".to_owned()]),
+            records: Records::from([("ready-doc".to_owned(), doc)]),
+        });
+        let qvec = [0.0_f32; 4];
+        let request = crate::CentroidQuery {
+            vector: &qvec,
+            top_k: 1,
+            probes: 1,
+            filter: None,
+        };
+
+        let deferred = search_compact_pages_deferred(
+            &DeferredDummyStore,
+            &cache,
+            cpu.clone(),
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            request,
+            Some(4),
+            Arc::clone(&overlay),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ws.reserved_bytes(), expected_charge);
+        drop(deferred);
+        assert_eq!(ws.reserved_bytes(), 0);
+
+        let err = match search_compact_pages_deferred(
+            &DeferredDummyStore,
+            &cache,
+            cpu,
+            &tight_ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            request,
+            Some(4),
+            overlay,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected overlay deferred search to enforce retained doc budget"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)));
+        assert_eq!(tight_ws.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn deferred_columnar_rejects_mismatched_cluster_row_ordinal() {
+        let (key, cluster, _docs, pf, view) = make_mixed_fixture(4, 128 * 1024, 256);
+        // Candidate d0 carries cluster_row = Some(0), while Stage A reports physical row 2.
+        view.verified_row_overrides
+            .lock()
+            .unwrap()
+            .insert("d0".into(), 2);
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredDummyFactory),
+            Arc::new(UnitObserver),
+        );
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let overlay = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::new(),
+            records: Records::new(),
+        });
+        let pf_attach = vec![Some(ClusterPostingFilter {
+            index: TrackedArc::untracked(pf),
+            cluster_idx: 0,
+        })];
+        let filter = Filter::And {
+            filters: vec![
+                Filter::Eq {
+                    field: "tier".into(),
+                    value: serde_json::json!("gold"),
+                },
+                Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("keep"),
+                },
+            ],
+        };
+        let qvec = [0.0_f32; 4];
+        let err = match search_compact_pages_deferred(
+            &DeferredDummyStore,
+            &cache,
+            cpu,
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[&cluster],
+            &[],
+            &[],
+            &[],
+            &pf_attach,
+            crate::CentroidQuery {
+                vector: &qvec,
+                top_k: 2,
+                probes: 1,
+                filter: Some(&filter),
+            },
+            Some(4),
+            overlay,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected mismatched cluster_row ordinal to fail closed"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Corrupt(_)));
+        assert_eq!(ws.reserved_bytes(), 0);
     }
 }

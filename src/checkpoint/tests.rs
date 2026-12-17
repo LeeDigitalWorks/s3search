@@ -2046,6 +2046,7 @@ async fn format_16_l1_delta_append_preserves_l2_overlay_reads_and_compacts_at_th
             s3v_query::snapshot::SelectedRerankRequest {
                 selected: &selected_candidates,
                 include_metadata: true,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: l1_part.clusters[0].columnar_rerank_meta.first(),
                 range_descriptor: l1_part.clusters[0]
@@ -2589,6 +2590,7 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
             SelectedRerankRequest {
                 selected: &selected,
                 include_metadata: false,
+                per_row_metadata: None,
                 colocated_rerank: Some(&colocated_slice),
                 columnar_meta: cluster.columnar_rerank_meta.first(),
                 range_descriptor: None,
@@ -2608,6 +2610,7 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
             SelectedRerankRequest {
                 selected: &selected,
                 include_metadata: true,
+                per_row_metadata: None,
                 colocated_rerank: None,
                 columnar_meta: cluster.columnar_rerank_meta.first(),
                 range_descriptor: None,

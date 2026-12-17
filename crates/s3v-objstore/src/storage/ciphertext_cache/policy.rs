@@ -14,34 +14,11 @@ const RESIDENT_SLOT_METADATA_BYTES: usize = std::mem::size_of::<DigestKey>()
     + 48;
 
 pub(super) fn parse_digest_hex(raw: &str) -> Option<DigestKey> {
-    if raw.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out[idx] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    s3v_format::decode_lower_hex_sha256(raw)
 }
 
 pub(super) fn format_digest_hex(bytes: &DigestKey) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    s3v_format::encode_hex_32(bytes)
 }
 
 pub(super) enum CachedFile {

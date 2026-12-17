@@ -11,8 +11,10 @@ use crate::{
     text::{TextArchive, TextFile},
 };
 use s3v_query::snapshot::{self, TextArchiveData};
-#[cfg(test)]
-use s3v_query::snapshot::{ProtectedCheckpointView, ProtectedView};
+pub(crate) use s3v_query::snapshot::{
+    DeferredCentroidSearch, ProtectedCheckpointView, ProtectedView, RerankedHit, SearchOutput,
+    skip_matched_records,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -407,6 +409,11 @@ impl SnapshotCache {
         self.inner.stats_reporter()
     }
 
+    #[inline]
+    pub(crate) fn pool_usage(&self) -> (usize, usize) {
+        self.inner.pool_usage()
+    }
+
     pub(crate) fn resident_inventory(&self) -> Vec<snapshot::ResidentCacheEntry> {
         self.inner.resident_inventory()
     }
@@ -742,6 +749,61 @@ pub(crate) async fn search_centroid_snapshot_planned(
         request,
         plan,
         timing,
+    )
+    .await
+    .map_err(Error::from)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn search_centroid_snapshot_planned_deferred(
+    blobs: &dyn BlobStore,
+    id: &IndexId,
+    snapshot: Snapshot,
+    cache: &SnapshotCache,
+    budget: &SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
+    workspace: &SharedCompactWorkspaceBudget,
+    compact_rerank: Option<usize>,
+    request: crate::query::CentroidQuery<'_>,
+    plan: Option<&snapshot::FilteredQueryPlan<'_>>,
+    work: Option<&snapshot::QueryRouteWork>,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<Option<DeferredCentroidSearch>> {
+    snapshot::search_centroid_snapshot_observed_deferred(
+        &RootQueryStore::new(blobs).with_route_work(work),
+        id,
+        snapshot,
+        &cache.inner,
+        budget,
+        cpu,
+        workspace,
+        compact_rerank,
+        request,
+        plan,
+        timing,
+    )
+    .await
+    .map_err(Error::from)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn materialize_reranked_hits(
+    winners: &[RerankedHit],
+    view: Option<&dyn ProtectedCheckpointView>,
+    blobs: Option<&dyn BlobStore>,
+    schema: &crate::model::IndexSchema,
+    cursor: u64,
+    workspace: &SharedCompactWorkspaceBudget,
+) -> Result<Arc<Records>> {
+    let store = blobs.map(RootQueryStore::new);
+    snapshot::materialize_reranked_hits(
+        winners,
+        view,
+        store.as_ref().map(|s| s as snapshot::SnapshotReadRef<'_>),
+        schema,
+        cursor,
+        workspace,
     )
     .await
     .map_err(Error::from)

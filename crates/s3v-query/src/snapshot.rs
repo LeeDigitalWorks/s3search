@@ -22,6 +22,7 @@ mod ann_wal_trace;
 pub use ann_wal_blocks::DEFAULT_ANN_WAL_GROUP_SLOTS;
 pub use ann_wal_trace::{AnnWalGroupTrace, with_ann_wal_group_trace};
 mod cache;
+mod cache_policy;
 mod centroid_page_budget;
 pub mod checkpoint_cpu_trace;
 mod compact_search;
@@ -43,6 +44,7 @@ mod same_cut_replay;
 mod wal_batch_budget;
 mod wal_key_summary;
 mod wal_replay;
+mod winner_materialization;
 
 pub use ann_query_workspace_budget::{
     MAX_ANN_QUERY_WORKSPACE_BYTES, SharedAnnQueryWorkspaceBudget,
@@ -66,8 +68,9 @@ pub(in crate::snapshot) use compact_search::{
 };
 pub use compact_search::{
     GlobalApproxCutoff, GlobalRerankCoordinator, search_centroid_snapshot,
-    search_centroid_snapshot_observed, search_centroid_snapshot_planned, search_compact_pages,
-    with_global_rerank_shard,
+    search_centroid_snapshot_deferred, search_centroid_snapshot_observed,
+    search_centroid_snapshot_observed_deferred, search_centroid_snapshot_planned,
+    search_centroid_snapshot_planned_deferred, search_compact_pages, with_global_rerank_shard,
 };
 pub use compact_workspace::{
     CompactPageKind, CompactWorkspaceReservation, DEFAULT_COMPACT_WORKSPACE_BYTES,
@@ -82,7 +85,8 @@ pub(in crate::snapshot) use flights::{
     CoalescedLoads, LiveWalEntry, VerifiedWalFlight, WalFlightParticipant, WalLoads,
 };
 pub use hierarchical_search::{
-    DEFAULT_HIERARCHICAL_L0_PROBES, search_hierarchical_snapshot, with_compact_rerank_override,
+    DEFAULT_HIERARCHICAL_L0_PROBES, search_hierarchical_snapshot,
+    search_hierarchical_snapshot_deferred, with_compact_rerank_override,
     with_hierarchical_l0_probes,
 };
 pub use packed_search::{search_packed_snapshot, search_packed_snapshot_planned};
@@ -91,13 +95,14 @@ pub(crate) use ports::UnitObserver;
 pub use ports::*;
 pub(crate) use prepared_query::active_prepared_query;
 pub use prepared_query::{
-    PreparedVectorQuery, with_prepared_vector_query, with_skip_matched_records,
+    PreparedVectorQuery, skip_matched_records, with_prepared_vector_query,
+    with_skip_matched_records,
 };
+pub(crate) use read_cache::CheckpointPageKey;
 pub(in crate::snapshot) use read_cache::{
     CacheKeyCharge, CachedCandidateBatch, CachedRerankPage, CheckpointKeyInterner,
-    CheckpointPageKey, CheckpointPageKeyRef, CheckpointPointKey, CheckpointPointKeyRef,
-    FilteredPage, FilteredPageKey, LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey,
-    WeakTrackedArc,
+    CheckpointPageKeyRef, CheckpointPointKey, CheckpointPointKeyRef, FilteredPage, FilteredPageKey,
+    LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey, WeakTrackedArc,
 };
 pub use read_cache::{CacheScope, CheckpointKey, TrackedArc};
 #[cfg(test)]
@@ -121,6 +126,10 @@ pub use wal_replay::{
     materialize_vector_page, materialize_vector_snapshot, materialized_read_cpu_permit,
     with_materialized_read_cpu_wait,
 };
+pub use winner_materialization::{
+    AuthenticatedRerankPage, DeferredCentroidSearch, RerankedHit, SearchOutput, VerifiedRerankRow,
+    dedup_and_select_top_reranked_hits, materialize_reranked_hits,
+};
 
 pub struct SnapshotRecords {
     pub cursor: u64,
@@ -141,7 +150,9 @@ pub struct SnapshotCache {
     share_checkpoint_loads: bool,
     cache_packed_pages: bool,
     packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
-    packed_manifest_loads: CoalescedLoads<CheckpointKey, TrackedArc<Option<ProtectedView>>>,
+    packed_record_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
+    packed_manifest_loads:
+        CoalescedLoads<(CheckpointKey, cache::PackedViewKind), TrackedArc<Option<ProtectedView>>>,
     packed_pages: ReadCache<CheckpointPageKey, Records>,
     packed_page_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<Records>>,
     packed_point_records: ReadCache<CheckpointPointKey, Option<Arc<VersionedDocument>>>,
@@ -166,7 +177,7 @@ pub struct SnapshotCache {
     compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
     derived_filter_bytes: Arc<std::sync::atomic::AtomicUsize>,
     compact_rerank_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<CachedRerankPage>>,
-    compact_rerank_two_hit: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, u8>>,
+    rerank_promotion_history: cache::RerankPromotionHistory,
     compact_wave_scratch: parking_lot::Mutex<Vec<compact_search::CompactWaveScratch>>,
     compact_wave_scratch_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) columnar_rerank_indexes: ColumnarRerankIndexCache,

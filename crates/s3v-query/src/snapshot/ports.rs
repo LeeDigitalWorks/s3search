@@ -161,6 +161,7 @@ pub(crate) fn narrow_f64_to_f32_arc(values: &[f64]) -> Option<Arc<[f32]>> {
 #[doc(hidden)]
 pub struct CompactPageRecords {
     records: Records,
+    verified_rows: BTreeMap<String, u32>,
     _reservation: CompactWorkspaceReservation,
 }
 
@@ -169,16 +170,37 @@ impl CompactPageRecords {
     pub fn new(records: Records, reservation: CompactWorkspaceReservation) -> Self {
         Self {
             records,
+            verified_rows: BTreeMap::new(),
             _reservation: reservation,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_verified_rows(mut self, verified_rows: BTreeMap<String, u32>) -> Self {
+        self.verified_rows = verified_rows;
+        self
+    }
+
+    /// Move one selected record out along with its Stage-A-verified physical columnar `row_in_page` (if any).
+    #[doc(hidden)]
+    pub fn select_record_with_verified_row(
+        &mut self,
+        key: &str,
+        sequence: u64,
+    ) -> Option<(VersionedDocument, Option<u32>)> {
+        let record = self
+            .records
+            .remove(key)
+            .filter(|record| record.sequence == sequence)?;
+        let verified_row = self.verified_rows.remove(key);
+        Some((record, verified_row))
     }
 
     /// Move one selected record out, or reject a canonical sequence disagreement.
     #[doc(hidden)]
     pub fn select_record(&mut self, key: &str, sequence: u64) -> Option<VersionedDocument> {
-        self.records
-            .remove(key)
-            .filter(|record| record.sequence == sequence)
+        self.select_record_with_verified_row(key, sequence)
+            .map(|(record, _)| record)
     }
 
     pub fn record_count(&self) -> usize {
@@ -546,15 +568,43 @@ pub struct SelectedRerankCandidate<'a> {
     pub cluster_row: Option<u32>,
 }
 
+/// One winning columnar row whose text and metadata were deferred during Stage A.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinnerMetadataRow<'a> {
+    pub key: &'a str,
+    pub expected_sequence: u64,
+    pub row_in_page: u32,
+}
+
+/// Request for Stage B range-reading only winning rows' metadata/text from a columnar rerank page.
+#[derive(Clone, Copy, Debug)]
+pub struct WinnerMetadataRequest<'a> {
+    pub reference: &'a ObjectRef,
+    pub meta: &'a s3v_format::ColumnarRerankPageMeta,
+    pub range_descriptor: Option<&'a EnvelopeRangeDescriptor>,
+    pub base_offset: u64,
+    pub colocated_rerank: Option<&'a Bytes>,
+    pub rows: &'a [WinnerMetadataRow<'a>],
+}
+
 /// Parameters for selective rerank page reads.
 #[derive(Clone, Copy)]
 pub struct SelectedRerankRequest<'a> {
     pub selected: &'a [SelectedRerankCandidate<'a>],
     pub include_metadata: bool,
+    pub per_row_metadata: Option<&'a [bool]>,
     pub colocated_rerank: Option<&'a Bytes>,
     pub columnar_meta: Option<&'a s3v_format::ColumnarRerankPageMeta>,
     pub range_descriptor: Option<&'a EnvelopeRangeDescriptor>,
     pub index_cache: &'a super::ColumnarRerankIndexCache,
+}
+
+impl<'a> SelectedRerankRequest<'a> {
+    /// Attach per-row predicate metadata flags to this selective rerank request.
+    pub fn with_per_row_metadata(mut self, per_row_metadata: &'a [bool]) -> Self {
+        self.per_row_metadata = Some(per_row_metadata);
+        self
+    }
 }
 
 /// Bounded CPU admission policy for eager candidate-batch decoding.
@@ -748,6 +798,36 @@ pub trait ProtectedCheckpointView: Send + Sync {
     ) -> Result<CompactPageRecords> {
         self.read_rerank_page_with_workspace(store, reference, workspace)
             .await
+    }
+    /// Selective rerank read supporting per-row predicate metadata flags (`per_row_metadata`).
+    /// Views without a mixed-row reader fall back to `read_selected_rerank_page_with_workspace`
+    /// with `include_metadata` set if any selected row requires metadata.
+    async fn read_selected_rerank_page_mixed_with_workspace(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        mut request: SelectedRerankRequest<'_>,
+        workspace: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        if let Some(flags) = request.per_row_metadata {
+            if flags.len() != request.selected.len() {
+                return Err(corrupt("selected rerank metadata mask length mismatch"));
+            }
+            request.include_metadata |= flags.iter().copied().any(std::convert::identity);
+        }
+        self.read_selected_rerank_page_with_workspace(store, reference, request, workspace)
+            .await
+    }
+    /// Stage B range read fetching metadata and text only for winning columnar rows.
+    async fn read_winner_metadata_with_workspace(
+        &self,
+        _store: SnapshotReadRef<'_>,
+        _request: WinnerMetadataRequest<'_>,
+        _workspace: &SharedCompactWorkspaceBudget,
+    ) -> Result<Vec<s3v_format::ColumnarRowMetadata>> {
+        Err(QueryError::Invalid(
+            "winner metadata range read unsupported by checkpoint view".into(),
+        ))
     }
     /// Returns true if cold reads of `reference` should use selective range reads
     /// before promoting the full page into RAM cache on a repeat hit.

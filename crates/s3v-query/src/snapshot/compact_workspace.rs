@@ -92,6 +92,23 @@ pub(super) fn candidate_charge(limit: usize) -> Result<usize> {
         .ok_or_else(|| Error::Invalid("compact ANN workspace charge overflow".into()))
 }
 
+pub(super) fn retained_document_charge(doc: &VersionedDocument) -> Result<usize> {
+    let vector = if doc.document.vector.is_empty() {
+        0
+    } else {
+        vector_charge(1, doc.document.vector.len())?
+    };
+    let metadata = s3v_format::json_encoded_len(&doc.document.metadata)
+        .map_err(|_| Error::Invalid("compact ANN workspace metadata length overflow".into()))?;
+    checked_sum([
+        size_of::<VersionedDocument>(),
+        doc.document.key.len(),
+        vector,
+        doc.document.text.as_deref().map_or(0, str::len),
+        metadata,
+    ])
+}
+
 pub(super) fn selected_record_charge_with_payload(
     count: usize,
     dimension: usize,

@@ -24,7 +24,7 @@ const QUERY_PHASE_LOG_SAMPLE_EVERY: u64 = 256;
 static QUERY_PHASE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 const QUERY_DEADLINE: Duration = Duration::from_secs(30);
 
-pub(super) fn vector_read_deadline() -> tokio::time::Instant {
+pub(crate) fn vector_read_deadline() -> tokio::time::Instant {
     let local = tokio::time::Instant::now() + QUERY_DEADLINE;
     VECTOR_QUERY_REQUEST_DEADLINE
         .try_with(|request| local.min(*request))
@@ -66,6 +66,42 @@ pub(crate) enum VectorReadStage {
     Materialize,
     Search,
     ValidateSnapshot,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum EngineVectorOutcome {
+    HitsOnly(SearchResult),
+    Deferred {
+        #[cfg(test)]
+        cursor: u64,
+        hits: Vec<query::snapshot::RerankedHit>,
+        view: Option<query::snapshot::ProtectedView>,
+        snapshot: Snapshot,
+        shard_id: IndexId,
+        #[cfg(test)]
+        schema: crate::model::IndexSchema,
+    },
+    Materialized {
+        result: SearchResult,
+        records: Arc<BTreeMap<String, crate::model::VersionedDocument>>,
+    },
+}
+
+impl EngineVectorOutcome {
+    fn into_materialized_pair(
+        self,
+    ) -> (
+        SearchResult,
+        Arc<BTreeMap<String, crate::model::VersionedDocument>>,
+    ) {
+        match self {
+            Self::HitsOnly(result) => (result, Arc::new(BTreeMap::new())),
+            Self::Materialized { result, records } => (result, records),
+            Self::Deferred { .. } => {
+                unreachable!("non-deferred search never returns Deferred outcome")
+            }
+        }
+    }
 }
 
 impl VectorReadStage {
@@ -376,14 +412,87 @@ impl Engine {
         SearchResult,
         Arc<BTreeMap<String, crate::model::VersionedDocument>>,
     )> {
-        let observation = self.metrics.start(crate::metrics::Operation::Search);
         let deadline = vector_read_deadline();
+        self.query_vector_documents_on_snapshot_with_mode(
+            id, snapshot, vector, top_k, filter, deadline, stage, false,
+        )
+        .await
+        .map(EngineVectorOutcome::into_materialized_pair)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn query_vector_documents_deferred_on_snapshot(
+        &self,
+        id: &IndexId,
+        snapshot: Snapshot,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        deadline: Option<tokio::time::Instant>,
+        stage: &mut VectorReadStage,
+    ) -> Result<EngineVectorOutcome> {
+        let deadline = deadline.unwrap_or_else(vector_read_deadline);
+        self.query_vector_documents_on_snapshot_with_mode(
+            id, snapshot, vector, top_k, filter, deadline, stage, true,
+        )
+        .await
+    }
+
+    pub(crate) async fn materialize_deferred_shard_winners(
+        &self,
+        shard_id: &IndexId,
+        snapshot: &Snapshot,
+        view: Option<&dyn query::snapshot::ProtectedCheckpointView>,
+        winners: &[query::snapshot::RerankedHit],
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<BTreeMap<String, crate::model::VersionedDocument>>> {
+        check_query_deadline(deadline)?;
+        let _ = shard_id;
+        if winners.is_empty() {
+            return Ok(Arc::new(BTreeMap::new()));
+        }
+        let query_store = self.deadline_query_store(deadline);
+        let records = tokio::time::timeout_at(
+            deadline,
+            query::snapshot::materialize_reranked_hits(
+                winners,
+                view,
+                Some(&query_store),
+                &snapshot.schema,
+                snapshot.cursor,
+                &self.compact_workspace_budget,
+            ),
+        )
+        .await
+        .map_err(|_| query_deadline_error())??;
+        check_query_deadline(deadline)?;
+        Ok(records)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_vector_documents_on_snapshot_with_mode(
+        &self,
+        id: &IndexId,
+        snapshot: Snapshot,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        deadline: tokio::time::Instant,
+        stage: &mut VectorReadStage,
+        deferred: bool,
+    ) -> Result<EngineVectorOutcome> {
+        let observation = self.metrics.start(crate::metrics::Operation::Search);
+        *stage = VectorReadStage::Search;
+        if let Err(err) = check_query_deadline(deadline) {
+            let result: Result<EngineVectorOutcome> = Err(err);
+            observation.finish(&result);
+            return result;
+        }
         let query_store = self.deadline_query_store(deadline);
         let api_probes = Some(self.centroid_probes.min(self.scaled_centroid_probe_cap));
         let mut timing = query::snapshot::MaterializationTiming::default();
         let mut scoring = Duration::ZERO;
         let mut search_finished = None;
-        *stage = VectorReadStage::Search;
         let result = tokio::time::timeout_at(
             deadline,
             s3v_query::snapshot::with_materialized_read_cpu_wait(
@@ -395,7 +504,7 @@ impl Engine {
                         search_finished: &mut search_finished,
                         observe_metrics: true,
                     };
-                    self.search_documents_on_snapshot(
+                    self.search_documents_on_snapshot_with_mode(
                         SnapshotVectorSearch {
                             id,
                             snapshot,
@@ -408,6 +517,7 @@ impl Engine {
                         },
                         &query_store,
                         &mut ctx,
+                        deferred,
                     )
                     .await
                     .map(|result| {
@@ -420,10 +530,13 @@ impl Engine {
         if !matches!(&result, Ok(Ok(_))) && search_finished.is_some() {
             *stage = VectorReadStage::ValidateSnapshot;
         }
-        let result = result.map_err(|_| query_deadline_error())?;
-        if result.is_ok() {
-            check_query_deadline(deadline)?;
-        }
+        let result = result
+            .map_err(|_| query_deadline_error())
+            .and_then(|inner| inner)
+            .and_then(|outcome| {
+                check_query_deadline(deadline)?;
+                Ok(outcome)
+            });
         observation.finish(&result);
         result
     }
@@ -452,7 +565,56 @@ impl Engine {
         SearchResult,
         Arc<BTreeMap<String, crate::model::VersionedDocument>>,
     )> {
-        let deadline = vector_read_deadline();
+        self.search_documents_inner_with_mode(
+            principal,
+            id,
+            vector,
+            top_k,
+            filter,
+            api,
+            vector_read_deadline(),
+            false,
+        )
+        .await
+        .map(EngineVectorOutcome::into_materialized_pair)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn search_documents_deferred_inner(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        api: (usize, &mut VectorReadStage),
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<EngineVectorOutcome> {
+        self.search_documents_inner_with_mode(
+            principal,
+            id,
+            vector,
+            top_k,
+            filter,
+            Some(api),
+            deadline.unwrap_or_else(vector_read_deadline),
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_documents_inner_with_mode(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        vector: &[f32],
+        top_k: usize,
+        filter: Option<&Filter>,
+        api: Option<(usize, &mut VectorReadStage)>,
+        deadline: tokio::time::Instant,
+        deferred: bool,
+    ) -> Result<EngineVectorOutcome> {
         let query_store = self.deadline_query_store(deadline);
         let (api_probes, api_stage) = api.unzip();
         async {
@@ -503,7 +665,7 @@ impl Engine {
                             search_finished: &mut search_finished,
                             observe_metrics: true,
                         };
-                        self.search_documents_on_snapshot(
+                        self.search_documents_on_snapshot_with_mode(
                             SnapshotVectorSearch {
                                 id,
                                 snapshot,
@@ -516,6 +678,7 @@ impl Engine {
                             },
                             &query_store,
                             &mut ctx,
+                            deferred,
                         )
                         .await
                         .map(|result| {
@@ -591,6 +754,7 @@ impl Engine {
         .await
     }
 
+    #[cfg(feature = "lexical-search")]
     pub(super) async fn search_documents_on_snapshot(
         &self,
         request: SnapshotVectorSearch<'_>,
@@ -602,6 +766,18 @@ impl Engine {
             Arc<BTreeMap<String, crate::model::VersionedDocument>>,
         )>,
     > {
+        self.search_documents_on_snapshot_with_mode(request, blobs, ctx, false)
+            .await
+            .map(|opt| opt.map(EngineVectorOutcome::into_materialized_pair))
+    }
+
+    async fn search_documents_on_snapshot_with_mode(
+        &self,
+        request: SnapshotVectorSearch<'_>,
+        blobs: &DeadlineQueryStore<'_>,
+        ctx: &mut SnapshotSearchContext<'_>,
+        deferred: bool,
+    ) -> Result<Option<EngineVectorOutcome>> {
         let SnapshotVectorSearch {
             id,
             snapshot,
@@ -689,11 +865,11 @@ impl Engine {
                     });
                 }
                 let work = observation.as_ref().map(|observation| observation.work());
-                let result = match route {
-                    Ann => {
-                        s3v_query::snapshot::with_hierarchical_l0_probes(
+                let outcome = match route {
+                    Ann if deferred => {
+                        let deferred_search = s3v_query::snapshot::with_hierarchical_l0_probes(
                             self.hierarchical_l0_probes,
-                            query::snapshot::search_centroid_snapshot_planned(
+                            query::snapshot::search_centroid_snapshot_planned_deferred(
                                 blobs,
                                 id,
                                 snapshot.clone(),
@@ -708,34 +884,87 @@ impl Engine {
                                 time_search.then_some(&mut *ctx.timing),
                             ),
                         )
-                        .await?
+                        .await?;
+                        deferred_search.map(|found| match found.output {
+                            query::snapshot::SearchOutput::HitsOnly(hits) => {
+                                EngineVectorOutcome::HitsOnly(SearchResult { cursor, hits })
+                            }
+                            query::snapshot::SearchOutput::Deferred(hits) => {
+                                EngineVectorOutcome::Deferred {
+                                    #[cfg(test)]
+                                    cursor: found.cursor,
+                                    hits,
+                                    view: found.view,
+                                    snapshot: snapshot.clone(),
+                                    shard_id: id.clone(),
+                                    #[cfg(test)]
+                                    schema: found.schema,
+                                }
+                            }
+                            query::snapshot::SearchOutput::Materialized { hits, records } => {
+                                EngineVectorOutcome::Materialized {
+                                    result: SearchResult { cursor, hits },
+                                    records,
+                                }
+                            }
+                        })
                     }
-                    Packed => {
-                        query::snapshot::search_packed_snapshot_planned(
+                    Ann => s3v_query::snapshot::with_hierarchical_l0_probes(
+                        self.hierarchical_l0_probes,
+                        query::snapshot::search_centroid_snapshot_planned(
                             blobs,
                             id,
                             snapshot.clone(),
-                            self.checkpoint_cache.as_ref(),
+                            ann_cache.expect("ANN route requires cache and probes"),
                             wal_budget,
                             self.cpu.clone(),
-                            query::VectorQuery {
-                                vector,
-                                top_k,
-                                filter,
-                            },
-                            time_search.then_some(&mut *ctx.timing),
+                            &self.compact_workspace_budget,
+                            self.compact_rerank,
+                            ann_request,
                             plan.as_ref(),
                             work,
-                        )
-                        .await?
-                    }
+                            time_search.then_some(&mut *ctx.timing),
+                        ),
+                    )
+                    .await?
+                    .map(|(hits, records)| EngineVectorOutcome::Materialized {
+                        result: SearchResult { cursor, hits },
+                        records,
+                    }),
+                    Packed => query::snapshot::search_packed_snapshot_planned(
+                        blobs,
+                        id,
+                        snapshot.clone(),
+                        self.checkpoint_cache.as_ref(),
+                        wal_budget,
+                        self.cpu.clone(),
+                        query::VectorQuery {
+                            vector,
+                            top_k,
+                            filter,
+                        },
+                        time_search.then_some(&mut *ctx.timing),
+                        plan.as_ref(),
+                        work,
+                    )
+                    .await?
+                    .map(|(hits, records)| {
+                        if query::snapshot::skip_matched_records() {
+                            EngineVectorOutcome::HitsOnly(SearchResult { cursor, hits })
+                        } else {
+                            EngineVectorOutcome::Materialized {
+                                result: SearchResult { cursor, hits },
+                                records,
+                            }
+                        }
+                    }),
                 };
-                if let Some((hits, records)) = result {
+                if let Some(outcome) = outcome {
                     if time_search {
                         *ctx.scoring = ctx.timing.scoring;
                     }
                     *ctx.search_finished = Some(Instant::now());
-                    return Ok(Some((SearchResult { cursor, hits }, records)));
+                    return Ok(Some(outcome));
                 }
             }
             if !allow_exact_fallback {
@@ -770,6 +999,7 @@ impl Engine {
             let vector = vector.to_vec();
             let filter = filter.cloned();
             check_query_deadline(deadline)?;
+            let skip_matched = query::snapshot::skip_matched_records();
             let scoring_started = time_search.then(Instant::now);
             let cpu = s3v_query::snapshot::materialized_read_cpu_permit(
                 self.cpu.clone(),
@@ -781,11 +1011,14 @@ impl Engine {
             let (hits, matched_records) = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
                 let hits = query::exact_search(&schema, &records, &vector, top_k, filter.as_ref())?;
-                let matched_records = hits
-                    .iter()
-                    .filter_map(|hit| records.get_key_value(&hit.key))
-                    .map(|(key, record)| (key.clone(), record.clone()))
-                    .collect::<BTreeMap<_, _>>();
+                let matched_records = if skip_matched {
+                    BTreeMap::new()
+                } else {
+                    hits.iter()
+                        .filter_map(|hit| records.get_key_value(&hit.key))
+                        .map(|(key, record)| (key.clone(), record.clone()))
+                        .collect::<BTreeMap<_, _>>()
+                };
                 Ok::<_, Error>((hits, matched_records))
             })
             .await
@@ -794,10 +1027,17 @@ impl Engine {
                 *ctx.scoring = scoring_started.elapsed();
             }
             *ctx.search_finished = Some(Instant::now());
-            Ok(Some((
-                SearchResult { cursor, hits },
-                Arc::new(matched_records),
-            )))
+            if skip_matched {
+                Ok(Some(EngineVectorOutcome::HitsOnly(SearchResult {
+                    cursor,
+                    hits,
+                })))
+            } else {
+                Ok(Some(EngineVectorOutcome::Materialized {
+                    result: SearchResult { cursor, hits },
+                    records: Arc::new(matched_records),
+                }))
+            }
         }
         .await;
         if let Some(observation) = observation {
@@ -1190,5 +1430,541 @@ mod strong_read_coalescing_tests {
         assert!(!text.contains("secret-tenant-e2e"));
         assert!(!text.contains("secret-idx-e2e"));
         assert!(!text.contains("secret-val-e2e"));
+    }
+}
+
+#[cfg(test)]
+mod deferred_materialization_tests {
+    use super::*;
+    use crate::{
+        metadata::memory::MemoryMetadata,
+        model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation, ObjectRef},
+        storage::{BlobStore, ObjectStoreBlob, PlaintextRangeTarget, PreparedBlob, UploadedObject},
+    };
+    use bytes::Bytes;
+    use object_store::memory::InMemory;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRangeBlobStore {
+        inner: Arc<dyn BlobStore>,
+        gets: AtomicUsize,
+        ranges: AtomicUsize,
+        range_slices: AtomicUsize,
+    }
+
+    impl CountingRangeBlobStore {
+        fn new(inner: Arc<dyn BlobStore>) -> Self {
+            Self {
+                inner,
+                gets: AtomicUsize::new(0),
+                ranges: AtomicUsize::new(0),
+                range_slices: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.gets.store(0, Ordering::SeqCst);
+            self.ranges.store(0, Ordering::SeqCst);
+            self.range_slices.store(0, Ordering::SeqCst);
+        }
+
+        fn totals(&self) -> (usize, usize, usize) {
+            (
+                self.gets.load(Ordering::SeqCst),
+                self.ranges.load(Ordering::SeqCst),
+                self.range_slices.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for CountingRangeBlobStore {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_with_range_descriptor(
+            &self,
+            key: &str,
+            bytes: Bytes,
+        ) -> Result<UploadedObject> {
+            self.inner.put_with_range_descriptor(key, bytes).await
+        }
+
+        async fn put_prepared_with_range_descriptor(
+            &self,
+            prepared: PreparedBlob,
+        ) -> Result<UploadedObject> {
+            self.inner
+                .put_prepared_with_range_descriptor(prepared)
+                .await
+        }
+
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(reference).await
+        }
+
+        async fn get_plaintext_ranges(
+            &self,
+            reference: &ObjectRef,
+            ranges: &[std::ops::Range<u64>],
+        ) -> Result<Vec<Bytes>> {
+            self.ranges.fetch_add(1, Ordering::SeqCst);
+            self.range_slices.fetch_add(ranges.len(), Ordering::SeqCst);
+            self.inner.get_plaintext_ranges(reference, ranges).await
+        }
+
+        async fn get_plaintext_ranges_with_descriptor(
+            &self,
+            target: PlaintextRangeTarget<'_>,
+            ranges: &[std::ops::Range<u64>],
+        ) -> Result<Vec<Bytes>> {
+            self.ranges.fetch_add(1, Ordering::SeqCst);
+            self.range_slices.fetch_add(ranges.len(), Ordering::SeqCst);
+            self.inner
+                .get_plaintext_ranges_with_descriptor(target, ranges)
+                .await
+        }
+
+        fn max_concurrent_range_batches(&self) -> usize {
+            self.inner.max_concurrent_range_batches()
+        }
+
+        async fn read_global_tree_head(
+            &self,
+            key: &str,
+        ) -> Result<Option<(Bytes, Option<String>)>> {
+            self.inner.read_global_tree_head(key).await
+        }
+
+        async fn cas_put_global_tree_head(
+            &self,
+            key: &str,
+            bytes: Bytes,
+            expected_etag: Option<&str>,
+        ) -> Result<ObjectRef> {
+            self.inner
+                .cas_put_global_tree_head(key, bytes, expected_etag)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_stage_a_and_b_materialize_subset_on_exact_cut_and_honor_deadline() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let raw_blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let blobs = Arc::new(CountingRangeBlobStore::new(raw_blobs));
+        let id = IndexId {
+            tenant: "tenant-def".into(),
+            index: "idx-def".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 64,
+            metric: Metric::Euclidean,
+        };
+        let hier_options = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 256 * 1024,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 16,
+            seed: 7,
+            ..Default::default()
+        };
+        let writer_engine = Engine::new(metadata.clone(), blobs.clone())
+            .with_hierarchical_ivf(hier_options)
+            .unwrap()
+            .with_rabitq_compact_candidates(Some(20), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F32));
+        writer_engine
+            .create_index(&principal, &id, &schema)
+            .await
+            .unwrap();
+        let writer = writer_engine
+            .claim_writer(&principal, &id, "w-def")
+            .await
+            .unwrap();
+        let total_docs = s3v_index::MIN_RECORDS.max(256);
+        for start in (0..total_docs).step_by(32) {
+            let mutations = (start..(start + 32).min(total_docs))
+                .map(|row| {
+                    let mut vector = vec![0.0_f32; schema.dimension];
+                    vector[0] = row as f32;
+                    vector[1] = (row % 7) as f32;
+                    Mutation::Upsert {
+                        document: Document {
+                            key: format!("def-{row:04}"),
+                            vector,
+                            text: Some(format!("doc-text-{row}")),
+                            metadata: BTreeMap::from([("row".into(), serde_json::json!(row))]),
+                        },
+                    }
+                })
+                .collect();
+            writer_engine
+                .apply(
+                    &principal,
+                    &id,
+                    &writer,
+                    &format!("seed-{start}"),
+                    mutations,
+                )
+                .await
+                .unwrap();
+        }
+        writer_engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+
+        let reader = Engine::new(metadata.clone(), blobs.clone())
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+            .with_centroid_probes(4)
+            .with_rabitq_compact_candidates(Some(20), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F32));
+
+        let query_vec = vec![0.0_f32; schema.dimension];
+        let snap = reader
+            .select_query_snapshot_admitted(&principal, &id, super::super::ReadConsistency::Strong)
+            .await
+            .unwrap()
+            .0;
+
+        // Warm partition metadata cache, then measure Stage A + Stage B cleanly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let _ = reader
+            .query_vector_documents_deferred_on_snapshot(
+                &id,
+                snap.clone(),
+                &query_vec,
+                10,
+                None,
+                Some(deadline),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+
+        blobs.reset();
+        let outcome = reader
+            .query_vector_documents_deferred_on_snapshot(
+                &id,
+                snap.clone(),
+                &query_vec,
+                10,
+                None,
+                Some(deadline),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+        let (stage_a_cursor, hits, view, pinned_snap, shard_id, _schema) = match outcome {
+            EngineVectorOutcome::Deferred {
+                cursor,
+                hits,
+                view,
+                snapshot,
+                shard_id,
+                schema,
+            } => (cursor, hits, view, snapshot, shard_id, schema),
+            other => panic!(
+                "expected Deferred outcome, got {}",
+                match other {
+                    EngineVectorOutcome::HitsOnly(_) => "HitsOnly",
+                    EngineVectorOutcome::Materialized { .. } => "Materialized",
+                    EngineVectorOutcome::Deferred { .. } => unreachable!(),
+                }
+            ),
+        };
+        assert_eq!(stage_a_cursor, snap.cursor);
+        assert_eq!(hits.len(), 10);
+        let stage_a_io = blobs.totals();
+
+        // Advance the live index after Stage A (delete winner 0, overwrite winner 1 at distance 0).
+        let deleted_key = hits[0].key().to_owned();
+        let overwritten_key = hits[1].key().to_owned();
+        let expected_deleted_text = format!(
+            "doc-text-{}",
+            deleted_key
+                .trim_start_matches("def-")
+                .parse::<usize>()
+                .unwrap()
+        );
+        let expected_overwritten_text = format!(
+            "doc-text-{}",
+            overwritten_key
+                .trim_start_matches("def-")
+                .parse::<usize>()
+                .unwrap()
+        );
+        let overwritten_vec = vec![0.0_f32; schema.dimension];
+        writer_engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "post-stage-a-mutation",
+                vec![
+                    Mutation::Delete {
+                        key: deleted_key.clone(),
+                    },
+                    Mutation::Upsert {
+                        document: Document {
+                            key: overwritten_key.clone(),
+                            vector: overwritten_vec,
+                            text: Some("mutated-after-cut".into()),
+                            metadata: BTreeMap::from([("row".into(), serde_json::json!(-1))]),
+                        },
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Stage B with an expired deadline fails immediately with 0 I/O.
+        blobs.reset();
+        let expired = tokio::time::Instant::now() - Duration::from_secs(1);
+        let err = reader
+            .materialize_deferred_shard_winners(
+                &shard_id,
+                &pinned_snap,
+                view.as_deref(),
+                &hits[..2],
+                expired,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Dependency(msg) if msg == "query deadline exceeded"),
+            "expected query deadline error, got {err:?}"
+        );
+        assert_eq!(blobs.totals(), (0, 0, 0));
+
+        // Stage B materializes ONLY the 2 passed winners on Stage A's exact snapshot cut.
+        blobs.reset();
+        let materialized = reader
+            .materialize_deferred_shard_winners(
+                &shard_id,
+                &pinned_snap,
+                view.as_deref(),
+                &hits[..2],
+                deadline,
+            )
+            .await
+            .unwrap();
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(
+            materialized[&deleted_key].document.text.as_deref(),
+            Some(expected_deleted_text.as_str())
+        );
+        assert_eq!(
+            materialized[&overwritten_key].document.text.as_deref(),
+            Some(expected_overwritten_text.as_str())
+        );
+        let (stage_b_gets, stage_b_ranges, stage_b_slices) = blobs.totals();
+        assert!(
+            stage_b_gets == 0 && stage_b_ranges <= 1 && stage_b_slices <= 4,
+            "expected Stage B to read only 2 winners' metadata ranges (stage_a={stage_a_io:?}, stage_b=({stage_b_gets}, {stage_b_ranges}, {stage_b_slices}))"
+        );
+
+        // `query_vector_documents_deferred` selects Strong snapshot and uses the caller deadline.
+        let deferred_strong = reader
+            .query_vector_documents_deferred(
+                &principal,
+                &id,
+                &query_vec,
+                3,
+                None,
+                Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+                &mut VectorReadStage::default(),
+            )
+            .await
+            .unwrap();
+        match deferred_strong {
+            EngineVectorOutcome::Deferred {
+                hits,
+                view,
+                snapshot,
+                shard_id,
+                ..
+            } => {
+                assert_eq!(hits.len(), 3);
+                assert!(!hits.iter().any(|h| h.key() == deleted_key));
+                let docs = reader
+                    .materialize_deferred_shard_winners(
+                        &shard_id,
+                        &snapshot,
+                        view.as_deref(),
+                        &hits,
+                        deadline,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(docs.len(), 3);
+                assert_eq!(
+                    docs[&overwritten_key].document.text.as_deref(),
+                    Some("mutated-after-cut")
+                );
+            }
+            other => panic!(
+                "expected Deferred outcome from Strong query, got {}",
+                match other {
+                    EngineVectorOutcome::HitsOnly(_) => "HitsOnly",
+                    EngineVectorOutcome::Materialized { .. } => "Materialized",
+                    EngineVectorOutcome::Deferred { .. } => unreachable!(),
+                }
+            ),
+        }
+
+        // `with_skip_matched_records(true, ...)` returns `HitsOnly` on ANN too.
+        let ann_hits_only = s3v_query::snapshot::with_skip_matched_records(true, async {
+            reader
+                .query_vector_documents_deferred_on_snapshot(
+                    &id,
+                    pinned_snap.clone(),
+                    &query_vec,
+                    10,
+                    None,
+                    Some(deadline),
+                    &mut VectorReadStage::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        match ann_hits_only {
+            EngineVectorOutcome::HitsOnly(result) => {
+                let expected_keys: Vec<_> = hits.iter().map(|h| h.key().to_owned()).collect();
+                let actual_keys: Vec<_> = result.hits.iter().map(|h| h.key.clone()).collect();
+                assert_eq!(actual_keys, expected_keys);
+            }
+            other => panic!(
+                "expected HitsOnly under skip_matched_records=true on ANN, got {}",
+                match other {
+                    EngineVectorOutcome::Deferred { .. } => "Deferred",
+                    EngineVectorOutcome::Materialized { .. } => "Materialized",
+                    EngineVectorOutcome::HitsOnly(_) => unreachable!(),
+                }
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_matched_records_returns_hits_only_on_materialized_exact_fallback() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let id = IndexId {
+            tenant: "tenant-exact-skip".into(),
+            index: "idx-exact-skip".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Euclidean,
+        };
+        let engine = Engine::new(metadata, blobs);
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine.claim_writer(&principal, &id, "w").await.unwrap();
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "seed",
+                vec![
+                    Mutation::Upsert {
+                        document: Document {
+                            key: "k1".into(),
+                            vector: vec![0.0, 0.0, 0.0, 0.0],
+                            text: Some("t1".into()),
+                            metadata: BTreeMap::from([("k".into(), serde_json::json!(1))]),
+                        },
+                    },
+                    Mutation::Upsert {
+                        document: Document {
+                            key: "k2".into(),
+                            vector: vec![1.0, 0.0, 0.0, 0.0],
+                            text: Some("t2".into()),
+                            metadata: BTreeMap::from([("k".into(), serde_json::json!(2))]),
+                        },
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let snap = engine
+            .select_query_snapshot_admitted(&principal, &id, super::super::ReadConsistency::Strong)
+            .await
+            .unwrap()
+            .0;
+        let query_vec = [0.0_f32; 4];
+
+        let with_docs = s3v_query::snapshot::with_skip_matched_records(false, async {
+            engine
+                .query_vector_documents_deferred_on_snapshot(
+                    &id,
+                    snap.clone(),
+                    &query_vec,
+                    2,
+                    None,
+                    None,
+                    &mut VectorReadStage::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        let expected_hits = match with_docs {
+            EngineVectorOutcome::Materialized { result, records } => {
+                assert_eq!(records.len(), 2);
+                result.hits
+            }
+            _ => panic!("expected Materialized outcome on exact fallback when skip_matched=false"),
+        };
+
+        let hits_only = s3v_query::snapshot::with_skip_matched_records(true, async {
+            engine
+                .query_vector_documents_deferred_on_snapshot(
+                    &id,
+                    snap.clone(),
+                    &query_vec,
+                    2,
+                    None,
+                    None,
+                    &mut VectorReadStage::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        match hits_only {
+            EngineVectorOutcome::HitsOnly(result) => {
+                assert_eq!(result.hits, expected_hits);
+            }
+            _ => panic!("expected HitsOnly outcome on exact fallback when skip_matched=true"),
+        }
+
+        let (eager_result, eager_records) =
+            s3v_query::snapshot::with_skip_matched_records(true, async {
+                engine
+                    .query_vector_documents(
+                        &principal,
+                        &id,
+                        &query_vec,
+                        2,
+                        None,
+                        &mut VectorReadStage::default(),
+                    )
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(eager_result.hits, expected_hits);
+        assert!(eager_records.is_empty());
     }
 }

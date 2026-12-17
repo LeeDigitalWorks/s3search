@@ -954,23 +954,24 @@ pub struct ShardLexicalStats {
 }
 
 /// Merge and calibrate per-shard BM25 `TextHit` lists into one deterministic
-/// top-`top_k` slice ordered by descending calibrated score, then ascending key.
+/// top-`top_k` slice ordered by descending calibrated score, then ascending key,
+/// preserving the winning caller-supplied shard index (`usize`) for each hit.
 ///
 /// Equal shard populations and equal average document lengths produce a `1.0`
 /// calibration factor so balanced hash shards preserve exact raw BM25 order.
-pub fn merge_sharded_lexical_hits(
-    shard_hits: Vec<(ShardLexicalStats, Vec<TextHit>)>,
+pub fn merge_sharded_lexical_hits_with_source(
+    shard_hits: Vec<(usize, ShardLexicalStats, Vec<TextHit>)>,
     top_k: usize,
-) -> Vec<TextHit> {
+) -> Vec<(usize, TextHit)> {
     if top_k == 0 || shard_hits.is_empty() {
         return Vec::new();
     }
     let non_empty_shards = shard_hits
         .iter()
-        .filter(|(stats, _)| stats.doc_count > 0)
+        .filter(|(_, stats, _)| stats.doc_count > 0)
         .count();
-    let total_docs: u64 = shard_hits.iter().map(|(s, _)| s.doc_count).sum();
-    let total_tokens: u64 = shard_hits.iter().map(|(s, _)| s.total_tokens).sum();
+    let total_docs: u64 = shard_hits.iter().map(|(_, s, _)| s.doc_count).sum();
+    let total_tokens: u64 = shard_hits.iter().map(|(_, s, _)| s.total_tokens).sum();
     let avg_shard_docs = if non_empty_shards > 0 {
         (total_docs as f64 / non_empty_shards as f64).max(1.0)
     } else {
@@ -982,8 +983,8 @@ pub fn merge_sharded_lexical_hits(
         0.0
     };
 
-    let mut by_key: BTreeMap<String, TextHit> = BTreeMap::new();
-    for (stats, hits) in shard_hits {
+    let mut by_key: BTreeMap<String, (usize, TextHit)> = BTreeMap::new();
+    for (shard_idx, stats, hits) in shard_hits {
         let scale = if non_empty_shards > 1 && stats.doc_count > 0 {
             let idf_scale =
                 ((1.0 + avg_shard_docs).ln() / (1.0 + stats.doc_count as f64).ln()).clamp(0.5, 2.0);
@@ -1006,20 +1007,46 @@ pub fn merge_sharded_lexical_hits(
                 continue;
             }
             match by_key.get(&hit.key) {
-                Some(prev)
+                Some((_, prev))
                     if (prev.sequence > hit.sequence)
                         || (prev.sequence == hit.sequence
                             && prev.score.total_cmp(&hit.score).is_ge()) => {}
                 _ => {
-                    by_key.insert(hit.key.clone(), hit);
+                    by_key.insert(hit.key.clone(), (shard_idx, hit));
                 }
             }
         }
     }
-    let mut merged: Vec<TextHit> = by_key.into_values().collect();
-    merged.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    let mut merged: Vec<(usize, TextHit)> = by_key.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.1.score
+            .total_cmp(&a.1.score)
+            .then_with(|| a.1.key.cmp(&b.1.key))
+    });
     merged.truncate(top_k);
     merged
+}
+
+/// Merge and calibrate per-shard BM25 `TextHit` lists into one deterministic
+/// top-`top_k` slice ordered by descending calibrated score, then ascending key.
+///
+/// Equal shard populations and equal average document lengths produce a `1.0`
+/// calibration factor so balanced hash shards preserve exact raw BM25 order.
+pub fn merge_sharded_lexical_hits(
+    shard_hits: Vec<(ShardLexicalStats, Vec<TextHit>)>,
+    top_k: usize,
+) -> Vec<TextHit> {
+    merge_sharded_lexical_hits_with_source(
+        shard_hits
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (stats, hits))| (idx, stats, hits))
+            .collect(),
+        top_k,
+    )
+    .into_iter()
+    .map(|(_, hit)| hit)
+    .collect()
 }
 
 #[cfg(feature = "lexical-search")]
@@ -1290,5 +1317,72 @@ mod sharded_lexical_tests {
             merged[0].key, "small-shard-rare",
             "small-shard IDF boost should prevent population skew from burying equal relevance"
         );
+    }
+
+    #[test]
+    fn merge_sharded_lexical_hits_with_source_tracks_winning_shard_and_ties() {
+        let stats = ShardLexicalStats {
+            doc_count: 100,
+            total_tokens: 1_000,
+        };
+        let merged = merge_sharded_lexical_hits_with_source(
+            vec![
+                (
+                    3,
+                    stats,
+                    vec![
+                        TextHit {
+                            key: "dup-seq".into(),
+                            score: 2.0,
+                            sequence: 5,
+                        },
+                        TextHit {
+                            key: "equal-tie".into(),
+                            score: 3.0,
+                            sequence: 4,
+                        },
+                    ],
+                ),
+                (
+                    7,
+                    stats,
+                    vec![
+                        TextHit {
+                            key: "dup-seq".into(),
+                            score: 1.5,
+                            sequence: 9,
+                        },
+                        TextHit {
+                            key: "equal-tie".into(),
+                            score: 3.0,
+                            sequence: 4,
+                        },
+                        TextHit {
+                            key: "higher-score-same-seq".into(),
+                            score: 4.5,
+                            sequence: 2,
+                        },
+                    ],
+                ),
+                (
+                    1,
+                    stats,
+                    vec![TextHit {
+                        key: "higher-score-same-seq".into(),
+                        score: 2.5,
+                        sequence: 2,
+                    }],
+                ),
+            ],
+            10,
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].0, 7);
+        assert_eq!(merged[0].1.key, "higher-score-same-seq");
+        assert_eq!(merged[1].0, 3);
+        assert_eq!(merged[1].1.key, "equal-tie");
+        assert_eq!(merged[2].0, 7);
+        assert_eq!(merged[2].1.key, "dup-seq");
+        assert_eq!(merged[2].1.sequence, 9);
     }
 }

@@ -26,7 +26,7 @@ fn cas_retry_backoff(attempt: usize) -> Duration {
     s3v_proto::full_jitter_duration(Duration::from_millis(cap_ms))
 }
 
-const MAX_TENANT_RESOURCES: usize = 4096;
+use s3v_format::TENANT_CATALOG_RESOURCE_LIMIT as MAX_TENANT_RESOURCES;
 const MAX_RETAINED_RETIRED_RECEIPTS: usize = 64;
 
 fn is_zero_u64(v: &u64) -> bool {

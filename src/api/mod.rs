@@ -21,6 +21,7 @@ pub use resolver::{
 };
 mod s3vectors;
 mod sharded;
+pub(crate) mod wave_policy;
 mod write_admission;
 pub mod writer_routes;
 use crate::{

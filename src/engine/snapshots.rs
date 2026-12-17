@@ -902,6 +902,12 @@ impl Engine {
             .map(|cache| (cache.stats_reporter())())
     }
 
+    pub(crate) fn snapshot_cache_pool_usage(&self) -> (usize, usize) {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or((0, 0), |cache| cache.pool_usage())
+    }
+
     /// Enable centroid reads with a bounded read window and no retained checkpoint cache.
     pub fn with_uncached_centroid_reads(self, probes: usize, read_window: usize) -> Self {
         self.with_uncached_reader(probes, read_window, 0)

@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::CentroidScoringGate;
-use super::read_cache::{CheckpointKeyRef, CheckpointPagePartsRef, WalKeyRef};
+use super::cache_policy::{CacheClass, tenant_fingerprint};
+use super::read_cache::{CheckpointKeyRef, CheckpointPagePartsRef, WalKeyRef, cache_key_hash};
 use super::{
     CanonicalPageIdentity, CentroidPageData, CheckpointKey, CheckpointPageKey,
     CheckpointPageKeyRef, CheckpointPointKey, CheckpointPointKeyRef, CoalescedLoads,
@@ -35,7 +36,7 @@ const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4_096;
 const WAL_CACHE_MAX_ENTRIES: usize = 1024;
 const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
 const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
-const MAX_RERANK_TWO_HIT_ENTRIES: usize = 16_384;
+const MAX_RERANK_PROMOTION_ENTRIES: usize = 16_384;
 const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 4_096;
 const MAX_COMPACT_WAVE_SCRATCH_POOL: usize = 64;
 const COMPACT_WAVE_SCRATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
@@ -377,6 +378,238 @@ impl ColdHydrationBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PackedViewKind {
+    Canonical,
+    RecordsOnly,
+}
+
+#[derive(Clone, Debug)]
+struct RerankPromotionEntry {
+    accrued_sparse_cost_us: u64,
+    sparse_reads: u32,
+    last_epoch: u32,
+    last_full_attempt_epoch: Option<u32>,
+    estimated_resident_bytes: usize,
+}
+
+pub(super) struct RerankPromotionHistory {
+    entries: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, RerankPromotionEntry>>,
+}
+
+impl RerankPromotionHistory {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(lru::LruCache::new(
+                NonZeroUsize::new(MAX_RERANK_PROMOTION_ENTRIES)
+                    .expect("non-zero rerank promotion history capacity"),
+            )),
+        }
+    }
+
+    fn sparse_read_cost_us(sparse_get_count: u64, sparse_plaintext_bytes: u64) -> u64 {
+        sparse_get_count
+            .saturating_mul(1_500)
+            .saturating_add(sparse_plaintext_bytes / 64)
+            .max(1)
+    }
+
+    fn decayed_accrued(entry: &RerankPromotionEntry, current_epoch: u32) -> u64 {
+        let elapsed = current_epoch.saturating_sub(entry.last_epoch);
+        if elapsed == 0 {
+            entry.accrued_sparse_cost_us
+        } else {
+            entry.accrued_sparse_cost_us >> elapsed.min(63)
+        }
+    }
+
+    pub(super) fn record_sparse_read(
+        &self,
+        key: CheckpointPageKey,
+        encoded_page_bytes: u64,
+        decoded_resident_bytes: usize,
+        sparse_get_count: u64,
+        sparse_plaintext_bytes: u64,
+        current_epoch: u32,
+    ) {
+        if sparse_get_count == 0 && sparse_plaintext_bytes == 0 {
+            return;
+        }
+        let read_cost_us = Self::sparse_read_cost_us(sparse_get_count, sparse_plaintext_bytes);
+        let resident_est = if decoded_resident_bytes > 0 {
+            decoded_resident_bytes
+        } else {
+            usize::try_from(encoded_page_bytes).unwrap_or(usize::MAX)
+        };
+        let mut guard = self.entries.lock();
+        if let Some(entry) = guard.get_mut(&key) {
+            let decayed = Self::decayed_accrued(entry, current_epoch);
+            entry.accrued_sparse_cost_us = decayed.saturating_add(read_cost_us);
+            entry.sparse_reads = entry.sparse_reads.saturating_add(1);
+            entry.last_epoch = current_epoch;
+            if decoded_resident_bytes > 0 {
+                entry.estimated_resident_bytes = decoded_resident_bytes;
+            } else if entry.estimated_resident_bytes == 0 && resident_est > 0 {
+                entry.estimated_resident_bytes = resident_est;
+            }
+        } else {
+            guard.put(
+                key,
+                RerankPromotionEntry {
+                    accrued_sparse_cost_us: read_cost_us,
+                    sparse_reads: 1,
+                    last_epoch: current_epoch,
+                    last_full_attempt_epoch: None,
+                    estimated_resident_bytes: resident_est,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_full_load_cost(
+        &self,
+        key: CheckpointPageKey,
+        encoded_page_bytes: u64,
+        decoded_resident_bytes: usize,
+        anticipated_sparse_gets: u64,
+        anticipated_sparse_bytes: u64,
+        is_colocated: bool,
+        current_epoch: u32,
+        pool_limit: usize,
+        pool_used: usize,
+        rerank_cache_budget: usize,
+        per_tenant_budget: Option<usize>,
+    ) -> bool {
+        if let Some(cap) = per_tenant_budget
+            && (cap == 0 || (decoded_resident_bytes > 0 && decoded_resident_bytes > cap))
+        {
+            return false;
+        }
+        if decoded_resident_bytes > 0 {
+            if pool_limit > 0 && decoded_resident_bytes > pool_limit {
+                return false;
+            }
+            if rerank_cache_budget > 0 && decoded_resident_bytes > rerank_cache_budget {
+                return false;
+            }
+        }
+
+        let full_load_cost_us = if is_colocated {
+            (encoded_page_bytes / 128).max(200)
+        } else {
+            4_000u64.saturating_add(encoded_page_bytes / 64)
+        };
+        let pressure_threshold = pool_limit.saturating_sub(pool_limit / 4);
+        let is_pressured = pool_limit > 0 && pool_used >= pressure_threshold;
+        let displacement_cost_us = if is_pressured {
+            7_000u64
+                .max(full_load_cost_us)
+                .saturating_add((decoded_resident_bytes as u64) / 32)
+        } else {
+            0
+        };
+        let hysteresis_margin_us = full_load_cost_us / 4;
+        let required_benefit_us = full_load_cost_us
+            .saturating_add(displacement_cost_us)
+            .saturating_add(hysteresis_margin_us);
+        let anticipated_sparse_cost_us =
+            if anticipated_sparse_gets == 0 && anticipated_sparse_bytes == 0 {
+                0
+            } else {
+                Self::sparse_read_cost_us(anticipated_sparse_gets, anticipated_sparse_bytes)
+            };
+
+        let mut guard = self.entries.lock();
+        if let Some(entry) = guard.get_mut(&key) {
+            let decayed = Self::decayed_accrued(entry, current_epoch);
+            let total_benefit_us = decayed.saturating_add(anticipated_sparse_cost_us);
+            if let Some(attempt_epoch) = entry.last_full_attempt_epoch
+                && current_epoch.saturating_sub(attempt_epoch) < 1
+                && (entry.sparse_reads < 4
+                    || total_benefit_us < required_benefit_us.saturating_mul(2))
+            {
+                return false;
+            }
+            if total_benefit_us >= required_benefit_us {
+                entry.accrued_sparse_cost_us = 0;
+                entry.sparse_reads = 0;
+                entry.last_epoch = current_epoch;
+                entry.last_full_attempt_epoch = Some(current_epoch);
+                if decoded_resident_bytes > 0 {
+                    entry.estimated_resident_bytes = decoded_resident_bytes;
+                }
+                true
+            } else {
+                false
+            }
+        } else if anticipated_sparse_cost_us >= required_benefit_us {
+            guard.put(
+                key,
+                RerankPromotionEntry {
+                    accrued_sparse_cost_us: 0,
+                    sparse_reads: 0,
+                    last_epoch: current_epoch,
+                    last_full_attempt_epoch: Some(current_epoch),
+                    estimated_resident_bytes: decoded_resident_bytes,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn evict_tenant(&self, tenant: &str) {
+        let mut guard = self.entries.lock();
+        let keys: Vec<CheckpointPageKey> = guard
+            .iter()
+            .filter(|&(k, _)| k.checkpoint.index.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            guard.pop(&k);
+        }
+    }
+
+    pub(super) fn evict_index(&self, id: &IndexId) {
+        let mut guard = self.entries.lock();
+        let keys: Vec<CheckpointPageKey> = guard
+            .iter()
+            .filter(|&(k, _)| &k.checkpoint.index == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            guard.pop(&k);
+        }
+    }
+
+    pub(super) fn evict_indexes(&self, ids: &std::collections::HashSet<&IndexId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.entries.lock();
+        let keys: Vec<CheckpointPageKey> = guard
+            .iter()
+            .filter(|&(k, _)| ids.contains(&&k.checkpoint.index))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            guard.pop(&k);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn clear(&self) {
+        self.entries.lock().clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
+
 /// Parsed columnar rerank directory header, sorted keys, and sequences cached per page SHA-256.
 #[derive(Clone, Debug)]
 pub struct CachedColumnarRerankIndex {
@@ -404,17 +637,27 @@ impl ColumnarRerankIndexCacheInner {
             .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
             pool.release(super::read_cache::PoolEvictionTier::Metadata, charge);
+            pool.policy()
+                .sub_resident_bytes(CacheClass::ColumnarIndexes, charge);
         }
         true
     }
 
     fn pop_lru_entry(&mut self) -> Option<(usize, Arc<CachedColumnarRerankIndex>)> {
-        let (_, (entry, charge)) = self.entries.pop_lru()?;
+        let (sha256, (entry, charge)) = self.entries.pop_lru()?;
         self.bytes -= charge;
         self.bytes_atomic
             .store(self.bytes, std::sync::atomic::Ordering::Release);
         if let Some(pool) = &self.byte_pool {
             pool.release(super::read_cache::PoolEvictionTier::Metadata, charge);
+            pool.policy()
+                .sub_resident_bytes(CacheClass::ColumnarIndexes, charge);
+            pool.policy().record_eviction(
+                CacheClass::ColumnarIndexes,
+                cache_key_hash(&sha256),
+                tenant_fingerprint(&entry.header.index.tenant),
+                charge,
+            );
         }
         Some((charge, entry))
     }
@@ -757,18 +1000,50 @@ impl ColumnarRerankIndexCache {
     }
 
     pub fn get(&self, sha256: &str) -> Option<Arc<CachedColumnarRerankIndex>> {
-        self.inner
-            .lock()
-            .entries
-            .get(sha256)
-            .map(|(entry, _)| Arc::clone(entry))
+        let (hit, pool) = {
+            let mut guard = self.inner.lock();
+            let hit = guard
+                .entries
+                .get(sha256)
+                .map(|(entry, charge)| (Arc::clone(entry), *charge));
+            (hit, guard.byte_pool.clone())
+        };
+        if let Some(pool) = &pool {
+            let fp = cache_key_hash(sha256);
+            let shard_hint = fp as usize;
+            match &hit {
+                Some((entry, charge)) => {
+                    let _ = entry;
+                    pool.policy()
+                        .record_hit(CacheClass::ColumnarIndexes, shard_hint, *charge);
+                }
+                None => {
+                    pool.policy()
+                        .record_miss(CacheClass::ColumnarIndexes, shard_hint, fp, 0);
+                }
+            }
+        }
+        hit.map(|(entry, _)| entry)
     }
 
     pub fn put(&self, sha256: String, entry: Arc<CachedColumnarRerankIndex>) {
         let charge = columnar_rerank_index_charge(&sha256, &entry);
+        let tenant_fp = tenant_fingerprint(&entry.header.index.tenant);
+        let fp = cache_key_hash(&sha256);
         let pool = {
             let mut guard = self.inner.lock();
             if guard.byte_budget == 0 || charge > guard.byte_budget {
+                let p = guard.byte_pool.clone();
+                drop(guard);
+                if let Some(pool) = &p {
+                    pool.policy().record_rejection(
+                        CacheClass::ColumnarIndexes,
+                        fp as usize,
+                        fp,
+                        tenant_fp,
+                        charge,
+                    );
+                }
                 return;
             }
             if guard.entries.get(&sha256).is_some() {
@@ -778,6 +1053,13 @@ impl ColumnarRerankIndexCache {
         };
         if let Some(pool) = &pool {
             if charge > pool.limit() {
+                pool.policy().record_rejection(
+                    CacheClass::ColumnarIndexes,
+                    fp as usize,
+                    fp,
+                    tenant_fp,
+                    charge,
+                );
                 return;
             }
             if !pool.has_room(charge) {
@@ -800,6 +1082,13 @@ impl ColumnarRerankIndexCache {
         {
             drop(guard);
             if !pool.evict_to_make_room(charge, super::read_cache::PoolEvictionTier::Metadata) {
+                pool.policy().record_rejection(
+                    CacheClass::ColumnarIndexes,
+                    fp as usize,
+                    fp,
+                    tenant_fp,
+                    charge,
+                );
                 return;
             }
             guard = self.inner.lock();
@@ -814,6 +1103,14 @@ impl ColumnarRerankIndexCache {
                 }
             }
             if !pool.try_reserve(super::read_cache::PoolEvictionTier::Metadata, charge) {
+                drop(guard);
+                pool.policy().record_rejection(
+                    CacheClass::ColumnarIndexes,
+                    fp as usize,
+                    fp,
+                    tenant_fp,
+                    charge,
+                );
                 return;
             }
         }
@@ -823,7 +1120,13 @@ impl ColumnarRerankIndexCache {
             guard.bytes -= old_charge;
             if let Some(pool) = &guard.byte_pool {
                 pool.release(super::read_cache::PoolEvictionTier::Metadata, old_charge);
+                pool.policy()
+                    .sub_resident_bytes(CacheClass::ColumnarIndexes, old_charge);
             }
+        }
+        if let Some(pool) = &guard.byte_pool {
+            pool.policy()
+                .add_resident_bytes(CacheClass::ColumnarIndexes, charge);
         }
         guard
             .bytes_atomic
@@ -842,6 +1145,8 @@ impl ColumnarRerankIndexCache {
             && let Some(pool) = &guard.byte_pool
         {
             pool.release(super::read_cache::PoolEvictionTier::Metadata, freed);
+            pool.policy()
+                .sub_resident_bytes(CacheClass::ColumnarIndexes, freed);
         }
     }
 
@@ -978,6 +1283,10 @@ impl SnapshotCache {
             self.packed_manifests
                 .peek_with_ref(&key, |manifest| manifest.is_some())
                 .unwrap_or(false)
+                || self
+                    .packed_record_manifests
+                    .peek_with_ref(&key, |manifest| manifest.is_some())
+                    .unwrap_or(false)
         });
         let batches = snapshot
             .wal
@@ -1072,6 +1381,12 @@ impl SnapshotCache {
         self.byte_pool.used_bytes()
     }
 
+    /// Lock-free, allocation-free `(used_bytes, budget_bytes)` pool usage snapshot.
+    #[inline]
+    pub fn pool_usage(&self) -> (usize, usize) {
+        (self.byte_pool.used_bytes(), self.configured_budget)
+    }
+
     /// Current byte-accounting breakdown across the shared pool and sub-caches.
     pub fn stats(&self) -> SnapshotCacheStats {
         (self.stats_reporter())()
@@ -1086,6 +1401,7 @@ impl SnapshotCache {
         let derived_filter_bytes = Arc::clone(&self.derived_filter_bytes);
         let centroid_directories = self.centroid_directories.total_bytes_handle();
         let packed_manifests = self.packed_manifests.total_bytes_handle();
+        let packed_record_manifests = self.packed_record_manifests.total_bytes_handle();
         let hierarchical_l1 = self.hierarchical_l1_partitions.total_bytes_handle();
         let posting_filters = self.posting_filters.total_bytes_handle();
         let filtered_pages = self.filtered_pages.total_bytes_handle();
@@ -1113,6 +1429,7 @@ impl SnapshotCache {
         let read_cache_resident_handles: Vec<Arc<AtomicUsize>> = [
             Some(self.checkpoints.total_bytes_handle()),
             Some(Arc::clone(&packed_manifests)),
+            Some(Arc::clone(&packed_record_manifests)),
             Some(self.packed_pages.total_bytes_handle()),
             Some(self.packed_point_records.total_bytes_handle()),
             Some(self.wal.total_bytes_handle()),
@@ -1137,6 +1454,7 @@ impl SnapshotCache {
         let live_handles: Vec<Arc<AtomicUsize>> = [
             Some(self.checkpoints.live_bytes_handle()),
             Some(self.packed_manifests.live_bytes_handle()),
+            Some(self.packed_record_manifests.live_bytes_handle()),
             Some(self.packed_pages.live_bytes_handle()),
             Some(self.packed_point_records.live_bytes_handle()),
             Some(self.wal.live_bytes_handle()),
@@ -1161,6 +1479,7 @@ impl SnapshotCache {
         let key_handles: Vec<Arc<AtomicUsize>> = [
             Some(self.checkpoints.key_bytes_handle()),
             Some(self.packed_manifests.key_bytes_handle()),
+            Some(self.packed_record_manifests.key_bytes_handle()),
             Some(self.packed_pages.key_bytes_handle()),
             Some(self.packed_point_records.key_bytes_handle()),
             Some(self.wal.key_bytes_handle()),
@@ -1185,6 +1504,7 @@ impl SnapshotCache {
         let table_handles: Vec<Arc<AtomicUsize>> = [
             Some(self.checkpoints.table_bytes_handle()),
             Some(self.packed_manifests.table_bytes_handle()),
+            Some(self.packed_record_manifests.table_bytes_handle()),
             Some(self.packed_pages.table_bytes_handle()),
             Some(self.packed_point_records.table_bytes_handle()),
             Some(self.wal.table_bytes_handle()),
@@ -1259,7 +1579,9 @@ impl SnapshotCache {
                 compact_candidates_bytes: compact_candidates.load(Acquire),
                 compact_rerank_bytes: compact_rerank.load(Acquire).saturating_add(derived),
                 centroid_directories_bytes: centroid_directories.load(Acquire),
-                packed_manifests_bytes: packed_manifests.load(Acquire),
+                packed_manifests_bytes: packed_manifests
+                    .load(Acquire)
+                    .saturating_add(packed_record_manifests.load(Acquire)),
                 hierarchical_l1_bytes: hierarchical_l1.load(Acquire),
                 filtered_pages_bytes: filtered_pages.load(Acquire),
                 columnar_rerank_bytes: columnar,
@@ -1317,6 +1639,12 @@ impl SnapshotCache {
             &self.packed_manifests,
             "packed_manifests",
             "packed_manifest",
+        );
+        collect_checkpoint_tier(
+            &mut out,
+            &self.packed_record_manifests,
+            "packed_manifests",
+            "packed_record_manifest",
         );
         collect_checkpoint_page_tier(&mut out, &self.packed_pages, "packed_pages", "packed_page");
         self.packed_point_records.for_each_resident(|key, bytes| {
@@ -1469,6 +1797,15 @@ impl SnapshotCache {
                 MAX_DIRECTORY_CACHE_ENTRIES,
             ),
         );
+        let mut packed_record_manifests = ReadCache::with_capacity(
+            packed_manifest_budget,
+            scaled_cache_entries(
+                packed_manifest_budget,
+                COMPACT_CACHE_BYTES_PER_ENTRY,
+                512,
+                MAX_DIRECTORY_CACHE_ENTRIES,
+            ),
+        );
         let mut packed_pages = ReadCache::with_capacity(
             canonical_budget * 7 / 16,
             scaled_cache_entries(
@@ -1555,23 +1892,84 @@ impl SnapshotCache {
         let mut filtered_pages = ReadCache::with_capacity(filtered_budget, filtered_entries);
         if attach_pool {
             use super::read_cache::PoolEvictionTier::{Bulk, Directory, Metadata, Rerank};
-            checkpoints.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            packed_manifests.attach_byte_pool(Arc::clone(&byte_pool), Directory);
-            packed_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            packed_point_records.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            wal.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            checkpoints.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::PackedPages,
+            );
+            packed_manifests.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Directory,
+                CacheClass::Directory,
+            );
+            packed_record_manifests.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Directory,
+                CacheClass::Directory,
+            );
+            packed_pages.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::PackedPages,
+            );
+            packed_point_records.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::PointRecords,
+            );
+            wal.attach_byte_pool_with_class(Arc::clone(&byte_pool), Bulk, CacheClass::Wal);
             if let Some(replayed_cache) = &mut replayed {
-                replayed_cache.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+                replayed_cache.attach_byte_pool_with_class(
+                    Arc::clone(&byte_pool),
+                    Bulk,
+                    CacheClass::Replay,
+                );
             }
-            centroids.attach_byte_pool(Arc::clone(&byte_pool), Directory);
-            centroid_directories.attach_byte_pool(Arc::clone(&byte_pool), Directory);
-            centroid_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Rerank);
-            hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
-            posting_filters.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
-            delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
-            filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
+            centroids.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Directory,
+                CacheClass::Directory,
+            );
+            centroid_directories.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Directory,
+                CacheClass::Directory,
+            );
+            centroid_pages.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::CentroidPages,
+            );
+            compact_candidates.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::CompactCandidates,
+            );
+            compact_rerank_pages.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Rerank,
+                CacheClass::CompactRerank,
+            );
+            hierarchical_l1_partitions.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Metadata,
+                CacheClass::HierarchicalL1,
+            );
+            posting_filters.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Metadata,
+                CacheClass::PostingFilters,
+            );
+            delta_overlays.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::DeltaOverlay,
+            );
+            filtered_pages.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Bulk,
+                CacheClass::FilteredPages,
+            );
         }
         let initial_centroid_reads = if budget == 0 { 4 } else { 8 };
         Self {
@@ -1586,6 +1984,7 @@ impl SnapshotCache {
             share_checkpoint_loads: false,
             cache_packed_pages: false,
             packed_manifests,
+            packed_record_manifests,
             packed_manifest_loads: CoalescedLoads::default(),
             packed_pages,
             packed_page_loads: CoalescedLoads::default(),
@@ -1613,10 +2012,7 @@ impl SnapshotCache {
             compact_rerank_pages,
             derived_filter_bytes: Arc::new(AtomicUsize::new(0)),
             compact_rerank_loads: CoalescedLoads::default(),
-            compact_rerank_two_hit: parking_lot::Mutex::new(lru::LruCache::new(
-                NonZeroUsize::new(MAX_RERANK_TWO_HIT_ENTRIES)
-                    .expect("non-zero two-hit filter capacity"),
-            )),
+            rerank_promotion_history: RerankPromotionHistory::new(),
             compact_wave_scratch: parking_lot::Mutex::new(Vec::new()),
             compact_wave_scratch_bytes: Arc::new(AtomicUsize::new(0)),
             columnar_rerank_indexes,
@@ -1804,9 +2200,10 @@ impl SnapshotCache {
             let mut summaries =
                 ReadCache::with_capacity(bytes, (bytes / 512).clamp(1, WAL_CACHE_MAX_ENTRIES));
             if self.configured_budget > 0 {
-                summaries.attach_byte_pool(
+                summaries.attach_byte_pool_with_class(
                     Arc::clone(&self.byte_pool),
                     super::read_cache::PoolEvictionTier::Bulk,
+                    CacheClass::Wal,
                 );
             }
             self.wal_key_summaries = Some(summaries);
@@ -1873,9 +2270,10 @@ impl SnapshotCache {
         let mut live_wal =
             ReadCache::with_capacity(bytes, (bytes / 1024).min(WAL_CACHE_MAX_ENTRIES));
         if self.configured_budget > 0 {
-            live_wal.attach_byte_pool(
+            live_wal.attach_byte_pool_with_class(
                 Arc::clone(&self.byte_pool),
                 super::read_cache::PoolEvictionTier::Bulk,
+                CacheClass::Wal,
             );
         }
         self.live_wal = Some(live_wal);
@@ -2000,9 +2398,10 @@ impl SnapshotCache {
         };
         let mut checkpoints = ReadCache::new(self.checkpoints.budget - reserved);
         if self.configured_budget > 0 {
-            checkpoints.attach_byte_pool(
+            checkpoints.attach_byte_pool_with_class(
                 Arc::clone(&self.byte_pool),
                 super::read_cache::PoolEvictionTier::Bulk,
+                CacheClass::PackedPages,
             );
         }
         self.checkpoints = checkpoints;
@@ -2040,6 +2439,8 @@ impl SnapshotCache {
         self.checkpoints.set_per_tenant_budget(cap);
         let cap = sub_cap(self.packed_manifests.budget);
         self.packed_manifests.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.packed_record_manifests.budget);
+        self.packed_record_manifests.set_per_tenant_budget(cap);
         let cap = sub_cap(self.packed_pages.budget);
         self.packed_pages.set_per_tenant_budget(cap);
         let cap = sub_cap(self.packed_point_records.budget);
@@ -2083,27 +2484,80 @@ impl SnapshotCache {
         &self.columnar_rerank_indexes
     }
 
-    /// Pressure-aware N-hit admission for selective-range-capable rerank pages:
-    /// requires 2 hits when aggregate pool usage is below 75% (ceiling `limit - limit / 4`),
-    /// rising to 4 hits when usage meets or exceeds 75% to curb full-page promotion thrashing
-    /// under memory pressure. Once admitted, pops the counter and returns `true`.
-    pub(super) fn admit_compact_rerank_full_load(&self, key: &CheckpointPageKey) -> bool {
-        const UNPRESSURED_PROMOTE_HITS: u8 = 2;
-        const PRESSURED_PROMOTE_HITS: u8 = 4;
-        let limit = self.byte_pool.limit();
-        let pressure_threshold = limit - limit / 4;
-        let threshold = if limit > 0 && self.byte_pool.used_bytes() >= pressure_threshold {
-            PRESSURED_PROMOTE_HITS
-        } else {
-            UNPRESSURED_PROMOTE_HITS
-        };
-        let mut guard = self.compact_rerank_two_hit.lock();
-        let next_hits = guard.get(key).copied().unwrap_or(0).saturating_add(1);
-        if next_hits >= threshold {
-            guard.pop(key);
+    /// Record completed selective/sparse read work for `key` so subsequent full-page
+    /// promotion decisions can weigh accrued sparse S3 RTT/decrypt work against full load cost.
+    pub(crate) fn record_compact_rerank_sparse_read(
+        &self,
+        key: CheckpointPageKey,
+        encoded_page_bytes: u64,
+        decoded_resident_bytes: usize,
+        sparse_get_count: u64,
+        sparse_plaintext_bytes: u64,
+    ) {
+        let current_epoch = self.byte_pool.policy().epoch() as u32;
+        self.rerank_promotion_history.record_sparse_read(
+            key,
+            encoded_page_bytes,
+            decoded_resident_bytes,
+            sparse_get_count,
+            sparse_plaintext_bytes,
+            current_epoch,
+        );
+    }
+
+    /// Cost-based admission for full-page promotion of a selective-range-capable rerank page.
+    /// Compares decayed accrued sparse read cost + anticipated sparse cost against estimated
+    /// full load cost + pressure-adjusted displacement cost + hysteresis margin, subject to
+    /// cooldown after a prior promotion attempt and pool/class headroom limits.
+    pub(crate) fn admit_compact_rerank_full_load_cost(
+        &self,
+        key: CheckpointPageKey,
+        encoded_page_bytes: u64,
+        decoded_resident_bytes: usize,
+        anticipated_sparse_gets: u64,
+        anticipated_sparse_bytes: u64,
+        is_colocated: bool,
+    ) -> bool {
+        let current_epoch = self.byte_pool.policy().epoch() as u32;
+        self.rerank_promotion_history.admit_full_load_cost(
+            key,
+            encoded_page_bytes,
+            decoded_resident_bytes,
+            anticipated_sparse_gets,
+            anticipated_sparse_bytes,
+            is_colocated,
+            current_epoch,
+            self.byte_pool.limit(),
+            self.byte_pool.used_bytes(),
+            self.compact_rerank_pages.budget,
+            self.compact_rerank_pages.per_tenant_budget,
+        )
+    }
+
+    /// Pressure-aware admission compatibility shim for selective-range-capable rerank pages,
+    /// delegating to [`Self::admit_compact_rerank_full_load_cost`].
+    #[cfg(test)]
+    pub(crate) fn admit_compact_rerank_full_load(&self, key: &CheckpointPageKey) -> bool {
+        const COMPAT_ENCODED_PAGE_BYTES: u64 = 64 * 1024;
+        const COMPAT_SPARSE_GETS: u64 = 2;
+        const COMPAT_SPARSE_BYTES: u64 = 32 * 1024;
+        if self.admit_compact_rerank_full_load_cost(
+            key.clone(),
+            COMPAT_ENCODED_PAGE_BYTES,
+            0,
+            COMPAT_SPARSE_GETS,
+            COMPAT_SPARSE_BYTES,
+            false,
+        ) {
             true
         } else {
-            guard.put(key.clone(), next_hits);
+            self.record_compact_rerank_sparse_read(
+                key.clone(),
+                COMPAT_ENCODED_PAGE_BYTES,
+                0,
+                COMPAT_SPARSE_GETS,
+                COMPAT_SPARSE_BYTES,
+            );
             false
         }
     }
@@ -2198,19 +2652,10 @@ impl SnapshotCache {
     /// Evict all cached entries belonging to `tenant` across all resident caches.
     pub fn evict_tenant(&self, tenant: &str) -> usize {
         let mut evicted = 0;
-        {
-            let mut guard = self.compact_rerank_two_hit.lock();
-            let keys: Vec<CheckpointPageKey> = guard
-                .iter()
-                .filter(|&(k, _)| k.checkpoint.index.tenant == tenant)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                guard.pop(&k);
-            }
-        }
+        self.rerank_promotion_history.evict_tenant(tenant);
         evicted += self.checkpoints.evict_tenant(tenant);
         evicted += self.packed_manifests.evict_tenant(tenant);
+        evicted += self.packed_record_manifests.evict_tenant(tenant);
         evicted += self.packed_pages.evict_tenant(tenant);
         evicted += self.packed_point_records.evict_tenant(tenant);
         evicted += self.centroids.evict_tenant(tenant);
@@ -2240,19 +2685,10 @@ impl SnapshotCache {
     /// Evict all cached entries belonging to index `id` across all resident caches.
     pub fn evict_index(&self, id: &IndexId) -> usize {
         let mut evicted = 0;
-        {
-            let mut guard = self.compact_rerank_two_hit.lock();
-            let keys: Vec<CheckpointPageKey> = guard
-                .iter()
-                .filter(|&(k, _)| &k.checkpoint.index == id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                guard.pop(&k);
-            }
-        }
+        self.rerank_promotion_history.evict_index(id);
         evicted += self.checkpoints.evict_index(id);
         evicted += self.packed_manifests.evict_index(id);
+        evicted += self.packed_record_manifests.evict_index(id);
         evicted += self.packed_pages.evict_index(id);
         evicted += self.packed_point_records.evict_index(id);
         evicted += self.centroids.evict_index(id);
@@ -2285,19 +2721,10 @@ impl SnapshotCache {
             return 0;
         }
         let mut evicted = 0;
-        {
-            let mut guard = self.compact_rerank_two_hit.lock();
-            let keys: Vec<CheckpointPageKey> = guard
-                .iter()
-                .filter(|&(k, _)| ids.contains(&&k.checkpoint.index))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                guard.pop(&k);
-            }
-        }
+        self.rerank_promotion_history.evict_indexes(ids);
         evicted += self.checkpoints.evict_indexes(ids);
         evicted += self.packed_manifests.evict_indexes(ids);
+        evicted += self.packed_record_manifests.evict_indexes(ids);
         evicted += self.packed_pages.evict_indexes(ids);
         evicted += self.packed_point_records.evict_indexes(ids);
         evicted += self.centroids.evict_indexes(ids);
@@ -2472,10 +2899,11 @@ impl SnapshotCache {
         Ok(view.packed().then_some(view))
     }
 
-    pub(super) async fn packed_manifest_tracked(
+    async fn load_packed_manifest_tracked(
         &self,
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
+        kind: PackedViewKind,
     ) -> Result<TrackedArc<Option<ProtectedView>>> {
         if self.share_checkpoint_loads
             && let Some(directory) = self.centroid_directories.get(&key)
@@ -2485,6 +2913,11 @@ impl SnapshotCache {
             ));
         }
         if let Some(manifest) = self.packed_manifests.get(&key) {
+            return Ok(manifest);
+        }
+        if kind == PackedViewKind::RecordsOnly
+            && let Some(manifest) = self.packed_record_manifests.get(&key)
+        {
             return Ok(manifest);
         }
         if !self.share_checkpoint_loads {
@@ -2503,7 +2936,12 @@ impl SnapshotCache {
                         );
                         self.metrics
                             .observe_checkpoint_load("packed_manifest_fetch");
-                        self.open_packed(&budgeted, &key).await
+                        match kind {
+                            PackedViewKind::Canonical => self.open_packed(&budgeted, &key).await,
+                            PackedViewKind::RecordsOnly => {
+                                self.open_packed_records(&budgeted, &key).await
+                            }
+                        }
                     }
                     .await,
                 )
@@ -2518,6 +2956,11 @@ impl SnapshotCache {
             if let Some(manifest) = self.packed_manifests.get(&key) {
                 return Ok(manifest);
             }
+            if kind == PackedViewKind::RecordsOnly
+                && let Some(manifest) = self.packed_record_manifests.get(&key)
+            {
+                return Ok(manifest);
+            }
             let hydration = self
                 .cold_hydration
                 .acquire_metadata(key.manifest.object.bytes as usize)
@@ -2527,17 +2970,34 @@ impl SnapshotCache {
                     .wrap_store(hydration, store, &key.manifest.object, true);
             self.metrics
                 .observe_checkpoint_load("packed_manifest_fetch");
-            let result = self.open_packed(&budgeted, &key).await?;
+            let result = match kind {
+                PackedViewKind::Canonical => self.open_packed(&budgeted, &key).await?,
+                PackedViewKind::RecordsOnly => self.open_packed_records(&budgeted, &key).await?,
+            };
             let charge = result
                 .as_ref()
                 .map_or(1024, |view| view.resident_bytes_estimate())
                 .max(1024 + 4 * key.manifest.object.bytes as usize);
-            Ok(self.packed_manifests.remember(key.clone(), result, charge))
+            match kind {
+                PackedViewKind::Canonical => {
+                    let cached = self.packed_manifests.remember(key.clone(), result, charge);
+                    let _ = self.packed_record_manifests.invalidate_key(&key);
+                    Ok(cached)
+                }
+                PackedViewKind::RecordsOnly => {
+                    if let Some(canonical) = self.packed_manifests.get(&key) {
+                        return Ok(canonical);
+                    }
+                    Ok(self
+                        .packed_record_manifests
+                        .remember(key.clone(), result, charge))
+                }
+            }
         };
         self.observe_hydration_result(
             self.packed_manifest_loads
                 .get_or_init(
-                    key.clone(),
+                    (key.clone(), kind),
                     || {
                         self.metrics
                             .observe_checkpoint_load("packed_manifest_overlap")
@@ -2546,6 +3006,15 @@ impl SnapshotCache {
                 )
                 .await,
         )
+    }
+
+    pub(super) async fn packed_manifest_tracked(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<TrackedArc<Option<ProtectedView>>> {
+        self.load_packed_manifest_tracked(store, key, PackedViewKind::Canonical)
+            .await
     }
 
     pub async fn packed_manifest(
@@ -2561,75 +3030,8 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
     ) -> Result<TrackedArc<Option<ProtectedView>>> {
-        if self.share_checkpoint_loads
-            && let Some(directory) = self.centroid_directories.get(&key)
-        {
-            return Ok(TrackedArc::untracked(
-                directory.packed().then(|| directory.as_ref().clone()),
-            ));
-        }
-        if let Some(manifest) = self.packed_manifests.get(&key) {
-            return Ok(manifest);
-        }
-        if !self.share_checkpoint_loads {
-            return self
-                .observe_hydration_result(
-                    async {
-                        let hydration = self
-                            .cold_hydration
-                            .acquire_metadata(key.manifest.object.bytes as usize)
-                            .await?;
-                        let (_sem, budgeted) = self.cold_hydration.wrap_store(
-                            hydration,
-                            store,
-                            &key.manifest.object,
-                            true,
-                        );
-                        self.metrics
-                            .observe_checkpoint_load("packed_manifest_fetch");
-                        self.open_packed_records(&budgeted, &key).await
-                    }
-                    .await,
-                )
-                .map(TrackedArc::untracked);
-        }
-        let fetch = async {
-            if let Some(directory) = self.centroid_directories.get(&key) {
-                return Ok(TrackedArc::untracked(
-                    directory.packed().then(|| directory.as_ref().clone()),
-                ));
-            }
-            if let Some(manifest) = self.packed_manifests.get(&key) {
-                return Ok(manifest);
-            }
-            let hydration = self
-                .cold_hydration
-                .acquire_metadata(key.manifest.object.bytes as usize)
-                .await?;
-            let (_sem, budgeted) =
-                self.cold_hydration
-                    .wrap_store(hydration, store, &key.manifest.object, true);
-            self.metrics
-                .observe_checkpoint_load("packed_manifest_fetch");
-            let result = self.open_packed_records(&budgeted, &key).await?;
-            let charge = result
-                .as_ref()
-                .map_or(1024, |view| view.resident_bytes_estimate())
-                .max(1024 + 4 * key.manifest.object.bytes as usize);
-            Ok(self.packed_manifests.remember(key.clone(), result, charge))
-        };
-        self.observe_hydration_result(
-            self.packed_manifest_loads
-                .get_or_init(
-                    key.clone(),
-                    || {
-                        self.metrics
-                            .observe_checkpoint_load("packed_manifest_overlap")
-                    },
-                    fetch,
-                )
-                .await,
-        )
+        self.load_packed_manifest_tracked(store, key, PackedViewKind::RecordsOnly)
+            .await
     }
 
     pub async fn packed_record_manifest(
@@ -2683,7 +3085,7 @@ impl SnapshotCache {
         let manifest = self.observe_hydration_result(
             self.packed_manifest_loads
                 .get_or_init(
-                    key.clone(),
+                    (key.clone(), PackedViewKind::Canonical),
                     || {
                         self.metrics
                             .observe_checkpoint_load("packed_manifest_overlap")
@@ -2717,16 +3119,20 @@ impl SnapshotCache {
                             let charge = view
                                 .resident_bytes_estimate()
                                 .max(1024 + 4 * key.manifest.object.bytes as usize);
-                            Ok(self
-                                .packed_manifests
-                                .remember(key.clone(), Some(view), charge))
+                            let cached =
+                                self.packed_manifests
+                                    .remember(key.clone(), Some(view), charge);
+                            let _ = self.packed_record_manifests.invalidate_key(key);
+                            Ok(cached)
                         } else {
                             drop((budgeted, sem));
                             let _ = self
                                 .centroid_directory_from_view(store, key, Some(view))
                                 .await?;
                             let charge = 1024 + 4 * key.manifest.object.bytes as usize;
-                            Ok(self.packed_manifests.remember(key.clone(), None, charge))
+                            let cached = self.packed_manifests.remember(key.clone(), None, charge);
+                            let _ = self.packed_record_manifests.invalidate_key(key);
+                            Ok(cached)
                         }
                     },
                 )
