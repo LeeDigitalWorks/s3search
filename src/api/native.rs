@@ -1109,6 +1109,8 @@ impl NativeApi {
             &options.facets,
         )?;
         let consistency = options.consistency;
+        let request_hedge_budget =
+            super::sharded::new_request_hedge_budget(&self.engine, consistency);
         let (response, meter_stats) = if from_cache {
             match self
                 .execute_query_with_options_attempt(
@@ -1117,6 +1119,7 @@ impl NativeApi {
                     request.clone(),
                     options.clone(),
                     true,
+                    &request_hedge_budget,
                 )
                 .await
             {
@@ -1136,15 +1139,27 @@ impl NativeApi {
                         &options.facets,
                     )?;
                     self.execute_query_with_options_attempt(
-                        principal, &record, request, options, false,
+                        principal,
+                        &record,
+                        request,
+                        options,
+                        false,
+                        &request_hedge_budget,
                     )
                     .await?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            self.execute_query_with_options_attempt(principal, &record, request, options, false)
-                .await?
+            self.execute_query_with_options_attempt(
+                principal,
+                &record,
+                request,
+                options,
+                false,
+                &request_hedge_budget,
+            )
+            .await?
         };
         let request_id = Uuid::new_v4().to_string();
         self.api.record_usage(UsageEvent {
@@ -1212,9 +1227,18 @@ impl NativeApi {
                 &item.facets,
             )?;
         }
+        let request_hedge_budget =
+            super::sharded::new_request_hedge_budget(&self.engine, consistency);
         let (outcomes, snapshot_age_ms) = if from_cache {
             match self
-                .execute_query_batch_attempt(principal, &record, items.clone(), consistency, true)
+                .execute_query_batch_attempt(
+                    principal,
+                    &record,
+                    items.clone(),
+                    consistency,
+                    true,
+                    &request_hedge_budget,
+                )
                 .await
             {
                 Ok(outcome) => outcome,
@@ -1234,14 +1258,28 @@ impl NativeApi {
                             &item.facets,
                         )?;
                     }
-                    self.execute_query_batch_attempt(principal, &record, items, consistency, false)
-                        .await?
+                    self.execute_query_batch_attempt(
+                        principal,
+                        &record,
+                        items,
+                        consistency,
+                        false,
+                        &request_hedge_budget,
+                    )
+                    .await?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            self.execute_query_batch_attempt(principal, &record, items, consistency, false)
-                .await?
+            self.execute_query_batch_attempt(
+                principal,
+                &record,
+                items,
+                consistency,
+                false,
+                &request_hedge_budget,
+            )
+            .await?
         };
         let batch_request_id = Uuid::new_v4().to_string();
         let timestamp_ms = self.api.now_ms();
@@ -1630,6 +1668,7 @@ impl NativeApi {
         request: NativeQueryRequest,
         options: NativeQueryOptions,
         verify_catalog: bool,
+        request_hedge_budget: &std::sync::atomic::AtomicUsize,
     ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
         let verify_strong = verify_catalog && options.consistency == ReadConsistency::Strong;
         if record.is_sharded() && request.mode == NativeQueryMode::Vector {
@@ -1696,7 +1735,7 @@ impl NativeApi {
                 select_fut.await?
             };
             let (response, meter_stats, _) =
-                super::sharded::execute_native_vector_query_sharded_with_eligibility(
+                super::sharded::execute_native_vector_query_sharded_with_eligibility_and_budget(
                     &self.api,
                     principal,
                     record,
@@ -1708,6 +1747,7 @@ impl NativeApi {
                     request,
                     options.facets,
                     self.limits.max_facet_buckets_per_field,
+                    request_hedge_budget,
                 )
                 .boxed()
                 .await?;
@@ -1731,7 +1771,7 @@ impl NativeApi {
                 select_fut.await?
             };
             let _engine_permit = self.engine.admit_operation()?;
-            return super::sharded::execute_native_query_sharded(
+            return super::sharded::execute_native_query_sharded_with_budget(
                 &self.api,
                 record,
                 &snapshots,
@@ -1741,6 +1781,7 @@ impl NativeApi {
                 options.text_fields,
                 options.facets,
                 self.limits.max_facet_buckets_per_field,
+                request_hedge_budget,
             )
             .boxed()
             .await;
@@ -1778,6 +1819,7 @@ impl NativeApi {
         items: Vec<NativeQueryBatchItem>,
         consistency: ReadConsistency,
         verify_catalog: bool,
+        request_hedge_budget: &std::sync::atomic::AtomicUsize,
     ) -> Result<(Vec<(NativeQueryResponse, QueryMeterStats)>, u64)> {
         let item_count = items.len();
         let verify_strong = verify_catalog && consistency == ReadConsistency::Strong;
@@ -1816,8 +1858,6 @@ impl NativeApi {
             }
             let batch_concurrency = 1 + extra_engine_permits.len();
             let read_ctx = crate::storage::query::ReadContext::capture();
-            let request_hedge_budget =
-                super::sharded::new_request_hedge_budget(&self.engine, consistency);
             let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
                 (0..item_count).map(|_| None).collect();
             {
@@ -1826,7 +1866,7 @@ impl NativeApi {
                     futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
                         let cuts = &snapshots;
                         let item_ctx = read_ctx.clone();
-                        let hedge_budget = &request_hedge_budget;
+                        let hedge_budget = request_hedge_budget;
                         async move {
                             let outcome = item_ctx
                                 .scope(super::sharded::execute_native_query_sharded_with_budget(

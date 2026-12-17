@@ -2124,8 +2124,13 @@ async fn run_snapshot_shard_with_optional_hedge(
                     publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
                     val
                 }
-                super::wave_policy::HedgeAttemptOutcome::BudgetExhausted
-                | super::wave_policy::HedgeAttemptOutcome::Disabled => {
+                super::wave_policy::HedgeAttemptOutcome::BudgetExhausted => {
+                    engine.metrics().observe_sharded_hedge_budget_exhausted();
+                    let val = primary_fut.await?;
+                    publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
+                    val
+                }
+                super::wave_policy::HedgeAttemptOutcome::Disabled => {
                     let val = primary_fut.await?;
                     publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
                     val
@@ -2335,6 +2340,7 @@ fn build_native_vector_outcome(
 /// Execute a single `NativeQueryMode::Vector` request over only the routed shard subset,
 /// expanding snapshot selection and probes to remaining shards only when filtered underfill
 /// occurs.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
     api: &Api,
@@ -2348,6 +2354,39 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
     request: NativeQueryRequest,
     facet_fields: Vec<String>,
     max_facet_buckets_per_field: usize,
+) -> Result<(NativeQueryResponse, QueryMeterStats, Vec<usize>)> {
+    let request_hedge_budget = new_request_hedge_budget(&api.engine, consistency);
+    execute_native_vector_query_sharded_with_eligibility_and_budget(
+        api,
+        principal,
+        record,
+        routed_indices,
+        initial_snapshots,
+        consistency,
+        snapshot_age_ms,
+        eligibility,
+        request,
+        facet_fields,
+        max_facet_buckets_per_field,
+        &request_hedge_budget,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_budget(
+    api: &Api,
+    principal: &Principal,
+    record: &IndexRecord,
+    routed_indices: Option<Vec<usize>>,
+    initial_snapshots: BTreeMap<usize, Snapshot>,
+    consistency: ReadConsistency,
+    snapshot_age_ms: u64,
+    eligibility: Option<ShardFilterEligibility>,
+    request: NativeQueryRequest,
+    facet_fields: Vec<String>,
+    max_facet_buckets_per_field: usize,
+    request_hedge_budget: &std::sync::atomic::AtomicUsize,
 ) -> Result<(NativeQueryResponse, QueryMeterStats, Vec<usize>)> {
     let engine = &api.engine;
     let need_facets = !facet_fields.is_empty();
@@ -2404,7 +2443,6 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                 async {
                     let prepared_vector = prepared.vector();
                     let initial_probed = targets.len();
-                    let request_hedge_budget = new_request_hedge_budget(engine, consistency);
                     let mut deferred_contexts = Vec::new();
                     let initial = {
                         let admit_started = std::time::Instant::now();
@@ -2421,7 +2459,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                             consistency,
                             deadline,
                             &mut deferred_contexts,
-                            &request_hedge_budget,
+                            request_hedge_budget,
                         )
                         .boxed()
                         .await?
@@ -2486,7 +2524,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                     consistency,
                                     deadline,
                                     &mut deferred_contexts,
-                                    &request_hedge_budget,
+                                    request_hedge_budget,
                                 )
                                 .boxed()
                                 .await?
@@ -2585,6 +2623,7 @@ pub(super) async fn execute_native_vector_query_sharded(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_native_query_sharded(
     api: &Api,
@@ -6383,6 +6422,7 @@ mod tests {
             range_gate_release: Arc<Notify>,
             range_fail_shard: Mutex<Option<String>>,
             range_fail_entered: Arc<Notify>,
+            range_not_found_shard: Mutex<Option<String>>,
             wave_watch_prefixes: Mutex<Vec<String>>,
             wave_watch_hit: Arc<Notify>,
             stage_b_inflight: AtomicUsize,
@@ -6425,6 +6465,7 @@ mod tests {
                     range_gate_release: Arc::new(Notify::new()),
                     range_fail_shard: Mutex::new(None),
                     range_fail_entered: Arc::new(Notify::new()),
+                    range_not_found_shard: Mutex::new(None),
                     wave_watch_prefixes: Mutex::new(Vec::new()),
                     wave_watch_hit: Arc::new(Notify::new()),
                     stage_b_inflight: AtomicUsize::new(0),
@@ -6692,6 +6733,16 @@ mod tests {
                 if reference.key.contains("l1-rerank") {
                     let (is_stage_b, is_offset_probe, _guard, inject_fail) =
                         self.enter_rerank_range_call(&reference.key, ranges).await;
+                    if self
+                        .range_not_found_shard
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .is_some_and(|sub| reference.key.contains(sub))
+                    {
+                        *self.range_not_found_shard.lock().unwrap() = None;
+                        return Err(Error::NotFound);
+                    }
                     if inject_fail {
                         return Err(Error::Dependency("injected range failure".into()));
                     }
@@ -6719,6 +6770,16 @@ mod tests {
                     let (is_stage_b, is_offset_probe, _guard, inject_fail) = self
                         .enter_rerank_range_call(&target.reference.key, ranges)
                         .await;
+                    if self
+                        .range_not_found_shard
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .is_some_and(|sub| target.reference.key.contains(sub))
+                    {
+                        *self.range_not_found_shard.lock().unwrap() = None;
+                        return Err(Error::NotFound);
+                    }
                     if inject_fail {
                         return Err(Error::Dependency("injected range failure".into()));
                     }
@@ -11414,21 +11475,22 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             // Wait deterministically until the single batch-wide hedge duplicate launches and wins,
-            // plus a brief window for the other 2 gated items' hedge timers to hit BudgetExhausted.
+            // AND both remaining gated items hit BudgetExhausted before releasing primaries.
             let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 let prom_mid = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
-                if stage_event_count(&prom_mid, "hedge_won") >= 1 {
+                if stage_event_count(&prom_mid, "hedge_won") >= 1
+                    && stage_event_count(&prom_mid, "hedge_budget_exhausted") >= 2
+                {
                     assert_eq!(stage_event_count(&prom_mid, "hedge_launched"), 1);
                     break;
                 }
                 assert!(
                     tokio::time::Instant::now() < hedge_deadline,
-                    "expected 1 batch-wide hedge to launch and win: {prom_mid}"
+                    "expected 1 batch-wide hedge win and 2 budget_exhausted observations: {prom_mid}"
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
             assert!(
                 !batch_task.is_finished(),
                 "batch must wait on remaining gated items once batch-wide hedge budget=1 is spent"
@@ -11463,7 +11525,310 @@ mod tests {
             let prom = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
             assert_eq!(stage_event_count(&prom, "hedge_launched"), 1);
             assert_eq!(stage_event_count(&prom, "hedge_won"), 1);
+            assert_eq!(stage_event_count(&prom, "hedge_budget_exhausted"), 2);
             assert!(prom.contains(r#"s3search_admission_reconcile_total{outcome="overrun"} 1"#));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn native_query_batch_catalog_refresh_retry_shares_hedge_budget() {
+            use crate::api::native::{
+                NamespaceRef, NativeApi, NativeQueryBatchItem, NativeQueryMode, NativeQueryRequest,
+            };
+            use crate::catalog::Catalog;
+            use crate::config::server::{ConfigResolver, ServerConfig};
+            use crate::text::FusionStrategy;
+
+            let fixture = setup_cold_encrypted_sharded_fixture_named(
+                "tenant-hedge-retry",
+                "retry-bkt",
+                "idx",
+                2,
+                24,
+            )
+            .await;
+
+            let hedge_json = r#"{
+                "indexing": {
+                    "straggler_hedge": {
+                        "enabled": true,
+                        "min_hedge_delay_ms": 15,
+                        "max_hedge_delay_ms": 30,
+                        "ewma_multiplier_bps": 20000,
+                        "ewma_half_life_ms": 2000,
+                        "max_hedges_per_request": 1,
+                        "max_global_inflight_hedges": 4,
+                        "max_queue_delay_ms": 5,
+                        "min_headroom_pct": 50
+                    }
+                }
+            }"#;
+            let cfg = ServerConfig::from_json_str(hedge_json).unwrap();
+            let empty_env = std::collections::BTreeMap::<String, String>::new();
+            let hedge_cfg = ConfigResolver::new(Some(&cfg), &empty_env)
+                .resolve_straggler_hedge_config()
+                .unwrap();
+
+            let reader_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(reader_codec),
+            )));
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let reader_engine = Arc::new(
+                Engine::with_limits(
+                    fixture.metadata.clone(),
+                    reader_blobs.clone(),
+                    EngineLimits::default(),
+                )
+                .unwrap()
+                .with_vector_only_checkpoints(true)
+                .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(4)
+                .with_rabitq_compact_candidates(Some(24), true)
+                .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                .with_straggler_hedge_config(hedge_cfg),
+            );
+            let reader_api = Arc::new(
+                Api::new(
+                    reader_engine,
+                    fixture.catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "api-hedge-retry".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let native = Arc::new(NativeApi::new(reader_api.clone()));
+            let ns_ref = NamespaceRef {
+                namespace: "retry-bkt".into(),
+                index: "idx".into(),
+            };
+            let mut query_vec = vec![0.0_f32; fixture.schema.dimension];
+            query_vec[0] = 0.01;
+            let base_req = NativeQueryRequest {
+                namespace: ns_ref.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some(query_vec.clone()),
+                text_query: None,
+                top_k: 3,
+                filter: None,
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            };
+
+            // Warm read-index cache via a Lexical miss (`from_cache == true` on next batch query)
+            // without polluting the vector/rerank cache on `old_shards`.
+            let _warm = native
+                .query(
+                    &fixture.principal,
+                    NativeQueryRequest {
+                        namespace: ns_ref.clone(),
+                        mode: NativeQueryMode::Lexical,
+                        vector: None,
+                        text_query: Some("warm-cache-miss-token".into()),
+                        top_k: 1,
+                        filter: None,
+                        fusion: FusionStrategy::default(),
+                        include_vector: false,
+                        include_metadata: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let old_shards = fixture.shards.clone();
+
+            // Gate `old_shards[0]` Stage A primary (`range_gate_shard`) so it spends the single
+            // batch hedge (`hedge_launched == 1, hedge_won == 1`), while holding `old_shards[1]`
+            // at its Stage B 8-byte offset read (`stage_b_gate_key`).
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(old_shards[0].index.clone());
+            reader_blobs.range_gate_remaining.store(1, Ordering::SeqCst);
+            *reader_blobs.stage_b_gate_key.lock().unwrap() = Some(old_shards[1].index.clone());
+            let stage_b_hit = reader_blobs.stage_b_entered.notified();
+            tokio::pin!(stage_b_hit);
+            stage_b_hit.as_mut().enable();
+
+            let native_clone = Arc::clone(&native);
+            let principal = fixture.principal.clone();
+            let item = NativeQueryBatchItem {
+                request: base_req,
+                text_fields: None,
+                facets: Vec::new(),
+            };
+            let ns_clone = ns_ref.clone();
+            let batch_task = tokio::spawn(async move {
+                native_clone
+                    .query_batch(
+                        &principal,
+                        &ns_clone,
+                        vec![item],
+                        ReadConsistency::Eventual {
+                            max_staleness_ms: 5_000,
+                        },
+                    )
+                    .await
+            });
+
+            let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let prom_mid =
+                    String::from_utf8(reader_api.metrics().encode_for_test().unwrap()).unwrap();
+                if stage_event_count(&prom_mid, "hedge_won") >= 1 {
+                    assert_eq!(stage_event_count(&prom_mid, "hedge_launched"), 1);
+                    break;
+                }
+                if batch_task.is_finished() {
+                    let outcome = batch_task.await.unwrap();
+                    panic!(
+                        "batch_task finished unexpectedly before hedge won: outcome={outcome:?}\n{prom_mid}"
+                    );
+                }
+                assert!(
+                    tokio::time::Instant::now() < hedge_deadline,
+                    "expected attempt 1 hedge to launch and win: {prom_mid}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), stage_b_hit)
+                .await
+                .expect("old_shards[1] must enter Stage B gate");
+
+            // While `old_shards[1]` is paused, replace `"retry-bkt"/"idx"` in the catalog and seed
+            // + checkpoint `new_shards` so `refresh_read_index` resolves the new shards.
+            fixture
+                .catalog
+                .delete_index(fixture.principal.tenant(), "retry-bkt", "idx")
+                .await
+                .unwrap();
+            let new_record = fixture
+                .catalog
+                .create_sharded_index(
+                    fixture.principal.tenant(),
+                    "retry-bkt",
+                    "idx",
+                    &fixture.schema,
+                    Vec::new(),
+                    2,
+                )
+                .await
+                .unwrap();
+            let new_shards = new_record.effective_shards().to_vec();
+            let writer_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let writer_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(writer_codec),
+            )));
+            let writer_engine = Arc::new(
+                Engine::new(fixture.metadata.clone(), writer_blobs)
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_rabitq_compact_candidates(Some(24), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+            for (s, id) in new_shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&fixture.principal, id, "w-fresh")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(16) {
+                    let mutations: Vec<Mutation> = (start..(start + 16).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; fixture.schema.dimension];
+                            vector[0] = if row == 0 {
+                                0.05 * (s as f32 + 1.0)
+                            } else {
+                                (row + 1) as f32
+                            };
+                            vector[1] = (row % 7) as f32;
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("fresh-s{s}-doc-{row:04}"),
+                                    vector,
+                                    text: None,
+                                    metadata: BTreeMap::from([(
+                                        "pad".into(),
+                                        serde_json::json!("p".repeat(320)),
+                                    )]),
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(
+                            &fixture.principal,
+                            id,
+                            &w,
+                            &format!("fresh-{s}-{start}"),
+                            mutations,
+                        )
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&fixture.principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+
+            // Now arm `old_shards[1]` to fail with NotFound on its subsequent Stage B metadata read
+            // (triggering `refresh_read_index`), and arm `new_shards[0]` slow gate for Attempt 2.
+            *reader_blobs.range_not_found_shard.lock().unwrap() = Some(old_shards[1].index.clone());
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(new_shards[0].index.clone());
+            reader_blobs.range_gate_remaining.store(2, Ordering::SeqCst);
+            reader_blobs.stage_b_release.notify_waiters();
+            reader_blobs.range_gate_release.notify_waiters();
+
+            let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let prom_retry =
+                    String::from_utf8(reader_api.metrics().encode_for_test().unwrap()).unwrap();
+                if stage_event_count(&prom_retry, "hedge_budget_exhausted") >= 1 {
+                    assert_eq!(stage_event_count(&prom_retry, "hedge_launched"), 1);
+                    reader_blobs.range_gate_release.notify_waiters();
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < retry_deadline,
+                    "expected catalog-refresh retry attempt 2 to hit hedge_budget_exhausted: {prom_retry}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let batch_res = tokio::time::timeout(Duration::from_secs(5), batch_task)
+                .await
+                .expect("catalog-refresh retry completes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch_res.results.len(), 1);
+            assert!(
+                batch_res.results[0]
+                    .hits
+                    .iter()
+                    .any(|h| h.key.starts_with("fresh-s")),
+                "retry must return docs from refreshed index: {:?}",
+                batch_res.results[0].hits
+            );
+            let prom_end =
+                String::from_utf8(reader_api.metrics().encode_for_test().unwrap()).unwrap();
+            assert_eq!(
+                stage_event_count(&prom_end, "hedge_launched"),
+                1,
+                "catalog-refresh retry must share the same batch hedge budget (expected 1 launch total): {prom_end}"
+            );
+            assert_eq!(stage_event_count(&prom_end, "hedge_budget_exhausted"), 1);
         }
     }
 }

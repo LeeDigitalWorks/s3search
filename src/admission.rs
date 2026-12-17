@@ -852,8 +852,8 @@ impl LocalAdmission {
                 }
             }
 
-            if tenant_was_idle_in_excess && let Some(min_v) = min_active_vtime {
-                effective_tenant_vtime = effective_tenant_vtime.max(min_v);
+            if tenant_was_idle_in_excess {
+                effective_tenant_vtime = min_active_vtime.unwrap_or(0);
             }
 
             if active < tenant_reserved {
@@ -2898,5 +2898,135 @@ mod retry_tests {
             .admit_estimated("tenant", None, BudgetClass::Query, 5)
             .unwrap();
         drop(p_rev2);
+    }
+
+    #[test]
+    fn wfq_idle_returning_contender_rebases_vtime_and_does_not_starve() {
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant-a".into(), "tenant-b".into()],
+                tenant_foreground_concurrency: 2,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 3,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("tenant-a", 1, 1)
+        .unwrap()
+        .with_tenant_share("tenant-b", 1, 1)
+        .unwrap();
+
+        let install = |name: &str| {
+            let mut limits = crate::policy::Limits::development();
+            limits.max_concurrency = 2;
+            limits.budgets[BudgetClass::Query.index()].units_per_window = 60_000;
+            limits.budgets[BudgetClass::Query.index()].burst = 512;
+            limits.budgets[BudgetClass::Query.index()].max_grant_units = 512;
+            let attempt = admission.begin_refresh(name, BudgetClass::Query).unwrap();
+            admission
+                .install(
+                    &attempt,
+                    crate::policy::AllocationLease {
+                        allocation_id: attempt.allocation_id().into(),
+                        tenant: name.into(),
+                        cell: "fixture".into(),
+                        process: admission.process().into(),
+                        budget: BudgetClass::Query,
+                        epoch: 1,
+                        policy_revision: 1,
+                        issued_at_ms: 60_000,
+                        expires_at_ms: 90_000,
+                        window: 1,
+                        units: 512,
+                        concurrency: 2,
+                        policy: crate::policy::EffectivePolicy {
+                            tenant: name.into(),
+                            revision: 1,
+                            tier: crate::policy::TierRef {
+                                tenant: None,
+                                id: "pro".into(),
+                                version: 1,
+                            },
+                            status: crate::policy::TenantStatus::Active,
+                            limits,
+                            revoked_access_keys: vec![],
+                            effective_by_ms: 30_000,
+                        },
+                    },
+                )
+                .unwrap();
+        };
+        install("tenant-a");
+        install("tenant-b");
+
+        // 1. Tenant A borrows alone for many rounds, accumulating large weighted_excess_vtime.
+        let hold_a = admission
+            .admit("tenant-a", None, BudgetClass::Query, 1)
+            .unwrap();
+        for _ in 0..40 {
+            let excess_a = admission
+                .admit("tenant-a", None, BudgetClass::Query, 1)
+                .unwrap();
+            drop(excess_a);
+        }
+        drop(hold_a);
+
+        // 2. Advance clock past both reclaim_hold and rate_window (>= 1s) while both idle.
+        clock.0.fetch_add(2_000, Ordering::Relaxed);
+
+        // 3. Tenant B starts borrowing from initial 0 virtual time, holding 1 reserved + 1 excess.
+        let res_b = admission
+            .admit("tenant-b", None, BudgetClass::Query, 1)
+            .unwrap();
+        let ex_b = admission
+            .admit("tenant-b", None, BudgetClass::Query, 1)
+            .unwrap();
+
+        // 4. Tenant A returns, takes its reserved slot, and contends under saturation for excess.
+        let res_a = admission
+            .admit("tenant-a", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert_eq!(
+            admission
+                .admit("tenant-a", None, BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        // Once B releases the single excess slot, returning A must be rebased to B's active epoch
+        // and win immediately on fair alternation instead of starving against its old history.
+        drop(ex_b);
+        clock.0.fetch_add(1, Ordering::Relaxed);
+        let mut a_excess_wins = 0usize;
+        let mut b_excess_wins = 0usize;
+        for step in 1..=10u64 {
+            clock.0.fetch_add(step, Ordering::Relaxed);
+            if let Ok(p) = admission.admit("tenant-a", None, BudgetClass::Query, 1) {
+                a_excess_wins += 1;
+                drop(p);
+            }
+            if let Ok(p) = admission.admit("tenant-b", None, BudgetClass::Query, 1) {
+                b_excess_wins += 1;
+                drop(p);
+            }
+        }
+        drop(res_a);
+        drop(res_b);
+        assert!(
+            a_excess_wins >= 4 && b_excess_wins >= 4,
+            "returning idle tenant must rebase and share fairly: a={a_excess_wins}, b={b_excess_wins}"
+        );
     }
 }

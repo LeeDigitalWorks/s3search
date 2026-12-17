@@ -839,6 +839,7 @@ pub(super) struct ShardedQueryTelemetry {
     hedge_launched: IntCounter,
     hedge_won: IntCounter,
     hedge_suppressed_pressure: IntCounter,
+    hedge_budget_exhausted: IntCounter,
     stage_b_page_waits: IntCounter,
     stage_b_batches: IntCounter,
     probed_shards: IntCounter,
@@ -905,6 +906,7 @@ impl ShardedQueryTelemetry {
         let hedge_won = stage_events.with_label_values(&["hedge_won"]);
         let hedge_suppressed_pressure =
             stage_events.with_label_values(&["hedge_suppressed_pressure"]);
+        let hedge_budget_exhausted = stage_events.with_label_values(&["hedge_budget_exhausted"]);
         let stage_b_page_waits = stage_events.with_label_values(&["stage_b_page_wait"]);
         let stage_b_batches = stage_events.with_label_values(&["stage_b_batch"]);
 
@@ -1019,6 +1021,7 @@ impl ShardedQueryTelemetry {
             hedge_launched,
             hedge_won,
             hedge_suppressed_pressure,
+            hedge_budget_exhausted,
             stage_b_page_waits,
             stage_b_batches,
             probed_shards,
@@ -1129,6 +1132,10 @@ impl Metrics {
 
     pub(crate) fn observe_sharded_hedge_suppressed_pressure(&self) {
         self.inner.sharded_telemetry.hedge_suppressed_pressure.inc();
+    }
+
+    pub(crate) fn observe_sharded_hedge_budget_exhausted(&self) {
+        self.inner.sharded_telemetry.hedge_budget_exhausted.inc();
     }
 
     pub(crate) fn observe_admission_wfq(&self, borrowed: bool, reclaimed: bool) {
